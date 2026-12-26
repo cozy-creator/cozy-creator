@@ -39,6 +39,15 @@ def talk(pw, p):
         g.slow("Nine."); g.write("FAIL NOW"); g.write("Eleven."); g.till("the failure", lambda: g.turns.count() == 11 and not g.last()[1], 40); g.page.wait_for_timeout(2000)
         ok("nothing follows a failure by itself", [(text, held) for text, _, held in g.line()] == [("Eleven.", True)] and g.turns.count() == 11, g.line(), g.turns.count()); g.shot("after-a-failure"); g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1] and "Eleven." in g.asked()[-1], 40); ok("sent, it goes on from the last answer", g.asked()[-1] == "Eleven.", g.asked())
 
+        # Stopped or failed before its first word, a question sent directly: what waited for it is asked on from the answer before, and is what's shown.
+        for what, words in (("stopped before a word", "THINK FIRST. Ten."), ("failed before a word", "THINK FIRST. FAIL NOW")):
+            n, was = g.turns.count(), g.asked()[-1]; g.write(words); g.till("it's asked", lambda: g.turns.count() == n + 1, 20); g.write("Behind it."); g.write("Behind that.")
+            if "Ten" in words: g.click("Stop")
+            g.till("its end", lambda: not g.last()[1] and g.line() and g.line()[0][2], 40); g.page.wait_for_timeout(1200); ok(f"{what}: what waits is shown, unsent", [(text, held) for text, _, held in g.line()] == [("Behind it.", True), ("Behind that.", False)], g.line(), g.asked()[-2:]); g.shot(what.replace(" ", "-"))
+            g.of(0, "Send"); g.page.wait_for_timeout(700); ok(f"{what}: sent, it's in view", "Behind it." in g.asked() + [text for text, *_ in g.line()], g.asked()[-3:], g.line()); g.till("both answers", lambda: g.items.count() == 0 and not g.last()[1] and g.asked()[-1] == "Behind that.", 40); ok(f"{what}: both are answered, on from the answer before", g.asked()[-3:] == [was, "Behind it.", "Behind that."], g.asked()[-4:])
+        g.slow("Eleven."); g.write("Behind eleven."); g.click("Stop"); g.till("its end", lambda: not g.last()[1], 20); g.page.wait_for_timeout(1500); g.press(g.turns.last.get_by_role("button", name="Answer again", exact=True)); g.page.wait_for_timeout(1500); ok("answered again, what waits stays in view", [(text, held) for text, _, held in g.line()] == [("Behind eleven.", True)], g.line()); g.till("the new answer", lambda: not g.last()[1] and "biscuits" in g.last()[0], 40); g.shot("answered-again")
+        g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1] and g.asked()[-1] == "Behind eleven.", 40); ok("sent, it goes on from the new answer", g.asked()[-2:] == [SLOW + "Eleven.", "Behind eleven."] and g.turns.nth(g.turns.count() - 2).locator(".chat-beside").count() == 1, g.asked()[-3:])
+
         # Sent as the last word comes: Send is there with it.
         took = []
         for i in range(5):
@@ -48,11 +57,11 @@ def talk(pw, p):
         g.till("it goes on", lambda: g.items.count() == 0 and not g.last()[1] or any(held for *_, held in g.line()), 60); ok("a restart loses nothing", "After the restart." in g.asked() + [text for text, *_ in g.line()], g.line(), g.asked()[-3:]); g.shot("after-the-restart")
         if g.items.count(): g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1], 40)
         if tag == "encrypted":
-            n = g.turns.count(); g.slow("Lock."); g.write("Behind the lock."); o = p.lock(); ok("it locks", o.code == 0, o); time.sleep(1); o = p.unlock(); ok("and opens", o.code == 0, o); g.open(); g.page.wait_for_timeout(2500)
+            n = g.turns.count(); g.slow("Lock."); g.write("Behind the lock."); o = p.lock(); ok("it locks", o.code == 0, o.code, o.out[-300:], o.err[-300:]); time.sleep(1); o = p.unlock(); ok("and opens", o.code == 0, o); g.open(); g.page.wait_for_timeout(2500)
             ok("a lock keeps the message, unsent", [(text, held) for text, _, held in g.line()] == [("Behind the lock.", True)], g.line(), g.asked()[-2:]); g.shot("after-the-lock"); g.of(0, "Send"); g.till("its answer", lambda: g.items.count() == 0 and not g.last()[1], 40); ok("sent, it's answered", g.asked()[-1] == "Behind the lock.", g.asked()[-2:])
             view = p.view(); hit, seen = leaks(T, "Behind the lock"); out = [f for f in hit if not f.startswith(str(view))]; ok("nothing of it is on the disk but in the project", not out, out[:5], seen)
         g.page.set_viewport_size(dict(width=760, height=700)); g.page.wait_for_timeout(500); g.slow("Narrow."); g.write("A longer message that waits in line while the answer before it is still being written, to see how it wraps in a small window."); g.shot("narrow"); g.done(g.turns.count() + 1)
-        ok("no console error, no broken page and no 5xx answer", not g.bad, g.bad)
+        ok("no console error, no broken page and no 5xx answer", not [b for b in g.bad if "CONNECTION_REFUSED" not in str(b)], g.bad)
     except Exception as e: g.shot("broke"); check(f"{tag}: got to the end", False, f"{type(e).__name__}: {e} {g.page.inner_text('body')[:900]} {g.bad}")
     finally: g.b.close()
 

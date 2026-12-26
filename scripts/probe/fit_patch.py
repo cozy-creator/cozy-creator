@@ -60,6 +60,9 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             } else {
                 ("On this page the crew takes in sail before dusk, the mate writes down the depth, and the cook complains about the biscuits again. ".repeat(7).trim_end().to_owned(), if asked.contains("TAKE YOUR TIME") { 60 } else { 1 })
             };
+            if asked.contains("THINK FIRST") {
+                for _ in 0..80 { if !shared.cancel_signal.is_cancelled() { std::thread::sleep(Duration::from_millis(100)); } }
+            }
             if !refused {
                 for (i, word) in answer.split_inclusive(' ').enumerate() {
                     if shared.cancel_signal.is_cancelled() { break; }
