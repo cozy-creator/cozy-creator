@@ -1494,7 +1494,7 @@ mod tests {
         // Beside the step the card held 298 and 411 MiB of the run's own tensors, by the session's log on an RTX 4090.
         for (rows, kept) in [(FROM_TEXT, 298 * MIB), (WITH_CLIP, 411 * MIB)] {
             let a_block = 372 * MIB;
-            let counted = (rows as u64 * h * strassen::models::LEAST_THIRDS_ON_ONE_GPU).div_ceil(3) + a_block;
+            let counted = strassen::models::least_step_bytes(rows as u64, h, true) + a_block;
             for budget in [counted, 9_600 * MIB, 11_520 * MIB, 15_360 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);

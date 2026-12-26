@@ -147,7 +147,7 @@ pub(crate) use crate::internal::{
 
 /// Model declarations, shape metadata and lightweight diagnostics.
 pub mod models {
-    pub use crate::internal::models::{BlockGroupKind, DenoiseGeometry, LEAST_THIRDS_ON_ONE_GPU};
+    pub use crate::internal::models::{BlockGroupKind, DenoiseGeometry, least_step_bytes};
     pub use crate::internal::tensor::{
         LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent,
     };
