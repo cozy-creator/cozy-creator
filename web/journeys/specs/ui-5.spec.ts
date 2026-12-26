@@ -329,13 +329,14 @@ test("UI-5: Another writer's photo shows and stays, whichever comes late: the an
     const photo = (name: string) => page.locator('[data-focused-asset="hero"]').getByRole("button", { name: `Remove ${name} from references` })
     await expect(photo("n1")).toBeVisible({ timeout: 20_000 })
 
-    for (const { holds, writes } of [
+    const cases: Array<{ holds: Kind[]; writes: "before" | "after" }> = [
       // The save's own event is there before its answer, and the other writer's comes after both.
       { holds: ["answer"], writes: "after" },
       { holds: ["answer"], writes: "before" },
       { holds: ["event"], writes: "before" },
       { holds: ["answer", "event"], writes: "before" },
-    ] satisfies Array<{ holds: Kind[]; writes: "before" | "after" }>) {
+    ]
+    for (const { holds, writes } of cases) {
       const what = `${holds.join(" and ")} late, the other writer ${writes}`
       if (!hero().character.raws.includes("<n1>")) write(["<n1>", "<n2>"], hero().rev)
       await expect(photo("n1"), what).toBeVisible()
