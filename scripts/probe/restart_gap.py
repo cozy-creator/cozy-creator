@@ -10,7 +10,7 @@ def where(take, got, walk):
     if held: return "answered" if not held.get("failure") else "failed: " + str(held["failure"].get("code"))
     w = walk.get("walk", {}); m = next((m for m in w.get("messages", []) if m["key"] == take), None)
     if m: return "not sent" if m.get("goes") == "held" else "in line"
-    if any(t["key"] == take for a in w.get("asks", []) for t in a["takes"]): return "asked"
+    if any(t["key"] == take for a in w.get("asks", []) for t in a.get("takes", [])): return "asked"
     if any(take in key or (e.get("take") or {}).get("key") == take for key, e in walk.get("pending", {}).items()): return "on its way"
     return "gone"
 for i in range(ROUNDS):
@@ -28,6 +28,6 @@ for i in range(ROUNDS):
     bad = [k for k, s, n in zip(("first", "behind"), took, now) if ok(s) and n != "answered"]
     for k, s, was, n in zip(("first", "behind"), took, then, now): ends[(k, "sent" if ok(s) else "no answer to the sending" if s is None else f"refused {s}", was, n)] += 1
     if bad:
-        wrong += 1; say(f"ROUND {i}: killed {at*1000:.0f} ms after it was sent (its sending answered after {said['first at']*1000:.0f}, the other's {said['behind at']*1000:.0f}); then {then} runs {runs}; now {now}; asks {[(a['id'], len(a['takes'])) for a in walk.get('walk', {}).get('asks', [])]} pending {list(walk.get('pending', {}))}"); print(h.cozy("run", "ls", cwd=p.dir).out[:400])
+        wrong += 1; say(f"ROUND {i}: killed {at*1000:.0f} ms after it was sent (its sending answered after {said['first at']*1000:.0f}, the other's {said['behind at']*1000:.0f}); then {then} runs {runs}; now {now}; asks {[(a['id'], len(a.get("takes", []))) for a in walk.get('walk', {}).get('asks', [])]} pending {list(walk.get('pending', {}))}"); print(h.cozy("run", "ls", cwd=p.dir).out[:400])
 for key, n in sorted(ends.items()): print(f"{n:4}  {key[0]}, {key[1]}, at the kill {key[2]!r}: after the restart {key[3]!r}", flush=True)
 check(f"{ROUNDS} kills, {'plain' if plain else 'encrypted'}: every question that was taken is answered", not wrong, f"{wrong} not"); os.killpg(serve.pid, signal.SIGKILL); say(len(RESULTS) - len(FAILS), "of", len(RESULTS), "passed", FAILS[:6]); sys.exit(bool(FAILS))
