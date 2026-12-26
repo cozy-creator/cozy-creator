@@ -508,7 +508,7 @@ export class CanvasStore {
   private notifiedFailedTakes = new Map<NodeId, Set<string>>()
   private unsettled = new Map<NodeId, "placed" | "grown">()
   private estimating = new Map<NodeId, number>()
-  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown }>>()
+  private typedFrom = new Map<NodeId, Map<string, { value: unknown; heads: string[]; sent?: unknown; whole?: boolean }>>()
   private lastWords = new Map<NodeId, LastWord>()
   /** What was typed in a box and is on its way: the ask as it went, and what the fields said then. */
   private going = new Map<NodeId, { name: string; body: AssetPatch; action: string; said: Record<string, unknown> }>()
@@ -4737,7 +4737,7 @@ export class CanvasStore {
     return this.state?.headsOf?.[name] ?? this.state?.heads ?? []
   }
 
-  private begin(id: NodeId, field: string) {
+  private begin(id: NodeId, field: string, whole = false) {
     const rec = this.getById(id)
     if (!rec) return
     const served = rec.serverName ?? rec.localName
@@ -4753,7 +4753,7 @@ export class CanvasStore {
     if (!heads.length) return
     this.typedFrom.set(
       id,
-      (this.typedFrom.get(id) ?? new Map()).set(field, { value: rec.asset?.fields?.[field] ?? null, heads }),
+      (this.typedFrom.get(id) ?? new Map()).set(field, { value: rec.asset?.fields?.[field] ?? null, heads, whole }),
     )
   }
 
@@ -4777,7 +4777,7 @@ export class CanvasStore {
       // With a save of it on its way, its heads are from before that one: as the page goes, the newest goes whole.
       const first = base?.sent === undefined
       const changed =
-        base && first && (!heads || heads.join() === base.heads.join())
+        base && first && !base.whole && (!heads || heads.join() === base.heads.join())
           ? wordsChanged(this.proseOf(id), field, base.value, value)
           : null
       if (base && asking) base.sent = value
@@ -4991,9 +4991,7 @@ export class CanvasStore {
     }
     for (const field of keys) {
       const merged = answer.fields && field in answer.fields ? answer.fields[field] : null
-      // A cut is kept as `tracks`, so the answer says nothing of it.
-      const unanswered = merged === null && Boolean(sentFields?.[field])
-      if (!from.has(field) && typed && sentFields && field in sentFields && !unanswered) {
+      if (!from.has(field) && typed && sentFields && field in sentFields) {
         from.set(field, { value: sentFields[field], heads: answer.heads, sent: sentFields[field] })
       }
       const base = from.get(field)
@@ -5009,7 +5007,7 @@ export class CanvasStore {
         const left = this.unsaid.get(id)?.get(field)
         if (left) Object.assign(left, { full: onto(left.full), sent: merged })
       }
-      Object.assign(base, { value: merged, heads: answer.heads, sent: undefined })
+      Object.assign(base, { value: merged, heads: answer.heads, sent: undefined, whole: false })
     }
     if (from.size) this.typedFrom.set(id, from)
   }
@@ -5162,7 +5160,7 @@ export class CanvasStore {
     const id = rec.id
     const before = this.history.latest()?.edit
     const edit = opts.edit ?? this.writeStep(id, key, fields, opts.typed)
-    for (const field of Object.keys(fields)) this.begin(id, field)
+    for (const field of Object.keys(fields)) this.begin(id, field, !opts.typed)
     this.applyOverlayEvent(id, {
       type: "user_write",
       fields,
@@ -5290,6 +5288,8 @@ export class CanvasStore {
     return rec ? { value: rec.asset?.fields?.[field] ?? null, heads: this.headsOf(rec.serverName ?? rec.localName) } : null
   }
 
+  /** Saves `fields` of box `name`, in its turn. A field that names what's still being saved goes without that, and the answer has it as the page does:
+   *  with that still in it. */
   patchInTurn(name: string, fields: Record<string, unknown>, madeOn?: Record<string, string[]>): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
@@ -5301,8 +5301,17 @@ export class CanvasStore {
         send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.goAll(rec.id, this.goingOut(saying)), ...(madeOn ? { made_on: madeOn } : {}) }), write),
         edit,
         done: (answer) => {
+          const left = this.unsaid.get(rec.id)
+          const late = Object.keys(fields).filter((field) => left?.has(field))
+          if (late.length) {
+            // What's left out goes later onto what this made of it, and what others changed is in that too (cl-1684).
+            const from = this.typedFrom.get(rec.id) ?? new Map()
+            for (const field of late) from.set(field, { value: left!.get(field)!.sent, heads: answer.heads ?? [], sent: left!.get(field)!.sent })
+            this.typedFrom.set(rec.id, from)
+            this.typedAnswered(rec.id, answer)
+          }
           this.went(rec.id, saying.fields)
-          done(answer)
+          done(late.length ? { ...answer, fields: { ...answer.fields, ...Object.fromEntries(late.map((field) => [field, left!.get(field)!.full as JsonValue])) } } : answer)
         },
         refused: (error) => {
           this.disown(rec.id, this.goingOut(saying))

@@ -55,7 +55,7 @@ const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa
 const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
 describe("While a dropped file is on its way to Calcifer", () => {
-  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets
+  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets, beside, madeOn
   const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }
   const read = (list) => {
     const began = nextProjectOrder()
@@ -68,6 +68,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
     drafts = new Map()
     uploads = []
     refusal = undefined
+    beside = (said) => said
     called = (name) => name
     machines = ["m"]
     answered = Promise.resolve()
@@ -85,15 +86,15 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return [[0, 64]]
       },
       put: async () => true,
-      patchAsset: async (_, name, { fields, typed }) => {
-        const said = { ...fields, ...typed?.to }
+      patchAsset: async (_, name, { fields, typed, made_on }) => {
+        const said = beside({ ...fields, ...typed?.to })
+        madeOn = made_on
         sent.push(`${name}: ${Object.values(said).map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join()}`)
         const was = etags.get(name) ?? "none"
         const now = Object.fromEntries(Object.entries({ ...held.get(name), ...said }).filter(([, value]) => value !== null))
         if (JSON.stringify(now) !== JSON.stringify(held.get(name))) etags.set(name, `e${++made}`)
         held.set(name, now)
-        // Calcifer keeps a cut as `tracks`, so it has nothing to say of `timeline`.
-        return { etag: etags.get(name) ?? "none", was, fields: { ...said, ...("timeline" in said && { timeline: null }) }, heads: [`h${made}`] }
+        return { etag: etags.get(name) ?? "none", was, fields: said, heads: [`h${made}`] }
       },
       newAsset: async (_, __, { name, fields }) => (sent.push(`new ${name}: ${fields.prompt ?? ""}`), { name, etag: `e${++made}` }),
       render: async (_, names, __, ___, { question, pickup }) => (gone(), sent.push(`render ${names}${question === undefined ? "" : `: ${question}`}${pickup ? ` from ${pickup.take}` : ""}`), {}),
@@ -596,6 +597,18 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(sent, [said("<hero>"), said("<hero>")])
     await landed()
     assert.deepEqual(sent.slice(2), ["import ref", said("<ref>", "<hero>")])
+  })
+
+  it("keeps another writer's clip beside one whose file is still coming", async () => {
+    await drop()
+    const cut = (...clips) => ({ tracks: [{ clips: clips.map((clip) => ({ clip })) }] })
+    // Another writer has added `<theirs>` since the page read the cut, and Calcifer merges it.
+    beside = (said) => ({ timeline: cut(...said.timeline.tracks[0].clips.map(({ clip }) => clip), "<theirs>") })
+    const { fields, heads } = await store.patchInTurn("shot", { timeline: cut("<hero>", "<ref>") }, { timeline: ["h0"] })
+    beside = (said) => said
+    assert.deepEqual([madeOn, fields.timeline], [{ timeline: ["h0"] }, cut("<hero>", "<ref>", "<theirs>")])
+    await landed()
+    assert.deepEqual([sent.at(-1), madeOn], [`shot: ${JSON.stringify(cut("<hero>", "<ref>", "<theirs>"))}`, { timeline: heads }])
   })
 
   it("shows a cut whole while its files come one by one", async () => {
