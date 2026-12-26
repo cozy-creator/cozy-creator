@@ -88,7 +88,6 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
     }
 
     /// Bytes of the weights that `plan` doesn't name, of the models it reads.
-    #[cfg(any(test, feature = "cuda"))]
     pub(super) fn bytes_beside<W>(&self, plan: &BTreeMap<WeightKey, W>) -> u64 {
         let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
         let beside = self.entries.iter().filter(|(key, _)| slots.contains(key.0.as_str()) && !plan.contains_key(*key));
