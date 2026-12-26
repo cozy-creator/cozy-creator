@@ -13,7 +13,7 @@ fn field(of: &Computer, name: &str, field: &str) -> Value {
 }
 
 /// The texts that `of` says were lost, by their warnings.
-fn told(of: &Computer) -> Vec<String> {
+pub(super) fn told(of: &Computer) -> Vec<String> {
     let said = names::opened(&of.1).conflicts;
     said.iter().filter_map(|said| Some(said.split_once("One stands, and the other was: ")?.1.strip_suffix(" (This goes once it's changed.)")?.to_owned())).collect()
 }
@@ -114,10 +114,17 @@ async fn the_texts_of_a_box_come_from_one_side() {
 /// The step back from the text that stands brings the other one, on both computers, and forth again its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undo_of_the_text_that_stands_brings_the_other() {
+    for from in [json!(FOX), Value::Null, json!("")] {
+        undo_brings_the_other(from).await;
+    }
+}
+
+/// `from`: what the field said before both wrote in it.
+async fn undo_brings_the_other(from: Value) {
     let f = Fixture::new().await;
     edit(&f.a, |_, written| {
         written.stamp_vocab();
-        written.boxes[0].set("description", json!(FOX));
+        written.boxes[0].set("description", from);
     });
     f.replicas().await;
     let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);

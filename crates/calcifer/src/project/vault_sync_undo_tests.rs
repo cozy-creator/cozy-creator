@@ -376,6 +376,15 @@ fn wrong_step(entry: &str, (was, is): (&BTreeMap<String, Value>, &BTreeMap<Strin
         .then(|| format!("came {came:?} lost {lost:?} set {set:?} moved {moved:?} place {place:?}"))
 }
 
+/// Whether all that a step did is to bring `text`, which another computer wrote and which was told of (cl-1574).
+fn brings(text: &str, was: &BTreeMap<String, Value>, is: &BTreeMap<String, Value>) -> bool {
+    was.keys().any(|id| {
+        let mut with = was.clone();
+        with.get_mut(id).unwrap()["fields"]["description"] = json!(text);
+        with == *is
+    })
+}
+
 /// One project, two or three computers, `seed`'s edits and syncs. What went wrong, if anything did.
 async fn run(seed: u64) -> Vec<String> {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -444,7 +453,7 @@ async fn run(seed: u64) -> Vec<String> {
         for way in ["undo", "redo"] {
             // What was undone before stays so.
             while way == "undo" || steps > 0 {
-                let was = seen(of);
+                let (was, others) = (seen(of), texts::told(of));
                 // As the page does it: by the id of what the history says is next.
                 let told = history(of).await;
                 let next = if way == "undo" { told.undo } else { told.redo };
@@ -469,7 +478,7 @@ async fn run(seed: u64) -> Vec<String> {
                 if way == "undo" {
                     let is = seen(of);
                     let stands = history(of).await.entries.iter().filter(|entry| entry.undone.is_none()).map(|entry| entry.id.clone()).collect();
-                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands) {
+                    if let Some(what) = wrong_step(&entry.id, (&was, &is), &own, &stands).filter(|_| !others.iter().any(|text| brings(text, &was, &is))) {
                         wrong.push(format!("{who}: undo of {:?}: {what}\n  was {was:?}\n  is {is:?}", entry.words));
                     }
                 }
@@ -492,7 +501,7 @@ async fn run(seed: u64) -> Vec<String> {
 async fn undo_and_redo_after_any_edits_and_syncs() {
     let mut wrong = BTreeMap::new();
     // Of 256, some that went wrong with the merge that was here before.
-    for seed in [2, 56, 60, 79, 87, 112, 113, 118] {
+    for seed in [2, 32, 56, 60, 79, 87, 112, 113, 118] {
         let found = run(seed).await;
         if !found.is_empty() {
             wrong.insert(seed, found);
