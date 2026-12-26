@@ -12521,6 +12521,12 @@ impl LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_where(evicts);
+            if !victims.is_empty() {
+                let kept = self.tensor_store.bytes_of(&self.active_direct_input_ids.union(&self.running).copied().collect());
+                let idle_tensors = self.tensor_store.resident_tensor_bytes().saturating_sub(kept);
+                let (weights, reads) = (evicted.len(), required_pinned.len());
+                tracing::info!(weights, freed_bytes, lacking, idle_tensors, reads, "weights left the card before a step that doesn't read them");
+            }
             state.pinned_epoch = state.pinned_epoch.wrapping_add(1);
             state.warm_graph_fast_paths.clear();
             let evicted: BTreeSet<WeightKey> = evicted.into_iter().collect();
