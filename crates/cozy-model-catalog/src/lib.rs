@@ -600,6 +600,10 @@ mod tests {
             "PROMPT_GUIDE_IMAGE.md must never instruct binding <Picture 1> as <Subject 1> on edit"
         );
         assert!(
+            !guide.to_ascii_lowercase().contains("character plate"),
+            "PROMPT_GUIDE_IMAGE.md must use 'character references' / 'reference pictures' wording"
+        );
+        assert!(
             guide.contains("NEVER assign `<Subject 1>` to `<Picture 1>`"),
             "PROMPT_GUIDE_IMAGE.md must explicitly forbid assigning <Subject 1> to <Picture 1> when role is edit"
         );

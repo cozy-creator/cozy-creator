@@ -1035,6 +1035,102 @@ mod tests {
             None
         );
         assert_eq!(compile_proj(None).canvas_expansion, None);
+
+        // 2. Pure T2I (no attached images) with a leftover `edit_frame` must NOT leak `canvas_expansion`.
+        let t2i_written = Written {
+            head: vec![],
+            boxes: vec![Boxed {
+                id: "shot".into(),
+                name: "Shot".into(),
+                fields: vec![
+                    ("node_kind".into(), json!("image")),
+                    ("tool".into(), json!("qwen-image-2/image")),
+                    ("prompt".into(), json!("A tranquil snowy pine forest at dawn")),
+                    ("edit_frame".into(), json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0})),
+                ],
+                at: None,
+            }],
+        };
+        let t2i_doc = Doc::of(&folder, &t2i_written, &lock).unwrap();
+        let t2i_stand = t2i_doc.stand(&lock);
+        let t2i_fields = t2i_doc.inputs_of(0);
+        let t2i_call = binder::Call {
+            name: "Shot",
+            tool: "qwen-image-2/image",
+            package: qwen2.package,
+            title: qwen2.spec.title,
+            callable: qwen2_call,
+            fields: &t2i_fields,
+            reserved: &[],
+            doc: &t2i_doc,
+            own: Some(0),
+            lock: &lock,
+            stand: &t2i_stand,
+            gone: &BTreeSet::new(),
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        assert_eq!(
+            compile_project_prompt(&t2i_call).unwrap().unwrap().canvas_expansion,
+            None
+        );
+
+        // 3. Tool that does NOT support `edit_frame` (e.g. `minimax-h3/generate` video) with a
+        //    leftover saved `edit_frame` on the box must NOT leak `canvas_expansion`.
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let h3_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .unwrap();
+        let video_written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "base".into(),
+                    name: "Base".into(),
+                    fields: vec![("node_kind".into(), json!("image"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot".into(),
+                    name: "Shot".into(),
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("tool".into(), json!("minimax-h3/generate")),
+                        ("prompt".into(), json!("A camera pan across <Base> in twilight")),
+                        ("edit_frame".into(), json!({"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0})),
+                    ],
+                    at: None,
+                },
+            ],
+        };
+        let video_doc = Doc::of(&folder, &video_written, &lock).unwrap();
+        let video_stand = video_doc.stand(&lock);
+        let video_fields = video_doc.inputs_of(1);
+        let video_call = binder::Call {
+            name: "Shot",
+            tool: "minimax-h3/generate",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_call,
+            fields: &video_fields,
+            reserved: &[],
+            doc: &video_doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &video_stand,
+            gone: &BTreeSet::new(),
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        assert_eq!(
+            compile_project_prompt(&video_call).unwrap().unwrap().canvas_expansion,
+            None
+        );
     }
 
     #[test]
