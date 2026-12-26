@@ -245,11 +245,19 @@ impl Document {
                 if values.contains(&is) {
                     continue;
                 }
-                // The merge says what another side has, or what stood before.
-                let mut values = values.into_iter().filter(|value| !value.is_null());
-                let Some(value) = values.next() else { continue };
-                for value in values.filter(|_| parent == now) {
-                    let had = Apart { id: id.clone(), other: Map::from_iter([(prop.to_string(), value)]), stands: Map::new() };
+                // The merge says what another side has, or what stood before. The sides that set one of these can have met already: what stood
+                // there then still does.
+                let key = prop.to_string();
+                let says = |heads: &[ChangeHash]| said_in(&self.doc, &parent, &key, heads);
+                let own: Vec<ChangeHash> = sides.iter().copied().filter(|side| says(std::slice::from_ref(side)).is_some_and(|value| values.contains(&value))).collect();
+                let stood = says(&own);
+                let mut values: Vec<Value> = values.into_iter().filter(|value| !value.is_null()).collect();
+                if values.is_empty() {
+                    continue;
+                }
+                let value = values.remove(values.iter().position(|value| Some(value) == stood.as_ref()).unwrap_or(0));
+                for value in values.into_iter().filter(|_| parent == now) {
+                    let had = Apart { id: id.clone(), other: Map::from_iter([(key.clone(), value)]), stands: Map::new() };
                     apart.insert(had.key(), had);
                 }
                 all.push(Put::Value(parent, prop, value));

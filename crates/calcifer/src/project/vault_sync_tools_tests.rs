@@ -382,7 +382,7 @@ async fn three_that_meet_at_once() {
 }
 
 /// Two with the model that stands both change the format, and a third state meets them: one with another model, whose format the merge would take or
-/// not, or one that put the old format again as it decided. One of the two formats stands, and all others are told of.
+/// not, or one that put the old format again as it decided. The format stands that the two have once they met (cl-1759), and all others are told of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_formats_of_one_model_and_a_third_state() {
     // Which of the three is the first goes by hashes, so each a few times.
@@ -415,9 +415,10 @@ async fn two_formats_of_one_model_and_a_third_state() {
             set(&c, "shot", json!({"aspect_ratio": "3:2"}));
             let doc = merged(&[&f.a, &f.b, &c]);
             assert_eq!(doc.heads(), merged(&[&c, &f.a, &f.b]).heads());
-            let is = doc.written_at(&doc.heads()).unwrap().boxes.iter().find(|held| held.name == "shot").unwrap().map();
+            let shot = |doc: &crate::project::crdt::Document| doc.written_at(&doc.heads()).unwrap().boxes.iter().find(|held| held.name == "shot").unwrap().map();
+            let (is, met) = (shot(&doc), shot(&merged(&[&f.a, &c])));
             let ratio = is["aspect_ratio"].as_str().unwrap();
-            assert!(is["tool"] == json!(H3) && ["2:3", "3:2"].contains(&ratio), "{third}: {is:?}");
+            assert!(is["tool"] == json!(H3) && ["2:3", "3:2"].contains(&ratio) && is["aspect_ratio"] == met["aspect_ratio"], "{third}: {is:?}, {met:?}");
             let told = doc.conflicts().join("\n");
             assert!(others.iter().all(|other| *other == ratio || told.contains(other)), "{third}, {ratio}: {told}");
         }
