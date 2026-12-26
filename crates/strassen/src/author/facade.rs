@@ -1380,7 +1380,6 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
-    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
     /// Lets the handle's chat write the rows of the tokens from `from` on where they are, if that changes nothing that anyone
     /// else reads: saved chats have those before. False if it needs a copy.
     fn write_behind(&mut self, _handle_id: u64, _from: usize) -> bool {
@@ -1390,6 +1389,7 @@ pub trait RequestHost {
     fn writes_behind(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
     fn is_only_handle(&self, _handle_id: u64) -> bool {
         false
     }
@@ -8384,9 +8384,11 @@ impl RequestHost for SessionRequestHost<'_> {
         // failed retain leaves both the old cache and its LRU intact.
         let mut retained = Vec::new();
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
+            // Other conversations begin with the system turn too: they'd get the room of the one that wrote on behind it.
+            let tokens = if entry.is_system { usize::MAX } else { entry.consumed };
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_saved(&dev, entry.consumed)?;
+                self.session.retain_saved(&dev, tokens)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
