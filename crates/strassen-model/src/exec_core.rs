@@ -305,7 +305,7 @@ fn decode_staged_image(
         }
         _ => {
             let digest = digests.get(&staged.artifact_id);
-            (width, height, rgba, digest.and_then(|s| crate::media::parse_sha256_bytes(s)))
+            (width, height, rgba, digest.and_then(|s| crate::staged_media::parse_sha256_bytes(s)))
         }
     };
     Ok((HostImage::from_rgba8(width, height, rgba).map_err(map_author_error)?, digest))

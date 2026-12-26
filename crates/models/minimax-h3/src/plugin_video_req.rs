@@ -23,10 +23,7 @@ use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSched
 use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::{Mp4Probe, Mp4Reader};
-use strassen_model::{
-    EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
-    validate_time_range,
-};
+use strassen_model::{EntrypointPrepareHints, ModelError, Result as ModelResult};
 use tensorfs::sha256::hex_digest;
 
 use crate::continuation::{AVContext, CONTEXT_FRAMES, Carry, RETAKE_PREFIX_FRAMES};
@@ -1199,6 +1196,34 @@ pub fn prepare_edit_request(
         ..Default::default()
     })?;
     Ok(MinimaxH3PreparedRequest::Standard(Box::new(req)))
+}
+
+/// Parse an optional `[width, height]` integer canvas override pair, refusing non-positive or
+/// non-2-element arrays.
+fn parse_positive_canvas_pair(canvas: &[i64]) -> ModelResult<Option<(u32, u32)>> {
+    if canvas.is_empty() {
+        return Ok(None);
+    }
+    if canvas.len() != 2 || canvas[0] <= 0 || canvas[1] <= 0 {
+        return Err(ModelError::InvalidInput(format!(
+            "`canvas` must be `[width, height]` with positive integers, got {canvas:?}"
+        )));
+    }
+    let w = u32::try_from(canvas[0])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` width {} out of range", canvas[0])))?;
+    let h = u32::try_from(canvas[1])
+        .map_err(|_| ModelError::InvalidInput(format!("`canvas` height {} out of range", canvas[1])))?;
+    Ok(Some((w, h)))
+}
+
+/// Validate a finite half-open time range `[start_s, end_s)` with `0 <= start_s < end_s`.
+fn validate_time_range(label: &str, start_s: f64, end_s: f64) -> ModelResult<()> {
+    if !start_s.is_finite() || !end_s.is_finite() || start_s < 0.0 || end_s <= start_s {
+        return Err(ModelError::InvalidInput(format!(
+            "`{label}` bounds [{start_s}, {end_s}] must be finite with 0 <= start_s < end_s"
+        )));
+    }
+    Ok(())
 }
 
 /// Build a prepared [`MinimaxH3PreparedRequest`] from a typed [`RetakeInput`].
@@ -2728,5 +2753,17 @@ mod tests {
         }
         let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
         assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
+    }
+
+    #[test]
+    fn canvas_pair_and_time_range_validation() {
+        assert_eq!(parse_positive_canvas_pair(&[]).unwrap(), None);
+        assert_eq!(parse_positive_canvas_pair(&[1344, 768]).unwrap(), Some((1344, 768)));
+        assert!(parse_positive_canvas_pair(&[0, 768]).is_err());
+        assert!(parse_positive_canvas_pair(&[1344]).is_err());
+
+        assert!(validate_time_range("retake", 1.0, 5.0).is_ok());
+        assert!(validate_time_range("retake", 5.0, 5.0).is_err());
+        assert!(validate_time_range("retake", -0.5, 2.0).is_err());
     }
 }

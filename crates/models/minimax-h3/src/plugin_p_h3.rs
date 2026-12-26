@@ -161,7 +161,7 @@ fn build_normalized_ph3(
         .snap_canvas(aw, ah, megapixels)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let (raw_prompt, prompt_refs, prompt_edit) =
-        strassen_model::media::take_edit_references(active_prompt, "p-h3-image", PH3_IMAGE_MAX_PICTURES)?;
+        strassen_model::staged_media::take_edit_references(active_prompt, "p-h3-image", PH3_IMAGE_MAX_PICTURES)?;
     let prompt_text = if upscale && raw_prompt.trim().is_empty() {
         PH3_IMAGE_UPSCALE_PROMPT.trim().to_owned()
     } else {

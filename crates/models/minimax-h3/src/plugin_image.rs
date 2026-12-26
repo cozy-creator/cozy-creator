@@ -122,7 +122,7 @@ fn build_normalized_h3_image(
         .snap_canvas(aw, ah, megapixels)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let (prompt_text, references, edit) =
-        strassen_model::media::take_edit_references(prompt, "minimax-h3-image", H3_IMAGE_MAX_PICTURES)?;
+        strassen_model::staged_media::take_edit_references(prompt, "minimax-h3-image", H3_IMAGE_MAX_PICTURES)?;
     Ok(NormalizedMinimaxH3ImageRequest {
         prompt: prompt_text,
         width,

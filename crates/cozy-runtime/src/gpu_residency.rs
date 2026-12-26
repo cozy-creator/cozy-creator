@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use strassen::SmArch;
 use strassen::adapter::{ArchClass, AttentionBackend, AttentionTable, InferenceProfile};
+use strassen::engine::Engine;
 
 /// Lazily query the physical GPU UUID (`"GPU-..."` / `"MIG-..."`) for CUDA ordinal `gpu_id` via
 /// `cuDeviceGetUuid` without retaining any primary context (matching `varena/src/backend.rs`).
@@ -1242,6 +1243,46 @@ pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
         Err(err) => {
             tracing::warn!(gpu_id, error = %err, "varena idle reclaim failed");
             0
+        }
+    }
+}
+
+/// Query live free VRAM bytes `(total - used)` on `engine` when available (`Some`), or `None`.
+#[inline]
+pub(crate) fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
+    engine
+        .mem_info()
+        .map(|(used, total)| total.saturating_sub(used))
+}
+
+/// Stage 1 non-evicting trim before VAE decode: the CUDA Graph mempool and completed/idle
+/// `varena` working slabs. Resident weights and captured CUDA graphs stay.
+pub(crate) fn release_engine_ephemera_only(engine: &Engine) {
+    engine.trim_vram();
+    let _ = trim_gpu_fast(engine.device_ordinal());
+}
+
+/// Staged pre-VAE-decode / OOM-retry VRAM reclaim: trims first (Stage 1), then asks `varena` to
+/// reclaim (Stage 2) while free VRAM stays below `min_free_bytes` (or always, when
+/// `force == true`).
+pub(crate) fn reclaim_vram_for_vae_decode(engine: &Engine, min_free_bytes: u64, force: bool) {
+    release_engine_ephemera_only(engine);
+    if !force
+        && let Some(free) = query_engine_free_vram(engine)
+        && free >= min_free_bytes
+    {
+        return;
+    }
+
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    {
+        let dev = engine.device_ordinal();
+        if dev >= 0 {
+            if min_free_bytes > 0 {
+                let _ = ensure_free_vram(dev, min_free_bytes);
+            } else if force {
+                let _ = reclaim_device_vram(dev);
+            }
         }
     }
 }
