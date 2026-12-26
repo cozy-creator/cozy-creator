@@ -164,7 +164,9 @@ fn a_copy_keeps_the_line_for_its_person() {
         super::bind_calcifer(chat.root.path()).unwrap();
         let first = chat.begins("My boat is called FACT-marigold.").await;
         chat.lines("RECALL", Some(&first)).await;
-        let beside = super::copied_tests::copy(&chat.root.path().join("project"), &chat.root.path().join("beside"));
+        // What a run writes for a moment may be gone by the time `cp` gets there.
+        let beside = chat.root.path().join("beside");
+        std::process::Command::new("cp").arg("-a").args([&chat.root.path().join("project"), &beside]).status().unwrap();
         let copy = chat.api.projects.open(&chat.api, &beside).unwrap();
         drop(chat.api.projects.store(&chat.api, &copy.id).await.unwrap());
         assert_ne!(copy.id, chat.project.id);

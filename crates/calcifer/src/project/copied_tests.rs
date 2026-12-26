@@ -33,7 +33,7 @@ fn project(at: &FsPath, id: &str) -> PathBuf {
     at
 }
 
-pub(super) fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
+fn copy(from: &FsPath, to: &FsPath) -> PathBuf {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
     // Held open, or closing the database elsewhere empties its log under `cp`.
     let open = db::open(&from.join(db::DB)).unwrap();
