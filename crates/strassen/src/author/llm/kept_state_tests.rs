@@ -1922,6 +1922,31 @@ fn saved_rows_stay_what_they_were() {
     });
 }
 
+/// The system turn is saved by itself, for other conversations to begin with. Fails if the first one writes on behind it: its buffer grows
+/// with that chat, and each new one would get as much room, or keep the whole buffer on the card after the chat is gone.
+#[test]
+fn no_chat_writes_behind_the_system_turn() {
+    everywhere(|host, model| {
+        host.session_mut().clear_llm_prefix_cache();
+        let system: Vec<u32> = (0..64).map(|i| i * 7 % 29 + 2).collect();
+        let mut buffers: Vec<BTreeSet<u64>> = Vec::new();
+        for chat in 0..2 {
+            let mut prompt = Tokens::from_ids(&[&system[..], &[15 + chat, 16, 17, 18]].concat());
+            (prompt.system_prefix_len, prompt.turn_boundaries) = (system.len(), vec![system.len(), system.len() + 2]);
+            let cached = with_request(host, |req| {
+                let mut s = req.session("m").reusable();
+                say(model, req, &mut s, Prompt(prompt), 5, DraftPolicy::Off).unwrap().usage.cached
+            });
+            assert_eq!(cached as usize, if chat == 0 { 0 } else { system.len() });
+        }
+        for (_, values) in saved(host.session()) {
+            buffers.push(values.iter().map(|(.., t)| t.id()).collect());
+        }
+        assert_eq!(buffers.len(), 3, "the system turn, and a turn of each chat");
+        assert!((1..3).all(|n| buffers[..n].iter().all(|others| others.is_disjoint(&buffers[n]))));
+    });
+}
+
 /// Two saved chats on a card with room for little more than one. A question in the one that was read longest ago writes on behind its rows,
 /// so they're a running chat's, though a saved prompt has them too: the other's leave the card. Fails if its own do, as they'd cross the
 /// bus at every step from then on.
