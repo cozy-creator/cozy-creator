@@ -134,15 +134,15 @@ impl Flux3KleinConfig {
 }
 
 /// Whether a FLUX.3 Klein tensor key is a quantizable linear weight.
-///
-/// Excludes high-dynamic-range AdaLN modulation heads (`early_stream_modulations.*`,
-/// `single_stream_modulations.*` with 28×–99× row spread), `norm_out.linear.weight` (26×),
-/// and `context_embedder.weight` (`cr-668`).
 pub(crate) fn is_quantizable_block_linear(key: &str) -> bool {
-    (key.starts_with("mode_blocks.")
+    ((key.starts_with("mode_blocks.")
         || key.starts_with("txt_mode_blocks.")
         || key.starts_with("single_transformer_blocks."))
-        && !key.contains(".norm_")
+        && !key.contains(".norm_"))
+        || key.starts_with("early_stream_modulations.")
+        || key.starts_with("single_stream_modulations.")
+        || key == "context_embedder.weight"
+        || key == "norm_out.linear.weight"
 }
 
 pub fn default_steps(variant: &str, turbo: bool) -> usize {

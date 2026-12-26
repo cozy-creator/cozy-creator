@@ -489,7 +489,7 @@ typedef struct StrassenQsaSparseAttnDesc {
 } StrassenQsaSparseAttnDesc;
 
 /* ============================================================================
- * C-ABI kernel prototypes (257 slots)
+ * C-ABI kernel prototypes (256 slots)
  * ============================================================================ */
 
 #ifdef __cplusplus
@@ -988,9 +988,6 @@ STRASSEN_EXPORT CuResult pad_replicate_1d(const void* src, void* dst, int batch,
 STRASSEN_KERNEL(fn_type = "FnStrassenFusedQkRmsNormRopeBf16", unit = "custom/rope.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult qk_norm_rope_bf16(void* q, void* k, const void* q_weight, const void* k_weight, const float* cos_table, const float* sin_table, int batch, int seq, int heads, int head_dim, int rotary_dim, int64_t q_seq_stride, int64_t k_seq_stride, int interleaved, float eps, cudaStream_t stream);
 
-STRASSEN_KERNEL(fn_type = "FnStrassenFusedQkRmsNormRopeBf16WF32", unit = "custom/rope.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
-STRASSEN_EXPORT CuResult qk_norm_rope_bf16_w_f32(void* q, void* k, const float* q_weight, const float* k_weight, const float* cos_table, const float* sin_table, int batch, int seq, int heads, int head_dim, int rotary_dim, int64_t q_seq_stride, int64_t k_seq_stride, int interleaved, float eps, cudaStream_t stream);
-
 STRASSEN_KERNEL(fn_type = "FnStrassenFusedRmsNormRopeSplitPerHeadBf16", unit = "custom/rope.cu", group = "elementwise", precision = "ieee", sm = "all", os = "all", domain = "bf16")
 STRASSEN_EXPORT CuResult qk_norm_rope_split_per_head_bf16(void* q, void* k, const void* q_weight, const void* k_weight, const float* cos_table, const float* sin_table, int batch, int seq, int heads, int head_dim, int64_t q_seq_stride, int64_t k_seq_stride, float eps, cudaStream_t stream);
 
@@ -1372,7 +1369,6 @@ STRASSEN_BUNDLE_FIELD(ck_rms_adaln_bf16, ck_adaln_rms_norm_bf16, false)
 STRASSEN_BUNDLE_FIELD(fused_gate_residual_bf16, gated_residual_bf16, false)
 STRASSEN_BUNDLE_FIELD(fused_tanh_gate_residual_bf16, tanh_gated_residual_bf16, false)
 STRASSEN_BUNDLE_FIELD(fused_qk_rmsnorm_rope_bf16, qk_norm_rope_bf16, false)
-STRASSEN_BUNDLE_FIELD(fused_qk_rmsnorm_rope_bf16_w_f32, qk_norm_rope_bf16_w_f32, false)
 STRASSEN_BUNDLE_FIELD(fused_rmsnorm_rope_split_per_head_bf16, qk_norm_rope_split_per_head_bf16, false)
 STRASSEN_BUNDLE_FIELD(clamp_bf16_inplace, clamp_bf16, false)
 STRASSEN_BUNDLE_FIELD(zero_center_rms_norm_bf16, rms_norm_zero_centered_bf16, false)
