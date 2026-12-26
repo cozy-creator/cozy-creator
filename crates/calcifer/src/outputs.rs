@@ -2269,17 +2269,21 @@ mod security_tests {
     #[tokio::test]
     async fn a_result_comes_home_once_its_run_has_ended() {
         use crate::{Calcifer, store::{self, NewRun, RunJournal as _}};
-        use ::api::{calcifer::OperationKind, ids::RunId, machine as v1};
+        use ::api::{calcifer::{MachineKind, MachineState, OperationKind}, ids::RunId, machine as v1};
         let dir = tempfile::tempdir().unwrap();
         let calcifer = Calcifer::open(dir.path()).unwrap();
-        for (byte, machine) in [(1, "pod"), (2, "local")] {
+        for (byte, machine, kind) in [(1, "pod", MachineKind::Rental), (2, "local", MachineKind::Local)] {
+            calcifer.store.put_machine(&store::MachineRow {
+                name: machine.into(), kind, trust: store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+                key: dir.path().join("key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+            }).unwrap();
             let id = RunId::mint([byte; 12]);
             calcifer.store.submit(machine, machine, NewRun {
                 project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
-                hub: None, machine: Some(machine.into()), pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
+                hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
                 warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: store::Task::None,
             }).unwrap();
-            assert!(calcifer.store.mark_sent(id.as_str(), machine).unwrap());
+            assert!(calcifer.store.place(id.as_str(), machine).unwrap() && calcifer.store.mark_sent(id.as_str(), machine).unwrap());
             calcifer.store.accept(id.as_str(), machine, &v1::RunState { id: id.to_string(), number: byte.into(), state: "running".into(), ..Default::default() }).unwrap();
             let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(12));
             crate::lock(&calcifer.exports.moving).insert((id.clone(), "video".into(), 0), (moved, 40));

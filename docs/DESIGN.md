@@ -183,6 +183,12 @@ The output lane identifies a representation. A named recipe identifies the calle
 
 Canvas offers `<FirstFrame:Opening>` and `<LastFrame:Closing>` for tools with those frame slots. For an Edit tool with a required single video source, choose `<Edit:Video1>` in the prompt. The source appears once in the references column. Saved hyphenated, underscored and plate spellings remain readable. A conflicting second source shows a warning, and Calcifer validates the final request.
 
+### What Cozy is doing
+
+Whatever Cozy does that takes a while, a disk, a network or money has a row in a machine's queue, whoever began it (`api::calcifer::Operation`; Paul, 2026-12-26: "as a general rule, all operations should be shown in some sort of queue to the end-user, like downloading a model, or installing a package. That way the user can see at a glance that that is happening."). There's one list with two sources: what a machine does, as its Status says (`MachineStatus::activity`: downloads, installs), and what Calcifer does itself (`Machine::operations`, `calcifer::doing`: a result coming home, files sent ahead, a project encrypted or decrypted, Cozy's own update). What happens on this computer and on no card is in `local`'s, also while its engine isn't running. Something new gets an `OperationKind`; the page's table of rows (`KINDS`) doesn't compile without it. A box that waits says so and leads to the row, with no progress of its own.
+
+A view reads the names and amounts of its own project alone; of another project's operation it reads the kind. That a project is being encrypted or decrypted is all that its row says, to every view: how far it is, its own dialog says.
+
 ### Ordinary video authoring in Canvas
 
 Player is the entry view for a video. Timeline expands its existing frame controls into Source and Generate rows with a shared per-span prompt. The selected take is only an implicit source until the first authored edit. When a rendered take differs from the pinned source, Timeline defaults to playing that selected take with an explicit View source toggle (switching automatically when trimming or editing source settings) while keeping the source pin immutable. Dragging either edge scrubs the affected interval in frames and commits one history step on release. Clearing an edit exposes its source without shifting later ranges. A gap or a pending edit is labeled while previewing. Only Render interval requests generation. The editor does not auto-join drafts or convert a box to the legacy Edit tool.
