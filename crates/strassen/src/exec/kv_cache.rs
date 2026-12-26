@@ -16,7 +16,7 @@
 //!   + `free_event`) and `record_stream(compute_stream)` with zero redundant D2D copies.
 //! - **Tier 2 (`Disk`):** Request-scoped ephemeral scratch files in a private atomic `0o700`
 //!   per-cache directory opened with `O_NOFOLLOW` on Unix and deleted unconditionally on [`Drop`]
-//!   (including on error or panic unwind). When `encrypt_disk == true`, every layer slab is sealed
+//!   (including on error or panic unwind). Every layer slab is sealed
 //!   with **AES-256-GCM via `aws-lc-rs`** using an ephemeral CSPRNG 256-bit key, strictly unique
 //!   96-bit nonces per layer write, and AAD binding `(cache_id, layer, write_seq, storage_dtype,
 //!   granularity, seq_axis, k_desc, v_desc)`. Any tampering, truncation, or layer swapping fails
@@ -124,8 +124,8 @@ pub enum KvTier {
     /// Tier 1: Pinned host RAM governed by `varena::PinnedHostBudget` + `RS-10` host ledger,
     /// streamed via double-buffered async `copy_stream` prefetch.
     PinnedHost,
-    /// Tier 2: Request-scoped ephemeral scratch files on disk (auto-deleted on `Drop`, optional
-    /// AES-256-GCM encryption via `aws-lc-rs`).
+    /// Tier 2: Request-scoped ephemeral scratch files on disk (auto-deleted on `Drop`, always
+    /// encrypted with a key only in memory).
     Disk,
 }
 
@@ -166,9 +166,6 @@ pub struct KvCacheConfig {
     /// Whether `KvResidencyPolicy::Auto` may spill cold slabs to Tier 2 ephemeral disk when Tier 0
     /// and Tier 1 are full. When `false`, exhaustion fails loudly with [`ExecError::OutOfMemory`].
     pub allow_disk_spill: bool,
-    /// Encrypt every Tier 2 disk slab with AES-256-GCM via `aws-lc-rs` (ephemeral CSPRNG key +
-    /// unique nonce per layer write).
-    pub encrypt_disk: bool,
     /// Base directory for Tier 2 ephemeral scratch files (populated automatically from the host's
     /// request-scoped `work_dir` by `Request::create_kv_cache`). Required when spilling to disk.
     pub disk_dir: Option<PathBuf>,
@@ -189,7 +186,6 @@ impl KvCacheConfig {
             vram_budget_bytes: None,
             host_budget_bytes: None,
             allow_disk_spill: true,
-            encrypt_disk: false,
             disk_dir: None,
             staging_slots: 2,
         }
@@ -239,12 +235,6 @@ impl KvCacheConfig {
     #[inline]
     pub fn with_disk_spill(mut self, allow: bool) -> Self {
         self.allow_disk_spill = allow;
-        self
-    }
-
-    #[inline]
-    pub fn with_encrypt_disk(mut self, encrypt: bool) -> Self {
-        self.encrypt_disk = encrypt;
         self
     }
 
@@ -1422,7 +1412,7 @@ fn read_and_authenticate_disk_packed_slab<'a>(
     k_desc: &TensorDesc,
     v_desc: &TensorDesc,
     expected_packed_len: usize,
-    encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
+    encryption: (Arc<LessSafeKey>, [u8; GCM_NONCE_LEN]),
     storage_buf: &'a mut Vec<u8>,
 ) -> Result<(&'a [u8], u64), ExecError> {
     let lost = |reason: String| ExecError::ValueLost {
@@ -1438,50 +1428,44 @@ fn read_and_authenticate_disk_packed_slab<'a>(
         .map_err(|e| lost(format!("failed to read disk KV slab for layer {layer}: {e}")))?;
     let read_bytes = storage_buf.len() as u64;
 
-    let plaintext: &[u8] = if let Some((key, expected_nonce)) = encryption {
-        let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
-        if storage_buf.len() < min_len {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
-                storage_buf.len()
-            )));
-        }
-        if storage_buf[..4] != DISK_ENC_MAGIC {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} has invalid envelope magic"
-            )));
-        }
-        let stored_nonce: [u8; GCM_NONCE_LEN] = storage_buf[4..4 + GCM_NONCE_LEN]
-            .try_into()
-            .expect("12-byte slice");
-        if stored_nonce != expected_nonce {
-            return Err(lost(format!(
-                "encrypted disk KV slab for layer {layer} nonce mismatch (possible replay or swap)"
-            )));
-        }
-        let aad = build_disk_aad(
-            cache_id,
-            layer,
-            write_seq,
-            expected_storage,
-            expected_granularity,
-            expected_seq_axis,
-            k_desc,
-            v_desc,
-        );
-        key.open_in_place(
-            Nonce::assume_unique_for_key(stored_nonce),
-            Aad::from(aad.as_slice()),
-            &mut storage_buf[4 + GCM_NONCE_LEN..],
-        )
-        .map_err(|_| {
-            lost(format!(
-                "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
-            ))
-        })?
-    } else {
-        storage_buf.as_slice()
-    };
+    let (key, expected_nonce) = encryption;
+    let min_len = DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + GCM_TAG_LEN;
+    if storage_buf.len() < min_len {
+        return Err(lost(format!(
+            "encrypted disk KV slab for layer {layer} truncated ({} B < {min_len} B)",
+            storage_buf.len()
+        )));
+    }
+    if storage_buf[..4] != DISK_ENC_MAGIC {
+        return Err(lost(format!(
+            "encrypted disk KV slab for layer {layer} has invalid envelope magic"
+        )));
+    }
+    let stored_nonce: [u8; GCM_NONCE_LEN] = storage_buf[4..4 + GCM_NONCE_LEN]
+        .try_into()
+        .expect("12-byte slice");
+    if stored_nonce != expected_nonce {
+        return Err(lost(format!(
+            "encrypted disk KV slab for layer {layer} nonce mismatch (possible replay or swap)"
+        )));
+    }
+    let aad = build_disk_aad(
+        cache_id,
+        layer,
+        write_seq,
+        expected_storage,
+        expected_granularity,
+        expected_seq_axis,
+        k_desc,
+        v_desc,
+    );
+    let sealed = &mut storage_buf[4 + GCM_NONCE_LEN..];
+    let opened = key.open_in_place(Nonce::assume_unique_for_key(stored_nonce), Aad::from(aad.as_slice()), sealed);
+    let plaintext: &[u8] = opened.map_err(|_| {
+        lost(format!(
+            "encrypted disk KV slab for layer {layer} failed AES-256-GCM authentication (corrupted or tampered)"
+        ))
+    })?;
 
     if plaintext.len() < DISK_PLAIN_HEADER_LEN {
         return Err(lost(format!(
@@ -1544,7 +1528,7 @@ fn read_and_decode_disk_slab_cpu(
     k_desc: &TensorDesc,
     v_desc: &TensorDesc,
     layout: PackedKvLayout,
-    encryption: Option<(Arc<LessSafeKey>, [u8; GCM_NONCE_LEN])>,
+    encryption: (Arc<LessSafeKey>, [u8; GCM_NONCE_LEN]),
 ) -> Result<(Vec<u8>, Vec<u8>, u64), ExecError> {
     let mut raw = Vec::new();
     let (packed, read_bytes) = read_and_authenticate_disk_packed_slab(
@@ -1765,7 +1749,7 @@ struct HostBacking {
 struct DiskBacking {
     path: PathBuf,
     layout: PackedKvLayout,
-    expected_nonce: Option<[u8; GCM_NONCE_LEN]>,
+    expected_nonce: [u8; GCM_NONCE_LEN],
 }
 
 enum LayerBacking {
@@ -2358,7 +2342,7 @@ pub struct TieredKvStore {
     config: KvCacheConfig,
     layers: Vec<Option<LayerEntry>>,
     layer_write_seqs: Vec<u64>,
-    disk_crypto: Option<DiskEncryptionState>,
+    disk_crypto: DiskEncryptionState,
     disk_dir: Option<EphemeralDiskDir>,
     vram_bytes: u64,
     host_bytes: u64,
@@ -2389,11 +2373,7 @@ impl TieredKvStore {
         }
         config.staging_slots = config.staging_slots.max(2);
         let cache_id = next_kv_cache_id();
-        let disk_crypto = if config.encrypt_disk {
-            Some(DiskEncryptionState::new(cache_id)?)
-        } else {
-            None
-        };
+        let disk_crypto = DiskEncryptionState::new(cache_id)?;
         let num_layers = config.num_layers;
         let staging_slots = config.staging_slots;
         Ok(Self {
@@ -3993,42 +3973,38 @@ impl TieredKvStore {
             self.config.seq_axis,
             packed,
         );
-        let (on_disk_bytes, expected_nonce) = if let Some(crypto) = self.disk_crypto.as_mut() {
-            let nonce = crypto.next_nonce()?;
-            let aad = build_disk_aad(
-                crypto.cache_id,
-                layer,
-                write_seq,
-                self.config.storage_dtype,
-                self.config.scale_granularity,
-                self.config.seq_axis,
-                k_desc,
-                v_desc,
-            );
-            crypto
-                .key
-                .seal_in_place_append_tag(
-                    Nonce::assume_unique_for_key(nonce),
-                    Aad::from(aad.as_slice()),
-                    &mut buf,
-                )
-                .map_err(|_| ExecError::Backend {
-                    context: "kv_disk_encrypt".to_owned(),
-                    detail: format!("AES-256-GCM seal failed for layer {layer}"),
-                })?;
-            let mut env = Vec::with_capacity(DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + buf.len());
-            env.extend_from_slice(&DISK_ENC_MAGIC);
-            env.extend_from_slice(&nonce);
-            env.extend_from_slice(&buf);
-            (env, Some(nonce))
-        } else {
-            (buf, None)
-        };
+        let crypto = &mut self.disk_crypto;
+        let nonce = crypto.next_nonce()?;
+        let aad = build_disk_aad(
+            crypto.cache_id,
+            layer,
+            write_seq,
+            self.config.storage_dtype,
+            self.config.scale_granularity,
+            self.config.seq_axis,
+            k_desc,
+            v_desc,
+        );
+        crypto
+            .key
+            .seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad.as_slice()),
+                &mut buf,
+            )
+            .map_err(|_| ExecError::Backend {
+                context: "kv_disk_encrypt".to_owned(),
+                detail: format!("AES-256-GCM seal failed for layer {layer}"),
+            })?;
+        let mut env = Vec::with_capacity(DISK_ENC_MAGIC.len() + GCM_NONCE_LEN + buf.len());
+        env.extend_from_slice(&DISK_ENC_MAGIC);
+        env.extend_from_slice(&nonce);
+        env.extend_from_slice(&buf);
 
-        let file_bytes = on_disk_bytes.len() as u64;
+        let file_bytes = env.len() as u64;
         let path = self
             .ensure_disk_dir()?
-            .write_slab_file(layer, write_seq, &on_disk_bytes)?;
+            .write_slab_file(layer, write_seq, &env)?;
         self.disk_write_bytes = self.disk_write_bytes.saturating_add(file_bytes);
 
         Ok(LayerEntry {
@@ -4043,7 +4019,7 @@ impl TieredKvStore {
             backing: LayerBacking::Disk(DiskBacking {
                 path,
                 layout,
-                expected_nonce,
+                expected_nonce: nonce,
             }),
         })
     }
@@ -4137,10 +4113,7 @@ impl TieredKvStore {
                 Ok((k, v, k_desc, v_desc))
             }
             LayerBacking::Disk(disk) => {
-                let encryption = match (&self.disk_crypto, disk.expected_nonce) {
-                    (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
-                    _ => None,
-                };
+                let encryption = (Arc::clone(&self.disk_crypto.key), disk.expected_nonce);
                 let (k, v, read_bytes) = read_and_decode_disk_slab_cpu(
                     &disk.path,
                     self.cache_id,
@@ -4297,10 +4270,7 @@ impl TieredKvStore {
                 let path = disk.path.clone();
                 let layout = disk.layout;
                 let cache_id = self.cache_id;
-                let encryption = match (&self.disk_crypto, disk.expected_nonce) {
-                    (Some(c), Some(n)) => Some((Arc::clone(&c.key), n)),
-                    _ => None,
-                };
+                let encryption = (Arc::clone(&self.disk_crypto.key), disk.expected_nonce);
 
                 // B3: On CUDA, read & decrypt the compact FP8/BF16 slab directly into a slot-owned
                 // `PinnedHostBuf` (zero CPU FP8 decode, zero 670 MB Vec clones!) and stream H2D on
@@ -5145,19 +5115,17 @@ mod tests {
     #[test]
     fn all_three_tiers_round_trip_bf16_exact_and_encrypted_disk_cleanup() {
         let policies = [
-            (KvResidencyPolicy::ForceVram, false, KvTier::Vram),
-            (KvResidencyPolicy::ForceHost, false, KvTier::PinnedHost),
-            (KvResidencyPolicy::ForceDisk, false, KvTier::Disk),
-            (KvResidencyPolicy::ForceDisk, true, KvTier::Disk),
+            (KvResidencyPolicy::ForceVram, KvTier::Vram),
+            (KvResidencyPolicy::ForceHost, KvTier::PinnedHost),
+            (KvResidencyPolicy::ForceDisk, KvTier::Disk),
         ];
 
-        for (policy, encrypt_disk, expected_tier) in policies {
+        for (policy, expected_tier) in policies {
             let tmp = tempfile::tempdir().unwrap();
             let budget = varena::PinnedHostBudget::with_limit(16 * 1024 * 1024);
             let mut store = DeviceTensorStore::with_host_ram_budget(None, Arc::clone(&budget));
             let cfg = KvCacheConfig::new(4)
                 .with_policy(policy)
-                .with_encrypt_disk(encrypt_disk)
                 .with_disk_dir(tmp.path());
             let mut kv = TieredKvStore::new(cfg).unwrap();
 
@@ -5214,7 +5182,6 @@ mod tests {
         let mut store = DeviceTensorStore::new();
         let cfg = KvCacheConfig::new(2)
             .with_policy(KvResidencyPolicy::ForceDisk)
-            .with_encrypt_disk(true)
             .with_disk_dir(tmp.path());
         let mut kv = TieredKvStore::new(cfg).unwrap();
 
@@ -5487,7 +5454,6 @@ mod tests {
             .with_policy(KvResidencyPolicy::Auto)
             .with_vram_budget(512)
             .with_disk_spill(true)
-            .with_encrypt_disk(true)
             .with_disk_dir(tmp.path());
         let mut kv = TieredKvStore::new(cfg).unwrap();
 

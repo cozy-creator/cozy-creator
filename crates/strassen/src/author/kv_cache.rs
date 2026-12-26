@@ -327,10 +327,10 @@ mod tests {
     #[test]
     fn dit_clean_condition_kv_prefix_matches_joint_sdpa_across_all_three_tiers() {
         let cases = [
-            (KvResidencyPolicy::ForceVram, KvStorageDType::Bf16, false, 1e-4_f32),
-            (KvResidencyPolicy::ForceHost, KvStorageDType::Bf16, false, 1e-4_f32),
-            (KvResidencyPolicy::ForceDisk, KvStorageDType::Bf16, true, 1e-4_f32),
-            (KvResidencyPolicy::ForceDisk, KvStorageDType::Fp8E4m3, true, 0.08_f32),
+            (KvResidencyPolicy::ForceVram, KvStorageDType::Bf16, 1e-4_f32),
+            (KvResidencyPolicy::ForceHost, KvStorageDType::Bf16, 1e-4_f32),
+            (KvResidencyPolicy::ForceDisk, KvStorageDType::Bf16, 1e-4_f32),
+            (KvResidencyPolicy::ForceDisk, KvStorageDType::Fp8E4m3, 0.08_f32),
         ];
 
         let heads = 2usize;
@@ -338,7 +338,7 @@ mod tests {
         let s_cond = 6usize;
         let s_tgt = 4usize;
 
-        for (policy, storage_dtype, encrypt_disk, tol) in cases {
+        for (policy, storage_dtype, tol) in cases {
             let tmp = tempfile::tempdir().unwrap();
             let (mut session, budget) = make_session(4 * 1024 * 1024);
             let mut host = SessionRequestHost::new(&mut session);
@@ -353,7 +353,6 @@ mod tests {
                 let cfg = KvCacheConfig::new(2)
                     .with_storage_dtype(storage_dtype)
                     .with_policy(policy)
-                    .with_encrypt_disk(encrypt_disk)
                     .with_disk_dir(tmp.path());
                 let mut kv = req.create_kv_cache(cfg)?;
 
