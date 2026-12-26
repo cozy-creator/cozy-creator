@@ -458,7 +458,7 @@ pub mod ops {
         }
         let checkpoint = input.checkpoint.as_deref().map(str::trim).filter(|named| !named.is_empty())
             .unwrap_or_else(|| default_qwen4_checkpoint());
-        let mut best: Option<(divide::Divided, Vec<&'static str>)> = None;
+        let mut best: Option<(divide::Divided, Vec<divide::Wrong>)> = None;
         let mut unread = String::new();
         // One with something wrong is asked for once more, and told what. The better one goes.
         for attempt in 0..2 {
@@ -484,7 +484,7 @@ pub mod ops {
             }
         }
         let Some((mut divided, wrong)) = best else { return Err(refused(&unread)) };
-        divided.warnings = wrong.into_iter().map(|wrong| format!("In the description as it's divided, {wrong}.")).collect();
+        divided.warnings = wrong.iter().map(divide::Wrong::said).collect();
         for warning in &divided.warnings {
             req.warn("prompt", warning);
         }
