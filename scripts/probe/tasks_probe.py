@@ -9,6 +9,7 @@ for function in about["functions"]:
 p = Project(h, "plain", True); installed(p)
 F, O = T / "task-files", T / "tasks-out"; (F / "standin").mkdir(parents=True); shutil.copy(HERE / "tasks/tasks.json", F)
 run = lambda *a: subprocess.run([str(x) for x in a], check=True, capture_output=True)
+subprocess.run("(sudo apt-get update && sudo apt-get install -y ffmpeg) > /dev/null 2>&1", shell=True)
 for n, name in enumerate(("man.png", "woman.png", "kitchen.png", "sax.webp")): run("ffmpeg", "-y", "-f", "lavfi", "-i", f"testsrc=size=640x{360 + 16 * n}", "-frames:v", "1", F / name)
 for n, name in enumerate(("fox.mp4", "station.mp4")): run("ffmpeg", "-y", "-f", "lavfi", "-i", f"testsrc=size=640x{360 + 16 * n}:rate=24:duration={2 + n}", "-pix_fmt", "yuv420p", F / name)
 shutil.copy(F / "kitchen.png", F / "standin/image"); shutil.copy(F / "fox.mp4", F / "standin/video"); run("sudo", "mkdir", "-p", "/opt/fit"); run("sudo", "cp", "-r", F / "standin", "/opt/fit/"); run("sudo", "chmod", "-R", "a+rwX", "/opt/fit")
