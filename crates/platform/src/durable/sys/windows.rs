@@ -312,6 +312,11 @@ pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `ordered` has flushed its bytes, and NTFS journals its name.
+pub(in crate::durable) fn for_good(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 pub(in crate::durable) fn space(path: &Path) -> Result<Space> {
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let (mut free, mut total) = (0u64, 0u64);

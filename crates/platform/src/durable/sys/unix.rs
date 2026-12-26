@@ -229,6 +229,11 @@ pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `fsync`: `fdatasync` leaves out a name that the file was given since its bytes went to the disk.
+pub(in crate::durable) fn for_good(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
 pub(in crate::durable) fn space(path: &Path) -> Result<Space> {
     let stat = rustix::fs::statvfs(path).map_err(io::Error::from)?;
     let unit = (stat.f_frsize as u64).max(1);

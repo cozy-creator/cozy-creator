@@ -3196,7 +3196,8 @@ impl Folder {
             };
             // A walk's run lands on its version: nothing of the project moves until then. Record
             // measured facts, file presence, and walk/run listing in one SQLite commit. That one isn't waited for: the file counts as
-            // saved once `Store::exported` is on disk, in the same database, and this with it.
+            // saved once `Store::exported` is on disk, in the same database, and this with it. The file itself is flushed before that
+            // (`Calcifer::land`).
             let listed = match held {
                 Some(why) => Err(why),
                 None => self.acted(|| {

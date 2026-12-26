@@ -883,7 +883,7 @@ impl Calcifer {
                 }
             }
             let rename_ms = rename_began.elapsed().as_secs_f64() * 1000.0;
-            // Its bytes reached the disk before its name (`check`): the name is durable soon, and no landing waits on everyone's write-back.
+            // Its bytes reached the disk before its name (`check`), and this name is durable soon. The one it keeps is flushed below.
             if let Some(directory) = dest.parent() {
                 platform::durable::soon(directory);
             }
@@ -914,6 +914,9 @@ impl Calcifer {
                 height: facts.height as u32,
                 duration_ms: facts.lasts_ms(),
             });
+            // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
+            // saved: nothing fetches it again then, and its machine drops its own.
+            platform::durable::for_good(&kept).map_err(|e| unstored(&kept, e))?;
             let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
             if let Some(said) = unlisted {
                 export_warning(run, &said);
@@ -1486,6 +1489,9 @@ async fn batch(gate: &Option<crate::project::RunOwner>) -> Result<Option<crate::
 
 /// The revision's file on this computer under a second name beside `dest`. Never `.part`: that one is written into, and this file is the store's.
 const LINKED: &str = ".linked";
+/// Every file is fetched, as one of a rented machine is.
+#[cfg(test)]
+pub(crate) static NO_LINKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// None where it can't have one: it's read then, with what an earlier attempt left in `.part`.
 async fn link_file(
@@ -1496,6 +1502,10 @@ async fn link_file(
     moved: &Arc<AtomicU64>,
     gate: &Option<crate::project::RunOwner>,
 ) -> Result<Option<PathBuf>, Failure> {
+    #[cfg(test)]
+    if NO_LINKS.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let linked = suffixed(dest, LINKED);
     let _batch = batch(gate).await.map_err(Failure::Again)?;
     remove(&linked);

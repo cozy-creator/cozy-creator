@@ -12,11 +12,19 @@ use std::{
     },
 };
 
-/// Told of each flush before anyone who waits for it: the log, and how much of it is sure now (`Durable::watch`).
 #[cfg(feature = "flush-watch")]
 type Watch = fn(&std::path::Path, u64);
+/// Told of each flush before anyone who waits for it (`Durable::watch`).
 #[cfg(feature = "flush-watch")]
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+
+/// `path` was flushed: a log, of which `sure` bytes are sure now, or a file or folder, whole.
+#[cfg(feature = "flush-watch")]
+pub(super) fn told(path: &std::path::Path, sure: u64) {
+    if let Some(watch) = *WATCH.lock().unwrap_or_else(|e| e.into_inner()) {
+        watch(path, sure);
+    }
+}
 
 pub struct Durable {
     /// Whether commits are flushed here; false means SQLite syncs each commit itself, or nothing need outlive the disk's machine.
@@ -176,9 +184,7 @@ impl Durable {
         }
         self.syncs.fetch_add(1, Ordering::AcqRel);
         #[cfg(feature = "flush-watch")]
-        if let Some(watch) = *WATCH.lock().unwrap_or_else(|e| e.into_inner()) {
-            watch(&self.wal, self.flushed_bytes());
-        }
+        told(&self.wal, self.flushed_bytes());
         state.0 = covers;
         Ok(())
     }
@@ -197,7 +203,7 @@ impl Durable {
         self.flushed_bytes.load(Ordering::Acquire)
     }
 
-    /// Tells `told` of every flush in this process from now on, for the test that cuts the power at each.
+    /// Tells `told` of every flush somebody waits for in this process from now on (`told`), for the test that cuts the power at each.
     #[cfg(feature = "flush-watch")]
     pub fn watch(told: Watch) {
         *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(told);

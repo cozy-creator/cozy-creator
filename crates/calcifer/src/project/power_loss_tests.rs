@@ -5,7 +5,8 @@
 //!
 //! What one flush makes sure only grows as it ends, so what is there as each ends covers every moment between two of them.
 //!
-//! All else is taken as it stood at that flush, files too: this doesn't show that a file's bytes are on the disk before the row that names it.
+//! A file that a run made and that was never flushed whole under its name (`durable::for_good`) is there or gone. All else is taken as it
+//! stood at that flush.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -35,6 +36,8 @@ const FOLDER: &str = "COZY_POWER_LOSS_FOLDER";
 /// The home, the engine and the project as they go on. `KEPT` has a copy of it for each flush.
 const LIVE: &str = "live";
 const KEPT: &str = "kept";
+/// Where the files that runs make are.
+const MADE: [&str; 2] = ["film/files", "film/.runs"];
 const DATABASES: [&str; 3] =
     ["film/project.db", "film/.vault-machine/objects.sqlite3", "engine/var/lib/cozy/engine/execution/executions.sqlite3"];
 const PAINTS: &str = "it paints";
@@ -53,11 +56,15 @@ struct Watched {
     /// Of each log, how much was sure before the flush that this copy is of.
     moments: Vec<[u64; 3]>,
     flushes: [usize; 3],
+    /// Each file flushed whole, below the live folder, and how many flushes there had been then.
+    whole: Vec<(PathBuf, usize)>,
     asked: usize,
     answered: usize,
     painted: usize,
     saved: usize,
     ended: usize,
+    /// The first run's flushes: what follows is of the one whose file is fetched.
+    linked: usize,
 }
 
 static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
@@ -66,7 +73,7 @@ fn salts(log: &Path) -> Vec<u8> {
     fs::read(log).unwrap_or_default().get(16..24).unwrap_or_default().to_vec()
 }
 
-/// Keeps what is there as `log`'s flush ends.
+/// Keeps what is there as the flush of `log`, or of a whole file, ends.
 fn flushed(log: &Path, sure: u64) {
     let mut held = WATCHED.lock().unwrap();
     let Some(watched) = held.as_mut() else { return };
@@ -98,7 +105,9 @@ fn flushed(log: &Path, sure: u64) {
         let (of, sure) = &watched.sure[n];
         if salts(&beside(&copy.join(DATABASES[n]), "-wal")) == *of { *sure } else { 0 }
     }));
-    if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
+    if let Ok(file) = log.strip_prefix(&live) && sure == u64::MAX {
+        watched.whole.push((file.to_owned(), watched.moments.len()));
+    } else if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
         let of = salts(log);
         // How much of the engine's journal is sure is only known as the length of its log's file, which stays if the log begins anew.
         let was = &watched.sure[n].0;
@@ -239,6 +248,7 @@ fn a_run_is_watched() {
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
+                    _ if crate::outputs::NO_LINKS.load(std::sync::atomic::Ordering::Relaxed) => {}
                     Ok((_, Event::Log { text, .. })) if text.contains(PAINTS) => told(|watched| &mut watched.painted),
                     Ok((_, Event::OutputLanded { .. })) => told(|watched| &mut watched.saved),
                     Ok((_, Event::Completed { .. })) => told(|watched| &mut watched.ended),
@@ -261,6 +271,12 @@ fn a_run_is_watched() {
                 (last, since) = (flushes(), Instant::now());
             }
         }
+        flushed(Path::new(""), 0);
+        told(|watched| &mut watched.linked);
+        crate::outputs::NO_LINKS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let run = asks(&api, &film, "fetched").await;
+        let run = over(&api, &film, &run).await;
+        assert_eq!(run.status, Status::Completed, "{:?}", run.reason);
         flushed(Path::new(""), 0);
         let watched = WATCHED.lock().unwrap().take().unwrap();
         fs::write(folder.join("watched.json"), serde_json::to_vec(&watched).unwrap()).unwrap();
@@ -340,10 +356,19 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         watched.flushes, began.elapsed(), watched.asked, watched.answered, watched.painted, watched.saved, watched.ended);
     assert!(watched.flushes.iter().all(|flushes| *flushes > 0), "a database that nobody waited for: {:?}", watched.flushes);
 
+    // Linked or fetched, a file is on the disk under its name before any row says that it's saved.
+    for moment in 0..watched.moments.len() {
+        let (saved, whole) = (rows_that_say_saved(&folder, moment), watched.whole.iter().filter(|(_, at)| *at <= moment).count());
+        assert!(saved <= whole, "at flush {moment}, {saved} rows say that their file is saved, and {whole} files are on the disk for good");
+    }
+    let kinds = [watched.linked, watched.moments.len()].map(|end| rows_that_say_saved(&folder, end - 1));
+    assert_eq!(kinds, [1, 2], "one file was linked, and one fetched");
+
     // Each state once, as it's left latest, when most has been said.
     let mut states = BTreeMap::new();
-    for (moment, sure) in watched.moments.iter().enumerate().skip(watched.asked) {
+    for (moment, sure) in watched.moments.iter().enumerate().take(watched.linked).skip(watched.asked) {
         let copy = folder.join(KEPT).join(moment.to_string());
+        let unsure = unsure(&copy, &watched, moment);
         let logs = DATABASES.map(|database| fs::read(beside(&copy.join(database), "-wal")).unwrap_or_default());
         let mut files = DefaultHasher::new();
         listed(&copy, &copy, &mut files);
@@ -353,7 +378,11 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         for cut in cuts(std::array::from_fn(|n| ends(&logs[n], sure[n]))) {
             let mut state = files.clone();
             logs.iter().zip(cut).for_each(|(log, end)| log[..end].hash(&mut state));
-            states.insert(state.finish(), (moment, cut));
+            for gone in [false, true].into_iter().take(1 + usize::from(!unsure.is_empty())) {
+                let mut state = state.clone();
+                gone.hash(&mut state);
+                states.insert(state.finish(), (moment, cut, gone));
+            }
         }
     }
     let mut states: Vec<_> = states.into_values().collect();
@@ -361,9 +390,12 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
     println!("{} states", states.len());
 
     let (mut wrong, mut seen) = (vec![], BTreeMap::<String, usize>::new());
-    for (moment, cut) in states {
+    for (moment, cut, gone) in states {
         fs::remove_dir_all(&live).unwrap();
         copied(&folder.join(KEPT).join(moment.to_string()), &live);
+        if gone {
+            unsure(&live, &watched, moment).iter().for_each(|file| fs::remove_file(file).unwrap());
+        }
         for (database, end) in DATABASES.iter().zip(cut) {
             if let Ok(log) = fs::File::options().write(true).open(beside(&live.join(database), "-wal")) {
                 log.set_len(end as u64).unwrap();
@@ -372,7 +404,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         let _ = fs::remove_file(folder.join("went-on.json"));
         let failed = fixture("a_calcifer_starts_after_the_power_loss", &folder);
         let [answered, painted, saved, ended] = [watched.answered, watched.painted, watched.saved, watched.ended].map(|at| at > 0 && moment >= at);
-        let at = format!("flush {moment}, logs cut at {cut:?} (answered: {answered}, computed: {painted}, said to be saved: {saved}, over: {ended})");
+        let at = format!("flush {moment}, logs cut at {cut:?}, its file gone: {gone} (answered: {answered}, computed: {painted}, said to be saved: {saved}, over: {ended})");
         let Ok(said) = fs::read(folder.join("went-on.json")) else {
             wrong.push(format!("{at}: {failed}"));
             continue;
@@ -394,6 +426,27 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         println!("{times} times: {how}");
     }
     assert!(wrong.is_empty(), "{} went wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The files that runs made, of the copy or of what goes on from it, which weren't flushed whole before `moment`.
+fn unsure(root: &Path, watched: &Watched, moment: usize) -> Vec<PathBuf> {
+    let made = MADE.iter().flat_map(|at| fs::read_dir(root.join(at)).into_iter().flatten()).map(|file| file.unwrap().path()).filter(|file| file.is_file());
+    made.filter(|file| !watched.whole.iter().any(|(whole, at)| *at <= moment && root.join(whole) == *file)).collect()
+}
+
+/// How many files the project says are saved, by all that was written up to `moment`.
+fn rows_that_say_saved(folder: &Path, moment: usize) -> usize {
+    let (copy, read) = (folder.join(KEPT).join(moment.to_string()).join(DATABASES[0]), folder.join("read.db"));
+    if !copy.exists() {
+        return 0;
+    }
+    for end in ["", "-wal", "-shm"] {
+        let _ = fs::remove_file(beside(&read, end));
+        let _ = fs::copy(beside(&copy, end), beside(&read, end));
+    }
+    let film = rusqlite::Connection::open(&read).unwrap();
+    let saved = film.query_row("SELECT COUNT(*) FROM outputs WHERE exported_rev IS NOT NULL", [], |row| row.get::<_, i64>(0));
+    saved.map_or(0, |saved| saved as usize)
 }
 
 /// Each database at each of its ends, with both others at their first or last: whatever one can have that another lacks.
