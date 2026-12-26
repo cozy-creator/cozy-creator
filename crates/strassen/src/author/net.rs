@@ -26,10 +26,10 @@ use crate::author::needs::SlotConfig;
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, DType,
-    ElementwiseOp, FfnAct, FrameNorm, GateMode, GraphBuilder, GraphError, Layout, Moe,
+    AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, CausalPadding, DType,
+    ElementwiseOp, FfnAct, FrameNorm, FramesBefore, GateMode, GraphBuilder, GraphError, Layout, Moe,
     MoeExpertWeights, NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse,
-    TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef, causal_conv3d_shape,
+    TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::PlanError;
 use crate::exec::ulysses::UlyssesRankConfig;
@@ -2079,26 +2079,32 @@ impl<'p> Net<'p> {
     }
 
     /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
-    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `front` zero frames ahead,
-    /// `edges` mirrored pixels to the left, right, top and bottom, and the sum with `residual` after it.
-    #[allow(clippy::too_many_arguments)]
+    /// surrounds it in a residual block: GroupNorm over each frame, SiLU and padding before it, and a sum after it. The
+    /// second value is there if [`CausalConv3d::keep`] asks for frames.
     pub fn causal_conv3d(
         &self,
         name: &str,
         x: Value<'p>,
         out_channels: usize,
         kernel: [usize; 3],
-        stride: [usize; 3],
-        front: usize,
-        edges: [usize; 4],
-        pre_norm: Option<PreNorm<'_>>,
-        residual: Option<Value<'p>>,
-    ) -> AuthorResult<Value<'p>> {
+        with: CausalConv3d<'p, '_>,
+    ) -> AuthorResult<(Value<'p>, Option<Value<'p>>)> {
+        let CausalConv3d { stride, edges, mirror, before, keep, pre_norm, residual } = with;
         let op_name = self.scoped_op_name(name);
         let refuse = |detail: String| AuthorError::InvalidShape { op: op_name.clone(), detail };
         let x_desc = self.desc(x)?;
-        let shape = causal_conv3d_shape(&x_desc.shape, out_channels, kernel, stride, front, edges)
-            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {front} frames ahead and {edges:?} around it", x_desc.shape)))?;
+        let (before, given) = match before {
+            Before::Zeros => (FramesBefore::Zeros, None),
+            Before::First => (FramesBefore::First, None),
+            Before::Given(frames) => (FramesBefore::Given, Some(frames)),
+            Before::Included => (FramesBefore::Included, None),
+        };
+        let padding = CausalPadding { before, edges, mirror };
+        let given_desc = given.map(|given| self.desc(given)).transpose()?;
+        let given_shape = given_desc.as_ref().filter(|given| given.dtype == x_desc.dtype).map(|given| given.shape.as_slice());
+        let (read, shape) = causal_conv3d_shapes(&x_desc.shape, given_shape, out_channels, kernel, stride, padding)
+            .filter(|(read, _)| keep <= read[1])
+            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {padding:?}, {given_desc:?} and keep {keep} frames", x_desc.shape)))?;
         let in_channels = x_desc.shape[4];
         let norm = pre_norm
             .map(|PreNorm { name, groups, eps }| {
@@ -2117,6 +2123,7 @@ impl<'p> Net<'p> {
         let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[out_channels, in_channels, kt, kh, kw]))?;
         let bias = self.resolve_bias(name, out_channels, BiasMode::Optional)?;
         let out_desc = TensorDesc::contiguous(shape, x_desc.dtype);
+        let kept_desc = TensorDesc::contiguous(vec![read[0], keep, read[2], read[3], read[4]], x_desc.dtype);
         if let Some(residual) = residual {
             let residual = self.desc(residual)?;
             if residual.shape != out_desc.shape || residual.dtype != out_desc.dtype {
@@ -2126,14 +2133,16 @@ impl<'p> Net<'p> {
         let prec = self.precision.unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
         let outs = self.sink.push_op(
             op_name.clone(),
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias },
-            std::iter::once(x).chain(residual).map(|value| value.id).collect(),
-            vec![(format!("{op_name}.out"), out_desc)],
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias },
+            std::iter::once(x).chain(given).chain(residual).map(|value| value.id).collect(),
+            std::iter::once((format!("{op_name}.out"), out_desc))
+                .chain((keep > 0).then(|| (format!("{op_name}.kept"), kept_desc)))
+                .collect(),
             prec,
             &[],
             &[],
         );
-        Ok(self.wrap_val(outs[0]))
+        Ok((self.wrap_val(outs[0]), outs.get(1).map(|&kept| self.wrap_val(kept))))
     }
 
     // ------------------------------------------------------------------------
@@ -6087,6 +6096,40 @@ pub enum BiasMode {
     None,
     Optional,
     Required,
+}
+
+/// What a [`Net::causal_conv3d`] sees ahead of its first frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Before<'p> {
+    #[default]
+    Zeros,
+    /// The first frame again.
+    First,
+    /// What the op kept of the piece before ([`CausalConv3d::keep`]).
+    Given(Value<'p>),
+    /// Nothing: the input begins with them.
+    Included,
+}
+
+/// What goes with a [`Net::causal_conv3d`]; by default nothing but zero frames ahead.
+#[derive(Debug, Clone, Copy)]
+pub struct CausalConv3d<'p, 'a> {
+    pub stride: [usize; 3],
+    /// Pixels to the left, right, top and bottom, zero or, with `mirror`, mirrored.
+    pub edges: [usize; 4],
+    pub mirror: bool,
+    pub before: Before<'p>,
+    /// How many of the last frames to hand out, normed and padded, for the next piece's [`Before::Given`].
+    pub keep: usize,
+    pub pre_norm: Option<PreNorm<'a>>,
+    /// Added to the result.
+    pub residual: Option<Value<'p>>,
+}
+
+impl Default for CausalConv3d<'_, '_> {
+    fn default() -> Self {
+        Self { stride: [1; 3], edges: [0; 4], mirror: false, before: Before::Zeros, keep: 0, pre_norm: None, residual: None }
+    }
 }
 
 /// GroupNorm over each frame with `"{name}.weight"` and `"{name}.bias"`, then SiLU, ahead of a [`Net::causal_conv3d`].

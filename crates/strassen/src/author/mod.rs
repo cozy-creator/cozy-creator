@@ -82,7 +82,7 @@ pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, Index, MemoryWeightResolver, Net, PreNorm, State, Value,
+    AuthorError, AuthorResult, Before, BiasMode, CausalConv3d, Index, MemoryWeightResolver, Net, PreNorm, State, Value,
     WeightMeta, WeightResolver, WeightSlot,
 };
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};
