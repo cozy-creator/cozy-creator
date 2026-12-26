@@ -31,6 +31,12 @@ it("shows each message in its own conversation, and one whose answer is gone whe
   assert.deepEqual(shown([]), ["orphan", "first"])
 })
 
+it("lets a message that waits for its person hold up only those behind it", () => {
+  const moving = (...line) => chat.moving(line).map(({ take }) => take)
+  assert.deepEqual(moving(waits("a", "x"), waits("b", "a")), ["a", "b"])
+  assert.deepEqual(moving(waits("a", "x", { held: true }), waits("b", "a"), waits("c", "b"), waits("d", "y"), waits("e", "d")), ["d", "e"])
+})
+
 it("goes by what Calcifer has once it says so, and by this page's own until then", () => {
   const ui = { line: [waits("new", "a"), waits("told", "a"), waits("asked", "a")], back: ["gone", "taken"], sent: [{ take: "landed" }, { take: "going" }] }
   const view = box({ messages: [waits("told", "a"), waits("taken", "a")], prefixes: [{ id: "landed" }], takes: [{ id: "asked" }] }, ui)

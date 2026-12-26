@@ -67,6 +67,10 @@ impl Told {
         self.model.ids.get(&name_key(&row.name)).and_then(|id| self.drafts.get(id)).copied()
     }
 
+    fn messages_of(&self, row: &Row) -> Option<&Vec<MessageNow>> {
+        self.model.ids.get(&name_key(&row.name)).and_then(|id| self.going.messages.get(id))
+    }
+
     /// What of `row` hasn't been looked at, as this was told.
     fn unseen_of(&self, row: &Row) -> Vec<u32> {
         unseen_in(row, self.model.ids.get(&name_key(&row.name)).and_then(|id| self.unseen.get(id)))
@@ -516,7 +520,7 @@ fn changed(was: &Told, now: &Told) -> (Vec<String>, Vec<String>) {
     let before: HashMap<&str, &Row> = was.model.rows.iter().map(|row| (row.name.as_str(), row)).collect();
     let after: std::collections::HashSet<&str> = now.model.rows.iter().map(|row| row.name.as_str()).collect();
     let moved = |row: &&Row| before.get(row.name.as_str()).is_none_or(|old| old != row) || !was.going.same(&now.going, &row.name)
-        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row));
+        || before.get(row.name.as_str()).is_some_and(|old| was.unseen_of(old) != now.unseen_of(row) || was.drafts_of(old) != now.drafts_of(row) || was.messages_of(old) != now.messages_of(row));
     let assets = now.model.rows.iter().filter(moved).map(|row| row.name.clone()).collect();
     let gone = was.model.rows.iter().filter(|row| !after.contains(row.name.as_str())).map(|row| row.name.clone()).collect();
     (assets, gone)

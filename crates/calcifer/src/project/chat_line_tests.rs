@@ -27,6 +27,12 @@ impl Chat {
         self.http.patch(format!("{}/assets/chat/messages/{take}", self.at)).json(&sent).send().await.unwrap().status().as_u16()
     }
 
+    /// The boxes that a page hears changed since this was last asked.
+    async fn told(&self) -> Vec<String> {
+        let ::api::calcifer::StreamEvent::ProjectChanged { assets, .. } = super::model::told(&self.api, self.project.id.clone(), &self.project.folder.dir, true).await else { unreachable!() };
+        assets.unwrap_or_default()
+    }
+
     fn lets(&self, hold: bool) {
         *self.model.holds.lock().unwrap() = hold;
     }
@@ -54,9 +60,12 @@ fn messages_in_line_are_asked_one_after_another() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         let first = chat.begins("My boat is called FACT-marigold.").await;
+        chat.told().await;
+        assert!(chat.told().await.is_empty());
         let second = chat.lines("It is moored at FACT-berth-14.", Some(&first)).await;
         let third = chat.lines("RECALL", Some(&second)).await;
         assert_eq!(texts(&chat.line().await), [("It is moored at FACT-berth-14.", false), ("RECALL", false)]);
+        assert_eq!(chat.told().await, ["chat"]);
         // The same request again adds nothing.
         chat.post("assets/chat/messages", json!({"take": third, "text": "RECALL", "after": second, "on": ["rental"]})).await;
         assert_eq!(chat.line().await.len(), 2);
@@ -77,14 +86,13 @@ fn ids(row: &Asset) -> Vec<(String, Option<String>)> {
     row.prefixes.iter().map(|version| (version.id.clone(), version.after.clone())).collect()
 }
 
-/// Stop ends the answer under way and nothing else: what waits stays until its person sends it, then the ones behind it go by themselves. One
-/// taken back leaves the others in line.
+/// Stop ends the answer under way and nothing else: what waits stays until its person sends it, which puts it after what's in line by then,
+/// and the ones behind it go by themselves. One taken back leaves the others in line.
 #[test]
 fn what_waits_for_a_stopped_answer_waits_for_its_person() {
     deep(async {
         let chat = Chat::new(SMALL, 8_192).await;
         chat.asks("My boat is called FACT-marigold.").await;
-        let first = chat.id_of(1);
         let stopped = chat.begins("Go on.").await;
         let one = chat.lines("one", Some(&stopped)).await;
         let two = chat.lines("two", Some(&one)).await;
@@ -96,10 +104,15 @@ fn what_waits_for_a_stopped_answer_waits_for_its_person() {
         assert_eq!((texts(&line), line[1].after.as_deref()), (vec![("one", true), ("three FACT-berth-14", false)], Some(&*one)));
         assert_eq!(chat.newest("chat"), 1);
 
+        let since = chat.begins("Something else.").await;
+        let four = chat.lines("four", Some(&since)).await;
+        // It can't wait for what waits for it.
+        assert_eq!(chat.says_send(&one, Some(&three)).await, 409);
+        assert_eq!(chat.says_send(&one, Some(&four)).await, 200);
+        assert_eq!(texts(&chat.line().await), [("four", false), ("one", false), ("three FACT-berth-14", false)]);
         chat.lets(false);
-        assert_eq!(chat.says_send(&one, Some(&first)).await, 200);
-        chat.till("both", |chat| chat.newest("chat") >= 3 && chat.idle()).await;
-        assert_eq!(chat.questions().await, ["My boat is called FACT-marigold.", "one", "three FACT-berth-14"]);
+        chat.till("all of them", |chat| chat.newest("chat") >= 5 && chat.idle()).await;
+        assert_eq!(chat.questions().await, ["My boat is called FACT-marigold.", "HOLD Something else.", "four", "one", "three FACT-berth-14"]);
         assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(three.clone(), Some(one)));
         // Sent already, it can't be changed or taken back any more.
         assert_eq!(chat.says_send(&three, None).await, 409);

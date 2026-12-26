@@ -150,6 +150,15 @@ export function lineOf(view: NodeRecord, turns: Turn[], said: Turn[]): MessageNo
   })
 }
 
+/** Those of `line` that are asked by themselves: none that waits for its person, nor one behind it. */
+export function moving(line: MessageNow[]): MessageNow[] {
+  const stuck = new Set<string>()
+  return line.filter(({ take, after, held }) => {
+    if (held || (after && stuck.has(after))) stuck.add(take)
+    return !stuck.has(take)
+  })
+}
+
 /** The turns up to `end`, the first first. `cut`: what came before them was deleted. */
 export function branch(turns: Turn[], end: string | undefined): { turns: Turn[]; cut: boolean } {
   const byId = new Map(turns.map((turn) => [turn.id, turn]))

@@ -115,6 +115,23 @@ fn hold(messages: &mut [Message], which: impl Fn(&Message) -> bool) {
     }
 }
 
+/// Message `key`, there or not, and all that wait for it.
+fn waiting_for(messages: &[Message], key: &str) -> BTreeSet<String> {
+    let mut line = BTreeSet::from([key.to_owned()]);
+    while let Some(message) = messages.iter().find(|message| !line.contains(&message.key) && message.after.as_ref().is_some_and(|after| line.contains(after))) {
+        line.insert(message.key.clone());
+    }
+    line
+}
+
+/// `after` can be what message `key` goes on from: it waits for no message that waits for it.
+fn follows(messages: &[Message], key: &str, after: Option<&String>) -> Result<(), Error> {
+    match after.is_some_and(|after| waiting_for(messages, key).contains(after)) {
+        true => Err(Error::new(Kind::Conflict, "message_order", "A message can't go after one that waits for it.")),
+        false => Ok(()),
+    }
+}
+
 /// How the turn before a message stands.
 enum Before {
     Going,
@@ -372,6 +389,7 @@ pub(super) async fn add(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
             takes_held(&lock).contains(message.key.as_str()) || lock.walk.messages.iter().any(|held| held.key == message.key)
         };
         if !there {
+            follows(&project.folder.walk_now()?.walk.messages, &message.key, message.after.as_ref())?;
             project.folder.update_walk(|walk| walk.walk.messages.push(message.clone()))?;
         }
         let now = answers(&project, &message.of)?;
@@ -400,7 +418,15 @@ pub(super) async fn change(State(api): State<Arc<Api>>, Path((id, _, take)): Pat
     let project = api.projects.get(&api, &id)?;
     let now = project.folder.act(|| {
         let mut of = None;
+        if let Some((after, _)) = &send {
+            follows(&project.folder.walk_now()?.walk.messages, &take, after.as_ref())?;
+        }
         project.folder.update_walk(|walk| {
+            // Sent, it goes after what's in line by now, and what waits for it with it.
+            if send.is_some() {
+                let line = waiting_for(&walk.walk.messages, &take);
+                walk.walk.messages.sort_by_key(|message| line.contains(&message.key));
+            }
             let Some(message) = walk.walk.messages.iter_mut().find(|message| message.key == take) else { return };
             if let Some(text) = text.filter(|text| empty(text, &message.returned).is_ok()) {
                 (message.text, message.failure) = (text, None);

@@ -10,7 +10,7 @@ import { Icon } from "../ui/Icon"
 import { Markdown } from "../ui/Markdown"
 import { useSignal } from "../ui/signal"
 import { AssetEdit } from "./AssetEdit"
-import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
+import { answered, beside, branch, type ChatUi, endOf, heardOf, lineOf, moving, newestFrom, type Turn, turnsOf, wentOn } from "./chat"
 import { Asks, canWork, Did, LetsWork } from "./ChatWork"
 import { useCanvasStore } from "./context"
 import { Thumb, useWords, useWriting } from "./Media"
@@ -287,8 +287,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   const saying = view.ui.saying
   const busy = Boolean(live || (work ? !work.asks || saying === work.answer || !typed.trim() : saying))
   // What's said now goes on once all that is done: an answer, what it calls for, a yes on its way, and what's in line already.
-  const inLine = line.filter((message) => !message.held).at(-1)
-  const behind = inLine?.take ?? live?.id ?? (work && !work.asks ? work.answer : undefined) ?? saying
+  const inLine = moving(line)
+  const behind = inLine.at(-1)?.take ?? live?.id ?? (work && !work.asks ? work.answer : undefined) ?? saying
   const ready = Boolean(typed.trim()) && !(editing?.turn && busy)
   const stops = busy && !(live && written)
 
@@ -467,12 +467,12 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
         })}
         {line.length > 0 && (
           <ul className="chat-line" aria-label="Messages in line">
-            {line.map((message, at) => (
+            {line.map((message) => (
               <Waits
                 key={message.take}
                 name={name}
                 message={message}
-                first={at === 0}
+                first={message === inLine[0]}
                 onSend={() => {
                   doing.current++
                   atEnd.current = true
