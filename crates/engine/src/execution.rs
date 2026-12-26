@@ -6952,6 +6952,15 @@ pub(crate) mod tests {
         engine.observe_waits(&second, Some(downloads(&["h3"]))).unwrap();
         let now = engine.get(&second).unwrap();
         assert!(now.progress.as_deref().is_some_and(|said| said.contains("waiting for h3 to download")) && now.revision > before, "{:?}", now.progress);
+
+        // Bound while its models still come, it goes on saying so.
+        let preparing = engine.accept_child("actor", "call-3", "sha256:call", Invocation::default(), &root, Some(crate::journal::PREPARING)).unwrap().0.id;
+        engine.observe_waits(&preparing, Some(downloads(&["h3"]))).unwrap();
+        let before = engine.get(&preparing).unwrap();
+        assert!(before.progress.as_deref().is_some_and(|said| said.contains("waiting for h3 to download")), "{:?}", before.progress);
+        engine.bind_prepared(&preparing, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
+        let bound = engine.get(&preparing).unwrap();
+        assert!(bound.progress == before.progress && bound.revision > before.revision, "{:?}", bound.progress);
     }
 
     /// cr-648: what a run says as its record changes, and what it says once its attempt's thread has ended, has a number past all before.
