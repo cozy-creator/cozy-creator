@@ -600,7 +600,7 @@ impl H3ImageKvPolicy {
 
 /// Verify that the conditioning reference span `U = [p_len..p_len + u_len)` is cleanly aligned
 /// to segment boundaries and uses strictly step-invariant AdaLN timesteps across
-/// `start_step..num_steps` (matching `runner.rs:1428-1444`). Text tokens `P = [0..p_len)` use
+/// `start_step..num_steps`. Text tokens `P = [0..p_len)` use
 /// step-varying `AdaLN(ts[s_idx])` and are NEVER cached.
 fn h3_cond_span_is_step_invariant(
     segments: &[H3PackedSegment],
@@ -755,7 +755,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     let cfg = params.dit_cfg;
     let (h_dim, patch_dim) = (cfg.hidden_size as usize, cfg.video_patch_dim() as usize);
     let num_steps = params.step_slot_timesteps.len();
-    // Keep step-varying text `P = [0..p_len)` LIVE on every step (matching `runner.rs:1430-1444`);
+    // Keep step-varying text `P = [0..p_len)` LIVE on every step;
     // cache ONLY strictly step-invariant conditioning reference tokens `U = [p_len..u_end)`!
     let p_len = params.text_len;
     let u_len = params.cond_len;
@@ -854,7 +854,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
     // If memory runs out mid-step after placement, drop the cache cleanly and finish with whole
-    // steps (retrying a failed reuse step as a whole step, matching `runner.rs` `cr-595`).
+    // steps (retrying a failed reuse step as a whole step, `cr-595`).
     let give_up = |cache: &mut KvCache<'r>, s_idx: usize, err: AuthorError| {
         if !err.is_oom() {
             return Err(err);
@@ -943,7 +943,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             },
             total_steps: num_steps,
             global_seq_len: params.total_tokens,
-            // Always keep `protected_prefix = p_len` (matching `runner.rs:2011`) so Sol sink
+            // Always keep `protected_prefix = p_len` so Sol sink
             // protection stays exact across both Capture and Reuse when sparse attention is on.
             protected_prefix: p_len,
             attn_policy: params.attn_policy.clone(),

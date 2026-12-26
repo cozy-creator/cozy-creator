@@ -1,8 +1,8 @@
 //! Request-branded 3-tier KV cache authoring handle (`strassen::KvCache`, `cr-577`).
 //!
 //! Serves both:
-//! - **Diffusion / video DiT clean-condition KV caching** (`minimax-h3`, future Wan / LTX /
-//!   Flux-Kontext): step 0 writes `(K_cond, V_cond)` per layer; steps 1..N overlap
+//! - **Diffusion clean-condition KV caching** (`qwen-image-2`, whose references never attend to
+//!   the picture): step 0 writes `(K_cond, V_cond)` per layer; steps 1..N overlap
 //!   `prefetch_layer(l + 1)` with `read_layer(l)` + `ops.sdpa_with_kv_prefix(...)`.
 //! - **Autoregressive LLMs / VLMs** (`qwen-lm`, `strassen-model`): prefill & decode write/append
 //!   layered `(K, V)` with Tier 0 `DeviceDirect` zero-copy residency when VRAM fits and seamless
