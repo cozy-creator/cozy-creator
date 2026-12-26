@@ -87,8 +87,8 @@ mod tests {
 
         let segment = |n: u32| Segment { happens: format!("Step {n}"), ends: format!("She stands at {n}") };
         let same = Same { look: "Anime".into(), people: vec!["<Amy>".into(), "a dog: white, brown ears".into()], sound: "Rain".into(), ..Default::default() };
-        assert!(!goes.divided(Divided { same: same.clone(), segments: vec![segment(1)] }));
-        assert!(goes.divided(Divided { same, segments: (1..=5).map(segment).collect() }));
+        assert!(!goes.divided(Divided { same: same.clone(), segments: vec![segment(1)], ..Default::default() }));
+        assert!(goes.divided(Divided { same, segments: (1..=5).map(segment).collect(), ..Default::default() }));
 
         let mut start = 0;
         for (n, end) in [294, 583, 872, 1161, 1450].into_iter().enumerate() {

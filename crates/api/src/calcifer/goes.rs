@@ -38,6 +38,9 @@ pub struct Segment {
 pub struct Divided {
     pub same: Same,
     pub segments: Vec<Segment>,
+    /// What a person should know of these words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What a take made in several goes keeps of them, so that one can be made again from the end of the one before.
