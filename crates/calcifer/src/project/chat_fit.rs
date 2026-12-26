@@ -417,18 +417,29 @@ impl Walk {
         let behind = self.host.speculative(&run.id);
         let ends = self.host.ended(&run.id);
         tokio::pin!(ends);
+        // Whether run `id` is in line on the same machine, which then says what for. One that can go beside this one isn't.
+        let in_the_way_of = |id: &RunId| {
+            let line = |run: &Run| run.machine_state.is_some() && crate::queued(run) && run.waiting.is_some();
+            let other = self.host.any(id).filter(line);
+            other.is_some_and(|other| self.host.any(&run.id).is_some_and(|run| run.machine == other.machine)) && !self.host.speculative(id)
+        };
         let mut moved = true;
         let other = loop {
-            // A run its machine took can still be in line there.
-            if moved && behind && awaited() && self.host.numbered(run.number).is_some_and(|run| api.calcifer.waits_to_run(&run)) {
+            // Its machine takes it at once, however long it's in line there.
+            if moved && behind && awaited() && self.host.numbered(run.number).is_some_and(|run| crate::queued(&run)) {
                 break None;
             }
             moved = tokio::select! {
                 ended = &mut ends => return ended.map(Some),
                 _ = changed.changed() => true,
                 event = heard.recv() => match event {
-                    Ok((id, event)) if id == run.id => matches!(event, Event::Queued { .. } | Event::Waiting { .. }),
-                    Ok((id, Event::Waiting { gpus: Some(_), .. })) if !awaited() && self.host.any(&id).is_some_and(|other| other.machine == run.machine) => break Some(id),
+                    // What it waits for is said before its state is kept.
+                    Ok((id, Event::Queued { .. } | Event::InProgress { .. } | Event::Waiting { .. })) => {
+                        if id != run.id && !awaited() && in_the_way_of(&id) {
+                            break Some(id);
+                        }
+                        id == run.id
+                    }
                     Ok(_) => false,
                     Err(_) => true,
                 },
