@@ -17,5 +17,5 @@ export COZY_UI_URL=$("$COZY_BIN" open --port 18818 --json | tail -1 | python3 -c
 busy=(); for _ in $(seq 1 "${4:-0}"); do (while :; do :; done) & busy+=($!); done
 said=$RUNNER_TEMP/keep/said.txt; r=0; pnpm --dir web/journeys exec playwright test --grep "$2" --repeat-each="$3" --trace off --reporter=line > "$said" 2>&1 || r=$?
 [ ${#busy[@]} = 0 ] || kill "${busy[@]}"
-grep -aoE "Error: .*|Locator: .*|> *[0-9]+ \|.*" "$said" | sort | uniq -c | sort -rn | head -12
-echo "RESULT $sha '$2', $3 times, load ${4:-0}: $(grep -aoE '[0-9]+ passed' "$said" | tail -1), $(grep -aoE '[0-9]+ failed' "$said" | tail -1 || echo 0 failed)"; [ "$r" = 0 ] || tail -30 "$said"; exit "$r"
+{ grep -aoE "Error: .*|Locator: .*|> *[0-9]+ \|.*" "$said" || true; } | sort | uniq -c | sort -rn | head -12
+echo "RESULT $sha '$2', $3 times, load ${4:-0}: $(grep -aoE "[0-9]+ passed" "$said" | tail -1 || true), $(grep -aoE "[0-9]+ failed" "$said" | tail -1 || true)"; [ "$r" = 0 ] || tail -30 "$said"; exit "$r"
