@@ -37,6 +37,14 @@ def logged(run):
                 if stamp and "outcome_received" in l: out["calcifer"] = when(stamp.group()); out["machine"] = float(at.group(1)) if at else None
                 if stamp and "outcome_recorded" in l: out["kept"] = when(stamp.group())
     return out
+MARKS = Path("/tmp/chat-time.log")
+def marks(frm, to):
+    if not MARKS.exists(): return []
+    out = []
+    for line in MARKS.read_text().splitlines():
+        at, _, what = line.partition(" ")
+        if frm <= float(at) <= to: out.append((float(at), what))
+    return out
 class Chat:
     def __init__(s, pw, p):
         s.p = p; s.b = pw.chromium.launch(**CHROME); s.page = s.b.new_page(viewport=dict(width=1400, height=1000)); s.bad = []; s.page.on("console", lambda m: m.type == "error" and s.bad.append(m.text[:300])); s.page.add_init_script(WATCH)
@@ -65,7 +73,8 @@ class Chat:
         last = max([at for at, _ in words] or [0]) or None; since = lambda at: None if at is None or last is None else round(at - last)
         out = dict(kind=kind, project=s.p.dir.name, first=since(None) if not words else round(words[0][0] - sent), words=len(words), last_seen=since(grew[-1] if grew else None), machine=since(log.get("machine")), calcifer=since(log.get("calcifer")), kept=since(log.get("kept")), told_end=since(ends[-1] if ends else None), version=since(version), button=since(back), tokens=(row.get("result") or {}).get("context"), timing=(row.get("result") or {}).get("timing"), execution_ms=row.get("execution_ms"))
         if len(ROWS) < 1: say("the run's record", json.dumps(row)[:2500]); say("the end as told", full[:1200])
-        ROWS.append(out); say("ROW", json.dumps(out)); return out
+        steps = [(what, since(at)) for at, what in marks(sent, (back or time.time() * 1000) + 500)]; out["steps"] = steps; (SHOTS/f"{s.p.dir.name}-{kind}-{len(ROWS)}-run.json".replace(" ", "_")).write_text(json.dumps(row)); out["settled"] = since(row.get("settled_at_ms")); out["started"] = since(row.get("started_at_ms"))
+        ROWS.append(out); say("ROW", json.dumps({k: v for k, v in out.items() if k != "steps"})); print("     steps:", steps, flush=True); return out
 def made(p):
     fields = "\n    thinking: true" if os.environ.get("CHAT_THINKING", "1") == "1" else ""
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=f'chat:\n  kind: text\n  {TOOL}:\n    prompt: ""{fields}\n', text=True, capture_output=True); check(f"{p.dir.name}: its chat box", o.returncode == 0, o)
@@ -93,7 +102,7 @@ def go(pw, p):
 ALL = [project(plain) for plain in (True, False)]
 with sync_playwright() as pw:
     for p in ALL: go(pw, p)
-(SHOTS/"rows.json").write_text(json.dumps(ROWS, indent=1)); parts = ("last_seen", "machine", "calcifer", "kept", "told_end", "version", "button")
+(SHOTS/"rows.json").write_text(json.dumps(ROWS, indent=1)); parts = ("last_seen", "settled", "told_end", "version", "button")
 print("ms since the last word came to the page\n" + " ".join(f"{k:>10}" for k in ("project", "first", *parts)), " kind")
 for r in ROWS: print(" ".join(f"{str(r[k] if r[k] is not None else '-'):>10}" for k in ("project", "first", *parts)), "", r["kind"])
 say("done", len(FAILS), FAILS); sys.exit(bool(FAILS))
