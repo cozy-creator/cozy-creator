@@ -58,7 +58,7 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
 
 ## Settings
 - `duration_s`: the length the user asks for, in seconds ("8 seconds", "a 10s clip", "a quarter of a minute"). Otherwise `null`. Never choose a length by yourself.
-- `hear_source_audio` and `generate_audio`: only from what the user says about sound, both from the same words. Otherwise both `null`.
+- `hear_source_audio` and `generate_audio`: only from what the user says about sound. Set both of them, from the same words, or neither.
   - No sound ("silent", "no audio", "muted"): both `false`. `overall_soundscape` and `non_diegetic_music` are then `N/A`.
   - The source's sound stays ("keep the original audio", "to this song"): hear `true`, generate `false`.
   - New sound that follows the source's ("adapt the soundtrack", "re-sync it"): both `true`.
