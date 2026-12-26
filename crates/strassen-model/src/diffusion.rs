@@ -1034,6 +1034,33 @@ pub async fn prepare_flow_outpaint_from_host<'r>(
     Ok((sampler, Some((z0, noise_f32.clone(), kw))))
 }
 
+/// Trial (cr-629): the inside starts and stays with only `noise` of its noise while it's locked, so that the model sees the source from
+/// the first step.
+pub async fn seen_from_the_start<'r>(
+    req: &mut strassen::prelude::Request<'r>, (z0, eps, kw): FlowOutpaintDevice<'r>, noise: f32,
+) -> strassen::prelude::Result<FlowOutpaintDevice<'r>> {
+    let eps = req
+        .compute(&(&z0, &eps, &kw), |ops, (z, e, k)| {
+            let shape = ops.shape(e)?;
+            let part = ops.scale(ops.expand(k, &shape)?, 1.0 - noise)?;
+            ops.add(e, ops.mul(part, ops.add(z, ops.scale(e, -1.0)?)?)?)
+        })
+        .await?;
+    Ok((z0, eps, kw))
+}
+
+/// The trial's way, from the seed's millions: how much noise the inside keeps, and whether the text encoder sees the whole canvas.
+pub fn trial(seed: u64) -> (f32, bool) {
+    match seed / 1_000_000 {
+        1 => (0.8, false),
+        2 => (0.6, false),
+        3 => (0.4, false),
+        4 => (1.0, true),
+        5 => (0.6, true),
+        _ => (1.0, false),
+    }
+}
+
 /// Apply [`blend_flow_outpaint_velocity`] inside a `Request::sample` closure when `blend` is `Some`.
 pub fn apply_flow_outpaint_velocity<'g>(
     ops: &strassen::prelude::Ops<'g>, v: strassen::prelude::Value<'g>,

@@ -407,7 +407,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend), &ref_decoded) {
+        for &(w, h, ref rgb) in pictures_to_look_at(source.as_ref().filter(|_| can_latent_blend && !strassen_model::diffusion::trial(norm.seed).1), &ref_decoded) {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
@@ -484,7 +484,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 "minimax-h3-image spatial reference token compression complete"
             );
         }
-        let (cond_rows_f32, target_rows_f32, ref_row_count, ref_compressed_coords) = (
+        let (cond_rows_f32, mut target_rows_f32, ref_row_count, ref_compressed_coords) = (
             packed_latents.cond_rows,
             packed_latents.target_rows,
             packed_latents.cond_row_count,
@@ -505,6 +505,11 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             )
             .map_err(|e| invalid_op("patchify_h3_z0", e))?;
             let keep_w = build_latent_keep_weights_f32(target_lat_h / 2, target_lat_w / 2, (ox, oy, ow, oh), 1);
+            let (noise, _) = strassen_model::diffusion::trial(norm.seed);
+            let dim = z0_rows.len() / keep_w.len();
+            for (i, x) in target_rows_f32.iter_mut().enumerate() {
+                *x += (1.0 - noise) * keep_w[i / dim] * (z0_rows[i] - *x);
+            }
             Some((z0_rows, keep_w))
         } else {
             None

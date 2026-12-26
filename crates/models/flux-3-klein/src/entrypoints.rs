@@ -1561,6 +1561,14 @@ async fn run_klein_entrypoint<'r>(
             (sampler, None)
         };
 
+        let (noise, _) = strassen_model::diffusion::trial(layout.seed);
+        let (init_f32, latent_blend) = match latent_blend {
+            Some(blend) if noise < 1.0 => {
+                let blend = strassen_model::diffusion::seen_from_the_start(req, blend, noise).await?;
+                (blend.1.clone(), Some(blend))
+            }
+            blend => (init_f32, blend),
+        };
         (
             0usize,
             init_f32,
