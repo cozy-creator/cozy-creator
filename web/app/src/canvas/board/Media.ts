@@ -8,7 +8,7 @@ export type MediaSource =
   | { kind: "thumb"; sha256: string; width?: number }
   | { kind: "file"; sha256: string; path: string }
   | { kind: "output"; run: number | string; output: string; index: number; rev?: number }
-  | { kind: "local"; url: string }
+  | { kind: "local"; url: string; file?: Blob }
 /** `width`: the texture width wanted (a power of two, at least 256; thumbnails support up to 2048 via `?w=`). */
 export interface MediaRequest { source: MediaSource; width: number }
 export interface MediaHandle { readonly texture?: Texture; readonly failed: boolean; readonly aspect?: number; release(): void }
@@ -369,8 +369,8 @@ export class Media {
     const live = () => !this.stopped && this.visible && !loading.signal.aborted && this.entries.get(entry.key) === entry && entry.pins > 0
     let bitmap: ImageBitmap | undefined
     try {
-      if (source.kind === "local") {
-        // An importer's blob URL is an image resource (connect-src excludes blob:); the importer owns it, and it's never revoked here.
+      if (source.kind === "local" && !source.file) {
+        // A dropped video's still, or a crop: an address the page's files own, never let go here.
         const image = new Image()
         image.src = source.url
         try {
@@ -380,22 +380,20 @@ export class Media {
           bitmap = await createImageBitmap(image, this.fit(image.naturalWidth, image.naturalHeight, width))
         } finally { image.removeAttribute("src") }
       } else {
-        const response = await this.o.client.transport.fetch(this.path(source), { signal: loading.signal, priority: "low" })
-        if (response.status === 202 && asked) {
+        // A dropped picture is decoded from its file, beside the page: from an element, the page would stand still for it.
+        const blob = source.kind === "local" ? source.file! : await this.fetched(source, { signal: loading.signal, priority: "low" })
+        if (!live()) return
+        if (!blob) {
           // Calcifer is still making it: waited for, not a failure.
-          await response.body?.cancel()
-          if (!live()) return
+          if (!asked) throw new Error("unavailable")
           entry.waiting = true
           asked.pending()
           return
         }
-        if (!response.ok || response.status === 202) { await response.body?.cancel(); throw new Error("unavailable") }
-        const blob = await response.blob()
-        if (!live()) return
         // Camera JPEGs can be rotated by EXIF on decode, so only JPEGs skip header sizing;
         // generated WebP/PNG/GIF files decode in a single resized `createImageBitmap` pass.
         let size: { width: number; height: number } | null = null
-        if (source.kind === "file") {
+        if (source.kind === "file" || source.kind === "local") {
           const head = new Uint8Array(await blob.slice(0, 64).arrayBuffer())
           if (!(head[0] === 0xff && head[1] === 0xd8)) size = naturalSize(head)
         } else {
@@ -438,6 +436,15 @@ export class Media {
       this.pump()
       this.land()
     }
+  }
+
+  /** A picture's bytes, null while Calcifer is still making it. */
+  private async fetched(source: Exclude<MediaSource, { kind: "local" }>, init: RequestInit): Promise<Blob | null> {
+    const response = await this.o.client.transport.fetch(this.path(source), init)
+    if (response.ok && response.status !== 202) return response.blob()
+    await response.body?.cancel()
+    if (response.status === 202) return null
+    throw new Error("unavailable")
   }
 
   /** `createImageBitmap` options for a picture `width`×`height` drawn `wanted` wide: made narrower in its one decode, never wider. */

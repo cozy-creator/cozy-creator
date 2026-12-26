@@ -191,7 +191,7 @@ export class Preview {
       this.playback?.stop()
       this.playback = null
       this.loaded = path
-      const opened = await this.client.transport.play(this.client.file(this.projectId, path), video).catch(() => null)
+      const opened = await this.client.transport.play(path.startsWith("blob:") ? path : this.client.file(this.projectId, path), video).catch(() => null)
       if (!opened) return false
       if (this.loaded !== path || this.video !== video) {
         opened.stop()

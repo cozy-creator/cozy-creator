@@ -5,22 +5,21 @@ import {
   glimpseOf,
   isRenderAsked,
   isRenderCanceling,
-  placingOf,
   type CanvasStore,
   type GlimpseFrame,
   type NodeRecord,
 } from "../CanvasStore"
 import { compactAutoWords, shapeFallback } from "../cardViewModel"
-import type { CropRect } from "../cropMath"
 import type { Box } from "../graph"
 import { fieldsOf } from "../controls"
+import { onlyHere } from "../pageFiles"
 import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
-import { aspectOf, displayAspect, HEAD, hexOf, isPicture, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
+import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
 import { streamedWords } from "../streamed"
 import { clock, lineAt, mentionsIn } from "../text"
 
@@ -52,11 +51,9 @@ export interface SceneNode {
 export interface ScenePicture {
   sha256?: string
   path?: string
-  url?: string
   kind: string
   alpha?: boolean
   shape?: number
-  cut?: CropRect
   /** A landed image glimpse is read directly from the run's output endpoint. */
   glimpse?: GlimpseFrame
 }
@@ -126,11 +123,9 @@ function pictureOf(view: NodeRecord): ScenePicture | undefined {
     return take && { sha256: take.face, kind: "image" }
   }
   const shown = shownOf(view)
-  const own = view.ui.preview && (!view.ui.preview.sha256 || !shown || hexOf(shown.sha256) === view.ui.preview.sha256)
-  if (own && view.ui.preview) return { url: view.ui.preview.url, kind: placingOf(view)?.media ?? shown?.field ?? view.asset?.kind ?? "image", cut: shown?.cut?.rect }
   // A file kept on another computer has no thumbnail here: it says where it is instead (as the RC's canvas did; asking 404s).
-  if (shown && (!shown.absent || shown.cut) && ["image", "video", "audio"].includes(shown.field)) {
-    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined, cut: shown.cut?.rect }
+  if (shown && !shown.absent && ["image", "video", "audio"].includes(shown.field)) {
+    return { sha256: shown.sha256, path: shown.path, kind: shown.field, alpha: shown.alpha ?? undefined, shape: shown.display_aspect ?? undefined }
   }
   const glimpse = glimpseOf(view)
   // Once a single-image output lands locally (`item.url` truthy), `arriving` flips false before
@@ -177,8 +172,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const asset = view.asset
   const tools = store.tools.get()
   const shown = shownOf(view, Boolean(asset?.fields?.character))
-  const placing = placingOf(view)
-  const kind = view.entity?.kind ?? shown?.field ?? placing?.media ?? asset?.kind ?? "file"
+  const kind = view.entity?.kind ?? shown?.field ?? asset?.kind ?? "file"
   const values = valuesOf(view)
   const line = asset ? lineAt(values, fieldsOf(asset, tools)) : null
   let words = line?.words ?? "", at = line?.at
@@ -187,7 +181,9 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const tool = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const run = node.runContext?.run ?? view.run
   const arriving = Boolean(shown?.absent && run?.status === "completed" && run.output.some((item) => !item.stays && !item.checkpoint && !item.url))
-  const output = pictureOf(view)
+  // A file only this page has, and that it can't draw.
+  const coming = onlyHere(shown?.sha256) && !store.files.drawn(shown?.sha256)
+  const output = coming ? undefined : pictureOf(view)
   const onItsWay = asset?.standing === "making" || Boolean(view.ui.queued) || isRenderAsked(view)
   const references: ScenePicture[] = []
   let literalWords = false
@@ -206,7 +202,7 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const writing = asset?.tool && (onItsWay || arriving) ? streamedWords(run) : undefined
   if (writing) { words = writing; at = undefined }
   let progress: Presentation["progress"]
-  if (asset && !placing && (onItsWay || arriving) && asset.rendering == null) {
+  if (asset && (onItsWay || arriving) && asset.rendering == null) {
     const waits = asset.standing === "making" || !onItsWay ? null : store.waitsFor(name)
     const face = runFace({
       view, ...node.runContext, run,
@@ -232,8 +228,8 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const continued = pickup && store.mentionOf(pickup.take.replace(/^<|>$/g, ""), name)
   const from = continued && continued.name !== name ? `from ${continued.name}` : ""
   let note = ""
-  if (shown?.absent && !shown.cut && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
-  else if (placing && !output) note = ({ waiting: "Waiting", reading: "Reading the file", sending: "Uploading the file", adding: "Adding the file" })[placing.stage]
+  if (shown?.absent && !arriving && !output) note = shown.machine ? `Stored on ${shown.machine}` : "Stored on another computer"
+  else if (coming) note = "Uploading the file"
   else if (!output && asset?.fields?.character) {
     const count = characterOf(valueIn(view, "character"))?.raws.length
     note = count ? `${count} photo${count === 1 ? "" : "s"}` : "Drop photos here"
@@ -242,8 +238,8 @@ export function present(store: CanvasStore, node: SceneNode, now = Date.now()): 
   const struck = literalWords ? [] : mentionsIn(words).filter((mention) => asset?.missing?.includes(mention) || unused.includes(mention) || store.mentionOf(mention, name)?.gone)
   return {
     struck, literalWords,
-    title: placing ? store.shownName(name) : view.localName,
-    version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : !asset && isPicture(view) ? "v1" : undefined,
+    title: view.localName,
+    version: asset?.kind !== "text" && shown?.number !== undefined ? `v${shown.number}` : undefined,
     state: view.entity ? view.ui.linked === "failed" ? "failed" : view.ui.linked === "making" ? "running" : null : viewState(view),
     unseen: asset?.unseen?.length ?? 0, kind, picture: output, references, words, note,
     unused,

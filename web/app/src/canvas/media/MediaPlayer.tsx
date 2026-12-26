@@ -45,13 +45,15 @@ export interface PlayerProps {
   auto?: boolean
   from?: number
   onTime?(seconds: number): void
+  /** The page's own file can't be read any more. */
+  onLost?(): void
   controller?: VideoPlayback
 }
 
 /** Played on click, or at once with `auto`: a file Calcifer serves, by its API path, asked of it in pieces (cl-1220), or one straight from a machine. */
 /** `controller`: in Focus, the one transport and track drive it (cl-965), so it has no controls of its own, and a file opens at once to show
  *  its own frame at its own size, not the poster's small one stretched over it (cl-1080; Paul, 11-16). */
-export function Player({ field, path, machine, sound, seek, auto, from, onTime, controller }: PlayerProps) {
+export function Player({ field, path, machine, sound, seek, auto, from, onTime, onLost, controller }: PlayerProps) {
   const { client, stream } = useConnection()
   const [state, setState] = useState<"idle" | "waiting" | "playing" | "unplayable">("idle")
   const [why, setWhy] = useState("This browser can't play it")
@@ -252,6 +254,7 @@ export function Player({ field, path, machine, sound, seek, auto, from, onTime, 
         onEnded={field === "video" ? undefined : () => stopRef.current()}
         onError={() => {
           const el = element.current
+          if (path?.startsWith("blob:") && el?.getAttribute("src")) return onLost?.()
           // A browser without this file's audio codec can use a playable project-local copy.
           if (
             path !== undefined &&

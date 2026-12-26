@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef } from "react"
 import { useSignal } from "../../ui/signal"
 import { useCanvasStore } from "../context"
 import { Thumb } from "../Media"
+import { onlyHere } from "../pageFiles"
 import { isStill, type Layout, named, type Placed } from "./model"
 import type { Preview } from "./Preview"
 
@@ -10,27 +11,31 @@ const STRIP_FRAMES = [1, 2, 4, 8, 16, 32]
 
 /** Its frames side by side, each where it falls in the source: a trim only moves the window on them. */
 export function Strip({ place, scale }: { place: Placed; scale: number }) {
+  const { files } = useCanvasStore()
   const { clip } = place
   const sha256 = clip.sha256
   if (!sha256) return null
   const tile = PICTURE_HEIGHT * (clip.width && clip.height ? clip.width / clip.height : 16 / 9)
-  if (isStill(clip)) {
-    return (
-      <div className="tl-tiles">
-        {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
-          <div key={n} className="tl-tile" style={{ width: tile }}>
-            <Thumb sha256={sha256} cardWidth={128} />
-          </div>
-        ))}
-      </div>
-    )
-  }
+  // A video dropped here has the one picture until its frames are made.
+  const tiles = (isStill(clip) || files.drawn(sha256)) && (
+    <div className="tl-tiles">
+      {Array.from({ length: Math.min(32, Math.max(1, Math.ceil(place.w / tile))) }, (_, n) => (
+        <div key={n} className="tl-tile" style={{ width: tile }}>
+          <Thumb sha256={sha256} cardWidth={128} />
+        </div>
+      ))}
+    </div>
+  )
+  if (isStill(clip) || onlyHere(sha256)) return tiles
   const whole = (clip.holds ?? place.frames) * scale
   const strip = STRIP_FRAMES.find((frames) => frames >= Math.round(whole / tile)) ?? 32
   return (
-    <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
-      <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
-    </div>
+    <>
+      {tiles}
+      <div className="tl-frames" style={{ left: -place.in * scale, width: whole }}>
+        <Thumb sha256={sha256} cardWidth={128} strip={strip} exact />
+      </div>
+    </>
   )
 }
 

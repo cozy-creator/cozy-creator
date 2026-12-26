@@ -31,23 +31,27 @@ export async function hashFile(file: File, signal: AbortSignal, onDone: (done: n
   return `sha256:${digest.digest("hex")}`
 }
 
-let line: Promise<unknown> = Promise.resolve()
+const BIG_BYTES = 64 * 1024 * 1024
+const lines = { small: Promise.resolve() as Promise<unknown>, big: Promise.resolve() as Promise<unknown> }
 
-/** Bytes move one file at a time, on one connection: the page has few to spare. */
-export function inLine<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
-  const abortReason = () => signal?.reason ?? new DOMException("Aborted", "AbortError")
-  if (signal?.aborted) return Promise.reject(abortReason())
+/** Bytes move one file at a time, on one connection: the page has few to spare. A big file has a line of its own, so no picture waits behind one. */
+export function inLine<T>(size: number, work: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  const line = size > BIG_BYTES ? "big" : "small"
   const run = () => {
-    if (signal?.aborted) return Promise.reject(abortReason())
+    signal.throwIfAborted()
     return work()
   }
-  const turn = line.then(run, run)
-  line = turn.catch(() => {})
-  if (!signal) return turn
+  const turn = lines[line].then(run)
+  lines[line] = turn.catch(() => {})
+  return raceAbort(turn, signal)
+}
+
+export function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortReason())
+    const onAbort = () => reject(signal.reason)
+    if (signal.aborted) onAbort()
     signal.addEventListener("abort", onAbort, { once: true })
-    turn.then(
+    work.then(
       (value) => {
         signal.removeEventListener("abort", onAbort)
         resolve(value)
@@ -100,7 +104,7 @@ export type Moving = { stage: "reading" | "sending"; done: number }
 
 /**
  * Hashes a file as it reads it, and sends it: its `sha256:`, held by Calcifer for a day.
- * Acquires `outbox.owing()` when provided so auto-reload never drops an upload in flight (cl-1361).
+ * In `outbox` when provided, so auto-reload never drops an upload in flight (cl-1361).
  */
 export function moveBytes(
   client: Client,
@@ -111,8 +115,7 @@ export function moveBytes(
   projectId?: string,
   outbox?: Outbox,
 ): Promise<string> {
-  const owed = outbox?.owing()
-  return inLine(async () => {
+  const moved = inLine(file.size, async () => {
     onMoving({ stage: "reading", done: 0 })
     let shown = 0
     const digest = await hashFile(file, signal, (done) => {
@@ -123,5 +126,8 @@ export function moveBytes(
     onMoving({ stage: "sending", done: 0 })
     await sendFile(client, file, digest, signal, (done) => onMoving({ stage: "sending", done }), onAttempt, projectId)
     return digest
-  }, signal).finally(() => owed?.())
+  }, signal)
+  const ended = moved.then(() => {}, () => {})
+  outbox?.add({ until: () => ended, send: () => ended })
+  return moved
 }

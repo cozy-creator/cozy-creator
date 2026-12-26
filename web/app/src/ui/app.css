@@ -2060,6 +2060,14 @@ video.preview.on {
   inset: 0;
   overflow: hidden;
 }
+/* A cut picture not saved yet: only its part of the picture it's cut from. */
+.thumb-cut {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
 /* A version of words: its first ones, as its tile, clear of its trash can. */
 .take-words {
   position: absolute;

@@ -1,5 +1,4 @@
 import type { Asset, Tool, ToolField } from "../api/calcifer"
-import { placingOf } from "./CanvasStore"
 import { addOnsOf, type Carried, modelsOf, takenOff, wordOf } from "./checkpoints"
 import { CHARACTER_TOOL, fromFields, mainText, OWN, startingFields, TEXT_TOOL } from "./controls"
 import { isEditMention } from "./ranges"
@@ -352,7 +351,7 @@ export function wontGoOn(tool: Tool, asset: Asset, name: string): string | null 
 export const carryingTool = (tool: Tool): Carried => ({
   canvas: true,
   whyNot(name, view) {
-    if (!view?.asset || placingOf(view)) return `${toolName(tool)} can't go on ${name}`
+    if (!view?.asset) return `${toolName(tool)} can't go on ${name}`
     return wontGoOn(tool, view.asset, name)
   },
   put: (store, name) => store.putTool(name, tool),

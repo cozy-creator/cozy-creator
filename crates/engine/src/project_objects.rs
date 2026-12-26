@@ -19,25 +19,39 @@ use crate::journal::{ArtifactLeaseRow, HeldMemo};
 pub(crate) fn failed(error: rusqlite::Error) -> io::Error {
     use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
     match error.sqlite_error_code() {
-        Some(DatabaseBusy | DatabaseLocked) => io::Error::other(Held),
+        Some(DatabaseBusy | DatabaseLocked) => Held::Records.into(),
         _ => crate::journal::said_of("the project's records", &crate::journal::db_error(error)),
     }
 }
 
-/// Another program is writing to a project's records.
-#[derive(Debug)]
-struct Held;
+/// What of a project somebody else has open, which its runs wait for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Held {
+    /// Another program is writing to its records.
+    Records,
+    /// The store its files go to.
+    Objects,
+}
 impl std::fmt::Display for Held {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("This project's .vault-machine/objects.sqlite3 is open in another program. Close it there, and the project's runs go on.")
+        f.write_str(match self {
+            Held::Records => "This project's .vault-machine/objects.sqlite3 is open in another program. Close it there, and the project's runs go on.",
+            Held::Objects => "This project's .vault-machine/objects is still in use, by a run from before its folder was moved, or by another Cozy. The project's runs go on once that ends.",
+        })
     }
 }
 impl std::error::Error for Held {}
+impl From<Held> for io::Error {
+    fn from(held: Held) -> Self { io::Error::other(held) }
+}
+pub(crate) fn held_by(error: &io::Error) -> Option<Held> {
+    error.get_ref()?.downcast_ref().copied()
+}
 pub(crate) fn held_open(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<Held>())
+    held_by(error).is_some()
 }
 pub(crate) fn held_again(error: &io::Error) -> Option<io::Error> {
-    held_open(error).then(|| io::Error::new(error.kind(), Held))
+    held_by(error).map(|held| io::Error::new(error.kind(), held))
 }
 
 fn now_ms() -> i64 {
@@ -117,14 +131,6 @@ impl Records {
         }
         if let Some(Err(error)) = open.as_ref().map(sealed::let_go) {
             tracing::warn!("other programs still can't write to a project's records: {}", crate::private_io::kind(&failed(error)));
-        }
-    }
-
-    /// The project isn't in this folder any more: others may write here again, though this closes later. Not waited for: whoever is at
-    /// it may wait for a drive that never answers.
-    pub(crate) fn leave(&self) {
-        if let Some(Err(error)) = self.connection.try_lock().ok().and_then(|open| open.as_ref().map(sealed::let_go)) {
-            tracing::warn!("a moved project's records are still kept where it was: {}", crate::private_io::kind(&failed(error)));
         }
     }
 
@@ -208,7 +214,7 @@ fn with<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&Records, &mut Connect
     let records = crate::private_io::records(scope)?;
     crate::private_io::asking(crate::private_io::Asked::Records, scope, || {
         let mut open = records.connection.lock().unwrap_or_else(|e| e.into_inner());
-        let connection = open.as_mut().ok_or_else(|| io::Error::other("the project is closed"))?;
+        let connection = open.as_mut().ok_or_else(crate::private_io::denied)?;
         let before = connection.total_changes();
         let done = work(&records, connection)?;
         let wrote = connection.total_changes() != before;

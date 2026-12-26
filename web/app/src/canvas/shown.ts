@@ -2,13 +2,10 @@ import type { Asset, ErrorBody, MainFile, Tool, VersionPrefix } from "../api/cal
 import { characterOf } from "./character/model"
 import { COLLAPSED_BODY_HEIGHT } from "./attach"
 import { isAutoTool, namesItsPackage, toolName } from "./autoRoute"
-import type { CropRect } from "./cropMath"
 import type { Box } from "./graph"
 import {
   draftsOf,
-  landedOf,
   optimisticTakesOf,
-  placingOf,
   sentFieldsOf,
   suppressedTakesOf,
   watchTakeOf,
@@ -35,24 +32,12 @@ export function orbitOf(shown: { metadata?: Record<string, unknown> } | null | u
   return { degrees, direction: held.direction === "ccw" ? "ccw" : "cw", loops: held.loops !== false }
 }
 
-/** A crop on its way to being saved: what's inside `rect` of take `of`'s own file at `path`, drawn from the pixels the page has. The take
- *  that carries it says `absent`, as it has no file of its own yet. */
-export interface Cut {
-  readonly of: number
-  readonly path: string
-  readonly rect: CropRect
-}
-
-/** Where a whole picture sits in the place that its `rect` alone fills. */
-export const cutBox = ({ x, y, w, h }: CropRect) => ({ width: `${100 / w}%`, height: `${100 / h}%`, left: `${(-100 * x) / w}%`, top: `${(-100 * y) / h}%` })
-
 /** The file a card shows, and where it came from. */
 export interface Shown extends MainFile {
   /** The version it is, when it's one. */
   number?: number
   /** The run that made it, for a file only its machine has. */
   run?: number
-  cut?: Cut
 }
 
 /** Whether a version prefix records a failed run rather than a landed output. */
@@ -108,8 +93,7 @@ export function takeScope(node: NodeRecord, selectedOnly = false) {
  */
 export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   const asset = node.asset
-  const landed = landedOf(node)
-  if (!asset) return landed ? { output: landed.field, path: "", sha256: landed.sha256, field: landed.field } : null
+  if (!asset) return null
   const watch = selectedOnly ? undefined : watched(node)
   if (watch && watch.number === undefined) return null
   if (asset.fields?.character) {
@@ -139,7 +123,7 @@ export function shownOf(node: NodeRecord, selectedOnly = false): Shown | null {
   }
   const held = version(asset.version)
   if (held && !held.failure && held.main) return { ...held.main, number: held.number, run: held.run ?? undefined }
-  if (asset.sha256 && asset.path && asset.field) {
+  if (asset.sha256 && asset.path != null && asset.field) {
     const { path, sha256, field, width, height, display_aspect, duration_ms, alpha, absent, machine } = asset
     return {
       output: field,
@@ -182,7 +166,7 @@ export const UNTOOL = { glyph: 10, hit: 28, gap: 4, middle: SMALL * 0.68 }
 function hangOf(node: NodeRecord): number {
   if (makes(node)) return UNDER.gap + UNDER.line + UNDER.machine + UNDER.cancel
   if (node.asset?.tool) return UNDER.gap + Math.max(SMALL * 1.35, UNTOOL.middle + UNTOOL.hit / 2 / FAR)
-  const kind = node.asset?.kind ?? placingOf(node)?.media ?? landedOf(node)?.field
+  const kind = node.asset?.kind
   return kind && kind !== "text" ? UNDER.gap + SMALL * 1.35 : 0
 }
 
@@ -373,7 +357,7 @@ export function aspectOf(node: NodeRecord): number {
     displayAspect(shown) ??
     node.ui.aspect ??
     displayAspect(before) ??
-    ((shown?.field ?? node.asset?.kind ?? placingOf(node)?.media) === "audio" ? 3 : 16 / 9)
+    ((shown?.field ?? node.asset?.kind) === "audio" ? 3 : 16 / 9)
   )
 }
 
@@ -415,8 +399,5 @@ export function heightFor(node: NodeRecord, width: number): number {
   }
   return HEAD + Math.round(imageViewHeight(node, width) ?? width / aspectOf(node))
 }
-
-export const isPicture = (node: NodeRecord) =>
-  (node.asset?.kind ?? placingOf(node)?.media ?? landedOf(node)?.field) === "image"
 
 export const hexOf = (sha256: string) => sha256.replace(/^sha256:/, "").toLowerCase()

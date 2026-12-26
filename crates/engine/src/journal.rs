@@ -750,8 +750,10 @@ pub(crate) fn unwritten(error: &io::Error) -> bool {
 }
 /// What a run waits for whose write was refused with `error`, if the same write may work later.
 pub(crate) fn waits_for(error: &io::Error) -> Option<&'static str> {
-    if crate::project_objects::held_open(error) {
-        return Some("waiting for another program, which has this project's records open");
+    match crate::project_objects::held_by(error) {
+        Some(crate::project_objects::Held::Records) => return Some("waiting for another program, which has this project's records open"),
+        Some(crate::project_objects::Held::Objects) => return Some("waiting for what still has this project's files open"),
+        None => {}
     }
     error.get_ref()?.downcast_ref::<Unrecorded>()?.why
 }

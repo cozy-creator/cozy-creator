@@ -185,7 +185,7 @@ pub(crate) fn validate_scope_id(scope: &str) -> Result<(), &'static str> {
 }
 
 /// Whether `scope` is an encrypted project's; `scratch:` holds what belongs to none.
-fn is_project(scope: &str) -> bool {
+pub(crate) fn is_project(scope: &str) -> bool {
     scope.starts_with("project:")
 }
 
@@ -1350,7 +1350,7 @@ struct ScopeEntryState {
     requests: usize,
     /// Nobody has it open: it's locked once nothing goes on in it.
     unused: bool,
-    /// This machine took up the warm set it left here, and has it or a newer one since.
+    /// This machine took up the warm set it left here, and no lock has dropped it since.
     warm_set_taken: bool,
 }
 
@@ -1391,7 +1391,7 @@ impl Drop for ScopeUse {
     }
 }
 
-/// One Status stream of a key: while it has any, what it opened stays open.
+/// One Status stream of a key, or one connection it opened something over (`Openers`): while it has any, what it opened stays open.
 pub(crate) struct Connected {
     vault: Arc<SealedVaultManager>,
     actor: String,
@@ -1407,7 +1407,19 @@ impl Drop for Connected {
         };
         if last {
             self.vault.leave_projects(&self.actor);
+            // What was made ready for it goes too (`ahead::unfollowed`).
+            self.vault.unused.notify_one();
         }
+    }
+}
+
+/// The keys that opened something over one connection: each is connected for as long as it lasts.
+#[derive(Default)]
+pub(crate) struct Openers(Mutex<HashMap<String, Connected>>);
+
+impl Openers {
+    pub(crate) fn add(&self, vault: &Arc<SealedVaultManager>, actor: &str) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_insert_with(|| vault.count(actor));
     }
 }
 
@@ -1439,7 +1451,7 @@ pub(crate) struct SealedVaultManager {
     flush_wake: Arc<FlushWake>,
     register_global: bool,
     lock_hooks: OnceLock<VaultLockHooks>,
-    /// The Status streams of each key.
+    /// The Status streams of each key, and the connections it opened something over.
     streams: Mutex<HashMap<String, usize>>,
     /// Told when a scope may have nobody left who uses it.
     pub(crate) unused: Arc<tokio::sync::Notify>,
@@ -1650,6 +1662,14 @@ impl SealedVaultManager {
         };
         let locked = entry.state.lock().unwrap().unlocked.is_none();
         locked
+    }
+
+    /// The machine has `scope_id`'s warm set no more: its next opening takes it up again.
+    pub(crate) fn lost_warm_set(&self, scope_id: &str) {
+        let entry = self.scopes.read().unwrap().get(scope_id).cloned();
+        if let Some(entry) = entry {
+            entry.state.lock().unwrap().warm_set_taken = false;
+        }
     }
 
     /// Whether the warm set `scope_id` left here is still to be taken up; it counts as taken from now on.
@@ -1871,9 +1891,19 @@ impl SealedVaultManager {
 
     /// A Status stream of `actor` begins. The projects the key opened before count no more: its next request opens what it still has open.
     pub(crate) fn connect(self: &Arc<Self>, actor: &str) -> Connected {
-        *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
+        let connected = self.count(actor);
         self.leave_projects(actor);
+        connected
+    }
+
+    fn count(self: &Arc<Self>, actor: &str) -> Connected {
+        *self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry(actor.to_owned()).or_default() += 1;
         Connected { vault: Arc::clone(self), actor: actor.to_owned() }
+    }
+
+    /// Whether `actor` is connected: a Status stream of it runs, or a connection it opened something over.
+    pub(crate) fn follows(&self, actor: &str) -> bool {
+        self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(actor)
     }
 
     fn connected(&self, state: &ScopeEntryState) -> bool {

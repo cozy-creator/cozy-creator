@@ -209,14 +209,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
   const rail = projectNodeTakes(view).hasTakes
 
   return (
-    <div className={`card here focus-card has-refs character-focus${!rail ? " has-no-takes" : ""}`} data-asset={name} data-kind="character"
-      onDragEnter={(e) => e.stopPropagation()}
-      onDragOver={(e) => { e.preventDefault(); e.stopPropagation() }}
-      onDrop={(e) => {
-        e.preventDefault()
-        e.stopPropagation()
-        if (e.dataTransfer.files.length) importRaws(store, view, [...e.dataTransfer.files])
-      }}>
+    <div className={`card here focus-card has-refs character-focus${!rail ? " has-no-takes" : ""}`} data-asset={name} data-kind="character">
       <References view={view} refs={refs} />
 
       <main className="character-main canvas-control">

@@ -8,6 +8,7 @@ import { useCanvasStore } from "../context"
 import { FocusFrame } from "../FocusFrame"
 import { deepEqualDraftValue } from "../draftTakes"
 import { MentionText } from "../MentionText"
+import { onlyHere } from "../pageFiles"
 import { FPS, framesIn } from "../ranges"
 import { orbitOf, shownOf, takingOf, valueIn, viewedFailedVersion, watched } from "../shown"
 import { isRenderAsked } from "../state"
@@ -37,6 +38,7 @@ export function videoView(view: NodeRecord, plays: boolean, inspectSource = fals
     view.ui.hereWords ||
     watched(view) ||
     viewedFailedVersion(view) ||
+    onlyHere(shownOf(view)?.sha256) ||
     orbitOf(shownOf(view))
   ) {
     return
@@ -164,10 +166,12 @@ function TimelineViewer({
       const readyFile = png.then((blob) => new File([blob], filename, { type: "image/png" }))
       store.ports.placeFiles(
         { name: filename, aspect: capturedAspect, ready: readyFile },
-        (savedName) => {
-          if (!store.active || store.projectId !== project) return
-          const sha256 = store.get(savedName)?.asset?.sha256
-          say(`Remembered <${savedName}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
+        {
+          saved: (savedName) => {
+            if (!store.active || store.projectId !== project) return
+            const sha256 = store.get(savedName)?.asset?.sha256
+            say(`Remembered <${savedName}>`, undefined, { project, picture: sha256 ? { project, sha256 } : undefined })
+          },
         },
         name,
       )

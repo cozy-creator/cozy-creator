@@ -733,8 +733,6 @@ fn due_once(writer: &mut Connection) -> Result<()> {
 
 /// The WAL's pages that start a checkpoint beside the writer: SQLite's own autocheckpoint size.
 pub(crate) const CHECKPOINT_PAGES: std::ffi::c_int = 1000;
-/// The pages of a WAL (32 MB) past which writes wait for a moment, so that it can begin again (`Shared::checkpoint` of a project).
-pub(crate) const LONG_WAL_PAGES: std::ffi::c_int = 8 * CHECKPOINT_PAGES;
 
 /// Checkpoints run beside the writer, never in a commit: once `writer`'s commit leaves CHECKPOINT_PAGES in the WAL, a passive one of
 /// `path` runs on a thread and a connection of its own, one at a time (the hook replaces SQLite's autocheckpoint). SQLite's own ran in

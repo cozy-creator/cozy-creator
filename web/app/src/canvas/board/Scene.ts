@@ -1,15 +1,16 @@
 import { Color, Container, Graphics } from "pixi.js"
 import type { Client } from "../../api/client"
-import { placingOf, type CanvasStore } from "../CanvasStore"
+import type { CanvasStore } from "../CanvasStore"
 import { carried } from "../checkpoints"
 import { connectorSegment } from "../attach"
 import { GLIDE_MS } from "../clear"
 import type { Box } from "../graph"
-import { bandOf, BODY, hexOf, nameZoomOf, TITLE } from "../shown"
+import { bandOf, BODY, hexOf, nameZoomOf, shownOf, TITLE } from "../shown"
 import type { Board, CanvasNode } from "./Board"
 import type { Viewport } from "./Camera"
 import { CardView, type CardEnv, type CardState, type Hit, type Palette } from "./CardView"
 import type { Media } from "./Media"
+import { onlyHere } from "../pageFiles"
 import { pictureBox, present, type Presentation, type RunContext, type SceneNode, type ScenePicture } from "./presentation"
 import { fontEpoch } from "./text"
 
@@ -323,8 +324,8 @@ export class Scene {
       resolution: this.resolution, epoch: fontEpoch(), moving: frame.moving, media: this.o.media, reduced: this.reducedMotion, software: this.o.software || frame.slow,
       invalidate: this.o.invalidate, paintOnly: this.o.paintOnly,
       request: (picture, width) => this.request(picture, width, frame.dpr),
-      onRevealed: (name, aspect, local) => {
-        if (!local) this.o.store.showThumb(name)
+      onLost: (sha256) => this.o.store.lostFile(sha256),
+      onRevealed: (name, aspect) => {
         const view = this.o.store.get(name)
         if (aspect && view && !view.ui.aspect && !view.asset?.width && !view.entity && !view.asset?.timeline) this.o.store.setAspect(name, aspect)
       },
@@ -398,7 +399,7 @@ export class Scene {
     }
     let scale = dragging ? (scene.offering ? 0.7 : 1.015) : 1
     let alpha = dragging ? (scene.offering ? 0.55 : 0.94) : 1
-    if (view.ui.landing && !placingOf(view) && !view.ui.preview && !this.landed.has(node.id) && !env.reduced) { this.landed.add(node.id); held.landing = now }
+    if (view.ui.landing && !store.files.get(shownOf(view)?.sha256) && !this.landed.has(node.id) && !env.reduced) { this.landed.add(node.id); held.landing = now }
     if (held.landing !== undefined) {
       const t = (now - held.landing) / 260
       if (t >= 1) { held.landing = undefined; if (store.get(name) === view && view.ui.landing) store.patchUi(name, { landing: undefined }) }
@@ -429,13 +430,18 @@ export class Scene {
     return { motion: animating || waits, pulse }
   }
 
-  private request(picture: ScenePicture, width: number, dpr: number) {
+  private request(picture: ScenePicture, width: number, dpr: number): ReturnType<CardEnv["request"]> {
     const project = this.o.store.projectId
     // At the canvas's own zoom: in Focus and on the way back, the one it rests at outside it (cl-1207).
     const zoom = this.o.store.restZoom ?? this.settledZoom
     const size = Math.max(256, Math.min(4096, 2 ** Math.ceil(Math.log2(Math.max(1, width * zoom * dpr)))))
-    if (picture.url) return { source: { kind: "local" as const, url: picture.url }, width: size, local: true }
-    if (!project) return null
+    const here = this.o.store.files.get(picture.sha256)
+    if (here?.picture) return { source: { kind: "local" as const, url: here.picture, file: here.file }, width: size, local: true }
+    if (here?.of) {
+      const drawn = this.request({ kind: picture.kind, ...here.of }, width, dpr)
+      return drawn && { ...drawn, cut: here.rect }
+    }
+    if (!project || onlyHere(picture.sha256)) return null
     if (picture.glimpse) return { source: { kind: "output" as const, run: picture.glimpse.run, output: picture.glimpse.output, index: picture.glimpse.index, rev: picture.glimpse.rev }, width: size, local: false }
     if (!picture.sha256) return null
     const sha256 = hexOf(picture.sha256)

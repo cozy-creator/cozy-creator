@@ -495,7 +495,10 @@ impl Runs {
                 reach(&signer, spec, hub)
             });
             match spec {
-                Ok(spec) => {
+                Ok(mut spec) => {
+                    if crate::ahead::hidden(&request.id) {
+                        spec.digest = self.service.engine.lists.digest(&spec.digest);
+                    }
                     let said = predicted.zip(asked).map(|(key, asked)| crate::ahead::adopts(self, actor, &key, &spec.digest, identity_value(asked)));
                     // Renewed from before it prepares: its first reads wait for the token.
                     let capability = spec.hub.as_ref().and_then(|hub| hub.capability.as_ref());
