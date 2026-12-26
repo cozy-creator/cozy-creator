@@ -4536,13 +4536,15 @@ impl Pool {
         const MORE: u64 = 64 << 20;
         if !reply.ok || !reply.quiescent || !reply.poisoned.is_empty() { return Ok(None) }
         let last = engine.get(id)?.needs_vram.unwrap_or(0);
-        let overlays = self.scheduler.gpu_status_overlays();
-        let gpus = || ordinals.iter().filter_map(|&ordinal| overlays.get(self.gpu_ids.get(ordinal as usize)?));
+        let gpus = || {
+            let mut overlays = self.scheduler.gpu_status_overlays();
+            ordinals.iter().filter_map(|&ordinal| overlays.remove(self.gpu_ids.get(ordinal as usize)?)).collect::<Vec<_>>()
+        };
         Ok(match reply.needs_free_bytes {
             // Each refusal asks for more than the last. Where the driver doesn't say what other programs hold, nobody knows whether
             // more than a run usually asks can come back.
             Some(needs) => Some(needs.saturating_add(beside).max(last.saturating_add(MORE)))
-                .filter(|&needs| needs <= usual || gpus().all(|gpu| gpu.others_told)),
+                .filter(|&needs| needs <= usual || gpus().iter().all(|gpu| gpu.others_told)),
             // It ran on less than a run usually asks, and that was too little: once more, with that.
             None if last < usual
                 && reply.short.map_or_else(
@@ -4550,7 +4552,9 @@ impl Pool {
                     |short| short.spared_by_gpu_memory(),
                 ) =>
             {
-                let has = gpus().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
+                // A permanent worker says what it has right before it answers, and that goes to the scheduler by another way.
+                self.scheduler.caught_up();
+                let has = gpus().iter().filter(|gpu| gpu.telemetry_reported).map(|gpu| gpu.nvml_free_bytes.saturating_add(gpu.varena_reclaimable_bytes)).min();
                 has.filter(|&has| has < usual).map(|_| usual)
             }
             None => None,
@@ -10943,6 +10947,11 @@ mod option_b_pool_tests {
             let short = executor_api::Shortage::of(executor_api::Memory::Ram, at);
             pool.waits_for_vram(engine, id, 8 * GIB, &[0], 0, &Frame { ok: true, quiescent: true, outcome: Some(outcome(short.code())), short: Some(short), ..Default::default() }).unwrap()
         };
+        // The scheduler takes its time over what a worker says.
+        pool.scheduler().inject_next_wal_failure_when(|event| {
+            if matches!(event, crate::scheduler::types::Event::ResidencyReport { .. }) { std::thread::sleep(std::time::Duration::from_millis(100)) }
+            false
+        });
         // Its worker reports what is free, and 5 GiB that it can give back.
         let after = |id: &str, free: u64| {
             machine.answers.lock().unwrap().insert(PhysicalGpuId::new("GPU-one"), free);
@@ -10962,6 +10971,8 @@ mod option_b_pool_tests {
         let run = machine.asks("again", OneGpu::GENERATION);
         machine.waits(&run, "waiting for GPU memory: 1.0 GiB free, needs 8.0 GiB");
         assert_eq!(ends(&run, "device_out_of_memory"), None, "it got that already");
+        pool.stop().unwrap();
+        pool.scheduler().caught_up();
     }
 
     /// cr-506: a run that needs more than its card can have free ends with the reason: the driver and Cozy's own worker take some of
