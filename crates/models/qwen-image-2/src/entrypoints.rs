@@ -1302,20 +1302,13 @@ fn resolve_ref_dims(
         return Err(ModelError::InvalidInput(format!("Qwen-Image 2.1 reference image has zero dimension: {src_w}x{src_h}")));
     }
     if idx == 0 && (upscale || has_edit_target || edit_frame.is_some()) {
-        if !upscale && !allow_outpaint_padding && ref_count > 1 {
-            // For multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
-            // `QwenImage21Pipeline`'s 1 MP condition area using the cropped/overlap aspect ratio
-            // (handling no-frame, pure-crop, and outpaint uniformly with zero letterbox slabs) so
-            // 4+ references never blow the 32-layer BF16 prefix KV budget on 24–32 GiB GPUs.
-            let (rw, rh) = edit_frame.map_or((src_w, src_h), |ef| ef.overlap_dimensions(src_w, src_h));
-            return Ok(calculate_qwen2_reference_dimensions(rw, rh)?);
-        }
+        // The picture to edit gets the canvas's area, however many references come with it.
         if let Some(ef) = edit_frame
             && !upscale
-            && ef.has_outpaint()
             && !allow_outpaint_padding
+            && (ef.has_outpaint() || ref_count > 1)
         {
-            // Clean unpadded overlap conditioning (`cr-584`): keep source overlap's unstretched
+            // Clean unpadded overlap conditioning: keep source overlap's unstretched
             // aspect ratio so `<image1>` is neither white-padded nor cover-cropped.
             let (ov_w, ov_h) = ef.overlap_dimensions(src_w, src_h);
             let canvas_mp = (f64::from(canvas_w) * f64::from(canvas_h)) / ((1u64 << 20) as f64);
@@ -2880,6 +2873,32 @@ mod tests {
         assert_eq!(req.expected_hidden_dim, Some(3584));
     }
 
+    fn has_the_area_of((w, h): (u32, u32), (canvas_w, canvas_h): (u32, u32)) -> bool {
+        let share = f64::from(w) * f64::from(h) / (f64::from(canvas_w) * f64::from(canvas_h));
+        (0.95..=1.05).contains(&share)
+    }
+
+    #[test]
+    fn the_edited_picture_keeps_the_canvas_area_beside_references() {
+        let crop = EditFrame::rect(0.0, 0.25, 1.0, 0.5);
+        let outpaint = EditFrame::rect(-0.3, 0.0, 1.6, 1.0);
+        for canvas in [(1024, 1024), (1664, 1248), (2048, 2048)] {
+            for references in [1, 2, 4] {
+                let dims = |idx, (w, h): (u32, u32), frame| {
+                    resolve_ref_dims(false, true, frame, false, references, idx, w, h, canvas.0, canvas.1).unwrap()
+                };
+                assert_eq!(dims(0, canvas, None), canvas);
+                for frame in [None, Some(crop), Some(outpaint)] {
+                    let got = dims(0, (1000, 1600), frame);
+                    assert!(has_the_area_of(got, canvas), "{references} references, {frame:?}: {got:?} on {canvas:?}");
+                }
+                for idx in 1..references {
+                    assert!(has_the_area_of(dims(idx, (3000, 2000), None), (1024, 1024)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn headlock_multi_ref_edit_frame_keeps_clean_unpadded_image1_without_white_slab_while_pure_outpaint_keeps_white_pad() {
         use cozy_plugin_spec::ResolvedStagedMedia;
@@ -2961,12 +2980,7 @@ mod tests {
             ref0.prep_width,
             ref0.prep_height
         );
-        assert!(
-            u64::from(ref0.prep_width) * u64::from(ref0.prep_height) <= 1_200_000,
-            "4-ref <image1> must stay near upstream 1 MP cap to avoid 32-layer BF16 KV OOM (got {}x{})",
-            ref0.prep_width,
-            ref0.prep_height
-        );
+        assert!(has_the_area_of((ref0.prep_width, ref0.prep_height), (layout_4.width, layout_4.height)));
         let interior_4 = layout_4.has_edit_target
             && is_pure_outpaint(
                 layout_4.edit_frame,
@@ -3123,8 +3137,8 @@ mod tests {
         }
 
         // 5. Multi-ref pure crop (portrait 1000x1600 cropped to landscape 5:4 box) sizes `<image1>`
-        //    from the cropped overlap aspect ratio (landscape, <=1.2 MP) so no white letterbox
-        //    bars are injected.
+        //    from the cropped overlap aspect ratio (landscape) so no white letterbox bars are
+        //    injected.
         let crop_frame_json = json!({"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5});
         let staged_crop = make_staged(&[
             ("hold", 1000, 1600),
@@ -3155,11 +3169,9 @@ mod tests {
             ref0_crop.prep_width,
             ref0_crop.prep_height
         );
-        assert!(
-            u64::from(ref0_crop.prep_width) * u64::from(ref0_crop.prep_height) <= 1_200_000,
-            "multi-ref pure crop <image1> must stay near 1 MP cap (got {}x{})",
-            ref0_crop.prep_width,
-            ref0_crop.prep_height
-        );
+        assert!(has_the_area_of(
+            (ref0_crop.prep_width, ref0_crop.prep_height),
+            (layout_crop.width, layout_crop.height),
+        ));
     }
 }
