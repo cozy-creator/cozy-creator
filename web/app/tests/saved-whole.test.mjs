@@ -81,14 +81,6 @@ const page = (name, kind, fields) => {
   return { store, queue, sent, news }
 }
 
-it("saves what a chat may call like any other field", async () => {
-  const { store, queue, sent } = page("chat", "text", { tools: { functions: [{ name: "own" }] } })
-  store.giveFunctions("chat", ["look"])
-  queue.shift().send(undefined, { action: "one" })
-  await tick()
-  assert.deepEqual(sent[0].body, { fields: { tools: { functions: ["look", { name: "own" }] } }, made_on: { tools: ["h1"] } })
-})
-
 it("says what a photo was taken out of, and saves the next one onto what came of the first", async () => {
   const { store, queue, sent } = page("hero", "image", { character: hero("<n1>", "<n2>", "<n3>") })
   const id = () => store.get("hero").id

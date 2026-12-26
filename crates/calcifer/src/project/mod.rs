@@ -7409,7 +7409,7 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
-                    turn.functions = functions::offered(&name, &mut input, turn.asks())?;
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
                     if turn.asks() {
                         let told = functions::told(self.folder(), &turn.functions)?;
                         chat::tells(&now, &name, prompt, &mut input, &mut turn, told);

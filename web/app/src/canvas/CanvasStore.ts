@@ -56,7 +56,7 @@ import {
 import { Field, fit, fitGroup, type Give, GLIDE_MS, pushAside } from "./clear"
 import { type Box, readsOf, warningsOf } from "./graph"
 import { homesFor } from "./homes"
-import { branch, chatField, endOf, ownFunctions, type Turn, turnsOf, wentOn } from "./chat"
+import { branch, chatField, endOf, type Turn, turnsOf, wentOn } from "./chat"
 import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls"
 import {
   angleOf,
@@ -3373,21 +3373,6 @@ export class CanvasStore {
     }
     if (turn.waits) this.patchUi(name, { waiting: undefined, newOpen: undefined })
     else this.cancelTake(name, { id: turn.id, run: turn.run })
-  }
-
-  /** Lists functions of Cozy's in chat `name`, beside those its app wrote out: those it had when it last lost them, else `names`. No `names`: it loses them (cl-1486). */
-  giveFunctions(name: string, names: string[]) {
-    const rec = this.get(name)
-    if (!rec) return
-    const key = rec.localName
-    const was = (valueIn(rec, "tools") ?? {}) as { [setting: string]: JsonValue }
-    const had = names.length ? rec.ui.hadTools : undefined
-    const own = had ? ownFunctions(had) : names
-    const theirs = ((was.functions ?? []) as JsonValue[]).filter((one) => typeof one !== "string")
-    const tools = own.length || theirs.length ? { ...had, ...was, functions: [...own, ...theirs] } : null
-    this.patchUi(name, { hadTools: names.length ? undefined : was })
-    const edit = this.step(names.length ? `Let ${key} work on this project` : `No longer let ${key} work on this project`, [key])
-    void this.write(key, { tools }, "change that", { edit })
   }
 
   /** Says `said` to chat `name` as it works on the project. A refusal is said. */

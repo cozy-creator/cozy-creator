@@ -274,11 +274,3 @@
 .chat-note > .tb {
   margin-left: 8px;
 }
-.chat-lets {
-  margin-bottom: 12px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-.chat-lets p {
-  margin: 4px 0 0;
-}

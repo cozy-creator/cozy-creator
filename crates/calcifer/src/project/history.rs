@@ -653,13 +653,8 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::STARRED)?))) {
         return format!("{} {name}", if after.as_bool() == Some(true) { "Starred" } else { "Unstarred" });
     }
-    if let Some((name, (before, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::functions::FIELD)?))) {
-        let none = |tools: &Value| super::functions::chosen(tools).is_ok_and(|chosen| chosen.is_empty());
-        return match (none(before), none(after)) {
-            (true, false) => format!("Let {name} work on this project"),
-            (false, true) => format!("No longer let {name} work on this project"),
-            _ => format!("Changed which functions {name} has"),
-        };
+    if let Some((name, _)) = fields.iter().find(|(_, fields)| fields.contains_key(super::functions::FIELD)) {
+        return format!("Changed which functions {name} has");
     }
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get("approved")?))) {
         let Some(prefix) = after.as_str() else { return format!("Unapproved {name}") };

@@ -1,6 +1,6 @@
-//! What a chat's answer calls for, done (cl-1486): Calcifer does the calls of Cozy's functions its box lists (`functions`), one after
-//! another, and asks its model on with what they did, until an answer calls none. One whose row says a person agrees first waits for them.
-//! A call of any other function waits for whoever offered it to say what it returned. No page need be open.
+//! What a chat's answer calls for, done (cl-1486): Calcifer does the calls of Cozy's own functions (`functions`), one after another, and
+//! asks its model on with what they did, until an answer calls none. One whose row says a person agrees first waits for them. A call of any
+//! other function waits for whoever offered it to say what it returned. No page need be open.
 //!
 //! What's owed is in the walk's record (`Owed::works`), put there as the answer lands; what a call did is on its answer (`Did`), written
 //! with what it changed; and the answer's row goes as its model is asked on, in the write that asks. So a restart finds each call done
@@ -205,8 +205,6 @@ struct Now {
     /// The answer's number, and its turn.
     number: u32,
     turn: Turn,
-    /// Those of Cozy's functions its box still lists.
-    chosen: BTreeSet<String>,
     /// Each call done since a person last spoke: its name, what it was given and what it said.
     done: Vec<(String, Value, String)>,
     /// Neither this answer nor the one before did anything new.
@@ -234,17 +232,11 @@ fn now(project: &Project, answer: &str) -> Result<Option<Now>, Error> {
     let done = line.iter().flat_map(|(_, turn)| turn.own().filter_map(|call| Some((call.name.clone(), given(call), turn.did.get(&call.id)?.output.clone())))).collect();
     Ok(Some(Now {
         number: version.number,
-        chosen: chosen(&project.folder, &work.name)?,
         done,
         stuck: line.len() > 1 && line[..2].iter().all(|(_, turn)| idle(turn)),
         turn: turn.clone(),
         work,
     }))
-}
-
-/// Those of Cozy's functions box `name` lists now.
-fn chosen(folder: &Folder, name: &str) -> Result<BTreeSet<String>, Error> {
-    folder.reading_boxes(|written| written.get(name).and_then(|held| functions::chosen(held.get(functions::FIELD)?).ok()).unwrap_or_default())
 }
 
 /// The turn of answer `answer` of box `name`, to say what its calls did.
@@ -261,10 +253,6 @@ pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -
     let was = project.folder.node_snapshot()?.written;
     let Some(now) = now(project, answer)? else { return Ok(false) };
     let undone = now.turn.undone();
-    let at_hand = now.work.waits.as_ref().map_or(undone, |waits| now.turn.own().find(|call| call.id == waits.call));
-    if !at_hand.map_or(!now.chosen.is_empty(), |call| now.chosen.contains(&call.name)) {
-        return ended(project, answer, "the person took that function away", "You took away the functions it was using, so it stopped.");
-    }
     if let Some(Waits { call, what }) = &now.work.waits {
         let Waited::End(started) = what else { return Ok(false) };
         let Some(did) = functions::over(project, started)? else { return Ok(false) };
@@ -385,19 +373,17 @@ async fn sees(api: &Arc<Api>, project: &Arc<Project>, name: &str, file: &Looked)
     Ok(prompt.is_some_and(|prompt| prompt.takes.as_ref().is_none_or(|takes| takes.iter().any(|takes| *takes == file.kind || takes == "file"))))
 }
 
-/// Whether answer `answer` still owes `call`, with a function its box still lists, as the write it's asked in finds it. `asked`: it
-/// waits for its person's yes, else for nothing.
+/// Whether answer `answer` still owes `call`, as the write it's asked in finds it. `asked`: it waits for its person's yes, else for nothing.
 fn owed(project: &Project, answer: &str, call: &Called, asked: bool) -> Result<bool, Error> {
     let Some(work) = project.folder.walk_now()?.walk.works.remove(answer) else { return Ok(false) };
     let asks = matches!(&work.waits, Some(Waits { call: waits, what: Waited::Yes { .. } }) if *waits == call.id);
     if asked != asks || (work.waits.is_some() && !asks) {
         return Ok(false);
     }
-    let undone = project.folder.reading_lock(|lock| {
+    project.folder.reading_lock(|lock| {
         let turn = lock.asset(&work.name).and_then(|held| held.by_id(answer)?.turn.as_ref());
         turn.is_some_and(|turn| !turn.did.contains_key(&call.id))
-    })?;
-    Ok(undone && chosen(&project.folder, &work.name)?.contains(&call.name))
+    })
 }
 
 /// `did` kept as what call `call` of answer `answer` did, if that's still owed.
@@ -606,7 +592,7 @@ pub(super) async fn again(api: &Arc<Api>, project: &Arc<Project>, name: &str, an
     let version = lock.asset(name).and_then(|held| held.by_id(answer)).ok_or_else(|| chat::deleted(name))?;
     let turn = version.turn.clone().filter(|turn| turn.own().next().is_some()).ok_or_else(gone)?;
     let target = Target { any: on.is_empty(), on, hub: String::new() };
-    let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, chosen: BTreeSet::new(), done: vec![], stuck: false };
+    let now = Now { work: Work { name: name.to_owned(), target, waits: None }, number: version.number, turn, done: vec![], stuck: false };
     drop(lock);
     self::on(api, project, answer, &now, Some(since)).await
 }
