@@ -78,16 +78,6 @@ pub(crate) async fn open_staged_references(
     Ok(images)
 }
 
-/// What [`apply_h3_edit_frame`] made of a picture that is extended.
-#[derive(Default)]
-pub(crate) struct H3EditFrame {
-    pub(crate) mask: Option<Vec<u8>>,
-    /// The canvas' patches that the source fills.
-    pub(crate) patches: Option<(u32, u32, u32, u32)>,
-    /// The part of the source that stays, without any filling.
-    pub(crate) source: Option<(u32, u32, Vec<u8>)>,
-}
-
 pub(crate) fn apply_h3_edit_frame(
     edit_frame: Option<EditFrame>,
     ref_decoded: &mut [(u32, u32, Vec<u8>)],
@@ -96,43 +86,33 @@ pub(crate) fn apply_h3_edit_frame(
     vae_grid: u32,
     fill: OutpaintFill,
     allow_outpaint_padding: bool,
-) -> strassen::Result<H3EditFrame> {
-    let mut framed = H3EditFrame::default();
+) -> strassen::Result<(Option<Vec<u8>>, Option<(u32, u32, u32, u32)>)> {
     let Some(frame) = edit_frame else {
-        return Ok(framed);
+        return Ok((None, None));
     };
+    let (mut mask, mut overlap_tok_rect) = (None, None);
     if let Some((w0, h0, rgb0)) = ref_decoded.first_mut()
         && (!frame.is_identity() || aspect_ratio_mismatches(*w0, *h0, target_width, target_height))
     {
-        if frame.has_outpaint() {
-            let (rgb, w, h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame).map_err(strassen::Error::Config)?;
-            if !allow_outpaint_padding {
-                // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
-                // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
-                (*w0, *h0, *rgb0) = (w, h, rgb);
-                return Ok(framed);
-            }
-            framed.source = Some((w, h, rgb));
+        if frame.has_outpaint() && !allow_outpaint_padding {
+            // Multi-ref or prompt-driven interior edit (`cr-584`): crop cleanly to the source
+            // overlap with ZERO smeared padding, ZERO outpaint mask, and ZERO latent lock.
+            let (ov_rgb, ov_w, ov_h) = crop_edit_frame_overlap_rgb8(rgb0, *w0, *h0, &frame)
+                .map_err(strassen::Error::Config)?;
+            (*w0, *h0, *rgb0) = (ov_w, ov_h, ov_rgb);
+            return Ok((None, None));
         }
         let p = prepare_edit_frame_with_options(
             rgb0, *w0, *h0, &frame, target_width, target_height, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
         )
         .map_err(strassen::Error::Config)?;
         if p.mask_gray.is_some() {
-            framed.patches = overlap_patches(p.overlap_rect, vae_grid);
+            overlap_tok_rect = overlap_patches(p.overlap_rect, vae_grid);
         }
-        framed.mask = p.mask_gray;
+        mask = p.mask_gray;
         (*w0, *h0, *rgb0) = (p.width, p.height, p.rgb);
     }
-    Ok(framed)
-}
-
-/// The pictures that the text encoder looks at: of an extended one the source alone, without what fills its sides.
-pub(crate) fn pictures_to_look_at<'a>(
-    source: Option<&'a (u32, u32, Vec<u8>)>,
-    ref_decoded: &'a [(u32, u32, Vec<u8>)],
-) -> impl Iterator<Item = &'a (u32, u32, Vec<u8>)> {
-    source.into_iter().chain(ref_decoded.iter().skip(source.iter().len()))
+    Ok((mask, overlap_tok_rect))
 }
 
 pub(crate) fn validate_even_latent_grid(
@@ -2668,7 +2648,7 @@ mod tests {
         let ref_noise: Vec<f32> = (0..ref_lat.len()).map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1).collect();
         let target_init = vec![0.25_f32; H3_IMAGE_LATENT_CHANNELS * 4 * 4];
         let cons = SpatialRefPruneConfig::conservative();
-        let pack = |refs: usize, latents: &[f32], guide: Option<&SpatialRgbGuide>, protect_first_ref: bool, source: Option<(u32, u32, u32, u32)>| {
+        let pack = |refs: usize, latents: &[f32], guide: Option<&SpatialRgbGuide>, protect_first_ref: bool| {
             pack_h3_image_condition_and_target_latents_with_prune(
                 &vec![(rh, rw, latents); refs],
                 &vec![(rh, rw, ref_noise.as_slice()); refs],
@@ -2679,14 +2659,13 @@ mod tests {
                 Some(&cons),
                 guide.map(|g| vec![g.clone(); refs]).as_deref(),
                 protect_first_ref,
-                source,
             )
             .unwrap()
         };
-        let pruned = pack(2, &ref_lat, None, false, None);
+        let pruned = pack(2, &ref_lat, None, false);
         assert!(pruned.cond_row_count < 288, "expected white-canvas compression, got {}", pruned.cond_row_count);
         assert!(pruned.ref_compressed_coords.is_some());
-        let protected = pack(2, &ref_lat, None, true, None);
+        let protected = pack(2, &ref_lat, None, true);
         assert_eq!(protected.cond_row_count, 144 + pruned.cond_row_count / 2, "protect_first_ref must keep ref 0 100% uncompressed");
         assert_eq!(pruned.target_rows, protected.target_rows);
 
@@ -2711,8 +2690,8 @@ mod tests {
             }
         }
         let rgb_guide = SpatialRgbGuide::from_rgb8(&sheet_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
-        assert_eq!(pack(2, &noisy_ref_lat, None, false, None).cond_row_count, 288, "noisy VAE latents alone must drop 0");
-        let noisy_rgb_guided = pack(2, &noisy_ref_lat, Some(&rgb_guide), false, None);
+        assert_eq!(pack(2, &noisy_ref_lat, None, false).cond_row_count, 288, "noisy VAE latents alone must drop 0");
+        let noisy_rgb_guided = pack(2, &noisy_ref_lat, Some(&rgb_guide), false);
         assert!(
             noisy_rgb_guided.cond_row_count < 160,
             "RGB-guided H3 packing must compress white margins on noisy latents, got {}",
@@ -2720,30 +2699,9 @@ mod tests {
         );
         assert!(noisy_rgb_guided.ref_compressed_coords.is_some());
         assert_eq!(noisy_rgb_guided.target_rows, protected.target_rows);
-        let lone = pack(1, &noisy_ref_lat, Some(&rgb_guide), false, None);
+        let lone = pack(1, &noisy_ref_lat, Some(&rgb_guide), false);
         assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
         assert!(lone.ref_compressed_coords.is_none());
-
-        // An extended picture (cr-629): the model gets the source's 4×3 patches alone, at the places the whole canvas gives them. None is
-        // thinned out, though a flat wall is just what the thinning drops: the added sides grow from it.
-        let wall = SpatialRgbGuide::from_rgb8(&vec![255u8; img_w * img_h * 3], img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
-        let (whole, extended) = (pack(1, &ref_lat, None, true, None), pack(1, &ref_lat, Some(&wall), true, Some((4, 5, 4, 3))));
-        let (all, some) = (whole.cond_rows.as_ref().unwrap(), extended.cond_rows.as_ref().unwrap());
-        let canvas = build_h3_image_packed_layout(&text_tags, &[(rh, rw)], rh, rw).unwrap();
-        let alone = build_h3_image_packed_layout_with_compressed_refs(
-            &text_tags,
-            &[(rh, rw, None)],
-            extended.ref_compressed_coords.as_deref(),
-            rh,
-            rw,
-        )
-        .unwrap();
-        assert_eq!((extended.cond_row_count, alone.reference_rows), (12, 12));
-        let dim = all.len() / 144;
-        for (n, at) in (5..8).flat_map(|y| (4..8).map(move |x| y * 12 + x)).enumerate() {
-            assert_eq!(some[n * dim..][..dim], all[at * dim..][..dim]);
-            assert_eq!(alone.position_ids[2 + n], canvas.position_ids[2 + at]);
-        }
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,

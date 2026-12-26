@@ -44,7 +44,7 @@ use crate::p_h3_image::{
     size_at_area, size_in_range,
 };
 use crate::plugin_image_shared::{
-    H3EditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
+    H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy, H3ImageResumeExpect,
     H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode, H3ImageSampleOutcome,
     H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT, apply_h3_edit_frame,
     build_edit_preserve_source, build_h3_image_prepare_hints, decode_and_finish_h3_image,
@@ -459,8 +459,8 @@ async fn run_ph3_entrypoint<'r>(
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
         let interior_preserve =
             !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
-        let H3EditFrame { mask: outpaint_mask, .. } = if norm.upscale {
-            H3EditFrame::default()
+        let (outpaint_mask, _) = if norm.upscale {
+            (None, None)
         } else {
             apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, target_width, target_height, vae_grid,
@@ -578,7 +578,6 @@ async fn run_ph3_entrypoint<'r>(
             prune_cfg.as_ref(),
             prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
             norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
-            None,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
@@ -768,7 +767,7 @@ fn finalize_ph3_hints(
     if !is_upscale && is_pure_outpaint(req.edit_frame, &req.prompt, refs.len()) {
         // It repeats what fills the added sides, and with the source alone it enlarges the picture, as nothing holds the inside (cr-635).
         return Err(ModelError::InvalidInput(
-            "P-H3-Image can't extend a picture and leave its interior as it is yet. FLUX.3 Klein, MiniMax-H3-Image and Qwen-Image 2 can.".into(),
+            "P-H3-Image can't extend a picture and leave its interior as it is yet. FLUX.3 Klein and Qwen-Image 2 can.".into(),
         ));
     }
     let edit_preserve = !is_upscale
