@@ -261,7 +261,8 @@ pub use crate::exec::graph::{
 };
 pub use crate::tokenizer::Tokenizer;
 pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens, prune_static_video_tokens_2d,
+    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
+    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
 };
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
