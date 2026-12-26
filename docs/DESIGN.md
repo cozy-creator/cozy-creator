@@ -716,7 +716,7 @@ Cozy retired all 10 legacy CI/E2E/release-gate workflows (`e2e.yaml`, `rc-e2e.ya
 | Workflow | Trigger | Runner Cost | Verification & Delivery Guarantees |
 |---|---|---|---|
 | **[`ci.yaml`](../.github/workflows/ci.yaml)** | PR, `merge_group`, push (`master`, `rc/*`) | $0 (`ubuntu-24.04`) | Hub/Machine/Web route contracts, `pinned-actions.sh`, `memory-safety.sh`, `check-strassen-invariants.sh`, `check-no-raw-cuda-alloc.sh`, `scripts/ci/errexit-lint.sh`, `check-ptx-isolation.sh`, `PR_SET_PDEATHSIG`, `web/app` build, `web/journeys` typecheck, `ts-rs` type parity, `cargo check --workspace` (default + `--features cuda`), `cargo clippy -D clippy::correctness`, AND **parallel `unit-tests` job** running `cargo test --locked -p api -p platform -p engine -p varena -p strassen-kernels -p cozy-model-catalog --lib` (D5). |
-| **[`journeys.yaml`](../.github/workflows/journeys.yaml)** | Push (`rc/*`), nightly ($0 CPU), manual (`scope=gpu\|all`) | $0 CPU; fail-closed `usd_cap` GPU | Real CLI (`J1`, `J2`, `J7a`) + Playwright Canvas UI (`UI-1`, `UI-2`, `UI-5`) on every RC push/nightly; full GPU journeys (`J3`–`J7b`, `UI-3`, `UI-4`), `cozy-journeys bench-judge` (10% regression ceiling), canonical `receipt.json`, and verified `$0.00/hr` rental teardown on dispatch. |
+| **[`journeys.yaml`](../.github/workflows/journeys.yaml)** | Push (`rc/*`), nightly ($0 CPU), manual (`scope=gpu\|all`) | $0 CPU; fail-closed `usd_cap` GPU | Real CLI (`J1`, `J2`, `J7a`, `J8`) + Playwright Canvas UI (`UI-1`, `UI-2`, `UI-5`) on every RC push/nightly; full GPU journeys (`J3`–`J7b`, `UI-3`, `UI-4`), `cozy-journeys bench-judge` (10% regression ceiling), canonical `receipt.json`, and verified `$0.00/hr` rental teardown on dispatch. |
 | **[`_build-kernels.yaml`](../.github/workflows/_build-kernels.yaml)** | Called by `rc-dev` / `cozy-publish` / manual | Build runners | Content-addressed per-SM builds -> immutable Sigstore-attested `kernel-blobs-<hash12>` + `kernel-pins.toml`. |
 | **[`rc-dev.yaml`](../.github/workflows/rc-dev.yaml)** + **[`dev-build.yaml`](../.github/workflows/dev-build.yaml)** | Push (`rc/*`) / manual | Free runners | Builds unified `cozy` (`rc-dev` profile, `strict-kernel-pins-linux-x86_64`), publishes Sigstore-attested rolling `rc-X.Y.Z` prerelease with atomic `SHA256SUMS` swap, creates immutable monotonic SemVer `vX.Y.Z-rc.N` tag. |
 | **[`cozy-publish.yaml`](../.github/workflows/cozy-publish.yaml)** + **[`cozy-attestations.yaml`](../.github/workflows/cozy-attestations.yaml)** + **[`cozy-promote.yaml`](../.github/workflows/cozy-promote.yaml)** | Manual release & promotion | Release runners | Multi-OS `cargo-dist` candidate archives -> Sigstore attestations -> fail-closed promotion requiring complete `J1–J7b` + `UI-1–UI-5` receipts matching the exact candidate digest. |
@@ -737,6 +737,7 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 | **`J6b`** | Multi-GPU | Background video render enters denoising (`step >= 1`), 3 concurrent `RequestPriority::Interactive` `cozy route` calls execute on the contended machine; the video has every GPU, and its own progress shows that it paused for them and went on at the next step. |
 | **`J7a`** | CPU | Machine lifecycle (`ls`/`show`/`logs`) + two-Calcifer zero-knowledge `VaultPeer` pairing (`share --tier vault` / `join` / `vault sync`), scanning peer disk for zero plaintext canary or media bytes. |
 | **`J7b`** | GPU | Live `cozy machine update --engine / --strassen` hot-swap verifying `engine_version`, git SHA, binary digest, and `SIDECAR_SCHEMA_HASH`. |
+| **`J8`** | CPU | Nothing of an encrypted project is ever written to a rental's disk: its engine, without a card, runs on a disk of its own with a log of every write. The log is searched for what the project sent, while runs go and wait, after `kill -9`, after the next start and after a lock. |
 | **`UI-1`** | Playwright CPU | Cold Start -> Encrypted Create -> Recovery Key Gate -> Clean PixiJS Board (zero console/5xx errors, step screenshots). |
 | **`UI-2`** | Playwright CPU | Human Board Authoring (ToolPanel drag, prompt, `<mention>`, collision settle, F2 rename, wheel zoom + pan, reload parity). |
 | **`UI-3`** | Playwright `@gpu` | Live Run + Takes UX & `cl-1390` Draft Invariant (real rendered pixel variance on canvas). |
@@ -901,13 +902,13 @@ While the workspace is in `0.y.z`:
 
 1. **Active RC Branch (`rc/X.Y.Z`):** Workspace `Cargo.toml` carries `X.Y.Z-dev`; CI RC builds stamp monotonic SemVer prereleases **`X.Y.Z-rc.<N>+g<sha8>`** matching their `vX.Y.Z-rc.<N>` tags (local untagged builds stamp `X.Y.Z-dev+g<sha8>`). Every push to `rc/X.Y.Z` runs:
    - `ci.yaml` (route contracts, safety guards, web build, workspace checks, D5 deterministic unit tests).
-   - `journeys.yaml` ($0 CPU `J1`, `J2`, `J7a` + Playwright `UI-1`, `UI-2`, `UI-5`).
+   - `journeys.yaml` ($0 CPU `J1`, `J2`, `J7a`, `J8` + Playwright `UI-1`, `UI-2`, `UI-5`).
    - `rc-dev.yaml` -> `_build-kernels.yaml` (cache hit or build of `kernel-blobs-<hash12>`) -> `dev-build.yaml` (`rc-dev` profile, `strict-kernel-pins-linux-x86_64`) -> Sigstore-attested upload to rolling prerelease `rc-X.Y.Z` with atomic `SHA256SUMS.sigstore.jsonl` -> `SHA256SUMS` swap -> immutable monotonic SemVer tag **`vX.Y.Z-rc.<N>`**.
 2. **Release Candidate Cut (`cozy-publish.yaml`):**
    - Step 0 audits [`scripts/check-upstream-kernels.sh`](../scripts/check-upstream-kernels.sh) `--strict` and [`advisories.yaml`](../.github/workflows/advisories.yaml).
    - `cozy-publish.yaml` cuts multi-OS `cargo-dist` archives embedding `strict-kernel-pins` and verified `securefs` helpers, publishing a GitHub **prerelease candidate** alongside Sigstore attestations (`cozy-attestations.yaml`).
 3. **Qualification & Fail-Closed Promotion (`journeys.yaml` -> `cozy-promote.yaml`):**
-   - Dispatch `journeys.yaml` with `scope=all` and `tag=vX.Y.Z` on real GPU hardware to verify the exact published candidate binary, produce canonical `receipt.json` covering all 12 journeys (`J1`–`J7b`, `UI-1`–`UI-5`), and pass `bench-judge`.
+   - Dispatch `journeys.yaml` with `scope=all` and `tag=vX.Y.Z` on real GPU hardware to verify the exact published candidate binary, produce canonical `receipt.json` covering every journey (`J1`–`J8`, `UI-1`–`UI-5`), and pass `bench-judge`.
    - `cozy-promote.yaml` verifies that every required cell succeeded against the exact candidate digest before promoting the prerelease to `latest`.
 
 ### 9.4 Release Cut & Promotion Reference Commands
@@ -917,7 +918,7 @@ While the workspace is in `0.y.z`:
 | **Step 0 — Pin & Advisory Audit** | `./scripts/check-upstream-kernels.sh --strict && ./scripts/advisories.sh` | Zero unpinned or drifted upstream kernel SHAs; zero RustSec/yanked advisories |
 | **Step 1 — Kernel Blob Build** | `_build-kernels.yaml` (automatic on `rc-dev.yaml` / `cozy-publish.yaml`) | Immutable Sigstore-attested `kernel-blobs-<hash12>` + `kernel-pins.toml` |
 | **Step 2 — Candidate Build** | `gh workflow run cozy-publish.yaml --ref rc/X.Y.Z -f tag=vX.Y.Z` | Multi-OS `cargo-dist` prerelease archives embedding `strict-kernel-pins` + Sigstore bundles (`cozy-attestations.yaml`) |
-| **Step 3 — Real-GPU Qualification** | `gh workflow run journeys.yaml --ref rc/X.Y.Z -f scope=all -f tag=vX.Y.Z` | Canonical `receipt.json` (`J1`–`J7b`, `UI-1`–`UI-5`), screenshots, `bench-judge` PASS, verified `$0.00/hr` teardown |
+| **Step 3 — Real-GPU Qualification** | `gh workflow run journeys.yaml --ref rc/X.Y.Z -f scope=all -f tag=vX.Y.Z` | Canonical `receipt.json` (`J1`–`J8`, `UI-1`–`UI-5`), screenshots, `bench-judge` PASS, verified `$0.00/hr` teardown |
 | **Step 4 — Fail-Closed Promotion** | `gh workflow run cozy-promote.yaml --ref rc/X.Y.Z -f tag=vX.Y.Z -f journeys_run=<run_id>` | Strict digest-matched receipt verification -> prerelease promoted to `latest` |
 
 ### 9.5 Retired Legacy Documentation & Infrastructure Cross-Reference (`xs-274`)

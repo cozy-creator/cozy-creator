@@ -180,6 +180,11 @@ impl CozyRunner {
         &self.env
     }
 
+    /// This runner in another home: its steps are this one's too.
+    pub fn at(&self, env: CozyEnv) -> Self {
+        Self { env, steps: self.steps.clone() }
+    }
+
     /// Drain recorded steps for the final `JourneyReport`.
     pub fn take_steps(&self) -> Vec<StepRecord> {
         self.steps
