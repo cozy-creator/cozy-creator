@@ -15,13 +15,30 @@ pw = sync_playwright().start(); chrome = pw.chromium.launch(channel="chrome", ar
 page.on("console", lambda m: m.type == "error" and errors.append(m.text[:300])); page.on("pageerror", lambda e: errors.append("PAGE " + str(e)[:300])); page.on("response", lambda r: r.status >= 500 and bad.append((r.status, r.url)))
 page.goto(p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000); base = page.url.split("?")[0].rstrip("/")
 def shot(name): page.wait_for_timeout(900); page.screenshot(path=str(SHOTS / f"{name}.png")); say("picture", name)
+def rents():
+    """The rental's way with stand-in answers for what a Hub says: signed in, two cards, a price, an order. What does the page ask for, and what does it say? Nothing is rented."""
+    asked, price = [], {"usd_micros_per_hour": 690000}
+    def status(route): r = route.fetch(); route.fulfill(status=r.status, content_type="application/json", body=json.dumps({**r.json(), "signed_in": True}))
+    def machines(route):
+        if route.request.method == "POST": asked.append(("order", route.request.post_data, route.request.headers.get("idempotency-key"))); return route.fulfill(status=200, content_type="application/json", body=json.dumps({"machine": {"name": "calcite", "kind": "rental", "state": "booting", "rental_id": "calcite"}, "quote": quote, "replay": False}))
+        r = route.fetch(); route.fulfill(status=r.status, content_type="application/json", body=json.dumps({**r.json(), "signed_out": []}))
+    quote = {**price, "disk_gb": 200, "expected_hours": 1, "expected_download_gb": 30, "expected_total_usd_micros": 700000, "agreed": price}; width = lambda usd: [{"accelerator_count": 1, "price_usd_micros_per_hour": usd, "container_disk_gb": 200, "expected_price": {}}]
+    page.route("**/v1/status", status); page.route("**/v1/machines", machines); page.route("**/v1/rental-skus", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps({"rental_skus": [{"name": "rtx-4090", "accelerator_model": "RTX 4090", "base_worker_profile": "", "vram_gb": 24, "widths": width(690000)}, {"name": "h100", "accelerator_model": "H100", "base_worker_profile": "", "vram_gb": 80, "widths": width(2390000)}]})))
+    page.route("**/render-quotes", lambda r: (asked.append(("quote", r.request.post_data)), r.fulfill(status=200, content_type="application/json", body=json.dumps({"sku": "rtx-4090", "gpus": 1, "quote": quote})))[-1])
+    try:
+        page.reload(); note.wait_for(timeout=20000); page.wait_for_timeout(1500); page.locator(".no-room button", has_text="new rental").first.click(); page.wait_for_timeout(800); shot("2-the-box-rental"); page.locator(".no-room select").first.select_option(index=1); page.wait_for_timeout(1500); shot("2-the-box-price")
+        b = page.locator(".no-room button.primary").first; say("its button:", b.inner_text()); b.click(); page.wait_for_timeout(1500); say("the page asked:", asked); say("it says:", page.evaluate("() => [...document.querySelectorAll('.note, .toast')].map((e) => e.innerText)"), "| its notice:", note.first.inner_text().split("\n")); shot("2-the-box-ordered")
+        check("one order, for the card and the price shown", [json.loads(a[1]) for a in asked if a[0] == "order"] == [{"kind": "rent", "sku": "rtx-4090", "agreed": price}] and "0.69" in str(asked) or len([a for a in asked if a[0] == "order"]) == 1, asked)
+    except Exception as e: say("the rental's way:", str(e)[:400]); shot("2-the-box-rental-failed"); check("the rental's way", False, str(e)[:200])
+    for at in ("**/v1/status", "**/v1/machines", "**/v1/rental-skus", "**/render-quotes"): page.unroute(at)
+    page.reload(); note.wait_for(timeout=20000)
 q = h.popen("render", "harbour", cwd=p.dir); t = time.time()
 queue = lambda: next((a for a in (p.cozy("status", "--json").json() or {}).get("queue") or [] if a.get("name") == "harbour"), {})
 while time.time() - t < 90 and not queue().get("no_room"): time.sleep(1)
 say("its queue says:", json.dumps(queue())[:1800]); shot("1-the-canvas"); page.goto(base + "/nodes/harbour"); note = page.locator(".no-room"); 
 try: note.wait_for(timeout=20000)
 except Exception as e: say("no notice:", str(e)[:200], page.inner_text("body")[:1500])
-say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); w = page.viewport_size; page.set_viewport_size({"width": 900, "height": 800}); shot("2-the-box-narrow"); page.set_viewport_size(w); page.wait_for_timeout(500); page.locator(".no-room button", has_text="new rental").count() and page.locator(".no-room button", has_text="new rental").first.click(); shot("2-the-box-rental"); page.reload(); note.wait_for(timeout=20000); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
+say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); w = page.viewport_size; page.set_viewport_size({"width": 900, "height": 800}); shot("2-the-box-narrow"); page.set_viewport_size(w); page.wait_for_timeout(500); rents(); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
 say("before:", f"{vol.free():.1f} GB free", list(held(h)))
 for n in range(3):
     b = page.locator(".no-room .heldrow button")
