@@ -569,6 +569,7 @@ async fn run_ph3_entrypoint<'r>(
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             norm.upscale || interior_preserve,
+            None,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if packed_latents.spatial_stats.refs_compressed > 0 {

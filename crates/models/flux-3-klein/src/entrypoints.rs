@@ -23,7 +23,7 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
-    is_pure_outpaint,
+    is_pure_outpaint, patch_places,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
@@ -450,12 +450,15 @@ fn flux3_klein_kv_cache_place(
     })
 }
 
+/// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
+/// canvas (cr-629): what fills the rest for the VAE it would repeat.
 async fn maybe_compress_klein_ref_latents<'r>(
     req: &mut Request<'r>,
     mut ref_tensors: Vec<Tensor<'r>>,
     ref_grids: &[(u32, u32)],
     cond_in_ch: usize,
     protect_first_ref: bool,
+    source: Option<(u32, u32, u32, u32)>,
     prune_cfg: Option<&SpatialRefPruneConfig>,
 ) -> Result<(
     Vec<Tensor<'r>>,
@@ -463,19 +466,28 @@ async fn maybe_compress_klein_ref_latents<'r>(
     SpatialRefPruneStats,
 )> {
     let mut stats = SpatialRefPruneStats::default();
-    let Some(cfg) = prune_cfg else {
-        return Ok((ref_tensors, None, stats));
-    };
     if ref_tensors.is_empty() || ref_tensors.len() != ref_grids.len() {
         return Ok((ref_tensors, None, stats));
     }
-    let mut coords_per_ref: Vec<CompressedRefCoords> = Vec::with_capacity(ref_tensors.len());
-    let mut any_compressed = false;
+    let mut coords_per_ref: Vec<CompressedRefCoords> = vec![None; ref_tensors.len()];
+    if let Some(rect) = source {
+        let (grid_rows, grid_cols) = (ref_grids[0].0 as usize, ref_grids[0].1 as usize);
+        let (col, row, cols, rows) = (rect.0 as usize, rect.1 as usize, rect.2 as usize, rect.3 as usize);
+        ref_tensors[0] = req
+            .compute(&ref_tensors[0], |ops, x| {
+                let rows_only = ops.slice(ops.reshape(x, [grid_rows, grid_cols, cond_in_ch])?, 0, row, rows)?;
+                ops.reshape(ops.slice(rows_only, 1, col, cols)?, [rows * cols, cond_in_ch])
+            })
+            .await?;
+        coords_per_ref[0] = Some(patch_places(rect));
+    }
+    let Some(cfg) = prune_cfg else {
+        return Ok((ref_tensors, source.map(|_| coords_per_ref), stats));
+    };
     for (idx, (ref_t, &(rh, rw))) in ref_tensors.iter_mut().zip(ref_grids.iter()).enumerate() {
         let orig_tokens = (rh as usize) * (rw as usize);
         if idx == 0 && protect_first_ref {
-            stats.record_uncompressed(orig_tokens);
-            coords_per_ref.push(None);
+            stats.record_uncompressed(coords_per_ref[0].as_ref().map_or(orig_tokens, Vec::len));
             continue;
         }
         let lat_f32 = req.readback(ref_t).await?.to_f32()?;
@@ -498,13 +510,11 @@ async fn maybe_compress_klein_ref_latents<'r>(
                 ref_t.dtype(),
             )?;
             *ref_t = req.import(compressed_ht).await?;
-            coords_per_ref.push(Some(res.coords_yx));
-            any_compressed = true;
-        } else {
-            coords_per_ref.push(None);
+            coords_per_ref[idx] = Some(res.coords_yx);
         }
     }
-    Ok((ref_tensors, any_compressed.then_some(coords_per_ref), stats))
+    let any = coords_per_ref.iter().any(Option::is_some);
+    Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1487,12 +1497,14 @@ async fn run_klein_entrypoint<'r>(
         }
 
         let protect_first_ref = interior_preserve || layout.upscale;
+        let source = prep_refs.overlap_tok_rect.filter(|_| interior_preserve && ref_grids.first() == Some(&(rows, cols)));
         let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
             req,
             ref_tensors,
             &ref_grids,
             cfg.cond_in_channels,
             protect_first_ref,
+            source,
             policy.spatial_prune.as_ref(),
         )
         .await?;

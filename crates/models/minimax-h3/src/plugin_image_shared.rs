@@ -2686,6 +2686,7 @@ mod tests {
             H3_IMAGE_NOISE_AUG,
             Some(&cons),
             false,
+            None,
         )
         .unwrap();
         assert!(pruned.cond_row_count < 144, "expected white-canvas compression, got {}", pruned.cond_row_count);
@@ -2699,11 +2700,42 @@ mod tests {
             H3_IMAGE_NOISE_AUG,
             Some(&cons),
             true,
+            None,
         )
         .unwrap();
         assert_eq!(protected.cond_row_count, 144, "protect_first_ref must keep ref 0 100% uncompressed");
         assert!(protected.ref_compressed_coords.is_none());
         assert_eq!(pruned.target_rows, protected.target_rows);
+
+        // An extended picture (cr-629): the model gets the source's 4×3 patches alone, at the places the whole canvas gives them.
+        let extended = pack_h3_image_condition_and_target_latents_with_prune(
+            &[(rh, rw, &ref_lat)],
+            &[(rh, rw, &ref_noise)],
+            &target_init,
+            4,
+            4,
+            H3_IMAGE_NOISE_AUG,
+            Some(&cons),
+            true,
+            Some((4, 5, 4, 3)),
+        )
+        .unwrap();
+        let (all, some) = (protected.cond_rows.as_ref().unwrap(), extended.cond_rows.as_ref().unwrap());
+        let canvas = build_h3_image_packed_layout(&text_tags, &[(rh, rw)], rh, rw).unwrap();
+        let alone = build_h3_image_packed_layout_with_compressed_refs(
+            &text_tags,
+            &[(rh, rw, None)],
+            extended.ref_compressed_coords.as_deref(),
+            rh,
+            rw,
+        )
+        .unwrap();
+        assert_eq!((extended.cond_row_count, alone.reference_rows), (12, 12));
+        let dim = all.len() / 144;
+        for (n, at) in (5..8).flat_map(|y| (4..8).map(move |x| y * 12 + x)).enumerate() {
+            assert_eq!(some[n * dim..][..dim], all[at * dim..][..dim]);
+            assert_eq!(alone.position_ids[2 + n], canvas.position_ids[2 + at]);
+        }
 
         // 2b. `H3ImageKvPolicy::for_profile` invariants: `Exact` disabled, `Quality`/`Fast`
         //     mid-loop refresh at `total_steps / 2` (< `total_steps - 1`), `Aggressive` 0 refreshes,

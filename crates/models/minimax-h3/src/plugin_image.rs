@@ -18,7 +18,7 @@ use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, build_latent_keep_weights_f32,
-    is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
+    crop_edit_frame_overlap_rgb8, is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
 };
 use strassen_model::entrypoint_pkg::{
@@ -357,6 +357,12 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
+        let source_alone = match (norm.edit_frame, ref_decoded.first()) {
+            (Some(frame), Some((w, h, rgb))) if interior_preserve => {
+                Some(crop_edit_frame_overlap_rgb8(rgb, *w, *h, &frame).map_err(|e| invalid_op("crop_edit_frame_overlap", e))?)
+            }
+            _ => None,
+        };
         let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
             let (mask, overlap) = apply_h3_edit_frame(
@@ -411,7 +417,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 2. Encode Qwen3-VL layer-50 text + vision hidden states -> on-device `token_refiner`.
         let mut media_items = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
+        let source_alone = source_alone.filter(|_| can_latent_blend);
+        let first = source_alone.iter().map(|(rgb, w, h)| (*w, *h, rgb));
+        for (w, h, rgb) in first.chain(ref_decoded.iter().map(|(w, h, rgb)| (*w, *h, rgb)).skip(source_alone.iter().len())) {
             let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VISION_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
             let resized = resize_identity_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
@@ -474,6 +482,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             interior_preserve,
+            outpaint_overlap_tok_rect.filter(|_| can_latent_blend),
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if packed_latents.spatial_stats.refs_compressed > 0 {

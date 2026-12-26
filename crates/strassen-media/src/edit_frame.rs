@@ -698,6 +698,11 @@ pub fn overlap_patches((x, y, w, h): (u32, u32, u32, u32), patch_px: u32) -> Opt
     (cols > 0 && rows > 0).then_some((col, row, cols, rows))
 }
 
+/// The row and column of each patch of [`overlap_patches`], in reading order.
+pub fn patch_places((col, row, cols, rows): (u32, u32, u32, u32)) -> Vec<(f32, f32)> {
+    (row..row + rows).flat_map(|y| (col..col + cols).map(move |x| (y as f32, x as f32))).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn crop_interleaved_slice(
     src: &[u8],

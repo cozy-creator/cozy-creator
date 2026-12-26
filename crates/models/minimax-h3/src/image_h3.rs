@@ -8,6 +8,7 @@ use strassen::adapter::AttentionPolicy;
 use strassen::author::{ProbeWeightResolver, derive_manifest_from_graphs};
 use strassen::prelude::*;
 use strassen::manifest::WeightManifest;
+use strassen_media::edit_frame::patch_places;
 use tensorfs::format::Component;
 
 use crate::pdd::AdalnTableLayout;
@@ -840,6 +841,7 @@ pub fn pack_h3_image_condition_and_target_latents(
         noise_aug,
         None,
         false,
+        None,
     )?;
     Ok((packed.cond_rows, packed.target_rows, packed.cond_row_count))
 }
@@ -852,6 +854,9 @@ pub fn pack_h3_image_condition_and_target_latents(
 /// tokens carry the exact `noise_aug`-mixed 1×1 patches (bit-identical to unpruned!) and
 /// F64-averaged 2×2 pooled mixed patches at exact `(y + 0.5, x + 0.5)` centroid coordinates. Target
 /// image latents are NEVER pruned.
+///
+/// `source`: the patches of the first reference that the picture to extend fills. The model gets those alone, each at its place on the
+/// canvas (cr-629): what fills the rest for the VAE it would repeat.
 #[allow(clippy::too_many_arguments)]
 pub fn pack_h3_image_condition_and_target_latents_with_prune(
     references: &[(u32, u32, &[f32])],
@@ -862,6 +867,7 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
     noise_aug: f32,
     prune_cfg: Option<&SpatialRefPruneConfig>,
     protect_first_ref: bool,
+    source: Option<(u32, u32, u32, u32)>,
 ) -> Result<PackedH3ImageLatents> {
     if references.len() != reference_noise.len() {
         return Err(MinimaxH3Error::Geometry("references/noise len mismatch".into()));
@@ -889,7 +895,17 @@ pub fn pack_h3_image_condition_and_target_latents_with_prune(
         let (gh, gw) = ((rh / 2) as usize, (rw / 2) as usize);
         let orig_tokens = gh * gw;
 
-        if let Some(cfg) = prune_cfg
+        if let Some(rect) = source.filter(|_| idx == 0) {
+            let places = patch_places(rect);
+            for &(y, x) in &places {
+                let off = (y as usize * gw + x as usize) * patch_dim;
+                cond_rows.extend_from_slice(&mixed_patched[off..off + patch_dim]);
+            }
+            stats.record_uncompressed(places.len());
+            ref_row_count += places.len();
+            coords_per_ref.push(Some(places));
+            any_compressed = true;
+        } else if let Some(cfg) = prune_cfg
             && !(idx == 0 && protect_first_ref)
         {
             let clean_patched = patchify_video_latents(
