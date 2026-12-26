@@ -11,7 +11,7 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, ModelWorkload, QuantPolicy,
     QuantPreference,
 };
-use strassen::diffusion::{SpatialRgbGuide, f32_to_bf16_bits};
+use strassen::diffusion::{SpatialRefPruneStats, SpatialRgbGuide, f32_to_bf16_bits};
 use strassen::{DType, NoiseKey, NoiseSpec, QuantLane, Rng};
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, build_latent_keep_weights_f32,
@@ -838,6 +838,18 @@ pub fn validate_text_hidden_seq(
     }
 }
 
+/// Run `req.reusable().encode_text(te_slot, spec)` (emitting the text-encode stage first when
+/// `enter_stage` is true) and validate `encoded.hidden` against `expected_dim` and `max_tokens`.
+pub async fn encode_image_dit_prompt<'r>(
+    req: &mut strassen::prelude::Request<'r>, te_slot: &str, spec: &strassen::prelude::TextEncode<'_>,
+    expected_dim: usize, max_tokens: Option<usize>, enter_stage: bool, op: &str,
+) -> strassen::prelude::Result<(strassen::prelude::Encoded<'r>, usize)> {
+    if enter_stage { let _ = enter_text_encode_stage(req, te_slot); }
+    let encoded = req.reusable().encode_text(te_slot, spec).await?;
+    let seq = validate_text_hidden_seq(&encoded.hidden, expected_dim, max_tokens, op)?;
+    Ok((encoded, seq))
+}
+
 /// Upload an [`strassen::prelude::NdRopeTables`] `(cos, sin)` pair onto device in `dtype`.
 pub async fn import_rope_pair<'r>(
     req: &mut strassen::prelude::Request<'r>,
@@ -1214,6 +1226,52 @@ where
     Ok(PreparedImageReferences { vae_inputs, grids, rgb_guides, vlm_media, outpaint_mask, overlap_tok_rect, edit_source })
 }
 
+/// Build [`SpatialRgbGuide`]s from RGB8 `(w, h, pixels)` refs and `(lat_h, lat_w)` grids;
+/// `ratio_px = Some(r)` top-left crops when the VAE encoder trimmed border pixels.
+pub fn build_rgb8_spatial_guides(
+    enabled: bool, refs_rgb: &[(u32, u32, Vec<u8>)], latent_grids: &[(u32, u32)],
+    grid_div: u32, ratio_px: Option<usize>, op: &str,
+) -> strassen::prelude::Result<Vec<SpatialRgbGuide>> {
+    if !enabled { return Ok(Vec::new()); }
+    let err = |detail: String| strassen::prelude::AuthorError::InvalidOp { op: op.to_owned(), detail };
+    if refs_rgb.len() != latent_grids.len() {
+        return Err(err(format!("refs_rgb len ({}) != latent_grids len ({})", refs_rgb.len(), latent_grids.len())));
+    }
+    let div = grid_div.max(1);
+    refs_rgb.iter().zip(latent_grids.iter()).map(|(&(vw, vh, ref rgb), &(lh, lw))| {
+        let (w, h, gh, gw) = (vw as usize, vh as usize, (lh / div) as usize, (lw / div) as usize);
+        let (used_w, used_h) = ratio_px.map_or((w, h), |r| ((lw as usize) * r, (lh as usize) * r));
+        if used_w > w || used_h > h {
+            return Err(err(format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})")));
+        }
+        let guide = if used_w == w && used_h == h {
+            SpatialRgbGuide::from_rgb8(rgb, w, h, gh, gw)
+        } else {
+            let mut cropped = Vec::with_capacity(used_w * used_h * 3);
+            for y in 0..used_h { cropped.extend_from_slice(&rgb[y * w * 3..y * w * 3 + used_w * 3]); }
+            SpatialRgbGuide::from_rgb8(&cropped, used_w, used_h, gh, gw)
+        };
+        guide.map_err(|e| err(e.to_string()))
+    }).collect()
+}
+
+/// Emit the standard structured `tracing::info!` summary for spatial reference token compression.
+pub fn log_spatial_prune_stats(model_name: &str, enabled: bool, stats: &SpatialRefPruneStats, rgb_guided: bool) {
+    if !enabled || stats.tokens_before == 0 { return; }
+    let kept_ratio = stats.tokens_after as f64 / stats.tokens_before as f64;
+    tracing::info!(
+        refs_compressed = stats.refs_compressed,
+        tokens_before = stats.tokens_before,
+        tokens_after = stats.tokens_after,
+        kept_ratio = format_args!("{kept_ratio:.4}"),
+        full_res = stats.full_res_tokens,
+        pooled_2x2 = stats.pooled_2x2_tokens,
+        dropped_uniform = stats.dropped_uniform_tokens,
+        rgb_guided,
+        "{model_name} spatial reference token compression complete"
+    );
+}
+
 // ---- Targeted Unit Tests (Owner Rule #2: Sensitive Contracts Only) ----
 
 #[cfg(test)]
@@ -1511,5 +1569,17 @@ mod tests {
             detect_component_quant_lane(&f16_base_with_bf16_lora),
             QuantLane::Fp16
         );
+    }
+
+    #[test]
+    fn build_rgb8_spatial_guides_handles_disabled_exact_cropped_and_invalid_spans() {
+        let refs = vec![(20u32, 20u32, vec![128u8; 20 * 20 * 3])];
+        assert!(build_rgb8_spatial_guides(false, &refs, &[(4, 4)], 2, Some(4), "t").unwrap().is_empty());
+        assert_eq!(build_rgb8_spatial_guides(true, &refs, &[(4, 4)], 2, None, "t").unwrap().len(), 1);
+        // Top-left crop when latent span (16x16) < resized ref (20x20).
+        assert_eq!(build_rgb8_spatial_guides(true, &refs, &[(4, 4)], 2, Some(4), "t").unwrap().len(), 1);
+        // Overflowing latent span (32x32 > 20x20) and length mismatch fail closed.
+        assert!(build_rgb8_spatial_guides(true, &refs, &[(4, 4)], 2, Some(8), "t").is_err());
+        assert!(build_rgb8_spatial_guides(true, &refs, &[], 2, None, "t").is_err());
     }
 }

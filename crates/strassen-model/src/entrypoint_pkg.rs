@@ -154,6 +154,43 @@ where
     })
 }
 
+/// Resolve `(checkpoint, component_name)` for a VAE slot (`vae_slot`, `"transformer"`, `dit_slot`,
+/// trying exact then leaf match in order) and enforce `cozytensors/2`.
+pub fn resolve_vae_checkpoint_component<'a>(
+    weights: &'a WeightSlots, vae_slot: &'a str, dit_slot: &str,
+) -> Result<(&'a Arc<tensorfs::store::Checkpoint>, &'a str)> {
+    let ckpt = [vae_slot, "transformer", dit_slot]
+        .into_iter()
+        .find_map(|s| weights.checkpoint(s).or_else(|| weights.checkpoint_by_leaf(s)))
+        .ok_or_else(|| ModelError::Weights(format!("missing required VAE checkpoint slot `{vae_slot}`")))?;
+    if !ckpt.header().is_v2() {
+        return Err(ModelError::Weights(tensorfs::format::V2_REQUIRED_ERROR.to_owned()));
+    }
+    let comp_name = if ckpt.header().component(vae_slot).is_some() {
+        vae_slot
+    } else {
+        weights.component_name(vae_slot).filter(|c| ckpt.header().component(c).is_some()).unwrap_or(vae_slot)
+    };
+    Ok((ckpt, comp_name))
+}
+
+/// Build a [`CustomSlotMountFn`] that resolves the VAE via [`resolve_vae_checkpoint_component`],
+/// mounts it with `mount`, and stores the serialized config JSON in `slot_configs[vae_slot]`.
+pub fn vae_slot_mount<C: serde::Serialize + 'static, F>(
+    vae_slot: &'static str, dit_slot: &'static str, mount: F,
+) -> CustomSlotMountFn
+where
+    F: Fn(&CheckpointWeightStore, &str, Arc<tensorfs::store::Checkpoint>, &str) -> Result<C> + Send + Sync + 'static,
+{
+    Arc::new(move |_engine, store, weights, slot_configs, _resources| {
+        let (ckpt, comp_name) = resolve_vae_checkpoint_component(weights, vae_slot, dit_slot)?;
+        let cfg = mount(store, vae_slot, Arc::clone(ckpt), comp_name)?;
+        let json = serde_json::to_value(&cfg).map_err(|e| ModelError::Weights(format!("serialize VAE config: {e}")))?;
+        slot_configs.insert(vae_slot.into(), json);
+        Ok(())
+    })
+}
+
 /// Declarative slot mount kind executed by the host inside [`crate::HostAuthorSession`].
 #[derive(Clone)]
 pub enum SlotMountKind {
@@ -1421,5 +1458,65 @@ impl RegisteredPackage {
             Self::Typed(p) => p.validate_before_load(hints, weights),
             Self::LegacyRaw(p) => p.validate_before_load(hints, weights),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ckpt(store: &tensorfs::store::Store, tag: u8, comp_name: &str, v2: bool) -> Arc<tensorfs::store::Checkpoint> {
+        use tensorfs::format::*;
+        let obj = store.put_bytes(&vec![tag; SLAB_ALIGN as usize]).unwrap();
+        let aligned_bytes = obj.length;
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::new("test", "1", comp_name),
+            tensors: vec![Tensor { key: "w".into(), dtype: Dtype::BF16, shape: vec![1], body: Body::Data(Location { chunk: 0, offset: 0, length: 2 }) }],
+            ..Default::default()
+        };
+        let header = if v2 {
+            Header::new_v2(vec![obj], None, vec![ComponentV2 {
+                component: comp,
+                arch: "cozy.test.vae/1".into(),
+                groups: BTreeMap::from([(GROUP_PINNED_SHARED, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes })]),
+                tensor_groups: vec![GROUP_PINNED_SHARED],
+            }], Metadata::new()).unwrap()
+        } else {
+            Header::new(vec![obj], None, vec![comp], Metadata::new()).unwrap()
+        };
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+    }
+
+    #[test]
+    fn resolve_vae_checkpoint_component_preserves_fallback_order_and_refuses_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+        assert!(resolve_vae_checkpoint_component(&WeightSlots::new(), "vae", "model").is_err());
+
+        let mut w_v1 = WeightSlots::new();
+        w_v1.insert_checkpoint("vae", make_ckpt(&store, 1, "vae", false), None);
+        assert!(resolve_vae_checkpoint_component(&w_v1, "vae", "model").unwrap_err().to_string().contains(tensorfs::format::V2_REQUIRED_ERROR));
+
+        let mut w = WeightSlots::new();
+        for (idx, (slot, comp, hint)) in [
+            ("gen.models.model", "vae", None),
+            ("model", "vae", None),
+            ("gen.models.transformer", "vae", None),
+            ("transformer", "vae", None),
+            ("gen.models.vae", "vae", None),
+            ("vae", "custom_vae", Some("custom_vae")),
+        ].into_iter().enumerate() {
+            let ck = make_ckpt(&store, idx as u8 + 2, comp, true);
+            w.insert_checkpoint(slot, Arc::clone(&ck), hint.map(str::to_owned));
+            let (got_ck, got_comp) = resolve_vae_checkpoint_component(&w, "vae", "model").unwrap();
+            assert_eq!((got_ck.id().sha256.as_str(), got_comp), (ck.id().sha256.as_str(), comp));
+        }
+
+        let mount_fn = vae_slot_mount("vae", "model", |_st, slot, _ck, comp| Ok(serde_json::json!({ "slot": slot, "comp": comp })));
+        let (mut slot_configs, mut resources) = (BTreeMap::new(), BTreeMap::new());
+        mount_fn(&Engine::cpu(strassen::SmArch::Sm89), &CheckpointWeightStore::new(), &w, &mut slot_configs, &mut resources).unwrap();
+        assert_eq!(slot_configs["vae"], serde_json::json!({ "slot": "vae", "comp": "custom_vae" }));
     }
 }

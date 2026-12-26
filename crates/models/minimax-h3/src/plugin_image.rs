@@ -21,6 +21,7 @@ use strassen_media::edit_frame::{
     is_blank_edit_prompt, is_pure_outpaint, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
+use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
@@ -459,43 +460,14 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
-        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
-        if prune_cfg.is_some() {
-            let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
-            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
-                let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
-                if used_w > *vw as usize || used_h > *vh as usize {
-                    return Err(invalid_op(
-                        "minimax_h3_image::rgb_guide",
-                        format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})"),
-                    ));
-                }
-                let guide = if used_w == *vw as usize && used_h == *vh as usize {
-                    SpatialRgbGuide::from_rgb8(
-                        rgb,
-                        *vw as usize,
-                        *vh as usize,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                } else {
-                    let mut cropped = Vec::with_capacity(used_w * used_h * 3);
-                    for y in 0..used_h {
-                        let start = y * (*vw as usize) * 3;
-                        cropped.extend_from_slice(&rgb[start..start + used_w * 3]);
-                    }
-                    SpatialRgbGuide::from_rgb8(
-                        &cropped,
-                        used_w,
-                        used_h,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                }
-                .map_err(|e| invalid_op("minimax_h3_image::rgb_guide", e))?;
-                ref_rgb_guides.push(guide);
-            }
-        }
+        let ref_rgb_guides = build_rgb8_spatial_guides(
+            prune_cfg.is_some(),
+            &ref_vae_resized,
+            &ref_even_grids,
+            2,
+            Some(cfg.vae_encoder.spatial_compression_ratio()),
+            "minimax_h3_image::rgb_guide",
+        )?;
 
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
@@ -511,21 +483,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
-            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
-                / packed_latents.spatial_stats.tokens_before as f64;
-            tracing::info!(
-                refs_compressed = packed_latents.spatial_stats.refs_compressed,
-                tokens_before = packed_latents.spatial_stats.tokens_before,
-                tokens_after = packed_latents.spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = packed_latents.spatial_stats.full_res_tokens,
-                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "minimax-h3-image spatial reference token compression complete"
-            );
-        }
+        log_spatial_prune_stats(
+            "minimax-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
+        );
         let (cond_rows_f32, target_rows_f32, ref_row_count, ref_compressed_coords) = (
             packed_latents.cond_rows,
             packed_latents.target_rows,

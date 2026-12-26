@@ -31,10 +31,10 @@ use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, concat_optional_tensors,
-    decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
-    import_rope_pair, outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
-    validate_text_hidden_seq,
+    decoded_host_tensor_to_rgba8, encode_image_dit_prompt, finish_rgba8_webp_output,
+    import_rope_pair, log_spatial_prune_stats, outpaint_early_clamp_steps,
+    prepare_flow_outpaint_from_device, prepare_staged_image_references,
+    reference_conditioned_torch_cpu_noise,
 };
 use strassen_model::media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
@@ -44,7 +44,7 @@ use strassen_model::{
     ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
-    resolve_prepared_or, validate_ref_grids_tokens,
+    resolve_prepared_or, vae_slot_mount, validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -201,6 +201,7 @@ async fn encode_klein_prompt<'r>(
     req: &mut Request<'r>,
     prompt: &str,
     expected_dim: usize,
+    enter_stage: bool,
 ) -> Result<(Tensor<'r>, usize)> {
     let formatted = format_klein_chat_prompt(prompt);
     let tok_opts = TokenizeOpts {
@@ -218,13 +219,10 @@ async fn encode_klein_prompt<'r>(
         .with_max_tokens(FLUX3_MAX_TEXT_TOKENS as u32)
         .with_overflow(Overflow::Truncate)
         .with_pad_to(pad_to);
-    let encoded = req.reusable().encode_text(TE_SLOT, &te_spec).await?;
-    let seq = validate_text_hidden_seq(
-        &encoded.hidden,
-        expected_dim,
-        Some(FLUX3_MAX_TEXT_TOKENS),
-        "flux3_klein::encode_prompt",
-    )?;
+    let (encoded, seq) = encode_image_dit_prompt(
+        req, TE_SLOT, &te_spec, expected_dim, Some(FLUX3_MAX_TEXT_TOKENS), enter_stage, "flux3_klein::encode_prompt",
+    )
+    .await?;
     Ok((encoded.hidden, seq))
 }
 
@@ -1427,14 +1425,13 @@ async fn run_klein_entrypoint<'r>(
         )
     } else {
         // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
-        let _ = enter_text_encode_stage(req, TE_SLOT);
         let (pos_embeds, pos_seq) =
-            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
+            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim, true).await?;
         req.tap("text.hidden", &pos_embeds)?;
 
         let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
             Some(
-                encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim).await?,
+                encode_klein_prompt(req, &layout.negative_prompt, cfg.joint_attention_dim, false).await?,
             )
         } else {
             None
@@ -1533,20 +1530,9 @@ async fn run_klein_entrypoint<'r>(
             policy.spatial_prune.as_ref(),
         )
         .await?;
-        if policy.spatial_prune.is_some() && spatial_stats.tokens_before > 0 {
-            let kept_ratio = spatial_stats.tokens_after as f64 / spatial_stats.tokens_before as f64;
-            tracing::info!(
-                refs_compressed = spatial_stats.refs_compressed,
-                tokens_before = spatial_stats.tokens_before,
-                tokens_after = spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = spatial_stats.full_res_tokens,
-                pooled_2x2 = spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "FLUX.3 Klein spatial reference token compression complete"
-            );
-        }
+        log_spatial_prune_stats(
+            "FLUX.3 Klein", policy.spatial_prune.is_some(), &spatial_stats, !ref_rgb_guides.is_empty(),
+        );
 
         let ref_latents = concat_optional_tensors(req, ref_tensors, 0).await?;
 
@@ -2012,29 +1998,9 @@ fn finalize_klein_hints(
 }
 
 fn flux2_vae_mount() -> CustomSlotMountFn {
-    Arc::new(|_engine, store, weights, slot_configs, _resources| {
-        let ckpt = weights
-            .checkpoint(VAE_SLOT)
-            .or_else(|| weights.checkpoint_by_leaf(VAE_SLOT))
-            .or_else(|| weights.checkpoint("transformer"))
-            .or_else(|| weights.checkpoint_by_leaf("transformer"))
-            .or_else(|| weights.checkpoint(DIT_SLOT))
-            .or_else(|| weights.checkpoint_by_leaf(DIT_SLOT))
-            .ok_or_else(|| ModelError::Weights(format!("missing required VAE checkpoint slot `{VAE_SLOT}`")))?;
-        let comp_name = if ckpt.header().component(VAE_SLOT).is_some() {
-            VAE_SLOT
-        } else {
-            weights
-                .component_name(VAE_SLOT)
-                .filter(|c| ckpt.header().component(c).is_some())
-                .unwrap_or(VAE_SLOT)
-        };
-        let vae_cfg = mount_autoencoder_kl_slot(store, VAE_SLOT, Arc::clone(ckpt), comp_name)
-            .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{VAE_SLOT}`: {e}")))?;
-        let vae_cfg_json = serde_json::to_value(&vae_cfg)
-            .map_err(|e| ModelError::Weights(format!("serialize VAE config: {e}")))?;
-        slot_configs.insert(VAE_SLOT.into(), vae_cfg_json);
-        Ok(())
+    vae_slot_mount(VAE_SLOT, DIT_SLOT, |store, slot, ckpt, comp| {
+        mount_autoencoder_kl_slot(store, slot, ckpt, comp)
+            .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{slot}`: {e}")))
     })
 }
 

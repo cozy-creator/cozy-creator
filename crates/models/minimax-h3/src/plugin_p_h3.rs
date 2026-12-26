@@ -21,6 +21,7 @@ use strassen_media::edit_frame::{
     is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
+use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_stats};
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
@@ -553,21 +554,9 @@ async fn run_ph3_entrypoint<'r>(
             None => None,
         };
         let target_init = upscale_init.as_deref().unwrap_or(&draws.target_noise);
-        let mut ref_rgb_guides = Vec::with_capacity(if prune_cfg.is_some() { ref_vae_resized.len() } else { 0 });
-        if prune_cfg.is_some() {
-            for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_grids.iter()) {
-                ref_rgb_guides.push(
-                    SpatialRgbGuide::from_rgb8(
-                        rgb,
-                        *vw as usize,
-                        *vh as usize,
-                        (lh / 2) as usize,
-                        (lw / 2) as usize,
-                    )
-                    .map_err(|e| invalid_op("p_h3_image::rgb_guide", e))?,
-                );
-            }
-        }
+        let ref_rgb_guides = build_rgb8_spatial_guides(
+            prune_cfg.is_some(), &ref_vae_resized, &ref_grids, 2, None, "p_h3_image::rgb_guide",
+        )?;
         let packed_latents = pack_h3_image_condition_and_target_latents_with_prune(
             &ref_slices,
             &ref_noise_slices,
@@ -580,21 +569,9 @@ async fn run_ph3_entrypoint<'r>(
             norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
-        if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {
-            let kept_ratio = packed_latents.spatial_stats.tokens_after as f64
-                / packed_latents.spatial_stats.tokens_before as f64;
-            tracing::info!(
-                refs_compressed = packed_latents.spatial_stats.refs_compressed,
-                tokens_before = packed_latents.spatial_stats.tokens_before,
-                tokens_after = packed_latents.spatial_stats.tokens_after,
-                kept_ratio = format_args!("{kept_ratio:.4}"),
-                full_res = packed_latents.spatial_stats.full_res_tokens,
-                pooled_2x2 = packed_latents.spatial_stats.pooled_2x2_tokens,
-                dropped_uniform = packed_latents.spatial_stats.dropped_uniform_tokens,
-                rgb_guided = !ref_rgb_guides.is_empty(),
-                "p-h3-image spatial reference token compression complete"
-            );
-        }
+        log_spatial_prune_stats(
+            "p-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
+        );
         let (cond_rows_f32, target_rows_f32, cond_rows, ref_compressed_coords) = (
             packed_latents.cond_rows,
             packed_latents.target_rows,
