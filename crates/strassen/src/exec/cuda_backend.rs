@@ -1924,6 +1924,25 @@ impl LiveExecBackend {
         false
     }
 
+    /// The bytes that the slots of each of these layers have copied in since it got them. The card has to be read for that.
+    pub(crate) fn expert_bytes_copied(&self, layers: &[ExpertLayer]) -> Vec<u64> {
+        #[cfg(feature = "cuda")]
+        match self.expert_copies() {
+            Ok(rooms) => {
+                let of = |layer: &ExpertLayer| {
+                    let (_, weights) = layer.weights.up_proj.scoped_cache_key();
+                    let is_its = |room: &str| room.split_once(ROOM).is_some_and(|(of, _)| of == weights);
+                    let room = rooms.iter().find(|(room, ..)| is_its(room));
+                    room.map_or(0, |(_, copied, _, bytes)| u64::from(*copied) * bytes)
+                };
+                return layers.iter().map(of).collect();
+            }
+            Err(err) => tracing::warn!("what the expert slots copied can't be read: {err}"),
+        }
+        let _ = layers;
+        Vec::new()
+    }
+
     pub(crate) fn has_experts_in_ram(&self, layer: &ExpertLayer) -> bool {
         #[cfg(feature = "cuda")]
         if let Some(state) = &self.cuda_state {
