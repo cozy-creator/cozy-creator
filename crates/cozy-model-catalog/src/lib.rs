@@ -727,4 +727,63 @@ mod tests {
             assert_eq!(caps.concurrency, ConcurrencyMode::Exclusive, "{flagship}/quantize must be exclusive");
         }
     }
+
+    #[test]
+    fn minimax_h3_image_recipes_preserve_vae_decoder_and_expose_optional_vae_slot() {
+        let spec = &models::minimax_h3_image::SPEC;
+        let doc = spec.to_package_manifest_json();
+        let emitted_recipes = doc["recipes"].as_array().expect("minimax-h3-image manifest recipes");
+        for (lane, expected_fp) in [
+            ("int8", "sha256:c7a5150efd168a3ea1878fe9babd4e1840e53842d860b9385f296eb635929e97"),
+            ("nvfp4", "sha256:f7b433b0cb3fc9997563f13df6e7a0492a3fc125cf92055e116f13dc2a7cc645"),
+        ] {
+            let recipe = spec
+                .recipes
+                .iter()
+                .find(|r| r.lane == lane)
+                .unwrap_or_else(|| panic!("missing minimax-h3-image `{lane}` recipe"));
+            assert_eq!(
+                recipe.plan.components,
+                &["transformer"],
+                "minimax-h3-image `{lane}` recipe must not quantize `vae_decoder` (cr-666)"
+            );
+            assert!(
+                recipe
+                    .plan
+                    .include
+                    .iter()
+                    .all(|pat| !pat.starts_with("vae_decoder.")),
+                "minimax-h3-image `{lane}` recipe must exclude `vae_decoder.*` patterns"
+            );
+            assert_eq!(
+                recipe.fingerprint, expected_fp,
+                "minimax-h3-image `{lane}` recipe fingerprint must match updated canonical plan JSON"
+            );
+            let emitted = emitted_recipes
+                .iter()
+                .find(|r| r["lane"] == lane)
+                .unwrap_or_else(|| panic!("missing emitted `{lane}` recipe"));
+            assert_eq!(emitted["fingerprint"], expected_fp);
+            assert_eq!(emitted["plan"]["components"], json!(["transformer"]));
+            let canonical_plan = serde_json::to_string(&emitted["plan"]).unwrap();
+            assert!(!canonical_plan.contains("vae_decoder"), "{lane} canonical plan leaked vae_decoder: {canonical_plan}");
+        }
+
+        let generate = spec.entrypoint("generate").expect("generate entrypoint");
+        let slots = generate.slots.expect("minimax-h3-image/generate slots");
+        let vae = slots
+            .iter()
+            .find(|s| s.name == "vae")
+            .expect("minimax-h3-image/generate must expose optional companion `vae` slot");
+        assert!(!vae.required, "companion `vae` slot must be optional");
+        assert_eq!(vae.default_ref, None, "companion `vae` slot must have no forced default_ref");
+        assert_eq!(vae.components, &["vae_decoder"]);
+
+        let primary_slots: Vec<&str> = slots
+            .iter()
+            .filter(|s| s.required && s.primary == Some(true))
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(primary_slots, vec!["model"]);
+    }
 }
