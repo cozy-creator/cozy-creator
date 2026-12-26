@@ -202,7 +202,8 @@ pub fn estimate_invoke_activation_working_set(
             let tokens = tokens.div_ceil(cards).max(1);
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
-        (bytes(most, whole, 0), bytes(fewest, cut, pairs))
+        let beside_steps = vmm_align_saturating(g.beside_steps_bytes);
+        (bytes(most, whole, 0).max(beside_steps), bytes(fewest, cut, pairs).max(beside_steps))
     } else {
         let max_default = 256 * 1024 * 1024;
         let raw = (total_weight_bytes / 16).clamp(min_page, max_default);
@@ -1613,7 +1614,11 @@ mod tests {
         // An upscale to 2160p computes one window at a time, and that does fit.
         let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
         assert!(refused(admit(12, upscale)));
-        assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920)).is_ok());
+        let by_windows = upscale.with_sequence_tokens(97_920, 97_920);
+        assert!(admit(12, by_windows).is_ok());
+        // Its latents are upscaled whole before that, which needs more than a window.
+        let with_latents = by_windows.with_beside_steps_bytes(8_256 * MIB);
+        assert!(admit(6, by_windows).is_ok() && refused(admit(8, with_latents)) && admit(10, with_latents).is_ok());
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
         let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);

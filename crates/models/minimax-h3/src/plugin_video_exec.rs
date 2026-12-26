@@ -97,7 +97,7 @@ use crate::runner::{
     detect_outlier_key_blocks, load_h3_block_norm_weights_from_store,
 };
 use crate::upscale::{
-    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
+    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig, latent_resizer_bytes,
     Upscale2kPlan, UpscaleResolution, blend_temporal_windows, forward_latent_resizer_3d,
     mount_latent_resizer_3d,
 };
@@ -1567,14 +1567,18 @@ struct RetakeWindow {
 }
 
 impl MinimaxH3UpscaleRequest {
-    /// Rows of one step, which computes one window of the video.
-    pub(crate) fn step_rows(&self) -> Option<(usize, usize)> {
+    /// Rows of one step, which computes one window of the video, and what upscaling its latents needs before that: they are
+    /// upscaled whole.
+    pub(crate) fn needs(&self) -> Option<((usize, usize), u64)> {
         let (probe, frames) = self.video.probe_video()?;
         let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
         let draft = resolve_upscale_draft_hw(probe.height, probe.width, self.resolution);
         let plan =
             Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
-        plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()
+        let rows = plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()?;
+        let resizer = LatentResizer3DConfig::canonical();
+        let latents = plan.upscale_passes_latent_hw.iter().map(|&hw| latent_resizer_bytes(&resizer, latent_frames as usize, hw)).max();
+        Some((rows, latents.unwrap_or(0)))
     }
 }
 

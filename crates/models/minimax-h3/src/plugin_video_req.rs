@@ -2036,7 +2036,8 @@ impl MinimaxH3PreparedRequest {
             }
             Self::Upscale(r) => {
                 let (comp_h, comp_w, _kept_h) = r.resolution.canonical_16_9();
-                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES), r.step_rows())
+                let (rows, latents) = r.needs().unzip();
+                (DenoiseGeometry::video(comp_w, comp_h, H3_MIN_FRAMES).with_beside_steps_bytes(latents.unwrap_or(0)), rows)
             }
             Self::Orbit(r) => (
                 DenoiseGeometry::video(r.width, r.height, ORBIT_GENERATED_FRAMES),
@@ -2220,10 +2221,15 @@ mod tests {
             panic!("expected an upscale");
         };
         (upscale.video, upscale.resolution) = (MediaSource::Staged(clip), UpscaleResolution::R768p);
-        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale.clone()).denoise_geometry(None);
         let window = 17 * clip_rows as u32;
         assert_eq!(geometry.sequence_tokens, Some((window, window)));
         assert!(!geometry.length_counts, "a shorter video has the same windows");
+        // To more than 768p its latents are upscaled before that, all 17 at once.
+        assert_eq!(geometry.beside_steps_bytes, 0);
+        upscale.resolution = UpscaleResolution::R1440p;
+        let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
+        assert!(geometry.beside_steps_bytes > 1 << 30, "{}", geometry.beside_steps_bytes);
         // 5 s is the shortest video, so only its clip can be shorter.
         let shorter = |req: &MinimaxH3Request| MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry(None).length_counts;
         assert!(!shorter(&plain) && shorter(&with_clip));
