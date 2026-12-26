@@ -10671,10 +10671,7 @@ fn give_back_ram(ram: executor_api::GiveBackRam) -> bool {
     let budget = varena::global_pinned_host_budget();
     budget.owe(bytes, needed);
     let freed = strassen::author::drop_saved_chats(bytes);
-    if freed > 0 {
-        budget.gave_back(freed);
-        platform::heap::give_back();
-    }
+    budget.gave_back(freed);
     freed > 0
 }
 

@@ -99,6 +99,8 @@ pub fn drop_saved_chats(bytes: usize) -> usize {
         }
     }
     if freed > 0 {
+        // Else the allocator keeps it for a while, and the computer has no more free RAM than before.
+        platform::heap::give_back();
         tracing::info!("{} MiB of saved chats made way in RAM", freed >> 20);
     }
     freed

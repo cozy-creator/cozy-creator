@@ -1597,7 +1597,9 @@ impl AuthorSession {
     /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
     /// that RAM has no room for is dropped, as it can be read again.
     fn leave_saved_chats(&mut self, bytes: u64) {
-        let Some(weights) = self.weights.as_ref().filter(|_| !self.llm_prefix_cache.is_empty()).and_then(|store| store.content()) else {
+        // The ranks of a gang have to keep a chat together, or lose it together.
+        let weights = self.weights.as_ref().filter(|_| self.backend.process_group().is_none());
+        let Some(weights) = weights.filter(|_| !self.llm_prefix_cache.is_empty()).and_then(|store| store.content()) else {
             // Nobody could tell later whose they are.
             return self.clear_llm_prefix_cache();
         };
