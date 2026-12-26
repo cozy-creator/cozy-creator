@@ -830,7 +830,7 @@ pub struct RunSpec {
     /// (its run identity, `sha256` of the spec as sent, access aside) adopts what the item made ready.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub predicted: Option<String>,
-    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
     pub priority: Priority,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1359,6 +1359,11 @@ fn known_priority<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Prior
     Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
+/// A run isn't refused, and what's stored not unreadable, for a priority only a newer cozy knows.
+pub fn priority_or_normal<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Priority, D::Error> {
+    Ok(known_priority(d)?.unwrap_or_default())
+}
+
 /// One request field served other than as sent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1511,7 +1516,7 @@ pub struct EstimateJob {
     /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
     #[serde(skip_serializing_if = "is_zero")]
     pub files_bytes: u64,
-    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
     pub priority: Priority,
 }
 
@@ -2010,7 +2015,7 @@ pub struct Queued {
     /// Machine GPU indices this run currently holds (empty while queued or on CPU).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpus: Vec<u32>,
-    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
     pub priority: Priority,
 }
 
@@ -2738,7 +2743,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<RunSpec>("{}").unwrap().priority, Priority::Normal);
         assert!(Priority::Batch < Priority::Normal && Priority::Normal < Priority::Interactive);
         // A run's record is read whole, whatever word it has: release candidates of 0.30.0 had two others, and a newer cozy may have more.
-        assert!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).is_err());
+        assert_eq!(serde_json::from_value::<RunSpec>(serde_json::json!({"priority": "later"})).unwrap().priority, Priority::Normal);
         let read = |word: &str| serde_json::from_value::<Outcome>(serde_json::json!({"status": "succeeded", "gpu_width": 2, "priority": word})).unwrap();
         for (word, priority) in [("later", None), ("speculative", Some(Priority::Batch)), ("batch", Some(Priority::Batch)), ("background", Some(Priority::Normal)), ("normal", Some(Priority::Normal)), ("interactive", Some(Priority::Interactive))] {
             assert_eq!(read(word), Outcome { status: "succeeded".into(), gpu_width: Some(2), priority, ..Default::default() });

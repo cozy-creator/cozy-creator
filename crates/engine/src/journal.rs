@@ -70,7 +70,7 @@ pub(crate) struct Invocation {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub family: String,
     /// As it was asked for; what a run calls has its caller's (cl-1607). What it runs at: `priority()`.
-    #[serde(default, skip_serializing_if = "api::machine::Priority::is_normal")]
+    #[serde(default, skip_serializing_if = "api::machine::Priority::is_normal", deserialize_with = "api::machine::priority_or_normal")]
     pub priority: api::machine::Priority,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
