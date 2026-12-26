@@ -50,13 +50,38 @@ struct Reply {
     segments: Vec<Segment>,
 }
 
-/// What can be wrong with an answer that has the right form: told to the language model when it's asked again, and to the person if it stays.
-const NAME_LOST: &str = "a name the prompt has in angle brackets is missing";
-const LINE_LOST: &str = "something the prompt has in quotation marks is missing, changed or there twice";
-const LINE_MORE: &str = "there are words in quotation marks that the prompt doesn't have";
+/// What can be wrong with an answer that has the right form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Wrong {
+    /// These are missing, each as the language model was given it.
+    Names(Vec<String>),
+    LineLost,
+    LineMore,
+}
+
+impl Wrong {
+    /// For the language model, when it's asked again.
+    fn told(&self) -> String {
+        match self {
+            Self::Names(names) => format!("this was missing: {}", names.join(", ")),
+            Self::LineLost => "something the description has in quotation marks was missing, changed or there twice".into(),
+            Self::LineMore => "there were words in quotation marks that the description doesn't have".into(),
+        }
+    }
+
+    /// For the person, if it stays.
+    pub(crate) fn said(&self) -> String {
+        let what = match self {
+            Self::Names(_) => "a name you wrote in angle brackets is missing",
+            Self::LineLost => "something you wrote in quotation marks is missing, changed or there twice",
+            Self::LineMore => "there are words in quotation marks that you didn't write",
+        };
+        format!("In the description as it's divided, {what}.")
+    }
+}
 
 /// The request to the language model. `wrong`: what was wrong with its last answer.
-pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong: &[&str]) -> Map<String, Value> {
+pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong: &[Wrong]) -> Map<String, Value> {
     let text = |least: u32| json!({"type": "string", "minLength": least, "maxLength": MOST});
     let record = |fields: &[(&str, Value)]| {
         let names: Vec<_> = fields.iter().map(|(name, _)| *name).collect();
@@ -80,7 +105,7 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
     let said = json!({"description": description, "names": names, "never_describe": pictures, "segments": segments});
     let system = match wrong {
         [] => GUIDE.to_owned(),
-        wrong => format!("{GUIDE}\nYou were asked this before, and in your answer {}. Avoid that.", wrong.join(", and ")),
+        wrong => format!("{GUIDE}\nYou were asked this before, and in your answer {}. Avoid that.", wrong.iter().map(Wrong::told).collect::<Vec<_>>().join(", and ")),
     };
     let mut payload = Map::new();
     payload.insert("system".into(), system.into());
@@ -97,7 +122,7 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], wrong
 }
 
 /// The reply, and what's wrong with it.
-pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String]) -> std::result::Result<(Divided, Vec<&'static str>), String> {
+pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String]) -> std::result::Result<(Divided, Vec<Wrong>), String> {
     let text = api::think::strip_think_blocks(raw);
     let mut said: Value = serde_json::from_str(api::param_inference::strip_markdown_fence(&text)).unwrap_or_default();
     if let Some(same) = said.get_mut("same").and_then(Value::as_object_mut) && let Some(place) = same.remove(PLACE) {
@@ -119,7 +144,11 @@ pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String
     let said = words(prompt);
     for name in names.iter().filter(|name| pictures.contains(name)) {
         let label = format!("<{name}>");
-        let mut there = false;
+        // A place in a picture is only named, too.
+        if let Some(rest) = same.place.strip_prefix(&label).and_then(described) {
+            same.place = shown(&label, rest, &said);
+        }
+        let mut there = same.place.contains(&label);
         for entry in &mut same.people {
             if let Some(rest) = entry.strip_prefix(&label).and_then(described) {
                 *entry = shown(&label, rest, &said);
@@ -134,21 +163,26 @@ pub(crate) fn answered(raw: &str, prompt: &str, count: usize, pictures: &[String
     let mut wrong = vec![];
     let all = || same.people.iter().chain([&same.look, &same.place, &same.light, &same.camera, &same.sound, &same.music])
         .chain(divided.segments.iter().flat_map(|segment| [&segment.happens, &segment.ends]));
-    if labels(prompt).any(|label| !all().any(|text| text.contains(label))) {
-        wrong.push(NAME_LOST);
+    let lost = labels(prompt).filter(|label| !all().any(|text| text.contains(label)));
+    let mut lost: Vec<String> = lost.map(|label| if label.contains(':') { label } else { &label[1..label.len() - 1] }.to_owned()).collect();
+    lost.dedup();
+    if !lost.is_empty() {
+        wrong.push(Wrong::Names(lost));
     }
     let lines = |text: &str| quoted(text).into_iter().map(|at| words(&text[at])).filter(|line| !line.is_empty()).collect::<Vec<_>>();
     let (asked, heard) = (lines(prompt), divided.segments.iter().flat_map(|segment| lines(&segment.happens)).collect::<Vec<_>>());
+    // What can be read, on a sign or a boat, may be in the place as well.
+    let read: Vec<_> = [&same.look, &same.place, &same.camera, &same.sound, &same.music].into_iter().chain(&same.people).flat_map(|text| lines(text)).collect();
     let within = |line: &[String], whole: &[String]| whole.windows(line.len()).any(|part| part == line);
     let count = |line: &Vec<String>, of: &[Vec<String>]| match of.iter().filter(|other| *other == line).count() {
         0 => of.iter().filter(|other| within(line, other)).count(),
         same => same,
     };
-    if asked.iter().any(|line| count(line, &heard) != count(line, &asked)) {
-        wrong.push(LINE_LOST);
+    if asked.iter().any(|line| count(line, &heard) != count(line, &asked) && (count(line, &heard) > 0 || count(line, &read) == 0)) {
+        wrong.push(Wrong::LineLost);
     }
     if heard.iter().any(|line| !asked.iter().any(|asked| within(line, asked) || within(asked, line))) {
-        wrong.push(LINE_MORE);
+        wrong.push(Wrong::LineMore);
     }
     Ok((divided, wrong))
 }
@@ -174,9 +208,14 @@ fn of_a_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Whether `c` beside a name makes it another word. Chinese, Japanese and Thai write words without a space between them.
+/// Chinese, Japanese and Thai write words without a space between them.
+fn unspaced(c: char) -> bool {
+    matches!(c, '\u{0e00}'..='\u{0e7f}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')
+}
+
+/// Whether `c` beside a name makes it another word.
 fn joins(c: char) -> bool {
-    of_a_word(c) && !matches!(c, '\u{0e00}'..='\u{0e7f}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}')
+    of_a_word(c) && !unspaced(c)
 }
 
 /// `text` with each whole one of `names`, the longest first, in angle brackets. What somebody says stays as it is.
@@ -211,7 +250,7 @@ fn named(text: &str, names: &[String]) -> String {
 
 /// What an entry of `people` says of its name, `rest` being what follows that; None: it's about somebody else ("Amy's dog").
 fn described(rest: &str) -> Option<&str> {
-    const SIGNS: [char; 8] = [':', '-', '–', '—', ',', ';', '(', '.'];
+    const SIGNS: [char; 12] = [':', '-', '–', '—', ',', ';', '(', '.', '：', '，', '、', '（'];
     let said = rest.trim_start();
     (said.is_empty() || said.starts_with(SIGNS)).then(|| said.trim_start_matches(|c| SIGNS.contains(&c) || c == ' '))
 }
@@ -219,13 +258,14 @@ fn described(rest: &str) -> Option<&str> {
 /// The entry for somebody shown in a picture: `label`, and of their looks only what the person wrote themselves, whose words are `said`. The
 /// language model tends to make up the rest, which works against the picture.
 fn shown(label: &str, rest: &str, said: &[String]) -> String {
+    const LITTLE: [&str; 14] = ["with", "from", "over", "under", "into", "and", "the", "her", "his", "ein", "eine", "einer", "einem", "einen"];
     let theirs = |part: &&str| {
-        let all = words(part);
+        let all: Vec<String> = words(part).into_iter().filter(|word| !LITTLE.contains(&word.as_str())).collect();
         let long: Vec<_> = all.iter().filter(|word| word.chars().count() > 3).collect();
         let telling = if long.is_empty() { all.iter().collect() } else { long };
         !telling.is_empty() && telling.iter().filter(|word| said.contains(word)).count() * 2 >= telling.len()
     };
-    let kept: Vec<&str> = rest.split([',', ';', '(', ')', '.']).map(str::trim).filter(theirs).collect();
+    let kept: Vec<&str> = rest.split([',', ';', '(', ')', '.', '，', '、', '；', '（', '）', '。']).map(str::trim).filter(theirs).collect();
     if kept.is_empty() { label.to_owned() } else { format!("{label}: {}", kept.join(", ")) }
 }
 
@@ -253,12 +293,20 @@ fn quoted(text: &str) -> Vec<std::ops::Range<usize>> {
     found
 }
 
-/// The words of `text`, without capitals, marks and apostrophes.
+/// The words of `text`, without capitals, marks and apostrophes; where words aren't written apart, its characters.
 fn words(text: &str) -> Vec<String> {
-    text.split(|c: char| !of_a_word(c) && !matches!(c, '\'' | '’'))
-        .map(|word| word.chars().filter(|c| of_a_word(*c)).flat_map(char::to_lowercase).collect::<String>())
-        .filter(|word| !word.is_empty())
-        .collect()
+    let (mut words, mut word) = (vec![], String::new());
+    for c in text.chars().chain([' ']) {
+        match c {
+            c if joins(c) => word.extend(c.to_lowercase()),
+            '\'' | '’' => {}
+            c => {
+                words.extend(Some(std::mem::take(&mut word)).filter(|word| !word.is_empty()));
+                words.extend(unspaced(c).then(|| c.to_string()));
+            }
+        }
+    }
+    words
 }
 
 #[cfg(test)]
@@ -273,7 +321,7 @@ mod tests {
         }).to_string()
     }
 
-    fn wrong(prompt: &str, happens: &[&str]) -> Vec<&'static str> {
+    fn wrong(prompt: &str, happens: &[&str]) -> Vec<Wrong> {
         answered(&reply(&[], happens), prompt, happens.len(), &[]).unwrap().1
     }
 
@@ -281,15 +329,15 @@ mod tests {
     fn a_spoken_line_is_there_once_and_as_it_was_written() {
         let prompt = "She says \"Look!\", then: „Nein.“ He answers 'I can't, Amy's gone.'";
         let all = ["She says \"Look!\" and \"Nein\".", "He sighs: \"I can't, Amy's gone.\""];
-        assert_eq!(wrong(prompt, &all), Vec::<&str>::new());
+        assert_eq!(wrong(prompt, &all), vec![]);
         // A field is called `look`, and "no" is in "snow" and in what isn't spoken.
-        assert_eq!(wrong(prompt, &["She points. \"Nein\"", all[1]]), [LINE_LOST]);
-        assert_eq!(wrong("\"No.\"", &["There is no wind in the snow."]), [LINE_LOST]);
-        assert_eq!(wrong(prompt, &[all[0], "He sighs."]), [LINE_LOST]);
-        assert_eq!(wrong(prompt, &[all[0], all[1], all[1]]), [LINE_LOST]);
-        assert_eq!(wrong("\"No.\" he says. \"No.\"", &["\"No.\"", "\"No!\""]), Vec::<&str>::new());
-        assert_eq!(wrong(prompt, &[all[0], all[1], "\"And now?\""]), [LINE_MORE]);
-        assert_eq!(wrong("the dogs' bowl, 5'10\" tall", &["Amy's dog eats."]), Vec::<&str>::new());
+        assert_eq!(wrong(prompt, &["She points. \"Nein\"", all[1]]), [Wrong::LineLost]);
+        assert_eq!(wrong("\"No.\"", &["There is no wind in the snow."]), [Wrong::LineLost]);
+        assert_eq!(wrong(prompt, &[all[0], "He sighs."]), [Wrong::LineLost]);
+        assert_eq!(wrong(prompt, &[all[0], all[1], all[1]]), [Wrong::LineLost]);
+        assert_eq!(wrong("\"No.\" he says. \"No.\"", &["\"No.\"", "\"No!\""]), vec![]);
+        assert_eq!(wrong(prompt, &[all[0], all[1], "\"And now?\""]), [Wrong::LineMore]);
+        assert_eq!(wrong("the dogs' bowl, 5'10\" tall", &["Amy's dog eats."]), vec![]);
         assert!(answered(&reply(&[], &["a", "b"]), "", 3, &[]).unwrap_err().contains("not 3"));
         assert!(answered("Sure! Here it is", "", 2, &[]).is_err());
     }
@@ -306,11 +354,11 @@ mod tests {
         assert_eq!(divided.same.place, "a stage in the snow");
         // Not shown in a picture: her voice, say. What Qwen4 writes about her stays.
         assert_eq!(divided.same.people, ["<Car>", "<Red Car>", "<Amy>: a woman"]);
-        assert_eq!(wrong, [LINE_MORE]);
+        assert_eq!(wrong, [Wrong::LineMore]);
         let lost = |happens: &str| answered(&reply(&[], &[happens]), prompt, 1, &[]).unwrap().1;
-        assert_eq!(lost("The woman, Red Car, Car, <Edit:Audio1>"), Vec::<&str>::new(), "her name is in `ends`");
-        assert_eq!(lost("Amy, Red Car, <Edit:Audio1>"), [NAME_LOST]);
-        assert_eq!(lost("Amy, Red Car, Car"), [NAME_LOST]);
+        assert_eq!(lost("The woman, Red Car, Car, <Edit:Audio1>"), vec![], "her name is in `ends`");
+        assert_eq!(lost("Amy, Red Car, <Edit:Audio1>"), [Wrong::Names(vec!["Car".into()])]);
+        assert_eq!(lost("Amy, Red Car, Car"), [Wrong::Names(vec!["<Edit:Audio1>".into()])]);
         assert_eq!(named("Amyが歩く。<Red Car>", &["Red Car".into(), "Amy".into(), "Car".into()]), "<Amy>が歩く。<Red Car>");
     }
 
@@ -329,12 +377,22 @@ mod tests {
         let others = ["Amy's dog: a small brown terrier", "Amy-Lou: a girl of six", "Amyl: a man of fifty", "Amy"];
         assert_eq!(people(prompt, &others), ["<Amy>'s dog: a small brown terrier", "Amy-Lou: a girl of six", "Amyl: a man of fifty", "<Amy>"]);
         assert_eq!(people(prompt, &["a dog: brown"]), ["<Amy>", "a dog: brown"]);
+        assert_eq!(people(prompt, &["Amy: a woman with a long dark coat"]), ["<Amy>"]);
+        assert_eq!(people("<Amy>は赤いドレスを着ている。", &["Amy：赤いドレス、茶色の長い髪"]), ["<Amy>: 赤いドレス"]);
+        // A place in a picture, and a name painted on a boat.
+        let mut said: Value = serde_json::from_str(&reply(&["Tom: a man of sixty"], &["Tom waves."])).unwrap();
+        said["same"][PLACE] = "Harbour, a stone quay with a boat called \"Marie\"".into();
+        let (divided, wrong) = answered(&said.to_string(), "Tom in <Harbour>, by the boat \"Marie\".", 1, &["Harbour".to_owned()]).unwrap();
+        assert_eq!((divided.same.people.len(), divided.same.place.as_str()), (1, "<Harbour>"));
+        assert_eq!(wrong, [Wrong::LineLost]);
+        said["same"][PLACE] = "A quay with a boat called \"Marie\", Harbour".into();
+        assert_eq!(answered(&said.to_string(), "Tom in <Harbour>, by the boat \"Marie\".", 1, &["Harbour".to_owned()]).unwrap().1, vec![]);
     }
 
     #[test]
     fn the_form_asks_for_exactly_the_segments_and_no_brackets() {
         let segments = [json!({"start_s": 0.0, "end_s": 12.3}), json!({"start_s": 12.3, "end_s": 24.0})];
-        let asked = |wrong: &[&str]| asked("<Amy> waves at <Tom> and <Edit:Video1>", &segments, &["Amy".to_owned()], wrong);
+        let asked = |wrong: &[Wrong]| asked("<Amy> waves at <Tom> and <Edit:Video1>", &segments, &["Amy".to_owned()], wrong);
         let payload = asked(&[]);
         assert_eq!(payload["schema"]["properties"]["segments"]["minItems"], 2);
         assert_eq!(payload["schema"]["properties"]["segments"]["maxItems"], 2);
@@ -347,6 +405,7 @@ mod tests {
             assert!(GUIDE.contains(&format!("`{key}`")), "the guide says nothing of `{key}`");
         }
         assert_eq!(payload["system"], GUIDE);
-        assert!(asked(&[LINE_LOST])["system"].as_str().unwrap().contains(LINE_LOST));
+        let again = asked(&[Wrong::Names(vec!["Tom".into()]), Wrong::LineLost]);
+        assert!(again["system"].as_str().unwrap().ends_with("this was missing: Tom, and something the description has in quotation marks was missing, changed or there twice. Avoid that."));
     }
 }
