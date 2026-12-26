@@ -566,10 +566,10 @@ fn a_render_is_a_persons_to_agree_to() {
 
         let did = chat.does("", &render(&["shot_2"])).await;
         assert!(did[0].failed && did[0].output.contains("weren't asked again"), "{did:?}");
-        chat.answers("All right, render shot_2", &render(&["shot_2"]));
+        chat.answers("All right, render shot_2 twice", &[("render", json!({"names": ["shot_2"], "takes": 2}))]);
         chat.till(|chat| chat.work().iter().any(|work| work.asks.is_some())).await;
         let (status, now) = chat.says(json!({"say": "agree", "answer": id_of(3), "asked": asks(&chat)})).await;
-        assert_eq!(status, 200, "{now}");
+        assert_eq!((status, renders(&chat)), (200, 2), "{now}");
         assert_eq!(chat.says(json!({"say": "refuse", "answer": id_of(3), "call": "call_0"})).await.0, 409);
         // It waits for the rental: someone stops it on its own box, and the chat goes on by that.
         let _ = chat.asks(reqwest::Method::POST, "cancel", json!({"names": ["shot_2"]})).await;
