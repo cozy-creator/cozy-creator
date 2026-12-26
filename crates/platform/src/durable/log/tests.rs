@@ -1,6 +1,6 @@
 //! What a disk has of a database and its log, beside what Linux has of them in memory: a flush takes there what was written since the one
 //! before, and forgets what the disk refuses.
-use super::Log;
+use super::{Index, Log};
 use crate::durable::{Durable, FileAt as _, sealed, torn::beside};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::{
@@ -473,6 +473,42 @@ fn what_another_saved_is_not_written_again() {
     assert!(disk().as_ref().unwrap().repairs.is_empty() && project.files() == was);
 }
 
+/// What its index says of the log at `path`, which hasn't begun anew.
+fn index(path: &Path) -> Index {
+    let log = fs::read(path).unwrap();
+    let word = |at: usize| u32::from_be_bytes(log[at..at + 4].try_into().unwrap());
+    let page = word(8) as usize;
+    let last = (32..log.len() - 24 - page)
+        .step_by(24 + page)
+        .rfind(|at| word(at + 4) != 0)
+        .unwrap();
+    Index {
+        page: page as u64,
+        pages: ((last - 32) / (24 + page) + 1) as u64,
+        copied: 0,
+        salts: log[16..24].try_into().unwrap(),
+        sum: [word(last + 16), word(last + 20)],
+    }
+}
+
+/// This process saves twice between a repair's look at the log and its turn: neither is taken for another program's, for which all later
+/// saves would be refused.
+#[test]
+fn two_saves_beside_a_repair_are_no_other_program_s() {
+    let project = Project::new();
+    put(&project.writer, 6).unwrap();
+    let looked = index(&project.log());
+    put(&project.writer, 7).unwrap();
+    put(&project.writer, 8).unwrap();
+    let log = Log::opened(&project.log(), false);
+    project.refuses(&[ALL]);
+    assert!(log.flush(true).is_err());
+    log.again(&looked, false).unwrap();
+    project.save(9).unwrap();
+    assert_eq!(project.cut(), 9);
+    log.closed();
+}
+
 /// The room taken ahead of a save is lost alone: it gets there all the same, as nothing could read or write a block of it later.
 #[test]
 fn the_room_behind_a_save_is_written_again_too() {
@@ -669,16 +705,21 @@ fn a_refused_flush_is_refused_to_all_who_wait_for_it() {
     log.closed();
 }
 
-/// Another program's save is flushed before a checkpoint copies it, though this process wrote nothing since its own last flush.
+/// Another program's save is flushed before a checkpoint copies it, though this process wrote nothing since its own last flush. So too
+/// if the checkpoint has a connection of its own.
 #[test]
 fn a_checkpoint_flushes_what_another_saved() {
-    let project = Project::new();
-    let other = Connection::open(&project.path).unwrap();
-    other.execute_batch("PRAGMA synchronous=OFF").unwrap();
-    put(&other, 6).unwrap();
-    assert_eq!(project.cut(), 5);
-    copy_all(&project.writer, "PASSIVE").unwrap();
-    assert_eq!(project.cut(), 6);
+    for own in [true, false] {
+        let project = Project::new();
+        let other = Connection::open(&project.path).unwrap();
+        other.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        put(&other, 6).unwrap();
+        assert_eq!(project.cut(), 5);
+        let beside = open(&project.path);
+        let copies = if own { &project.writer } else { &beside };
+        copy_all(copies, "PASSIVE").unwrap();
+        assert_eq!(project.cut(), 6);
+    }
 }
 
 /// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,
