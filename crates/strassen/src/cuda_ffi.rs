@@ -42,7 +42,7 @@ use crate::kernels::abi::{
 use libloading::Library;
 use varena::stream_tail;
 
-use crate::{Error, Result};
+use crate::{Error, Memory, OutOfMemory, Result, ShortAt, Shortage};
 
 mod graph_nodes;
 pub(crate) use graph_nodes::GraphReader;
@@ -998,7 +998,7 @@ impl CudaDriver {
         }
         let mut ptr: *mut c_void = std::ptr::null_mut();
         // SAFETY: `ptr` is a valid out-pointer on the active CUDA context.
-        check_cu("cuMemHostAlloc", unsafe {
+        check_cu_ram("cuMemHostAlloc", bytes, unsafe {
             (self.cu_mem_host_alloc)(&mut ptr, bytes, flags)
         })?;
         Ok(ptr)
@@ -1039,7 +1039,7 @@ impl CudaDriver {
         let why = || Error::Kernel("the driver can't page-lock RAM it didn't allocate".into());
         let (register, flags) = (self.cu_mem_host_register.ok_or_else(why)?, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
         // SAFETY: The caller keeps the range allocated while it is registered.
-        check_cu("cuMemHostRegister_v2", unsafe { register(ptr, bytes, flags) })
+        check_cu_ram("cuMemHostRegister_v2", bytes, unsafe { register(ptr, bytes, flags) })
     }
 
     /// The card's address of page-locked RAM, which may differ from `ptr`.
@@ -1754,7 +1754,7 @@ impl CudaDriver {
             }
             details.push(']');
             let err = if rc == 2 {
-                Error::OutOfMemory(details)
+                Error::OutOfMemory(OutOfMemory::gpu(details))
             } else {
                 Error::Kernel(details)
             };
@@ -1783,7 +1783,7 @@ impl CudaDriver {
             details.push_str(&format!(" [graph_nodes={n}]"));
         }
         let err = if rc == 2 {
-            Error::OutOfMemory(details)
+            Error::OutOfMemory(OutOfMemory::gpu(details))
         } else {
             Error::Kernel(details)
         };
@@ -5633,9 +5633,9 @@ fn classify_cudnn_try_outcome(op: &'static str, outcome: CudnnLaunchResult) -> R
         CudnnLaunchResult::Status(0) => Ok(true),
         CudnnLaunchResult::Status(CUDA_ERROR_NOT_SUPPORTED) => Ok(false),
         CudnnLaunchResult::InsufficientWorkspace(Some(err)) => Err(err),
-        CudnnLaunchResult::InsufficientWorkspace(None) => Err(Error::OutOfMemory(format!(
+        CudnnLaunchResult::InsufficientWorkspace(None) => Err(Error::OutOfMemory(OutOfMemory::gpu(format!(
             "{op} workspace/scratch exceeds caller buffer (graph capture or VRAM limit)"
-        ))),
+        )))),
         CudnnLaunchResult::Status(rc) => {
             check_cu(op, rc)?;
             unreachable!("check_cu returns Err for nonzero rc")
@@ -10237,15 +10237,21 @@ impl StrassenKernelOps {
 
 /// Map `varena::Error` into `strassen::Error` with translated CUDA error codes and human-readable VRAM sizes.
 pub fn map_varena_err(err: varena::Error) -> Error {
+    let full = |asked: usize, free: Option<usize>, detail| {
+        let mut full = OutOfMemory::gpu(detail);
+        full.short.asked = Some(asked as u64).filter(|&bytes| bytes > 0);
+        full.short.free = free.map(|bytes| bytes as u64);
+        Error::OutOfMemory(full)
+    };
     match err {
-        varena::Error::OutOfMemory { requested_bytes } => Error::OutOfMemory(format!(
+        varena::Error::OutOfMemory { requested_bytes } => full(requested_bytes, None, format!(
             "varena VMM could not allocate {} ({requested_bytes} B) of GPU VRAM",
             crate::cuda_errors::format_bytes_human(requested_bytes as u64)
         )),
         varena::Error::Exhausted {
             requested_bytes,
             available_bytes,
-        } => Error::OutOfMemory(format!(
+        } => full(requested_bytes, Some(available_bytes), format!(
             "varena VMM budget exhausted: requested {} ({requested_bytes} B), only {} ({available_bytes} B) available",
             crate::cuda_errors::format_bytes_human(requested_bytes as u64),
             crate::cuda_errors::format_bytes_human(available_bytes as u64)
@@ -10267,7 +10273,7 @@ pub fn map_varena_err(err: varena::Error) -> Error {
         varena::Error::InsufficientPhysicalVram {
             required_bytes,
             available_bytes,
-        } => Error::OutOfMemory(format!(
+        } => full(required_bytes, Some(available_bytes), format!(
             "insufficient physical GPU VRAM: minimum atomic requirement {} ({required_bytes} B) exceeds {} ({available_bytes} B) available",
             crate::cuda_errors::format_bytes_human(required_bytes as u64),
             crate::cuda_errors::format_bytes_human(available_bytes as u64)
@@ -10285,7 +10291,7 @@ pub fn map_varena_err(err: varena::Error) -> Error {
                 crate::cuda_errors::format_cu_error(operation, code)
             );
             if code == 2 {
-                Error::OutOfMemory(msg)
+                full(0, None, msg)
             } else if varena::Error::is_sticky_cu_result(code) {
                 Error::DeviceFault(msg)
             } else {
@@ -10298,6 +10304,17 @@ pub fn map_varena_err(err: varena::Error) -> Error {
 
 fn check_cu(op: &'static str, code: CuResult) -> Result<()> {
     crate::cuda_errors::check_cu(op, code)
+}
+
+/// [`check_cu`] of a call that takes `bytes` of RAM, and nothing of the GPU's memory.
+fn check_cu_ram(op: &'static str, bytes: usize, code: CuResult) -> Result<()> {
+    check_cu(op, code).map_err(|err| match err {
+        Error::OutOfMemory(full) => {
+            let short = Shortage { asked: Some(bytes as u64), ..Shortage::of(Memory::Ram, ShortAt::Other) };
+            Error::OutOfMemory(OutOfMemory { short, ..full })
+        }
+        err => err,
+    })
 }
 
 fn check_cublas(op: &'static str, code: c_int) -> Result<()> {
@@ -13104,10 +13121,10 @@ impl StrassenKernelOps {
             if needed_ws <= workspace.bytes() {
                 (workspace.ptr() as *mut c_void, workspace.bytes(), None)
             } else if capturing {
-                return Err(Error::OutOfMemory(format!(
+                return Err(Error::OutOfMemory(OutOfMemory::gpu(format!(
                     "{op_name} requires {needed_ws} B workspace > caller workspace {} B during CUDA graph capture",
                     workspace.bytes()
-                )));
+                ))));
             } else {
                 let guard = TransientCudnnScratch::alloc(device, needed_ws, stream_u64)?;
                 let ptr = guard.ptr as *mut c_void;

@@ -103,6 +103,18 @@ pub(crate) type Tenants = Arc<Registry>;
 pub(crate) struct Registry(Mutex<BTreeMap<u32, Tenant>>);
 impl Registry {
     pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BTreeMap<u32, Tenant>>> { self.0.lock() }
+
+    /// What programs that aren't Cozy's hold of GPU `uuid`. None: the driver lists none of Cozy's, as in a container whose pids
+    /// aren't the driver's.
+    pub(crate) fn others_hold(&self, uuid: &str) -> Option<u64> {
+        let processes = platform::gpu::cached_reading(uuid)?.processes?;
+        let ours = self.lock().unwrap_or_else(|e| e.into_inner());
+        held_by_others(&processes, |pid| ours.contains_key(pid))
+    }
+}
+
+fn held_by_others(processes: &BTreeMap<u32, u64>, ours: impl Fn(&u32) -> bool) -> Option<u64> {
+    processes.keys().any(&ours).then(|| processes.iter().filter(|entry| !ours(entry.0)).map(|(_, bytes)| bytes).sum())
 }
 
 /// Engine's calls running until they end, each with the process that the host rule watches. One starting wakes
@@ -494,5 +506,14 @@ mod tests {
         drop(events);
         host.stop();
         assert_eq!(*holders.lock().unwrap(), [8 * GIB]);
+    }
+
+    #[test]
+    fn no_worker_of_cozys_counts_as_another_program() {
+        let ours = |pid: &u32| [10, 11].contains(pid);
+        let held = |processes: &[(u32, u64)]| held_by_others(&processes.iter().copied().collect(), ours);
+        assert_eq!(held(&[(10, 5), (11, 7)]), Some(0));
+        assert_eq!(held(&[(10, 5), (11, 7), (20, 3), (21, 1)]), Some(4));
+        assert_eq!(held(&[(20, 3)]), None, "the pids aren't the driver's");
     }
 }

@@ -2500,14 +2500,14 @@ fn delta_d3_video_streaming_budget_append_and_on_demand_frames() {
             let spec = VideoSpec::mp4(2, 2, RationalFps::new(24, 1));
             let mut writer = req.video_writer(&spec)?;
 
-            // Oversized single device frame (1024 B > 256 B budget) fails with ResourceExhausted.
+            // Oversized single device frame (1024 B > 256 B budget) is out of RAM.
             let big = req
                 .import(HostTensor::from_f32(&vec![1.0_f32; 256], [1, 4, 8, 8])?)
                 .await?;
             let err = writer
                 .append(&big)
-                .expect_err("over-budget frame must fail with ResourceExhausted");
-            assert!(matches!(err, AuthorError::ResourceExhausted(_)));
+                .expect_err("a frame past the budget");
+            assert_eq!(err.out_of_memory().unwrap().short.memory, strassen::Memory::Ram);
 
             // Stream 6 x 64 B frames (384 B > 256 B budget) using `writer.append(&t)` directly
             // without borrowing `&mut Request`, plus `req.video_append` delegation.
