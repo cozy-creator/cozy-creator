@@ -37,6 +37,8 @@ mod rewrite_tests;
 #[cfg(test)]
 mod files_room_tests;
 #[cfg(test)]
+mod called_models_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod web_seed_tests;
@@ -5096,16 +5098,52 @@ pub(super) fn predicted_inputs(folder: &Folder, lock: &Lock, spec: &v1::RunSpec)
 }
 
 /// What a call of `function` of `package` wants of its models, by slot (cl-1103): its needs rules evaluated on `request` (none: no rule
-/// answers), walked over the functions it calls (`needs::wants`), the walk its machine makes of a request it is sent. A quote's alone
-/// (cl-1123): what a machine fetches is its own to plan.
-pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) -> ::needs::Wants {
-    let document = package.document();
+/// answers), walked over the functions it calls (`needs::wants`), its own package's and those of `called`. A quote's alone (cl-1123):
+/// what a machine fetches is its own to plan.
+pub(super) fn wants(package: &Package, called: &[(String, Arc<Value>)], function: &str, request: Option<&Value>) -> ::needs::Wants {
     let answers = match request {
         Some(request) => package.admitted().answers(function, request),
         None => ::needs::Answers::default(),
     };
-    // Another package's functions it calls are its machine's to walk, from the environment that holds them (cl-1123).
-    ::needs::wants(document, &[], function, &answers)
+    let others: Vec<::needs::Other<'_>> = called.iter().map(|(name, document)| (name.as_str(), &**document)).collect();
+    ::needs::wants(package.document(), &others, function, &answers)
+}
+
+/// The built-in packages that `function` of `package` calls functions of, itself or through them, each with its interface: a prompt's
+/// rewriter has no model of its own, and waits for Qwen4 all the same (cl-1763). Any other package's are its machine's to walk, from the
+/// environment that holds them (cl-1123).
+pub(super) fn called(package: &Package, function: &str) -> Vec<(String, Arc<Value>)> {
+    let mut found: Vec<(String, Arc<Value>)> = vec![];
+    let calls = |document: &Value, function: &str| -> Vec<(String, String)> {
+        let entry = api::interface::entrypoint(document, function);
+        let calls = entry.and_then(|entry| entry["calls"].as_array()).into_iter().flatten();
+        calls.filter_map(|call| Some((call["package"].as_str().unwrap_or_default().to_owned(), call["function"].as_str()?.to_owned()))).collect()
+    };
+    let builtin = |name: &str| api::builtins::find(name).map(|builtin| builtin.package);
+    let own = |to: &str| to == package.name || builtin(to).is_some_and(|to| Some(to) == builtin(&package.name));
+    // Each call still to walk, and the package it's made from: none, its own.
+    let mut pending: Vec<(Option<usize>, String, String)> = calls(package.document(), function).into_iter().map(|(to, function)| (None, to, function)).collect();
+    let mut walked = HashSet::new();
+    while let Some((from, to, function)) = pending.pop() {
+        let at = match api::builtins::find(&to) {
+            _ if to.is_empty() => from,
+            _ if own(&to) => None,
+            None => continue,
+            Some(builtin) => {
+                let name = builtin.package.strip_prefix("_/").unwrap_or(builtin.package);
+                Some(found.iter().position(|(held, _)| held == name).unwrap_or_else(|| {
+                    found.push((name.to_owned(), builtin.cached_descriptor().interface.clone()));
+                    found.len() - 1
+                }))
+            }
+        };
+        if walked.insert((at, function.clone())) {
+            let document = at.map_or(package.document(), |at| &*found[at].1);
+            let more = calls(document, &function);
+            pending.extend(more.into_iter().map(|(to, function)| (at, to, function)));
+        }
+    }
+    found
 }
 
 /// Why the plan placed no machine for ready job `key`, said when that changes: it goes to the first of its machines that takes it.

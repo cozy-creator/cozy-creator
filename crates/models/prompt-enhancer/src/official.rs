@@ -95,26 +95,6 @@ fn find_slot<'a>(spec: &'a ModelSpec, entrypoint: Option<&str>, leaf: &str) -> O
     spec.slots.iter().find(|s| s.name.eq_ignore_ascii_case(leaf))
 }
 
-fn append_slot_components(slot: Option<&SlotSpec>, checkpoint: String) -> String {
-    if !api::model_ref::components(&checkpoint).1.is_empty() {
-        return checkpoint;
-    }
-    let components: Vec<&str> = slot
-        .map(|s| {
-            s.components
-                .iter()
-                .copied()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if components.is_empty() || (components.len() == 1 && components[0] == "model") {
-        return checkpoint;
-    }
-    format!("{checkpoint}:{}", components.join(","))
-}
-
 /// Resolve the official native prompt rewriter plan for `target_model` from `cozy-model-catalog`.
 pub fn resolve_official_plan(
     target_model: Option<&str>,
@@ -160,7 +140,7 @@ pub fn resolve_official_plan(
             .slots_for(has_images)
             .iter()
             .find_map(|want| find_slot(spec, entrypoint.as_deref(), want));
-        append_slot_components(matched_slot, ov.to_owned())
+        api::model_ref::with_components(ov, matched_slot.map_or(&[], |slot| slot.components))
     } else {
         nr.slots_for(has_images)
             .iter()
@@ -168,7 +148,7 @@ pub fn resolve_official_plan(
                 let slot = find_slot(spec, entrypoint.as_deref(), want)?;
                 let default_ref = slot.default_ref?.trim();
                 (!default_ref.is_empty())
-                    .then(|| append_slot_components(Some(slot), default_ref.to_owned()))
+                    .then(|| api::model_ref::with_components(default_ref, slot.components))
             })
             .ok_or_else(|| format!("official prompt enhancer slot is unavailable for {target}"))?
     };
@@ -440,6 +420,10 @@ mod tests {
         let mm = resolve_official_plan(Some("minimax-h3-image/generate"), &t2i, false, None, &[])
             .expect("minimax-h3-image official plan");
         assert_eq!(mm.checkpoint, "minimaxai/minimax-h3-image-pe@0.1.0");
+        // Calcifer sends that checkpoint by its name, so that a quote reads it: the same plan.
+        for (target, has_images, plan) in [("p-h3-image/generate", false, &ph3), ("flux.3-klein/image", false, &klein), ("qwen-image-2/image", false, &qwen_t2i), ("qwen-image-2/image", true, &qwen_i2i), ("minimax-h3-image/generate", false, &mm)] {
+            assert_eq!(&resolve_official_plan(Some(target), &t2i, has_images, Some(&plan.checkpoint), &[]).unwrap(), plan);
+        }
 
         assert!(
             resolve_official_plan(Some("flux.3-klein/upscale"), &t2i, false, None, &[]).is_err(),
