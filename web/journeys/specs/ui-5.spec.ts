@@ -280,7 +280,7 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
   const shots = new StepScreenshots("ui-5", testInfo)
   const proj = createScratchProject("ui5_typing")
   const other = createScratchProject("ui5_typing_other")
-  type Stream = { down: boolean; cut: Array<() => void> }
+  type Stream = { down: boolean; cut: Array<() => void>; vault: Array<() => void> | null }
   const stream = <T,>(what: (stream: Stream) => T) => page.evaluate(`(${what})(window.eventStream)`) as Promise<T>
   const prompt = () => {
     const { nodes } = JSON.parse(runCozy(["get", "shot", "--json"], proj.projectDir))
@@ -290,11 +290,12 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
   const kept = page.getByText("What you type is kept")
   try {
     runCozy(["apply", "-f", "-"], proj.projectDir, 'hat:\n  kind: image\nshot:\n  kind: image\n  qwen-image-2/image:\n    prompt: "a red fox on a pier"\n')
-    // The page's event stream, for the test to break and to keep away.
+    // The page's event stream, for the test to break and to keep away, and what a project's vault says, for it to hold back.
     await page.addInitScript(() => {
-      const own = window.fetch, stream: Stream = { down: false, cut: [] }
+      const own = window.fetch, stream: Stream = { down: false, cut: [], vault: null }
       Object.assign(window, { eventStream: stream })
       window.fetch = (input, init) => {
+        if (stream.vault && String(input).endsWith("/vault")) return new Promise<void>((go) => stream.vault?.push(go)).then(() => own(input, init))
         if (!String(input).endsWith("/v1/events")) return own(input, init)
         if (stream.down) return Promise.reject(new TypeError("Failed to fetch"))
         const cut = new AbortController()
@@ -360,6 +361,22 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
     const goTo = (to: string) => page.evaluate((to) => { history.pushState({}, "", to); dispatchEvent(new PopStateEvent("popstate")) }, to)
     await goTo(`${other.url}/nodes/shot`)
     await expect(field).toHaveText("another project", { timeout: 20_000 })
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
+    // Typing goes on while the other one opens, covered until its vault has answered.
+    await stream((stream) => { stream.vault = [] })
+    await goTo(`${other.url}/nodes/shot`)
+    await expect(field).toBeHidden()
+    await page.keyboard.type(" secret")
+    await expect.poll(() => stream((stream) => stream.vault?.length)).toBeGreaterThan(0)
+    await stream((stream) => {
+      const held = stream.vault ?? []
+      stream.vault = null
+      for (const go of held) go()
+    })
+    await expect(field).toHaveText("another project", { timeout: 20_000 })
+    expect(runCozy(["get", "shot", "--json"], other.projectDir)).not.toContain("secret")
     await goTo(`${proj.url}/nodes/shot`)
     await expect(field).toContainText("a red fox", { timeout: 20_000 })
     await field.click()

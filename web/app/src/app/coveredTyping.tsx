@@ -76,19 +76,20 @@ const lost = (why: string) => `What you typed just now is lost: ${why}.`
  */
 export function useCoveredTyping(project: string | null, state: "shown" | "covered" | "locked" | "gone"): ReactNode {
   const left = useRef<Left | null>(null)
-  const before = useRef(state)
+  const before = useRef({ project, state })
   const under = useRef<HTMLDivElement>(null)
   const typed = useRef<Typed>({ words: "", back: 0 })
   const [kept, setKept] = useState(false)
   const [gone, setGone] = useState<string | null>(null)
   useReloadHold(kept)
-  // Read while rendering: Chromium takes the focus from what's covered before any effect runs.
-  if (project && state === "covered" && before.current !== "covered") left.current = leftIn(project, document.activeElement)
+  // Read while rendering: Chromium takes the focus from what's covered before any effect runs. Not as another project opens covered: the field
+  // is still the last one's then.
+  if (project && state === "covered" && before.current.state === "shown" && before.current.project === project) left.current = leftIn(project, document.activeElement)
   /** What `gone` says, for the state after this one: only a locked project's page stays long enough to be read. */
   const told = useRef<string | null>(null)
   useLayoutEffect(() => {
-    const earlier = before.current === "locked" ? null : told.current
-    before.current = state
+    const earlier = before.current.state === "locked" ? null : told.current
+    before.current = { project, state }
     told.current = null
     setKept(false)
     setGone(null)
@@ -107,7 +108,7 @@ export function useCoveredTyping(project: string | null, state: "shown" | "cover
     left.current = null
     typed.current = { words: "", back: 0 }
     if (!was) return
-    if (was.project !== project || state === "gone") return say(now, "another project is open")
+    if (was.project !== project || state === "gone") return say(now, project ? "another project is open" : "the project isn't open any more")
     if (state === "locked") return say(now, "the project is locked")
     const on = document.activeElement
     if (on instanceof HTMLElement && on !== document.body && on !== was.field) {
