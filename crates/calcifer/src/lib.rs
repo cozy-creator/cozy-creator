@@ -2788,20 +2788,21 @@ impl Calcifer {
         };
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
+                let (mut said, mut level) = (made.said(), if made.as_written { "note" } else { "info" });
+                let payload = unwritten.payload(run, &made.prompt, &made.chosen).map(|(payload, typed, applied)| {
                     if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                        // What a run is about to cost can hang on it, so `cozy run` prints it, where it keeps an `info` to its log.
+                        level = "note";
+                        said = format!("{said} {}", ::api::param_inference::chosen_words(&applied));
                     }
                     asked.typed = typed;
-                    asked.inferred_params = applied;
+                    asked.chosen = applied;
                     payload
                 });
-                (payload, "info", said)
+                (payload, level, said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
-            Ok(EnhanceOutcome::Skipped { note }) => {
+            Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
                     None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
                     gone => gone,

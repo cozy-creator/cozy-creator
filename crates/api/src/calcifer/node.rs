@@ -320,7 +320,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "seed": {"type": "integer", "readOnly": true},
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
-            "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "settings": {"type": "object", "readOnly": true, "description": "Settings a rewriter may choose, as sent: each value, and by whom (person, words, rewriter, default)"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "latents": {"type": "object", "readOnly": true},
@@ -654,16 +654,21 @@ fn row(name: &str, said: &str) -> String {
 
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| if field.default.is_some() { format!(", default {shown}") } else { String::new() };
+    let default = |shown: &str| match (&field.usual, &field.default) {
+        (Some(_), _) => format!("; null reads it from the prompt, else {shown}"),
+        (None, _) if field.inferable => "; null reads it from the prompt".to_owned(),
+        (None, Some(_)) => format!(", default {shown}"),
+        (None, None) => String::new(),
+    };
     let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
-    let default_value = field.default.as_ref().map(value).unwrap_or_default();
+    let default_value = field.usual.as_ref().or(field.default.as_ref()).map(value).unwrap_or_default();
     let said = match field.ty {
         FieldType::Words => "text".to_owned(),
         FieldType::Prompt => match &field.takes {
             Some(kinds) => format!("text; <name> mentions a node ({} only)", or_list(kinds)),
             None => "text; <name> mentions a node".to_owned(),
         },
-        FieldType::Toggle => format!("true or false{}{}", if field.auto { ", or null for the tool's choice" } else { "" }, default(&default_value)),
+        FieldType::Toggle => format!("true or false{}{}", if field.auto && !field.inferable { ", or null for the tool's choice" } else { "" }, default(&default_value)),
         FieldType::Number => {
             let number = |n: f64| if n.fract() == 0.0 { format!("{n:.0}") } else { n.to_string() };
             let range = match (field.min, field.max) {
@@ -729,7 +734,7 @@ mod tests {
         let said = field.description.clone().expect("the package describes it");
         let lines = explain_tool(&tool, &[]).unwrap();
         let at = lines.iter().position(|line| line.starts_with("hear_source_audio ")).unwrap();
-        assert_eq!((lines[at].ends_with("true or false, default true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
+        assert_eq!((lines[at].ends_with("true or false; null reads it from the prompt, else true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
         assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
         let schema = block_schema(&tool);
         assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));

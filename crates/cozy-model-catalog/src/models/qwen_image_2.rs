@@ -14,9 +14,9 @@ const QWEN2_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"label
 pub struct GenerateInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(extra_json = RATIO_16_EXTRA_JSON)]
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(default = 4, gt = 0.0, le = 16.0)]
+    #[cozy(default = 4, gt = 0.0, le = 16.0, inferable)]
     pub megapixels: f64,
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
@@ -28,9 +28,9 @@ pub struct GenerateInput {
 pub struct GenerateTurboInput {
     #[cozy(staged_media(image), max_items = 10, default, type_json = QWEN2_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(extra_json = RATIO_16_EXTRA_JSON)]
+    #[cozy(inferable, extra_json = RATIO_16_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(default = 4, gt = 0.0, le = 16.0)]
+    #[cozy(default = 4, gt = 0.0, le = 16.0, inferable)]
     pub megapixels: f64,
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
@@ -44,9 +44,9 @@ pub struct ImageInput {
     pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
+    #[cozy(inferable, extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(default = 4, gt = 0.0, le = 16.0)]
+    #[cozy(default = 4, gt = 0.0, le = 16.0, inferable)]
     pub megapixels: f64,
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use api::{
     canonical_prompt::EnhancerMode,
     error::{Error, Kind},
+    param_inference::Chosen,
     calcifer::project::{Read, Timeline, Track, Warning},
     calcifer::tool::EDIT,
 };
@@ -72,8 +73,12 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
-    /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
-    pub inferred_params: BTreeMap<String, Value>,
+    /// The settings it chose of those nobody had set, by field.
+    pub chosen: BTreeMap<String, Chosen>,
+    /// The settings that were set by hand when it was written, so it wasn't asked about them.
+    pub unasked: BTreeSet<String>,
+    /// No rewrite could be used: `prompt` is the person's own, for what was `chosen`.
+    pub as_written: bool,
 }
 
 impl EnhancedPrompt {
@@ -87,6 +92,15 @@ impl EnhancedPrompt {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
+    }
+
+    /// Whether it still goes with `fields`: nobody has since set another value for what it chose, as words for a silent shot don't fit
+    /// one with sound, and nothing it wasn't asked about is unset now, as that has to be read from the prompt.
+    pub(crate) fn fits(&self, fields: &Map<String, Value>) -> bool {
+        // `duration` is another name of `duration_s`.
+        let set = |name: &str| [name, name.trim_end_matches("_s")].into_iter().find_map(|name| fields.get(name).filter(|value| !value.is_null()));
+        let same = |set: &Value, chosen: &Value| set == chosen || set.as_f64().zip(chosen.as_f64()).is_some_and(|(set, chosen)| set == chosen);
+        self.chosen.iter().all(|(name, chosen)| set(name).is_none_or(|set| same(set, &chosen.value))) && self.unasked.iter().all(|name| set(name).is_some())
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -118,8 +132,14 @@ impl EnhancedPrompt {
         if let Some(ms) = self.timing_ms {
             map.insert("timing_ms".to_owned(), json!(ms));
         }
-        if !self.inferred_params.is_empty() {
-            map.insert("inferred_params".to_owned(), json!(self.inferred_params));
+        if !self.chosen.is_empty() {
+            map.insert("chosen".to_owned(), json!(self.chosen));
+        }
+        if !self.unasked.is_empty() {
+            map.insert("unasked".to_owned(), json!(self.unasked));
+        }
+        if self.as_written {
+            map.insert("as_written".to_owned(), json!(true));
         }
         Value::Object(map)
     }
@@ -224,27 +244,16 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
                 },
-                "inferred_params" => match v {
-                    Value::Null => {}
-                    Value::Object(obj) => {
-                        for (pk, pv) in obj {
-                            if !pk.trim().is_empty() && !pv.is_null() {
-                                ep.inferred_params.insert(pk.clone(), pv.clone());
-                            }
-                        }
-                    }
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
-                },
-                // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
-                // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
-                "beats" | "manual" => {}
-                other => {
-                    return Err(invalid(
-                        ENHANCED,
-                        format!("enhanced.{model_key} has unknown field `{other}`."),
-                    ));
-                }
+                "chosen" => ep.chosen = serde_json::from_value(v.clone()).unwrap_or_default(),
+                "unasked" => ep.unasked = serde_json::from_value(v.clone()).unwrap_or_default(),
+                "as_written" => ep.as_written = v == &Value::Bool(true),
+                // What another build stored: `beats` and `manual` once, or a newer one's. It's dropped, and the project opens.
+                _ => {}
             }
+        }
+        // Written for settings that no longer go out with it (#5939): the box asks for another.
+        if fields.contains_key("inferred_params") {
+            ep.basis = None;
         }
         // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
         if !ep.is_empty() || ep.active {
@@ -1055,12 +1064,13 @@ impl Doc {
     /// The Enhanced draft a render of asset `i` sends (text boxes inlined): the one its box shows, written from its Original and
     /// references as they stand now. Else Original's words go.
     pub(crate) fn enhanced_in_force(&self, i: usize, stand: &[Standing]) -> Option<&EnhancedPrompt> {
-        stand.get(i).filter(|now| now.enhanced).and_then(|_| self.assets[i].shown_enhanced_effective())
+        let asset = &self.assets[i];
+        stand.get(i).filter(|now| now.enhanced).and_then(|_| asset.shown_enhanced_effective()).filter(|rewrite| rewrite.fits(&asset.inputs))
     }
 
     /// Asset `i` has a rewrite of another Original or other references, which a render doesn't send.
     pub(crate) fn enhanced_stale(&self, i: usize, stand: &[Standing]) -> bool {
-        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
+        !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && self.enhanced_in_force(i, stand).is_none()
     }
 
     /// What an Enhanced draft of asset `i` is written from: its Original prompt,
@@ -1614,7 +1624,7 @@ impl Doc {
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
-                inferred_params: ep.inferred_params.clone(),
+                chosen: ep.chosen.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -2470,7 +2480,6 @@ mod tests {
         // Invalid `enhanced` shapes are rejected loudly.
         assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
-        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
     }
 
     /// Else a box whose rewrite an earlier build saved gets another one, and with it another video for the same seed (xs-291).
@@ -2489,28 +2498,36 @@ mod tests {
     }
 
     #[test]
-    fn legacy_enhanced_beats_is_ignored_and_dropped_while_unknown_keys_fail() {
-        let legacy = enhanced_map(Some(&json!({
+    fn a_rewrite_goes_on_until_another_value_is_set_for_what_it_chose() {
+        let chosen = |value: Value| ::api::param_inference::Chosen { value, said: "…".into() };
+        let rewrite = EnhancedPrompt { chosen: BTreeMap::from([("duration_s".into(), chosen(json!(15))), ("generate_audio".into(), chosen(json!(false)))]), ..Default::default() };
+        let fits = |fields: Value| rewrite.fits(fields.as_object().unwrap());
+        assert!(fits(json!({"prompt": "…", "duration_s": null, "seed": 7})));
+        assert!(fits(json!({"duration_s": 15.0, "generate_audio": false})), "taken by hand as it was read");
+        assert!(!fits(json!({"duration_s": 8})) && !fits(json!({"duration": 8})) && !fits(json!({"generate_audio": true})));
+        // Written while the length was set by hand, which is then given back to Auto: "15 second" has to be read.
+        let unasked = EnhancedPrompt { unasked: BTreeSet::from(["duration_s".into()]), ..Default::default() };
+        assert!(unasked.fits(json!({"duration_s": 8}).as_object().unwrap()) && unasked.fits(json!({"duration_s": 9}).as_object().unwrap()));
+        assert!(!unasked.fits(json!({"duration_s": null}).as_object().unwrap()) && !unasked.fits(&Map::new()));
+    }
+
+    #[test]
+    fn what_another_build_stored_in_a_rewrite_is_dropped_and_the_project_opens() {
+        let held = enhanced_map(Some(&json!({
             "minimax-h3/generate": {
-                "prompt": "Enhanced summary",
-                "beats": ["Beat 1 enhanced", "Beat 2 enhanced"],
-                "active": true
+                "prompt": "Enhanced summary", "active": true, "basis": "b1", "beats": ["Beat 1"], "of_a_newer_build": [1], "as_written": true,
+                "chosen": {"duration_s": {"value": 15, "said": "15 second"}},
             },
-            "minimax-h3/edit": {
-                "beats": ["Only legacy beats"]
-            }
+            "minimax-h3/edit": {"beats": ["Only legacy beats"]},
+            "qwen-image-2/image": {"prompt": "A lake", "chosen": "another shape"},
+            "flux.3-klein/image": {"prompt": "For 15 s", "basis": "b1", "inferred_params": {"aspect_ratio": "16:9"}},
         })))
-        .expect("legacy enhanced.<key>.beats must not block project load");
-        assert_eq!(
-            legacy.get("minimax-h3/generate").and_then(|e| e.prompt.as_deref()),
-            Some("Enhanced summary")
-        );
-        assert!(legacy.get("minimax-h3/generate").is_some_and(|e| e.active));
-        assert!(
-            !legacy.contains_key("minimax-h3/edit"),
-            "beats-only inactive entry should drop cleanly once beats is ignored"
-        );
-        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+        .unwrap();
+        let kept = &held["minimax-h3/generate"];
+        assert_eq!(kept.to_value(), json!({"prompt": "Enhanced summary", "active": true, "basis": "b1", "as_written": true, "chosen": {"duration_s": {"value": 15, "said": "15 second"}}}));
+        assert!(!held.contains_key("minimax-h3/edit"));
+        assert!(held["qwen-image-2/image"].chosen.is_empty());
+        assert_eq!(held["flux.3-klein/image"].basis, None, "its words are for settings that don't go out");
     }
 
     #[test]

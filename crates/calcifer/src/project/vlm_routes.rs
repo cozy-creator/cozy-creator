@@ -686,7 +686,6 @@ pub(super) async fn enhance_asset(
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
-            && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
         {
             let mut reply = json!({
                 "status": "cached",
@@ -697,8 +696,8 @@ pub(super) async fn enhance_asset(
                 "reused": true,
                 "timing_ms": 0,
             });
-            if !existing.inferred_params.is_empty() {
-                reply["inferred_params"] = json!(existing.inferred_params);
+            if !existing.chosen.is_empty() {
+                reply["chosen"] = json!(existing.chosen);
             }
             return Ok(Json(reply));
         }
@@ -791,8 +790,8 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
-            "status": "skipped",
+        EnhanceOutcome::Skipped { note, later } => Ok(Json(json!({
+            "status": if later { "later" } else { "skipped" },
             "model_key": model_key,
             "note": note,
         }))),
@@ -816,8 +815,8 @@ pub(super) async fn enhance_asset(
                 "reused": res.reused,
                 "timing_ms": res.timing_ms,
             });
-            if !res.params.is_empty() {
-                reply["inferred_params"] = json!(res.params);
+            if !res.chosen.is_empty() {
+                reply["chosen"] = json!(res.chosen);
             }
             Ok(Json(reply))
         }

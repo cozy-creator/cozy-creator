@@ -565,11 +565,11 @@ pub enum H3Quality {
 pub struct EditInput {
     #[cozy(staged_media(video))]
     pub plate: StagedMedia,
-    #[cozy(choice, default, extra_json = "{\"label\":\"Edit\"}")]
+    #[cozy(choice, default, inferable, extra_json = "{\"label\":\"Edit\"}")]
     pub edit: H3EditMode,
-    #[cozy(default = true, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
+    #[cozy(default = true, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed the source video's audio (or attached <Audio 1>) into the model for lip-sync and beat alignment, and copy it onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
+    #[cozy(default = false, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize new synchronized audio through MiniMax-H3 instead of keeping the original track or rendering silent\"}")]
     pub generate_audio: bool,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
@@ -623,9 +623,9 @@ pub struct Fl2vaSegmentInput {
 pub struct GenerateInput {
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", extra_json = "{\"step\":1,\"unit\":\"s\"}")]
+    #[cozy(default = 5.0, range(5.0..=15.0), alias = "duration", inferable, extra_json = "{\"step\":1,\"unit\":\"s\"}")]
     pub duration_s: f64,
-    #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
+    #[cozy(inferable, extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(staged_media(image))]
     pub first_frame: Option<StagedMedia>,
@@ -633,9 +633,9 @@ pub struct GenerateInput {
     pub last_frame: Option<StagedMedia>,
     #[cozy(default = true)]
     pub turbo: bool,
-    #[cozy(default = false, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
+    #[cozy(default = false, inferable, extra_json = "{\"label\":\"Hear source audio\",\"description\":\"Feed a reference video's audio track or attached <Audio 1> into the model for lip-sync and beat alignment, and pass it through verbatim onto the output when Generate audio is off\"}")]
     pub hear_source_audio: bool,
-    #[cozy(default = true, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
+    #[cozy(default = true, inferable, extra_json = "{\"label\":\"Generate audio\",\"description\":\"Synthesize synchronized audio from the prompt\"}")]
     pub generate_audio: bool,
     #[cozy(choice, default, extra_json = H3_QUALITY_JSON)]
     pub quality: H3Quality,

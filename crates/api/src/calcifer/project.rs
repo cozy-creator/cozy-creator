@@ -1510,9 +1510,9 @@ pub struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<AutoRouteProvenance>,
-    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    /// Its settings that a rewriter may choose (length, ratio, size, sound), as they were sent, and who chose each.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inferred_params: BTreeMap<String, Value>,
+    pub settings: BTreeMap<String, crate::param_inference::Setting>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,

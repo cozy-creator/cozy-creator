@@ -25,8 +25,7 @@ use ::api::{
     interface::{Callable, Interface, Type},
     machine::Priority,
     param_inference::{
-        InferableParamSpec, collect_explicit_fields, collect_inferable_params,
-        sanitize_param_value,
+        Chosen, InferableParamSpec, Written, collect_explicit_fields, collect_inferable_params, set_by_hand,
     },
 };
 use futures_util::{
@@ -55,11 +54,20 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
-    /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
-    pub params: BTreeMap<String, Value>,
+    /// No rewrite could be used: `prompt` is the person's own, for the settings that were read from it.
+    pub as_written: bool,
+    /// The settings it chose of those nobody had set.
+    pub chosen: BTreeMap<String, Chosen>,
+    /// The settings that were set by hand, so it wasn't asked about them.
+    pub unasked: BTreeSet<String>,
 }
 
 impl EnhancedResult {
+    /// What a run says of it.
+    pub(crate) fn said(&self) -> String {
+        as_written(self.as_written, Some(&self.rewriter_label)).unwrap_or_else(|| format!("Prompt enhanced by {} ({}).", self.rewriter_label, self.rewriter))
+    }
+
     /// Converts this enhancement result into the existing project CRDT [`EnhancedPrompt`] schema.
     pub(crate) fn to_crdt_entry(&self, basis: Option<String>) -> EnhancedPrompt {
         EnhancedPrompt {
@@ -72,20 +80,29 @@ impl EnhancedResult {
             checkpoint: (!self.checkpoint.is_empty()).then(|| self.checkpoint.clone()),
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
-            inferred_params: self.params.clone(),
+            chosen: self.chosen.clone(),
+            unasked: self.unasked.clone(),
+            as_written: self.as_written,
         }
     }
 }
 
+/// What a render says of a rewrite that is only the person's own prompt.
+pub(crate) fn as_written(is: bool, rewriter: Option<&str>) -> Option<String> {
+    is.then(|| format!("{} gave no usable rewrite, so your prompt goes as you wrote it.", rewriter.unwrap_or("The rewriter")))
+}
+
 /// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
-/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params? }`).
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params?, as_written? }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnhancerPackageReply {
     pub prompt: String,
     pub rewriter: Option<String>,
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
-    pub params: BTreeMap<String, Value>,
+    /// The settings it chose, before `InferableParamSpec::settle`.
+    pub params: BTreeMap<String, Chosen>,
+    pub as_written: bool,
 }
 
 impl EnhancerPackageReply {
@@ -130,9 +147,9 @@ impl EnhancerPackageReply {
             .to_owned();
         let mut params = BTreeMap::new();
         if let Some(Value::Object(raw_params)) = obj.get("params") {
-            for (k, v) in raw_params {
-                if !k.trim().is_empty() && !v.is_null() {
-                    params.insert(k.clone(), v.clone());
+            for (name, held) in raw_params {
+                if let Ok(chosen) = serde_json::from_value(held.clone()) {
+                    params.insert(name.clone(), chosen);
                 }
             }
         }
@@ -142,6 +159,7 @@ impl EnhancerPackageReply {
             rewriter_label,
             checkpoint,
             params,
+            as_written: obj.get("as_written") == Some(&Value::Bool(true)),
         })
     }
 }
@@ -150,7 +168,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped { note: String },
+    /// `later`: no machine was free to read ahead on, so a render asks for it.
+    Skipped { note: String, later: bool },
     Off,
 }
 
@@ -183,6 +202,17 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unasked: BTreeSet<String>,
+}
+
+/// What a rewriter was asked about the settings of a call.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Asked {
+    pub unset: Vec<InferableParamSpec>,
+    /// Set by hand, so not asked about.
+    pub unasked: BTreeSet<String>,
+    pub written: Written,
 }
 
 /// Where a rewrite's run goes, and who waits for it.
@@ -304,7 +334,7 @@ impl EnhancerService {
             cache_key,
             mode,
             fallback_label,
-            Vec::new(),
+            Asked::default(),
             force,
             hard_fail,
             run_enhancer,
@@ -312,15 +342,14 @@ impl EnhancerService {
         .await
     }
 
-    /// Memoized + in-flight coalesced execution core with strict validation of returned `params`
-    /// against `allowed_params` (`xs-291`).
+    /// Memoized + in-flight coalesced execution core. It keeps the settings that may be chosen for what was `asked`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with_params<F, Fut>(
         &self,
         cache_key: String,
         mode: &EnhancerMode,
         fallback_label: String,
-        allowed_params: Vec<InferableParamSpec>,
+        asked: Asked,
         force: bool,
         hard_fail: bool,
         run_enhancer: F,
@@ -345,32 +374,33 @@ impl EnhancerService {
             return Ok(reused(hit));
         }
 
-        // Join an existing in-flight call for the same cache key (e.g. Render arriving while
-        // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
-        // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let (rewrite, joined) = {
-            let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-            match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
-                Some(going) => (going, true),
-                None => {
-                    let rewrite = self.rewrite(
-                        cache_key.clone(),
-                        mode.clone(),
-                        fallback_label,
-                        allowed_params,
-                        run_enhancer(),
-                    );
-                    in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
-                    (rewrite, false)
+        let mut own = Some((fallback_label, asked, run_enhancer));
+        loop {
+            // Join an existing in-flight call for the same cache key (e.g. Render arriving while
+            // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
+            // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
+            let (rewrite, joined) = {
+                let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
+                match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
+                    Some(going) => (going, true),
+                    None => {
+                        let (fallback_label, asked, run_enhancer) = own.take().expect("its own is asked once");
+                        let rewrite = self.rewrite(cache_key.clone(), mode.clone(), fallback_label, asked, run_enhancer());
+                        in_flight.insert(cache_key.clone(), rewrite.downgrade().expect("not polled yet"));
+                        (rewrite, false)
+                    }
                 }
-            }
-        };
-        match rewrite.await {
-            Ok(done) if joined => Ok(reused(done)),
-            Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
-            Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+            };
+            return match rewrite.await {
+                // It joined a reading ahead, which takes only a free machine. Its own, a render's, takes any.
+                Err(fail) if joined && fail.error.code == vlm::NONE_FREE => continue,
+                Ok(done) if joined => Ok(reused(done)),
+                Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
+                // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
+                Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
+                Err(fail) if fail.error.code == vlm::NONE_FREE => Ok(EnhanceOutcome::Skipped { note: fail.error.message.clone(), later: true }),
+                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, later: false }),
+            };
         }
     }
 
@@ -380,7 +410,7 @@ impl EnhancerService {
         key: String,
         mode: EnhancerMode,
         fallback_label: String,
-        allowed_params: Vec<InferableParamSpec>,
+        asked: Asked,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
@@ -420,22 +450,22 @@ impl EnhancerService {
                     .unwrap_or(fallback_label),
                 _ => reply.rewriter_label.unwrap_or(fallback_label),
             };
-            let mut validated_params = BTreeMap::new();
-            for (k, v) in reply.params {
-                if let Some(spec) = allowed_params.iter().find(|s| s.name == k)
-                    && let Some(clean) = sanitize_param_value(&v, spec)
-                {
-                    validated_params.insert(k, clean);
-                }
-            }
+            let chosen = (reply.params.iter())
+                .filter_map(|(name, chosen)| {
+                    let spec = asked.unset.iter().find(|spec| spec.name == *name)?;
+                    Some((name.clone(), spec.settle(&chosen.value, &chosen.said, &asked.written)?))
+                })
+                .collect();
             let done = EnhancedResult {
+                as_written: reply.as_written,
                 prompt,
                 rewriter,
                 rewriter_label,
                 checkpoint: reply.checkpoint,
                 reused: false,
                 timing_ms,
-                params: validated_params,
+                chosen,
+                unasked: asked.unasked,
             };
             service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
             Ok(done)
@@ -468,9 +498,12 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+        let Rewriting { target, input, cache_key, mode, label, inferable_params, unasked } = rewriting;
         let api = api.clone();
-        self.enhance_with_params(cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
+        let edits = input.get("media").and_then(Value::as_array).into_iter().flatten().any(|media| media["role"] == "edit");
+        let written = Written { prompt: input.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned(), edits };
+        let asked = Asked { unset: inferable_params, unasked, written };
+        self.enhance_with_params(cache_key, &mode, label, asked, force, hard_fail, || async move {
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
         })
         .await
@@ -573,6 +606,7 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            unasked: set_by_hand(self.callable, explicit_fields),
         })
     }
 }
@@ -1158,33 +1192,12 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
     }
 }
 
-/// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
-/// `cozy run` payload, strictly honoring `explicit_fields` precedence and `allowed_specs`
-/// allowlisting (`xs-291`). Returns the exact map of applied parameters for provenance recording.
-pub(crate) fn apply_inferred_params_to_payload(
-    payload: &mut Map<String, Value>,
-    inferred: &BTreeMap<String, Value>,
-    allowed_specs: &[InferableParamSpec],
-    explicit_fields: &BTreeSet<String>,
-) -> BTreeMap<String, Value> {
-    let has_edit_frame = explicit_fields.contains("edit_frame")
-        || payload.get("edit_frame").is_some_and(|v| !v.is_null());
-    let mut applied = BTreeMap::new();
-    for (key, raw_val) in inferred {
-        if explicit_fields.contains(key) || (key == "aspect_ratio" && has_edit_frame) {
-            continue;
-        }
-        let Some(spec) = allowed_specs.iter().find(|s| s.name == *key) else {
-            continue;
-        };
-        let Some(clean) = sanitize_param_value(raw_val, spec) else {
-            continue;
-        };
-        if !payload.get(key).is_some_and(|v| !v.is_null()) {
-            payload.insert(key.clone(), clean.clone());
-            applied.insert(key.clone(), clean);
-        }
-    }
+/// Sets on `payload` what a rewriter chose, except what a person has set in `explicit`, and says which it set.
+pub(crate) fn apply_chosen(payload: &mut Map<String, Value>, chosen: &BTreeMap<String, Chosen>, explicit: &BTreeSet<String>) -> BTreeMap<String, Chosen> {
+    let framed = payload.get("edit_frame").is_some_and(|frame| !frame.is_null());
+    let free = |name: &String| !explicit.contains(name) && !(framed && name == "aspect_ratio");
+    let applied: BTreeMap<_, _> = chosen.iter().filter(|(name, _)| free(name)).map(|(name, chosen)| (name.clone(), chosen.clone())).collect();
+    payload.extend(applied.iter().map(|(name, chosen)| (name.clone(), chosen.value.clone())));
     applied
 }
 
@@ -1288,7 +1301,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1431,12 +1444,17 @@ mod tests {
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped { note } => {
-                assert!(note.contains("skipped"));
+            EnhanceOutcome::Skipped { note, later } => {
+                assert!(!later && note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
             }
             other => panic!("expected Skipped, got {other:?}"),
         }
+
+        // With no machine free to read ahead on, the words are read by the render, and the note doesn't say they never are.
+        let put_off = || async { Err(Error::new(Kind::Unavailable, vlm::NONE_FREE, "Later.")) };
+        let later = svc.enhance_with(key.clone(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, put_off).await.unwrap();
+        assert_eq!(later, EnhanceOutcome::Skipped { note: "Later.".into(), later: true });
 
         // Cut off by Calcifer's stop, it isn't skipped (cl-1628).
         let stopped = svc
@@ -1460,7 +1478,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1482,7 +1500,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1521,7 +1539,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1547,7 +1565,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
-                        params: BTreeMap::new(),
+                        ..Default::default()
                     })
                 },
             )
@@ -1569,6 +1587,20 @@ mod tests {
         }
     }
 
+    /// A render pressed as the prompt is still being read ahead waits for that reading. With no machine free for it, the render reads the words itself.
+    #[tokio::test]
+    async fn a_render_doesnt_take_over_that_no_machine_was_free_to_read_ahead() {
+        let (svc, looked) = (EnhancerService::default(), tokio::sync::Notify::new());
+        let looked = Arc::new(looked);
+        let none_free = { let looked = looked.clone(); || async move { looked.notified().await; Err(Error::new(Kind::Unavailable, vlm::NONE_FREE, "Later.")) } };
+        let ahead = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, none_free);
+        let written = || async { Ok(EnhancerPackageReply { prompt: "A lighthouse at dusk.".into(), ..Default::default() }) };
+        let render = svc.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, written);
+        let (ahead, render, ()) = tokio::join!(ahead, render, async { looked.notify_one() });
+        assert_eq!(ahead.unwrap(), EnhanceOutcome::Skipped { note: "Later.".into(), later: true });
+        assert!(matches!(render.unwrap(), EnhanceOutcome::Enhanced(done) if done.prompt == "A lighthouse at dusk."));
+    }
+
     /// Two boxes wait for one rewrite: it lasts as long as one of them does, and no longer.
     #[tokio::test]
     async fn a_shared_rewrite_lasts_while_one_waits_for_it() {
@@ -1584,7 +1616,7 @@ mod tests {
                     rewriter: Some("qwen4".into()),
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
-                    params: BTreeMap::new(),
+                    ..Default::default()
                 })
             })
         };
@@ -1848,113 +1880,69 @@ mod tests {
         assert!(compile_bound_prompt(qwen2_call, &multi_payload).is_some());
     }
 
+    /// What a person left unset is asked of the rewriter, and only what may be chosen for their words comes back, for every way to render:
+    /// the page, `cozy render`, `cozy run` and an agent all go through here.
     #[tokio::test]
-    async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
-        let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let mut qwen2_iface = qwen2.interface();
-        for field in qwen2_iface.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
-        let qwen2_call = qwen2_iface
-            .callables
-            .iter()
-            .find(|c| c.name == "image")
-            .unwrap();
-        let canonical = CanonicalPrompt {
-            prompt: "a wide panoramic sunset".into(),
-            media: Vec::new(),
-            edit_mode: None,
-            negative_prompt: None,
-            aspect_ratio: None,
-        };
-
-        // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
-        //    and produces a distinct cache key.
-        let unset_inputs = Map::from_iter([("prompt".into(), json!("a wide panoramic sunset"))]);
-        let rw_unset = PromptFor {
-            package: qwen2.package,
-            entrypoint: "image",
-            model_target: "qwen-image-2/image",
-            callable: qwen2_call,
-            interface: Some(&qwen2_iface),
-            made: &Map::new(),
-            canonical: &canonical,
-            explicit_inputs: &unset_inputs,
-            explicit_fields: None,
-            mode: EnhancerMode::Qwen4,
-        }
-        .rewriting()
-        .expect("rewriting built");
-        assert_eq!(
-            rw_unset.inferable_params.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            vec!["aspect_ratio"]
-        );
-        assert!(rw_unset.input.contains_key("inferable_params"));
-
-        let locked_inputs = Map::from_iter([
-            ("prompt".into(), json!("a wide panoramic sunset")),
-            ("aspect_ratio".into(), json!("1:1")),
-        ]);
-        let rw_locked = PromptFor {
-            package: qwen2.package,
-            entrypoint: "image",
-            model_target: "qwen-image-2/image",
-            callable: qwen2_call,
-            interface: Some(&qwen2_iface),
-            made: &Map::new(),
-            canonical: &canonical,
-            explicit_inputs: &locked_inputs,
-            explicit_fields: None,
-            mode: EnhancerMode::Qwen4,
-        }
-        .rewriting()
-        .expect("rewriting built");
-        assert!(rw_locked.inferable_params.is_empty());
-        assert!(!rw_locked.input.contains_key("inferable_params"));
-        assert_ne!(rw_unset.cache_key, rw_locked.cache_key);
-
-        // 2. Host defense-in-depth drops undeclared or invalid keys from `reply.params`.
-        let svc = EnhancerService::default();
-        let outcome = svc
-            .enhance_with_params(
-                rw_unset.cache_key.clone(),
-                &EnhancerMode::Qwen4,
-                "Qwen-4".into(),
-                rw_unset.inferable_params.clone(),
-                false,
-                false,
-                || async {
-                    Ok(EnhancerPackageReply {
-                        prompt: "A sweeping wide panoramic sunset over ridges.".into(),
-                        rewriter: Some("qwen4".into()),
-                        rewriter_label: Some("Qwen-4".into()),
-                        checkpoint: "ckpt".into(),
-                        params: BTreeMap::from([
-                            ("aspect_ratio".into(), json!("16:9")),
-                            ("turbo".into(), json!(false)),
-                            ("seed".into(), json!(123)),
-                        ]),
-                    })
-                },
-            )
-            .await
-            .unwrap();
-        match outcome {
-            EnhanceOutcome::Enhanced(res) => {
-                assert_eq!(res.params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+    async fn a_rewriter_sets_only_what_the_words_allow() {
+        let h3 = ::api::builtins::find("minimax-h3").unwrap();
+        let interface = h3.interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let written = "A silent 15 second shot of a lighthouse";
+        let canonical = CanonicalPrompt { prompt: written.into(), media: vec![], edit_mode: None, negative_prompt: None, aspect_ratio: None };
+        let rewriting = |inputs: Value| {
+            let (inputs, made) = (inputs.as_object().unwrap().clone(), Map::new());
+            PromptFor {
+                package: h3.package,
+                entrypoint: "generate",
+                model_target: "minimax-h3/generate",
+                callable,
+                interface: Some(&interface),
+                made: &made,
+                canonical: &canonical,
+                explicit_inputs: &inputs,
+                explicit_fields: None,
+                mode: EnhancerMode::Qwen4,
             }
-            other => panic!("expected Enhanced, got {other:?}"),
-        }
+            .rewriting()
+            .unwrap()
+        };
+        let names = |rewriting: &Rewriting| rewriting.inferable_params.iter().map(|spec| spec.name.clone()).collect::<Vec<_>>();
+        let unset = rewriting(json!({"prompt": written}));
+        assert_eq!(names(&unset), ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio"]);
+        let set = rewriting(json!({"prompt": written, "duration_s": 5.0, "aspect_ratio": "1:1", "hear_source_audio": false, "generate_audio": true}));
+        assert!(names(&set).is_empty() && !set.input.contains_key("inferable_params"));
+        assert_ne!(unset.cache_key, set.cache_key);
+        // It says what it wasn't asked: given back to Auto, that has to be read from the words.
+        assert!(unset.unasked.is_empty());
+        assert_eq!(rewriting(json!({"prompt": written, "duration": 8.0})).unasked, BTreeSet::from(["duration_s".to_owned()]));
 
-        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit.
-        let inferred = BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]);
-        let allowed = &rw_unset.inferable_params;
-        let mut payload = Map::from_iter([("aspect_ratio".into(), json!("1:1"))]);
-        let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
-        assert!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &explicit).is_empty());
-        assert_eq!(payload["aspect_ratio"], json!("1:1"));
+        let chosen = async |params: Value| {
+            let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": "[Shot 1] A lighthouse.", "params": params})).unwrap();
+            let asked = Asked { unset: unset.inferable_params.clone(), written: Written { prompt: written.into(), edits: false }, ..Default::default() };
+            let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), asked, false, false, || async { Ok(reply) }).await;
+            let Ok(EnhanceOutcome::Enhanced(rewrite)) = outcome else { panic!("{outcome:?}") };
+            serde_json::to_value(rewrite.chosen).unwrap()
+        };
+        assert_eq!(
+            chosen(json!({"duration_s": {"said": "15 second", "value": 15}, "generate_audio": {"said": "silent", "value": false}, "aspect_ratio": null})).await,
+            json!({"duration_s": {"said": "15 second", "value": 15.0}, "generate_audio": {"said": "silent", "value": false}})
+        );
+        // A longer video that nobody asked for, a setting it wasn't asked about, and a sound that nobody turned off.
+        assert_eq!(chosen(json!({"duration_s": {"said": "a long shot", "value": 15}, "turbo": {"said": "", "value": false}, "generate_audio": {"said": "", "value": false}})).await, json!({}));
+
+        // Without a usable rewrite the package sends the person's own prompt back, with what was read from it, and the run says so.
+        let own = Asked { written: Written { prompt: written.into(), edits: false }, ..Default::default() };
+        let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": written, "as_written": true})).unwrap();
+        let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), own, false, false, || async { Ok(reply) }).await;
+        assert!(matches!(outcome, Ok(EnhanceOutcome::Enhanced(kept)) if kept.as_written && kept.said().contains("as you wrote it")));
+
+        // On a direct run, what its person set stays, though the rewrite came for something else.
+        let read = BTreeMap::from([("duration_s".to_owned(), Chosen { value: json!(15), said: "15 second".into() })]);
+        let mut payload = json!({"duration_s": 8.0}).as_object().unwrap().clone();
+        assert!(apply_chosen(&mut payload, &read, &BTreeSet::from(["duration_s".to_owned()])).is_empty());
+        assert_eq!(payload["duration_s"], json!(8.0));
         payload.clear();
-        assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
-        assert_eq!(payload["aspect_ratio"], json!("16:9"));
+        assert_eq!(apply_chosen(&mut payload, &read, &BTreeSet::new()), read);
+        assert_eq!(payload["duration_s"], json!(15));
     }
 }

@@ -7308,14 +7308,12 @@ impl Walk {
                                 ep.active
                                     && !ep.is_empty()
                                     && ep.basis.as_deref() == standing.basis.as_deref()
-                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ep.rewriter.as_deref() == Some(effective_mode.as_str()) && ep.fits(&fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
-                                ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                ep.rewriter.as_deref() == Some(effective_mode.as_str()) && ep.fits(&fields)
                             })
                     };
                     if let Some(ep) = cached_ep {
@@ -7372,7 +7370,7 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
@@ -7383,6 +7381,7 @@ impl Walk {
                     }
                 }
             }
+            enhance_note = enhance_note.or_else(|| active_enhanced.as_ref().and_then(|ep| crate::enhance::as_written(ep.as_written, ep.rewriter_label.as_deref())));
             let interval = next.take.as_ref().and_then(|take| take.video_span.as_deref());
             let mut inputs = doc.key_with_enhanced(i, &standing.reads, active_enhanced.as_ref());
             if let Some(span) = interval {
@@ -7402,14 +7401,16 @@ impl Walk {
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
-            let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let chosen = std::mem::take(&mut bound.chosen);
+            let read = ::api::param_inference::chosen_words(&chosen);
+            let settings = ::api::param_inference::settings_sent(&callable, &bound.payload, &explicit_fields, &chosen);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
                     .map(|typed| crate::enhance::typed_words(&typed.payload, &bound.payload))
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
-                inferred_params: inferred_params.clone(),
+                chosen,
             };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
@@ -7545,6 +7546,9 @@ impl Walk {
                     name: Some(name.clone()),
                 });
             }
+            if !read.is_empty() {
+                self.say(Told::Said { message: format!("{name}: {read}"), name: Some(name.clone()) });
+            }
             // What it can't use is struck through on its box, and said once here: a note, not a warning.
             unused.iter().for_each(|unused| self.say(Told::Said { message: unused.line(&name), name: Some(name.clone()) }));
             let (effective_made, routed_provenance) = match auto_plan {
@@ -7586,7 +7590,7 @@ impl Walk {
                 // Asked of an older build, which numbered a take as it was sent (cl-1573).
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
-            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, settings, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {

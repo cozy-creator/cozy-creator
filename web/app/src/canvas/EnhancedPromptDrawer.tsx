@@ -2,7 +2,9 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
+import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
+import { chosenOf, grouped, promptSaved, type Setting, settingsOf, settingWords } from "./chosen"
 import { useCanvasStore } from "./context"
 
 const IDLE_ENHANCE_MS = 1800
@@ -17,6 +19,8 @@ interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
+  /** No rewrite could be used: `prompt` is the person's own, for the settings that were read from it. */
+  as_written?: boolean
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -59,6 +63,7 @@ export function EnhancedPromptDrawer({
   blurTick: number
 }) {
   const store = useCanvasStore()
+  const tools = useSignal(store.tools)
   const { client } = useConnection()
   const panelId = useId()
 
@@ -87,9 +92,14 @@ export function EnhancedPromptDrawer({
   const waits = !off && readsUnmade(view.asset)
   const outdated = !rewrite && Object.values(enhancedMap).some((held) => held.prompt)
 
+  const settings = settingsOf(view, tools)
+  // What's set by hand isn't asked of the rewriter, and its words have to fit it.
+  const byHand = JSON.stringify(settings.filter(({ by }) => by === "person").map(({ field, value }) => [field.field, value]))
+
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState<string | null>(null)
+  const [unread, setUnread] = useState<"later" | "failed" | null>(null)
 
   const abortRef = useRef<AbortController | null>(null)
   const lastRequestedRef = useRef<string>("")
@@ -107,7 +117,7 @@ export function EnhancedPromptDrawer({
       const projectId = store.projectId
       const trimmed = prompt.trim()
       if (!projectId || !tool || !trimmed || enhancerMode === "off" || waits) return
-      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${trimmed}`
+      const reqKey = `${projectId}|${name}|${models}|${enhancerMode}|${byHand}|${trimmed}`
       if (!opts.force && reqKey === lastRequestedRef.current) return
       lastRequestedRef.current = reqKey
 
@@ -115,6 +125,7 @@ export function EnhancedPromptDrawer({
       const controller = new AbortController()
       abortRef.current = controller
       setBusy(true)
+      setUnread(null)
       if (opts.force) setNote(null)
       try {
         await store.ready(name)
@@ -126,13 +137,11 @@ export function EnhancedPromptDrawer({
           controller.signal,
         )
         if (controller.signal.aborted) return
-        if (res.status === "skipped" && res.note) {
-          setNote(res.note)
-        } else {
-          setNote(null)
-        }
+        setNote((res.status === "skipped" || res.status === "later") && res.note ? res.note : null)
+        setUnread(res.status === "later" ? "later" : res.status === "skipped" ? "failed" : null)
       } catch {
         // Speculative/background enhancement errors never disrupt prompt editing.
+        if (!controller.signal.aborted) setUnread("failed")
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null
@@ -140,15 +149,16 @@ export function EnhancedPromptDrawer({
         }
       }
     },
-    [store, name, tool, models, prompt, enhancerMode, waits, client],
+    [store, name, tool, models, byHand, prompt, enhancerMode, waits, client],
   )
 
   // Speculative pre-enhance after ~1.8s idle pause (cancelled cleanly on further typing).
   useEffect(() => {
+    // One for the words as they were would only keep its machine from the next.
+    abortRef.current?.abort()
     const trimmed = prompt.trim()
     if (enhancerMode === "off" || waits || !trimmed || !store.projectId || !tool) {
-      // Its own end resets `busy`; asked for again if it's wanted again.
-      abortRef.current?.abort()
+      // Asked for again if it's wanted again.
       lastRequestedRef.current = ""
       return
     }
@@ -156,7 +166,7 @@ export function EnhancedPromptDrawer({
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, waits, models, store.projectId, tool, triggerEnhance])
+  }, [prompt, enhancerMode, waits, models, byHand, store.projectId, tool, triggerEnhance])
 
   // Speculative pre-enhance immediately on prompt box exit (blur).
   useEffect(() => {
@@ -166,7 +176,24 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, triggerEnhance])
 
-  const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
+  // Put off for want of a free machine, it's asked again once one is.
+  const free = useSignal(store.machineFree)
+  const wasFree = useRef(free)
+  useEffect(() => {
+    const turned = free && !wasFree.current
+    wasFree.current = free
+    if (!turned || unread !== "later") return
+    lastRequestedRef.current = ""
+    void triggerEnhance({ speculative: true, force: false })
+  }, [free, unread, triggerEnhance])
+
+  const reads = !off && !waits && Boolean(tool && prompt.trim()) && settings.length > 0
+  const read = Boolean(rewrite && chosenOf(view) && promptSaved(view, tools))
+  const reading = !reads || read ? undefined : busy ? "now" : (unread ?? "now")
+  useEffect(() => {
+    if (store.get(name)?.ui.reading !== reading) store.patchUi(name, { reading })
+  }, [store, name, reading])
+  const badge = off ? "Off" : busy ? "Enhancing…" : entry?.as_written ? "As written" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
     <div className="enhanced-drawer canvas-control" data-enhanced-drawer={name}>
@@ -183,9 +210,12 @@ export function EnhancedPromptDrawer({
         <span className="enhanced-drawer-title">Enhanced prompt</span>
         {badge && <span className="enhanced-drawer-badge">{badge}</span>}
       </button>
+      <ReadSettings settings={settings} reading={reading} set={(field, value) => void store.setField(name, field, value)} />
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
-          {rewrite ? (
+          {entry?.as_written ? (
+            <p className="enhanced-drawer-note muted">{entry.rewriter_label || "The rewriter"} gave no usable rewrite, so your prompt goes as you wrote it. Refresh asks again.</p>
+          ) : rewrite ? (
             <p className="enhanced-drawer-text">{rewrite}</p>
           ) : (
             <p className="enhanced-drawer-note muted">
@@ -206,6 +236,43 @@ export function EnhancedPromptDrawer({
           {note && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>
       )}
+    </div>
+  )
+}
+
+/** What the rewriter read from the prompt, what it chose by itself, and what's set by hand, which one click gives back to it. */
+function ReadSettings({ settings, reading, set }: { settings: Setting[]; reading?: "now" | "later" | "failed"; set: (field: string, value: unknown) => void }) {
+  const by = (who: Setting["by"]) => settings.filter((setting) => setting.by === who)
+  const usual = by("default").filter(({ value }) => value !== false)
+  const groups = ([["From your words", "words"], ["Chosen", "rewriter"], ["By hand", "person"]] as const).map(([label, who]) => ({ label, held: by(who) })).filter(({ held }) => held.length)
+  if (!reading && !groups.length) return null
+  return (
+    <div className="enhanced-drawer-chosen" role="group" aria-label="Settings of this render">
+      {groups.map(({ label, held }) => (
+        <span key={label} className="enhanced-drawer-read">
+          <span className="muted">{label}</span>
+          {grouped(held).map(({ words, said, held: turned }) => {
+            const byHand = turned[0].by === "person"
+            const label = turned.map(({ field }) => field.label).join(", ")
+            return (
+              <button
+                key={label}
+                type="button"
+                className="tb canvas-control"
+                aria-label={byHand ? `${label}: back to Auto` : `${label}: set by hand`}
+                title={byHand ? "Back to Auto" : `${said ? `“${said}”. ` : ""}Click to set it by hand`}
+                onClick={() => turned.forEach(({ field, value }) => set(field.field, byHand ? null : value))}
+              >
+                {words}
+                {byHand && <Icon name="close" />}
+              </button>
+            )
+          })}
+        </span>
+      ))}
+      {reading === "now" && <span className="muted" role="status">Reading your words…</span>}
+      {reading === "later" && <span className="muted" role="status">Your words are read when you press Render.</span>}
+      {reading === "failed" && <span className="muted" role="status">Your words couldn’t be read. Render tries again{usual.length ? `; if that fails too, the usual goes: ${usual.map(({ field, value }) => settingWords(field, value)).join(", ")}` : ""}.</span>}
     </div>
   )
 }

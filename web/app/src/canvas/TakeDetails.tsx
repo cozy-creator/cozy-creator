@@ -172,7 +172,7 @@ export function TakeDetailsView({
   )
   const hasDetailsBody = Boolean(
     details &&
-      (details.model || details.loras.length > 0 || details.seed !== null || details.negativePrompt),
+      (details.model || details.loras.length > 0 || details.settings.length > 0 || details.seed !== null || details.negativePrompt),
   )
 
   const expandedToggleButton = enhancedPrompt ? (
@@ -393,7 +393,7 @@ export function TakeDetailsView({
                 </p>
               ) : (
                 <>
-                  {(details.model || details.loras.length > 0 || details.seed !== null) && (
+                  {(details.model || details.loras.length > 0 || details.settings.length > 0 || details.seed !== null) && (
                     <dl className="take-details-meta">
                       {details.model && (
                         <div className="take-details-row" data-detail-row="model">
@@ -440,6 +440,20 @@ export function TakeDetailsView({
                                 </li>
                               ))}
                             </ul>
+                          </dd>
+                        </div>
+                      )}
+
+                      {details.settings.length > 0 && (
+                        <div className="take-details-row" data-detail-row="settings">
+                          <dt>Sent</dt>
+                          <dd>
+                            {details.settings.map(({ field, words, by }) => (
+                              <span key={field} className="take-details-setting">
+                                {words}
+                                {by && <span className="take-details-badge">{by}</span>}
+                              </span>
+                            ))}
                           </dd>
                         </div>
                       )}
