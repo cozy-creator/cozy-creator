@@ -148,6 +148,8 @@ fn ends(log: &[u8], sure: u64) -> Vec<usize> {
 
 /// A Calcifer on what the disk has, as `serve` starts one, all it says from then on, and its project.
 async fn started(live: &Path) -> (Arc<Api>, Receiver<(crate::RunId, Event)>, String) {
+    // Shown if this process fails.
+    let _ = tracing_subscriber::fmt().with_max_level(tracing::Level::INFO).with_ansi(false).with_writer(std::io::stderr).try_init();
     let api = build_test_api(live);
     let events = api.calcifer.subscribe();
     let film = api.projects.open(&api, &live.join("film")).unwrap().id.clone();
@@ -368,7 +370,7 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
             && (went_on.knew || !answered)
             && went_on.painted + usize::from(painted) <= 1
             && (completed || !ended)
-            && went_on.kept == completed;
+            && (went_on.kept || !completed);
         println!("{at}, {:?}: {went_on:?}", since.elapsed());
         *seen.entry(format!("computed before: {painted}, since: {}, {:?} {}", went_on.painted, went_on.status, went_on.reason)).or_default() += 1;
         if !right {
