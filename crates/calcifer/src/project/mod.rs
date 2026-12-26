@@ -7454,7 +7454,9 @@ impl Walk {
                 .pending
                 .values()
                 .any(|pending| name_key(&pending.asset) == name_key(&name) && pending.version.inputs == inputs && pending.version.seed.or(own_seed) == seed && !pending.version.goes_on());
-            if !seeded && !picks_up && (holds.is_some() || going) {
+            // A person's question is answered each time it's asked, though the answer may be the same.
+            let questioned = next.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|chat| chat.waited);
+            if !seeded && !picks_up && !questioned && (holds.is_some() || going) {
                 // A fixed seed is the box's (or its tool's), never the package's.
                 let why = if fixed { "its seed is fixed".to_owned() } else { format!("{} takes no seed", package.name) };
                 match holds {
