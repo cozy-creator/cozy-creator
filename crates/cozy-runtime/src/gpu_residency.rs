@@ -13,6 +13,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use strassen::SmArch;
+use strassen::adapter::{ArchClass, AttentionBackend, AttentionTable, InferenceProfile};
+
 /// Lazily query the physical GPU UUID (`"GPU-..."` / `"MIG-..."`) for CUDA ordinal `gpu_id` via
 /// `cuDeviceGetUuid` without retaining any primary context (matching `varena/src/backend.rs`).
 pub fn query_physical_gpu_uuid(gpu_id: i32) -> Option<String> {
@@ -119,6 +122,15 @@ pub(crate) fn vmm_align_saturating(bytes: u64) -> u64 {
     strassen::exec::round_vmm_window(bytes).unwrap_or(u64::MAX)
 }
 
+/// Whether a run's attention computes in 8 bits from its first step on: then its kernel keeps copies of Q, K and V. Later
+/// steps with Sol always do, but a run that is let in too easily only fails, and one that is refused could have run.
+pub(crate) fn attention_is_quantized(profile: InferenceProfile, pinned: Option<AttentionBackend>, arch: SmArch) -> bool {
+    pinned
+        .filter(|&backend| backend != AttentionBackend::Auto)
+        .unwrap_or(AttentionTable::dense_step_backend(profile, ArchClass::from_sm_arch(arch)))
+        .is_quantized()
+}
+
 /// Estimate non-zero per-rank `(peak_activation_bytes, min_activation_bytes)` working-set floors
 /// from concrete request geometry (`DenoiseGeometry`) and model hidden dimension (zero `DryRun`,
 /// zero hardcoded model names; always `>= VMM_PAGE_GRANULARITY_BYTES`).
@@ -127,6 +139,7 @@ pub fn estimate_invoke_activation_working_set(
     hidden_dim: usize,
     total_weight_bytes: u64,
     ranks: usize,
+    quantized_attention: bool,
 ) -> (u64, u64) {
     let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
     if let Some(g) = geometry {
@@ -155,7 +168,7 @@ pub fn estimate_invoke_activation_working_set(
         // quarter of that.
         let cards = ranks.max(1) as u64;
         let exchange = if cards > 1 { (32 * (2 * cards - 1)).div_ceil(cards) } else { 0 };
-        let (whole, cut) = match (g.sequence_tokens, g.quantized_attention) {
+        let (whole, cut) = match (g.sequence_tokens, quantized_attention) {
             (None, _) => (48, 12),
             (Some(_), false) => (69 + exchange, 38 + exchange),
             (Some(_), true) => (69 + exchange, 50 + exchange),
@@ -1547,9 +1560,9 @@ mod tests {
     #[test]
     fn a_model_that_says_its_tokens_is_let_in_by_those() {
         // MiniMax H3 in int8.
-        let admit = |room: u64, geometry| {
+        let admit_in = |quantized, room: u64, geometry| {
             let (peak_activation_bytes, min_activation_bytes) =
-                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1);
+                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, quantized);
             Arc::new(GpuDeviceResidency::new(-1, room * GIB)).evaluate_live_admission(
                 &LiveAdmissionSpec {
                     total_weight_bytes: 18 * GIB,
@@ -1562,23 +1575,24 @@ mod tests {
                 &BTreeSet::new(),
             )
         };
+        let admit = |room, geometry| admit_in(true, room, geometry);
         let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
         // 15 s with a clip as long doesn't fit in 10 GiB, though it would by the video's size.
         let sized = strassen::DenoiseGeometry::video(1344, 768, 362);
-        let video = |tokens| sized.with_sequence_tokens(tokens, tokens).with_quantized_attention(true);
+        let video = |tokens| sized.with_sequence_tokens(tokens, tokens);
         assert!(admit(10, sized).is_ok());
         assert!(refused(admit(10, video(233_174))));
         // An upscale to 2160p computes one window at a time, and that does fit.
         let upscale = strassen::DenoiseGeometry::video(3840, 2176, 124);
         assert!(refused(admit(12, upscale)));
-        assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920).with_quantized_attention(true)).is_ok());
+        assert!(admit(12, upscale.with_sequence_tokens(97_920, 97_920)).is_ok());
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
-        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2);
+        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, true);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
         // On every number of cards H3 offers, the least holds what the exchange allocates, and at most 2 % of it more.
         for cards in [2, 4, 7, 8] {
             let least = |ranks, tokens| {
-                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks).1
+                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks, true).1
             };
             let plan = strassen::dist::UlyssesPlan::new(cards, 20_000 * cards, 56, 128).unwrap();
             let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
@@ -1590,13 +1604,26 @@ mod tests {
         }
         // On an RTX 4090 the least plan for 5 s with a clip as long took 7,040 MiB beside its weights. It ran at 8 GiB and
         // couldn't at 6 (cr-619).
-        let least = estimate_invoke_activation_working_set(Some(video(81_162)), 5376, 0, 1).1;
+        let least = estimate_invoke_activation_working_set(Some(video(81_162)), 5376, 0, 1, true).1;
         assert!((6900 * MIB..=7040 * MIB).contains(&least), "{} MiB", least / MIB);
         assert!(admit(8, video(81_162)).is_ok());
         assert!(refused(admit(6, video(81_162))));
         assert!(admit(6, video(37_838)).is_ok());
-        // Attention in 16 bits needs less. A clip counts as thinned out as it can be, but others make room for all of it.
-        let thinned = admit(6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
+        // Attention in 16 bits needs less, whoever chose it: 5 s with 6 s of clip then fit in 8 GiB.
+        for (profile, pinned, arch, quantized) in [
+            (InferenceProfile::Fast, None, SmArch::Sm89, true),
+            (InferenceProfile::Fast, Some(AttentionBackend::Auto), SmArch::Sm120, true),
+            (InferenceProfile::Fast, Some(AttentionBackend::Cudnn), SmArch::Sm89, false),
+            (InferenceProfile::Exact, None, SmArch::Sm89, false),
+            (InferenceProfile::Quality, None, SmArch::Sm120, false),
+            (InferenceProfile::Quality, Some(AttentionBackend::Int8Mma), SmArch::Sm89, true),
+            (InferenceProfile::Fast, None, SmArch::Sm90, false),
+        ] {
+            assert_eq!(attention_is_quantized(profile, pinned, arch), quantized, "{profile:?} {pinned:?} {arch:?}");
+            assert_eq!(refused(admit_in(quantized, 8, video(90_000))), quantized);
+        }
+        // A clip counts as thinned out as it can be, but others make room for all of it.
+        let thinned = admit_in(false, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
         assert!(thinned.min_activation_bytes < 3800 * MIB);
     }
