@@ -2336,8 +2336,8 @@ impl Calcifer {
 
     /// What the Calcifer before this one heard `id` say, for whoever reads it before its machine says it again, or never does.
     fn recall(&self, id: &RunId) {
-        if self.still_there(id.as_str()).is_err() { return; }
-        match self.with_run_store(id.as_str(), |store| store.words(id.as_str())) {
+        // Its folder is asked for in its turn there: this may open the journal anew.
+        match self.with_run_store(id.as_str(), |store| if self.still_there(id.as_str()).is_ok() { store.words(id.as_str()) } else { Ok(Default::default()) }) {
             Ok((_, words)) if words.is_empty() => {}
             Ok((attempt, words)) => {
                 let mut live = lock(&self.live);
@@ -2724,7 +2724,9 @@ impl Calcifer {
                     return;
                 }
             };
-            private_io::context(scope,async { me.recall(&id); me.follow_to_end(&id,&wake).await }).await;
+            private_io::context(scope,async { me.recall(&id); if !me.waits_for_folder(&id) { me.follow_to_end(&id,&wake).await } }).await;
+            // Let go of meanwhile (`retire_project`), it ends here: what the run waits for stands until it goes on.
+            tokio::task::yield_now().await;
             lock(&me.live).remove(&id);
             me.hand_on(&id).await;
             me.driver_done(&id);
