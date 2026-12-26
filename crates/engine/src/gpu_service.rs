@@ -11163,9 +11163,6 @@ mod option_b_pool_tests {
         // Its start is on disk before the log goes: what can't be flushed is its end.
         let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
         disk.wait(started).unwrap();
-        // As long as somebody reads it, no other test's emptying (`Journal::wal_retry`) lets the log begin anew, which the disk would refuse.
-        let reads = machine.journal();
-        reads.execute_batch("BEGIN; SELECT COUNT(*) FROM executions").unwrap();
         disk.refuse(true);
         drop(answer);
         machine.comes_to(&run, State::Completed);

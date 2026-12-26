@@ -510,7 +510,7 @@ impl Engine {
             let mut journal = Journal::open(root)?;
             journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
-            let reader = Journal::open_reader(root)?;
+            let reader = Journal::open_reader(root, &journal)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
             (Some(Mutex::new(journal)), Some(Mutex::new(reader)))

@@ -657,6 +657,8 @@ pub(crate) struct Journal {
     unsaid: std::collections::HashMap<String, String>,
     /// The highest id a run was given, written or not (`insert`).
     last_id: std::cell::Cell<i64>,
+    /// Its WAL, emptied once a retirement deletes a project's rows (cl-984). Its status reader's too.
+    wal: std::sync::Arc<platform::durable::wal::Wal>,
 }
 
 /// Result of purging one or more executions (or releasing terminal inputs / expired leases) from the journal.
@@ -695,8 +697,6 @@ pub(crate) enum DeleteLeaseOutcome {
 /// 2: a plan may be kept in memory only (`ahead::Lists::unwritten`).
 pub(crate) const JOURNAL_FORMAT: u32 = 2;
 const FILE: &str = "executions.sqlite3";
-/// The journal's WAL, emptied once a retirement deletes a project's rows (cl-984).
-static WAL: platform::durable::wal::Wal = platform::durable::wal::Wal::new("the machine journal");
 /// One unreadable row (written by a newer machine, or damaged) must not hide every other run.
 fn readable(rows: Vec<String>) -> Vec<Execution> {
     rows.into_iter()
@@ -1118,6 +1118,10 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
 
+fn owed_wal() -> std::sync::Arc<platform::durable::wal::Wal> {
+    std::sync::Arc::new(platform::durable::wal::Wal::new("the machine journal"))
+}
+
 /// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
 const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
     ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
@@ -1163,6 +1167,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1210,6 +1215,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1240,6 +1246,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1496,6 +1503,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1528,6 +1536,7 @@ impl Journal {
             records: Default::default(),
             unsaid: Default::default(),
             last_id: Default::default(),
+            wal: owed_wal(),
         })
     }
 
@@ -1558,12 +1567,12 @@ impl Journal {
     /// committed state while a commit waits for the disk, so Status and a run's state never wait on a writer. Every write is the
     /// writer's (`Engine::with_journal`); one misplaced here waits on the writer's lock like any second writer, as SQLite allows
     /// (cl-1225). Opened after `open`, which made the schema.
-    pub(crate) fn open_reader(root: &Path) -> io::Result<Self> {
+    pub(crate) fn open_reader(root: &Path, writer: &Self) -> io::Result<Self> {
         let connection = connect(root)?;
         let workspace_id: String = connection
             .query_row("SELECT value FROM machine_metadata WHERE key='workspace_id'", [], |row| row.get(0))
             .map_err(db_error)?;
-        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default() })
+        Ok(Self { connection, workspace_id, durable: unflushed(), in_memory: false, records: Default::default(), unsaid: Default::default(), last_id: Default::default(), wal: writer.wal.clone() })
     }
 
     /// A locking project leaves nothing here (cl-984): every row of its runs and every row its scope keyed goes, their
@@ -1654,13 +1663,13 @@ impl Journal {
         if self.in_memory {
             return true;
         }
-        WAL.empty(&self.connection)
+        self.wal.empty(&self.connection)
     }
 
     /// Whether this write should retry the WAL's owed emptying now, taking the retry: the first write after it became owed, then
     /// one a second at most (`Wal::retry`).
-    pub(crate) fn wal_retry() -> bool {
-        WAL.retry()
+    pub(crate) fn wal_retry(&self) -> bool {
+        self.wal.retry()
     }
 
     pub(crate) fn workspace_id(&self) -> &str {
