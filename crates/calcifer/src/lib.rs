@@ -514,13 +514,16 @@ enum Stop {
     Lost,
 }
 
+/// What a run says whose project's folder is gone for a moment.
+const FOLDER_AWAY: &str = "waiting for its project's files";
+
 impl Stop {
     /// What `error` means for a run whose project's files it's about: a folder that's gone, if only for a moment, is waited for.
     fn unopened(error: ::api::error::Error, origin: &str) -> Self {
         let error = error.into_inner();
         match error.code.as_str() {
             "file_held" => Stop::Held(error.message),
-            private_io::MOVED_AWAY => Stop::Waiting(error.message),
+            private_io::MOVED_AWAY => Stop::Waiting(FOLDER_AWAY.into()),
             _ => Stop::Refused(Reason { code: error.code, message: error.message, origin: origin.into(), ..Default::default() }),
         }
     }
@@ -756,16 +759,35 @@ impl Calcifer {
                 } => end,
                 () = canceled => Some(Err(::api::error::Error::new(::api::error::Kind::Conflict, "canceled", "canceled"))),
             };
-            if let Some(end) = end { me.ended_here(&id, end); }
+            let anew = end.is_some_and(|end| !me.settled_here(&id, end));
             me.driver_done(&id);
+            if anew { me.here_anew(id); }
         });
     }
 
     /// Settles Calcifer's own run `id` as its work ended: completed with its result, canceled, or failed with the refusal, which
-    /// its result keeps whole as `error`. One that failed with its project's folder gone is taken up where that opens next.
-    pub(crate) fn ended_here(&self, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) {
-        let gone = end.as_ref().is_err_and(|error| error.code == private_io::MOVED_AWAY);
-        if end.is_err() && self.lets_go(id, gone) { return; }
+    /// its result keeps whole as `error`. One that failed with its project's folder gone is taken up where that opens next. If the folder
+    /// is back by now, only this run begins again, and what else goes on in the project does.
+    pub(crate) fn ended_here(self: &Arc<Self>, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) {
+        if !self.settled_here(id, end) { self.here_anew(id.clone()); }
+    }
+
+    /// Calcifer's own run `id` begins again after a pause, from its kept ask.
+    fn here_anew(self: &Arc<Self>, id: RunId) {
+        let me = self.clone();
+        self.start_driver(id.clone(), |wake| async move {
+            let _driving = me.driving(&id);
+            me.waiting(&id, FOLDER_AWAY.into());
+            Pause::default().wait(&wake, None).await;
+            me.driver_done(&id);
+            if let Some(api) = me.api() { hub::jobs::resume_run(api, id).await; }
+        });
+    }
+
+    /// `ended_here`. False: the folder was gone for a moment, and the run is to begin again.
+    fn settled_here(&self, id: &RunId, end: Result<serde_json::Value, ::api::error::Error>) -> bool {
+        if end.is_err() && self.waits_for_folder(id) { return true; }
+        if end.as_ref().is_err_and(|error| error.code == private_io::MOVED_AWAY) { return false; }
         let json = |value: &serde_json::Value| v1::Json::parse(value.to_string()).ok();
         let outcome = match end {
             Ok(result) => v1::Outcome { status: "succeeded".into(), result: json(&result), ..Default::default() },
@@ -784,6 +806,8 @@ impl Calcifer {
             Ok(events) => self.publish(id, events),
             Err(e) => warn!(run = %id, "its end is unrecorded: {e}"),
         }
+        lock(&self.live).remove(id);
+        true
     }
 
     /// Stops every driver where it stands, as if the process ended. Machines keep their runs.
@@ -1096,7 +1120,7 @@ impl Calcifer {
         loop {
             if self.waits_for_folder(id) { return None; }
             match self.run_scope(id.as_str()) {
-                Err(error) if error.code == private_io::MOVED_AWAY => self.waiting(id, error.into_message()),
+                Err(error) if error.code == private_io::MOVED_AWAY => self.waiting(id, FOLDER_AWAY.into()),
                 said => {
                     self.not_waiting(id);
                     return Some(said);
@@ -1259,12 +1283,9 @@ impl Calcifer {
 
     /// Whether run `id` can't go on here as its project's folder isn't where it's open: the project is let go, nothing more is written of
     /// its runs, and they go on where it opens next.
-    fn waits_for_folder(&self, id: &RunId) -> bool { self.lets_go(id, false) }
-
-    /// `waits_for_folder`, and so too if the folder was `gone` as the run needed it, wherever it is by now.
-    fn lets_go(&self, id: &RunId, gone: bool) -> bool {
+    fn waits_for_folder(&self, id: &RunId) -> bool {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
-        let Some(owner) = owner.filter(|owner| gone || !owner.in_place()) else { return false };
+        let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
         let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
         project::left(&api, owner.project_id());
         true

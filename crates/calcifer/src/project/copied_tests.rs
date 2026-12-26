@@ -396,11 +396,52 @@ async fn a_folder_gone_for_a_moment_fails_no_run() {
     std::fs::write(damaged.join(::api::machine::LOCAL_PRIVATE_MARKER), "{").unwrap();
     assert_eq!(look(&damaged), "private_storage_unavailable");
 
-    // One whose work found the folder gone is taken up where the project opens next.
-    let works = own("works").await;
-    api.calcifer.ended_here(&works, Err(Error::new(Kind::Conflict, crate::private_io::MOVED_AWAY, "gone")));
-    assert_ne!(stands(&works).0, State::Settled);
-    assert!(api.projects.left.lock().unwrap().contains_key(&open.id));
+    drop(store);
+    off(&api).await;
+}
+
+/// The work of one of Calcifer's own runs finds the folder gone, which is back by then: that run alone begins again, from its kept ask, and
+/// another run of the project goes on. So does one that finds it as it's taken up again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_of_calcifers_own_that_found_the_folder_gone_begins_again_alone() {
+    use crate::store::State;
+    use ::api::calcifer::hub::job;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "gone-at-work");
+    let api = computer(temp.path());
+    working(&api, &root).await.unwrap();
+    let open = api.projects.open(&api, &root).unwrap();
+    let (turn, going) = at_work_in(&api, &open).await;
+    let driven = || crate::lock(&api.calcifer.drivers).get(&going).map(|driver| driver.task.id());
+    let (driver, store) = (driven(), RunOwner::of(&open, &api.calcifer).store().unwrap());
+    let gone = || Error::new(Kind::Conflict, crate::private_io::MOVED_AWAY, "gone");
+    let ask = serde_json::json!({ "target": job::PACKAGE_PUBLISH, "on": ["local"], "code": { "tree": format!("sha256:{}", "0".repeat(64)) }, "input": {} });
+    let ask = serde_json::to_vec(&ask).unwrap();
+    for taken_up in [false, true] {
+        let key = format!("own-{taken_up}");
+        let work = move |_| async move { if taken_up { std::future::pending().await } else { Err(gone()) } };
+        let made = api.calcifer.here(Some(&open.id), &key, "digest", job::PACKAGE_PUBLISH.into(), Default::default(), &Default::default(), ask.clone(), work).await.unwrap();
+        let own = crate::RunId::try_from(made.run.id.clone()).unwrap();
+        if taken_up {
+            crate::lock(&api.calcifer.drivers).remove(&own).unwrap().task.abort();
+            api.calcifer.ended_here(&own, Err(gone()));
+        }
+        let row = || store.run(own.as_str()).unwrap().unwrap();
+        until(|| waits(&api, &own).is_some_and(|why| why.contains("project's files")) || row().state == State::Settled).await;
+        assert_ne!(row().state, State::Settled);
+        until(|| row().state == State::Settled).await;
+        // Published anew, which this computer without a Hub can't.
+        let why = row().reason.unwrap().code;
+        assert!(why != "calcifer_stopped" && why != crate::private_io::MOVED_AWAY, "{why}");
+        assert_eq!((waits(&api, &own), driven()), (None, driver));
+        assert!(api.projects.left.lock().unwrap().is_empty());
+    }
+    let row = || store.run(going.as_str()).unwrap().unwrap();
+    assert_eq!(row().state, State::Queued);
+    drop(turn);
+    until(|| row().state == State::Settled).await;
+    // Its machine had it: it names no package.
+    assert_eq!(row().reason.unwrap().code, "invalid_source");
     drop(store);
     off(&api).await;
 }
