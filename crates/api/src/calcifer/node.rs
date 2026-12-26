@@ -734,7 +734,7 @@ mod tests {
         let said = field.description.clone().expect("the package describes it");
         let lines = explain_tool(&tool, &[]).unwrap();
         let at = lines.iter().position(|line| line.starts_with("hear_source_audio ")).unwrap();
-        assert_eq!((lines[at].ends_with("true or false, default true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
+        assert_eq!((lines[at].ends_with("true or false; null reads it from the prompt, else true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
         assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
         let schema = block_schema(&tool);
         assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));

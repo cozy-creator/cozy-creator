@@ -1616,7 +1616,7 @@ mod tests {
                     rewriter: Some("qwen4".into()),
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
-                    params: BTreeMap::new(),
+                    ..Default::default()
                 })
             })
         };
