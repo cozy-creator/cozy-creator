@@ -642,21 +642,17 @@ impl Calls {
         held: &HeldGeneration,
         document: &Value,
         spool: &Path,
+        installed: &[crate::journal::Installation],
     ) -> Caller {
         let key = self.run_key(&record.id);
         let submission = record.submission.as_ref();
         let actor = submission.map(|s| s.actor.clone()).unwrap_or_default();
-        let installed = self
-            .service
-            .upgrade()
-            .and_then(|s| s.engine.installations(&actor).ok())
-            .unwrap_or_default();
         let callables = invocables(
             &held.record,
             &record.invocation.module,
             document,
             Some(record.invocation.entrypoint.as_str()),
-            &installed,
+            installed,
         )
         .1;
         let parent = Arc::new(Parent {
@@ -3574,7 +3570,7 @@ mod cl1495_fast_package_calls_tests {
 
             let held = service.catalog.resolve(gen_id).unwrap();
             let spool = root.join("parent-spool");
-            let caller = calls.caller(&parent_rec, &held, &iface, &spool);
+            let caller = calls.caller(&parent_rec, &held, &iface, &spool, &service.engine.installations("actor").unwrap());
             let parent = Arc::clone(&caller.parent);
             Self {
                 _dir: dir,

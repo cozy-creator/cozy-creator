@@ -11,7 +11,8 @@ where the project is; locking hides it, deleting removes it. Installed packages 
 One Engine serves every project: its executors take any project's runs, each run's inputs and outputs in its
 project's spool and store. Engine's journal keeps a project run's row; its payloads, its object
 bookkeeping (uploads, uses, run objects, held memos) and what planning it left for the next run (its plan, and what the Hub
-answered to the names in it: `plans`) are the project's, in `.vault-machine/objects.sqlite3`.
+answered to the names in it: `plans`) are the project's, in `.vault-machine/objects.sqlite3`. So are the installations of an
+encrypted project's own packages, which are in it too.
 
 Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it on the computer elsewhere, in any way. There are
 no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
