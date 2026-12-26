@@ -384,24 +384,6 @@ fn validate_write_slice_run_bounds(
 /// Where RAM lacks for what travels with a graph's blocks.
 pub(crate) const TRAVELLING: &str = "what_travels_with_blocks";
 
-/// Writes to new RAM, which the system gives page by page as that happens. One thread takes longer for it than the card
-/// for its copy.
-fn write_to_all<'a>(ram: impl Iterator<Item = &'a mut Vec<u8>>) {
-    let parts: Vec<&mut [u8]> = ram.flat_map(|bytes| bytes.chunks_mut(16 << 20)).collect();
-    let (threads, parts) = (parts.len().min(8), Mutex::new(parts));
-    let write = || loop {
-        let Some(part) = parts.lock().unwrap_or_else(|e| e.into_inner()).pop() else { return };
-        part.fill(1);
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..threads {
-            // If there's no other thread, this one writes it all.
-            let _ = std::thread::Builder::new().spawn_scoped(scope, &write);
-        }
-        write();
-    });
-}
-
 /// See [`DeviceTensorStore::ram_for`].
 pub(crate) struct RamForTensor {
     pub(crate) bytes: Vec<u8>,
@@ -889,14 +871,26 @@ impl DeviceTensorStore {
         self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, TRAVELLING).map(drop)
     }
 
-    /// RAM for tensors of `lens` bytes that are still to be made.
+    /// RAM for tensors of `lens` bytes that are still to be made. The first write to it takes one thread longer than the
+    /// card's copy, so several do it, and get it themselves: the allocator already writes.
     pub(crate) fn ram_for(&self, lens: &[usize]) -> Result<Vec<RamForTensor>, ExecError> {
         let of = |&len: &usize| {
             let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, TRAVELLING)?;
-            Ok(RamForTensor { bytes: vec![0; len], reserved })
+            Ok(RamForTensor { bytes: Vec::new(), reserved })
         };
         let mut ram = lens.iter().map(of).collect::<Result<Vec<_>, ExecError>>()?;
-        write_to_all(ram.iter_mut().map(|ram| &mut ram.bytes));
+        let left = Mutex::new(ram.iter_mut());
+        let write = || loop {
+            let Some(ram) = left.lock().unwrap_or_else(|e| e.into_inner()).next() else { return };
+            ram.bytes = vec![1; ram.reserved.bytes()];
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..lens.len().min(8) {
+                // If there's no other thread, this one writes it all.
+                let _ = std::thread::Builder::new().spawn_scoped(scope, &write);
+            }
+            write();
+        });
         Ok(ram)
     }
 
@@ -1150,7 +1144,6 @@ impl DeviceTensorStore {
         })?;
         let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
-        write_to_all(std::iter::once(&mut host_bytes));
         {
             let entry = self.entries.get(&handle.id).expect("validated");
             match &entry.backing {
