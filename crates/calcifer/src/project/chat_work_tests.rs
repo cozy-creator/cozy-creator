@@ -1530,22 +1530,31 @@ fn a_chat_stopped_as_going_on_is_planned_asks_nothing() {
     });
 }
 
-/// Two boxes rendered at once go to their machine together. One canceled as it waits for the other's rewrite is canceled as it goes.
+/// Two boxes rendered at once go to their machine together, once their prompts are rewritten. One canceled as it waits for the other's rewrite is
+/// canceled as it goes.
 #[test]
 fn a_canceled_render_never_runs_with_its_group() {
     deep(async {
         let chat = Chat::new().await;
-        chat.edits("shot_1", json!({"fields": {"rewriter": "off"}})).await;
         let post = |path: &'static str, body: Value| chat.asks(reqwest::Method::POST, path, body);
         assert_eq!(post("runs", json!({"names": ["shot_1", "shot_2"], "on": ["rental"]})).await.0, 202);
-        let (first, _) = first_run(&chat.api, &chat.project).await;
+        let store = chat.api.projects.store(&chat.api, &chat.project.id).await.unwrap();
+        chat.till(|_| store.run_by_number(2).unwrap().is_some()).await;
+        let rewrites = [1, 2].map(|number| store.run_by_number(number).unwrap().unwrap());
+        let (of_first, other) = match rewrites[0].spec.payload.as_ref().unwrap().get().contains("dawn") {
+            true => (&rewrites[0], 2),
+            false => (&rewrites[1], 1),
+        };
+        store.place(of_first.id.as_str(), "rental").unwrap();
+        store.mark_sent(of_first.id.as_str(), "rental").unwrap();
+        let running = v1::RunState { id: of_first.id.to_string(), number: of_first.number, state: "running".into(), ..Default::default() };
+        store.accept(of_first.id.as_str(), "rental", &running).unwrap();
+        chat.api.calcifer.ended_here(&of_first.id, Ok(json!({"text": "A red fox at dawn."})));
         chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "shot_1")).await;
         assert_eq!(post("cancel", json!({"names": ["shot_1"]})).await.0, 200);
         assert_eq!(post("cancel", json!({"names": ["shot_2"]})).await.0, 200);
-        // Where shot_2's quote came later, shot_1 went alone first, and shot_2 may have left before it sent anything.
-        for run in 1..=if first.ends_with("/image") { 1 } else { 2 } {
-            chat.canceled(run).await;
-        }
+        chat.canceled(other).await;
+        chat.canceled(3).await;
         chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.is_empty()).await;
         chat.api.down().await.unwrap();
     });

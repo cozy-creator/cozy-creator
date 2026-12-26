@@ -1,13 +1,13 @@
 //! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
 use std::{sync::Arc, time::Duration};
 
-use api::machine as v1;
+use api::{calcifer::{On, SubmitRun}, machine as v1};
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
+    Project, apply, assets, db, folder, format::{self, Doc}, host::Host, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::{locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, start_tests::until}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
@@ -701,16 +701,6 @@ async fn decided(project: &Project, take: &str) -> Option<folder::Pending> {
     tokio::time::timeout(Duration::from_secs(60), decided).await.expect("the take was neither sent nor dropped")
 }
 
-/// Waits until `take` had its turn: those of one turn are sent together, so one that comes with it would wait for its rewrite too.
-async fn had_its_turn(project: &Project, take: &str) {
-    let turn = async {
-        while !project.walker.lock().unwrap().graph.job(take).is_some_and(|job| job.state == super::walker::State::Going) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(60), turn).await.expect("the take has no turn")
-}
-
 async fn sent(project: &Project, take: &str) -> folder::Pending {
     decided(project, take).await.expect("the take wasn't sent")
 }
@@ -775,9 +765,6 @@ fn takes_are_numbered_in_the_order_asked() {
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         // Two wait for a rewrite nobody makes. The third skips it.
         let waiting = asked(&api, &project, json!({"seeds": [101, 102]})).await.unwrap().takes;
-        for take in &waiting {
-            had_its_turn(&project, take).await;
-        }
         let ahead = asked(&api, &project, json!({"seeds": [103], "no_enhance": true})).await.unwrap().takes.remove(0);
         let pending = sent(&project, &ahead).await;
         assert_eq!((pending.version.number, pending.version.seed), (3, Some(103)));
@@ -799,6 +786,48 @@ fn takes_are_numbered_in_the_order_asked() {
         let lock = project.folder.lock().unwrap();
         let listed: Vec<_> = lock.asset("shot").unwrap().versions.iter().map(|version| (version.number, version.seed)).collect();
         assert_eq!(listed, [(3, Some(103)), (4, Some(104))]);
+        api.down().await.unwrap();
+    });
+}
+
+/// Of two boxes rendered at once, the one that takes no rewrite is sent while the other still waits for its (cl-1714).
+#[test]
+fn a_take_that_is_ready_waits_for_no_rewrite() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let nodes = json!({"shot": {TOOL: {"prompt": WORDS}, "rewriter": "qwen4"}, "plain": {TOOL: {"prompt": WORDS}, "rewriter": "off"}});
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty(), "{applied:?}");
+        asked(&api, &project, json!({"names": ["shot", "plain"]})).await.unwrap();
+        until("sent", || project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "plain" && pending.run > 0)).await;
+        let walk = project.folder.walk_now().unwrap();
+        let waits = walk.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "shot").unwrap();
+        sent_rewritten(&api, &project, &waits.key).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// Runs that go to a machine together, two of which wait for their rewrites: the third goes at once, and the two go together.
+#[test]
+fn rewritten_takes_go_together() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let on = On::Machine("rental".into());
+        let run = SubmitRun {
+            project: Some(project.id.clone()), on: on.clone(), hub: String::new(), kind: api::calcifer::Kind::Call, target: TOOL.into(), spec: v1::RunSpec::default(), inputs: vec![],
+            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
+        };
+        let together = Host::for_project(&api, &project.id).together(on);
+        let [ready, one, other] = [(); 3].map(|()| together.member());
+        one.awaits_rewrite();
+        other.awaits_rewrite();
+        let ready = ready.submit("ready", run.clone()).await.unwrap();
+        let (one, _) = tokio::join!(one.submit("one", run.clone()), other.submit("other", run));
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let with = |id: &str| store.batched(id).unwrap().into_iter().map(|run| run.number).collect::<Vec<_>>();
+        assert_eq!((with(ready.id.as_str()), with(one.unwrap().id.as_str())), (vec![1], vec![2, 3]));
         api.down().await.unwrap();
     });
 }
@@ -904,8 +933,6 @@ fn takes_an_older_build_left_have_numbers_of_their_own() {
         let (api, project, _) = stage(root.path()).await;
         applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "qwen4"})).await;
         let queued = asked(&api, &project, json!({"seeds": [101]})).await.unwrap().takes.remove(0);
-        // It waits for its rewrite.
-        had_its_turn(&project, &queued).await;
         assert!(first_run(&api, &project).await.0.contains("prompt-enhancer"));
         let going = asked(&api, &project, json!({"seeds": [102], "no_enhance": true})).await.unwrap().takes.remove(0);
         sent(&project, &going).await;

@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -387,7 +387,7 @@ impl Host {
 
     /// Runs a turn of `project`'s walk sends `on` one machine: they go together (`Together`).
     pub(crate) fn together(&self, project: &Arc<super::Project>, on: On) -> Arc<Together> {
-        Arc::new(Together { api: self.api.clone(), project: project.clone(), on, members: Mutex::default() })
+        Together::new(self.api.clone(), project.clone(), on)
     }
 
     /// The run sent under `key`, if one was.
@@ -554,6 +554,8 @@ pub(crate) struct Together {
     /// The machine they go to, as their quotes chose it.
     pub on: On,
     members: Mutex<Members>,
+    /// Those of them that wait for their prompts' rewrites, which go together too.
+    rewritten: OnceLock<Arc<Together>>,
 }
 
 #[derive(Default)]
@@ -572,6 +574,10 @@ pub(crate) const UNSENT: &str = "run_unsent";
 pub(crate) struct Member(Mutex<Option<Arc<Together>>>);
 
 impl Together {
+    fn new(api: Arc<Api>, project: Arc<super::Project>, on: On) -> Arc<Self> {
+        Arc::new(Self { api, project, on, members: Mutex::default(), rewritten: OnceLock::new() })
+    }
+
     pub(crate) fn member(self: &Arc<Self>) -> Member {
         self.members.lock().expect("members lock").left += 1;
         Member(Mutex::new(Some(self.clone())))
@@ -612,6 +618,15 @@ impl Member {
     /// Leaves the others, which go without it: it waits for an install, and is sent alone once that's done (owner, cl-973).
     pub(crate) fn leave(&self) {
         if let Some(together) = self.take() {
+            together.left(None);
+        }
+    }
+
+    /// Waits for its prompt's rewrite: it goes with those that wait for theirs, and what's ready goes without them (cl-1714).
+    pub(crate) fn awaits_rewrite(&self) {
+        let mut held = self.0.lock().expect("member lock");
+        if let Some(together) = held.take() {
+            *held = together.rewritten.get_or_init(|| Together::new(together.api.clone(), together.project.clone(), together.on.clone())).member().take();
             together.left(None);
         }
     }
