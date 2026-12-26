@@ -1685,10 +1685,40 @@ pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Val
 /// stands, also in an item that was taken out since (cl-1684). A Character's photos and their pins are two lists in step, so they go as pairs.
 pub(super) fn saved_over(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
     use super::character::{paired, unpaired};
+    let [found, wanted, now] = [found, wanted, now].map(whole);
     if field != "character" {
-        return step(prose, field, found, wanted, now, true);
+        return step(prose, field, &found, &wanted, &now, true);
     }
-    unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), true))
+    unpaired(step(prose, field, &paired(&found), &paired(&wanted), &paired(&now), true))
+}
+
+/// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.
+fn whole(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => number.as_f64().filter(|is| number.is_f64() && is.fract() == 0.0 && is.abs() < (1u64 << 53) as f64).map_or_else(|| value.clone(), |is| json!(is as i64)),
+        Value::Array(items) => items.iter().map(whole).collect(),
+        Value::Object(fields) => fields.iter().map(|(key, value)| (key.clone(), whole(value))).collect::<Map<_, _>>().into(),
+        _ => value.clone(),
+    }
+}
+
+/// `same_items`, each with whether it was moved: what that leaves over is the same item by itself, or else by its `id`, `ref` or `clip`, if
+/// either side has it over once. A plain value that differs is another item, so of two that each replaced one, both stay.
+fn same_or_moved(held: &[Value], items: &[Value]) -> Vec<Option<(usize, bool)>> {
+    let mut found: Vec<_> = same_items(held, items).into_iter().zip(items)
+        .map(|(at, item)| at.filter(|&at| item.is_object() || item.is_array() || held[at] == *item).map(|at| (at, false))).collect();
+    let name = |item: &Value| ["id", "ref", "clip"].map(|key| item.get(key).cloned());
+    for like in [&(|a: &Value, b: &Value| a == b) as &dyn Fn(&Value, &Value) -> bool, &|a, b| name(a).iter().any(Option::is_some) && name(a) == name(b)] {
+        let was: Vec<_> = (0..held.len()).filter(|at| !found.iter().flatten().any(|(was, _)| was == at)).collect();
+        let is: Vec<_> = (0..items.len()).filter(|&at| found[at].is_none()).collect();
+        for &at in &is {
+            let mut same = was.iter().filter(|&&was| like(&held[was], &items[at]));
+            if let (Some(&was), None) = (same.next(), same.next()) && is.iter().filter(|&&is| like(&held[was], &items[is])).count() == 1 {
+                found[at] = Some((was, true));
+            }
+        }
+    }
+    found
 }
 
 /// `taken_back`, or with `wins`, `saved_over`: what this step changed goes even where it was changed since.
@@ -1718,29 +1748,50 @@ fn step(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, 
                     value => is.insert(key.clone(), value),
                 };
             }
+            // Where a clip begins and ends is one value: of two people, each can have set one end past the other's.
+            let ends = |of: &Value| ["in", "out", "frames"].map(|key| (key, of.get(key).cloned().unwrap_or_default()));
+            if wins && held.contains_key("clip") && ends(found) != ends(wanted) {
+                for (key, value) in ends(wanted) {
+                    if value.is_null() { is.remove(key); } else { is.insert(key.to_owned(), value); }
+                }
+            }
             if wins && wanted.is_null() && is.is_empty() { Value::Null } else { is.into() }
         }
         (Value::Array(held), ..) if fits(found) && fits(wanted) => {
             let (emptied, found, wanted) = (wanted.is_null(), items(found), items(wanted));
-            // A plain value that differs is another item, so of two that each replaced one, both stay.
-            let same = |held: &[Value], items: &[Value]| -> Vec<Option<usize>> {
-                same_items(held, items).into_iter().zip(items).map(|(at, item)| at.filter(|&at| !wins || item.is_object() || item.is_array() || held[at] == *item)).collect()
+            let same = |held: &[Value], items: &[Value]| match wins {
+                true => same_or_moved(held, items),
+                false => same_items(held, items).into_iter().map(|at| at.map(|at| (at, false))).collect(),
             };
             let (made, there) = (same(&wanted, &found), same(&found, held));
-            let stands = |(item, mine): (&Value, Option<usize>)| match mine {
-                Some(mine) if wins || found[mine] == *item => made[mine].map(|was| (Some(was), step(prose, "", &found[mine], &wanted[was], item, wins))),
-                mine => Some((mine.and_then(|mine| made[mine]), item.clone())),
-            };
-            let mut is: Vec<_> = held.iter().zip(there.iter().copied()).filter_map(stands).collect();
-            let brought = |at: usize, item: &Value| match made.iter().position(|is| *is == Some(at)) {
-                Some(was) => wins && !there.contains(&Some(was)) && found[was] != *item,
-                None => true,
-            };
-            for (at, item) in wanted.iter().enumerate().filter(|(at, item)| brought(*at, item)) {
-                if !is.iter().any(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
-                    let after = is.iter().rposition(|(was, _)| was.is_some_and(|was| was < at)).map_or(0, |last| last + 1);
-                    is.insert(after, (Some(at), item.clone()));
+            let mut is: Vec<(Option<usize>, Value)> = vec![];
+            // What this step moved goes where it put it, as it is now.
+            let mut moved = BTreeMap::new();
+            for (item, mine) in held.iter().zip(&there) {
+                match *mine {
+                    Some((mine, _)) if wins || found[mine] == *item => if let Some((was, goes)) = made[mine] {
+                        let item = step(prose, "", &found[mine], &wanted[was], item, wins);
+                        if goes { moved.insert(was, item); } else { is.push((Some(was), item)); }
+                    },
+                    mine => is.push((mine.and_then(|(mine, _)| made[mine]).map(|(was, _)| was), item.clone())),
                 }
+            }
+            for (at, item) in wanted.iter().enumerate() {
+                let item = match (moved.remove(&at), made.iter().position(|is| is.is_some_and(|(is, _)| is == at))) {
+                    (Some(item), _) => item,
+                    // Changed here, and taken out since: the change keeps it.
+                    (None, Some(was)) => if wins && !there.iter().flatten().any(|(is, _)| *is == was) && found[was] != *item { item.clone() } else { continue },
+                    (None, None) => match is.iter_mut().find(|(was, held)| was.is_none() && (held == item || named(item) && alike(held, item))) {
+                        // Added by both.
+                        Some(both) => {
+                            if wins { *both = (Some(at), step(prose, "", &Value::Null, item, &both.1, wins)); }
+                            continue;
+                        }
+                        None => item.clone(),
+                    },
+                };
+                let after = is.iter().enumerate().filter_map(|(n, (was, _))| was.filter(|was| *was < at).map(|was| (was, n))).max().map_or(0, |(_, n)| n + 1);
+                is.insert(after, (Some(at), item));
             }
             if wins && emptied && is.is_empty() { return Value::Null; }
             is.into_iter().map(|(_, item)| item).collect()

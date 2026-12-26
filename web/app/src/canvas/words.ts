@@ -213,8 +213,23 @@ export function wordsChanged(prose: (key: string) => boolean, key: string, from:
   return same(from, to) ? [] : null
 }
 
-/** `sameItems`, where a plain value that differs is another item: of two that each replaced one, both stay. */
-const itemsOf = (held: unknown[], items: unknown[]) => sameItems(held, items).map((at, i) => (at >= 0 && typeof items[i] !== "object" && !same(held[at], items[i]) ? -1 : at))
+const nameOf = (item: unknown) => (isMap(item) ? ["id", "ref", "clip"].map((key) => item[key]) : [])
+
+/** `sameItems`, each with whether it was moved, as Calcifer pairs them (crdt.rs `same_or_moved`): what that leaves over is the same item by
+ *  itself, or else by its `id`, `ref` or `clip`, if either side has it over once. A plain value that differs is another item, so of two that
+ *  each replaced one, both stay. */
+function sameOrMoved(held: unknown[], items: unknown[]): { at: number; moved: boolean }[] {
+  const found = sameItems(held, items).map((at, i) => ({ at: at >= 0 && typeof items[i] !== "object" && !same(held[at], items[i]) ? -1 : at, moved: false }))
+  for (const like of [same, (a: unknown, b: unknown) => nameOf(a).some((name) => name != null) && same(nameOf(a), nameOf(b))]) {
+    const was = held.flatMap((_, at) => (found.some((one) => one.at === at) ? [] : [at]))
+    const is = items.flatMap((_, i) => (found[i].at < 0 ? [i] : []))
+    for (const i of is) {
+      const [at, another] = was.filter((at) => like(held[at], items[i]))
+      if (at !== undefined && another === undefined && is.filter((i) => like(held[at], items[i])).length === 1) found[i] = { at, moved: true }
+    }
+  }
+  return found
+}
 
 /** A Character with each photo and its pin as one item, and back in two lists, so that a merge keeps them together (character.rs `paired`). */
 const paired = (character: unknown) => {
@@ -239,29 +254,45 @@ export function mergeValue(prose: (key: string) => boolean, key: string, base: u
   const lists = [base, ours, theirs].map((value) => (value == null ? [] : value))
   if (lists.every(Array.isArray) && (ours != null || theirs != null)) {
     const [was, mine, held] = lists as unknown[][]
-    const made = itemsOf(mine, was)
-    const there = itemsOf(was, held)
-    const is = held.flatMap((item, i): [number, unknown][] => {
-      const from = there[i]
-      if (from < 0) return [[-1, item]]
-      return made[from] < 0 ? [] : [[made[from], mergeValue(prose, "", was[from], mine[made[from]], item)]]
+    const made = sameOrMoved(mine, was)
+    const there = sameOrMoved(was, held)
+    const is: [number, unknown][] = []
+    // What this side moved goes where it put it, as it is now.
+    const moved = new Map<number, unknown>()
+    held.forEach((item, i) => {
+      const from = there[i].at
+      if (from < 0) return void is.push([-1, item])
+      const { at, moved: goes } = made[from]
+      if (at < 0) return
+      const merged = mergeValue(prose, "", was[from], mine[at], item)
+      if (goes) moved.set(at, merged)
+      else is.push([at, merged])
     })
     mine.forEach((item, at) => {
-      const from = made.indexOf(at)
-      // What was changed in an item that's gone keeps it.
-      if (from >= 0 && (there.includes(from) || same(item, was[from]))) return
-      if (is.some(([place, other]) => place < 0 && (same(other, item) || (isMap(item) && (item.id ?? item.ref) != null && alike(other, item))))) return
-      let after = is.length
-      while (after > 0 && !(is[after - 1][0] >= 0 && is[after - 1][0] < at)) after--
-      is.splice(after, 0, [at, item])
+      const from = made.findIndex((one) => one.at === at)
+      let put = item
+      if (moved.has(at)) put = moved.get(at)
+      else if (from >= 0) {
+        // Changed here, and taken out there: the change keeps it.
+        if (there.some((one) => one.at === from) || same(item, was[from])) return
+      } else {
+        const both = is.find(([place, other]) => place < 0 && (same(other, item) || (isMap(item) && (item.id ?? item.ref) != null && alike(other, item))))
+        if (both) return void both.splice(0, 2, at, mergeValue(prose, "", null, item, both[1]))
+      }
+      const after = is.reduce((last, [place], n) => (place >= 0 && place < at && (last < 0 || place > is[last][0]) ? n : last), -1)
+      is.splice(after + 1, 0, [at, put])
     })
     return ours == null && !is.length ? null : is.map(([, item]) => item)
   }
-  if (isMap(base) && isMap(ours) && isMap(theirs)) {
+  if ((base == null || isMap(base)) && isMap(ours) && isMap(theirs)) {
+    const was = base ?? {}
+    // Where a clip begins and ends is one value: of two people, each can have set one end past the other's.
+    const ends = (of: Record<string, unknown>) => ["in", "out", "frames"].map((key) => of[key])
+    const cut = theirs.clip != null && !same(ends(was), ends(ours))
     const keys = [...new Set([...Object.keys(ours), ...Object.keys(theirs)])]
     return Object.fromEntries(keys.flatMap((key) => {
-      const merged = mergeValue(prose, key, base[key], ours[key], theirs[key])
-      return merged === undefined ? [] : [[key, merged]]
+      const merged = cut && ["in", "out", "frames"].includes(key) ? ours[key] : mergeValue(prose, key, was[key], ours[key], theirs[key])
+      return merged == null ? [] : [[key, merged]]
     }))
   }
   return ours

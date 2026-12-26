@@ -562,6 +562,8 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
         serde_json::from_str::<Value>(&said).unwrap()
     };
     let nowhere = json!(["0".repeat(64)]);
+    // The page says `1` for the `1.0` that `cozy apply` wrote.
+    let of_the_page = |names: &[&str]| names.iter().map(|name| json!({"ref": name, "strength": 1})).collect::<Value>();
     for (name, field, was, theirs, mine, right) in [
         ("hero", "character", plain(&["<n1>", "<n2>", "<n3>"]), plain(&["<n1>", "<n2>", "<n3>", "<hat>"]), plain(&["<n2>", "<n3>"]), plain(&["<n2>", "<n3>", "<hat>"])),
         ("hero", "character", plain(&["<n1>", "<n2>", "<n3>"]), plain(&["<n1>", "<n3>"]), plain(&["<n2>", "<n3>"]), plain(&["<n3>"])),
@@ -574,9 +576,9 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             hero(&[("<n4.2>", pin('d')), ("<n1.1>", pin('a')), ("<n2>", json!(null)), ("<n3>", json!(null)), ("<n5.1>", pin('e'))]),
             hero(&[("<n1.1>", pin('a')), ("<n3>", json!(null)), ("<n6.1>", pin('f'))]),
             hero(&[("<n4.2>", pin('d')), ("<n1.1>", pin('a')), ("<n3>", json!(null)), ("<n6.1>", pin('f')), ("<n5.1>", pin('e'))])),
-        ("one", "lora", json!(null), loras(&["b"]), loras(&["a"]), loras(&["a", "b"])),
-        ("one", "lora", loras(&["a"]), loras(&["a", "b"]), json!(null), loras(&["b"])),
-        ("one", "lora", loras(&["a"]), json!(null), loras(&["a", "b"]), loras(&["b"])),
+        ("one", "lora", json!(null), loras(&["b"]), of_the_page(&["a"]), of_the_page(&["a", "b"])),
+        ("one", "lora", loras(&["a"]), loras(&["a", "b"]), json!(null), of_the_page(&["b"])),
+        ("one", "lora", loras(&["a"]), json!(null), of_the_page(&["a", "b"]), of_the_page(&["b"])),
         ("one", "images", json!(["<a>", "<b>", "<c>"]), json!(["<a>", "<c>"]), json!(["<a>", "<b>", "<c>", "<d>"]), json!(["<a>", "<c>", "<d>"])),
         ("one", "images", json!(["<a>"]), json!(["<b>"]), json!(["<c>"]), json!(["<c>", "<b>"])),
         ("one", "aspect_ratio", json!("1:1"), json!("4:3"), json!("16:9"), json!("16:9")),
@@ -584,6 +586,20 @@ async fn a_field_saved_whole_keeps_what_was_written_since_it_was_read() {
             cut(json!([{"clip": "<a>"}, {"clip": "<b>", "out": 9}, {"clip": "<c>"}]))),
         ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<d>"}])), cut(json!([{"clip": "<a>"}, {"clip": "<b>", "in": 3}])),
             cut(json!([{"clip": "<b>", "in": 3}, {"clip": "<d>"}]))),
+        // What either moved stays one, and goes where it was put.
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<a>", "out": 40}, {"clip": "<b>"}])),
+            cut(json!([{"clip": "<b>"}, {"clip": "<a>", "out": 40}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<b>"}])), cut(json!([{"clip": "<b>"}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>"}, {"clip": "<b>"}, {"clip": "<c>"}])), cut(json!([{"clip": "<a>", "out": 40}, {"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<d>"}])),
+            cut(json!([{"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<a>"}])), cut(json!([{"clip": "<b>"}, {"clip": "<c>"}, {"clip": "<a>", "out": 40}, {"clip": "<d>"}]))),
+        ("cut", "timeline", cut(json!([{"clip": "<a>", "out": 9}, {"clip": "<a>", "in": 9}, {"clip": "<b>"}])), cut(json!([{"clip": "<a>", "in": 9}, {"clip": "<b>"}, {"clip": "<a>", "out": 9}])),
+            cut(json!([{"clip": "<a>", "out": 5}, {"clip": "<a>", "in": 9}, {"clip": "<b>"}])), cut(json!([{"clip": "<a>", "in": 9}, {"clip": "<b>"}, {"clip": "<a>", "out": 5}]))),
+        ("one", "images", json!(["<a>", "<b>"]), json!(["<b>", "<a>"]), json!(["<b>"]), json!(["<b>"])),
+        // Where a clip begins and ends is one value.
+        ("cut", "timeline", cut(json!([{"clip": "<a>", "out": 100}])), cut(json!([{"clip": "<a>", "in": 50, "out": 100}])), cut(json!([{"clip": "<a>", "out": 40}])), cut(json!([{"clip": "<a>", "out": 40}]))),
+        ("one", "lora", loras(&["a", "b"]), json!([{"ref": "b", "strength": 0.4}]), of_the_page(&["a", "b", "c"]), json!([{"ref": "b", "strength": 0.4}, {"ref": "c", "strength": 1}])),
+        // Added by both.
+        ("one", "lora", json!(null), json!([{"ref": "a", "strength": 0.4}]), json!([{"ref": "a", "strength": 0.8}]), json!([{"ref": "a", "strength": 0.8}])),
     ] {
         let case = format!("{name}'s {field}: {was} to {theirs} and {mine}");
         save(name, json!({"fields": {field: was}})).await;

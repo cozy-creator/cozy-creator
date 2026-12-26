@@ -4774,8 +4774,10 @@ export class CanvasStore {
     for (const [field, whole] of Object.entries(fields)) {
       const base = from?.get(field)
       const value = goes(field, base && sent && field in sent ? sent[field] : whole)
+      // With a save of it on its way, its heads are from before that one: as the page goes, the newest goes whole.
+      const first = base?.sent === undefined
       const changed =
-        base && base.sent === undefined && (!heads || heads.join() === base.heads.join())
+        base && first && (!heads || heads.join() === base.heads.join())
           ? wordsChanged(this.proseOf(id), field, base.value, value)
           : null
       if (base && asking) base.sent = value
@@ -4783,7 +4785,7 @@ export class CanvasStore {
         // What's typed goes with what the page heard since: a list as it was would take out a row that another window added. What it didn't hear
         // yet, Calcifer merges, by the heads this was made on (cl-1684).
         plain[field] = value
-        if (base) madeOn[field] = base.heads
+        if (base && first) madeOn[field] = base.heads
         continue
       }
       heads = base.heads

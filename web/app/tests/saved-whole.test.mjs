@@ -43,6 +43,18 @@ it("makes of two saves what Calcifer makes of them", () => {
     ["aspect_ratio", "1:1", "4:3", "16:9", "16:9"],
     ["timeline", cut({ clip: "<a>" }, { clip: "<b>" }), cut({ clip: "<a>" }, { clip: "<b>", out: 9 }), cut({ clip: "<a>" }, { clip: "<b>" }, { clip: "<c>" }), cut({ clip: "<a>" }, { clip: "<b>", out: 9 }, { clip: "<c>" })],
     ["timeline", cut({ clip: "<a>" }, { clip: "<b>" }), cut({ clip: "<b>" }, { clip: "<d>" }), cut({ clip: "<a>" }, { clip: "<b>", in: 3 }), cut({ clip: "<b>", in: 3 }, { clip: "<d>" })],
+    ["timeline", cut({ clip: "<a>" }, { clip: "<b>" }), cut({ clip: "<b>" }, { clip: "<a>" }), cut({ clip: "<a>", out: 40 }, { clip: "<b>" }), cut({ clip: "<b>" }, { clip: "<a>", out: 40 })],
+    ["timeline", cut({ clip: "<a>" }, { clip: "<b>" }), cut({ clip: "<b>" }, { clip: "<a>" }), cut({ clip: "<b>" }), cut({ clip: "<b>" })],
+    ["timeline", cut({ clip: "<a>" }, { clip: "<b>" }, { clip: "<c>" }), cut({ clip: "<a>", out: 40 }, { clip: "<b>" }, { clip: "<c>" }, { clip: "<d>" }), cut({ clip: "<b>" }, { clip: "<c>" }, { clip: "<a>" }),
+      cut({ clip: "<b>" }, { clip: "<c>" }, { clip: "<a>", out: 40 }, { clip: "<d>" })],
+    ["timeline", cut({ clip: "<a>", out: 9 }, { clip: "<a>", in: 9 }, { clip: "<b>" }), cut({ clip: "<a>", in: 9 }, { clip: "<b>" }, { clip: "<a>", out: 9 }), cut({ clip: "<a>", out: 5 }, { clip: "<a>", in: 9 }, { clip: "<b>" }),
+      cut({ clip: "<a>", in: 9 }, { clip: "<b>" }, { clip: "<a>", out: 5 })],
+    ["images", ["<a>", "<b>"], ["<b>", "<a>"], ["<b>"], ["<b>"]],
+    ["timeline", cut({ clip: "<a>", out: 100 }), cut({ clip: "<a>", in: 50, out: 100 }), cut({ clip: "<a>", out: 40 }), cut({ clip: "<a>", out: 40 })],
+    ["lora", [{ ref: "a", strength: 1 }, { ref: "b", strength: 1 }], [{ ref: "b", strength: 0.4 }], loras("a", "b", "c"), [{ ref: "b", strength: 0.4 }, { ref: "c", strength: 1 }]],
+    ["lora", null, [{ ref: "a", strength: 0.4 }], [{ ref: "a", strength: 0.8 }], [{ ref: "a", strength: 0.8 }]],
+    // Only here, as Calcifer has no such field without a tool that lists it: a map that wasn't there before.
+    ["tools", null, { functions: ["render"] }, { functions: ["look"] }, { functions: ["look", "render"] }],
   ]) {
     assert.deepEqual(mergeValue(() => false, field, was, mine, theirs), right, `${field}: ${JSON.stringify([was, theirs, mine])}`)
   }
@@ -86,4 +98,15 @@ it("says what a photo was taken out of, and saves the next one onto what came of
   queue.shift().send(undefined, { action: "two" })
   await tick()
   assert.deepEqual(sent[1].body, { fields: { character: hero("<n3>", "<hat>") }, made_on: { character: ["h3"] } })
+})
+
+it("leaves the newest standing as the page goes with a save on its way", async () => {
+  const { store, queue, sent } = page("hero", "image", { character: hero("<n1>"), aspect_ratio: "1:1" })
+  void store.setFields("hero", { character: hero("<n1>", "<hat>"), aspect_ratio: "16:9" })
+  queue.shift().send(undefined, { action: "one" })
+  await tick()
+  assert.deepEqual(sent[0].body.made_on, { character: ["h1"], aspect_ratio: ["h1"] })
+  void store.setFields("hero", { character: hero("<n1>"), aspect_ratio: "1:1" })
+  store.leaving()
+  assert.deepEqual(sent.at(-1).body, { fields: { character: hero("<n1>"), aspect_ratio: "1:1" } })
 })
