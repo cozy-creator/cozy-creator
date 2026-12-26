@@ -22,6 +22,8 @@ export interface Writes {
   least: number
   most: number
   usual: number
+  /** A render makes more than one go, so any length and several shots. */
+  longer: boolean
 }
 
 export type ShotsView =
@@ -30,6 +32,9 @@ export type ShotsView =
   | { kind: "change"; plan: VideoPlan; take: SourceTake; mark?: GenerationSpan; from?: string; blocked?: string }
   | { kind: "making"; plan: VideoPlan }
 
+/** Said of a tool once Calcifer makes its goes within one run (cl-1580). */
+type LongerTool = Tool & { any_length?: boolean }
+
 function writes(view: NodeRecord, tools: Map<string, Tool>): Writes | undefined {
   const tool = lookupTool(tools, view.asset?.tool, "video")
   if (!view.asset || tool?.makes !== "video" || tool.role === "upscale" || changes(tool)) return
@@ -37,7 +42,7 @@ function writes(view: NodeRecord, tools: Map<string, Tool>): Writes | undefined 
   const words = mainText(fields)
   const length = fields.find((field) => field.type === "number" && (field.field === "duration_s" || field.field === "duration"))
   if (!words || !length) return
-  return { words, length, least: length.min ?? 1, most: length.max ?? Number.POSITIVE_INFINITY, usual: Number(length.default) || USUAL_S }
+  return { words, length, least: length.min ?? 1, most: length.max ?? Number.POSITIVE_INFINITY, usual: Number(length.default) || USUAL_S, longer: Boolean((tool as LongerTool).any_length) }
 }
 
 /** One shot, made in one go: saved as the box's words and length, as it always was. Only more than that is a timeline. */

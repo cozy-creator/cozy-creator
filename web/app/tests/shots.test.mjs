@@ -118,7 +118,7 @@ describe("what a video box is in Focus (cl-1746)", () => {
   it("is written as shots: one from its words and length, more from its timeline", () => {
     const one = shotsView(box({ prompt: "a fox", duration_s: 8 }, { hereWords: true }), tools)
     assert.equal(one.kind, "write")
-    assert.deepEqual([one.plan.frames, one.plan.generate[0].prompt, one.least, one.most, one.usual], [192, "a fox", 5, 15, 5])
+    assert.deepEqual([one.plan.frames, one.plan.generate[0].prompt, one.least, one.most, one.usual, one.longer], [192, "a fox", 5, 15, 5, false])
     const plan = withShot(oneShot("a fox", 60), "b", 120)
     assert.deepEqual(shotsView(box({ prompt: "a fox", video_timeline: plan }, { hereWords: true }), tools).plan, plan)
     assert.equal(shotsView({ ...box({ prompt: "a fox" }, { hereWords: true }, { tool: "m/upscale" }) }, tools), undefined)

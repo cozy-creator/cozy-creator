@@ -69,7 +69,7 @@ function useUnchanged(view: NodeRecord) {
 
 function Write({ name, view, shots, slot }: Drawn<"write">) {
   const store = useCanvasStore()
-  const { plan, words, length, least, most, usual } = shots
+  const { plan, words, length, least, most, usual, longer } = shots
   const fps = rateOf(plan)
   const unchanged = useUnchanged(view)
   const [picked, pick] = useState<Picked>({ id: plan.generate[0].id })
@@ -106,11 +106,11 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
 
   // One go of its model needs no division, and is rewritten as it always was.
   const undivided = oneGo ? [] : plan.generate.filter((held) => held.prompt.trim() && !held.segments)
-  const { able, state } = useDivision(name, undivided, unsaid, (asked, answer) => keep(dividedAs(plan, asked.id, answer, asked.start)))
+  const state = useDivision(name, view.asset?.tool ?? "", undivided, unsaid, (asked, answer) => keep(dividedAs(plan, asked.id, answer, asked.start)))
 
   const silent = plan.generate.findIndex((held) => !held.prompt.trim())
-  const why = oneGo ? undefined : able === false ? `Only one shot of up to ${most} s can be rendered for now` : undefined
-  const ready = !why && (oneGo || (silent < 0 && able === true))
+  const why = oneGo || longer ? undefined : `Only one shot of up to ${most} s can be rendered for now`
+  const ready = oneGo || (longer && silent < 0)
   const render = ready ? () => store.run(name) : undefined
   return (
     <>
@@ -183,7 +183,7 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
         </div>
       </div>
       <RenderShots slot={slot} why={why} title={silent >= 0 && !oneGo ? `Shot ${silent + 1} says nothing yet` : undefined} long={`${Math.round(plan.frames / fps)} s`} onClick={render}>
-        {(oneGo || able) && <RenderTime name={name} view={view} />}
+        {(oneGo || longer) && <RenderTime name={name} view={view} />}
       </RenderShots>
     </>
   )
