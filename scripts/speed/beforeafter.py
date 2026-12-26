@@ -31,5 +31,11 @@ with sync_playwright() as pw:
         at = g.at("draft_1"); g.p.mouse.dblclick(at["x"], at["y"]); g.wait(1500); n = len(g.reqs); t = time.time() * 1000; g.p.locator("button[aria-label=Render]").first.click(); g.wait(1500); g.shot(f"{tag}-render"); g.wait(45000 if HOLD else 25000)
         for r in g.reqs[n:]:
             if r["m"] not in ("GET", "HEAD") and not r["u"].split("?")[0].endswith(("/vault", "/focus", "/held", "/estimate", "/read")) and "files/" not in r["u"]: print(f"BIG {tag}: {r['at']-t:7.0f} ms after Render was pressed, {r.get('ms', -1):6.0f} ms", r["m"], r["u"][:110], r.get("status"), flush=True)
-    for f in (takes, reference, movie, one, eight, big): part(f)
+    # ROUNDS: only the pictures, that many times each, as a single drop's time varies by some hundred ms on a runner.
+    def rounds():
+        for i in range(int(os.environ["ROUNDS"])):
+            for f in ("drop12mp.jpg", "drop4k.png"):
+                at = g.spot(); g.do(f"{tag}: {f} dropped on the canvas", lambda: g.drop(at, fresh(f, f"r{i}")), new(), kind="drop", after=3000, roi=around(at), quiet=True); g.p.keyboard.press("Enter"); g.wait(1500); g.p.keyboard.press("f"); g.wait(1500)
+            at = g.at("pic"); g.do(f"{tag}: drop1k.png dropped on a card, its next take", lambda: g.drop(at, fresh("drop1k.png", f"r{i}")), drawn("pic"), kind="drop", after=3000, roi=around(at, 60), quiet=True)
+    for f in ((rounds,) if os.environ.get("ROUNDS") else (takes, reference, movie, one, eight, big)): part(f)
     say("5xx:", [(r["u"], r["status"]) for r in g.reqs if r.get("status", 0) >= 500][:5]); g.close()
