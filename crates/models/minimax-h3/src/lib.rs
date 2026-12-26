@@ -1495,13 +1495,19 @@ mod tests {
         let cfg = MinimaxH3Config::fl2va();
         let (h, ff) = (cfg.hidden_size as u64, cfg.ffn_dim as usize);
         let mut short = Vec::new();
-        for (frames, by_clip) in [(124, false), (243, false), (362, false), (124, true), (243, true), (362, true)] {
-            // What the card held of the run's own tensors beside a step of 15 s, by the session's log on an RTX 4090; shorter
-            // ones have less.
-            let kept = 298 * MIB;
+        // Behind each: what the card held of the run's own tensors beside a step, by the sessions' logs on an RTX 4090. 10 s lie
+        // between 5 and 15.
+        for (frames, by_clip, kept) in [
+            (124, false, 244 * MIB),
+            (243, false, 271 * MIB),
+            (362, false, 298 * MIB),
+            (124, true, 244 * MIB),
+            (243, true, 271 * MIB),
+            (362, true, 279 * MIB),
+        ] {
             let rows = steps(frames, by_clip, 8)[0].1;
             let a_block = 372 * MIB;
-            let counted = strassen::models::least_step_bytes(rows as u64, h, true) + a_block;
+            let counted = strassen::models::least_step_bytes(rows as u64, h) + a_block;
             for budget in [counted, 9_600 * MIB, 11_520 * MIB, 15_360 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = crate::runner::feed_forward_parts(strassen::exec::recommend_ffn_row_stripes(&given, rows, ff), budget);
@@ -1515,6 +1521,8 @@ mod tests {
             }
         }
         assert!(short.is_empty(), "{short:#?}");
+        // 15 s by a clip took 8,986 MiB with Sol on the card, 200 more than planned here.
+        assert!(strassen::models::least_step_bytes(233_258, h) + 372 * MIB >= (8_986 + 279) * MIB);
     }
 
     #[test]

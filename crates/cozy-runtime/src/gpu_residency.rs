@@ -201,7 +201,7 @@ pub fn estimate_invoke_activation_working_set(
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
         let least = match cut {
-            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest, h, sol)).max(min_page),
+            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest, h)).max(min_page),
             cut => bytes(fewest, cut, pairs),
         };
         let beside_steps = vmm_align_saturating(g.beside_steps_bytes);
@@ -1667,7 +1667,7 @@ mod tests {
         // A clip counts as thinned out as it can be, but others make room for all of it.
         let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
-        assert!(thinned.min_activation_bytes < 2200 * MIB);
+        assert!(thinned.min_activation_bytes < 2300 * MIB);
     }
 
     #[test]
