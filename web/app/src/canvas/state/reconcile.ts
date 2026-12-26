@@ -18,6 +18,7 @@ export interface ProjectSnapshot {
   readonly queued: ReadonlySet<string>
   readonly noRoom: ReadonlyMap<string, NoRoom>
   readonly noMachine: ReadonlyMap<string, NoMachine>
+  readonly rewriting: ReadonlySet<string>
   readonly warnings: ReadonlyMap<string, string[]>
   readonly entityLinked: ReadonlyMap<string, Standing | "failed">
   /** The project's revision that what's here of a name is from: a box, or that there's none by it. */

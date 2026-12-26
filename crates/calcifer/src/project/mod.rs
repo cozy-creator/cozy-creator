@@ -263,6 +263,8 @@ pub(crate) struct Project {
     canceled: Notify,
     /// What was canceled by its id.
     canceled_ids: Mutex<Canceled>,
+    /// The takes that wait for their prompts' rewrites, by id.
+    rewriting: Mutex<HashSet<String>>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -632,6 +634,7 @@ impl Projects {
                     asked: Notify::new(),
                     canceled: Notify::new(),
                     canceled_ids: Mutex::default(),
+                    rewriting: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -1710,6 +1713,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
             let why = match waits.as_slice() {
+                [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "its prompt is being rewritten".to_owned(),
                 [] => "next".to_owned(),
                 [a, b, c] => format!("after {a}, {b}, {c}"),
                 [a, b, c, more @ ..] => format!("after {a}, {b}, {c} and {} more", more.len()),
@@ -4239,7 +4243,8 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
-        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine }
+        let rewriting = project.rewriting.lock().expect("rewriting lock").contains(&job.key);
+        Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
     graph.open_jobs().into_iter().map(row).collect()
 }
@@ -5152,7 +5157,7 @@ struct Ready {
     offer: Option<Offer>,
 }
 
-/// A run being sent, until it has gone or hasn't.
+/// A run being sent, or a take whose prompt is being rewritten, until that's over.
 struct OnTheWay<'a>(&'a Mutex<HashSet<String>>, String);
 
 impl<'a> OnTheWay<'a> {
@@ -7359,7 +7364,17 @@ impl Walk {
                                 cancel,
                                 ..Default::default()
                             };
-                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
+                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
+                            let outcome = match (&mut rewrite).now_or_never() {
+                                Some(made_before) => made_before,
+                                None => {
+                                    member.awaits_rewrite();
+                                    let _rewriting = OnTheWay::new(&self.project.rewriting, &key);
+                                    self.sync();
+                                    crate::events::project_settled(&self.folder().dir);
+                                    rewrite.await
+                                }
+                            };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7890,7 +7905,7 @@ impl Walk {
         if stopped {
             return Ok(());
         }
-        // With the others, unless it left them to wait for an install.
+        // With the others, unless it left them to wait for something of its own.
         let sent = match member.on().as_ref() == Some(&submit.on) {
             true => match member.submit(key, submit.clone()).await {
                 // Its batch never reached Calcifer's record, or met a moment's outage: sent alone, under the same key, as often as that takes.

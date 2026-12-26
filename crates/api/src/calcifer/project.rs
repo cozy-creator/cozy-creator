@@ -222,6 +222,9 @@ pub struct Queued {
     /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_machine: Option<NoMachine>,
+    /// It waits for its prompt's rewrite.
+    #[serde(default)]
+    pub rewriting: bool,
 }
 
 /// A render waiting for a machine that can run it: its machines have no GPU, and nothing measured says its function runs without one
