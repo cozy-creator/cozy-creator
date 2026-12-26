@@ -1,4 +1,4 @@
-//! `cozy-eval bench` CLI subcommand (`rc`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
+//! `cozy-eval bench` CLI subcommand (`rc`, `status`, `run`, `stages`, `kernel-sweep`, `report`, `serve`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,7 +10,7 @@ use cozy_eval::bench::{
     CozyRunnerConfig, DEFAULT_BENCH_DATASET, DEFAULT_MAX_CONSECUTIVE_FAILURES,
     DEFAULT_POD_COMFY_DIR, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, FalRunner, GPU_PROFILES,
     KERNEL_SETTINGS, KernelSettingSpec, ModelBenchSpec, PodManager, PodRentOutcome, PromptCase,
-    PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compute_kernel_ref_comparison,
+    PromptRewriter, TARGET_GPU_IDS, comfy_model_supported, compare_stages, compute_kernel_ref_comparison,
     default_model_specs, detect_git_rc_tag, detect_machine_info, find_kernel_setting, gpu_memory_limit,
     find_model_spec, generate_report, gpu_profile, is_fatal_preflight_error,
     kernel_settings_for_arch, load_prompt_suite, normalize_gpu_id, resolve_hub_bench_suite,
@@ -85,12 +85,31 @@ enum BenchCommand {
     Status(StatusArgs),
     /// Run cached benchmarks across `fal`, `regression` (Old Cozy + 3-arm PE), and `comfyui` (7 GPUs).
     Run(BenchRunArgs),
+    /// Compare how long each stage took in finished runs before and after a change: what got slower, without loading and downloads.
+    Stages(StagesArgs),
     /// Sweep exact & lossy attention kernel settings for speed × quality (SSIM/MS-SSIM/PSNR + VIEScore vs `cudnn`).
     KernelSweep(KernelSweepArgs),
     /// Score cached outputs via `cozy-eval` and build a self-contained 5-tab interactive HTML report.
     Report(BenchReportArgs),
     /// Serve generated benchmark reports dynamically with a pure-Rust Tokio HTTP server.
     Serve(BenchServeArgs),
+}
+
+#[derive(Debug, Args)]
+struct StagesArgs {
+    /// Runs of the program without the change: files with what `cozy run --json` printed, or `cozy run show <run> --full --json`.
+    #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
+    before: Vec<PathBuf>,
+    /// Runs of the program with it, on the same card and with the same request. Three warm ones on each side show differences from 5 %.
+    #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
+    after: Vec<PathBuf>,
+}
+
+impl StagesArgs {
+    fn run(self) -> Result<ExitCode> {
+        print!("{}", compare_stages(&self.before, &self.after)?);
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -482,6 +501,7 @@ impl BenchArgs {
             BenchCommand::Rc(args) => args.run(),
             BenchCommand::Status(args) => args.run(),
             BenchCommand::Run(args) => args.run(),
+            BenchCommand::Stages(args) => args.run(),
             BenchCommand::KernelSweep(args) => args.run(),
             BenchCommand::Report(args) => args.run(),
             BenchCommand::Serve(args) => args.run(),
