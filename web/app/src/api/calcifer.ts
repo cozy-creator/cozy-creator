@@ -2900,7 +2900,11 @@ export type Quote = {
 /**
  * What a person is shown and charged.
  */
-usd_micros_per_hour: number, disk_gb: number, expected_hours: number, expected_download_gb: number, expected_total_usd_micros: number,
+usd_micros_per_hour: number, disk_gb: number,
+/**
+ * The machine's shape, where its provider states one: a machine with no GPU.
+ */
+vcpu_count?: number | null, memory_gb?: number | null, expected_hours: number, expected_download_gb: number, expected_total_usd_micros: number,
 /**
  * The order's cap, which a renter sends back as it came: the Hub rents nothing dearer.
  */

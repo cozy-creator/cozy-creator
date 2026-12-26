@@ -20,7 +20,8 @@ pub(crate) struct Rent {
     /// Number of GPUs.
     #[arg(long, requires = "sku", value_parser = clap::value_parser!(u32).range(1..))]
     gpus: Option<u32>,
-    /// Minimum disk space in GB. Defaults to 300 (a host that offers less gives its largest).
+    /// Minimum disk space in GB. Defaults to 300 (a host that offers less gives its largest), and without a GPU to the
+    /// smallest machine's: name more for a larger machine.
     #[arg(long, requires = "sku", value_parser = clap::value_parser!(u32).range(1..))]
     disk_gb: Option<u32>,
     /// SSH public key file. Omit the path to use your default key.
@@ -210,11 +211,16 @@ impl Notices {
     }
 }
 
-/// What a renter is charged: the GPUs and the Hub's one price an hour (`1× L40S at $1.64/h`).
+/// What a renter is charged: the GPUs and the Hub's one price an hour (`1× L40S at $1.64/h`), and what a machine with no GPU
+/// is (`1× CPU (2 vCPU, 4 GB memory, 30 GB disk) at $0.124/h`).
 fn price(sku: &str, gpus: u32, q: &Quote) -> String {
+    let shape = match (q.vcpu_count, q.memory_gb) {
+        (Some(vcpu), Some(memory)) => format!(" ({vcpu} vCPU, {memory} GB memory, {} GB disk)", q.disk_gb),
+        _ => String::new(),
+    };
     let at = q.provider.iter().chain(&q.datacenter).map(|w| format!(" {w}")).collect::<String>();
     let at = if at.is_empty() { at } else { format!(" on{at}") };
-    format!("{gpus}× {} at {}/h{at}", sku.to_ascii_uppercase(), usd_an_hour(q.usd_micros_per_hour))
+    format!("{gpus}× {}{shape} at {}/h{at}", sku.to_ascii_uppercase(), usd_an_hour(q.usd_micros_per_hour))
 }
 
 /// What `machine` costs an hour, which may be less than its order's quote.
@@ -238,6 +244,8 @@ pub(crate) fn agree(ctx: &Context, quoted: &RunQuote) -> Result<bool, Error> {
                 "gpus": quoted.gpus.unwrap_or(1),
                 "usd_micros_per_hour": quoted.quote.usd_micros_per_hour,
                 "container_disk_gb": quoted.quote.disk_gb,
+                "vcpu_count": quoted.quote.vcpu_count,
+                "memory_gb": quoted.quote.memory_gb,
                 "provider": quoted.quote.provider,
                 "datacenter": quoted.quote.datacenter,
                 "note": quoted.note,
@@ -670,6 +678,12 @@ mod tests {
         for (micros, shown) in [(1_441_000, "$1.441"), (1_440_000, "$1.44"), (3_403_001, "$3.404"), (400, "$0.001"), (90_000_000, "$90.00")] {
             assert_eq!(usd_an_hour(micros), shown);
         }
+        // cl-1753: a machine with no GPU says what it is.
+        let mut quote = serde_json::json!({"usd_micros_per_hour": 124_000, "disk_gb": 30, "expected_hours": 1.0, "expected_download_gb": 30,
+            "expected_total_usd_micros": 124_000, "agreed": {"usd_micros_per_hour": 124_000}});
+        assert_eq!(price("rtx-4090", 1, &serde_json::from_value(quote.clone()).unwrap()), "1× RTX-4090 at $0.124/h");
+        (quote["vcpu_count"], quote["memory_gb"]) = (2.into(), 4.into());
+        assert_eq!(price("cpu", 1, &serde_json::from_value(quote).unwrap()), "1× CPU (2 vCPU, 4 GB memory, 30 GB disk) at $0.124/h");
     }
 
     #[test]
