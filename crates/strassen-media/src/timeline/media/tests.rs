@@ -61,6 +61,8 @@ fn edit_on_each_side_of_protected_footage() -> Result<()> {
                 end,
                 prompt: "Blue".into(),
                 cut: true,
+                same: None,
+                segments: None,
             })
             .into(),
     };

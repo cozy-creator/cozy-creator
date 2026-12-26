@@ -17,6 +17,7 @@ pub(crate) mod code;
 mod db;
 mod crdt;
 mod crop;
+mod divide;
 mod benchmarks;
 pub(crate) mod fit;
 mod folder;
@@ -354,6 +355,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
         .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
+        .route("/v1/projects/{id}/assets/{name}/shots/{shot}/segments", post(divide::divide_shot))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/work", post(chat_work::say))

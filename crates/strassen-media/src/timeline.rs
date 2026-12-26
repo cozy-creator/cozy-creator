@@ -36,6 +36,35 @@ pub struct Span {
     pub prompt: String,
     /// False continues the preceding shot when there is one.
     pub cut: bool,
+    /// What holds in all of a shot that's longer than its model makes in one go, as Qwen-4 divided it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same: Option<Same>,
+    /// What happens in each of its segments. They fill it, and a line between two is no cut.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<Vec<Segment>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Same {
+    pub look: String,
+    pub people: Vec<String>,
+    pub place: String,
+    pub light: String,
+    pub camera: String,
+    pub sound: String,
+    pub music: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Segment {
+    pub start: u32,
+    pub end: u32,
+    pub prompt: String,
+    /// The moment it ends on, where the next one begins.
+    #[serde(default)]
+    pub ends: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +131,12 @@ impl Timeline {
                 return Err(invalid(
                     "Generate spans must fit the timeline without overlapping.",
                 ));
+            }
+            if let Some(segments) = &span.segments {
+                let filled = segments.iter().try_fold(span.start, |at, part| (part.start == at && part.end > at).then_some(part.end));
+                if filled != Some(span.end) {
+                    return Err(invalid("A shot's segments must fill it without gaps."));
+                }
             }
             cursor = span.end;
         }
