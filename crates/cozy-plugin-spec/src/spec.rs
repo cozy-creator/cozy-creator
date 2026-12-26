@@ -527,8 +527,12 @@ pub enum NativeUserFormat {
         prefix: &'static str,
         sep: &'static str,
     },
-    /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image before `{draft}`.
-    MediaHeaderPrefix { item_template: &'static str },
+    /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image inline before
+    /// optional `draft_prefix` and `{draft}` (matching `p-h3-image/upsampler.py:84-87`).
+    MediaHeaderPrefix {
+        item_template: &'static str,
+        draft_prefix: Option<&'static str>,
+    },
 }
 
 /// Post-processing strategy to unwrap structured envelope responses emitted by a native rewriter.
@@ -546,6 +550,9 @@ pub enum NativeOutputUnwrapSpec {
         aspect_key: Option<&'static str>,
         ratio_follow_key: Option<&'static str>,
     },
+    /// Validate and unwrap Pruna AI P-H3-Image prompt upsampler output via
+    /// [`crate::ph3_upsampler::validate_ph3_upsampler_output`].
+    Ph3Upsampler,
 }
 
 /// Native in-runtime prompt rewriter / upsampler configuration declared on a [`ModelSpec`].
@@ -755,10 +762,21 @@ fn emit_native_user_format_json(fmt: NativeUserFormat) -> Option<Value> {
             "prefix": prefix,
             "sep": sep,
         })),
-        NativeUserFormat::MediaHeaderPrefix { item_template } => Some(json!({
-            "kind": "media_header_prefix",
-            "item_template": item_template,
-        })),
+        NativeUserFormat::MediaHeaderPrefix {
+            item_template,
+            draft_prefix,
+        } => {
+            let mut m = Map::new();
+            m.insert("kind".into(), Value::String("media_header_prefix".into()));
+            m.insert(
+                "item_template".into(),
+                Value::String(item_template.to_owned()),
+            );
+            if let Some(prefix) = draft_prefix {
+                m.insert("draft_prefix".into(), Value::String(prefix.to_owned()));
+            }
+            Some(Value::Object(m))
+        }
     }
 }
 
@@ -785,6 +803,9 @@ fn emit_native_unwrap_json(unwrap: NativeOutputUnwrapSpec) -> Option<Value> {
             }
             Some(Value::Object(m))
         }
+        NativeOutputUnwrapSpec::Ph3Upsampler => Some(json!({
+            "kind": "ph3_upsampler",
+        })),
     }
 }
 

@@ -98,11 +98,11 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
-    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `by_segment` values: past
+    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody a `by_segment` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody an `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
     }
@@ -448,10 +448,15 @@ fn allocate_arena_from_byte_lens(
                 _ => {}
             }
         }
+        // Rows that an `unwritten` value repeats: only the merged steps read them, later than the graph does.
+        let mut read_late = std::collections::BTreeSet::new();
         for (val, srcs) in tiny_expand_srcs {
             if let Some(&(_, end)) = intervals.get(&val) {
                 for src in srcs {
                     let root = resolve_alias_root(src, &alias_of);
+                    if graph.unwritten.contains(&val) {
+                        read_late.insert(root);
+                    }
                     if let Some(iv) = intervals.get_mut(&root) {
                         iv.1 = iv.1.max(end);
                     }
@@ -459,13 +464,16 @@ fn allocate_arena_from_byte_lens(
             }
         }
         // A small value stays until the last reader of what is cut out of it, so that Pass D of
-        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view.
+        // `schedule_opt` can have that read where it lies. Backwards, for a view of a view. So does a value of any size
+        // that such late rows are cut out of: there's no room to write out what repeats them.
         for node in graph.nodes.iter().rev() {
             if view_offset(graph, node).is_none() {
                 continue;
             }
             let root = resolve_alias_root(node.inputs[0], &alias_of);
-            if value_byte_lens
+            if read_late.contains(&resolve_alias_root(node.outputs[0], &alias_of)) {
+                read_late.insert(root);
+            } else if value_byte_lens
                 .get(&root)
                 .is_none_or(|&len| len > KEPT_FOR_VIEWS_BYTES)
             {
@@ -1277,7 +1285,10 @@ pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: 
     if cap == 0 || ffn_ws_bytes == 0 || rows < 128 {
         return 1;
     }
-    let mut stripes = if ffn_ws_bytes.saturating_mul(5) > cap {
+    // In 4 parts it takes over half of this, and then more than attention by groups of heads (`exec::heads`).
+    let mut stripes = if ffn_ws_bytes > cap {
+        8
+    } else if ffn_ws_bytes.saturating_mul(5) > cap {
         4
     } else if ffn_ws_bytes.saturating_mul(7) > cap {
         2

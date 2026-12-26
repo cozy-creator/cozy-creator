@@ -32,6 +32,18 @@ pub struct DenoiseGeometry {
     /// The bytes that something else than a step needs at once at least, where the model knows of more than a step needs.
     #[serde(default)]
     pub beside_steps_bytes: u64,
+    /// The bytes of what a step reads beside its tokens, such as a row of modulation for each stretch of them.
+    #[serde(default)]
+    pub tables_bytes: u64,
+}
+
+/// What a step of a model that states its tokens needs at least on one GPU beside its weights, the run's own tensors
+/// included. It's MiniMax H3's step in 8 groups of heads, by the planner and the sessions' logs: from 130,000 tokens on Sol's
+/// tables for pairs of blocks count, which grow with the square of the tokens. Its `tables` of modulation cost their size twice,
+/// as smaller things no longer fit beside them. H3's `a_step_fits_wherever_admission_lets_it_in` compares it with the planner.
+pub const fn least_step_bytes(tokens: u64, width: u64, tables: u64) -> u64 {
+    let (for_six, beside) = if tokens <= 130_000 { (41, 262 << 20) } else { (44, 0) };
+    (tokens.saturating_mul(width).saturating_mul(for_six) / 6).saturating_add(beside + 2 * tables)
 }
 
 impl DenoiseGeometry {
@@ -55,6 +67,7 @@ impl DenoiseGeometry {
             sol_steps: false,
             length_counts: false,
             beside_steps_bytes: 0,
+            tables_bytes: 0,
         }
     }
 
@@ -71,6 +84,7 @@ impl DenoiseGeometry {
             sol_steps: false,
             length_counts: false,
             beside_steps_bytes: 0,
+            tables_bytes: 0,
         }
     }
 
@@ -87,6 +101,7 @@ impl DenoiseGeometry {
             sol_steps: false,
             length_counts: false,
             beside_steps_bytes: 0,
+            tables_bytes: 0,
         }
     }
 
@@ -136,6 +151,11 @@ impl DenoiseGeometry {
 
     pub const fn with_beside_steps_bytes(mut self, bytes: u64) -> Self {
         self.beside_steps_bytes = bytes;
+        self
+    }
+
+    pub const fn with_tables_bytes(mut self, bytes: u64) -> Self {
+        self.tables_bytes = bytes;
         self
     }
 

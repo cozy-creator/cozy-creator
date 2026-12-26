@@ -1095,7 +1095,7 @@ impl AttentionPolicy {
         }
         if self.dense_last_steps > 0
             && total_steps > 0
-            && step_idx + self.dense_last_steps >= total_steps
+            && step_idx.saturating_add(self.dense_last_steps) >= total_steps
         {
             return true;
         }
@@ -1220,7 +1220,7 @@ impl AttentionPolicy {
             if step_idx < self.dense_first_steps
                 || (self.dense_last_steps > 0
                     && total_steps > 0
-                    && step_idx + self.dense_last_steps >= total_steps)
+                    && step_idx.saturating_add(self.dense_last_steps) >= total_steps)
             {
                 return Ok(exact_backend);
             }
@@ -4437,6 +4437,7 @@ mod tests {
             .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, SmArch::Sm120)
             .unwrap();
         assert_eq!(sparse_pin_turbo.dense_first_steps, 4);
+        assert_eq!(sparse_pin_turbo.dense_last_steps, 0);
         assert_eq!(sparse_pin_turbo.exact_backend, AttentionBackend::Auto);
         let sparse_pin_reg = AttentionPolicy::from_sparse_schedule(SCHED_REG_FAST, InferenceProfile::Fast, SmArch::Sm90)
             .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
@@ -4444,6 +4445,54 @@ mod tests {
         assert_eq!(sparse_pin_reg.dense_first_steps, 10);
         assert_eq!(sparse_pin_reg.min_seq_len, 0);
         assert_eq!(sparse_pin_reg.exact_backend, AttentionBackend::Auto);
+
+        // 9. Trailing dense window (`dense_last_steps > 0`, e.g. `3+4+1` Turbo Sol):
+        //    steps [0, 1, 2, 7] run dense, steps [3, 4, 5, 6] run sparse, outlier layers stay exact,
+        //    and explicit sparse pins preserve BOTH `dense_first_steps` and `dense_last_steps`.
+        const SCHED_TURBO_341: SparseAttentionSchedule = SparseAttentionSchedule {
+            dense_first_steps: 3,
+            dense_last_steps: 1,
+            tau_x100: 100,
+            dense_layers: DENSE_01,
+            outlier_layers: &[45, 48, 49],
+        };
+        for arch in [SmArch::Sm89, SmArch::Sm120] {
+            let pol = AttentionPolicy::from_sparse_schedule(SCHED_TURBO_341, InferenceProfile::Fast, arch);
+            assert_eq!((pol.dense_first_steps, pol.dense_last_steps), (3, 1));
+            let sparse_steps: Vec<usize> = (0..8)
+                .filter(|&s| pol.is_sparse_call(5, s, 8, 48_000, 1_334, false))
+                .collect();
+            assert_eq!(sparse_steps, vec![3, 4, 5, 6], "3+4+1 sparse window on {arch:?}");
+            for s in [0usize, 1, 2, 7] {
+                assert_eq!(
+                    pol.effective_backend(arch, 5, s, 8, 48_000, 1_334, false).unwrap(),
+                    AttentionBackend::Int8Mma,
+                    "3+4+1 dense step {s} on {arch:?}"
+                );
+            }
+            for s in [3usize, 4, 5, 6] {
+                assert_eq!(
+                    pol.effective_backend(arch, 5, s, 8, 48_000, 1_334, false).unwrap(),
+                    AttentionBackend::BlockSparseInt8Mma,
+                    "3+4+1 sparse step {s} on {arch:?}"
+                );
+                assert_eq!(
+                    pol.effective_backend(arch, 45, s, 8, 48_000, 1_334, false).unwrap(),
+                    AttentionBackend::Auto,
+                    "outlier layer 45 stays lossless exact on {arch:?}"
+                );
+            }
+            let pinned_sparse = pol
+                .clone()
+                .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, arch)
+                .unwrap();
+            assert_eq!((pinned_sparse.dense_first_steps, pinned_sparse.dense_last_steps), (3, 1));
+            assert_eq!(pinned_sparse.min_seq_len, 0);
+            let pinned_dense = pol
+                .with_validated_backend(AttentionBackend::Int8Mma, arch)
+                .unwrap();
+            assert_eq!((pinned_dense.dense_first_steps, pinned_dense.dense_last_steps), (0, 0));
+        }
     }
 
     #[test]
