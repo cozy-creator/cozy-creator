@@ -48,7 +48,7 @@ function saveKey(key: string) {
 
 /** What a machine with no GPU is: it comes in sizes. */
 const size = (vcpus?: number | null, memory?: number | null, disk?: number) =>
-  `${vcpus ?? "?"} vCPU, ${memory ?? "?"}GB of memory, ${disk ?? "?"}GB of disk, no GPU`
+  `${vcpus ?? "?"} vCPU, ${memory ?? "?"}GB RAM, ${disk ?? "?"}GB disk`
 
 /** Its price is what we charge for its GPUs an hour. Nothing about a GPU's disk or traffic is a renter's. */
 function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onPick: (sku: RentalSku, gpus: number) => void }) {
@@ -106,7 +106,7 @@ function Order() {
               {warning}
             </p>
           ))}
-          {!!now.quote.vcpu_count && <p>It has {size(now.quote.vcpu_count, now.quote.memory_gb, now.quote.disk_gb)}.</p>}
+          {!!now.quote.vcpu_count && <p>It has {size(now.quote.vcpu_count, now.quote.memory_gb, now.quote.disk_gb)} and no GPU.</p>}
           <p>You pay for it until you end it. It also ends by itself after 15 minutes idle.</p>
           {!now.quote.agreed && <p className="warn">Cozy didn't confirm this price, so you can't rent it from here.</p>}
           <div className="row">
