@@ -462,7 +462,7 @@ impl UnlockedScope {
         } else {
             Journal::open_sealed_memory()?
         };
-        journal.forget_lists()?;
+        journal.forget_lists(|_| true)?;
         journal.interrupt_preparations(None, |_| false)?;
         let scope = Arc::new(Self {
             scope_id,

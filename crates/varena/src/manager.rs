@@ -1380,6 +1380,15 @@ impl GpuMemoryManager {
         self.baseline_measured.load(Ordering::Acquire)
     }
 
+    /// How much of the reserve stands only for libraries that aren't loaded yet. Loading them frees most of it, so a run
+    /// that lacks no more than this isn't to be refused before.
+    pub fn unmeasured_reserve_bytes(&self) -> usize {
+        match self.custom_reserve || self.is_baseline_measured() {
+            true => 0,
+            false => FALLBACK_PHYSICAL_RESERVE_BYTES - MEASURED_BASELINE_SLACK_BYTES,
+        }
+    }
+
     #[inline]
     fn safety_slack_bytes(&self) -> usize {
         self.safety_slack_bytes.load(Ordering::Acquire)

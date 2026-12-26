@@ -1,13 +1,13 @@
 use std::{collections::{BTreeMap, BTreeSet}, sync::Arc, time::Duration};
 
-use api::{calcifer::{On, project::{By, History, WorkAsks, WorkNow}}, error::Error, machine as v1};
+use api::{calcifer::{Agreed, On, project::{By, History, JobState, WorkAsks, WorkNow}}, error::Error, machine as v1};
 use serde_json::{Map, Value, json};
 
 use super::{
-    Project, RunStatus, Walk, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
-    folder::{Lock, Version}, functions, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental},
+    Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
+    folder::{Lock, Version}, functions, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
-use crate::{api::Api, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
+use crate::{api::Api, rentals::RenderOrder, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
 
 const IMAGE: &str = "qwen-image-2/image";
 
@@ -1416,6 +1416,77 @@ fn an_answers_work_is_read_with_the_answer() {
                 assert_eq!(lock.walk.works.contains_key(&id), lock.asset("chat").is_some_and(|held| held.by_id(&id).is_some()));
             }
         });
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A render canceled while it's still being planned is canceled as it's begun, and orders no rental. The rest of it goes on, beside another
+/// render already going too, whose walk is awake as this one is written.
+#[test]
+fn a_render_canceled_as_it_is_planned_orders_no_rental() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    deep(async {
+        for (takes, canceled, beside) in [(1, 0, false), (1, 1, false), (2, 1, false), (1, 1, true), (2, 1, true), (2, 1, true), (2, 1, true)] {
+            let chat = Chat::new().await;
+            for name in ["shot_1", "shot_2"] {
+                chat.edits(name, json!({"fields": {"rewriter": "off"}})).await;
+            }
+            if beside {
+                assert_eq!(chat.asks(reqwest::Method::POST, "runs", json!({"names": ["shot_1"], "on": ["rental"]})).await.0, 202);
+                chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.run > 0)).await;
+            }
+            let orders = Arc::<AtomicUsize>::default();
+            let counted = orders.clone();
+            let hub = Router::new()
+                .route("/v1/rental-quotes", post(|| async { Json(json!({"price_usd_micros_per_hour": 1, "container_disk_gb": 300, "expected_price": {}})) }))
+                .route("/v1/rentals", post(move || async move {
+                    counted.fetch_add(1, Ordering::AcqRel);
+                    (StatusCode::CONFLICT, Json(json!({"error": {"kind": "conflict", "code": "rental.none_left", "message": "None is left"}})))
+                }));
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = ::api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+            let hub = tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+            crate::runs::tests::signed_in(&platform::paths::Home::under(&chat.root.path().join("cozy")), &origin);
+
+            let ids: Vec<String> = (0..takes).map(|n| format!("project-{n:032x}")).collect();
+            let mut asked = chat_work::runs(vec!["shot_2".into()], takes, vec![On::New("rtx-4090".into())]);
+            (asked.hub, asked.takes) = (origin.to_string(), ids.clone());
+            let mut plan = planned(&chat.api, &chat.project.id, asked, &Terms::default()).await.map_err(|refused| refused.0).unwrap();
+            plan.ask.order = Some(RenderOrder { sku: "rtx-4090".into(), gpus: None, agreed: Agreed { usd_micros_per_hour: 400_000 } });
+            let (status, said) = chat.asks(reqwest::Method::POST, "cancel", json!({"names": [], "takes": ids[..canceled]})).await;
+            assert_eq!((status, &said), (200, &json!({})), "nothing to cancel yet");
+
+            let ask = plan.ask.id.clone();
+            let begun = begin(&chat.api, plan, &Terms::default()).map_err(|refused| refused.0).unwrap();
+            assert!(begun.board.jobs.iter().all(|job| job.state == JobState::Canceled || !ids[..canceled].contains(&job.id)), "{:?}", begun.board);
+            chat.till(|chat| chat.project.folder.walk_now().unwrap().walk.asks.iter().all(|going| going.id != ask)).await;
+            let ended = serde_json::to_string(chat.project.folder.lock().unwrap().asset("shot_2").unwrap()).unwrap();
+            assert_eq!(orders.load(Ordering::Acquire), usize::from(takes as usize > canceled), "{canceled} of {takes} canceled, another going: {beside}: {ended}");
+            chat.api.down().await.unwrap();
+            hub.abort();
+        }
+    });
+}
+
+/// A chat let go on, and stopped while that's still being planned, asks its model nothing. Let go on once more, it does.
+#[test]
+fn a_chat_stopped_as_going_on_is_planned_asks_nothing() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        for question in ["Look", "", ""] {
+            chat.does(question, &[("read_box", json!({"name": "shot_1"}))]).await;
+        }
+        let answer = id_of(3);
+        chat.till(|chat| !chat.turn(&answer).ended.is_empty() && chat.work().is_empty()).await;
+        let canceled = || chat.project.canceled_ids.lock().unwrap().ever;
+        let before = canceled();
+        assert_eq!(chat.asks(reqwest::Method::POST, "cancel", json!({"names": [], "takes": [answer]})).await.0, 200);
+        let goes = |since: usize| chat_work::again(&chat.api, &chat.project, "chat", &answer, vec![], since);
+        assert_eq!(goes(before).await.unwrap_err().code, "chat_work_gone");
+        assert!(!chat.went_on(&answer));
+        goes(canceled()).await.unwrap();
+        assert!(chat.went_on(&answer));
         chat.api.down().await.unwrap();
     });
 }

@@ -139,6 +139,11 @@ impl Projects {
         let open = self.open.lock().expect("projects lock").get(named).and_then(Weak::upgrade)
             .filter(|project| inspection.validate(project).is_ok());
         let project = match open { Some(project) => project, None => self.get(api, named).map_err(|error| error.0)? };
+        Self::inspection_of(api, project, inspection)
+    }
+
+    /// The same for a `project` that's open. It asks for no other project, whose folder may not answer: the vault clock's one thread reads by it.
+    pub(super) fn inspection_of<'a>(api: &Arc<Api>, project: Arc<Project>, inspection: &'a vault::ProjectInspection) -> Result<SealingStore<'a>, Error> {
         inspection.validate(&project)?;
         Ok(SealingStore { project, controller: Arc::downgrade(&api.calcifer), authority: Authority::Inspection(inspection) })
     }

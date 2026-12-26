@@ -239,6 +239,24 @@ impl Home {
         self.runtime_dir().join("vault-mounts")
     }
 
+    /// Where open encrypted projects are readable, each in a folder of its own ([`VAULT_VIEWS`]), made private to this user. Never in
+    /// a project's folder, and for this user's own `~/.cozy` not in the home folder either: a copy of one holds nothing readable.
+    /// - Linux: beside `vault-mounts` under `$XDG_RUNTIME_DIR`; without one, in this user's private folder in `/tmp`.
+    /// - macOS: in this user's cache folder outside the home folder. Never a temporary one, which macOS empties of what wasn't read for
+    ///   some days: a view there is a volume of its own, with the project's files.
+    /// - Windows, whose views are drives, and an isolated home: in `runtime_dir()`.
+    pub fn vault_views(&self) -> crate::Result<PathBuf> {
+        let runtime = self.runtime_dir();
+        #[cfg(unix)]
+        let runtime = match self.uses_os_dirs() && runtime.starts_with(&self.root) {
+            true => own_outside_home()?,
+            false => runtime,
+        };
+        let views = runtime.join(VAULT_VIEWS);
+        durable::private_dir(&views)?;
+        Ok(views)
+    }
+
     /// Engine's state, identity and logs when this computer is a machine.
     pub fn machine(&self) -> PathBuf {
         self.root.join("machine")
@@ -259,6 +277,25 @@ impl Home {
         self.root.join("packages")
     }
 }
+
+/// The folder of [`Home::vault_views`], by whose name a path in a view is known once the view is gone.
+pub const VAULT_VIEWS: &str = "cozy-vault-views";
+
+/// A folder of this user's own that isn't in the home folder and isn't emptied by age.
+#[cfg(target_os = "macos")]
+fn own_outside_home() -> crate::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut path = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: the call writes at most the buffer's length, NUL included, and answers the length it needs.
+    let length = unsafe { libc::confstr(libc::_CS_DARWIN_USER_CACHE_DIR, path.as_mut_ptr().cast(), path.len()) };
+    if length == 0 || length > path.len() {
+        return Err(crate::Error::Os { op: "find this user's cache folder", source: std::io::Error::last_os_error() });
+    }
+    path.truncate(length - 1);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(path)).join("cozy"))
+}
+#[cfg(all(unix, not(target_os = "macos")))]
+fn own_outside_home() -> crate::Result<PathBuf> { durable::own_tmp() }
 
 /// A program's file name on this OS.
 pub fn exe(name: &str) -> String {
@@ -453,6 +490,7 @@ mod tests {
             dir.join(".cozy/run/calcifer-port.lock")
         );
         assert_eq!(home.vault_mounts(), dir.join(".cozy/run/vault-mounts"));
+        assert_eq!(home.vault_views().unwrap(), dir.join(".cozy/run/cozy-vault-views"));
         assert_eq!(
             home.calcifer_health(),
             dir.join(".cozy/cache/logs/health.log")
