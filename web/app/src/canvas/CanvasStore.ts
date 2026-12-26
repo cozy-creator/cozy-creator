@@ -3394,7 +3394,7 @@ export class CanvasStore {
     } catch (error) {
       if (error !== CANCELED) this.note(said.say === "agree" ? "Couldn't do it" : said.say === "go_on" ? "Couldn't go on" : "Couldn't say no", error)
     } finally {
-      this.patchUiById(id, { saying: undefined })
+      if (this.records.get(id)?.ui.saying === said.answer) this.patchUiById(id, { saying: undefined })
     }
   }
 
