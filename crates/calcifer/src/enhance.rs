@@ -224,6 +224,9 @@ impl CacheState {
     }
 }
 
+/// The key a rewrite of `project` is kept by: another project's of the same words is its own.
+fn owned(project: &str, cache_key: &str) -> String { format!("{project}/{cache_key}") }
+
 /// Resolves the effective prompt enhancer mode for `(package, entrypoint)` (Owner decision
 /// 2026-12-25 / `cl-1629`): `Official` uses the pipeline's declared native rewriter when present
 /// and falls back cleanly to `Qwen4` otherwise.
@@ -285,6 +288,13 @@ impl Drop for InFlight {
 }
 
 impl EnhancerService {
+    /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept.
+    pub(crate) fn forget(&self, project: &str) {
+        let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
+        cache.entries.retain(|key, _| !key.starts_with(&its));
+        cache.order.retain(|key| !key.starts_with(&its));
+    }
+
     /// Memoized + in-flight coalesced execution core (also directly unit-testable without a GPU).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with<F, Fut>(
@@ -301,6 +311,7 @@ impl EnhancerService {
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         self.enhance_with_params(
+            "",
             cache_key,
             mode,
             fallback_label,
@@ -317,6 +328,7 @@ impl EnhancerService {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn enhance_with_params<F, Fut>(
         &self,
+        project: &str,
         cache_key: String,
         mode: &EnhancerMode,
         fallback_label: String,
@@ -333,6 +345,7 @@ impl EnhancerService {
             return Ok(EnhanceOutcome::Off);
         }
 
+        let cache_key = owned(project, &cache_key);
         let reused = |hit: EnhancedResult| {
             EnhanceOutcome::Enhanced(EnhancedResult {
                 reused: true,
@@ -469,8 +482,8 @@ impl EnhancerService {
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
         let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
-        let api = api.clone();
-        self.enhance_with_params(cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
+        let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
+        self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
         })
         .await
@@ -1917,6 +1930,7 @@ mod tests {
         let svc = EnhancerService::default();
         let outcome = svc
             .enhance_with_params(
+                "",
                 rw_unset.cache_key.clone(),
                 &EnhancerMode::Qwen4,
                 "Qwen-4".into(),
