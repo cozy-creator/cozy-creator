@@ -292,11 +292,15 @@ impl SpatialRgbGuide {
         let mut any_non_opaque = false;
 
         for gy in 0..grid_h {
-            let y0 = gy * img_h / grid_h;
-            let y1 = ((gy + 1) * img_h / grid_h).max(y0 + 1).min(img_h);
+            let y0 = ((gy as u128 * img_h as u128) / grid_h as u128) as usize;
+            let y1 = ((((gy + 1) as u128 * img_h as u128) / grid_h as u128) as usize)
+                .max(y0 + 1)
+                .min(img_h);
             for gx in 0..grid_w {
-                let x0 = gx * img_w / grid_w;
-                let x1 = ((gx + 1) * img_w / grid_w).max(x0 + 1).min(img_w);
+                let x0 = ((gx as u128 * img_w as u128) / grid_w as u128) as usize;
+                let x1 = ((((gx + 1) as u128 * img_w as u128) / grid_w as u128) as usize)
+                    .max(x0 + 1)
+                    .min(img_w);
                 let count = (y1 - y0) * (x1 - x0);
 
                 let (mut sum_r, mut sum_g, mut sum_b, mut sum_a) = (0u64, 0u64, 0u64, 0u64);

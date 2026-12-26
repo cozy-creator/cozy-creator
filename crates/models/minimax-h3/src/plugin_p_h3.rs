@@ -584,7 +584,7 @@ async fn run_ph3_entrypoint<'r>(
             PH3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
-            norm.upscale || interior_preserve,
+            norm.has_edit_target || norm.edit_frame.is_some() || norm.upscale || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {

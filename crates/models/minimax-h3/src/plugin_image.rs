@@ -468,6 +468,12 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             let ratio_px = cfg.vae_encoder.spatial_compression_ratio();
             for ((vw, vh, rgb), &(lh, lw)) in ref_vae_resized.iter().zip(ref_even_grids.iter()) {
                 let (used_w, used_h) = ((lw as usize) * ratio_px, (lh as usize) * ratio_px);
+                if used_w > *vw as usize || used_h > *vh as usize {
+                    return Err(invalid_op(
+                        "minimax_h3_image::rgb_guide",
+                        format!("latent pixel span ({used_w}x{used_h}) exceeds resized ref ({vw}x{vh})"),
+                    ));
+                }
                 let guide = if used_w == *vw as usize && used_h == *vh as usize {
                     SpatialRgbGuide::from_rgb8(
                         rgb,
@@ -506,7 +512,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             H3_IMAGE_NOISE_AUG,
             prune_cfg.as_ref(),
             prune_cfg.is_some().then_some(ref_rgb_guides.as_slice()),
-            interior_preserve,
+            norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_prune", e))?;
         if prune_cfg.is_some() && packed_latents.spatial_stats.tokens_before > 0 {

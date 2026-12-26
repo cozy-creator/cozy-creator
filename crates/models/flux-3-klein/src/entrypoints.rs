@@ -1511,7 +1511,8 @@ async fn run_klein_entrypoint<'r>(
             }
         }
 
-        let protect_first_ref = interior_preserve || layout.upscale;
+        let protect_first_ref =
+            layout.has_edit_target || layout.edit_frame.is_some() || interior_preserve || layout.upscale;
         let (ref_tensors, ref_compressed_coords, spatial_stats) = maybe_compress_klein_ref_latents(
             req,
             ref_tensors,

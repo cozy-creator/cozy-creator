@@ -2697,10 +2697,71 @@ mod tests {
                         Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact).spatial_prune,
                         None
                     );
+                    let quality_policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality);
                     assert_eq!(
-                        Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality).spatial_prune,
+                        quality_policy.spatial_prune,
                         Some(SpatialRefPruneConfig::conservative())
                     );
+
+                    // Exercise RGB-guided wiring (`Some(&rgb_guides)`) with noisy unit-variance
+                    // latents (where `None` drops 0 tokens) under `Quality` profile.
+                    let noisy_r1_vals: Vec<f32> = (0..4 * in_c)
+                        .map(|i| (((i * 37 + 11) % 23) as f32 / 11.5) - 1.0)
+                        .collect();
+                    let noisy_r2_vals: Vec<f32> = (0..36 * in_c)
+                        .map(|i| (((i * 53 + 17) % 29) as f32 / 14.5) - 1.0)
+                        .collect();
+                    let noisy_r1_t = req.import(HostTensor::from_f32_as(&noisy_r1_vals, [1, 4, in_c], DType::Bf16)?).await?;
+                    let noisy_r2_t = req.import(HostTensor::from_f32_as(&noisy_r2_vals, [1, 36, in_c], DType::Bf16)?).await?;
+                    let r1_rgba = vec![128u8; (2 * 8) * (2 * 8) * 4];
+                    let mut r2_rgba = vec![255u8; (6 * 8) * (6 * 8) * 4];
+                    for py in 0..(6 * 8) {
+                        for px in 0..(6 * 8) {
+                            if (16..32).contains(&py) && (16..32).contains(&px) {
+                                let off = (py * 48 + px) * 4;
+                                let stripe = ((px + py) % 4) < 2;
+                                r2_rgba[off..off + 4].copy_from_slice(if stripe {
+                                    &[210, 120, 80, 255]
+                                } else {
+                                    &[25, 35, 140, 255]
+                                });
+                            }
+                        }
+                    }
+                    let rgb_guides = vec![
+                        SpatialRgbGuide::from_rgba8_for_vae(&r1_rgba, 16, 16, 4, 2, 2)
+                            .map_err(|e| AuthorError::InvalidOp { op: "rgb_guide_r1".into(), detail: e.to_string() })?,
+                        SpatialRgbGuide::from_rgba8_for_vae(&r2_rgba, 48, 48, 4, 6, 6)
+                            .map_err(|e| AuthorError::InvalidOp { op: "rgb_guide_r2".into(), detail: e.to_string() })?,
+                    ];
+                    let (_, _, noisy_none_stats) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r1_t.clone(), noisy_r2_t.clone()],
+                        &ref_grids,
+                        None,
+                        in_c,
+                        true,
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert_eq!(noisy_none_stats.refs_compressed, 0, "noisy latents without RGB guide must drop 0");
+                    let (_, rgb_comp_coords, rgb_stats) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r1_t, noisy_r2_t],
+                        &ref_grids,
+                        Some(&rgb_guides),
+                        in_c,
+                        true, // protect <image1>
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert_eq!(rgb_stats.refs_compressed, 1);
+                    assert_eq!(rgb_stats.tokens_before, 40);
+                    assert!(rgb_stats.tokens_after < 28, "expected RGB-guided ref2 compression under Quality, got {}", rgb_stats.tokens_after);
+                    let rgb_comp = rgb_comp_coords.as_ref().expect("RGB-guided ref2 must be compressed");
+                    assert!(rgb_comp[0].is_none(), "protected <image1> must stay uncompressed");
+                    assert!(rgb_comp[1].is_some(), "RGB-guided <image2> must be spatially compressed");
+
                     let (enc_refs, comp_coords, sp_stats) = maybe_compress_qwen2_ref_latents(
                         req,
                         enc_refs,
