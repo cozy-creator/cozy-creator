@@ -1,0 +1,4 @@
+# From run dev-build of claude/cl-1611-probe, profile rc-dev; kept until 1 January, 23:23 UTC.
+# name, run, artifact, commit; both with the kernels of fe1fa376aa (kernel-blobs-925cc723789d)
+package-base 51862466048 cozy-fe1fa376aae573549128e4dba0877af422e455f9 fe1fa376aae573549128e4dba0877af422e455f9
+package 51862482195 cozy-84461580d4eadd9dd60878f40debc861a152f9c9 84461580d4eadd9dd60878f40debc861a152f9c9
