@@ -328,11 +328,26 @@ impl Chat {
         store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs WHERE idempotency_key LIKE ?1 || '%'", [prefix], |row| row.get(0))?)).unwrap()
     }
 
-    /// As its process ends: nothing of it goes on, or it would send and cancel runs beside the one that starts after it.
+    /// As its process ends, everything of it ends: else it would send and cancel runs beside the Calcifer that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
         self.api.down().await.unwrap();
-        let _ = tokio::task::block_in_place(|| super::stop(&self.api, &self.project));
+        loop {
+            let going: Vec<_> = self.project.tasks.lock().unwrap().drain(..).collect();
+            if going.is_empty() {
+                break;
+            }
+            going.iter().for_each(tokio::task::AbortHandle::abort);
+            // Aborted, a task goes on until it next waits.
+            while !going.iter().all(tokio::task::AbortHandle::is_finished) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        tokio::task::block_in_place(|| {
+            self.api.projects.close_all_open(std::time::Instant::now() + Duration::from_secs(10));
+            self.api.machines.close();
+            self.api.calcifer.close();
+        });
         (self.root, self.model)
     }
 }
