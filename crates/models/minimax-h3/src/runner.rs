@@ -14,14 +14,13 @@ use strassen::author::{
     BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
 };
 use strassen::exec::WeightEncoding;
-use strassen::exec::ulysses::UlyssesRankConfig;
+use strassen::exec::ulysses::{UlyssesRankConfig, UlyssesRowShardPlan};
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
+pub use strassen_model::canonical_f32_bits;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
 use crate::ref2va::Ref2VaPackedPlan;
-pub use crate::video_io::canonical_f32_bits;
-use crate::video_io::UlyssesRowShardPlan;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
     MinimaxH3Modulation, Result, build_h3_rope_tables, timestep_sinusoidal_f32,
@@ -1626,20 +1625,12 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let target_v_len = stage.video_shard.local_row_count;
     let target_a_len = stage.audio_shard.local_row_count;
 
-    let local_v_init = if target_v_len > 0 {
-        stage
-            .video_shard
-            .gather_local_rows_f32(&cur_target_video, v_dim)
-    } else {
-        vec![0.0_f32; v_dim]
-    };
-    let local_a_init = if target_a_len > 0 {
-        stage
-            .audio_shard
-            .gather_local_rows_f32(&cur_target_audio, a_dim)
-    } else {
-        vec![0.0_f32; a_dim]
-    };
+    let local_v_init = stage
+        .video_shard
+        .gather_local_rows_f32(&cur_target_video, v_dim);
+    let local_a_init = stage
+        .audio_shard
+        .gather_local_rows_f32(&cur_target_audio, a_dim);
     let init_v = req
         .import(HostTensor::from_f32(
             &local_v_init,
@@ -1879,18 +1870,21 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     );
 
     // Gather target outputs across Ulysses ranks (or take directly on 1 GPU).
-    if let Some(gathered_v) =
-        stage
-            .video_shard
-            .gather_all_f32(req, &local_v_out, total_v_rows, v_dim)?
-    {
+    if let Some(gathered_v) = req.distributed().gather_row_shards_f32(
+        &stage.video_shard,
+        &local_v_out,
+        total_v_rows,
+        v_dim,
+    )? {
         cur_target_video = gathered_v;
     }
     if has_audio_stream
-        && let Some(gathered_a) =
-            stage
-                .audio_shard
-                .gather_all_f32(req, &local_a_out, total_a_rows, a_dim)?
+        && let Some(gathered_a) = req.distributed().gather_row_shards_f32(
+            &stage.audio_shard,
+            &local_a_out,
+            total_a_rows,
+            a_dim,
+        )?
     {
         cur_target_audio = gathered_a;
     }
@@ -2341,7 +2335,7 @@ mod tests {
     use strassen_model::{HostAuthorSession, LocalRunHarness};
 
     use super::*;
-    use crate::video_io::{gather_row_runs_f32, scatter_rank_shards_f32};
+    use strassen::exec::ulysses::{gather_row_runs_f32, scatter_rank_shards_f32};
 
     fn tiny_refiner_cfg() -> MinimaxH3Config {
         let mut cfg = MinimaxH3Config::fl2va();
@@ -2750,8 +2744,8 @@ mod tests {
                 total_valid, global_seq,
                 "ws={ws}: valid tokens must sum to global_seq"
             );
-            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim);
-            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim);
+            let re_v = scatter_rank_shards_f32(&gathered_v_bytes, &all_v_runs, n_v_rows, v_dim).unwrap();
+            let re_a = scatter_rank_shards_f32(&gathered_a_bytes, &all_a_runs, n_a_rows, a_dim).unwrap();
             assert_eq!(re_v, orig_v, "ws={ws}: ragged video gather/scatter mismatch");
             assert_eq!(re_a, orig_a, "ws={ws}: ragged audio gather/scatter mismatch");
 

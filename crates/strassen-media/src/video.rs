@@ -49,6 +49,54 @@ pub fn extract_stereo_audio_window(
     (out_l, out_r)
 }
 
+/// Extract a zero-padded stereo PCM window of `window_samples` samples anchored at video `frame`
+/// (`fps`, `sample_rate`): `[sample - window_samples .. sample)` when `backward` is `true`, or
+/// `[sample .. sample + window_samples)` when `backward` is `false`.
+pub fn extract_stereo_audio_window_at_frame(
+    left: &[f32],
+    right: &[f32],
+    frame: usize,
+    fps: f64,
+    sample_rate: u32,
+    window_samples: usize,
+    backward: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let sample = ((frame as f64 / fps) * f64::from(sample_rate)).round() as isize;
+    let start = if backward {
+        sample - window_samples as isize
+    } else {
+        sample
+    };
+    extract_stereo_audio_window(left, right, start, window_samples)
+}
+
+/// Borrow the stereo PCM slice corresponding to video frames `[start_frame .. end_frame)` out of
+/// `total_frames` at `fps` and `sample_rate`.
+///
+/// When the requested range covers the full clip (`start_frame == 0 && end_frame == total_frames`),
+/// returns the full `(left, right)` slices unchanged; otherwise slices to rounded sample bounds
+/// clamped to `left.len().min(right.len())`.
+pub fn slice_stereo_audio_for_frame_range<'a>(
+    left: &'a [f32],
+    right: &'a [f32],
+    start_frame: usize,
+    end_frame: usize,
+    total_frames: usize,
+    fps: f64,
+    sample_rate: u32,
+) -> (&'a [f32], &'a [f32]) {
+    if start_frame == 0 && end_frame == total_frames {
+        (left, right)
+    } else {
+        let max_len = left.len().min(right.len());
+        let a_start = (((start_frame as f64) / fps) * f64::from(sample_rate)).round() as usize;
+        let a_end = (((end_frame as f64) / fps) * f64::from(sample_rate)).round() as usize;
+        let lo = a_start.min(max_len);
+        let hi = a_end.min(max_len).max(lo);
+        (&left[lo..hi], &right[lo..hi])
+    }
+}
+
 /// Trim stereo PCM buffers to the duration of `num_frames` at `fps` and `sample_rate`.
 pub fn trim_stereo_audio_to_frames(
     audio: Option<(Vec<f32>, Vec<f32>)>,
@@ -345,6 +393,49 @@ mod tests {
         assert_eq!(select_aac_sample_rate(Some(32_000)), 32_000);
         assert_eq!(select_aac_sample_rate(Some(96_000)), 48_000);
         assert_eq!(select_aac_sample_rate(None), 48_000);
+
+        // `extract_stereo_audio_window_at_frame`: exact rounding, backward/forward, and leading/trailing zero-pad.
+        let sr = 32_000u32;
+        let fps = 24.0_f64;
+        let len = 64_000usize;
+        let left: Vec<f32> = (0..len).map(|i| i as f32).collect();
+        let right: Vec<f32> = (0..len).map(|i| -(i as f32)).collect();
+        // Frame 30 -> sample = round(30 / 24 * 32000) = 40000; backward 1s -> [8000..40000).
+        let (bl, br) =
+            extract_stereo_audio_window_at_frame(&left, &right, 30, fps, sr, sr as usize, true);
+        assert_eq!((bl.len(), br.len()), (32_000, 32_000));
+        assert_eq!((bl[0], bl[31_999]), (8_000.0, 39_999.0));
+        assert_eq!((br[0], br[31_999]), (-8_000.0, -39_999.0));
+        // Frame 10 -> sample = round(10 / 24 * 32000) = 13333; backward 1s -> start = -18667 (zero-padded head).
+        let (pl, pr) =
+            extract_stereo_audio_window_at_frame(&left, &right, 10, fps, sr, sr as usize, true);
+        assert_eq!(pl.len(), 32_000);
+        assert!(pl[..18_667].iter().all(|&v| v == 0.0));
+        assert_eq!((pl[18_667], pl[31_999]), (0.0, 13_332.0));
+        assert_eq!((pr[18_667], pr[31_999]), (0.0, -13_332.0));
+        // Frame 36 -> sample = 48000; forward 1s -> [48000..64000) + 16000 zero tail.
+        let (fl, fr) =
+            extract_stereo_audio_window_at_frame(&left, &right, 36, fps, sr, sr as usize, false);
+        assert_eq!((fl[0], fl[15_999], fl[16_000]), (48_000.0, 63_999.0, 0.0));
+        assert_eq!((fr[0], fr[15_999], fr[16_000]), (-48_000.0, -63_999.0, 0.0));
+
+        // `slice_stereo_audio_for_frame_range`: full-clip passthrough preserves un-truncated PCM;
+        // sub-range slices to exact rounded boundaries and clamps cleanly.
+        let (full_l, full_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 0, 48, 48, fps, sr);
+        assert_eq!((full_l.len(), full_r.len()), (len, len));
+        let (sub_l, sub_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 12, 36, 48, fps, sr);
+        // 12/24*32000 = 16000, 36/24*32000 = 48000
+        assert_eq!((sub_l.len(), sub_l[0], *sub_l.last().unwrap()), (32_000, 16_000.0, 47_999.0));
+        assert_eq!((sub_r.len(), sub_r[0], *sub_r.last().unwrap()), (32_000, -16_000.0, -47_999.0));
+        // Inverted or past-end ranges clamp safely without panicking.
+        let (inv_l, inv_r) =
+            slice_stereo_audio_for_frame_range(&left, &right, 30, 10, 48, fps, sr);
+        assert!(inv_l.is_empty() && inv_r.is_empty());
+        let (clamped_l, _) =
+            slice_stereo_audio_for_frame_range(&left, &right, 24, 100, 124, fps, sr);
+        assert_eq!((clamped_l.len(), clamped_l[0]), (len - 32_000, 32_000.0));
     }
 
     #[test]

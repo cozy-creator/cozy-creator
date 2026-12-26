@@ -48,7 +48,6 @@ pub mod prompt_format;
 pub mod ref2va;
 pub mod runner;
 pub mod upscale;
-pub mod video_io;
 pub mod video_vae;
 
 pub use image_h3::{MinimaxH3ImageConfig, register_global_llm_prompt_loaders};
