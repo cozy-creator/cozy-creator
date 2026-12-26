@@ -661,8 +661,8 @@ mod tests {
     #[test]
     fn a_picture_is_made_whole_from_6_gib_on_however_large_its_keys_and_values_are() {
         const MIB: u64 = 1 << 20;
-        // What plans get of limits of 4, 6, 8 and 12 GiB.
-        let rooms = [3680, 5728, 7680, 11776].map(|mib| mib * MIB);
+        // What plans get of limits of 4, 6, 8 and 12 GiB: 775 MiB less (measured at 6).
+        let rooms = [4, 6, 8, 12].map(|gib| (gib * 1024 - 775) * MIB);
         for (references, megapixels) in [(1, 1), (2, 1), (1, 4), (5, 1), (8, 1)] {
             let (pass, step, kv) = graphs(WeightEncoding::Int8, megapixels, references);
             let graphs = held_once(pass, step).map(OpGraph::with_room_beside);
