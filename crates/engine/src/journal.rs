@@ -596,8 +596,20 @@ pub(crate) struct Waits {
     pub models: Vec<String>,
     pub left: u64,
     pub installs: Vec<(String, String)>,
-    /// It's paused between two steps while others have its GPUs (cl-1707).
-    pub paused: bool,
+    pub paused: Paused,
+}
+
+/// Others have its GPUs between two steps (cl-1707): the run's own, or those of all that was called for it and isn't over (cl-1729).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Paused {
+    pub itself: bool,
+    pub its_calls: bool,
+}
+
+impl Paused {
+    pub(crate) fn any(self) -> bool {
+        self.itself || self.its_calls
+    }
 }
 
 impl Waits {
@@ -608,8 +620,8 @@ impl Waits {
 
     /// `downloads`, `installs` and a pause as one, each as its own observer says it (`Engine::observe_waits`, `observe_install`,
     /// `observe_pause`); none once it waits on none.
-    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>, paused: bool) -> Option<Waits> {
-        match (downloads, installs.is_empty() && !paused) {
+    pub(crate) fn of(downloads: Option<Waits>, installs: Vec<(String, String)>, paused: Paused) -> Option<Waits> {
+        match (downloads, installs.is_empty() && !paused.any()) {
             (None, true) => None,
             (downloads, _) => Some(Waits { installs, paused, ..downloads.unwrap_or_default() }),
         }
@@ -617,7 +629,7 @@ impl Waits {
 
     /// Its downloads alone, as their observer said them; none: it waits on none.
     pub(crate) fn downloads(&self) -> Option<Waits> {
-        (!self.on.is_empty()).then(|| Waits { installs: vec![], paused: false, ..self.clone() })
+        (!self.on.is_empty()).then(|| Waits { installs: vec![], paused: Paused::default(), ..self.clone() })
     }
 
     /// The progress detail they show over the run's own `detail`: its enclosing scope (what the stage is part of) and that it waits
@@ -629,7 +641,7 @@ impl Waits {
             Some((scope, _)) => format!("{scope} / {label}"),
             None => label,
         };
-        if self.paused && self.installs.is_empty() && self.on.is_empty() {
+        if self.paused.any() && self.installs.is_empty() && self.on.is_empty() {
             own["stage"] = scoped(&own, "paused".to_owned()).into();
             own["step_ms"] = 0.0.into();
             own["step_steady_ms"] = 0.0.into();
