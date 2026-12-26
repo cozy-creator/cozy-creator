@@ -1155,7 +1155,7 @@ pub(crate) fn stalled_words(stalled: &Stalled) -> String {
     let mut text = format!("NO PROGRESS for {} on {}", output::span(minutes * 60), stalled.machine);
     if let Some(hourly) = stalled.usd_micros_per_hour {
         let so_far = hourly * minutes / 60;
-        let _ = write!(text, ", {} so far at {}/h", crate::machine::usd(so_far), crate::machine::usd(hourly));
+        let _ = write!(text, ", {} so far at {}/h", crate::machine::usd(so_far), api::calcifer::usd_an_hour(hourly));
     }
     text
 }

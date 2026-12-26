@@ -431,7 +431,7 @@ A machine is this computer's (`local`, started when used), a rental, or another 
     (the Hub's `409 rental.price_rose`).
     - A Hub that does not answer is asked again under the same key, across restarts, so one order buys one
       pod at most. Until it answers, the order is a `booting` machine in the list, under the name it was asked
-      with and with no `rental_id`. Another rent of the same thing joins it (`503 rental_order_pending`).
+      with and with no `rental_id`. Another rent of the same thing joins it (`503 rental_order_pending`), unless it was agreed at a higher price: then the same refusal names both prices and nothing is ordered.
   - `{"kind": "add", name, address, fingerprint}` answers `Machine`.
 - `DELETE /v1/machines/{name}[?force=true]`: `Ended {machine, changed, abandoned}`, `202` while `ending`. `local` is
   refused `machine_local`.

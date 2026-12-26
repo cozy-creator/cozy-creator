@@ -3,7 +3,7 @@ import { useConnection } from "../../app/Connection"
 import type { Machine, MachineList } from "../../api/calcifer"
 import { say } from "../../ui/notes"
 import { Confirm, Failure, useAsk } from "../common"
-import { usd } from "../format"
+import { usdAnHour } from "../format"
 import { called, stableName } from "./words"
 
 /** Puts what an ask answered into the list at once; the stream says the same a moment later. */
@@ -19,7 +19,7 @@ export function End({ machine }: { machine: Machine }) {
   const keep = useKeepInList()
   const ask = useAsk()
   const id = stableName(machine)
-  const hourly = machine.rental && usd(machine.rental.usd_micros_per_hour)
+  const hourly = machine.rental && usdAnHour(machine.rental.usd_micros_per_hour)
   // A rental its Hub hasn't named a host for is said as what it rents, which a question can't name.
   const it = machine.placeholder ? "this rental" : machine.name
 
