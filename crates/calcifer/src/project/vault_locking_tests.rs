@@ -2542,6 +2542,26 @@ async fn a_project_is_readable_only_outside_its_folder() {
     }
 }
 
+/// A lock that waits says who has a file of the project open, also where a link leads to Cozy's runtime folder: `/proc` names a file without
+/// the link.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_has_a_file_open_is_known_behind_a_link() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (base, link) = (temp.path().join("base"), temp.path().join("link"));
+    fs::create_dir(&base).unwrap();
+    std::os::unix::fs::symlink(&base, &link).unwrap();
+    let api = make_api(&link);
+    let vault = open_test_vault(&api, temp.path(), "film", "one");
+    let view = view_path(&project_runtime(&api, &vault.root).unwrap()).unwrap();
+    fs::create_dir(&view).unwrap();
+    assert!(!own_files(&view));
+    let _open = fs::File::create(view.join("clip.mp4")).unwrap();
+    assert!(own_files(&view));
+    assert!(using(&view).contains(&format!("({})", std::process::id())), "{}", using(&view));
+}
+
 /// Once a project's view is closed, or its Calcifer has gone, a path in it is a locked project's to all that asks by a path, whatever
 /// is there. Which project's can't be told.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
