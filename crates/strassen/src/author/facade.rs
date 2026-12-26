@@ -6188,6 +6188,8 @@ pub struct SessionRequestHost<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
     #[cfg(test)]
+    saved_in_ram: bool,
+    #[cfg(test)]
     card_bytes: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
@@ -6272,6 +6274,8 @@ impl<'a> SessionRequestHost<'a> {
             speculative_vram_headroom_override: None,
             #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(test)]
+            saved_in_ram: false,
             #[cfg(test)]
             card_bytes: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6749,6 +6753,13 @@ impl<'a> SessionRequestHost<'a> {
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
+        self
+    }
+
+    /// What saved chats keep, and a running one still shares, has left the card.
+    #[cfg(test)]
+    pub(crate) fn with_saved_in_ram(mut self, left: bool) -> Self {
+        self.saved_in_ram = left;
         self
     }
 
@@ -7605,6 +7616,10 @@ impl RequestHost for SessionRequestHost<'_> {
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
         #[cfg(any(test, feature = "test-hooks"))]
         if self.simulate_kv_host_spilled {
+            return true;
+        }
+        #[cfg(test)]
+        if self.saved_in_ram && self.handles.get(&handle_id).is_some_and(|dev| self.session.backend().tensor_store().is_saved(dev.id())) {
             return true;
         }
         self.session.target().is_cuda && !self.is_handle_cuda_resident(handle_id)

@@ -127,6 +127,14 @@ impl AuthorError {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
     }
 
+    /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
+    pub(crate) fn outgrew_memory(&self) -> bool {
+        match self.out_of_memory() {
+            Some(full) => !full.short.others,
+            None => matches!(self, Self::Plan(PlanError::SearchExhausted { .. })),
+        }
+    }
+
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition
     /// (preserving typed OOM recovery for tiled VAE decode retries inside pure `#[entrypoint]`s).
     pub fn is_oom(&self) -> bool {
