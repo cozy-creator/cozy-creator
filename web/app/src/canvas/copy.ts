@@ -3,6 +3,7 @@ import type { Asset } from "../api/calcifer"
 import type { CanvasStore, CarriedFile } from "./CanvasStore"
 import { fieldsOf } from "./controls"
 import type { Box } from "./graph"
+import { onlyHere } from "./pageFiles"
 import { isDraftMode, shownOf, valuesOf } from "./shown"
 import { lineOf } from "./text"
 
@@ -26,7 +27,7 @@ export function copyOf(store: CanvasStore, name: string, whole = false): CopiedB
   const at = store.poseOf(name)
   if (!view || !asset || !at) return null
   const shown = shownOf(view)
-  if (!whole && shown && !shown.absent && view.ui.here && !isDraftMode(view)) {
+  if (!whole && shown && !shown.absent && !onlyHere(shown.sha256) && view.ui.here && !isDraftMode(view)) {
     const held = store.valueOf(name, "description")
     const description = typeof held === "string" ? held : undefined
     const isChar = Boolean(asset.fields?.character)

@@ -22,7 +22,6 @@ export interface AttachableNode {
   name: string
   kind?: string
   tool?: string | null
-  placing?: boolean
   attachedTo?: string | null
   collapsed?: boolean
 }
@@ -63,13 +62,13 @@ export function isPlainTextNode(node: Pick<AttachableNode, "kind" | "tool"> | un
 }
 
 /** True for any placed Text node eligible to attach to a host node's right side (not if it already hosts attached notes). */
-export function canAttachNode(node: (Pick<AttachableNode, "kind" | "placing"> & { hasChildren?: boolean }) | undefined): boolean {
-  return Boolean(node && node.kind === "text" && !node.placing && !node.hasChildren)
+export function canAttachNode(node: (Pick<AttachableNode, "kind"> & { hasChildren?: boolean }) | undefined): boolean {
+  return Boolean(node && node.kind === "text" && !node.hasChildren)
 }
 
-/** True when `host` can host `noteName` (not self, not placing, and not itself attached to another host). */
-export function canHostNode(hostName: string, noteName: string, host: Pick<AttachableNode, "placing" | "attachedTo"> | undefined): boolean {
-  return Boolean(host && !host.placing && nameKey(hostName) !== nameKey(noteName) && !host.attachedTo)
+/** True when `host` can host `noteName` (not self, and not itself attached to another host). */
+export function canHostNode(hostName: string, noteName: string, host: Pick<AttachableNode, "attachedTo"> | undefined): boolean {
+  return Boolean(host && nameKey(hostName) !== nameKey(noteName) && !host.attachedTo)
 }
 
 /**

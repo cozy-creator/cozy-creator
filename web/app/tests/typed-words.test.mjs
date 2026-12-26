@@ -94,6 +94,7 @@ const page = (calcifer) => {
   hear()
   const go = () => {
     if (going || !queue.length) return
+    held = undefined
     const action = queue.shift()
     going = { action, said: action.send(undefined, { action: "k" }) }
     going.said.catch(() => {})
@@ -101,6 +102,7 @@ const page = (calcifer) => {
   const take = () => {
     if (!going || going.taken) return
     going.taken = true
+    if (!held) return // nothing of it had changed, so nothing was sent
     try { held.yes(calcifer.patch(held.body, own)) } catch (error) { if (!(error instanceof ApiError)) throw error; held.no(error) }
   }
   const answer = async () => {
