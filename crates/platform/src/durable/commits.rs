@@ -12,6 +12,10 @@ use std::{
     },
 };
 
+/// Told of each flush before anyone who waits for it: the log, and how much of it is sure now (`Durable::watch`).
+#[cfg(feature = "flush-watch")]
+static WATCH: Mutex<Option<fn(&std::path::Path, u64)>> = Mutex::new(None);
+
 pub struct Durable {
     /// Whether commits are flushed here; false means SQLite syncs each commit itself, or nothing need outlive the disk's machine.
     wal_enabled: AtomicBool,
@@ -169,6 +173,10 @@ impl Durable {
             Err(e) => return Err(e),
         }
         self.syncs.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "flush-watch")]
+        if let Some(watch) = *WATCH.lock().unwrap_or_else(|e| e.into_inner()) {
+            watch(&self.wal, self.flushed_bytes());
+        }
         state.0 = covers;
         Ok(())
     }
@@ -185,6 +193,12 @@ impl Durable {
             return log.sure();
         }
         self.flushed_bytes.load(Ordering::Acquire)
+    }
+
+    /// Tells `told` of every flush in this process from now on, for the test that cuts the power at each.
+    #[cfg(feature = "flush-watch")]
+    pub fn watch(told: fn(&std::path::Path, u64)) {
+        *WATCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(told);
     }
 
     /// Holds off every flush, as a stalled disk does.

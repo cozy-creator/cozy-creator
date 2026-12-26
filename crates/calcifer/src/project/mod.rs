@@ -68,6 +68,8 @@ mod chat_line_tests;
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
+#[cfg(all(test, unix))]
+mod power_loss_tests;
 mod nodes;
 mod remote;
 mod render_plan;

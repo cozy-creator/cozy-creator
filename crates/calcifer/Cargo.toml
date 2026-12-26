@@ -58,6 +58,7 @@ zip.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "net", "system"] }
 
 [dev-dependencies]
+platform = { workspace = true, features = ["flush-watch"] }
 wat = "1.264.0"
 
 [lints]
