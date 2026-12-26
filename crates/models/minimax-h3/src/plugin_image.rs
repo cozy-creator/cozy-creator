@@ -373,7 +373,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             padded = Some(std::mem::replace(&mut ref_decoded[0], (cw, ch, crop)));
         }
         let paste_allowed = interior_preserve
-            && arm < 5
+            && !matches!(arm, 5 | 6)
             && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
                 (Some(frame), Some((w, h)), Some((tw, th))) => {
                     outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
@@ -404,7 +404,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         let can_latent_blend = interior_preserve
             && H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && outpaint_overlap_tok_rect.is_some()
-            && arm < 5
+            && !matches!(arm, 5 | 6)
             && (padded.is_some()
                 || ref_vae_resized.first().is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height));
         let raw_edit_source = build_edit_preserve_source(

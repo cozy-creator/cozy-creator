@@ -578,7 +578,7 @@ async fn run_klein_entrypoint<'r>(
         };
 
         let (sampler, latent_blend) = if interior_preserve
-            && arm < 5
+            && !matches!(arm, 5 | 6)
             && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && let Some(rect) = prep_refs.overlap_tok_rect
             && let Some((ref ref0_t, rr, rc)) = primary_ref_latent
