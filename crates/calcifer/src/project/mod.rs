@@ -1038,8 +1038,26 @@ impl Holding {
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
-        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, enhanced: None };
-        let mut bound = binder::bind(&call)?;
+        let mut gone = BTreeSet::new();
+        let mut bound = loop {
+            let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &gone, pickup: None, inline: &own, enhanced: None };
+            let mut bound = binder::bind(&call)?;
+            // What a machine kept of a take, and can't hand over any more: the run does without it, as Render does.
+            let mut left = vec![];
+            for (_, _, sha256) in tools::files_in(&Value::Object(bound.payload.clone()), &folder, &lock, &HashMap::new()) {
+                let Some(file) = lock.files.get(&sha256).filter(|file| file.stays() && file.media().is_none() && !gone.contains(&sha256)) else { continue };
+                if !folder.file_exists(&file.path) && self.calcifer.bring(&sha256, &file.machine).await.is_err() {
+                    left.push((sha256, file.machine.clone()));
+                }
+            }
+            if left.is_empty() {
+                bound.warnings.extend(gone.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file: &folder::File| {
+                    format!("{target}: {} no longer has what this take left there, so it works from the video.", file.machine)
+                }));
+                break bound;
+            }
+            gone.extend(left.into_iter().map(|(sha256, _)| sha256));
+        };
         // The run's own files go as a cut clip does: by their digest, from where they are here.
         let mut cut: HashMap<String, PathBuf> = inline.iter().map(|(named, path)| (named.file.clone(), path.clone())).collect();
         cut.extend(given.iter().map(|file| (file.digest.to_string(), file.path.clone())));
