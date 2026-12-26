@@ -92,19 +92,9 @@ impl H3CondOptConfig {
 
     /// Derive the default conditioning optimization policy for an [`InferenceProfile`] (`cr-623`):
     /// - `Exact`: disabled (exact unpruned/uncached baseline control)
-    /// - `Quality` (`quality=full`, Dense attention — NO Sol): conservative RGB-guided `8×8` tile
-    ///   PCRG (`anchor_every_frames = 6`, `rgb_delta_threshold = 0.035`,
-    ///   `rgb_spatial_detail_sensitivity = 1.5`, `rgb_spatial_flat_floor = 0.04`,
-    ///   `rgb_detail_weight_cap = 2.5`, `tile_score_quantile = 0.85`, `min_keep_ratio = 0.35`,
-    ///   `max_keep_ratio = 1.0`, `preserve_first_frame = true`, `preserve_last_frame = true`,
-    ///   `tile_size = 8`) + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`
-    /// - `Fast` (`quality=standard`, `Int8Mma + Sol 4+4`): quality-first RGB-guided `8×8` tile PCRG
-    ///   (`anchor_every_frames = 8`, `rgb_delta_threshold = 0.045`,
-    ///   `rgb_spatial_detail_sensitivity = 1.5`, `rgb_spatial_flat_floor = 0.04`,
-    ///   `rgb_detail_weight_cap = 2.5`, `tile_score_quantile = 0.80`, `min_keep_ratio = 0.25`,
-    ///   `max_keep_ratio = 1.0`, `preserve_first_frame = true`, `preserve_last_frame = true`,
-    ///   `tile_size = 8`) + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`
-    /// - `Aggressive` (`quality=fast`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
+    /// - `Quality` (`full`) and `Fast` (`standard`): the whole clip, + FP8 `KvCache` with 1 mid-loop refresh at `sol_dense_steps`.
+    ///   A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so leaving tiles out changes people.
+    /// - `Aggressive` (`draft`, explicit max-speed opt-in): RGB-guided `8×8` tile PCRG
     ///   (`anchor_every_frames = 8`, `rgb_delta_threshold = 0.060`,
     ///   `rgb_spatial_detail_sensitivity = 1.2`, `rgb_spatial_flat_floor = 0.05`,
     ///   `rgb_detail_weight_cap = 2.0`, `tile_score_quantile = 0.75`, `min_keep_ratio = 0.20`,
@@ -114,29 +104,6 @@ impl H3CondOptConfig {
         let refresh = (sol_dense_steps > 0).then_some(sol_dense_steps);
         match profile {
             InferenceProfile::Exact => Self::disabled(),
-            InferenceProfile::Quality => Self {
-                pcrg: Some(PcrgPruneConfig {
-                    anchor_every_frames: 6,
-                    l2_rel_threshold: 0.05,
-                    min_keep_ratio: 0.35,
-                    max_keep_ratio: 1.0,
-                    preserve_first_frame: true,
-                    preserve_last_frame: true,
-                    spatial_detail_sensitivity: 4.0,
-                    spatial_flat_floor: 0.06,
-                    auto_noise_floor_multiplier: 1.35,
-                    max_auto_threshold: 0.42,
-                    tile_size: 8,
-                    rgb_delta_threshold: 0.035,
-                    rgb_spatial_detail_sensitivity: 1.5,
-                    rgb_spatial_flat_floor: 0.04,
-                    rgb_detail_weight_cap: 2.5,
-                    tile_score_quantile: 0.85,
-                    require_rgb_guide: false,
-                }),
-                kv_refresh_step: refresh,
-                ..Self::default()
-            },
             InferenceProfile::Aggressive => Self {
                 pcrg: Some(PcrgPruneConfig {
                     anchor_every_frames: 8,
@@ -160,33 +127,7 @@ impl H3CondOptConfig {
                 kv_refresh_step: None,
                 ..Self::default()
             },
-            // `InferenceProfile::Fast` (`quality=standard`, Int8Mma + Sol 4+4) and any future
-            // non-exhaustive profiles: quality-first RGB-guided `8×8` tile PCRG (strictly gated on
-            // `require_rgb_guide = true` so missing RGB guides never fall back to noisy latent
-            // pruning under Sol) + FP8 KvCache with 1 mid-loop refresh at `sol_dense_steps`.
-            _ => Self {
-                pcrg: Some(PcrgPruneConfig {
-                    anchor_every_frames: 8,
-                    l2_rel_threshold: 0.06,
-                    min_keep_ratio: 0.25,
-                    max_keep_ratio: 1.0,
-                    preserve_first_frame: true,
-                    preserve_last_frame: true,
-                    spatial_detail_sensitivity: 3.0,
-                    spatial_flat_floor: 0.08,
-                    auto_noise_floor_multiplier: 1.85,
-                    max_auto_threshold: 0.58,
-                    tile_size: 8,
-                    rgb_delta_threshold: 0.045,
-                    rgb_spatial_detail_sensitivity: 1.5,
-                    rgb_spatial_flat_floor: 0.04,
-                    rgb_detail_weight_cap: 2.5,
-                    tile_score_quantile: 0.80,
-                    require_rgb_guide: true,
-                }),
-                kv_refresh_step: refresh,
-                ..Self::default()
-            },
+            _ => Self { kv_refresh_step: refresh, ..Self::default() },
         }
     }
 }
@@ -2610,7 +2551,7 @@ mod tests {
     }
 
     #[test]
-    fn cond_opt_for_profile_enforces_cr623_adaptive_pcrg_and_kv_refresh_invariants() {
+    fn only_draft_leaves_out_tiles_of_a_clip() {
         let exact = H3CondOptConfig::for_profile(InferenceProfile::Exact, 4);
         assert_eq!(exact, H3CondOptConfig::disabled());
         assert!(exact.pcrg.is_none());
@@ -2618,36 +2559,12 @@ mod tests {
         assert_eq!(exact.kv_refresh_step, None);
 
         let quality = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4);
-        let q_pcrg = quality.pcrg.as_ref().expect("Quality must enable RGB-guided PCRG");
-        assert_eq!(q_pcrg.anchor_every_frames, 6);
-        assert!((q_pcrg.rgb_delta_threshold - 0.035).abs() < 1e-6);
-        assert!((q_pcrg.rgb_spatial_detail_sensitivity - 1.5).abs() < 1e-6);
-        assert!((q_pcrg.rgb_spatial_flat_floor - 0.04).abs() < 1e-6);
-        assert!((q_pcrg.rgb_detail_weight_cap - 2.5).abs() < 1e-6);
-        assert!((q_pcrg.tile_score_quantile - 0.85).abs() < 1e-6);
-        assert!((q_pcrg.min_keep_ratio - 0.35).abs() < 1e-6);
-        assert_eq!(q_pcrg.max_keep_ratio, 1.0);
-        assert!(q_pcrg.preserve_first_frame && q_pcrg.preserve_last_frame);
-        assert_eq!(q_pcrg.tile_size, 8);
-        assert!(!q_pcrg.require_rgb_guide);
+        assert!(quality.pcrg.is_none(), "`full` leaves out nothing of a clip");
         assert!(quality.kv_cache_enabled);
         assert_eq!(quality.kv_refresh_step, Some(4));
 
-        // Fast (`quality=standard`, Int8Mma + Sol 4+4): quality-first RGB-guided `8×8` tile PCRG +
-        // FP8 KvCache with 1 mid-loop refresh at `sol_dense_steps`.
         let fast = H3CondOptConfig::for_profile(InferenceProfile::Fast, 4);
-        let f_pcrg = fast.pcrg.as_ref().expect("Fast must enable RGB-guided 8x8 tile PCRG");
-        assert_eq!(f_pcrg.anchor_every_frames, 8);
-        assert!((f_pcrg.rgb_delta_threshold - 0.045).abs() < 1e-6);
-        assert!((f_pcrg.rgb_spatial_detail_sensitivity - 1.5).abs() < 1e-6);
-        assert!((f_pcrg.rgb_spatial_flat_floor - 0.04).abs() < 1e-6);
-        assert!((f_pcrg.rgb_detail_weight_cap - 2.5).abs() < 1e-6);
-        assert!((f_pcrg.tile_score_quantile - 0.80).abs() < 1e-6);
-        assert!((f_pcrg.min_keep_ratio - 0.25).abs() < 1e-6);
-        assert_eq!(f_pcrg.max_keep_ratio, 1.0);
-        assert!(f_pcrg.preserve_first_frame && f_pcrg.preserve_last_frame);
-        assert_eq!(f_pcrg.tile_size, 8);
-        assert!(f_pcrg.require_rgb_guide, "Fast must never fall back to noisy latent PCRG");
+        assert!(fast.pcrg.is_none(), "`standard` leaves out nothing of a clip");
         assert!(fast.kv_cache_enabled);
         assert_eq!(fast.kv_policy, KvResidencyPolicy::Auto);
         assert_eq!(fast.kv_min_vram_bytes, H3_DEFAULT_KV_MIN_VRAM_BYTES);
@@ -2821,9 +2738,7 @@ mod tests {
         let v_ch = cfg.in_channels as usize;
         let v_dim = cfg.video_patch_dim() as usize;
         let a_dim = cfg.audio_in_channels as usize;
-        let fast_pcrg = H3CondOptConfig::for_profile(InferenceProfile::Fast, 4)
-            .pcrg
-            .expect("Fast profile has RGB-guided PCRG");
+        let rgb_only = PcrgPruneConfig { require_rgb_guide: true, ..PcrgPruneConfig::adaptive() };
 
         // 16 latent frames on `16×32` latent grid (= `8×16` patches = two `8×8` tiles).
         // Inject heavy 3D-VAE jitter into latents so latent-space PCRG would keep ~100%, while
@@ -2900,7 +2815,7 @@ mod tests {
                 &[None],
                 anchor_rows,
                 guide_rows,
-                &fast_pcrg,
+                &rgb_only,
             )
             .unwrap();
         assert!(sum_g.rgb_guided);
@@ -2941,7 +2856,7 @@ mod tests {
                     &[None],
                     0,
                     0,
-                    &fast_pcrg,
+                    &rgb_only,
                 )
                 .is_err()
         );
@@ -2955,12 +2870,12 @@ mod tests {
                 &[None, Some(&rgb_guide)],
                 0,
                 0,
-                &fast_pcrg,
+                &rgb_only,
             )
             .unwrap();
         assert_eq!(sum_v, sum_g);
 
-        // --- Arm C: `Fast` (`require_rgb_guide = true`) skips pruning & reordering when RGB guide is absent ---
+        // --- Arm C: `require_rgb_guide = true` skips pruning & reordering when RGB guide is absent ---
         let mut unguided_plan =
             Ref2VaPackedPlan::build(&text_tags, &vid_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
         let static_clip = vec![1.0_f32; v_ch * frames * lh * lw];
@@ -2980,10 +2895,10 @@ mod tests {
         unguided_plan.unprotect_reference_videos(&vid_refs, 0).unwrap();
         let snapshot = unguided_plan.clone();
         let sum_noop = unguided_plan
-            .apply_pcrg_pruning(None, &vid_refs, &vis_static, 0, 0, &fast_pcrg)
+            .apply_pcrg_pruning(None, &vid_refs, &vis_static, 0, 0, &rgb_only)
             .unwrap();
         assert_eq!(sum_noop, H3PcrgSummary::default());
-        assert_eq!(unguided_plan, snapshot, "Fast require_rgb_guide=true must leave plan completely untouched without RGB guide");
+        assert_eq!(unguided_plan, snapshot, "require_rgb_guide=true must leave plan completely untouched without RGB guide");
 
         // --- Arm D: Mixed RGB + latent videos never falsely claim `rgb_guided == true` or blend incompatible units ---
         let mixed_refs = vec![
@@ -3006,9 +2921,6 @@ mod tests {
         pack_ref2va_noised_latents(&mut mixed_plan, &mut rng_m, &vis_mixed, &[], None, &[], v_ch)
             .unwrap();
         mixed_plan.unprotect_reference_videos(&mixed_refs, 0).unwrap();
-        let quality_pcrg = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4)
-            .pcrg
-            .expect("Quality has PCRG");
         let sum_mixed = mixed_plan
             .apply_pcrg_pruning_with_rgb_guides(
                 None,
@@ -3018,7 +2930,7 @@ mod tests {
                 &[Some(&rgb_guide), None],
                 0,
                 0,
-                &quality_pcrg,
+                &PcrgPruneConfig::adaptive(),
             )
             .unwrap();
         assert_eq!(sum_mixed.videos_pruned, 2);
