@@ -1,5 +1,5 @@
 import type { ReactNode } from "react"
-import type { Moved, Report as Measurements } from "../../api/calcifer"
+import type { Report as Measurements } from "../../api/calcifer"
 import { bytes, ms } from "../format"
 
 function Table({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
@@ -27,8 +27,6 @@ function Table({ head, rows }: { head: string[]; rows: ReactNode[][] }) {
     </div>
   )
 }
-
-const moved = (m?: Moved) => (m?.bytes ? `${bytes(m.bytes)}${m.gbps ? ` at ${m.gbps.toFixed(1)} GB/s` : ""}` : "")
 
 /** Where its time went, the models it ran, its kernels and each GPU's memory: worked out by Calcifer, only formatted here. */
 export function Report({ report }: { report: Measurements }) {
@@ -72,17 +70,7 @@ export function Report({ report }: { report: Measurements }) {
               kernel.detail,
             ])}
           />
-          <Table
-            head={["GPU", "Kept", "Leased", "Store", "Stall", "Peak"]}
-            rows={(measured.memory ?? []).map((memory) => [
-              `GPU ${memory.gpu}`,
-              moved(memory.kept),
-              moved(memory.leased),
-              moved(memory.store),
-              memory.stall_ms ? ms(memory.stall_ms) : "",
-              memory.peak ? bytes(memory.peak) : "",
-            ])}
-          />
+          <Table head={["GPU", "Most memory in use"]} rows={(measured.memory ?? []).map((memory) => [`GPU ${memory.gpu}`, bytes(memory.peak)])} />
         </div>
       ))}
     </>

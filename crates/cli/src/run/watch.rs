@@ -119,15 +119,7 @@ fn write_snapshot_body(
     grid(&["COMPONENT", "ATTENTION", "GEMM"], measured, component_rows).write(ctx, "components", out)?;
     let gpus = grid(&["GPU", "ARCH", "KERNEL", "STATE", "COMPILE", "DETAIL"], measured, gpu_rows);
     gpus.write(ctx, "attention kernels", out)?;
-    let memory = grid(
-        &["GPU", "SCOPE", "KEPT", "LEASED", "STORE", "DERIVED", "STALL", "PEAK", "COMPUTE", "EVICTED", "LEFTOVER"],
-        measured,
-        memory_rows,
-    );
-    memory.write(ctx, "memory", out)?;
-    let steps = grid(&["GPU", "STEP", "CAPACITY", "HIT", "KEPT", "STORE", "DERIVED", "PREFETCHED", "EVICTED"], measured, step_rows);
-    steps.write(ctx, "memory by step", out)?;
-    grid(&["GPU", "STEP", "FOR", "NEED", "FREED", "WAITED"], measured, make_room_rows).write(ctx, "make room", out)?;
+    grid(&["GPU", "MOST IN USE"], measured, memory_rows).write(ctx, "memory", out)?;
     if !run.calls.is_empty() {
         writeln!(out, "\ncalls")?;
         let mut table =
@@ -311,79 +303,8 @@ fn gpu_rows(measured: &Measured) -> Vec<Vec<String>> {
     measured.kernels.iter().map(row).collect()
 }
 
-/// Each GPU's whole request: the bytes moved by source at their rate against the measured
-/// ceiling, the stall, the most it held, the compute bytes, what make_room took and what it still
-/// held at the end.
 fn memory_rows(measured: &Measured) -> Vec<Vec<String>> {
-    let bytes = |n: Option<u64>| n.map_or_else(|| "-".into(), output::bytes);
-    let row = |m: &report::Memory| {
-        vec![
-            m.gpu.to_string(),
-            m.scope.clone(),
-            moved(&m.kept),
-            moved(&m.leased),
-            moved(&m.store),
-            moved(&m.derived),
-            duration(m.stall_ms),
-            bytes(m.peak),
-            bytes(m.compute),
-            taken(&m.evicted),
-            bytes(m.leftover),
-        ]
-    };
-    measured.memory.iter().map(row).collect()
-}
-
-/// Bytes and, when they took time, their rate and its share of the ceiling: `3.2 GiB @ 11.4 GB/s (48%)`.
-fn moved(moved: &report::Moved) -> String {
-    if moved.bytes == 0 {
-        return "-".into();
-    }
-    let mut text = output::bytes(moved.bytes);
-    if let Some(gbps) = moved.gbps {
-        text.push_str(&format!(" @ {gbps:.1} GB/s"));
-        if let Some(share) = moved.ceiling_share {
-            text.push_str(&format!(" ({:.0}%)", 100.0 * share));
-        }
-    }
-    text
-}
-
-/// What make_room took, by class: `F 1.2 GiB, S 300 MiB`.
-fn taken(taken: &[report::Taken]) -> String {
-    let said: Vec<String> = taken.iter().map(|t| format!("{} {}", t.class, output::bytes(t.bytes))).collect();
-    or_dash(&said.join(", "))
-}
-
-/// Each GPU's steps: the free bytes at its start, the bytes its binds found mapped (hit), adopted
-/// (kept), read (store) and refilled from a derived entry, how many were prefetched, and what
-/// make_room took in it.
-fn step_rows(measured: &Measured) -> Vec<Vec<String>> {
-    let bytes = |n: u64| if n == 0 { "-".to_string() } else { output::bytes(n) };
-    let row = |s: &report::Step| {
-        vec![
-            s.gpu.to_string(),
-            s.step.to_string(),
-            s.capacity.map_or("-".into(), output::bytes),
-            bytes(s.hit),
-            bytes(s.kept),
-            bytes(s.store),
-            bytes(s.derived),
-            bytes(s.prefetched),
-            s.evicted.as_deref().map_or("-".into(), taken),
-        ]
-    };
-    measured.steps.iter().map(row).collect()
-}
-
-/// Each make_room that had to take bytes: its step, what asked, the bytes asked and taken, and the
-/// release events it waited on.
-fn make_room_rows(measured: &Measured) -> Vec<Vec<String>> {
-    let row = |m: &report::MakeRoom| {
-        let (need, freed) = (output::bytes(m.need), output::bytes(m.freed));
-        vec![m.gpu.to_string(), m.step.to_string(), m.trigger.clone(), need, freed, m.waited.to_string()]
-    };
-    measured.make_room.iter().map(row).collect()
+    measured.memory.iter().map(|m| vec![m.gpu.to_string(), output::bytes(m.peak)]).collect()
 }
 
 fn or_dash(text: &str) -> String {

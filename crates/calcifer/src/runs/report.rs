@@ -1,6 +1,6 @@
 //! What a run's machine measured (`Outcome.measurements`, `Call.measurements`), worked out into
-//! `api::calcifer::report::Report` for `GET /v1/runs/{id}?detail=full`: where each executor's time went,
-//! the bytes each GPU moved and at what rate against its ceiling, and what make_room took.
+//! `api::calcifer::report::Report` for `GET /v1/runs/{id}?detail=full`: where each executor's time went, its models and kernels, and the
+//! most memory each GPU had in use.
 use std::collections::BTreeMap;
 
 use api::{
@@ -36,8 +36,6 @@ pub(crate) fn of(run: &Run) -> Option<Report> {
             components: components(m),
             kernels: kernels(m),
             memory: memory(m),
-            steps: steps(m),
-            make_room: make_room(m),
         })
         .collect();
     Some(Report { attention_pins: pins, measured })
@@ -67,14 +65,10 @@ fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::Deserialize
     Ok(T::deserialize(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
-/// Its executor's memory (Engine's `call_memory`): the driver's high-water marks, and `stats`, per GPU the runtime's record beside its fill
-/// ceilings. Only runs of the older runtimes have `stats`.
-/// This CLI projection reads the fields it displays, without loading an allocator.
+/// Its executor's memory (Engine's `call_memory`).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Memory {
-    #[serde(deserialize_with = "lenient")]
-    stats: Gpus,
     #[serde(deserialize_with = "each")]
     driver: Vec<DriverMemory>,
 }
@@ -87,77 +81,11 @@ struct DriverMemory {
     peak_bytes: Option<u64>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Gpus {
-    /// One row per GPU; a row of a shape Calcifer does not read is left out alone.
-    #[serde(deserialize_with = "each")]
-    varena: Vec<GpuMemory>,
-}
-
 /// Each row of a list that reads, the others left out.
 fn each<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Vec<T>, D::Error> {
     let rows = Vec::<serde_json::Value>::deserialize(d).unwrap_or_default();
     Ok(rows.into_iter().filter_map(|row| T::deserialize(row).ok()).collect())
 }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct GpuMemory {
-    gpu: u32,
-    ceiling: Option<Ceiling>,
-    stats: ResidencyStats,
-}
-
-/// TensorFS's measured fill ceilings on that GPU: host to device and disk, GB/s.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Ceiling {
-    h2d_gbps: Option<f64>,
-    disk_gbps: f64,
-}
-
-/// A display projection of Runtime's memory record. Optional values stay unknown when the
-/// allocator cannot attribute them to one request.
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct ResidencyStats {
-    allocator_scope: String,
-    trace_scope: String,
-    moved: Moved,
-    trace: Vec<Reference>,
-    steps: Vec<MemoryStep>,
-    stall_ns: u64,
-    evicted: [u64; 7],
-    compute: Option<u64>,
-    leftover: Option<u64>,
-    outlived: Option<Vec<Outlived>>,
-    make_room: Vec<MakeRoom>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Fills { bytes: u64, ns: u64 }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Moved { kept: Fills, leased: Fills, store: Fills, derived: Fills }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Reference { step: u32, bytes: u64, origin: String, speculative: bool }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct MemoryStep { capacity: u64, evicted: [u64; 7] }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct Outlived { bytes: u64 }
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct MakeRoom { step: u32, trigger: String, need: u64, freed: u64, waited: u32 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -291,6 +219,7 @@ struct Fields {
 #[serde(default)]
 struct Model {
     slot: String,
+    #[serde(rename = "repository")]
     model: String,
     release: String,
     lane: String,
@@ -342,7 +271,7 @@ fn measured(own: Option<(&serde_json::Value, Span)>, calls: &[Call]) -> Vec<Meas
 
 /// Where the span's time went, in the order it ran: the executor's start and its construction
 /// when they ran inside it (a warm executor's were an earlier call's), each stage with its steps,
-/// and last what no measurement covers.
+/// and last what no measurement covers. None when no stage was measured.
 fn stages(measured: &Measured) -> Vec<report::Stage> {
     let (attribution, execution) = (&measured.m.attribution, &measured.m.execution);
     let inside = |(start, end): (f64, f64)| measured.span.is_none_or(|(from, to)| end > from as f64 && start < to as f64);
@@ -397,7 +326,7 @@ fn stages(measured: &Measured) -> Vec<report::Stage> {
         to - from - covered
     });
     let mut rows: Vec<report::Stage> = rows.into_iter().map(|(_, row)| row).collect();
-    if let Some(ms) = unaccounted.filter(|ms| *ms >= 1.0) {
+    if let Some(ms) = unaccounted.filter(|ms| *ms >= 1.0 && !rows.is_empty()) {
         rows.push(report::Stage { name: "unaccounted".into(), ms, unaccounted: true, ..Default::default() });
     }
     rows
@@ -480,103 +409,29 @@ fn kernels(measured: &Measured) -> Vec<report::Kernel> {
     rows
 }
 
-/// Each GPU's whole request: the bytes moved by source at their rate against the measured
-/// ceiling, the stall, the most it held, the compute bytes, what make_room took and what it still
-/// held at the end.
 fn memory(measured: &Measured) -> Vec<report::Memory> {
-    let row = |g: &GpuMemory| {
-        let s = &g.stats;
-        let h2d = g.ceiling.as_ref().and_then(|c| c.h2d_gbps);
-        let disk = g.ceiling.as_ref().map(|c| c.disk_gbps);
-        report::Memory {
-            gpu: g.gpu,
-            scope: if s.allocator_scope.is_empty() { "request".into() } else { s.allocator_scope.clone() },
-            kept: moved(&s.moved.kept, None),
-            leased: moved(&s.moved.leased, h2d),
-            store: moved(&s.moved.store, disk),
-            derived: moved(&s.moved.derived, disk),
-            stall_ms: s.stall_ns as f64 / 1e6,
-            peak: measured.m.memory.driver.iter().find(|d| d.gpu == g.gpu).and_then(|d| d.peak_bytes),
-            compute: s.compute,
-            evicted: taken(&s.evicted),
-            leftover: s.leftover.map(|n| n.saturating_add(s.outlived.iter().flatten().map(|o| o.bytes).sum::<u64>())),
-        }
-    };
-    measured.m.memory.stats.varena.iter().map(row).collect()
+    let row = |d: &DriverMemory| Some(report::Memory { gpu: d.gpu, peak: d.peak_bytes.filter(|bytes| *bytes > 0)? });
+    measured.m.memory.driver.iter().filter_map(row).collect()
 }
 
-/// Bytes and, when they took time, their rate and its share of the ceiling.
-fn moved(fills: &Fills, ceiling: Option<f64>) -> report::Moved {
-    let gbps = (fills.bytes > 0 && fills.ns > 0).then(|| fills.bytes as f64 / fills.ns as f64);
-    let ceiling_share = gbps.zip(ceiling.filter(|c| *c > 0.0)).map(|(gbps, c)| gbps / c);
-    report::Moved { bytes: fills.bytes, gbps, ceiling_share }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// What make_room took, by class (F, O, S, N, D, W, P).
-fn taken(by_class: &[u64; 7]) -> Vec<report::Taken> {
-    (["F", "O", "S", "N", "D", "W", "P"].iter().zip(by_class))
-        .filter(|(_, bytes)| **bytes > 0)
-        .map(|(class, bytes)| report::Taken { class: (*class).into(), bytes: *bytes })
-        .collect()
-}
-
-/// Each GPU's plan steps and the bytes its binds found by origin.
-fn steps(measured: &Measured) -> Vec<report::Step> {
-    let mut rows = vec![];
-    for g in &measured.m.memory.stats.varena {
-        if g.stats.trace_scope == "fills" {
-            // Fill order is not an execution plan step. Totals remain in the memory table.
-            continue;
-        }
-        let mut by_step: BTreeMap<u32, [u64; 5]> = BTreeMap::new();
-        for r in &g.stats.trace {
-            let cell = by_step.entry(r.step).or_default();
-            let at = match r.origin.as_str() {
-                "hit" => 0,
-                "kept" => 1,
-                "store" => 2,
-                "derived" => 3,
-                _ => continue,
-            };
-            cell[at] += r.bytes;
-            if r.speculative {
-                cell[4] += r.bytes;
-            }
-        }
-        for step in 0..g.stats.steps.len() as u32 {
-            by_step.entry(step).or_default();
-        }
-        for (step, [hit, kept, store, derived, prefetched]) in by_step {
-            let stats = g.stats.steps.get(step as usize);
-            rows.push(report::Step {
-                gpu: g.gpu,
-                step,
-                capacity: stats.map(|s| s.capacity),
-                hit,
-                kept,
-                store,
-                derived,
-                prefetched,
-                evicted: stats.map(|s| taken(&s.evicted)),
-            });
-        }
+    /// cl-1696: as a machine of 0.30.0 measured a picture by MiniMax-H3 on its GPU.
+    #[test]
+    fn a_run_says_its_models_names_and_the_most_memory_in_use() {
+        let from_machine = serde_json::json!({
+            "attribution": null,
+            "execution": {"degree": 1, "gpus": [{"gpu": 0, "arch": "sm_120", "attention": {"requested": "", "kernels": []}}]},
+            "observations": [],
+            "memory": {"peak_allocated_bytes": 22_874_947_584_u64, "driver": [{"gpu": 0, "before_bytes": 297_009_152, "peak_bytes": 22_874_947_584_u64, "busy_ms": 14_600}]},
+            "models": [{"slot": "model", "repository": "minimaxai/minimax-h3-image", "release": "0.1.1", "lane": "int8", "manifest": "sha256:4d2f", "precision": "int8"}],
+        });
+        let measured = measured(Some((&from_machine, Some((1_798_241_704_217, 1_798_241_719_059)))), &[]);
+        let [own] = measured.as_slice() else { panic!("{} measured", measured.len()) };
+        assert_eq!(models(own).iter().map(|m| (m.model.as_str(), m.release.as_str())).collect::<Vec<_>>(), [("minimaxai/minimax-h3-image", "0.1.1")]);
+        assert_eq!(memory(own), [report::Memory { gpu: 0, peak: 22_874_947_584 }]);
+        assert_eq!(stages(own), [], "nothing measured a stage");
     }
-    rows
-}
-
-fn make_room(measured: &Measured) -> Vec<report::MakeRoom> {
-    let mut rows = vec![];
-    for g in &measured.m.memory.stats.varena {
-        for m in &g.stats.make_room {
-            rows.push(report::MakeRoom {
-                gpu: g.gpu,
-                step: m.step,
-                trigger: m.trigger.clone(),
-                need: m.need,
-                freed: m.freed,
-                waited: m.waited,
-            });
-        }
-    }
-    rows
 }
