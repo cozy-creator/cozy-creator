@@ -14,7 +14,7 @@ use std::{
 
 /// Told of each flush before anyone who waits for it: the log, and how much of it is sure now (`Durable::watch`).
 #[cfg(feature = "flush-watch")]
-pub type Watch = fn(&std::path::Path, u64);
+type Watch = fn(&std::path::Path, u64);
 #[cfg(feature = "flush-watch")]
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
