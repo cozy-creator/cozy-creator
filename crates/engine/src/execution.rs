@@ -750,6 +750,13 @@ impl Engine {
         }
         self.backend.give_up_records();
     }
+    /// What is asked for from now on (`later`) is written by who reads the run, until the given end is dropped.
+    #[cfg(test)]
+    pub(crate) fn writes_nothing_itself(&self) -> std::sync::mpsc::Sender<()> {
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        self.threads.add(None, move || { let _ = ended.recv(); });
+        end
+    }
     /// A record of top-level run `run` that is written a moment later: no caller waits for the disk. Not for who has the journal.
     fn later(&self, run: RunKey, private: Option<api::machine::LocalPrivateStorage>, what: What) {
         if self.is_project_retiring(private.as_ref()) {
@@ -2410,6 +2417,7 @@ impl Engine {
             let held = progress.remove(&key);
             if let Some(ProgressSnapshot { waits: Some((arriving, own)), .. }) = held {
                 if bound.state == State::Queued {
+                    let (on, count) = ProgressSnapshot::next(&bound, None);
                     progress.insert(
                         key.clone(),
                         ProgressSnapshot {
@@ -2418,7 +2426,8 @@ impl Engine {
                             waiting: bound.waiting.clone(),
                             place: bound.place,
                             waits: Some((arriving, own)),
-                            revision: bound.revision.saturating_add(1),
+                            on,
+                            count,
                             at_ms: crate::machine::lifecycle::now_ms() as u64,
                         },
                     );
@@ -2444,13 +2453,15 @@ impl Engine {
             let held = progress.remove(&key);
             if let (Ok(bound), Some(ProgressSnapshot { waits: Some((arriving, own)), .. })) = (&record, held) {
                 if bound.state == State::Queued {
+                    let (on, count) = ProgressSnapshot::next(bound, None);
                     progress.insert(key.clone(), ProgressSnapshot {
                         completed_units: bound.completed_units,
                         detail: arriving.over(&own),
                         waiting: bound.waiting.clone(),
                         place: bound.place,
                         waits: Some((arriving, own)),
-                        revision: bound.revision.saturating_add(1),
+                        on,
+                        count,
                         at_ms: crate::machine::lifecycle::now_ms() as u64,
                     });
                 }
@@ -2587,7 +2598,11 @@ impl Engine {
     /// Run `id` can't be taken up now, and stays for its project's next opening, or the next start.
     pub(crate) fn leave(&self, id: &str) {
         let key = self.run_key(id);
-        self.progress.lock().remove(&key);
+        // It says nothing any more, but its next observation is counted after these.
+        if let Some(held) = self.progress.lock().get_mut(&key) {
+            (held.detail, held.waiting, held.place, held.waits) = (String::new(), None, None, None);
+            held.count = held.count.saturating_add(1);
+        }
         self.owned.lock().remove(&key);
         self.notify_activity();
     }
@@ -3498,6 +3513,7 @@ impl Engine {
             return Ok(());
         }
         let Some(mut record) = self.going(id)?.filter(|record| record.state == State::Queued) else { return Ok(()) };
+        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3513,6 +3529,7 @@ impl Engine {
             } else {
                 let reserve = |j: &mut Journal| j.reserve_observations(id, progress.get(&key));
                 record = self.with_journal_coalesced(|j| if at_once { j.at_once(reserve) } else { reserve(j) })?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         let waits = progress.get(&key).and_then(|held| held.waits.clone());
@@ -3524,10 +3541,8 @@ impl Engine {
                 waiting: reason,
                 place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3578,6 +3593,7 @@ impl Engine {
         let mut progress = self.progress.lock();
         let Some(mut record) = self.going(id)? else { return Ok(()) };
         let waits = progress.get(&key).and_then(|snapshot| snapshot.waits.clone());
+        let (mut on, mut count) = ProgressSnapshot::next(&record, progress.get(&key));
         if let Some(snapshot) = progress.get(&key) {
             snapshot.overlay(&mut record);
         }
@@ -3600,6 +3616,7 @@ impl Engine {
                 }
             } else {
                 record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         // Weights still arriving show over it; it shows once they are here.
@@ -3616,10 +3633,8 @@ impl Engine {
                 waiting: None,
                 place: None,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -3857,6 +3872,7 @@ impl Engine {
             return Ok(());
         };
         let held = progress.get(&key);
+        let (mut on, mut count) = ProgressSnapshot::next(&record, held);
         if let Some(snapshot) = held {
             snapshot.overlay(&mut record);
         }
@@ -3875,6 +3891,7 @@ impl Engine {
                 }
             } else {
                 record = self.with_journal_coalesced(|j| j.reserve_observations(id, progress.get(&key)))?;
+                (on, count) = ProgressSnapshot::next(&record, None);
             }
         }
         let (detail, waits) = match waits {
@@ -3889,10 +3906,8 @@ impl Engine {
                 waiting: record.waiting.clone(),
                 place: record.place,
                 waits,
-                revision: record
-                    .revision
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("execution observation cursor exhausted"))?,
+                on,
+                count,
                 at_ms: crate::machine::lifecycle::now_ms() as u64,
             },
         );
@@ -6679,7 +6694,10 @@ pub(crate) mod tests {
             let engine = starts_again(&dir, engine, &storage);
             admitted(&engine, &storage);
             for (id, whole) in [&run, &ended].into_iter().zip(before) {
-                assert_eq!(as_kept(&engine, id), whole, "ordinary: {ordinary}");
+                let (mut kept, mut whole) = (as_kept(&engine, id), whole);
+                let revision = |kept: &mut Value| kept.as_object_mut().unwrap().remove("revision").unwrap().as_u64().unwrap();
+                assert_eq!(revision(&mut kept) > revision(&mut whole), *id == run, "ordinary: {ordinary}");
+                assert_eq!(kept, whole, "ordinary: {ordinary}");
             }
             engine.reconcile_project(&project).unwrap();
             assert_eq!((engine.get(&run).unwrap().state, engine.get(&run).unwrap().attempt), (State::Queued, 1));

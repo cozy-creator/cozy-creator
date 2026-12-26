@@ -580,6 +580,7 @@ impl RunTable {
             width: 0,
             acceptance_boot_id: String::new(),
             revision_ceiling: 1,
+            history: (0, 0),
             attempt: 0,
             waiting_reason: waiting.map(String::from),
             waiting: None,

@@ -2115,6 +2115,104 @@ pub(super) mod lease_tests {
         pool.stop().unwrap();
     }
 
+    /// cl-1707: a line of a run's log is written a moment after it's asked for. What the run said of itself meanwhile, a step or that it's
+    /// paused, still reaches who follows it, and is the last they hear.
+    #[test]
+    fn a_line_written_later_hides_nothing_a_run_said_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let engine = &runs.service.engine;
+        let actor = VerifiedActor { public_key: [0x55u8; 32], owner: true, owns_machine: true };
+        let run = accept_claimed(&runs, &actor_id(actor), "req-lines", 1, "", 0).id;
+        engine.with_journal(|journal| journal.register_process(&run, platform::process::Birth::own()?)).unwrap();
+        engine.with_journal(|journal| journal.running(&run, None)).unwrap();
+        engine.mark_owned_for_test(&run, true);
+        let _later = engine.writes_nothing_itself();
+        let step = |position: u64| engine.observe_progress(&run, position, json!({"stage": "denoising", "step_ms": 900.0, "position": position, "total": 8}).to_string()).unwrap();
+        let line = |text: &str| { engine.append_log(&run, "info", text).unwrap(); };
+        let mut log = Log::default();
+        // The line is written as the follower reads: after all that the run has said by then.
+        let mut hears = |text: &str| {
+            let after = log.after;
+            let events = runs.read(actor, "req-lines", &mut log).unwrap();
+            assert!(events.iter().any(|event| matches!(&event.event, v1::Event::Log(line) if line.text == text)), "{text}: {events:?}");
+            assert!(events.iter().map(|event| event.sequence).try_fold(after, |last, next| (next > last).then_some(next)).is_some(), "after {after}: {events:?}");
+            let last = events.iter().rev().find_map(|event| match &event.event { v1::Event::Progress(p) => Some((p.stage.clone(), p.completed)), _ => None });
+            let anew = runs.read(actor, "req-lines", &mut Log::default()).unwrap();
+            assert!(matches!(&anew.last().unwrap().event, v1::Event::Progress(p) if last == Some((p.stage.clone(), p.completed))), "{last:?}, to a new follower {anew:?}");
+            last.unwrap()
+        };
+        let denoising = |position| ("denoising".to_owned(), position);
+        step(2);
+        line("before a step");
+        step(3);
+        assert_eq!(hears("before a step"), denoising(3));
+        step(4);
+        line("after a step");
+        assert_eq!(hears("after a step"), denoising(4));
+        line("before the pause");
+        engine.observe_pause(&run, true).unwrap();
+        assert_eq!(hears("before the pause"), ("paused".to_owned(), 4));
+        line("during the pause");
+        line("and another");
+        assert_eq!(hears("and another"), ("paused".to_owned(), 4));
+        engine.observe_pause(&run, false).unwrap();
+        line("going on");
+        assert_eq!(hears("going on"), denoising(4));
+        step(5);
+        line("after that");
+        assert_eq!(hears("after that"), denoising(5));
+        // Its record changes too before the follower has read what it said (cr-634), at a step and in a pause.
+        step(6);
+        engine.set_width(&run, 3).unwrap();
+        line("after its record changed");
+        assert_eq!(hears("after its record changed"), denoising(6));
+        engine.observe_pause(&run, true).unwrap();
+        engine.set_width(&run, 1).unwrap();
+        line("after it changed in a pause");
+        assert_eq!(hears("after it changed in a pause"), ("paused".to_owned(), 6));
+        engine.observe_pause(&run, false).unwrap();
+        line("going on again");
+        assert_eq!(hears("going on again"), denoising(6));
+        // What ends it comes after all of that.
+        engine.finish(&run, empty_completed()).unwrap();
+        let ended = runs.read(actor, "req-lines", &mut log).unwrap();
+        assert!(matches!(&ended.last().unwrap().event, v1::Event::Outcome(_)), "{ended:?}");
+        pool.stop().unwrap();
+    }
+
+    /// cl-1707: a run downloads, can't be taken up for a while (its project's folder is gone), and goes on in an engine that starts anew. Its
+    /// follower hears each time what it says next: that's counted after all they have read.
+    #[test]
+    fn a_run_that_prepares_again_is_heard_from_its_first_word() {
+        let dir = tempfile::tempdir().unwrap();
+        let actor = VerifiedActor { public_key: [0x66u8; 32], owner: true, owns_machine: true };
+        let says = |runs: &Runs, run: &str, bytes: u64| {
+            runs.service.engine.mark_owned_for_test(run, true);
+            runs.service.engine.observe_progress_detail(run, json!({"stage": "downloading", "step_ms": 0.0, "bytes_done": bytes, "bytes_total": 100}).to_string()).unwrap();
+        };
+        let hears = |runs: &Runs, log: &mut Log| {
+            let events = runs.read(actor, "req-prepares", log).unwrap();
+            events.into_iter().rev().find_map(|event| match event.event { v1::Event::Progress(p) => Some(p.bytes_done), _ => None })
+        };
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        let accepting = crate::journal::Accepting { id: "req-prepares", digest: &format!("sha256:{:064x}", 1), invocation: crate::journal::Invocation { package: "_/ltx-2.5".into(), entrypoint: "generate".into(), ..Default::default() }, objects: &[], spec: b"{}" };
+        let run = runs.service.engine.accept_runs(&actor_id(actor), vec![accepting], false).unwrap().remove(0).unwrap().0.id;
+        let mut log = Log::default();
+        (1..=57).for_each(|bytes| says(&runs, &run, bytes));
+        assert_eq!(hears(&runs, &mut log), Some(57));
+        runs.service.engine.leave(&run);
+        says(&runs, &run, 58);
+        assert_eq!(hears(&runs, &mut log), Some(58));
+        pool.stop().unwrap();
+        drop((runs, pool));
+
+        let (runs, pool) = test_runs_and_pool(dir.path());
+        says(&runs, &run, 3);
+        assert_eq!(hears(&runs, &mut Log { after: log.after, ..Default::default() }), Some(3));
+        pool.stop().unwrap();
+    }
+
     #[test]
     fn record_gpu_grant_roundtrips_through_runs_read_and_updates_root_width() {
         let dir = tempfile::tempdir().unwrap();
