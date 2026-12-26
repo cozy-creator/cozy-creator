@@ -1638,7 +1638,8 @@ fn an_answer_goes_on_while_its_state_grows() {
 }
 
 /// An answer needs more room than the saved rows it goes on from have. On a GPU they grow where they are, and the saved prompt has the
-/// longer buffer then: fails if they're copied, or if the prompt can't be read any more.
+/// longer buffer then: fails if they're copied, or if the prompt can't be read any more. Asked again, the question starts before what was
+/// saved last, so it copies them.
 #[test]
 fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
     everywhere(|host, model| {
@@ -1648,11 +1649,11 @@ fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
             save(host, model, &ids[..200]);
             let before = saved_bytes(host.session_mut());
             let want = with_request(host, |req| ask(model, req, &ids, 13, DraftPolicy::Off, false).tokens);
-            // The second time there's room already.
-            for _ in 0..2 {
+            let answer = |host: &mut SessionRequestHost<'_>| {
                 let got = with_request(host, |req| ask(model, req, &ids, 13, draft, true));
                 assert_eq!((got.tokens, got.usage.cached >= 200), (want.clone(), true), "{draft:?}");
-            }
+            };
+            answer(host);
             let after = saved_bytes(host.session_mut());
             assert!(before.iter().all(|(key, bytes)| after.get(key).is_none_or(|now| now == bytes)), "{draft:?}");
             if host.is_cuda_host() {
@@ -1664,6 +1665,7 @@ fn rows_that_a_saved_prompt_has_too_grow_where_they_are() {
                 }
                 assert!(buffers.len() >= 2 && buffers.values().all(|ids| ids.len() == 1), "{draft:?}: {buffers:?}");
             }
+            answer(host);
         }
     });
 }

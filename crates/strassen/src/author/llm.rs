@@ -6912,7 +6912,8 @@ fn fit_experts<'r>(
         host.leave_last(&state.map(Tensor::handle_id).collect::<Vec<_>>());
     }
     let counted = host.expert_fit(recorded.graph.fingerprint);
-    if more == 0 && counted.step {
+    // Not while a prompt is read: that would hold up the first word.
+    if more == 0 && counted.step && !(counted.due && step.ids.len() <= SHORT_STEP) {
         return Ok(false);
     }
     let first_drafted = step.hidden && !counted.draft_head && model.draft.is_some();
