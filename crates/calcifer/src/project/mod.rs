@@ -3849,7 +3849,17 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             let (digest, snapshot) = written.snapshot();
             (digest, snapshot, None)
         }
-        (None, None) => (stood.clone(), snapshot, None),
+        (None, None) => {
+            let length = |tool: &str| {
+                let (_, _, function, interface) = vlm_routes::resolve_tool_interface(&api, tool)?;
+                interface.callables.into_iter().find(|callable| callable.name == function)?.goes_on.map(|goes| goes.length)
+            };
+            for name in asked.names.iter().filter(|_| asked.pickup.is_none()) {
+                if let Ok(held) = written.get_mut(name) { video_timeline::shoot(held, length).map_err(Refusal)?; }
+            }
+            let (digest, snapshot) = written.snapshot();
+            (digest, snapshot, None)
+        }
     };
     let doc = Doc::asked(&project.folder, &written).map_err(Refusal)?;
     let target = Target { on, hub, any };
@@ -7876,7 +7886,8 @@ impl Walk {
         let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
-        if let Some(goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+        if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+            if let Some(divided) = asset.video_timeline.as_ref().and_then(video_timeline::divided) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
             self.say(Told::Said { message: format!("{name}: made in {} segments, one after the other.", goes.count()), name: Some(name.clone()) });

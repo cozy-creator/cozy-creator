@@ -2899,10 +2899,10 @@ impl Calcifer {
                 }
             };
             let undivided = match answered {
-                Ok(answer) => match serde_json::from_value::<Divided>(answer) {
-                    Ok(divided) if goes.divided(divided) => None,
-                    _ => Some("its answer isn't one for each segment".to_owned()),
-                },
+                Ok(answer) => {
+                    let fits = serde_json::from_value::<Divided>(answer).is_ok_and(|divided| goes.divided(divided));
+                    (!fits).then(|| "its answer isn't one for each segment".to_owned())
+                }
                 // Only Calcifer's stop.
                 Err(_) if *api.stop_signal().borrow() => {
                     wake.notified().await;

@@ -3940,6 +3940,10 @@ fields: Array<ToolField>,
  */
 pickup?: Snap | null,
 /**
+ * A video longer than its model makes in one go is one render of it, on the Canvas's timeline too.
+ */
+any_length?: boolean,
+/**
  * What a checkpoint dropped on its box goes on: the one model its function runs.
  */
 model?: ToolModel | null,
