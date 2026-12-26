@@ -1939,7 +1939,7 @@ mod tests {
         {
             let (hit, _) = cache.checkout_matching_or_evict(&key);
             let mut lease = hit.expect("runner must stay warm after request error");
-            let res: strassen::Result<()> = Err(strassen::Error::OutOfMemory("scratch OOM".into()));
+            let res: strassen::Result<()> = Err(strassen::Error::OutOfMemory(strassen::OutOfMemory::gpu("scratch OOM")));
             lease.finish_result(&res);
         }
         assert_eq!(cache.residency(), Some(WarmResidency::Gpu));

@@ -59,7 +59,7 @@ pub use author::{
     NdRopeTables, Net, NoiseKey, NoiseSpec, NoiseStream, Norm, NormKind, NormWeight, NtkByParts,
     Operation, Ops, Part, PatchGrid, Patches, Penalties, PendingChild, PermitReleaseGuard, Pos,
     Prediction, PredictionKind, Preds, PromptBuilder, Reasoning, Request, RequestSpec, Rng,
-    RopeAxisSpec, RopeLayout, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
+    RopeAxisSpec, RopeLayout, RoundCostFn, Router, RouterScore, Rows, SafetensorsMountOptions, Sampler,
     SamplerKind, Sampling, SegKind, Seq, SeqLayout, SeqSegSpec, Session, SharedChildWaitPermit,
     SigmaSpace, SlotFacts, SourceRange, Step, StepInfo, StopReason, Stream, StreamUpdateSchedule,
     Tap, Taps, TargetInfo, TextDelta, ThinkingCutoffFn, TimeEmbed, TimeEmbedOrder, Tokens, Toks,
@@ -103,6 +103,7 @@ pub use toolkit::{
 };
 
 pub use crate::engine::{Engine, EngineConfig};
+pub use executor_api::{Memory, ShortAt, Shortage};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::DenoiseGeometry;
 pub use crate::author::facade::Tensor;
@@ -228,8 +229,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("CUDA execution unavailable: {0}")]
     CudaUnavailable(String),
-    #[error("GPU out of memory: {0}")]
-    OutOfMemory(String),
+    #[error("{0}")]
+    OutOfMemory(OutOfMemory),
     #[error(
         "foreign GPU memory pressure on shared GPU: requested {requested_bytes} B, driver free {available_driver_bytes} B, local cap remaining {cap_remaining_bytes} B, foreign used {foreign_used_bytes} B"
     )]
@@ -247,10 +248,28 @@ pub enum Error {
     Media(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// A run gives its GPU to one it calls while it waits, and it went wrong on the way there or back.
+    #[error("the GPU wasn't handed over: {0}")]
+    GpuHandover(String),
     #[error("unsupported: {0}")]
     Unsupported(String),
     #[error("cancelled")]
     Cancelled,
+}
+
+/// Memory that ran out: which and by how much, and in `detail` what refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{short}: {detail}")]
+pub struct OutOfMemory {
+    pub short: Shortage,
+    pub detail: String,
+}
+
+impl OutOfMemory {
+    /// The GPU's, as the driver or a library says it, without a number.
+    pub fn gpu(detail: impl Into<String>) -> Self {
+        Self { short: Shortage::of(Memory::Gpu, ShortAt::Other), detail: detail.into() }
+    }
 }
 
 impl From<strassen_kernels::Error> for Error {
@@ -273,6 +292,23 @@ impl Error {
     #[inline]
     pub fn is_oom(&self) -> bool {
         matches!(self, Self::OutOfMemory(_))
+    }
+
+    /// What ran out, if it was memory, also where another program has it.
+    pub fn out_of_memory(&self) -> Option<OutOfMemory> {
+        match self {
+            Self::OutOfMemory(full) => Some(full.clone()),
+            &Self::ForeignMemoryPressure { requested_bytes, available_driver_bytes, .. } => Some(OutOfMemory {
+                short: Shortage {
+                    asked: Some(requested_bytes as u64),
+                    free: Some(available_driver_bytes as u64),
+                    others: true,
+                    ..Shortage::of(Memory::Gpu, ShortAt::Other)
+                },
+                detail: self.to_string(),
+            }),
+            _ => None,
+        }
     }
 }
 

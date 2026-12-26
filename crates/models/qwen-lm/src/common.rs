@@ -222,10 +222,13 @@ pub(crate) fn embed_3d<'g>(
     t: &Toks<'g>,
     table: &str,
     hidden_size: usize,
+    tied: bool,
     require_batch_1: bool,
     op: &str,
 ) -> AuthorResult<(usize, usize, Value<'g>)> {
-    let emb = t.embed(o, table, 1.0)?;
+    // Where the output layer reads it too, each word needs all of the table.
+    let shared = tied && !o.has_weight("output.weight");
+    let emb = if shared { t.embed(o, table, 1.0)? } else { t.embed_off_card(o, table, 1.0)? };
     let shape = o.shape(emb)?;
     match shape.as_slice() {
         &[s, d] if d == hidden_size => Ok((1, s, o.reshape(emb, [1, s, hidden_size])?)),

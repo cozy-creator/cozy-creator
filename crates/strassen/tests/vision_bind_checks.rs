@@ -22,7 +22,7 @@ fn bind_on_sm89_and_sm120(graph: &strassen::OpGraph) {
     for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
         let ladder = compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(4 << 20))
             .unwrap_or_else(|e| panic!("plan failed on {target}: {e}"));
-        for plan in &ladder.plans {
+        for plan in ladder.plans().unwrap() {
             bind_cuda_plan(graph, plan)
                 .unwrap_or_else(|e| panic!("bind_cuda_plan failed on {target}: {e}"));
         }

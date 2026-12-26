@@ -41,7 +41,7 @@ pub mod tile;
 mod tool_calls;
 pub mod weights;
 
-pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore};
+pub use crate::exec::graph::{FfnAct, GateMode, Moe, MoeKeys, NormKind, Router, RouterScore, WeightEncoding};
 pub use callbacks::{NoopCallbacks, RunCallbacks};
 pub use child::{
     CancelToken, Child, ChildByteGrant, ChildCompleter, ChildDispatcher, ChildEvent, ChildEvents,
@@ -71,7 +71,7 @@ pub use llm::{
     KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
     MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
     MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
-    Pos, PromptBuilder, Reasoning, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
+    Pos, PromptBuilder, Reasoning, Room, RoundCostFn, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
     TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
 };
 pub use media::{
@@ -497,8 +497,9 @@ mod tests {
         let plan = |g: &crate::exec::OpGraph| {
             compile_plan_ladder(g, crate::exec::ExecTarget::CpuRef, &budget)
                 .unwrap()
-                .plans
-                .remove(0)
+                .primary()
+                .unwrap()
+                .clone()
         };
         let (a, b) = (plan(&one), plan(&two));
         assert!(matches!(

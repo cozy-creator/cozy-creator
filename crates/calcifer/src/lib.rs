@@ -14,6 +14,7 @@ mod maintenance_source;
 mod api;
 mod artifacts;
 mod coming;
+mod compaction;
 mod compute_machine;
 mod cozy;
 mod display_label;
@@ -1666,6 +1667,12 @@ impl Calcifer {
             .get()
             .and_then(Weak::upgrade)
             .map(|api| Arc::clone(&api.packages))
+    }
+
+    /// Run `id`, as its record says now.
+    pub(crate) fn run_now(&self, id: &RunId) -> Option<Run> {
+        let row = self.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok().flatten()?;
+        self.record(&row).ok()
     }
 
     /// The run as the API answers it, with what it is doing now.

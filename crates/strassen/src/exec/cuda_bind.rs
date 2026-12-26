@@ -3369,8 +3369,9 @@ mod tests {
         assert!(g.blocks.iter().all(|b| b.weight_bytes == packed));
         let ladder = ladder_on(&g, ExecTarget::Sm120).expect("plans on sm_120");
         let streamed = ladder
-            .plans
-            .iter()
+            .plans()
+            .unwrap()
+            .into_iter()
             .find(|p| p.bytes_moved_per_step > 0)
             .expect("a streaming tier");
         assert_eq!(streamed.bytes_moved_per_step, 3 * packed);

@@ -94,8 +94,9 @@ pub enum AuthorError {
     Check(#[from] CheckError),
     #[error("execution error: {0}")]
     Exec(#[from] ExecError),
-    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}")]
-    ContextLengthExceeded { prompt: usize, limit: usize },
+    /// `on_card`: the model reads more than `limit`, but this GPU has no room for it.
+    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
+    ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
@@ -107,6 +108,7 @@ pub enum AuthorError {
     },
     #[error("child operation {call_index} cancelled")]
     ChildCancelled { call_index: u64 },
+    /// Something else than memory, such as the GPU that a run gave back while it waited for a call.
     #[error("resource exhausted: {0}")]
     ResourceExhausted(String),
     #[error("child dispatch queue full (capacity {capacity})")]
@@ -138,6 +140,16 @@ impl AuthorError {
                 d.contains("out of memory") || d.contains("cuda_error_out_of_memory")
             }
             _ => false,
+        }
+    }
+
+    /// What ran out, if it was memory.
+    pub fn out_of_memory(&self) -> Option<crate::OutOfMemory> {
+        match self {
+            Self::Exec(err) => err.out_of_memory(),
+            Self::Plan(err) => err.out_of_memory(),
+            Self::Strassen(err) => err.out_of_memory(),
+            _ => None,
         }
     }
 }
@@ -242,9 +254,19 @@ pub trait WeightResolver {
         self.resolve(slot, key).is_ok()
     }
 
+    /// The precision of the weights in `slot`: the encoding that holds most of their bytes, if that's known.
+    fn encoding(&self, _slot: &str) -> Option<WeightEncoding> {
+        None
+    }
+
     /// Return `true` if `slot` is a known/permitted weight slot.
     fn has_slot(&self, _slot: &str) -> bool {
         true
+    }
+
+    /// Whether [`Self::load_weight_rows`] gives this table's rows as the card would read them.
+    fn serves_rows(&self, _slot: &str, _key: &str) -> bool {
+        false
     }
 
     /// Rows of `cols` values from a table that stays in the file: `[rows.len(), cols]` as `dtype`, times `scale`.
@@ -528,6 +550,7 @@ impl RecordInner {
 trait RecordSink {
     fn resolve_weight(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta>;
     fn contains_weight(&self, slot: &str, key: &str) -> bool;
+    fn serves_rows(&self, slot: &str, key: &str) -> bool;
     fn has_slot(&self, slot: &str) -> bool;
     fn slot_config_json(&self, slot: &str) -> AuthorResult<serde_json::Value>;
     fn record_tap(&self, name: &'static str, layer: Option<usize>, id: ValId);
@@ -576,6 +599,10 @@ impl RecordSink for RecordState<'_> {
 
     fn contains_weight(&self, slot: &str, key: &str) -> bool {
         self.resolver.contains(slot, key)
+    }
+
+    fn serves_rows(&self, slot: &str, key: &str) -> bool {
+        self.resolver.serves_rows(slot, key)
     }
 
     fn has_slot(&self, slot: &str) -> bool {
@@ -4822,6 +4849,32 @@ impl<'p> Net<'p> {
                 detail: format!("embedding ids must be I32 or I64, got {}", ids_desc.dtype),
             });
         }
+        let (weight, [vocab_size, embed_dim], out_dtype) = self.token_table(table)?;
+        let mut out_shape = ids_desc.shape.clone();
+        out_shape.push(embed_dim);
+        let out_desc = TensorDesc::contiguous(out_shape, out_dtype);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Embedding {
+                vocab_size,
+                embed_dim,
+                weight,
+            },
+            vec![ids.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// A table's weight, its shape and the type its rows are given out in.
+    fn token_table(&self, table: &str) -> AuthorResult<(WeightRef, [usize; 2], DType)> {
+        let op_name = self.scoped_op_name(table);
         let weight_key = {
             let suffixed = format!("{table}.weight");
             if self.has_weight(&suffixed) {
@@ -4847,33 +4900,20 @@ impl<'p> Net<'p> {
                 detail: format!("embedding weight '{full}' must be 2D [vocab, dim], got {shape:?}"),
             });
         }
-        let (vocab_size, embed_dim) = (shape[0], shape[1]);
+        let shape = [shape[0], shape[1]];
         let weight = WeightRef::new(self.slot.clone(), full, meta.bytes, meta.encoding);
         let out_dtype = match meta.encoding {
             WeightEncoding::F32 => DType::F32,
             WeightEncoding::F16 => DType::Fp16,
             _ => DType::Bf16,
         };
-        let mut out_shape = ids_desc.shape.clone();
-        out_shape.push(embed_dim);
-        let out_desc = TensorDesc::contiguous(out_shape, out_dtype);
-        let prec = self
-            .precision
-            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(meta.encoding));
-        let outs = self.sink.push_op(
-            op_name.clone(),
-            OpKind::Embedding {
-                vocab_size,
-                embed_dim,
-                weight,
-            },
-            vec![ids.id],
-            vec![(format!("{op_name}.out"), out_desc)],
-            prec,
-            &[],
-            &[],
-        );
-        Ok(self.wrap_val(outs[0]))
+        Ok((weight, shape, out_dtype))
+    }
+
+    /// The key, row length and type of a table whose rows the processor can look up as the card would.
+    pub(crate) fn rows_off_card(&self, table: &str) -> AuthorResult<Option<(String, usize, DType)>> {
+        let (weight, [_, cols], dtype) = self.token_table(table)?;
+        Ok(self.sink.serves_rows(&weight.slot, &weight.key).then_some((weight.key, cols, dtype)))
     }
 
     /// Indexed row gather along `axis` (`inputs = [x, indices]`, `cr-445`).

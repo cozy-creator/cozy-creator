@@ -38,7 +38,7 @@ use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
 use crate::author::host_tensor::HostTensor;
 use crate::author::kv_cache::KvCache;
 use crate::author::llm::{
-    CachedPrefixEntry, Chat, DetokenizeOpts, FastGraphInput, GenerateOptions, Generating,
+    CachedPrefixEntry, Chat, DetokenizeOpts, Drafted, FastGraphInput, GenerateOptions, Generating,
     LlmPrefixQuery, LlmRuntimeStats, LlmStatEvent, Lm, ModelState, Session, TextDelta, Tokens,
     execute_encode_text, render_chat_template, start_generate,
 };
@@ -1364,27 +1364,56 @@ pub trait RequestHost {
     fn is_handle_unaliased(&self, _handle_id: u64, _max_refs: usize) -> bool {
         false
     }
+    /// Whether no other handle has this one's tensor. A cache may still keep it, but can do without the card.
+    fn is_only_handle(&self, _handle_id: u64) -> bool {
+        false
+    }
     fn is_handle_cuda_resident(&self, _handle_id: u64) -> bool {
         false
     }
-    /// Available device VRAM headroom in bytes for optional memory-increasing optimizations
-    /// (e.g. `DraftPolicy::Auto` speculative MTP drafting). Returns `None` when the host does
-    /// not expose a VRAM budget/headroom measurement (conservatively treated as ineligible).
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        None
+    /// What a round of drafts costs in undrafted steps, with a draft head's room beside the last step's weights and state,
+    /// if it's `on_card` while nothing is copied. `None` if that can't pay.
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        Some(on_card)
     }
     /// Whether the last step that [`Self::run_lm_graph`] refused for its weights' sake might fit by now.
     fn may_have_room_now(&self) -> bool {
         true
+    }
+    /// Whether the state of all running chats stayed on the device beside the last step of a language model.
+    fn running_chats_fit(&self) -> bool {
+        true
+    }
+    /// What one model and its conversation could have of the card at most, whatever holds it now.
+    /// `None`: this host has none.
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        None
+    }
+    /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and
+    /// those of the model's draft `head`, but only the fewest experts, and with as few weights at a
+    /// time as it can run with.
+    fn step_bytes(&self, _graph: &OpGraph, _head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        Ok((0, 0))
+    }
+    /// How many tokens a conversation can have here, by the model that reads it: worked out once.
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        None
     }
     /// Returns `true` when `handle_id` has been spilled off-device to host RAM (on CUDA hosts,
     /// `!self.is_handle_cuda_resident(handle_id)`; on CPU hosts, `false` unless simulated).
     fn is_handle_host_spilled(&self, _handle_id: u64) -> bool {
         false
     }
+    /// Brings values back that had to leave the device, if there's room for all of these beside a language model's step.
+    /// Each gets addresses for so many bytes.
+    fn bring_back(&mut self, _state: &[(u64, u64)]) -> AuthorResult<()> {
+        Ok(())
+    }
+    /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
+    fn leave_last(&mut self, _state: &[u64]) {}
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
     /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
-    /// With `keep_weights` it's refused as out of memory if weights would have to leave the device for it.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -1393,7 +1422,7 @@ pub trait RequestHost {
         _first_to_host: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
-        _keep_weights: bool,
+        _drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         Err(AuthorError::Unsupported {
             op: "RequestHost::run_lm_graph".into(),
@@ -3399,6 +3428,19 @@ impl<'r> Request<'r> {
             model,
             opts,
         )
+    }
+
+    /// How long the conversation in `s`, which `model` just answered, can get on this machine. Its
+    /// `limit` is what the model can read, or less where the card would run out first, which isn't
+    /// looked at before it's longer than 4,096 tokens. Counted is all the card could give it, since
+    /// what other models and conversations hold makes room. A longer one is refused
+    /// ([`AuthorError::ContextLengthExceeded`]), unless its newest messages alone take most of that.
+    /// Its `target` is the limit, and 131,072 at most, as a longer one takes too long to read again.
+    pub fn room(&mut self, s: &mut Session<'r>, model: &'static Lm) -> AuthorResult<Option<crate::author::llm::Room>> {
+        let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
+        let tokens = s.consumed();
+        let limit = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
+        Ok(limit.map(|limit| crate::author::llm::Room { limit, target: limit.min(crate::author::llm::LONGEST_CHAT) }))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this
@@ -6109,9 +6151,9 @@ pub struct SessionRequestHost<'a> {
     #[cfg(any(test, feature = "test-hooks"))]
     draft_proposals_log: Vec<(usize, Vec<u32>, Option<Vec<f32>>)>,
     #[cfg(any(test, feature = "test-hooks"))]
-    speculative_vram_headroom_override: Option<u64>,
-    #[cfg(any(test, feature = "test-hooks"))]
     simulate_kv_host_spilled: bool,
+    #[cfg(test)]
+    card_bytes: Option<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6192,9 +6234,9 @@ impl<'a> SessionRequestHost<'a> {
             #[cfg(any(test, feature = "test-hooks"))]
             draft_proposals_log: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
-            speculative_vram_headroom_override: None,
-            #[cfg(any(test, feature = "test-hooks"))]
             simulate_kv_host_spilled: false,
+            #[cfg(test)]
+            card_bytes: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6655,21 +6697,19 @@ impl<'a> SessionRequestHost<'a> {
         Arc::clone(&self.speculative_repair_fault)
     }
 
-    /// Override reported device VRAM headroom (bytes) for speculative `DraftPolicy::Auto`
-    /// gating in deterministic CPU tests.
-    #[cfg(any(test, feature = "test-hooks"))]
-    #[doc(hidden)]
-    pub fn with_speculative_vram_headroom_bytes(mut self, bytes: Option<u64>) -> Self {
-        self.speculative_vram_headroom_override = bytes;
-        self
-    }
-
     /// Simulate host-spilled KV/recurrent handles on CPU hosts for deterministic
     /// `DraftPolicy::Auto` gating tests.
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
     pub fn with_simulated_kv_host_spill(mut self, spilled: bool) -> Self {
         self.simulate_kv_host_spilled = spilled;
+        self
+    }
+
+    /// A card of `bytes`, on a host without one.
+    #[cfg(test)]
+    pub(crate) fn with_card_bytes(mut self, bytes: u64) -> Self {
+        self.card_bytes = Some(bytes);
         self
     }
 
@@ -7076,7 +7116,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_write_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7107,7 +7147,7 @@ impl RequestHost for SessionRequestHost<'_> {
         let v_dev = self
             .lookup_device("kv_cache_append_layer(v)", v_handle)?
             .clone();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7125,7 +7165,7 @@ impl RequestHost for SessionRequestHost<'_> {
     fn kv_cache_prefetch_layer(&mut self, cache_id: u64, layer: usize) -> AuthorResult<()> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let cache = self
             .kv_caches
             .get_mut(&cache_id)
@@ -7147,7 +7187,7 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<(HandleRecord, HandleRecord)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
+        let headroom = self.session.free_gpu_bytes();
         let (k_dev, v_dev) = {
             let cache = self
                 .kv_caches
@@ -7385,7 +7425,7 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             true,
             None,
-            false,
+            Drafted::No,
             self.encoder_parent.as_deref_mut(),
         )?;
         let st = self.session.stats();
@@ -7443,6 +7483,11 @@ impl RequestHost for SessionRequestHost<'_> {
             .is_ok_and(|rc| rc <= max_refs)
     }
 
+    fn is_only_handle(&self, handle_id: u64) -> bool {
+        let Some(dev_id) = self.handles.get(&handle_id) else { return false };
+        self.handles.values().filter(|other| other.id() == dev_id.id()).count() == 1
+    }
+
     fn is_handle_cuda_resident(&self, handle_id: u64) -> bool {
         let Some(dev_id) = self.handles.get(&handle_id) else {
             return false;
@@ -7450,37 +7495,25 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.tensor_store().is_cuda_device(dev_id)
     }
 
-    fn speculative_vram_headroom_bytes(&self) -> Option<u64> {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(ov) = self.speculative_vram_headroom_override {
-            return Some(ov);
+    fn drafting_cost(&self, on_card: f64) -> Option<f64> {
+        self.session.drafting_cost(on_card)
+    }
+
+    fn model_ceiling_bytes(&self) -> Option<u64> {
+        #[cfg(test)]
+        if self.card_bytes.is_some() {
+            return self.card_bytes;
         }
-        let hw = self.session.request_spec().hw_budget;
-        let cap_from_hw = hw.vram_cap_bytes.filter(|&b| b > 0);
-        let pinned = self.session.backend().resident_pinned_bytes();
-        if self.session.target().is_cuda {
-            let eng = self.session.backend().engine();
-            let cap_from_eng = Some(eng.vram_budget_bytes()).filter(|&b| b > 0);
-            let cap = match (cap_from_eng, cap_from_hw) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
-            if let Some((used, total)) = eng.mem_info() {
-                let ceiling = cap.map_or(total, |c| total.min(c));
-                let mem_free = ceiling.saturating_sub(used);
-                let capped_free = cap.map_or(mem_free, |c| c.saturating_sub(pinned));
-                let free = mem_free.min(capped_free);
-                // The system is asked how much RAM is free only if that matters, as this is called every round.
-                let experts = match free < super::llm::AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
-                    true => self.session.expert_bytes_that_can_leave(),
-                    false => 0,
-                };
-                return Some(free + experts);
-            }
-            return Some(hw.effective_cap_bytes().saturating_sub(pinned));
-        }
-        let eff = hw.effective_cap_bytes();
-        (eff > 0).then(|| eff.saturating_sub(pinned))
+        self.session.backend().engine().model_ceiling_bytes()
+    }
+
+    fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>) -> AuthorResult<(u64, u64)> {
+        self.session.step_bytes(graph, head)
+    }
+
+    #[allow(private_interfaces)]
+    fn lm_rooms(&mut self) -> Option<&mut HashMap<crate::author::llm::LmRoomKey, usize>> {
+        Some(self.session.lm_rooms())
     }
 
     fn is_handle_host_spilled(&self, handle_id: u64) -> bool {
@@ -7534,6 +7567,19 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.may_have_room_now()
     }
 
+    fn running_chats_fit(&self) -> bool {
+        self.session.running_fit()
+    }
+
+    fn bring_back(&mut self, state: &[(u64, u64)]) -> AuthorResult<()> {
+        let state = state.iter().filter_map(|(id, reserve)| Some((self.handles.get(id)?.clone(), *reserve)));
+        self.session.bring_back(&state.collect::<Vec<_>>())
+    }
+
+    fn leave_last(&mut self, state: &[u64]) {
+        self.session.backend_mut().leave_last(state.iter().filter_map(|id| self.handles.get(id)));
+    }
+
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
@@ -7542,7 +7588,7 @@ impl RequestHost for SessionRequestHost<'_> {
         first_to_host: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
-        keep_weights: bool,
+        drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
@@ -7565,7 +7611,7 @@ impl RequestHost for SessionRequestHost<'_> {
             };
             input_map.insert(val_id, exec_in);
         }
-        self.session.experts_make_way_for(self.handles.values().map(DeviceTensorId::id));
+        self.session.keep_running(self.handles.values().map(DeviceTensorId::id));
         let to_host = graph.outputs.first().filter(|_| first_to_host);
         let output_bindings = graph
             .unique_outputs()
@@ -7581,10 +7627,10 @@ impl RequestHost for SessionRequestHost<'_> {
             &output_bindings,
             allow_graph_capture,
             next,
-            keep_weights,
+            drafted,
             self.encoder_parent.as_deref_mut(),
         )?;
-        self.session.note_lm_step();
+        self.session.expert_fit.steps += 1;
         let st = self.session.stats();
         let h2d = st.host_to_device_input_bytes_last_run;
         let d2h = st.device_to_host_output_bytes_last_run;
@@ -8226,16 +8272,14 @@ impl RequestHost for SessionRequestHost<'_> {
         let staged = prefixes.iter_mut().try_for_each(|(entry, state)| {
             entry.state = state.map(|&handle| -> AuthorResult<DeviceTensorId> {
                 let dev = self.lookup_device("llm_prefix_store", handle)?.clone();
-                self.session.retain_tensor(&dev)?;
+                self.session.retain_saved(&dev)?;
                 retained.push(dev.clone());
                 Ok(dev)
             })?;
             Ok(())
         });
         if staged.is_err() {
-            for dev in retained {
-                let _ = self.session.release_tensor(&dev);
-            }
+            self.session.release_saved(&retained);
             return staged;
         }
         for (entry, _) in prefixes {

@@ -1231,7 +1231,7 @@ pub fn forward<'g>(
     let attn_cfg = c.as_qwen35_attn_cfg();
 
     let (_, seq_len, x0) =
-        embed_3d(o, t, "token_embd", c.hidden_size, true, "qwen4::forward")?;
+        embed_3d(o, t, "token_embd", c.hidden_size, c.tie_word_embeddings, true, "qwen4::forward")?;
     let x0 = o.tap_layer("embedding", None, x0);
 
     if c.has_hc() {
@@ -1389,7 +1389,7 @@ pub fn draft_forward<'g>(
     let hc = c.hc_count.max(1);
     let hc_dim = hc * d;
 
-    let (_, seq_len, e) = embed_3d(o, t, "token_embd", d, true, "qwen4::draft_forward")?;
+    let (_, seq_len, e) = embed_3d(o, t, "token_embd", d, c.tie_word_embeddings, true, "qwen4::draft_forward")?;
     let h_prev_3d = match o.shape(h_prev)?.as_slice() {
         &[s, hd] if s == seq_len && hd == hc_dim => o.reshape(h_prev, [1, seq_len, hc_dim])?,
         &[1, s, hd] if s == seq_len && hd == hc_dim => h_prev,
@@ -1432,6 +1432,13 @@ pub fn draft_forward<'g>(
     project_qwen4_out(o, p, h_head, Some(carry), &c)
 }
 
+/// Of the 35B in Q4_K, the median of 12 answers of 300 tokens on an RTX 5090 (cr-575); drafted, 304 of 370 answers were
+/// right, undrafted 306 (cr-503). No other size or precision was measured.
+fn round_cost(facts: &SlotFacts) -> Option<f64> {
+    let config = facts.config::<Qwen4Config>().ok()?;
+    ((config.hidden_size, config.trunk_layers, facts.encoding()?) == (2048, 40, WeightEncoding::GgmlQ4K)).then_some(1.86)
+}
+
 /// Exported linked Qwen-4 (`qwen4exp`) [`Lm`] model (HC + host-resident PLE + GDN sigmoid + QSA +
 /// MoE + sigmoid-gated shared expert + Qwen3-VL vision tower + optional `ShiftedOwnKv` MTP draft).
 pub const MODEL: Lm = Lm {
@@ -1444,6 +1451,7 @@ pub const MODEL: Lm = Lm {
     draft: Some(Draft {
         run: draft_forward,
         mode: DraftMode::ShiftedOwnKv,
+        round_cost,
     }),
     chat_dialect: Some(crate::chat_dialect::QWEN_CHAT_DIALECT),
 };
