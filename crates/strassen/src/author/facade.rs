@@ -1433,13 +1433,15 @@ pub trait RequestHost {
     /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
     fn leave_last(&mut self, _state: &[u64]) {}
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
-    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
+    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads, and `prompt` whether
+    /// this one reads a prompt.
     #[allow(private_interfaces)]
     fn run_lm_graph(
         &mut self,
         _graph: &OpGraph,
         _inputs: &[FastGraphInput<'_>],
         _first_to_host: bool,
+        _prompt: bool,
         _allow_graph_capture: bool,
         _next: Option<usize>,
         _drafted: Drafted<'_>,
@@ -7686,11 +7688,13 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
         first_to_host: bool,
+        prompt: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
         drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
+        self.session.reads_prompt = prompt;
         self.reclaim_dropped_handles();
         if inputs.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
