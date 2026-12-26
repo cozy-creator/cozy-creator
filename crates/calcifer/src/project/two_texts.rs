@@ -4,7 +4,7 @@ use api::calcifer::node::plain;
 use serde::Deserialize;
 
 use super::super::{edits::{Merged, anew, merged}, written::text_renamed};
-use super::two_tools::{Apart, At, Put};
+use super::two_tools::{Put, Seen};
 use super::*;
 
 /// A text that didn't stand has an entry of its own at the root of the document, which a build that doesn't know it carries along.
@@ -41,7 +41,7 @@ fn key_of(id: &str, field: &str, text: &str) -> String {
 }
 
 /// Where two sides parted, and the boxes that both changed since, by their heads.
-type Pairs = BTreeMap<(Vec<ChangeHash>, Vec<ChangeHash>), (Vec<ChangeHash>, BTreeSet<String>)>;
+pub(super) type Pairs = BTreeMap<(Vec<ChangeHash>, Vec<ChangeHash>), (Vec<ChangeHash>, BTreeSet<String>)>;
 
 /// A box, by id, and the keys to a text in its fields.
 type Place = (String, Vec<String>);
@@ -88,11 +88,11 @@ impl Document {
         let mut stands: BTreeMap<Place, (ObjId, String)> = BTreeMap::new();
         // The texts that don't stand there, and those that one of them has become since.
         let (mut beside, mut gone): (BTreeMap<Place, (ObjId, BTreeSet<String>)>, BTreeSet<String>) = (BTreeMap::new(), BTreeSet::new());
-        let mut pairs = Pairs::new();
+        let mut seen = Seen { pairs: Pairs::new(), called: BTreeMap::new(), boxes: &boxes, names: &names };
         // More than two go in pairs: each with what's decided of those before it.
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
-            let (parted, mut both) = self.pair(&mut pairs, &boxes, &names, before, side)?;
+            let (parted, mut both) = self.pair(&mut seen.pairs, &boxes, &names, before, side)?.clone();
             let knows = |lost: &Lost, heads: &[ChangeHash]| self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some());
             // Also where all that one of them changed is what it tells of.
             both.extend(kept.iter().filter(|lost| names.contains_key(&lost.id) && knows(lost, before) != knows(lost, side)).map(|lost| lost.id.clone()));
@@ -147,7 +147,7 @@ impl Document {
                 }
             }
         }
-        let (settings, apart) = self.settle_settings(&mut pairs, &boxes, &names, &sides)?;
+        let (settings, apart) = self.settle_settings(&mut seen, &sides)?;
         let mut puts = vec![];
         for ((_, steps), (parent, words)) in stands {
             if self.words_in(&parent, &steps)? != words {
@@ -199,62 +199,8 @@ impl Document {
         Ok(parted || !puts.is_empty() || !settings.is_empty() || !gone.is_empty() || !rows.is_empty())
     }
 
-    /// How the settings of the boxes that `sides` changed apart are set right, and what the sides had whose tool doesn't stand, by its key. One side
-    /// has the tool that stands, and each other is measured against it.
-    fn settle_settings(&mut self, pairs: &mut Pairs, boxes: &ObjId, names: &Names, sides: &[ChangeHash]) -> Result<(Vec<Put>, BTreeMap<String, Apart>), Error> {
-        let called: Vec<Side> = sides.iter().map(|side| self.called_at(boxes, std::slice::from_ref(side), names)).collect();
-        // What's told of already stays so where a side goes on without knowing.
-        let kept = self.apart_unknown(boxes, sides, &called)?;
-        let (mut puts, mut apart): (Vec<Option<Put>>, BTreeMap<String, Apart>) = (vec![], kept.clone());
-        let (mut ids, mut called_then) = (BTreeSet::new(), BTreeMap::new());
-        for second in 1..sides.len() {
-            for first in 0..second {
-                let (parted, both) = self.pair(pairs, boxes, names, &sides[first..=first], &sides[second..=second])?;
-                called_then.insert((first, second), self.called_at(boxes, &parted, names));
-                ids.extend(both);
-            }
-        }
-        for id in &ids {
-            let tool = |fields: Option<ObjId>, heads: &[ChangeHash]| {
-                let (value, tool) = self.doc.get_at(fields?, "tool", heads).ok()??;
-                said_at(&self.doc, &tool, value, heads).ok()?.as_str().map(|tool| plain(tool).to_owned())
-            };
-            let Some(now) = self.fields_at_heads(boxes, id, &self.heads) else { continue };
-            let stands = tool(Some(now.clone()), &self.heads);
-            let own = sides.iter().position(|side| tool(self.fields_at_heads(boxes, id, std::slice::from_ref(side)), std::slice::from_ref(side)) == stands).unwrap_or(0);
-            let its = At { heads: &sides[own..=own], fields: self.fields_at_heads(boxes, id, &sides[own..=own]), called: &called[own] };
-            // Where two sides want different values, it's that of the one whose tool stands.
-            let mut at: BTreeMap<String, usize> = BTreeMap::new();
-            for nth in (0..sides.len()).filter(|nth| *nth != own) {
-                let (first, second) = (own.min(nth), own.max(nth));
-                let (parted, both) = self.pair(pairs, boxes, names, &sides[first..=first], &sides[second..=second])?;
-                if !both.contains(id) {
-                    continue;
-                }
-                let state = |heads| self.fields_at_heads(boxes, id, heads);
-                let was = At { heads: &parted, fields: state(&parted), called: &called_then[&(first, second)] };
-                let [one, other] = [first, second].map(|side| At { heads: &sides[side..=side], fields: state(&sides[side..=side]), called: &called[side] });
-                let (found, had, went_on) = self.settings_of_both(id, &now, &was, &one, &other, &kept)?;
-                went_on.iter().for_each(|key| _ = apart.entry(key.clone()).and_modify(|apart| apart.other.clear()));
-                apart.extend(had.map(|had| (had.key(), had)));
-                for put in found {
-                    let place = put.place();
-                    match at.get(&place) {
-                        None => {
-                            at.insert(place, puts.len());
-                            puts.push(Some(put));
-                        }
-                        Some(&nth) if puts[nth].as_ref() != Some(&put) => puts[nth] = self.put_as(&put, &its)?,
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
-        Ok((puts.into_iter().flatten().collect(), apart))
-    }
-
     /// Where two sides parted, and the boxes that both changed since.
-    fn pair(&mut self, pairs: &mut Pairs, boxes: &ObjId, names: &Names, one: &[ChangeHash], other: &[ChangeHash]) -> Result<(Vec<ChangeHash>, BTreeSet<String>), Error> {
+    pub(super) fn pair<'a>(&mut self, pairs: &'a mut Pairs, boxes: &ObjId, names: &Names, one: &[ChangeHash], other: &[ChangeHash]) -> Result<&'a (Vec<ChangeHash>, BTreeSet<String>), Error> {
         let key = (one.to_vec(), other.to_vec());
         if !pairs.contains_key(&key) {
             let parted = self.parted(one, other);
@@ -263,7 +209,7 @@ impl Document {
             both.retain(|id| changed.contains(id) && names.contains_key(id));
             pairs.insert(key.clone(), (parted, both));
         }
-        Ok(pairs[&key].clone())
+        Ok(&pairs[&key])
     }
 
     pub(super) fn fields_at_heads(&self, boxes: &ObjId, id: &str, heads: &[ChangeHash]) -> Option<ObjId> {
@@ -326,7 +272,7 @@ impl Document {
     }
 
     /// What the boxes of `heads` are called now.
-    fn called_at(&self, boxes: &ObjId, heads: &[ChangeHash], names: &Names) -> Side {
+    pub(super) fn called_at(&self, boxes: &ObjId, heads: &[ChangeHash], names: &Names) -> Side {
         let was = names.keys().filter_map(|id| {
             let (_, held) = self.doc.get_at(boxes, id.as_str(), heads).ok()??;
             let (value, name) = self.doc.get_at(&held, "name", heads).ok()??;

@@ -30,14 +30,17 @@ fn loras(names: &[&str]) -> Value {
     names.iter().map(|name| json!({"ref": name, "strength": 1.0})).collect()
 }
 
-/// The state of the project at `one` once it has what `other` changed.
-fn merged(one: &FsPath, other: &FsPath) -> Vec<String> {
-    let [mut doc, mut from] = [one, other].map(|dir| db::read_sync_snapshot(&dir.join(db::DB)).unwrap().doc);
-    doc.merge_incremental(&[from.doc.save()]).unwrap();
+/// The project of the first of `dirs` once it has what the others changed, all at once.
+fn merged(dirs: &[&FsPath]) -> crate::project::crdt::Document {
+    let read = |dir: &FsPath| db::read_sync_snapshot(&dir.join(db::DB)).unwrap().doc;
+    let others: Vec<_> = dirs[1..].iter().map(|dir| read(dir).doc.save()).collect();
+    let mut doc = read(dirs[0]);
+    doc.merge_incremental(&others).unwrap();
     let sides = doc.doc.get_heads();
+    assert_eq!(sides.len(), dirs.len());
     doc.settle_names(&sides).unwrap();
-    assert!(doc.settle_boxes(&sides).unwrap());
-    doc.heads()
+    doc.settle_boxes(&sides).unwrap();
+    doc
 }
 
 /// Both gave the box another model, each its settings around it in another order: all of them come from one side, on every computer, and one
@@ -58,7 +61,7 @@ async fn settings_go_with_the_model_that_stands() {
         // What isn't the model's goes by itself: only B changed it.
         [&mut of_a, &mut of_b].map(|of| of.insert("description".into(), json!("b's card")));
         // Two that merge the same apart write the same.
-        assert_eq!(merged(&f.a, &f.b), merged(&f.b, &f.a));
+        assert_eq!(merged(&[&f.a, &f.b]).heads(), merged(&[&f.b, &f.a]).heads());
         for dir in if b_first { [&f.b, &f.a, &f.b] } else { [&f.a, &f.b, &f.a] } {
             f.sync(dir).await;
         }
@@ -311,6 +314,88 @@ async fn undo_of_the_model_that_stands_brings_what_was_before() {
             assert_eq!(status, 200, "{way}: {said}");
             assert_eq!((seen(&fields(&of.1, "shot")), told(&of.1, "shot").len()), (seen(right), warned), "{way}: {:?}", told(&of.1, "shot"));
         }
+    }
+}
+
+/// Two with one model met before, with nothing to decide, so that their states still stand side by side. A third that joins with its older model finds
+/// all that either of the two changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_that_met_before_count_as_one() {
+    for turn in 0..4 {
+        let f = Fixture::new().await;
+        set(&f.a, "shot", json!({"tool": KLEIN, "seed": turn, "lora": loras(&["x/base"])}));
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        set(&f.a, "shot", json!({"tool": H3, "lora": loras(&["x/of-h3"])}));
+        f.sync(&f.a).await;
+        f.sync(&f.b).await;
+        set(&f.b, "shot", json!({"seed": 11, "lora": loras(&["x/more", "x/of-h3"])}));
+        set(&f.a, "shot", json!({"seed": 12, "aspect_ratio": "4:3"}));
+        set(&c, "shot", json!({"seed": 13, "lora": loras(&["x/base", "x/of-klein"])}));
+        f.sync(&f.b).await;
+        f.sync(&f.a).await;
+        f.sync(&c).await;
+        let is = fields(&c, "shot");
+        assert_eq!([&is["tool"], &is["lora"], &is["aspect_ratio"]], [&json!(H3), &loras(&["x/more", "x/of-h3"]), &json!("4:3")]);
+        assert!(is["seed"] == json!(11) || is["seed"] == json!(12), "{is:?}");
+        assert!(told(&c, "shot").iter().any(|told| told.contains("x/of-klein")), "{:?}", told(&c, "shot"));
+        names::settled(&f, &[&f.a, &f.b, &c]).await;
+        assert_eq!([&fields(&f.a, "shot"), &fields(&f.b, "shot")], [&is, &is]);
+    }
+}
+
+/// Three states meet in one merge. With one model on all, of two formats one stands and the other is told of, never the one that nobody changed.
+/// Where two have models of their own, it's the format of the one that stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_that_meet_at_once() {
+    // Which is measured against the others goes by hashes, so each a few times.
+    for models in [false, true, false, true, false, false, false] {
+        let f = Fixture::new().await;
+        set(&f.a, "shot", json!({"tool": KLEIN, "aspect_ratio": "1:1", "seed": 1}));
+        f.replicas().await;
+        let c = f.home.path().join("C");
+        f.clone_to(&c).await;
+        let of = |tool: &str, ratio: &str| if models { json!({"tool": tool, "aspect_ratio": ratio}) } else { json!({"aspect_ratio": ratio}) };
+        set(&f.a, "shot", if models { of(H3, "16:9") } else { json!({"seed": 2}) });
+        set(&f.b, "shot", of(QWEN, "4:3"));
+        set(&c, "shot", of("ideogram-4/image", "9:16"));
+        let all = [&f.a, &f.b, &c].map(PathBuf::as_path);
+        let own = all.map(|dir| fields(dir, "shot"));
+        let mut found = vec![];
+        for turn in 0..3 {
+            let doc = merged(&[all[turn], all[(turn + 1) % 3], all[(turn + 2) % 3]]);
+            let is = doc.written_at(&doc.heads()).unwrap().boxes.iter().find(|held| held.name == "shot").unwrap().map();
+            let told = doc.conflicts().join("\n");
+            if models {
+                assert!(own.contains(&is), "{is:?}");
+                assert_eq!(told.matches("The other had").count(), 2, "{told}");
+            } else {
+                assert_eq!(is["seed"], json!(2));
+                let other = if is["aspect_ratio"] == json!("4:3") { "9:16" } else { "4:3" };
+                assert!(["4:3", "9:16"].iter().any(|ratio| is["aspect_ratio"] == json!(ratio)) && told.contains(other), "{is:?} {told}");
+            }
+            found.push(doc.heads());
+        }
+        assert!(found.iter().all(|heads| *heads == found[0]));
+    }
+}
+
+/// Each makes a Character, and each a cut, in a box that had none: one of the two stands whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_cuts_made_apart_one_stands() {
+    let f = Fixture::new().await;
+    set(&f.a, "cut", json!({"tool": "cozy/edit", "seed": 1}));
+    f.replicas().await;
+    let made = |clip: &str, photo: &str| json!({"tracks": [{"clips": [{"clip": clip, "in": 0, "out": 3}]}], "character": {"raws": [photo], "pins": {photo: "0d1d5bcfc154"}}});
+    set(&f.a, "cut", made("<one>", "<two>"));
+    set(&f.b, "cut", made("<two>", "<one>"));
+    let own = [&f.a, &f.b].map(|dir| fields(dir, "cut"));
+    names::settled(&f, &[&f.a, &f.b]).await;
+    let is = fields(&f.a, "cut");
+    assert_eq!(fields(&f.b, "cut"), is);
+    for field in ["tracks", "character"] {
+        assert!(own.iter().any(|own| own[field] == is[field]), "{field}: {is:?}");
     }
 }
 

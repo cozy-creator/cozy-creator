@@ -1,8 +1,11 @@
 //! What a sync makes of a box whose settings two computers changed apart (cl-1738). A value that only one of them changed is that one's. Where the
 //! two gave the box different tools, the settings go with the tool that stands, and what the other side had is told of.
+use std::rc::Rc;
+
 use api::calcifer::{node::plain, tool::PLATFORM};
 use serde::Deserialize;
 
+use super::two_texts::Pairs;
 use super::*;
 
 /// What the side had whose tool didn't stand: an entry of its own at the root of the document.
@@ -13,13 +16,13 @@ pub(super) struct Apart {
     /// Its box, by id.
     id: String,
     /// The fields, the tool among them, as that side had them, where the box says something else.
-    pub other: Map<String, Value>,
+    other: Map<String, Value>,
     /// What the box says there. It's told of as long as it does.
     stands: Map<String, Value>,
 }
 
 impl Apart {
-    pub(super) fn key(&self) -> String {
+    fn key(&self) -> String {
         let mut key = Sha256::new();
         for part in [&self.id[..], &serde_json::to_string(&self.other).expect("settings")] {
             key.update((part.len() as u64).to_le_bytes());
@@ -80,14 +83,25 @@ pub(super) enum Put {
     /// box's tool, which says what in it is prose.
     Anew(ObjId, String, Value, Option<String>),
     Gone(ObjId, Prop),
+    /// Nothing: two values, of which the merge's stands and the other is told of.
+    Left(ObjId, Prop),
 }
 
 impl Put {
     /// Where it is.
-    pub(super) fn place(&self) -> String {
+    fn place(&self) -> String {
         match self {
-            Put::Value(parent, prop, _) | Put::Gone(parent, prop) => format!("{parent} {prop}"),
+            Put::Value(parent, prop, _) | Put::Gone(parent, prop) | Put::Left(parent, prop) => format!("{parent} {prop}"),
             Put::Anew(parent, key, ..) => format!("{parent} {key}"),
+        }
+    }
+
+    /// What the field says with it. None: it's left as it is.
+    fn value(&self) -> Option<Value> {
+        match self {
+            Put::Value(.., value) | Put::Anew(_, _, value, _) => Some(value.clone()),
+            Put::Gone(..) => Some(Value::Null),
+            Put::Left(..) => None,
         }
     }
 
@@ -97,7 +111,34 @@ impl Put {
             Put::Value(.., value) => format!("{} is {value}", self.place()),
             Put::Anew(_, _, value, _) => format!("{} is anew {value}", self.place()),
             Put::Gone(..) => format!("{} is gone", self.place()),
+            Put::Left(..) => String::new(),
         }
+    }
+}
+
+/// What is put, in its order, and where each is.
+#[derive(Default)]
+struct Puts {
+    all: Vec<Option<Put>>,
+    at: BTreeMap<String, usize>,
+}
+
+impl Puts {
+    fn get(&self, place: &str) -> Option<&Put> {
+        self.all[*self.at.get(place)?].as_ref()
+    }
+
+    /// In the place of what was put there before.
+    fn set(&mut self, put: Put) {
+        let last = self.all.len();
+        match *self.at.entry(put.place()).or_insert(last) {
+            at if at == last => self.all.push(Some(put)),
+            at => self.all[at] = Some(put),
+        }
+    }
+
+    fn drop(&mut self, place: &str) {
+        if let Some(at) = self.at.get(place) { self.all[*at] = None }
     }
 }
 
@@ -107,73 +148,97 @@ fn of_box(field: &str) -> bool {
 }
 
 /// A state of the document: its heads, the box's fields there, and what its boxes are called now.
-pub(super) struct At<'a> {
-    pub heads: &'a [ChangeHash],
-    pub fields: Option<ObjId>,
-    pub called: &'a Side,
+struct At {
+    heads: Vec<ChangeHash>,
+    fields: Option<ObjId>,
+    called: Rc<Side>,
+}
+
+/// What was looked up already: where two states parted (`pair`), and what the boxes of a state are called now, by its heads.
+pub(super) struct Seen<'a> {
+    pub pairs: Pairs,
+    pub called: BTreeMap<Vec<ChangeHash>, Rc<Side>>,
+    pub boxes: &'a ObjId,
+    pub names: &'a Names,
 }
 
 type Held = Option<(AmValue<'static>, ObjId)>;
 
 impl Document {
-    /// Sets right what `one` and `other` made of box `id`'s settings since `was`, and says what the side had whose tool doesn't stand, and which of
-    /// `kept` that takes the place of. `now`: the box's fields, as the merge has them.
-    pub(super) fn settings_of_both(&self, id: &str, now: &ObjId, was: &At<'_>, one: &At<'_>, other: &At<'_>, kept: &BTreeMap<String, Apart>) -> Result<(Vec<Put>, Option<Apart>, Vec<String>), Error> {
-        let (Some(_), Some(_)) = (&one.fields, &other.fields) else { return Ok((vec![], None, vec![])) };
-        let is = materialize(&self.doc, now, AmValue::Object(ObjType::Map), "", None)?;
-        let look = Settings { doc: &self.doc, was, one, other, prose: Prose::of(is.get("tool"), self.packages.as_deref()) };
-        let [before, mine, theirs] = [was, one, other].map(|at| look.all(at));
-        let (before, mine, theirs) = (before?, mine?, theirs?);
-        let tool = |fields: &Map<String, Value>| fields.get("tool").and_then(Value::as_str).map(|tool| plain(tool).to_owned()).unwrap_or_default();
-        let stands = is.as_object().map(tool).unwrap_or_default();
-        let mut puts = vec![];
-        if tool(&mine) == tool(&theirs) {
-            let other = look.map(now, [was.fields.clone(), one.fields.clone(), other.fields.clone()], None, &mut puts)?;
-            return Ok((puts, Some(Apart { id: id.to_owned(), other, stands: Map::new() }), vec![]));
+    fn at(&self, seen: &mut Seen<'_>, id: &str, heads: &[ChangeHash]) -> At {
+        let called = seen.called.entry(heads.to_vec()).or_insert_with(|| Rc::new(self.called_at(seen.boxes, heads, seen.names))).clone();
+        At { heads: heads.to_vec(), fields: self.fields_at_heads(seen.boxes, id, heads), called }
+    }
+
+    /// Box `id` where `one` and `other` parted, and as each has it. None: only one changed it since, or has it.
+    fn parted_at(&mut self, seen: &mut Seen<'_>, id: &str, one: &[ChangeHash], other: &[ChangeHash]) -> Result<Option<[At; 3]>, Error> {
+        let (parted, both) = self.pair(&mut seen.pairs, seen.boxes, seen.names, one, other)?;
+        if !both.contains(id) {
+            return Ok(None);
         }
-        // The side whose tool stands: which fields it has says which its tool takes.
-        let (own, its, others) = if tool(&mine) == stands { (one, &mine, &theirs) } else { (other, &theirs, &mine) };
-        // With another tool of its own, the other side says nothing for this one.
-        let both = tool(&before) != tool(others);
-        let keys: BTreeSet<String> = self.doc.keys(now).chain(its.keys().cloned()).collect();
-        for key in keys {
-            let held = self.doc.get(now, key.as_str()).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
-            // Words go by their own rule (`settle_boxes`), where the tool has the field.
-            if key == format::ENHANCED || its.contains_key(&key) && look.is_prose(&key, &held) {
-                continue;
-            }
-            let sides = [was, one, other].map(|at| look.child(at, &key));
-            if of_box(&key) {
-                look.field(now, &key, &held, &sides, None, &mut puts)?;
-                continue;
-            }
-            let given = |fields: &Map<String, Value>| fields.get(&key).filter(|value| !value.is_null()).cloned();
-            let (value, changed) = (given(its), given(its) != given(&before));
-            let Some(value) = value else {
-                // One that the change of tool took out. One that neither had is the other's.
-                if held.is_some() && (both || changed) {
-                    puts.push(Put::Gone(now.clone(), Prop::Map(key)));
-                }
-                continue;
+        let parted = parted.clone();
+        let states = [&parted[..], one, other].map(|heads| self.at(seen, id, heads));
+        Ok(Some(states).filter(|[_, one, other]| one.fields.is_some() && other.fields.is_some()))
+    }
+
+    /// How the settings of the boxes that `sides` changed apart are set right, and what the sides had whose tool doesn't stand, by its key.
+    pub(super) fn settle_settings(&mut self, seen: &mut Seen<'_>, sides: &[ChangeHash]) -> Result<(Vec<Put>, BTreeMap<String, Apart>), Error> {
+        // What's told of already stays so where a side goes on without knowing.
+        let kept = self.apart_unknown(seen, sides)?;
+        let (mut all, mut apart) = (vec![], kept.clone());
+        let mut ids = BTreeSet::new();
+        for nth in 1..sides.len() {
+            ids.extend(self.pair(&mut seen.pairs, seen.boxes, seen.names, &sides[..nth], &sides[nth..=nth])?.1.iter().cloned());
+        }
+        for id in &ids {
+            let Some(now) = self.fields_at_heads(seen.boxes, id, &self.heads) else { continue };
+            let is = materialize(&self.doc, &now, AmValue::Object(ObjType::Map), "", None)?;
+            let tool = is.get("tool").cloned();
+            let stands = |side: &ChangeHash| {
+                let heads = std::slice::from_ref(side);
+                let own = self.fields_at_heads(seen.boxes, id, heads).and_then(|fields| said_in(&self.doc, &fields, "tool", heads));
+                name_of(own.as_ref()) == name_of(tool.as_ref())
             };
-            let whole = !(value.is_object() || value.is_array()) || ["lora", "models"].contains(&&key[..]);
-            if ["tool", "node_kind"].contains(&&key[..]) || whole && (both || changed) || both && given(others).is_none() {
-                look.as_side(now, &key, &held, &look.child(own, &key), &value, own.heads, &mut puts)?;
-            } else {
-                look.field(now, &key, &held, &sides, Some(own.heads), &mut puts)?;
+            let (with, without): (Vec<ChangeHash>, Vec<ChangeHash>) = sides.iter().copied().partition(stands);
+            let mut puts = Puts::default();
+            // What no tool brings goes by the values alone, and so does all between the sides that have the tool that stands. More than two go in
+            // pairs: each with what's decided of those before it.
+            let (own, brought): (fn(&str) -> bool, fn(&str) -> bool) = (of_box, |key| !of_box(key));
+            for (sides, takes) in [(sides, own), (&with[..], brought)] {
+                for nth in 1..sides.len() {
+                    let Some([was, one, other]) = self.parted_at(seen, id, &sides[..nth], &sides[nth..=nth])? else { continue };
+                    let look = Settings { doc: &self.doc, was: &was, one: &one, other: &other, prose: Prose::of(tool.as_ref(), self.packages.as_deref()) };
+                    let had = look.map(&now, [&was, &one, &other].map(|at| at.fields.clone()), false, takes, &mut puts)?;
+                    let had = Apart { id: id.clone(), other: had, stands: Map::new() };
+                    apart.insert(had.key(), had);
+                }
             }
+            let mut others = Puts::default();
+            for side in without.iter().filter(|_| !with.is_empty()) {
+                let Some([was, own, other]) = self.parted_at(seen, id, &with, std::slice::from_ref(side))? else { continue };
+                let look = Settings { doc: &self.doc, was: &was, one: &own, other: &other, prose: Prose::of(tool.as_ref(), self.packages.as_deref()) };
+                let (found, had, went_on) = look.of_two_tools(&now, &kept, id, &puts)?;
+                // One with nothing in it is taken out (`apart_rows`).
+                went_on.into_iter().for_each(|key| _ = apart.entry(key).and_modify(|apart| apart.other.clear()));
+                apart.insert(had.key(), had);
+                for put in found.all.into_iter().flatten() {
+                    let place = put.place();
+                    match others.get(&place) {
+                        // Two sides want different values there.
+                        Some(held) if *held != put => match look.as_it_stands(&put)? {
+                            Some(put) => others.set(put),
+                            None => others.drop(&place),
+                        },
+                        _ => others.set(put),
+                    }
+                }
+            }
+            for put in others.all.into_iter().flatten() {
+                if puts.get(&put.place()).is_none_or(|held| matches!(held, Put::Left(..))) { puts.set(put) }
+            }
+            all.extend(puts.all.into_iter().flatten().filter(|put| !matches!(put, Put::Left(..))));
         }
-        let changed = |(field, value): &(&String, &Value)| {
-            !of_box(field) && *field != "node_kind" && before.get(*field) != Some(*value) && !(its.contains_key(*field) && look.is_prose(field, &look.child(own, field)))
-        };
-        let mut other: Map<String, Value> = others.iter().filter(changed).map(|(field, value)| (field.clone(), value.clone())).collect();
-        // One that lost before and went on, not knowing of it: this is what it has by now.
-        let had = |(field, value): (&String, &Value)| missing(value, before.get(field).unwrap_or(&Value::Null)).is_none();
-        let went_on: Vec<_> = kept.iter().filter(|(_, lost)| lost.id == id && lost.other.iter().all(had)).collect();
-        for field in went_on.iter().flat_map(|(_, lost)| lost.other.keys()) {
-            other.extend(others.get(field).map(|value| (field.clone(), value.clone())));
-        }
-        Ok((puts, Some(Apart { id: id.to_owned(), other, stands: Map::new() }), went_on.into_iter().map(|(key, _)| key.clone()).collect()))
+        Ok((all, apart))
     }
 
     pub(super) fn put_right(&mut self, puts: &[Put]) -> Result<(), Error> {
@@ -182,6 +247,7 @@ impl Document {
             match put {
                 Put::Value(parent, prop, value) => put_changed(&mut self.doc, parent, prop.clone(), None, value, false)?,
                 Put::Gone(parent, prop) => self.doc.delete(parent, prop.clone()).map_err(invalid)?,
+                Put::Left(..) => {}
                 Put::Anew(parent, key, value, tool) => {
                     if self.doc.get(parent, key.as_str()).map_err(invalid)?.is_some() {
                         self.doc.delete(parent, key.as_str()).map_err(invalid)?;
@@ -192,18 +258,6 @@ impl Document {
             }
         }
         Ok(())
-    }
-
-    /// What `own` has where `put` puts something. None: it has no such place.
-    pub(super) fn put_as(&self, put: &Put, own: &At<'_>) -> Result<Option<Put>, Error> {
-        let (Put::Value(parent, Prop::Map(key), _) | Put::Gone(parent, Prop::Map(key)) | Put::Anew(parent, key, ..)) = put else { return Ok(None) };
-        let tool = own.fields.as_ref().and_then(|fields| self.doc.get_at(fields, "tool", own.heads).ok()?).and_then(|(value, _)| value.to_str().map(Value::from));
-        let look = Settings { doc: &self.doc, was: own, one: own, other: own, prose: Prose::of(tool.as_ref(), None) };
-        let value = look.value(0, key, &look.held(Some(parent), &Prop::Map(key.clone()), 0)?)?;
-        let held = self.doc.get(parent, key.as_str()).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
-        let mut puts = vec![];
-        look.put(parent, key, &held, value, &mut puts)?;
-        Ok(puts.pop())
     }
 
     /// The rows for `found`, by what the boxes say in the end, and which have nothing to tell any more.
@@ -220,18 +274,13 @@ impl Document {
     }
 
     /// Those that one of `sides` tells of and another doesn't have, so that it can have changed the box without knowing.
-    pub(super) fn apart_unknown(&self, boxes: &ObjId, sides: &[ChangeHash], called: &[Side]) -> Result<BTreeMap<String, Apart>, Error> {
+    fn apart_unknown(&self, seen: &mut Seen<'_>, sides: &[ChangeHash]) -> Result<BTreeMap<String, Apart>, Error> {
         let mut found = BTreeMap::new();
         for (key, apart) in self.apart_all() {
-            let has: Vec<bool> = sides.iter().map(|side| self.doc.get_at(ROOT, key.as_str(), std::slice::from_ref(side)).is_ok_and(|held| held.is_some())).collect();
-            if has.iter().all(|has| *has) {
-                continue;
-            }
-            for nth in (0..sides.len()).filter(|nth| has[*nth]) {
-                let heads = std::slice::from_ref(&sides[nth]);
-                let at = At { heads, fields: self.fields_at_heads(boxes, &apart.id, heads), called: &called[nth] };
-                if apart.holds(&Settings { doc: &self.doc, was: &at, one: &at, other: &at, prose: Prose::of(None, None) }.all(&at)?) {
-                    found.insert(key.clone(), apart.clone());
+            let (has, not): (Vec<ChangeHash>, Vec<ChangeHash>) = sides.iter().copied().partition(|side| self.doc.get_at(ROOT, key.as_str(), std::slice::from_ref(side)).is_ok_and(|held| held.is_some()));
+            for side in has.iter().filter(|_| !not.is_empty()) {
+                if apart.holds(&all(&self.doc, &self.at(seen, &apart.id, std::slice::from_ref(side)))?) {
+                    found.insert(key.clone(), apart);
                     break;
                 }
             }
@@ -258,120 +307,203 @@ impl Document {
     }
 }
 
+/// A tool without its release; none counts as one.
+fn name_of(tool: Option<&Value>) -> &str {
+    tool.and_then(Value::as_str).map(plain).unwrap_or_default()
+}
+
+fn said_in(doc: &AutoCommit, parent: &ObjId, key: &str, heads: &[ChangeHash]) -> Option<Value> {
+    let (value, id) = doc.get_at(parent, key, heads).ok()??;
+    said_at(doc, &id, value, heads).ok()
+}
+
+/// All fields at `at`, each mention as that side meant it.
+fn all(doc: &AutoCommit, at: &At) -> Result<Map<String, Value>, Error> {
+    let Some(fields) = &at.fields else { return Ok(Map::new()) };
+    let Value::Object(mut all) = said_at(doc, fields, AmValue::Object(ObjType::Map), &at.heads)? else { return Ok(Map::new()) };
+    all.iter_mut().for_each(|(field, value)| rename_field_mentions(field, value, &|said| at.called.now(said)));
+    Ok(all)
+}
+
+/// One box as two sides have it, and where they parted. If they have different tools, it's `one`'s that stands.
 struct Settings<'a> {
     doc: &'a AutoCommit,
-    was: &'a At<'a>,
-    one: &'a At<'a>,
-    other: &'a At<'a>,
+    was: &'a At,
+    one: &'a At,
+    other: &'a At,
     /// What the tool that stands marks.
     prose: Prose<'a>,
 }
 
 impl Settings<'_> {
-    /// All fields at `at`, each mention as that side meant it.
-    fn all(&self, at: &At<'_>) -> Result<Map<String, Value>, Error> {
-        let Some(fields) = &at.fields else { return Ok(Map::new()) };
-        let Value::Object(mut all) = said_at(self.doc, fields, AmValue::Object(ObjType::Map), at.heads)? else { return Ok(Map::new()) };
-        all.iter_mut().for_each(|(field, value)| rename_field_mentions(field, value, &|said| at.called.now(said)));
-        Ok(all)
+    /// What `one`, whose tool stands, makes of box `id`, whose fields are at `now` in the merge: which fields it has says which its tool takes. And
+    /// what `other` had, and which of `kept` that takes the place of. `decided`: what the sides with that tool made of it already.
+    fn of_two_tools(&self, now: &ObjId, kept: &BTreeMap<String, Apart>, id: &str, decided: &Puts) -> Result<(Puts, Apart, Vec<String>), Error> {
+        let [before, mut its, others] = [all(self.doc, self.was)?, all(self.doc, self.one)?, all(self.doc, self.other)?];
+        let settled = |key: &str| decided.get(&format!("{now} {}", Prop::Map(key.to_owned()))).and_then(Put::value);
+        for key in self.doc.keys(now).chain(its.keys().cloned().collect::<Vec<_>>()).collect::<BTreeSet<_>>() {
+            match settled(&key) {
+                Some(Value::Null) => _ = its.remove(&key),
+                Some(value) => _ = its.insert(key, value),
+                None => {}
+            }
+        }
+        // With another tool of its own, the other side says nothing for this one.
+        let both = name_of(before.get("tool")) != name_of(others.get("tool"));
+        let mut puts = Puts::default();
+        for key in self.doc.keys(now).chain(its.keys().cloned()).collect::<BTreeSet<_>>() {
+            let held = self.held_now(now, &key)?;
+            // Words go by their own rule (`settle_boxes`), where the tool has the field.
+            if key == format::ENHANCED || of_box(&key) || settled(&key).is_some() || its.contains_key(&key) && self.is_prose(&key, &held) {
+                continue;
+            }
+            let given = |fields: &Map<String, Value>| fields.get(&key).filter(|value| !value.is_null()).cloned();
+            let (value, changed) = (given(&its), given(&its) != given(&before));
+            let Some(value) = value else {
+                // One that the change of tool took out. One that neither had is the other's.
+                if held.is_some() && (both || changed) {
+                    puts.set(Put::Gone(now.clone(), Prop::Map(key)));
+                }
+                continue;
+            };
+            let whole = !(value.is_object() || value.is_array()) || ["lora", "models"].contains(&&key[..]);
+            if ["tool", "node_kind"].contains(&&key[..]) || whole && (both || changed) || both && given(&others).is_none() {
+                self.as_one(now, &key, &held, &value, &mut puts)?;
+            } else {
+                self.field(now, &key, &held, &[self.was, self.one, self.other].map(|at| self.child(at, &key)), true, &mut puts)?;
+            }
+        }
+        let changed = |(field, value): &(&String, &Value)| {
+            !of_box(field) && *field != "node_kind" && before.get(*field) != Some(*value) && !(its.contains_key(*field) && self.is_prose(field, &self.child(self.one, field)))
+        };
+        let mut other: Map<String, Value> = others.iter().filter(changed).map(|(field, value)| (field.clone(), value.clone())).collect();
+        // One that lost before and went on, not knowing of it: this is what it has by now.
+        let had = |(field, value): (&String, &Value)| missing(value, before.get(field).unwrap_or(&Value::Null)).is_none();
+        let went_on: Vec<_> = kept.iter().filter(|(_, lost)| lost.id == id && lost.other.iter().all(had)).collect();
+        for field in went_on.iter().flat_map(|(_, lost)| lost.other.keys()) {
+            other.extend(others.get(field).map(|value| (field.clone(), value.clone())));
+        }
+        Ok((puts, Apart { id: id.to_owned(), other, stands: Map::new() }, went_on.into_iter().map(|(key, _)| key.clone()).collect()))
+    }
+
+    /// What `one` has where `put` puts something. None: it has no such place, or the merge has the same there.
+    fn as_it_stands(&self, put: &Put) -> Result<Option<Put>, Error> {
+        let (Put::Value(parent, Prop::Map(key), _) | Put::Gone(parent, Prop::Map(key)) | Put::Anew(parent, key, ..)) = put else { return Ok(None) };
+        let value = self.value(1, key, &self.held(Some(parent), &Prop::Map(key.clone()), 1)?)?;
+        let mut puts = Puts::default();
+        self.put(parent, key, &self.held_now(parent, key)?, value, &mut puts)?;
+        Ok(puts.all.pop().flatten())
     }
 
     fn is_prose(&self, key: &str, held: &Held) -> bool {
         self.prose.has(key) || matches!(held, Some((AmValue::Object(ObjType::Text), _))) && self.prose.keeps(key)
     }
 
-    fn at(&self, side: usize) -> &At<'_> {
+    fn at(&self, side: usize) -> &At {
         [self.was, self.one, self.other][side]
     }
 
-    fn child(&self, at: &At<'_>, key: &str) -> Held {
-        self.doc.get_at(at.fields.as_ref()?, key, at.heads).ok()?.map(|(value, id)| (value.to_owned(), id))
+    fn child(&self, at: &At, key: &str) -> Held {
+        self.doc.get_at(at.fields.as_ref()?, key, &at.heads).ok()?.map(|(value, id)| (value.to_owned(), id))
     }
 
     fn value(&self, side: usize, field: &str, held: &Held) -> Result<Value, Error> {
         let Some((value, id)) = held else { return Ok(Value::Null) };
-        let mut value = said_at(self.doc, id, value.clone(), self.at(side).heads)?;
+        let mut value = said_at(self.doc, id, value.clone(), &self.at(side).heads)?;
         rename_field_mentions(field, &mut value, &|said| self.at(side).called.now(said));
         Ok(value)
     }
 
     fn held(&self, parent: Option<&ObjId>, prop: &Prop, side: usize) -> Result<Held, Error> {
         let Some(parent) = parent else { return Ok(None) };
-        Ok(self.doc.get_at(parent, prop.clone(), self.at(side).heads).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id)))
+        Ok(self.doc.get_at(parent, prop.clone(), &self.at(side).heads).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id)))
     }
 
-    /// Goes through a map as it's now and as the three have it. `stands`: the heads of the side whose tool stands, if they have different ones. Gives
-    /// what one side made of a list that didn't stand (`field`), by its key.
-    fn map(&self, now: &ObjId, sides: [Option<ObjId>; 3], stands: Option<&[ChangeHash]>, puts: &mut Vec<Put>) -> Result<Map<String, Value>, Error> {
+    fn held_now(&self, now: &ObjId, key: &str) -> Result<Held, Error> {
+        Ok(self.doc.get(now, key).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id)))
+    }
+
+    /// Goes through a map as it's now and as the three have it. `stands`: `one`'s value does where both changed it. Gives what one side made of a
+    /// list that didn't stand (`field`), by its key.
+    fn map(&self, now: &ObjId, sides: [Option<ObjId>; 3], stands: bool, takes: fn(&str) -> bool, puts: &mut Puts) -> Result<Map<String, Value>, Error> {
         let mut keys: BTreeSet<String> = self.doc.keys(now).collect();
         for (side, map) in sides.iter().enumerate().skip(1) {
-            keys.extend(map.iter().flat_map(|map| self.doc.keys_at(map, self.at(side).heads)));
+            keys.extend(map.iter().flat_map(|map| self.doc.keys_at(map, &self.at(side).heads)));
         }
         let mut lost = Map::new();
-        for key in keys {
-            let held = self.doc.get(now, key.as_str()).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
+        for key in keys.into_iter().filter(|key| takes(key) && !OWN_PROSE.contains(&&key[..]) && key != format::ENHANCED) {
             let prop = Prop::Map(key.clone());
             let each = [self.held(sides[0].as_ref(), &prop, 0)?, self.held(sides[1].as_ref(), &prop, 1)?, self.held(sides[2].as_ref(), &prop, 2)?];
-            let text = held.iter().chain(each.iter().flatten()).any(|(value, _)| matches!(value, AmValue::Object(ObjType::Text)));
-            if text || OWN_PROSE.contains(&&key[..]) || key == format::ENHANCED {
-                continue;
-            }
-            let other = self.field(now, &key, &held, &each, stands, puts)?;
+            let other = self.field(now, &key, &self.held_now(now, &key)?, &each, stands, puts)?;
             lost.extend(other.map(|other| (key, other)));
         }
         Ok(lost)
     }
 
     /// The same in a list or a map that is one object on both sides, and so is each row that's in both.
-    fn inside(&self, kind: ObjType, now: &ObjId, sides: &[Held; 3], stands: Option<&[ChangeHash]>, puts: &mut Vec<Put>) -> Result<(), Error> {
+    fn inside(&self, kind: ObjType, now: &ObjId, sides: &[Held; 3], stands: bool, puts: &mut Puts) -> Result<(), Error> {
         let there = |side: usize| sides[side].as_ref().filter(|(value, id)| matches!(value, AmValue::Object(found) if *found == kind) && id == now).map(|(_, id)| id.clone());
         let ids = [0, 1, 2].map(there);
         if kind == ObjType::Map {
-            self.map(now, ids, stands, puts)?;
+            self.map(now, ids, stands, |_| true, puts)?;
         } else if kind == ObjType::List {
-            let rows = [0, 1, 2].map(|side| ids[side].iter().flat_map(|list| self.doc.list_range_at(list, .., self.at(side).heads)).map(|item| item.id().to_string()).collect::<BTreeSet<_>>());
+            let rows = [0, 1, 2].map(|side| ids[side].iter().flat_map(|list| self.doc.list_range_at(list, .., &self.at(side).heads)).map(|item| item.id().to_string()).collect::<BTreeSet<_>>());
             for item in self.doc.list_range(now, ..).collect::<Vec<_>>() {
                 let row = item.id();
                 let there = [0, 1, 2].map(|side| rows[side].contains(&row.to_string()).then(|| row.clone()));
                 if matches!(item.value, ValueRef::Object(ObjType::Map)) && there[1].is_some() && there[2].is_some() {
-                    self.map(&row, there, stands, puts)?;
+                    self.map(&row, there, stands, |_| true, puts)?;
                 }
             }
         }
         Ok(())
     }
 
-    /// One field: the one's who alone changed it. Where both did, a single value is left as the merge has it, or is that of the side at `stands`. A
-    /// list or a map merges by items as long as it's one object. If one side has another, as it was put anew or taken out, what's changed in the
-    /// old one is in none that anybody sees. So it goes by what the sides say then, and where both changed it, by what the two changes make of
-    /// it. Gives what the other side made of it in that case.
-    fn field(&self, now: &ObjId, key: &str, held: &Held, sides: &[Held; 3], stands: Option<&[ChangeHash]>, puts: &mut Vec<Put>) -> Result<Option<Value>, Error> {
+    /// One field: the one's who alone changed it. Where both did, a single value is left as the merge has it, or is `one`'s if that `stands`. A list
+    /// or a map merges by items as long as it's one object. If one side has another, as it was put anew or taken out, what's changed in the old one
+    /// is in none that anybody sees. So it goes by what the sides say then, and where both changed it, by what the two changes make of it. Gives
+    /// what the other side made of it in that case. What's in `puts` already is what was decided of the sides that `one` is. Text has a rule of its
+    /// own.
+    fn field(&self, now: &ObjId, key: &str, held: &Held, sides: &[Held; 3], stands: bool, puts: &mut Puts) -> Result<Option<Value>, Error> {
+        let any = |of: fn(&AmValue<'static>) -> bool| held.iter().chain(sides.iter().flatten()).any(|(value, _)| of(value));
+        let single = !any(|value| matches!(value, AmValue::Object(_)));
+        let left = Put::Left(now.clone(), Prop::Map(key.to_owned()));
+        let decided = puts.get(&left.place()).cloned();
+        if any(|value| matches!(value, AmValue::Object(ObjType::Text))) || decided.as_ref() == Some(&left) {
+            return Ok(None);
+        }
         let object = |held: &Held| held.as_ref().and_then(|(value, id)| match value {
             AmValue::Object(kind) => Some((*kind, id.clone())),
             _ => None,
         });
-        if let Some((kind, id)) = object(held) && [1, 2].iter().all(|side| object(&sides[*side]).is_some_and(|(_, own)| own == id)) {
+        if decided.is_none() && let Some((kind, id)) = object(held) && [1, 2].iter().all(|side| object(&sides[*side]).is_some_and(|(_, own)| own == id)) {
             self.inside(kind, &id, sides, stands, puts)?;
             return Ok(None);
         }
-        let [was, one, other] = [self.value(0, key, &sides[0])?, self.value(1, key, &sides[1])?, self.value(2, key, &sides[2])?];
-        let single = !held.iter().chain(sides.iter().flatten()).any(|(value, _)| matches!(value, AmValue::Object(_)));
+        // Of two Characters, or two cuts made where there was none, one stands: together they're neither.
+        if !single && (of_box(key) || key == "tracks" && sides[0].is_none()) {
+            return Ok(None);
+        }
+        let decided = decided.and_then(|put| put.value());
+        let settled = decided.is_some();
+        let (was, other) = (self.value(0, key, &sides[0])?, self.value(2, key, &sides[2])?);
+        let one = decided.map_or_else(|| self.value(1, key, &sides[1]), Ok)?;
         let mut lost = None;
         let wanted = match () {
-            // Two values from before are told of until somebody changes it.
-            _ if single && one == was && other == was => return Ok(None),
+            // As it was decided. And two values from before are told of until somebody changes it.
+            _ if other == was && (settled || single && one == was) => return Ok(None),
             _ if one == other || other == was => one,
             _ if one == was => other,
-            _ if single && stands.is_none() => return Ok(None),
+            _ if single && !stands => {
+                puts.set(left);
+                return Ok(None);
+            }
+            _ if single => one,
             _ => {
-                let first = stands.map_or_else(|| object(held).is_none() || object(held) == object(&sides[1]), |heads| heads == self.one.heads);
+                let first = stands || object(held).is_none() || object(held) == object(&sides[1]);
                 let (mine, others) = if first { (one, other) } else { (other, one) };
-                if single {
-                    mine
-                } else {
-                    lost = missing(&others, &was);
-                    saved_over(&self.prose, key, &was, &mine, &others)
-                }
+                lost = missing(&others, &was);
+                saved_over(&self.prose, key, &was, &mine, &others)
             }
         };
         self.put(now, key, held, wanted, puts)?;
@@ -379,19 +511,20 @@ impl Settings<'_> {
     }
 
     /// Puts `wanted` in `now`, if the merge says another there, or has another beside it.
-    fn put(&self, now: &ObjId, key: &str, held: &Held, wanted: Value, puts: &mut Vec<Put>) -> Result<(), Error> {
+    fn put(&self, now: &ObjId, key: &str, held: &Held, wanted: Value, puts: &mut Puts) -> Result<(), Error> {
         let prop = Prop::Map(key.to_owned());
-        let Some((value, id)) = held else {
-            if !wanted.is_null() {
-                puts.push(self.anew(now, key, wanted));
-            }
-            return Ok(());
+        let same = match held {
+            Some((value, id)) => materialize(self.doc, id, value.clone(), "", None)? == wanted && !self.several(now, &prop, &wanted)?,
+            None => wanted.is_null(),
         };
-        if materialize(self.doc, id, value.clone(), "", None)? == wanted && !self.several(now, &prop, &wanted)? {
-            return Ok(());
+        if same {
+            puts.drop(&format!("{now} {prop}"));
+        } else if wanted.is_null() {
+            // A field that was taken out is no field with nothing in it.
+            puts.set(Put::Gone(now.clone(), prop));
+        } else {
+            puts.set(self.anew(now, key, wanted));
         }
-        // A field that was taken out is no field with nothing in it.
-        puts.push(if wanted.is_null() { Put::Gone(now.clone(), prop) } else { self.anew(now, key, wanted) });
         Ok(())
     }
 
@@ -410,21 +543,20 @@ impl Settings<'_> {
         Ok(false)
     }
 
-    /// `key` in `now` as the side at `heads` has it: `value`.
-    #[allow(clippy::too_many_arguments)]
-    fn as_side(&self, now: &ObjId, key: &str, held: &Held, side: &Held, value: &Value, heads: &[ChangeHash], puts: &mut Vec<Put>) -> Result<(), Error> {
+    /// `key` in `now` as `one` has it: `value`.
+    fn as_one(&self, now: &ObjId, key: &str, held: &Held, value: &Value, puts: &mut Puts) -> Result<(), Error> {
         let mut within = vec![];
-        let same = match (held, side) {
-            (Some(held), Some(side)) => self.same_as(now, Prop::Map(key.to_owned()), held, side, value, heads, &mut within)?,
+        let same = match (held, self.child(self.one, key)) {
+            (Some(held), Some(own)) => self.same_as(now, Prop::Map(key.to_owned()), held, &own, value, &mut within)?,
             _ => false,
         };
-        if same { puts.append(&mut within) } else { puts.push(self.anew(now, key, value.clone())) }
+        if !same { within = vec![self.anew(now, key, value.clone())] }
+        within.into_iter().for_each(|put| puts.set(put));
         Ok(())
     }
 
-    /// What makes `held` say `value`, as the side at `heads` has it in `side`, by taking out and putting back values alone. False: it needs more.
-    #[allow(clippy::too_many_arguments)]
-    fn same_as(&self, parent: &ObjId, prop: Prop, held: &(AmValue<'static>, ObjId), side: &(AmValue<'static>, ObjId), value: &Value, heads: &[ChangeHash], puts: &mut Vec<Put>) -> Result<bool, Error> {
+    /// What makes `held` say `value`, as `one` has it in `side`, by taking out and putting back values alone. False: it needs more.
+    fn same_as(&self, parent: &ObjId, prop: Prop, held: &(AmValue<'static>, ObjId), side: &(AmValue<'static>, ObjId), value: &Value, puts: &mut Vec<Put>) -> Result<bool, Error> {
         match (&held.0, &side.0) {
             (AmValue::Object(ObjType::Map), AmValue::Object(ObjType::Map)) if held.1 == side.1 => {
                 let Some(fields) = value.as_object() else { return Ok(false) };
@@ -433,19 +565,19 @@ impl Settings<'_> {
                 }
                 for (key, value) in fields {
                     let is = self.doc.get(&held.1, key.as_str()).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
-                    let was = self.doc.get_at(&held.1, key.as_str(), heads).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
+                    let was = self.doc.get_at(&held.1, key.as_str(), &self.one.heads).map_err(invalid)?.map(|(value, id)| (value.to_owned(), id));
                     let (Some(is), Some(was)) = (is, was) else {
                         if value.is_object() || value.is_array() { return Ok(false) }
                         puts.push(Put::Value(held.1.clone(), Prop::Map(key.clone()), value.clone()));
                         continue;
                     };
-                    if !self.same_as(&held.1, Prop::Map(key.clone()), &is, &was, value, heads, puts)? { return Ok(false) }
+                    if !self.same_as(&held.1, Prop::Map(key.clone()), &is, &was, value, puts)? { return Ok(false) }
                 }
                 Ok(true)
             }
             (AmValue::Object(ObjType::List), AmValue::Object(ObjType::List)) if held.1 == side.1 => {
                 let Some(items) = value.as_array() else { return Ok(false) };
-                let mine: Vec<(ObjId, AmValue<'static>)> = self.doc.list_range_at(&side.1, .., heads).map(|item| (item.id(), item.value.into_value().to_owned())).collect();
+                let mine: Vec<(ObjId, AmValue<'static>)> = self.doc.list_range_at(&side.1, .., &self.one.heads).map(|item| (item.id(), item.value.into_value().to_owned())).collect();
                 let there: Vec<(ObjId, AmValue<'static>)> = self.doc.list_range(&held.1, ..).map(|item| (item.id(), item.value.into_value().to_owned())).collect();
                 if !mine.iter().all(|(id, _)| there.iter().any(|(is, _)| is == id)) {
                     return Ok(false);
@@ -453,7 +585,7 @@ impl Settings<'_> {
                 for (index, (id, is)) in there.iter().enumerate() {
                     if let Some(at) = mine.iter().position(|(own, _)| own == id) && matches!(is, AmValue::Object(_)) {
                         let (own, was) = &mine[at];
-                        if !self.same_as(&held.1, Prop::Seq(index), &(is.clone(), id.clone()), &(was.clone(), own.clone()), &items[at], heads, puts)? { return Ok(false) }
+                        if !self.same_as(&held.1, Prop::Seq(index), &(is.clone(), id.clone()), &(was.clone(), own.clone()), &items[at], puts)? { return Ok(false) }
                     }
                 }
                 // From the end, so that each place is still the one it was.
