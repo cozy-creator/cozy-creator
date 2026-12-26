@@ -925,7 +925,7 @@ impl Calcifer {
             // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
             // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
             // for it only if this one replaced another, which the row still names.
-            let placing = Some(placing).filter(|_| item.exported_rev.is_some());
+            let placing = item.exported_rev.is_some().then_some(placing);
             // Refused, it's tried again, and the file stays: it may be an earlier take's of the same bytes.
             platform::durable::for_good(&kept).map_err(|e| Failure::Unstored(e.to_string()))?;
             let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
