@@ -1626,7 +1626,9 @@ impl<'a> Binder<'a> {
             // Mirror `compile_project_prompt`'s trailing pinned `first_frame` / `last_frame` slots
             // (resolving `<BoxName>` mentions because `prompt` is bound before those fields!).
             for slot_role in ["first_frame", "last_frame"] {
-                if let Some(bound_file) = self.peek_slot_file(slot_role, "image")
+                if self.declared_slot(slot_role).is_some()
+                    && let Some(bound_file) = self.peek_slot_file(slot_role, "image")
+                    && bound_file.starts_with("sha256:")
                     && !media_meta
                         .iter()
                         .any(|m| m.asset == bound_file && m.role == slot_role)
@@ -3342,6 +3344,7 @@ mod tests {
                 mk_char("bob-id", "Bob", 'd', 'e', "tall knight"),
                 Boxed { id: "sophia-id".into(), name: "Sophia".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
                 Boxed { id: "vid-id".into(), name: "Video1".into(), at: None, fields: vec![("node_kind".into(), json!("video")), ("approved".into(), json!("v".repeat(64)))] },
+                Boxed { id: "shot-id".into(), name: "Shot".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
             ],
         };
         let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
@@ -3351,6 +3354,7 @@ mod tests {
             Standing::default(),
             Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash('f'))])), ..Default::default() },
             Standing { state: AssetState::Current(1), files: Some(Files::from([("video".into(), hash('v'))])), ..Default::default() },
+            Standing::default(),
         ];
         let gone = BTreeSet::new();
 
@@ -3546,6 +3550,84 @@ mod tests {
                 "bad selected_slots {bad_slots:?} must render Original prompt, never aliased rewrite: {stale_text}"
             );
         }
+
+        // 8. Stale CRDT `first_frame` retained after switching a box from `minimax-h3/generate`
+        //    to `minimax-h3-image/generate` (which has no `first_frame` slot) MUST NOT append a
+        //    phantom pinned slot 3 in `binder` — selecting `[1]` (Alice face only) succeeds cleanly!
+        let stale_ff_fields = Map::from_iter([
+            ("prompt".into(), json!("Tight headshot portrait of <Alice>.")),
+            ("first_frame".into(), json!("<Sophia>")),
+        ]);
+        let h3_img_builtin = api::builtins::find("minimax-h3-image").unwrap();
+        let h3_img_iface = h3_img_builtin.interface();
+        let h3_img_callable = h3_img_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let stale_ff_canonical = crate::enhance::compile_project_prompt(&Call {
+            name: "Shot",
+            tool: "minimax-h3-image/generate",
+            package: h3_img_builtin.package,
+            title: h3_img_builtin.spec.title,
+            callable: h3_img_callable,
+            fields: &stale_ff_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(5),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        })
+        .unwrap()
+        .expect("minimax-h3-image with stale first_frame compiles");
+        assert_eq!(
+            stale_ff_canonical.media.len(),
+            2,
+            "undeclared stale first_frame must not enter compiled media"
+        );
+        let stale_ff_enh = EnhancedPrompt {
+            prompt: Some("The woman shown in <Picture 1> is <Subject 1>. The target image shows a tight headshot portrait of <Subject 1>.".into()),
+            selected_slots: vec![1],
+            ..Default::default()
+        };
+        let stale_ff_bound = bind(&Call {
+            name: "Shot",
+            tool: "minimax-h3-image/generate",
+            package: h3_img_builtin.package,
+            title: h3_img_builtin.spec.title,
+            callable: h3_img_callable,
+            fields: &stale_ff_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(5),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&stale_ff_enh),
+        })
+        .unwrap();
+        assert!(
+            !stale_ff_bound
+                .warnings
+                .iter()
+                .any(|w| w.contains("invalid reference selection")),
+            "stale undeclared first_frame must not create a phantom pinned slot: {:?}",
+            stale_ff_bound.warnings
+        );
+        assert_eq!(stale_ff_bound.selected_slots, vec![1]);
+        assert_eq!(
+            stale_ff_bound.payload["prompt"]["text"],
+            json!(stale_ff_enh.prompt.as_deref().unwrap())
+        );
+        let stale_ff_refs: Vec<_> = stale_ff_bound.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect();
+        assert_eq!(stale_ff_refs, vec![json!(hash('b'))]);
     }
 
     #[test]

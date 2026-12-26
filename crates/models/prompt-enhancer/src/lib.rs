@@ -569,7 +569,7 @@ fn usable(
     answer: &ChildAskResponse,
     specs: &[InferableParamSpec],
     structured_output: bool,
-) -> Result<(String, BTreeMap<String, Value>, Option<Vec<String>>)> {
+) -> Result<(String, BTreeMap<String, Value>, Option<Vec<usize>>)> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
     let raw = answer.raw_text();
