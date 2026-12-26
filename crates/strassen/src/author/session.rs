@@ -32,6 +32,7 @@ use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, surviving_bytes, tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
+use crate::exec::heads::in_groups;
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -1399,7 +1400,7 @@ impl AuthorSession {
                 continue;
             }
             let step = match self.resolve_compiled(graph) {
-                Ok((compiled, ..)) => resident_step_bytes(graph, &compiled.ladder)?,
+                Ok((compiled, ..)) => resident_step_bytes(&compiled.ladder.graph, &compiled.ladder)?,
                 // Too much for the slots there are now. How much it is decides how many there can be.
                 Err(AuthorError::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. })) => {
                     let all = HardwareBudget { usable_vram_bytes: 1 << 50, vram_cap_bytes: None, ..self.spec.hw_budget };
@@ -1956,9 +1957,7 @@ impl AuthorSession {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let policy = self.spec.plan_search_policy_for(graph);
-            let ladder =
-                compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)?;
+            let ladder = self.plans_that_fit(graph)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 ladder,
@@ -1968,6 +1967,32 @@ impl AuthorSession {
             self.plan_cache_misses = self.plan_cache_misses.saturating_add(1);
             Ok((c, false, key))
         }
+    }
+
+    /// The plans of `graph`: whole wherever that fits, and else with its attention in the fewest groups of heads with
+    /// which it does.
+    fn plans_that_fit(&self, graph: &OpGraph) -> Result<PlanLadder, PlanError> {
+        let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
+        // Beside the step the card holds the run's tensors, and what the step gives out.
+        let kept = self.backend.tensor_store().resident_tensor_bytes() + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
+        let room = self.backend.memory_limit().unwrap_or(u64::MAX).min(budget.effective_cap_bytes()).saturating_sub(kept);
+        let least = |plans: &Result<PlanLadder, PlanError>| match plans {
+            Ok(ladder) => ladder.least_bytes().ok(),
+            Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => Some(*min_floor_bytes),
+            Err(_) => None,
+        };
+        let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
+        for groups in [2, 4, 8] {
+            let Some(needs) = least(&plans).filter(|&needs| needs > room) else { break };
+            let Some(cut) = in_groups(graph, groups) else { break };
+            tracing::info!(groups, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and its attention goes by groups of heads");
+            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
+            // Less than the whole needs, and no refusal in place of plans that run.
+            if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
+                plans = cut;
+            }
+        }
+        plans
     }
 
     fn query_free_vram_bytes(&self) -> Option<u64> {
@@ -2009,7 +2034,7 @@ impl AuthorSession {
     ) -> AuthorResult<(ExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
         let (exec_out, step_down) =
-            self.runner(&key).run_host(graph, &compiled.ladder, &mut self.backend, inputs)?;
+            self.runner(&key).run_host(&compiled.ladder.graph, &compiled.ladder, &mut self.backend, inputs)?;
         self.fits.insert(key, step_down.fit);
         self.record_plan_telemetry(&compiled, step_down.winning_tier_index);
         let st = self.backend.stats();
@@ -2108,7 +2133,7 @@ impl AuthorSession {
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
-        let ladder = &compiled.ladder;
+        let (ladder, graph) = (&compiled.ladder, &compiled.ladder.graph);
         let runner = self
             .runner(&key)
             .with_graph_capture(allow_graph_capture)
@@ -2119,6 +2144,7 @@ impl AuthorSession {
             runner = runner.with_room(None);
         }
         let of_draft_head = matches!(drafted, Drafted::Head);
+        self.backend.set_target_step((of_draft_head || self.draft_head.most_bytes > 0).then_some(self.last_step));
         if of_draft_head || parent.is_some() {
             let first = runner.first_rung(graph, ladder, &self.backend, inputs, output_bindings);
             let plan = ladder.plan(first)?;
@@ -2285,7 +2311,7 @@ impl AuthorSession {
         let own = own.iter().sum::<u64>();
         (self.draft_head.weights, self.draft_head.rounding) = (weights, rounding.min(own / 4));
         let [arena, ..] = resident_step_bytes(graph, ladder)?;
-        let activations = resident_step_bytes(head, &compiled.ladder)?.iter().sum::<u64>();
+        let activations = resident_step_bytes(&compiled.ladder.graph, &compiled.ladder)?.iter().sum::<u64>();
         Ok(own + own / 4 + activations.saturating_sub(arena))
     }
 

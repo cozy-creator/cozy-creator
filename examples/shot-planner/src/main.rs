@@ -728,6 +728,10 @@ fn main() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const H3: strassen_media::timeline::Goes =
+        strassen_media::timeline::Goes { fps: 24, grid: strassen_media::FrameGrid::new(17, 5, 124, 362), carries: 22 };
+
     use plan::{Proposal, validate_brief_extraction};
     use strassen_media::timeline::{Kind, Rate};
 
@@ -1056,7 +1060,7 @@ mod tests {
 
         assert!(!planned.has_unresolved_review_shots);
         planned.video_timeline.validate().unwrap();
-        let exec_plan = planned.video_timeline.plan().unwrap();
+        let exec_plan = planned.video_timeline.plan(&H3).unwrap();
         assert_eq!(exec_plan.windows.len(), 3);
         assert_eq!(exec_plan.windows[0].kind, Kind::Edit);
         assert_eq!(exec_plan.windows[1].kind, Kind::Keep);
@@ -1503,7 +1507,7 @@ mod tests {
                 .prompt
                 .contains("<Character1>")
         );
-        let exec_plan = planned.video_timeline.plan().unwrap();
+        let exec_plan = planned.video_timeline.plan(&H3).unwrap();
         assert!(exec_plan.windows.iter().all(|w| w.kind == Kind::Edit));
     }
 
@@ -1616,7 +1620,7 @@ mod tests {
 
         assert!(planned.has_unresolved_review_shots);
         planned.video_timeline.validate().unwrap();
-        assert!(planned.video_timeline.plan().is_err());
+        assert!(planned.video_timeline.plan(&H3).is_err());
 
         assert_eq!(planned.shots[0].proposal, Proposal::Review);
         assert!(planned.shots[0].h3_prompt.is_none());

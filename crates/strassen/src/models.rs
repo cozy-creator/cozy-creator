@@ -29,6 +29,9 @@ pub struct DenoiseGeometry {
     /// Whether a step has fewer tokens if the video, or a clip it goes by, is shorter. The model says so.
     #[serde(default)]
     pub length_counts: bool,
+    /// The bytes that something else than a step needs at once at least, where the model knows of more than a step needs.
+    #[serde(default)]
+    pub beside_steps_bytes: u64,
 }
 
 impl DenoiseGeometry {
@@ -51,6 +54,7 @@ impl DenoiseGeometry {
             sequence_tokens: None,
             sol_steps: false,
             length_counts: false,
+            beside_steps_bytes: 0,
         }
     }
 
@@ -66,6 +70,7 @@ impl DenoiseGeometry {
             sequence_tokens: None,
             sol_steps: false,
             length_counts: false,
+            beside_steps_bytes: 0,
         }
     }
 
@@ -81,6 +86,7 @@ impl DenoiseGeometry {
             sequence_tokens: None,
             sol_steps: false,
             length_counts: false,
+            beside_steps_bytes: 0,
         }
     }
 
@@ -125,6 +131,11 @@ impl DenoiseGeometry {
 
     pub const fn with_sol_steps(mut self, sol_steps: bool) -> Self {
         self.sol_steps = sol_steps;
+        self
+    }
+
+    pub const fn with_beside_steps_bytes(mut self, bytes: u64) -> Self {
+        self.beside_steps_bytes = bytes;
         self
     }
 

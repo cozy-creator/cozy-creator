@@ -65,6 +65,31 @@ pub struct EnhanceInput {
     pub inferable_params: Vec<Value>,
 }
 
+/// The times one shot's segments cover, in seconds of the whole shot.
+pub const DIVIDE_SEGMENTS_TYPE_JSON: &str = r#"{"list":{"fields":[{"name":"start_s","type":"float"},{"name":"end_s","type":"float"}]}}"#;
+
+/// Typed JSON output schema for `_/prompt-enhancer/divide`.
+pub const DIVIDE_RESULT_JSON: &str = r#"{"fields":[{"name":"same","type":{"fields":[{"name":"look","type":"str"},{"name":"people","type":{"list":"str"}},{"name":"place","type":"str"},{"name":"light","type":"str"},{"name":"camera","type":"str"},{"name":"sound","type":"str"},{"name":"music","type":"str"}]}},{"name":"segments","type":{"list":{"fields":[{"name":"happens","type":"str"},{"name":"ends","type":"str"}]}}},{"name":"warnings","type":{"list":"str"}}]}"#;
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(
+    entrypoint = "divide",
+    summary = "Divide the description of one continuous shot into the segments a video model makes one after another: what stays the same in all of them, and for each what happens and how it ends. The caller says how many there are and how long, by what its model makes in one go."
+)]
+pub struct DivideInput {
+    /// The shot in the person's own words. Names in angle brackets are kept.
+    #[cozy(max_length = 1048576)]
+    pub prompt: String,
+    /// The segments in order, without gaps (`{ start_s, end_s }`).
+    #[cozy(min_length = 1, max_length = 64, type_json = DIVIDE_SEGMENTS_TYPE_JSON)]
+    pub segments: Vec<Value>,
+    /// The names in the prompt that the video model is shown in a picture: they're only named, never described.
+    #[cozy(default, max_length = 32)]
+    pub pictures: Vec<String>,
+    /// Optional checkpoint of the language model.
+    pub checkpoint: Option<String>,
+}
+
 const ENHANCE_CALLS: &[CallSpec] = &[
     CallSpec {
         package: "qwen4",
@@ -84,16 +109,37 @@ const ENHANCE_CALLS: &[CallSpec] = &[
     },
 ];
 
-const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<EnhanceInput>(OutputKind::Multi)
-    .with_slots(&[])
-    .with_module("prompt_enhancer")
-    .with_memoize(false, &[])
-    .with_accelerator(false)
-    .with_ephemeral_outputs(true)
-    .with_ephemeral(true)
-    .with_no_enhance(true)
-    .with_result_json(ENHANCE_RESULT_JSON)
-    .with_calls(ENHANCE_CALLS)];
+const DIVIDE_CALLS: &[CallSpec] = &[CallSpec {
+    package: "qwen4",
+    function: "ask",
+    accelerator: Some(true),
+    needs: None,
+    gpus: &[],
+    models: &[],
+}];
+
+const ENTRYPOINTS: &[EntrypointSpec] = &[
+    entrypoint_spec::<EnhanceInput>(OutputKind::Multi)
+        .with_slots(&[])
+        .with_module("prompt_enhancer")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_ephemeral_outputs(true)
+        .with_ephemeral(true)
+        .with_no_enhance(true)
+        .with_result_json(ENHANCE_RESULT_JSON)
+        .with_calls(ENHANCE_CALLS),
+    entrypoint_spec::<DivideInput>(OutputKind::Multi)
+        .with_slots(&[])
+        .with_module("prompt_enhancer")
+        .with_memoize(false, &[])
+        .with_accelerator(false)
+        .with_ephemeral_outputs(true)
+        .with_ephemeral(true)
+        .with_no_enhance(true)
+        .with_result_json(DIVIDE_RESULT_JSON)
+        .with_calls(DIVIDE_CALLS),
+];
 
 /// Canonical specification for `_/prompt-enhancer`.
 pub const SPEC: ModelSpec = ModelSpec {
