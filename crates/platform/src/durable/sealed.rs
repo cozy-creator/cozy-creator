@@ -48,6 +48,8 @@ pub fn open(path: &Path, flags: OpenFlags, wait: Duration) -> rusqlite::Result<C
         database.file_control(None::<&str>, FileControl::PersistWal(&mut 1))?;
         // With any limit the last close empties the log. This one never cuts it before that.
         database.query_row(&format!("PRAGMA journal_size_limit = {}", i64::MAX), [], |_| Ok(()))?;
+        // Tells a commit's flush from all others (`flush`).
+        database.pragma_update(None, "checkpoint_fullfsync", "ON")?;
         Ok(database)
     };
     let alone = || open(OpenFlags::SQLITE_OPEN_READ_WRITE).and_then(Alone::with);
@@ -489,8 +491,8 @@ unsafe extern "C" fn lock(
     }
 }
 
-/// A flush of a log: as its header is written, before a checkpoint, or as a commit ends, which may be left to `flushed_by`. Those two
-/// are asked for as `SQLITE_SYNC_FULL` then.
+/// A flush of a log: as its header is written, before a checkpoint, or as a commit ends, which may be left to `flushed_by`. The first two
+/// are asked for as `SQLITE_SYNC_FULL` (`open`).
 unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, how: c_int) -> c_int {
     // SAFETY: SQLite's own call, on the database that the log is of.
     unsafe {
@@ -626,7 +628,7 @@ pub fn flushed_by(database: &Connection, durable: &Durable) -> rusqlite::Result<
     // SAFETY: this module opened the file.
     unsafe { (*ours(file(database)?)).flushed = flushed };
     database.execute_batch(match flushed {
-        true => "PRAGMA checkpoint_fullfsync=ON; PRAGMA synchronous=FULL",
+        true => "PRAGMA synchronous=FULL",
         false => "PRAGMA synchronous=OFF",
     })
 }

@@ -777,16 +777,21 @@ fn a_refused_flush_is_refused_to_all_who_wait_for_it() {
     log.closed();
 }
 
-/// Another program's save is flushed before a checkpoint copies it, though this process wrote nothing since its own last flush.
+/// Another program's save is flushed before a checkpoint copies it, though this process wrote nothing since its own last flush. So too
+/// if the checkpoint has a connection of its own.
 #[test]
 fn a_checkpoint_flushes_what_another_saved() {
-    let project = Project::new();
-    let other = Connection::open(&project.path).unwrap();
-    other.execute_batch("PRAGMA synchronous=OFF").unwrap();
-    put(&other, 6).unwrap();
-    assert_eq!(project.cut(), 5);
-    copy_all(&project.writer, "PASSIVE").unwrap();
-    assert_eq!(project.cut(), 6);
+    for own in [true, false] {
+        let project = Project::new();
+        let other = Connection::open(&project.path).unwrap();
+        other.execute_batch("PRAGMA synchronous=OFF").unwrap();
+        put(&other, 6).unwrap();
+        assert_eq!(project.cut(), 5);
+        let beside = open(&project.path);
+        let copies = if own { &project.writer } else { &beside };
+        copy_all(copies, "PASSIVE").unwrap();
+        assert_eq!(project.cut(), 6);
+    }
 }
 
 /// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,

@@ -5769,6 +5769,24 @@ pub(crate) mod tests {
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
     }
 
+    /// cl-1659: only a write that begins the journal's log anew is refused with the disk. It goes once the disk takes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_ends_though_the_journal_was_empty_as_the_disk_refused_it() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal(|_| Ok(())).unwrap();
+        engine.empty_wal();
+        disk.refuse(true);
+        for _ in 0..2 {
+            assert!(crate::journal::unwritten(&engine.finish(&run, failed()).unwrap_err()));
+        }
+        disk.refuse(false);
+        assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
+    }
+
     /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. A project
     /// locks all the same.
     #[cfg(unix)]
