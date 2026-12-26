@@ -2409,6 +2409,9 @@ pub(crate) struct LmBucketKey {
     expert_slots: Option<SlotLayers>,
 }
 
+/// A model as [`room_of`] works it out for: its config, its weights and adapters, and the card's bytes.
+pub(crate) type LmRoomKey = (Option<[u8; 32]>, (u64, u64), u64);
+
 /// What an input after the fixed ones binds.
 #[derive(Debug, Clone, Copy)]
 enum Bound {
@@ -4043,7 +4046,7 @@ fn ended_partway(
         return err;
     }
     let why = match stop {
-        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said, on_card: false },
         StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
             "it ended partway; more `max_tokens` may finish it".to_owned()
         }
@@ -6812,11 +6815,30 @@ fn fit_experts<'r>(
     if head || !first_drafted || recorded.graph.expert_layers().is_empty() {
         return host.fit_experts(&[(&recorded.graph, head)], more);
     }
+    let (verify, reads) = drafted_round(host, session, model, step.mrope_4d, cap, direct, wrap)?;
+    more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
+    let Some(reads) = reads else {
+        return host.fit_experts(&[(&recorded.graph, false)], more);
+    };
+    more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
+    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
+}
+
+/// The steps of a drafted round, recorded: `model` checks the drafted tokens, and its draft head reads one, if it's handed anything.
+fn drafted_round<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    mrope_4d: bool,
+    cap: usize,
+    direct: bool,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<(Arc<RecordedLmGraph>, Option<Arc<RecordedLmGraph>>)> {
     const ROUND: usize = 1 + AUTO_DRAFT_K;
     let out_rows: [i32; ROUND] = std::array::from_fn(|i| i as i32);
     let round = Step {
         ids: &[0; ROUND],
-        mrope_4d: step.mrope_4d,
+        mrope_4d,
         out_rows: &out_rows,
         logits: true,
         argmax: true,
@@ -6825,20 +6847,16 @@ fn fit_experts<'r>(
         ..Step::default()
     };
     let verify = record_step(host, session, model, &round, cap, direct, direct)?;
-    more = more.max(missing_state(host, Some(&session.state.target), &session.copies, &verify.kept, cap)?);
     let mut row = verify.graph.outputs.get(1).and_then(|&v| verify.graph.value_desc(v)).cloned();
     if let Some(row) = &mut row {
         let axis = usize::from(row.shape.len() >= 3);
         row.shape[axis] = 1;
     }
-    let Some(row) = row.filter(|_| verify.has_hidden) else {
-        return host.fit_experts(&[(&recorded.graph, false)], more);
-    };
+    let Some(row) = row.filter(|_| verify.has_hidden) else { return Ok((verify, None)) };
     let carry = wrap(host.create_zeros(row)?, None);
     let read = Step { ids: &[0], out_rows: &[0], undo: false, carry: Some(&carry), ..round };
     let reads = record_step(host, session, model, &read, cap, direct, false)?;
-    more += missing_state(host, None, &BTreeMap::new(), &reads.kept, cap)?;
-    host.fit_experts(&[(&recorded.graph, false), (&verify.graph, false), (&reads.graph, true)], more)
+    Ok((verify, Some(reads)))
 }
 
 /// Runs `step` and keeps what it leaves; moving the session's end past it is the caller's. A step
@@ -6863,13 +6881,14 @@ fn run_step<'r>(
     let room = kv_bucket_capacity(step.room.max(step.cursor + n));
     let cap = session.state_read_by(head)?.cap.max(room);
 
-    // Kernels write in place only what is on the card.
+    // Kernels write in place only what is on the card. What a saved chat shares, which may have left it, is copied there
+    // or only read.
     let on_card = |host: &mut (dyn RequestHost + '_), t: &Tensor<'r>| {
         host.is_handle_cuda_resident(t.handle_id())
     };
     let mut direct = host.is_cuda_host()
         && step.media.is_none()
-        && session.state_read_by(head)?.values().all(|t| on_card(host, t));
+        && session.state_read_by(head)?.values().all(|t| !is_own(host, t) || on_card(host, t));
     let (ran, undo) = loop {
         let copies = direct && step.undo && n <= SHORT_STEP;
         let recorded = record_step(host, session, model, step, cap, direct, copies)?;
@@ -6892,8 +6911,10 @@ fn run_step<'r>(
             ready => ready?,
         };
         // Making room may have moved some off the card.
+        let state = &session.state_read_by(head)?.kept;
+        let mut written = recorded.kept.iter().filter(|k| k.left != Left::Whole).filter_map(|k| state.get(&k.key));
         if !direct
-            || (!fresh || session.state_read_by(head)?.values().all(|t| on_card(host, t)))
+            || (!fresh || written.all(|(_, t)| on_card(host, t)))
                 && (!copies || session.copies.values().all(|t| on_card(host, t)))
         {
             let ran = keep_step(host, session, step, &recorded, direct, wrap);
@@ -7273,25 +7294,19 @@ fn keeps_latest<'r>(
     Ok(recorded.kept.iter().any(|k| k.keep == Keep::Latest))
 }
 
-fn publish_prefixes<'s, 'r: 's>(
+fn publish_prefix(
     host: &mut (dyn RequestHost + '_),
-    sessions: impl Iterator<Item = &'s Session<'r>>,
+    session: &Session<'_>,
     model: &'static Lm,
     config_digest: [u8; 32],
 ) -> AuthorResult<()> {
-    let authority_scope = host.authority_scope().map(str::to_owned);
-    let weights_rev = host.weights_revision();
-    let entries: Vec<_> = sessions
-        .filter(|s| s.reusable && s.consumed > 0)
-        .map(|s| {
-            let prefix = prefix_input(s, authority_scope.clone(), model, config_digest, weights_rev);
-            Ok((prefix, s.state.map(|t| Ok::<_, AuthorError>(t.handle_id()))?))
-        })
-        .collect::<AuthorResult<_>>()?;
-    if !entries.is_empty() {
-        host.llm_prefix_store(entries)?;
+    if !session.reusable || session.consumed == 0 {
+        return Ok(());
     }
-    Ok(())
+    let authority_scope = host.authority_scope().map(str::to_owned);
+    let prefix = prefix_input(session, authority_scope, model, config_digest, host.weights_revision());
+    let state = session.state.map(|t| Ok::<_, AuthorError>(t.handle_id()))?;
+    host.llm_prefix_store(vec![(prefix, state)])
 }
 
 fn prefix_input(
@@ -7412,13 +7427,136 @@ fn undrafted_warning(policy: DraftPolicy) -> serde_json::Value {
     })
 }
 
-fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
+/// Why there's no room to draft in `session`, if so. What a saved chat shares may have left the card: a step copies it there first.
+fn no_room_to_draft(host: &dyn RequestHost, session: &Session<'_>) -> Option<&'static str> {
     let Some(headroom) = host.speculative_vram_headroom_bytes() else {
-        return false;
+        return Some("how much GPU memory is free isn't known");
     };
-    headroom >= AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES
-        && host.may_have_room_now()
-        && !session.state.values().any(|t| host.is_handle_host_spilled(t.handle_id()))
+    if headroom < AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES {
+        return Some("too little GPU memory is free");
+    }
+    if !host.may_have_room_now() {
+        return Some("a step was just refused GPU memory");
+    }
+    let left = |t: &Tensor<'_>| is_own(host, t) && host.is_handle_host_spilled(t.handle_id());
+    session.state.values().any(left).then_some("some of its state isn't on the GPU")
+}
+
+/// How long a conversation can get, in tokens ([`crate::Request::room`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// The longest that fits the card beside its model, with a second state for a question while it's summed up. A longer one
+    /// is read too, with the weights streamed if it must be, and refused only if not even its one state finds room.
+    pub fits: usize,
+    /// A chat is best summed up before it's longer than this.
+    pub target: usize,
+}
+
+/// The longest [`Room::target`], whatever the card has room for. A person shouldn't wait much more than half a minute until a chat
+/// is read again, as after a restart or another model's run. On an RTX 5090 that takes `qwen4-35b-a3b` 16 to 19 s with 101,000 tokens
+/// and 86 to 88 s with 194,000, and `qwen3.5-9b` 2.6 s with 18,000 and 52 to 55 s with 200,000. Worked out between those, this many
+/// take about 30 to 40 s.
+pub(crate) const LONGEST_CHAT: usize = 1 << 17;
+
+/// [`Room::fits`] of `session`'s conversation, `tokens` long, which `model` reads.
+pub(crate) fn room_of<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    tokens: usize,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<Option<usize>> {
+    let config = host.slot_config_json(&session.role)?;
+    let own = configured_max_context_len(&config);
+    let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own) };
+    // One piece fits wherever the model runs.
+    if tokens <= PROMPT_PIECE || limit <= PROMPT_PIECE {
+        return Ok(own);
+    }
+    let key = (session.config_digest, host.weights_revision(), card);
+    if let Some(&room) = host.lm_rooms().and_then(|rooms| rooms.get(&key)) {
+        return Ok(Some(room));
+    }
+    let began = Instant::now();
+    let drafts = model.draft.is_some() && config["has_mtp_draft"] == true;
+    let room = match room_on_card(host, session, model, limit, card, drafts, wrap) {
+        Ok(room) => room,
+        Err(why) => {
+            tracing::warn!("how long a conversation fits this card isn't known: {why}");
+            return Ok(own);
+        }
+    };
+    tracing::info!(room, limit, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
+    if let Some(rooms) = host.lm_rooms() {
+        rooms.insert(key, room);
+    }
+    Ok(Some(room))
+}
+
+/// Up to `limit` tokens. Plans a step at one to three lengths.
+fn room_on_card<'r>(
+    host: &mut (dyn RequestHost + '_),
+    session: &mut Session<'r>,
+    model: &'static Lm,
+    limit: usize,
+    card: u64,
+    drafts: bool,
+    wrap: &Wrap<'_, 'r>,
+) -> AuthorResult<usize> {
+    let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
+        let (ids, positions) = ([0; PROMPT_PIECE], [0; PROMPT_PIECE]);
+        let step = Step {
+            ids: &ids,
+            positions: &positions,
+            cursor: room - PROMPT_PIECE,
+            out_rows: &[PROMPT_PIECE as i32 - 1],
+            logits: true,
+            ..Step::default()
+        };
+        let mut recorded = record_step(host, session, model, &step, room, true, false)?;
+        if !recorded.in_place {
+            recorded = record_step(host, session, model, &step, room, false, false)?;
+        }
+        // Experts make way for the draft head and its state as well.
+        let head = match drafts && !recorded.graph.expert_layers().is_empty() {
+            true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
+            false => None,
+        };
+        let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph))?;
+        // Twice: a question during a summary needs a state of its own beside the summary's.
+        let kept = recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept));
+        let states = 2.0 * kept.map(|kept| kept.with_room(room).byte_len().unwrap_or(0)).sum::<u64>() as f64;
+        Ok((room, [whole as f64 + states, least as f64 + states]))
+    };
+    let far = kv_bucket_capacity(limit.min(LONGEST_CHAT));
+    let mut points = vec![takes(far)?];
+    if points[0].1[0] > card as f64 || far < limit {
+        if far / 2 > PROMPT_PIECE {
+            points.insert(0, takes(kv_bucket_capacity(far / 2))?);
+        }
+        if points[0].1[0] > card as f64 {
+            points.insert(0, takes(PROMPT_PIECE)?);
+        }
+    }
+    Ok(most_tokens(&points, card, limit))
+}
+
+/// How many tokens fit in `card` bytes, up to `limit`, by what each of `points` takes with all of the
+/// model's weights on the card that stay there and with as few as it runs with. The second counts only if the weights
+/// don't fit beside the shortest. What a step takes grows with the tokens, never slower than before.
+fn most_tokens(points: &[(usize, [f64; 2])], card: u64, limit: usize) -> usize {
+    let card = card as f64;
+    let by = usize::from(points[0].1[0] > card);
+    if points.last().is_some_and(|(tokens, takes)| *tokens >= limit && takes[by] <= card) {
+        return limit;
+    }
+    let shortest = points[0].0;
+    let segment = points.windows(2).rev().find(|ends| ends[0].1[by] <= card);
+    let room = segment.map_or(shortest as f64, |ends| {
+        let ((from, low), (to, high)) = ((ends[0].0 as f64, ends[0].1[by]), (ends[1].0 as f64, ends[1].1[by]));
+        if high <= low { limit as f64 } else { from + (to - from) * (card - low) / (high - low) }
+    });
+    (room as usize / 2048 * 2048).max(shortest).min(limit)
 }
 
 enum DecodeModeState {
@@ -7616,7 +7754,7 @@ pub(crate) fn start_generate<'s, 'r>(
         if let Some(limit) = max_ctx
             && prompt.len() + usize::from(opts.max_tokens > 0) > limit
         {
-            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit });
+            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit, on_card: false });
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
@@ -7703,7 +7841,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         st: ActiveDecodeState<'_>,
         stop_reason: StopReason,
         out_events: &mut VecDeque<TextDelta>,
-        staged_prefixes: &[Session<'r>],
     ) -> AuthorResult<Generated> {
         let (text, parts) = st.stream_acc.finish(host, out_events);
         let end_us = st.gen_t0.elapsed().as_micros() as u64;
@@ -7722,8 +7859,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
             decode_steps: st.decode_steps,
         });
 
-        // Validate required final grammar BEFORE publishing to the reusable prefix cache so a
-        // failed request NEVER leaks cached rows into `LlmPrefixCache` (Codex review #1)!
+        // An answer that its grammar refuses leaves nothing of what it said in the cache.
         if let Some(rules) = rules.filter(|_| stop_reason != StopReason::Cancelled) {
             rules.check(&text, || {
                 let (written, said) = (st.generated_tokens.len(), session.history.len());
@@ -7734,12 +7870,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
         // state taken after one can never be resumed: the point before the answer is the one to keep.
         let resumable =
             !session.state.target.recurrent() || session.history.turn_boundaries().is_empty();
-        publish_prefixes(
-            host,
-            staged_prefixes.iter().chain(resumable.then_some(session)),
-            model,
-            st.config_digest,
-        )?;
+        if resumable {
+            publish_prefix(host, session, model, st.config_digest)?;
+        }
 
         Ok(Generated {
             usage: Usage {
@@ -7825,7 +7958,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Some(Draft { mode: DraftMode::ShiftedOwnKv, .. })
                         )
                         && self.opts.max_tokens > 2
-                        && auto_draft_vram_ok(host, self.session);
+                        && no_room_to_draft(host, self.session).is_none();
                     tried_drafting = auto_eligible;
                     let initial_draft_k: usize = if has_filter {
                         0
@@ -7998,7 +8131,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     let prefill_tokens = (full_n - cached_len) as u64;
                     let pinned_evicted_before = host.backend_residency_counters().1;
                     let prefill_t0 = Instant::now();
-                    let mut staged_prefixes = Vec::with_capacity(checkpoint_ends.len());
                     if drafting {
                         host.maybe_inject_speculative_repair_fault("draft_rows_oom")?;
                     }
@@ -8040,8 +8172,12 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                                 // The weights and the target's state are there by now.
                                 let evicted = host.is_cuda_host()
                                     && host.backend_residency_counters().1 > pinned_evicted_before;
-                                if is_auto_draft && (evicted || !auto_draft_vram_ok(host, session)) {
-                                    undrafted = Some("too little GPU memory is free".to_owned());
+                                let no_room = match evicted {
+                                    true => Some("weights left the GPU for it"),
+                                    false => no_room_to_draft(host, session),
+                                };
+                                if let Some(why) = no_room.filter(|_| is_auto_draft) {
+                                    undrafted = Some(why.to_owned());
                                     return Ok(());
                                 }
                                 let hidden = out.hidden.as_ref().ok_or_else(|| AuthorError::InvalidOp {
@@ -8074,8 +8210,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         }
                         next_logits = read.logits;
                         if end == room && end < full_n {
-                            // Hold the boundary privately through suffix execution and validation.
-                            staged_prefixes.push(self.session.shared_state());
+                            // Saved before the rest is read, so that the copy it's read in is the only state it has to have on
+                            // the card. These rows are the prompt's own, and right whatever fails after them.
+                            publish_prefix(host, self.session, model, config_digest)?;
                         }
                     }
                     let next_logits = next_logits.ok_or_else(|| AuthorError::InvalidOp {
@@ -8157,11 +8294,9 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             st,
                             StopReason::MaxTokens,
                             out_events,
-                            &staged_prefixes,
                         )?;
                         return Ok(Some(out));
                     }
-                    publish_prefixes(host, staged_prefixes.iter(), model, config_digest)?;
                     self.phase = GeneratePhase::Decoding(Box::new(st));
                     Ok(None)
                     };
@@ -8171,6 +8306,17 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Ok(res)
                         }
                         Err(err) => {
+                            // Not even one state of it had room. Whoever can shorten it hears how long one fits.
+                            let prompt = self.prompt.len();
+                            let outgrown = !tried_drafting && err.outgrew_memory();
+                            let fits = outgrown.then(|| room_of(host, self.session, model, prompt, &wrap_tensor).ok()).flatten().flatten();
+                            let err = match fits.filter(|&fits| fits < prompt) {
+                                Some(limit) => {
+                                    tracing::warn!("a conversation of {prompt} tokens, where {limit} fit, has no room: {err}");
+                                    AuthorError::ContextLengthExceeded { prompt, limit, on_card: true }
+                                }
+                                None => err,
+                            };
                             previous.recorded_buckets = std::mem::take(&mut self.session.recorded_buckets);
                             *self.session = previous;
                             Err(err)
@@ -8183,7 +8329,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                     Ok(None) => None,
                     // A draft head also needs every prompt row the target read. The session is as it
                     // was, so the prompt can be read again with the memory of an undrafted answer.
-                    Err(e) if tried_drafting && e.is_oom() => {
+                    Err(e) if tried_drafting && e.lacks_room_on_card() => {
                         tracing::warn!("this answer isn't drafted: {e}");
                         self.draft = DraftPolicy::Off;
                         self.phase = undrafted;
@@ -8998,7 +9144,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             {
                                 ctrl.record_round(k, tentative_accepted.len());
                                 *draft_k = ctrl.current_k();
-                                if *draft_k > 0 && !auto_draft_vram_ok(host, self.session) {
+                                if *draft_k > 0 && no_room_to_draft(host, self.session).is_some() {
                                     *draft_k = 0;
                                     ctrl.disable();
                                 }
@@ -9028,7 +9174,6 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                         *st,
                         stop_reason,
                         out_events,
-                        &[],
                     )),
                     Ok(None) => {
                         if switch_to_lockstep {
@@ -9728,13 +9873,14 @@ mod mtp_auto_tests {
     fn draft_policy_auto_drafts_from_the_saved_prefix_of_a_chat() {
         let head = peaked_head(5, 4.0);
         let store = make_weights(head.clone(), head);
-        let chat = |draft: DraftPolicy| -> Vec<Generated> {
+        let chat = |draft: DraftPolicy, saved_in_ram: bool| -> Vec<Generated> {
             let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
             let mut host = SessionRequestHost::new(&mut sess)
                 .with_resolver(store.as_ref())
                 .with_slot_config("m", &serde_json::json!({"has_mtp_draft": true}))
                 .unwrap()
-                .with_tokenizer("m", tiny_tokenizer());
+                .with_tokenizer("m", tiny_tokenizer())
+                .with_saved_in_ram(saved_in_ram);
             let opts = GenerateOptions {
                 max_tokens: 6,
                 draft,
@@ -9755,13 +9901,14 @@ mod mtp_auto_tests {
                 })
                 .collect()
         };
-        for (turn, (drafted, plain)) in
-            chat(DraftPolicy::Auto).iter().zip(chat(DraftPolicy::Off)).enumerate()
-        {
-            assert_eq!(drafted.tokens, plain.tokens, "turn {turn}");
-            assert!(drafted.usage.cached >= plain.usage.cached, "turn {turn}");
-            assert_eq!(plain.usage.cached > 0, turn > 0, "turn {turn}");
-            assert!(drafted.usage.accepted > 0, "turn {turn}");
+        for saved_in_ram in [false, true] {
+            let chats = [DraftPolicy::Auto, DraftPolicy::Off].map(|draft| chat(draft, saved_in_ram));
+            for (turn, (drafted, plain)) in chats[0].iter().zip(&chats[1]).enumerate() {
+                assert_eq!(drafted.tokens, plain.tokens, "turn {turn}");
+                assert!(drafted.usage.cached >= plain.usage.cached, "turn {turn}");
+                assert_eq!(plain.usage.cached > 0, turn > 0, "turn {turn}");
+                assert!(drafted.usage.accepted > 0, "turn {turn}, saved in RAM: {saved_in_ram}");
+            }
         }
     }
 
@@ -9805,6 +9952,93 @@ mod mtp_auto_tests {
         assert_eq!((auto.usage.drafted, auto.usage.accepted), (AUTO_DRAFT_K as u32, 0));
         let forced = run(DraftPolicy::Force(2), Some(stage)).unwrap();
         assert!(matches!(forced.stop, StopReason::Capacity { .. }), "{:?}", forced.stop);
+    }
+
+    /// The state grows with every token, what a step computes only from some length on.
+    #[test]
+    fn a_conversation_can_be_as_long_as_its_card_has_room_for() {
+        let takes = |tokens: usize| {
+            let step = 700e6_f64.max(170e6 + 17e3 * tokens as f64);
+            let all = 2e9 + 40e3 * tokens as f64 + step;
+            (tokens, [20e9 + all, 1e9 + all])
+        };
+        for (card, points, expected) in [
+            (60e9, &[65_536, 131_072][..], 262_144),
+            (26e9, &[65_536, 131_072], 65_536),
+            (24e9, &[4096, 65_536, 131_072], 26_624),
+            // The weights don't fit here whatever its length, so they're streamed.
+            (8e9, &[4096, 65_536, 131_072], 83_968),
+            (3e9, &[4096, 65_536, 131_072], 4096),
+        ] {
+            let points: Vec<_> = points.iter().map(|&tokens| takes(tokens)).collect();
+            assert_eq!(most_tokens(&points, card as u64, 262_144), expected, "{card}");
+        }
+        assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
+    }
+
+    /// A conversation longer than fits its card is read all the same, and says what does fit. Once there's no memory for it,
+    /// it's refused with that number, and a shorter one with what happened.
+    #[test]
+    fn a_conversation_longer_than_fits_its_card_is_read() {
+        let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
+        let mut sess = make_session(Arc::clone(&store), 4 << 30, None);
+        let config = serde_json::json!({"max_position_embeddings": 32_768});
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &config)
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_card_bytes(1);
+        let opts = GenerateOptions { max_tokens: 1, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+        let mut ask = |tokens: usize, no_memory: bool| {
+            host.session_mut().backend_mut().inject_oom_above = no_memory.then_some((0, u32::MAX));
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
+                let prompt = Tokens { turn_boundaries: vec![tokens - 4], ..Tokens::from_ids(&vec![2; tokens]) };
+                let said = block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))?;
+                assert_eq!(said.tokens.len(), 1);
+                req.room(&mut s, &TINY_MTP_LM)
+            })
+        };
+        let (short, long) = (PROMPT_PIECE, PROMPT_PIECE + 404);
+        ask(short, false).unwrap();
+        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE }));
+        let refused = ask(long, true).unwrap_err();
+        assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{refused}");
+        let lacked = ask(short, true).unwrap_err();
+        assert!(lacked.is_oom(), "{lacked}");
+        ask(long, false).unwrap();
+    }
+
+    /// A card that can't hold a step of it by its plan, with a draft head or without: refused with what fits. Not what others left too
+    /// little for, as that can come back.
+    #[test]
+    fn a_conversation_without_a_plan_for_its_card_is_refused_with_what_fits() {
+        let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
+        let mut sess = make_session(Arc::clone(&store), 4096, None);
+        let mut host = SessionRequestHost::new(&mut sess)
+            .with_resolver(store.as_ref())
+            .with_slot_config("m", &serde_json::json!({"max_position_embeddings": 32_768, "has_mtp_draft": true}))
+            .unwrap()
+            .with_tokenizer("m", tiny_tokenizer())
+            .with_speculative_vram_headroom_bytes(Some(4 << 30))
+            .with_card_bytes(1);
+        for draft in [DraftPolicy::Off, DraftPolicy::Auto] {
+            let opts = GenerateOptions { max_tokens: 4, draft, ..GenerateOptions::default() };
+            let mut ask = |tokens: usize| {
+                with_request(&mut host, |req| {
+                    let mut s = req.session("m");
+                    block_on(req.generate(&mut s, &Tokens::from_ids(&vec![2; tokens]), &TINY_MTP_LM, &opts))
+                })
+                .unwrap_err()
+            };
+            let lacked = ask(PROMPT_PIECE);
+            assert!(lacked.outgrew_memory() && !lacked.is_oom(), "{draft:?}: {lacked}");
+            let refused = ask(PROMPT_PIECE + 404);
+            assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{draft:?}: {refused}");
+        }
+        let others = crate::Error::ForeignMemoryPressure { requested_bytes: 2, available_driver_bytes: 1, cap_remaining_bytes: 2, foreign_used_bytes: 1 };
+        assert!(!AuthorError::from(others).outgrew_memory());
     }
 
     #[test]
@@ -9870,7 +10104,7 @@ mod mtp_auto_tests {
         assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
         let no_room = run(None, 260, never, most(16)).unwrap_err();
         assert!(
-            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260, on_card: false }),
             "{no_room}"
         );
         let stop = Bounded::new(vec![",".to_owned()]).unwrap();

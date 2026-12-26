@@ -123,27 +123,31 @@ pub(super) fn works_now(walk: &WalkFile) -> HashMap<String, Vec<WorkNow>> {
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     let Ok(walk) = project.folder.walk_now() else { return };
     for answer in walk.walk.works.into_keys() {
-        {
-            let mut working = project.working.lock().expect("working lock");
-            if let Some(again) = working.get_mut(&answer) {
-                *again = true;
-                continue;
-            }
-            working.insert(answer.clone(), false);
+        if let Some(working) = Working::new(project, &answer) {
+            project.spawn(drive(api.clone(), working));
         }
-        let (api, working) = (api.clone(), Working { project: project.clone(), answer, over: false });
-        project.spawn(drive(api, working));
     }
 }
 
 /// An answer being gone on with, by one task at a time.
-struct Working {
+pub(super) struct Working {
     project: Arc<Project>,
     answer: String,
     over: bool,
 }
 
 impl Working {
+    /// None: `answer` has one already, which looks again before it ends.
+    pub(super) fn new(project: &Arc<Project>, answer: &str) -> Option<Self> {
+        let mut working = project.working.lock().expect("working lock");
+        if let Some(again) = working.get_mut(answer) {
+            *again = true;
+            return None;
+        }
+        working.insert(answer.to_owned(), false);
+        Some(Self { project: project.clone(), answer: answer.to_owned(), over: false })
+    }
+
     /// Whether it's done here, with nothing said since that it should look at.
     fn over(&mut self) -> bool {
         let mut working = self.project.working.lock().expect("working lock");
@@ -244,7 +248,7 @@ fn chosen(folder: &Folder, name: &str) -> Result<BTreeSet<String>, Error> {
 }
 
 /// The turn of answer `answer` of box `name`, to say what its calls did.
-fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Option<&'a mut Turn> {
+pub(super) fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Option<&'a mut Turn> {
     lock.assets.get_mut(&name_key(name))?.versions.iter_mut().find(|version| version.id == answer)?.turn.as_mut()
 }
 
@@ -355,12 +359,17 @@ fn learned(project: &Project, name: &str, answer: &str) -> Result<(Known, BTreeS
     project.folder.reading_lock(|lock| {
         let (mut known, mut refused) = (Known::default(), BTreeSet::new());
         let Some((held, last)) = lock.asset(name).and_then(|held| Some((held, held.by_id(answer)?))) else { return (known, refused) };
-        for (_, turn) in chat::line(held, last).0.iter().rev() {
+        let line = chat::line(held, last).0;
+        // It has read a box as long as it's still sent that.
+        let summed = line.len() - chat::sent(&line, None).0.len();
+        for (at, (_, turn)) in line.iter().rev().enumerate() {
             if turn.asks() {
                 refused.clear();
             }
             for (call, did) in turn.own().filter_map(|call| Some((call, turn.did.get(&call.id)?))) {
-                known.learns(did);
+                if at >= summed {
+                    known.learns(did);
+                }
                 refused.extend(did.refused.iter().map(|name| (call.name.clone(), name_key(name))));
             }
         }

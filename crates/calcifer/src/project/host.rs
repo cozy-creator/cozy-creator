@@ -380,6 +380,11 @@ impl Host {
         Ok(self.api.calcifer.submit(key, run, crate::store::Task::None).await.map_err(refused)?.run)
     }
 
+    /// As `submit`, of a run its key says all of: another sent under it meanwhile, to whichever machine, is the same one.
+    pub(crate) async fn submit_same(&self, key: &str, run: SubmitRun) -> Result<Run, Error> {
+        Ok(self.api.calcifer.submit_under(key, key, run, crate::store::Task::None, None).await.map_err(refused)?.run)
+    }
+
     /// Runs a turn of its walk sends `on` one machine: they go together (`Together`).
     pub(crate) fn together(&self, on: On) -> Arc<Together> {
         Arc::new(Together { api: self.api.clone(), on, members: Mutex::default() })
@@ -396,6 +401,24 @@ impl Host {
     pub(crate) fn numbered(&self, number: u64) -> Option<Run> {
         let calcifer = &self.api.calcifer;
         calcifer.record(&self.journal().ok()?.run_by_number(number).ok()??).ok()
+    }
+
+    /// Run `id` of any project, as its record says now.
+    pub(crate) fn any(&self, id: &RunId) -> Option<Run> {
+        self.api.calcifer.run_now(id)
+    }
+
+    /// That one once it ended, or is gone.
+    pub(crate) async fn any_ended(&self, id: &RunId) {
+        let mut tail = self.api.calcifer.subscribe();
+        while self.any(id).is_some_and(|run| !matches!(run.status, RunStatus::Completed | RunStatus::Failed | RunStatus::Canceled)) {
+            crate::Calcifer::moved(&mut tail, id).await;
+        }
+    }
+
+    /// What run `id` of any project was sent as.
+    pub(crate) fn priority(&self, id: &RunId) -> Option<v1::Priority> {
+        Some(self.api.calcifer.run_store(id.as_str()).and_then(|store| store.run(id.as_str())).ok()??.spec.priority)
     }
 
     /// The run once it ended and each output landed here or failed to.

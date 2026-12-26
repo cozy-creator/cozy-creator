@@ -1,4 +1,4 @@
-import type { Called, ErrorBody, Question, Tool, ToolField } from "../api/calcifer"
+import type { Called, ErrorBody, Question, SummaryNow, SumNow, Tool, ToolField } from "../api/calcifer"
 import type { NodeRecord } from "./state"
 
 // A chat (cl-1462): a box whose tool reads `messages`. Each of its versions is one turn, the question and its answer, and goes on from the
@@ -31,6 +31,14 @@ export interface Turn {
   /** None: a version made before the box held a conversation. */
   asked?: Question
   after?: string
+  /** The summary the model reads from here in place of the messages before it, when it no longer reads all of them (cl-1543). */
+  summary?: SummaryNow
+  /** That's being written, and the question waits for it. */
+  summing?: SumNow
+  /** Why the messages up to here couldn't be summed up. */
+  unsummed?: string
+  /** The GPU that answered had no room for all of it, and it isn't summed up. */
+  slow?: boolean
   /** Once it landed. */
   number?: number
   answer?: string
@@ -78,6 +86,9 @@ export function turnsOf(view: NodeRecord): Turn[] {
         id: version.id,
         asked: version.asked ?? undefined,
         after: version.after ?? undefined,
+        summary: version.summary ?? undefined,
+        unsummed: version.unsummed ?? undefined,
+        slow: version.slow || undefined,
         number: version.number,
         answer: version.main?.text ?? undefined,
         calls: version.calls?.length ? version.calls : undefined,
@@ -97,7 +108,7 @@ export function turnsOf(view: NodeRecord): Turn[] {
     const asked = take.asked?.cut && own ? { ...take.asked, text: own.asked.text, cut: false } : (take.asked ?? own?.asked)
     if (held.has(take.id) || !asked) continue
     held.add(take.id)
-    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, live: true } })
+    placed.push({ at: last, turn: { id: take.id, asked, after: (take.asked ? take.after : own?.after) ?? undefined, run: take.run ?? undefined, summary: take.summary ?? undefined, summing: take.summing ?? undefined, live: true } })
   }
   const waits = view.ui.waiting?.take
   const going = view.render.kind === "queued" || view.render.kind === "streaming" ? view.render.takes : []

@@ -10,6 +10,7 @@ mod apply;
 mod assets;
 mod canvas;
 mod chat;
+mod chat_fit;
 mod chat_work;
 pub(crate) mod code;
 mod db;
@@ -58,6 +59,8 @@ mod migrate;
 mod migrate_tests;
 #[cfg(test)]
 mod chat_tests;
+#[cfg(test)]
+mod chat_fit_tests;
 #[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
@@ -121,6 +124,7 @@ use tracing::{info, warn};
 use crate::{
     store::RunJournal,
     api::{Api, Refusal, parse},
+    compaction::Room,
     placement::{self, Offer},
     plan,
 };
@@ -242,6 +246,8 @@ pub(crate) struct Project {
     walking: Mutex<bool>,
     /// The answers whose calls are being done (`chat_work`), by id, and whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
+    /// The summaries of its chats under way (`chat_fit`).
+    sums: tokio::sync::watch::Sender<chat_fit::Sums>,
     /// Whether its files are being measured (`measure_soon`), and if so whether more landed meanwhile, measured once it ends.
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
@@ -614,6 +620,7 @@ impl Projects {
                     walker: Mutex::default(),
                     walking: Mutex::new(false),
                     working: Mutex::default(),
+                    sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
                     place,
@@ -1531,6 +1538,7 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     let project = store.project();
     carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
+    chat_fit::go_on(api, project);
     Ok(())
 }
 
@@ -2830,6 +2838,7 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
         .filter_map(|take| Some((take.key.as_str(), take.character_look.as_deref()?)))
         .collect();
     let queued = questions(project, walk);
+    let sums = project.sums.borrow();
     let mut takes: HashMap<String, Vec<TakeNow>> = HashMap::new();
     let mut listed = HashSet::new();
     let held = |id: &str| {
@@ -2858,6 +2867,8 @@ fn takes_now(project: &Project, walk: &folder::WalkFile) -> HashMap<String, Vec<
                 after,
                 character_look,
                 why: held(id),
+                summing: sums.of(id),
+                summary: pending.and_then(|pending| chat::summary(&pending.version)),
             });
         }
     };
@@ -2943,6 +2954,9 @@ fn row(reading: &Reading, i: usize) -> Row {
                     pickup: version.pickup.clone(),
                     asked: chat::asked(version).map(chat::shown),
                     after: version.turn.as_ref().and_then(|turn| turn.after.clone()),
+                    summary: chat::summary(version),
+                    unsummed: version.turn.as_ref().and_then(|turn| turn.unsummed.as_ref()).filter(|failed| !failed.stopped).map(|failed| failed.why.clone()),
+                    slow: held.is_some_and(|held| chat::slow(held, version)),
                     calls: version.turn.as_ref().map(chat::Turn::called).unwrap_or_default(),
                     ended: version.turn.as_ref().map(|turn| turn.ended.clone()).unwrap_or_default(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
@@ -2971,6 +2985,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         pinned: asset.pin.is_some(),
         starred: asset.starred,
         work: vec![],
+        sums: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
         path: main_path(lock, &files),
@@ -3398,7 +3413,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let from_key = name_key(&from);
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
-            || !lock.walk.works.is_empty();
+            || !lock.walk.works.is_empty()
+            || !lock.walk.sums.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
@@ -3537,6 +3553,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
     for work in lock.walk.works.values_mut() {
         work.renamed(from, to);
     }
+    lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
     lock.walk.runs.values_mut().flatten().filter(|coming| name_key(&coming.name) == key).for_each(|coming| to.clone_into(&mut coming.name));
 }
 
@@ -3912,7 +3929,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             Some(field) => {
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true) })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -4246,6 +4263,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     project.join(&lock);
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
+    chat_fit::halted(api, project, &wanted).map_err(Refusal)?;
     project.asked.notify_one();
     sync_jobs(project, numbered(api, &project.id)).map_err(Refusal)?;
     // `all` stops what its machines have ready ahead for it too; the walker drops what fewer leave unneeded from their lists.
@@ -4307,6 +4325,7 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
         api.machines.stop_render_order(key)?;
     }
     for job in &dropped {
+        project.unsummed(&job.key, api);
         keep_job(
             &project.folder,
             project.jobs.ended(Job {
@@ -5098,6 +5117,12 @@ struct Wanted {
 }
 
 
+/// A run made out, not sent yet, and the quote it goes by.
+struct Ready {
+    submit: SubmitRun,
+    offer: Option<Offer>,
+}
+
 /// A run being sent, until it has gone or hasn't.
 struct OnTheWay<'a>(&'a Mutex<HashSet<String>>, String);
 
@@ -5496,10 +5521,14 @@ impl Walk {
 
     /// `run` sent under `key`. A machine that answers no connect has recorded nothing, so it is asked
     /// again under that key; one its Hub says stopped or ended is refused at once.
-    async fn send_run(&self, key: &str, mut run: SubmitRun) -> Result<Run, Error> {
-        run.project = Some(self.project.id.clone());
-        run.out = Some(landing(&self.project.root));
+    async fn send_run(&self, key: &str, run: SubmitRun) -> Result<Run, Error> {
+        let run = self.of_project(run);
         self.again(|| self.host.submit(key, run.clone())).await
+    }
+
+    /// `run` as one of its project's.
+    fn of_project(&self, run: SubmitRun) -> SubmitRun {
+        SubmitRun { project: Some(self.project.id.clone()), out: Some(landing(&self.project.root)), ..run }
     }
 
     /// `ask`, and again while its machine answers no connect or the Hub doesn't answer, each attempt said. Everything asked this way
@@ -6784,6 +6813,17 @@ impl Walk {
                     }
                     work.push(async move { Done::Arrived { name, result: self.arrived_owed(&id, version).await } }.boxed());
                 }
+                // Owed again (`refused`): it has another turn, unless it was canceled since.
+                if self.folder().walk_now()?.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| take.key == job)) {
+                    let back = {
+                        let mut walker = self.project.walker.lock().expect("walker lock");
+                        walker.graph.id(&job).is_some_and(|id| walker.graph.put_back(id))
+                    };
+                    if !back {
+                        self.folder().update_walk(|walk| walk.walk.asks.iter_mut().for_each(|mine| mine.takes.retain(|take| take.key != job)))?;
+                    }
+                    return Ok(());
+                }
                 // Its next call, if its operation has one, goes on under its own key.
                 let goes_on = self.folder().walk_now()?.pending.iter().any(|(sent, pending)| pending.job_of(sent) == job);
                 if !goes_on {
@@ -7318,6 +7358,14 @@ impl Walk {
             if let Some(span) = interval {
                 inputs = format::digest(&json!([inputs, span, asset.video_timeline]));
             }
+            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
+            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
+                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
+                None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
+            });
+            let refused = next.take.as_ref().and_then(|take| take.chat.as_ref()?.refused.clone());
+            // One key is one run: a question its model refused is asked again under another.
+            let under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
@@ -7359,7 +7407,7 @@ impl Walk {
                         (_, after) => after,
                     };
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
-                    let (mut turn, gone) = chat::turn(self.folder(), &now, &name, prompt, &mut input, after, returned)?;
+                    let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
                     turn.functions = functions::offered(&name, &mut input, turn.asks())?;
                     if turn.asks() {
@@ -7371,7 +7419,15 @@ impl Walk {
                         let clip = self.clips.lock().expect("clips lock").get(file).cloned();
                         clip.map(|clip| self.folder().keep(&clip)).transpose()?;
                     }
-                    warnings.extend(gone);
+                    let how = chat_fit::How::Question { waited: asked.is_some_and(|asked| asked.waited), member: &member };
+                    let asking = chat_fit::Asking { key: &key, name: &name, doc, i, stand, lock: &now, target: &target, stands: &stands, how };
+                    let view = self.fitted(&asking, &package, prompt, &input, refused, &mut turn, view).await?;
+                    if view.cut {
+                        warnings.push(format!("{name}: an earlier answer was deleted, so the model doesn't see what came before it."));
+                    }
+                    if !view.messages.is_empty() {
+                        input.insert(chat::MESSAGES.into(), Value::Array(view.messages));
+                    }
                     Some(turn)
                 }
                 None => None,
@@ -7428,11 +7484,6 @@ impl Walk {
                     settle(&mut lock.walk);
                 });
             }
-            // Canceled meanwhile: not sent. `submit` asks again as it records its run on its way, in the same write a cancel makes.
-            let stands = |owed: &folder::Owed| owed.asks.iter().find(|mine| mine.id == ask.id).is_some_and(|mine| match &next.take {
-                Some(take) => mine.takes.iter().any(|still| still.key == take.key),
-                None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
-            });
             let now = self.folder().lock()?;
             let mine = now.walk.asks.iter().find(|mine| mine.id == ask.id);
             if !stands(&now.walk) {
@@ -7537,15 +7588,18 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&key, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
+            self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
             // What it waited for ends with it, as its prompt's rewrite does: nothing sent, nothing failed.
             () = self.canceled(&key) => return Ok(()),
         };
-        if sent.is_err() {
-            self.folder().update_walk(|walk| settle(&mut walk.walk))?;
+        match &sent {
+            // The summary it waited for saw the stop first.
+            Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
+            Ok(()) => {}
         }
         sent
     }
@@ -7643,21 +7697,17 @@ impl Walk {
         }
     }
 
-    /// Sends `input` to the function `package` names on one of the pending's machines, as an ordinary run under `key`, recorded as pending
-    /// (with `settle`: what it settles of the walk) in one write before it is sent. The seed and the asset's `models` and `lora`, as
-    /// `cozy run --input` takes them, go on top.
+    /// `payload` to the function `package` names, for box `name` and job `job`, as an ordinary run to be sent under `key` to one of
+    /// `target`'s machines: everything it reads is where it can be read from. The asset's `models` and `lora`, `made`, go on top, as
+    /// `cozy run --input` takes them. `waited`: someone waits for its words.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
-        let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
-        let (on, hub) = (pending.target.on.clone(), pending.target.hub.clone());
-        let name = asset.name.clone();
+    async fn ready(&self, key: &str, job: &str, mut payload: Map<String, Value>, package: &Package, name: &str, made: &Map<String, Value>, target: &Target, priority: v1::Priority, plate: Option<&video_timeline::Plate>) -> Result<Ready, Error> {
+        let renderer = package.maker()?.ok_or_else(|| cannot(name, "its tool has no function to run".into()))?;
+        let (on, hub, name) = (target.on.clone(), target.hub.clone(), name.to_owned());
         let named = |e: Error| {
             let message = format!("{name}: {}", e.message);
             e.with_message(message)
         };
-        if let Some(seed) = pending.version.seed.filter(|_| renderer.accepts.contains("seed")) {
-            payload.insert("seed".into(), json!(seed));
-        }
         for field in ["models", "lora"] {
             if let Some(value) = made.get(field) {
                 payload.insert(field.into(), value.clone());
@@ -7666,7 +7716,6 @@ impl Walk {
         let called = renderer.target();
         let mut choices = Choices::new(&called, &renderer.function, &renderer.slots, renderer.call_slots());
         choices.take(&mut payload).map_err(named)?;
-        pending.version.tool = Some(renderer.target());
         let mut warnings = match choices.dropped.is_empty() {
             true => vec![],
             false => vec![Warning {
@@ -7678,7 +7727,6 @@ impl Walk {
             code: "model_slot_replaced".into(),
             message: format!("{name}: {replaced}"),
         }));
-        warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
         let models = choices::wire(&choices.into_choices()).map_err(named)?;
         let payload = Value::Object(payload);
         let lock = self.folder().lock()?;
@@ -7730,22 +7778,15 @@ impl Walk {
             }
         }
         // Where it finishes soonest, as its machines quoted, which has its weights coming; a machine holding a file it reads, else.
-        let job = pending.job_of(key).to_owned();
-        let (soonest, mut offer) = self.chosen(&job, &on, package, &renderer, &name).await.map_err(named)?;
+        let (soonest, mut offer) = self.chosen(job, &on, package, &renderer, &name).await.map_err(named)?;
         let placed = match holder {
             Some(holder) if holder != soonest => {
-                let placed = self.project.walker.lock().expect("walker lock").placed.get(&job).cloned();
+                let placed = self.project.walker.lock().expect("walker lock").placed.get(job).cloned();
                 offer = placed.and_then(|placed| placed.offers.into_iter().find(|offer| offer.machine == holder));
                 holder
             }
             _ => soonest,
         };
-        // Sent here alone, which asks nothing (cl-1066): said once, as the box's render goes (cl-897).
-        if placed.is_local() && on.len() == 1 {
-            if let Some(line) = fit::told_here(&self.host.api(), &hub, package, &renderer.function, made) {
-                self.say(Told::Said { message: format!("{name}: {line}"), name: Some(name.clone()) });
-            }
-        }
         let source = self.release_source(&hub, &renderer, &mut staged).map_err(named)?;
         let mut spec = v1::RunSpec {
             kind: v1::RunKind::Call,
@@ -7754,7 +7795,7 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            priority: pending.take.as_ref().map(|take| take.priority()).unwrap_or_default(),
+            priority,
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -7774,10 +7815,35 @@ impl Walk {
             warnings,
             agreed: None,
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
-            placed: pending.target.any,
-            prompt,
+            placed: target.any,
+            prompt: AskedPrompt::default(),
         };
-        let _on_the_way = OnTheWay::new(&self.on_the_way, key);
+        Ok(Ready { submit, offer })
+    }
+
+    /// Sends `input` to the function `package` names on one of the pending's machines (`ready`), as an ordinary run under `key`, recorded as
+    /// pending (with `settle`: what it settles of the walk) in one write before it is sent. Its seed goes on top.
+    #[allow(clippy::too_many_arguments)]
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
+        let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
+        let name = asset.name.clone();
+        if let Some(seed) = pending.version.seed.filter(|_| renderer.accepts.contains("seed")) {
+            payload.insert("seed".into(), json!(seed));
+        }
+        pending.version.tool = Some(renderer.target());
+        let job = pending.job_of(key).to_owned();
+        let priority = pending.take.as_ref().map(|take| take.priority()).unwrap_or_default();
+        let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
+        submit.prompt = prompt;
+        submit.warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
+        // Sent here alone, which asks nothing (cl-1066): said once, as the box's render goes (cl-897).
+        if submit.on.is_local() && pending.target.on.len() == 1
+            && let Some(line) = fit::told_here(&self.host.api(), &pending.target.hub, package, &renderer.function, made)
+        {
+            self.say(Told::Said { message: format!("{name}: {line}"), name: Some(name.clone()) });
+        }
+        // By its job's key too, which a stop looks for.
+        let _on_the_way = [key, &job].map(|key| OnTheWay::new(&self.on_the_way, key));
         // Canceled while it was made ready: nothing is sent.
         let mut stopped = false;
         self.folder().note_walk(|walk| match stands(&walk.walk) {
@@ -8026,6 +8092,22 @@ impl Walk {
         Err(err)
     }
 
+    /// Whether chat question `key`, whose `run` its model refused as longer than it can hold, is owed again, once: its next turn sums up the
+    /// older messages (`chat_fit`).
+    fn refused(&self, key: &str, run: &Run) -> Result<bool, Error> {
+        let Some(room) = run.reason.as_ref().and_then(|reason| Room::refused(&reason.code, &reason.message)) else { return Ok(false) };
+        let mut again = false;
+        self.folder().update_walk(|walk| {
+            let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
+            let Some(pending) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && pending.version.goes_on() && owed.contains(&pending.ask)) else { return };
+            let Some(next) = pending.take.as_mut().and_then(|take| take.chat.as_mut()).filter(|next| next.refused.is_none()) else { return };
+            next.refused = Some((room, pending.version.turn.as_ref().and_then(|turn| turn.summed.clone())));
+            again = true;
+            walk.owe_again(key);
+        })?;
+        Ok(again)
+    }
+
     /// The run sent under `key`, once it ended on its machine, into the project: its outputs listed as its asset's newest version in
     /// the lock, kept as files once they land, and read on its machine by their hashes until then. A run that did not complete is
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
@@ -8047,6 +8129,9 @@ impl Walk {
             // Canceled because its machine stopped: not sent, as far as anyone paid for it.
             if run.status == RunStatus::Canceled && run.started_at_ms.is_none() && run.machine.as_deref().is_some_and(|machine| self.stopped.lock().expect("stopped lock").contains_key(machine)) {
                 self.not_sent(&name);
+                return Ok(None);
+            }
+            if self.refused(key, run)? {
                 return Ok(None);
             }
             self.missed.lock().expect("missed lock").names.insert(name.clone());
@@ -8226,6 +8311,9 @@ impl Walk {
                 Some(_) if calls => drop(lock.walk.works.insert(id.clone(), chat_work::Work::of(&pending, run))),
                 _ => {}
             }
+            if let Some(sum) = chat_fit::Sum::due(lock, &pending, listed, run) {
+                lock.walk.sums.insert(id.clone(), sum);
+            }
             away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
             if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
                 *row = Some(coming);
@@ -8248,6 +8336,7 @@ impl Walk {
         if calls {
             chat_work::go_on(&self.host.api(), &self.project);
         }
+        chat_fit::go_on(&self.host.api(), &self.project);
         Ok(on_its_way(number))
     }
 

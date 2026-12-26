@@ -94,8 +94,9 @@ pub enum AuthorError {
     Check(#[from] CheckError),
     #[error("execution error: {0}")]
     Exec(#[from] ExecError),
-    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}")]
-    ContextLengthExceeded { prompt: usize, limit: usize },
+    /// `on_card`: the model reads more than `limit`, but this GPU had no room for it.
+    #[error("context_length_exceeded: the conversation is {prompt} tokens and this model reads at most {limit}{}", if *on_card { " on this GPU" } else { "" })]
+    ContextLengthExceeded { prompt: usize, limit: usize, on_card: bool },
     #[error("request cancelled")]
     Cancelled,
     #[error("request paused at step {next_step}/{total_steps}")]
@@ -124,6 +125,14 @@ impl AuthorError {
     /// Whether the card can't hold a computation, by its plan or because its memory ran out in the run.
     pub fn lacks_room_on_card(&self) -> bool {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
+    }
+
+    /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
+    pub(crate) fn outgrew_memory(&self) -> bool {
+        match self.out_of_memory() {
+            Some(full) => !full.short.others,
+            None => matches!(self, Self::Plan(PlanError::SearchExhausted { .. })),
+        }
     }
 
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition

@@ -2422,7 +2422,7 @@ export class CanvasStore {
           this.failed(id, cur.localName, asset.failure, matchingVersion)
         }
       } else {
-        this.clearAssetLevelFailures(id)
+        this.clearAssetLevelFailures(id, asset)
       }
     }
 
@@ -3508,7 +3508,7 @@ export class CanvasStore {
     if (aimed || wasEditingDraft || Boolean(also.characterLook)) {
       this.watchTake(key, take, false, true)
     }
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, asset)
     this.updateRecord(id, (cur) => ({
       ...cur,
       render: startRenderOverlay(cur.render, { takeId: take, characterLook: also.characterLook }),
@@ -3587,11 +3587,14 @@ export class CanvasStore {
     }
   }
 
-  private clearAssetLevelFailures(id: NodeId) {
+  /** But for what its newest take says: the box can say that one later, and until a render asked again is taken. */
+  private clearAssetLevelFailures(id: NodeId, asset: Asset) {
     const seen = this.notifiedFailedTakes.get(id)
     if (!seen) return
+    const last = asset.prefixes?.at(-1)?.failure
+    const kept = last && assetFailureKey(last)
     for (const key of [...seen]) {
-      if (key.startsWith("asset:")) seen.delete(key)
+      if (key.startsWith("asset:") && key !== kept) seen.delete(key)
     }
   }
 
@@ -3651,7 +3654,7 @@ export class CanvasStore {
     const rec = this.get(name)
     if (!rec?.asset?.timeline || !this.projectId) return
     const id = rec.id
-    this.clearAssetLevelFailures(id)
+    this.clearAssetLevelFailures(id, rec.asset)
     this.updateRecord(id, (cur) => ({ ...cur, render: startRenderOverlay(cur.render, {}) }))
     const settle = (ackSeq?: MutationSeq) =>
       this.updateRecord(id, (cur) => ({ ...cur, render: ackRenderOverlay(cur.render, { ackSeq }) }))

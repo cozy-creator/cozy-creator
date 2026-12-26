@@ -1,6 +1,6 @@
 //! Qualifies chat as people use it, on a real machine: `cozy-journeys chat` (`docs/DESIGN.md` 8.2, `cr-445`).
 //!
-//! It asks only through what is public (`cozy run` and the Responses API), and writes every answer out to be read.
+//! It asks only through what is public (`cozy run`, the Responses API and a canvas's own chat box), and writes every answer out to be read.
 mod checks;
 mod content;
 mod drive;
@@ -30,7 +30,7 @@ use crate::harness::{CozyEnv, CozyRunner, JourneyError, guard_environment, utc_s
 pub enum Size {
     /// Checks 1 and 2, and 3 with ten turns: before anything that touches the LLM path merges.
     Short,
-    /// All twelve checks, with the conversation of 50 turns.
+    /// All thirteen checks, with the conversation of 50 turns.
     Full,
 }
 
@@ -40,8 +40,8 @@ pub struct ChatArgs {
     #[arg(long, value_enum, default_value_t = Size::Short)]
     size: Size,
 
-    /// Only these checks, 1 to 12, at `--size`'s length of conversation.
-    #[arg(long = "check", value_name = "N[,N...]", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(1..=12))]
+    /// Only these checks, 1 to 13, at `--size`'s length of conversation.
+    #[arg(long = "check", value_name = "N[,N...]", value_delimiter = ',', value_parser = clap::value_parser!(u8).range(1..=13))]
     checks: Vec<u8>,
 
     /// The machine that answers.

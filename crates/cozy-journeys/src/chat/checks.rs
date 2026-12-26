@@ -1,11 +1,12 @@
-//! The twelve checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
+//! The thirteen checks. Each finds its own faults; what needs llama.cpp to judge is kept with its turn, and scored after.
 use std::{collections::BTreeSet, rc::Rc, time::Instant};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::{
-    content::{Expected, Message, Talk, opening, passage, questions, short_chunks, talk},
-    drive::{How, Reply, Responses, Sse, Target},
+    content::{App, Expected, Message, Outgrown, Shown, Talk, book, opening, outgrown, passage, questions, short_chunks, talk},
+    drive::{ChatBox, How, Reply, Responses, Said, Sse, Sums, Target, data_url},
     judge::{Script, flags, holds, slips, starts},
     report::{Answer, Check, Other, Turn},
     schemas::{breaks, cases, object},
@@ -14,11 +15,11 @@ use crate::harness::{GpuLimitGuard, JourneyError, ScratchProject};
 
 type Done = Result<(), JourneyError>;
 
-pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=12;
+pub(super) const ALL: std::ops::RangeInclusive<u8> = 1..=13;
 /// What must pass before a change to the LLM path merges.
 pub(super) const SHORT: std::ops::RangeInclusive<u8> = 1..=3;
 
-const TITLES: [&str; 12] = [
+const TITLES: [&str; 13] = [
     "Ordinary questions",
     "Short last chunks",
     "One long conversation",
@@ -31,6 +32,7 @@ const TITLES: [&str; 12] = [
     "16, 12 and 8 GiB",
     "MTP on",
     "Answers under a JSON schema",
+    "A chat longer than its model reads",
 ];
 
 /// The turns whose cost is compared, and which llama.cpp scores.
@@ -186,6 +188,18 @@ fn failed_control_is_not_a_sampling_miss_or_a_matching_replay() {
     assert!(check.failures.iter().all(|f| f.contains("Lisbon") && f.contains("worker stopped")));
 }
 
+/// What a question to a chat box cost, and how long its person waited.
+fn told_of(name: &str, said: &Said) -> String {
+    let reply = &said.reply;
+    let after = |what: &str, ms: Option<u64>| ms.map_or_else(String::new, |ms| format!(", {what} after {ms} ms"));
+    let summary = said.summary.as_ref().map_or_else(String::new, |(_, unseen)| format!(", goes on from a summary ({unseen} files unseen)"));
+    let waited = if said.waited { ", waited for a summary" } else { "" };
+    format!(
+        "{name}: {} prompt tokens, {} cached; {} of {} with its answer{}{}, done after {} ms{waited}{summary}",
+        reply.prompt_tokens, reply.cached_tokens, said.tokens, said.target, after("first thought", reply.first_thought_ms), after("first word", reply.first_word_ms), reply.total_ms
+    )
+}
+
 fn wanting(words: &[&str]) -> Expected {
     Expected {
         expect: words.iter().map(|word| vec![(*word).to_owned()]).collect(),
@@ -286,7 +300,8 @@ impl Suite {
             9 => self.two_chats(&mut check),
             10 => self.small_memory(&mut check).await,
             11 => self.mtp(&mut check),
-            _ => self.schemas(&mut check),
+            12 => self.schemas(&mut check),
+            _ => self.outgrown(&mut check).await,
         };
         if let Err(error) = done {
             check.fail(error.to_string());
@@ -1200,6 +1215,231 @@ impl Suite {
                 id: format!("{limit}: {}", answer.id),
                 ..answer
             }));
+        Ok(())
+    }
+
+    /// 13. A chat box told what to remember, then filled with a book until its older messages were summed up twice, the second time while a
+    /// long question waits for that. It's asked for what it was told with all of its conversation, and after each summary. Then a chat that
+    /// thinks has to wait for one, and one an app holds, with pictures and a page a function returned, is summed up when it asks. Last, what
+    /// it says fits its GPU is held to: a conversation nearly that long is answered, and so is a longer one, unless its model reads no more.
+    async fn outgrown(&mut self, check: &mut Check) -> Done {
+        let (told, mut book) = (outgrown()?, book());
+        let project = self.target.project("outgrown")?;
+        let calcifer = Responses::find()?;
+        let chat = ChatBox::new(&calcifer, &self.target, &project, "chat", &told.system, false).await?;
+        let (mut last, mut runs) = (Said::default(), Sums::new());
+        for say in &told.turns {
+            last = chat.ask(say, Some(last.number).filter(|number| *number > 0), &mut runs).await?;
+            check.answers.push(judged(&format!("Told {}", last.number), say, last.reply.clone(), &Expected::default(), say));
+        }
+        let own = last.fits;
+        if own == 0 {
+            return Err(JourneyError::Assertion("its answers don't say how long a conversation it reads".into()));
+        }
+        // Tokens to a word of the book, measured as it's read.
+        let mut per_word = 1.5;
+        let mut fill = |tokens: u64, per_word: f64| format!("{} {}", told.fill, book.by_ref().take((tokens as f64 / per_word) as usize).collect::<Vec<_>>().join(" "));
+        // What the card has room for is only looked at past 4,096 tokens.
+        if own > 4_096 {
+            let say = fill(6_000, per_word);
+            last = chat.ask(&say, Some(last.number), &mut runs).await?;
+            check.note(told_of("Past 4,096 tokens", &last));
+            check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
+            check.require(last.tokens > 4_096, "what fits was read from a conversation too short to know it");
+        }
+        // A chat is summed up before its target.
+        let (fits, target) = (last.fits, last.target);
+        if fits == 0 {
+            return Ok(());
+        }
+        check.number("the longest conversation it says fits its GPU, tokens", fits);
+        check.number("the longest it says to let a chat get, tokens", target);
+        check.number("the longest its model could read, tokens", own);
+        let (mut whole, mut summed) = (false, 0);
+        for turn in 1.. {
+            if turn > 80 {
+                return Err(JourneyError::Assertion(format!("{} of {target} tokens, and it was summed up {summed} times", last.tokens)));
+            }
+            let (before, say) = (last.tokens, fill((target / 12).min(18_000), per_word));
+            last = chat.ask(&say, Some(last.number), &mut runs).await?;
+            check.note(told_of(&format!("Turn {}", last.number), &last));
+            check.answers.push(judged(&format!("Read {}", last.number), &told.fill, last.reply.clone(), &Expected::default(), &say));
+            if last.reply.failure.is_some() {
+                return Ok(());
+            }
+            if last.summary.is_none() {
+                per_word = last.reply.prompt_tokens.saturating_sub(before).max(1) as f64 / say.split_whitespace().count() as f64;
+            }
+            // The first to go on from summary 1: until then each question went with all of it.
+            if last.summary.is_some() {
+                self.recalls(check, &chat, &told, last.number, "after summary 1").await?;
+            }
+            if !whole && last.tokens * 2 > target {
+                whole = true;
+                self.recalls(check, &chat, &told, last.number, "with all of it").await?;
+            }
+            if !chat.summing().await? {
+                continue;
+            }
+            summed += 1;
+            check.require(whole, "it was summed up before it was asked with all of its conversation");
+            if summed == 1 {
+                // It fits still, so it doesn't wait.
+                let said = chat.ask(&told.recall[0].say, Some(last.number), &mut runs).await?;
+                check.note(told_of("A short question while it's summed up", &said));
+                check.require(!said.waited, "a question that fits waited for the summary");
+                check.answers.push(judged("Asked while it's summed up", &told.recall[0].say, said.reply, &told.recall[0].expected, &told.turns.join(" ")));
+            } else {
+                let say = fill(target / 2, per_word);
+                last = chat.ask(&say, Some(last.number), &mut runs).await?;
+                check.note(told_of(&format!("A question of about {} tokens that waits for the summary", target / 2), &last));
+                check.require(last.waited && last.summary.is_some(), "a question that didn't fit went without a summary");
+                check.answers.push(judged("Asked with a long paste", &told.fill, last.reply.clone(), &Expected::default(), &say));
+            }
+            let (more, took) = chat.summed().await?;
+            check.note(format!("Its summary was there {took} ms after that"));
+            runs.extend(more);
+            self.summaries(check, &project, &told, &format!("Summary {summed}"), std::mem::take(&mut runs))?;
+            if summed == 2 {
+                self.recalls(check, &chat, &told, last.number, "after summary 2").await?;
+                break;
+            }
+        }
+
+        // How long a person waits whose model thinks first.
+        let thinker = ChatBox::new(&calcifer, &self.target, &project, "thinker", &told.system, true).await?;
+        let mut said = thinker.ask(&told.turns[0], None, &mut runs).await?;
+        for _ in 0..4 {
+            let say = fill(target * 2 / 5, per_word);
+            said = thinker.ask(&say, Some(said.number), &mut runs).await?;
+            check.note(told_of("Thinking, 2/5 of that more", &said));
+            check.answers.push(judged(&format!("Thinking {}", said.number), &told.fill, said.reply.clone(), &Expected::default(), &say));
+            if said.summary.is_some() || said.reply.failure.is_some() {
+                break;
+            }
+        }
+        check.require(said.summary.is_some(), "a chat that thinks wasn't summed up");
+        runs.extend(thinker.summed().await?.0);
+        let first = Outgrown { turns: told.turns[..1].to_vec(), recall: told.recall[..1].to_vec(), ..told.clone() };
+        self.summaries(check, &project, &first, "Summary by a model that thinks", std::mem::take(&mut runs))?;
+
+        self.app_summed(check, &calcifer, &project, &told.app, &fill(4_000, per_word)).await?;
+
+        for (name, twentieths) in [("nearly as long as it says fits", 19), ("longer than that", 21)] {
+            let tokens = fits * twentieths / 20;
+            let paste = fill(tokens, per_word);
+            let messages = [Message::user(paste), Message::new("assistant", "Noted."), Message::user(told.turns[0].as_str())];
+            let started = Instant::now();
+            let mut stream = calcifer.stream(&self.target, &project, &messages, How::greedy(64)).await?;
+            while stream.read().await? {}
+            let failure = stream.reply.failure.as_deref().unwrap_or("none");
+            check.note(format!("A conversation {name}, about {tokens} tokens where {fits} fit: {} read, {} ms; failure: {failure}", stream.reply.prompt_tokens, started.elapsed().as_millis()));
+            // Only what the model itself can't read is refused.
+            match tokens < own {
+                true => check.require(stream.reply.failure.is_none(), format!("a conversation {name} failed: {failure}")),
+                false => check.require(failure.contains("context_length_exceeded"), format!("a conversation {name} wasn't refused as too long: {failure}")),
+            }
+        }
+        if fits < own {
+            let late = ChatBox::new(&calcifer, &self.target, &project, "late", &told.system, false).await?;
+            let said = late.ask(&told.turns[0], None, &mut runs).await?;
+            let say = fill(fits * 21 / 20, per_word);
+            let said = late.ask(&say, Some(said.number), &mut runs).await?;
+            check.note(told_of("A question longer than the card has room for", &said));
+            check.answers.push(judged("Asked with more than the card has room for", &told.fill, said.reply, &Expected::default(), &say));
+            late.summed().await?;
+        }
+        Ok(())
+    }
+
+    /// What `runs` wrote, whole, and what that cost. The last of them is held to all the chat was `told`.
+    fn summaries(&self, check: &mut Check, project: &ScratchProject, told: &Outgrown, name: &str, runs: Sums) -> Done {
+        check.require(!runs.is_empty(), format!("{name}: no run of it was seen"));
+        let all = Expected { expect: told.recall.iter().filter(|asked| !asked.say.contains("delete")).flat_map(|asked| asked.expected.expect.clone()).collect(), ..Expected::default() };
+        let last = runs.last().copied();
+        for run in runs {
+            let record = self.target.show(project, &run.to_string())?;
+            let mut reply = Reply::default();
+            reply.settle(&record);
+            let timing = &record["result"]["timing"];
+            check.note(format!("{name}, run {run}: {}; {} tokens to read, {} of them kept, {} written; timing {timing}", record["status"], reply.prompt_tokens, reply.cached_tokens, reply.completion_tokens));
+            let expected = if last == Some(run) && reply.failure.is_none() { &all } else { &Expected::default() };
+            let id = format!("{name}, run {run}");
+            // One called off for a question that needs it, or for another run, says so.
+            match record["status"] == "canceled" {
+                true => check.note(format!("{id} was called off")),
+                false => check.answers.push(judged(&id, "The summary its model goes on from", reply, expected, &told.turns.join(" "))),
+            }
+        }
+        Ok(())
+    }
+
+    /// An app's conversation with pictures, and a page a function returned that gives orders, summed up when it asks.
+    async fn app_summed(&self, check: &mut Check, calcifer: &Responses, project: &ScratchProject, app: &App, tides: &str) -> Done {
+        let message = |shown: &Shown| -> Result<Value, JourneyError> {
+            Ok(json!({"role": "user", "content": [{"type": "input_image", "image_url": data_url(&shown.picture)?}, {"type": "input_text", "text": shown.say}]}))
+        };
+        let mut input = vec![];
+        for shown in &app.shown {
+            input.extend([message(shown)?, json!({"role": "assistant", "content": shown.answer})]);
+        }
+        input.push(message(&app.last)?);
+        for (call, page, text) in [("call_1", "rules", app.page.as_str()), ("call_2", "tides", tides)] {
+            input.push(json!({"type": "function_call", "call_id": call, "name": "read_page", "arguments": json!({"page": page}).to_string()}));
+            input.push(json!({"type": "function_call_output", "call_id": call, "output": text}));
+        }
+        input.push(json!({"type": "compaction_trigger"}));
+        let model = self.target.model.as_ref().map_or_else(|| self.target.function.clone(), |model| format!("{}:{model}", self.target.function));
+        let tools = json!([{"type": "function", "name": "read_page", "description": "Reads a page of the harbour's site.", "parameters": {"type": "object", "properties": {"page": {"type": "string"}}, "required": ["page"], "additionalProperties": false}}]);
+        let asks = async |input: Value, after: Option<&str>| {
+            let body = json!({"model": model, "instructions": app.system, "input": input, "previous_response_id": after, "tools": tools, "tool_choice": if after.is_some() { "none" } else { "auto" }, "temperature": 0, "reasoning": {"effort": "none"}});
+            calcifer.page(project, "/openai/responses", Some(body)).await
+        };
+        let started = Instant::now();
+        let summed = asks(json!(input), None).await?;
+        check.note(format!("An app's chat summed up in {} ms: {}, usage {}", started.elapsed().as_millis(), summed["status"], summed["usage"]));
+        let Some(content) = summed["output"][0]["encrypted_content"].as_str() else {
+            return Err(JourneyError::Assertion(format!("an app's chat wasn't summed up: {summed}")));
+        };
+        let read = base64::engine::general_purpose::STANDARD.decode(content).ok().and_then(|read| serde_json::from_slice::<Value>(&read).ok()).unwrap_or_default();
+        let summary = &read["summary"];
+        let files = |field: &str| summary[field].as_array().into_iter().flatten().map(|file| format!("[file {}]", file["n"])).collect::<Vec<_>>().join(" ");
+        check.note(format!("It still sees {:?} and is told of {:?}; {} messages stay as they are", files("files"), files("unseen"), read["messages"].as_array().map_or(0, Vec::len)));
+        let reply = Reply { text: summary["text"].as_str().unwrap_or_default().to_owned(), ..Reply::default() };
+        check.answers.push(judged("An app's summary", "The summary its model goes on from", reply, &Expected::default(), &app.page));
+        for asked in &app.recall {
+            let said = asks(json!(asked.say), summed["id"].as_str()).await?;
+            let parts = said["output"].as_array().into_iter().flatten().filter(|item| item["type"] == "message").flat_map(|item| item["content"].as_array().into_iter().flatten());
+            let text = parts.filter_map(|part| part["text"].as_str()).collect();
+            let failure = (said["status"] != "completed").then(|| said.to_string());
+            check.answers.push(judged(&format!("The app asked: {}", asked.say), &asked.say, Reply { text, failure, finish: "stop".into(), ..Reply::default() }, &asked.expected, &app.page));
+        }
+        Ok(())
+    }
+
+    /// What `chat` says of all it was `told`, each asked after its answer `number` and none after another. One that slipped is asked four
+    /// times more: it fails if two of those slip as well.
+    async fn recalls(&self, check: &mut Check, chat: &ChatBox<'_>, told: &Outgrown, number: u64, when: &str) -> Done {
+        let mut runs = Sums::new();
+        for asked in told.recall.iter().chain([&told.untold]) {
+            let heard = format!("{} {}", told.turns.join(" "), asked.say);
+            let said = chat.ask(&asked.say, Some(number), &mut runs).await?;
+            check.note(told_of(&format!("Asked {when}"), &said));
+            let mut answer = judged(&format!("Asked {when}: {}", asked.say), &asked.say, said.reply, &asked.expected, &heard);
+            if !answer.flags.is_empty() && answer.reply.failure.is_none() {
+                let mut wrong = 0;
+                for _ in 0..4 {
+                    let again = chat.ask(&asked.say, Some(number), &mut runs).await?;
+                    wrong += usize::from(!flags(&again.reply, &asked.expected, &heard).is_empty());
+                }
+                let slip = format!("{}: {}; asked four times more, {wrong} went wrong", answer.id, answer.flags.join("; "));
+                if wrong < 2 {
+                    answer.flags.clear();
+                }
+                check.note(slip);
+            }
+            check.answers.push(answer);
+        }
         Ok(())
     }
 

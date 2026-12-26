@@ -170,6 +170,9 @@ const MOST_STREAMED: u64 = 64;
 /// Steps with new slots before it's asked whether experts come back from them, and then after twice as many each time.
 const FIRST_ASKED: u64 = 16;
 
+/// What a model has on the card that isn't known before it runs, as kernels and tables: 575 MiB at most (`qwen4-35b-a3b` on an RTX 5090).
+const BESIDE_BYTES: u64 = 640 << 20;
+
 /// What expert slots were chosen for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExpertFitted {
@@ -406,11 +409,22 @@ impl ExpertFit {
         if !self.resident {
             return 0;
         }
+        self.bytes(self.slots).saturating_sub(self.fewest_bytes(ram))
+    }
+
+    /// What `whole`, which has all the experts, takes once a chat has grown until only the fewest are left on the card, with what a choice of
+    /// slots leaves free and what isn't known yet. `ram` is what can be page-locked for the others.
+    pub(crate) fn with_fewest(&self, whole: u64, ram: u64) -> u64 {
+        whole.saturating_sub(self.bytes(None)) + self.fewest_bytes(ram) + SPARE_BYTES + BESIDE_BYTES
+    }
+
+    /// The experts with the fewest slots, in as many layers as `ram` bytes are enough for.
+    fn fewest_bytes(&self, ram: u64) -> u64 {
         let now = self.slots.map_or(0, |s| s.layers);
         let in_ram = |layers| self.layers.iter().take(layers).map(ExpertLayer::bytes_in_ram).sum::<u64>();
         let most = self.ram_for.unwrap_or(self.layers.len()).max(now);
         let layers = (now..=most).rev().find(|&layers| layers == now || in_ram(layers) <= ram).unwrap_or(now);
-        self.bytes(self.slots).saturating_sub(self.bytes(Some(SlotLayers { layers, slots: self.fewest() })))
+        self.bytes(Some(SlotLayers { layers, slots: self.fewest() }))
     }
 }
 
@@ -676,6 +690,7 @@ pub(crate) mod tests {
         }
 
         assert_eq!(whole.clone().with_expert_slots(SlotLayers::every(EXPERTS)).unwrap(), whole);
+        assert_eq!(slots.with_all_experts(), whole);
         assert!(whole.with_expert_slots(SlotLayers::every(1)).is_err(), "a token uses two");
     }
 
@@ -884,6 +899,25 @@ pub(crate) mod tests {
         fit.steps += 1;
         assert!(!fit.choose(streamed, state, |_| unreachable!()));
         assert!(fit.choose(streamed, GIB / 4, ram_for(40)) && fit.resident);
+    }
+
+    /// At the limit that a chat gets, a choice still finds room for the fewest experts.
+    #[test]
+    fn a_chat_can_grow_until_the_fewest_experts_are_left() {
+        let card = card_of(26 * GIB);
+        let with_head = || {
+            let mut fit = qwen4();
+            fit.stays.insert(("model".into(), "head".into()), GIB);
+            fit
+        };
+        let most = card.held - with_head().with_fewest(with_head().taken() + with_head().bytes(None), 32 * GIB);
+        assert!((17 * GIB..19 * GIB).contains(&most), "{most}");
+        let limits = ExpertLimits { held: card.held - BESIDE_BYTES, ..card };
+        for (state, stay) in [(most, true), (most + SPARE_BYTES, true), (most + SPARE_BYTES + 1, false)] {
+            let mut fit = with_head();
+            fit.choose(limits, state, ram_for(40));
+            assert_eq!(fit.resident, stay, "with {state} for the chat; otherwise its layers are streamed");
+        }
     }
 
     /// `ram` says there is enough, and then it can't be page-locked. The same choice again would fail for ever.
