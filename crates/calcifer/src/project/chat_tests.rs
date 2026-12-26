@@ -663,7 +663,9 @@ fn a_projects_run_says_the_priority_its_machine_gave_it() {
         let module = wat::parse_str(include_str!("../../../cozy-journeys/src/journeys/echo.wat")).unwrap();
         api.machines.local_up().await.unwrap();
         // `batch` goes to an engine that said it knows it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while api.machines.live_frame("local").is_none() {
+            assert!(std::time::Instant::now() < until, "its engine says nothing");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         for project in [&plain.id, &vault.id] {
