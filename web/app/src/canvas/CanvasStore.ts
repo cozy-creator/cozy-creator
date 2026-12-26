@@ -3430,9 +3430,16 @@ export class CanvasStore {
   /** Changes message `take`, in line in chat `name`, or sends it on from turn `send.after`. */
   changeMessage(name: string, take: string, change: { text?: string; send?: { after?: string } }) {
     this.acceptNames()
-    const id = this.idOf(name)
+    const rec = this.get(name)
     const project = this.projectId
-    if (!id || !project) return
+    if (!rec || !project) return
+    const id = rec.id
+    if (change.send) {
+      // Where it's asked is what's shown from here.
+      const { after } = change.send
+      const end = after === undefined ? take : turnsOf(rec).some((turn) => turn.id === after) ? after : rec.ui.chat?.end
+      this.patchUi(name, { chat: { ...rec.ui.chat, fresh: undefined, end } })
+    }
     this.start<MessageNow[]>(id, [id, take], {
       send: (served, write) => this.client.changeMessage(project, served, take, { text: change.text, send: change.send && { ...change.send, on: this.ports.machines() } }, write),
       refused: (error) => {
@@ -3447,9 +3454,12 @@ export class CanvasStore {
   async unline(name: string, take: string) {
     const id = this.idOf(name)
     if (!id) return
-    const chat = this.getById(id)?.ui.chat
-    this.patchUiById(id, { chat: { ...chat, back: [...(chat?.back ?? []), take] } })
-    await this.stopWork(take)
+    const back = (change: (back: readonly string[]) => string[]) => {
+      const chat = this.getById(id)?.ui.chat
+      this.patchUiById(id, { chat: { ...chat, back: change(chat?.back ?? []) } })
+    }
+    back((all) => [...all, take])
+    if (!(await this.stopWork(take))) back((all) => all.filter((one) => one !== take))
   }
 
   /** All of message `take`: a read of the project holds only how a long one begins. */
@@ -3493,13 +3503,16 @@ export class CanvasStore {
   }
 
   /** Stops a chat working on the project from its answer `turn`, and whatever it has asked its model since. */
-  async stopWork(turn: string) {
+  async stopWork(turn: string): Promise<boolean> {
     const project = this.projectId
     this.outbox.giveUp(CANCELED, turn)
-    if (!project) return
+    if (!project) return false
     // After what's being sent, or a yes on its way would go on past this.
-    await new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
-      .catch((error) => this.note("Couldn't stop it", error))
+    return new Promise<unknown>((done, refused) => this.outbox.add({ atOnce: true, send: (once) => this.client.cancelTakes(project, [turn], once), done, refused }))
+      .then(() => true, (error) => {
+        this.note("Couldn't stop it", error)
+        return false
+      })
   }
 
   /** The question `take` asked wasn't sent, as a file isn't there: it's back where it was written, before what was written since. */

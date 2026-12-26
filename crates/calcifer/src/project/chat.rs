@@ -159,6 +159,9 @@ pub(crate) struct Next {
     /// The id of the answer it goes on from: the one its pickup's number named when it was asked, as a sync can give that number to another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// Whether a person asked it (`Turn::asks`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asks: bool,
     /// Asked as a message (`Runs::question`), so someone waits for the answer.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub waited: bool,

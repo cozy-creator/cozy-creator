@@ -3662,6 +3662,10 @@ impl Calcifer {
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+        // Each stream says anew that its words are over.
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            live.words_ended = false;
+        }
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).

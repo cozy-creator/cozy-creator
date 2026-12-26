@@ -3938,7 +3938,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             Some(field) => {
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };

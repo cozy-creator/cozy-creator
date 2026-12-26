@@ -4124,15 +4124,19 @@ fn runs_settled(api: &Arc<Api>, root: &FsPath) -> bool {
 fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     let (id, locks) = (project_id(root).or_else(|| plain_project_id(root)), encrypted(root));
     let runs = || id.as_ref().map_or(Ok(vec![]), |id| api.calcifer.cancel_all(id, locks)).map_err(refused("run_cancel", "the project's work could not be cancelled"));
+    let open = || api.projects.now_open().into_iter().filter(|project| project.root == root);
+    // Before its runs end, which take their questions with them.
+    for project in open().filter(|_| locks) {
+        if let Err(error) = super::chat_line::locked(api, &project) {
+            tracing::warn!("what was written to a chat isn't kept through a lock: {}", error.code);
+        }
+    }
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
     let all = [super::format::ALL.to_owned()];
     let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
-    for project in api.projects.now_open().iter().filter(|project| project.root == root) {
-        if locks && let Err(error) = super::chat_line::locked(project) {
-            tracing::warn!("what was written to a chat isn't kept through a lock: {}", error.code);
-        }
-        let cancelled = super::cancelled(api, project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
+    for project in open() {
+        let cancelled = super::cancelled(api, &project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);
     }
     ended.extend(runs()?);

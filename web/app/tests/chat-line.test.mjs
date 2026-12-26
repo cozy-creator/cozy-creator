@@ -25,10 +25,19 @@ it("shows each message in its own conversation, and one whose answer is gone whe
   const here = [turn("a"), turn("b", "a")], there = [turn("x")]
   const line = [waits("one", "b"), waits("two", "one"), waits("other", "x"), waits("behind", "other"), waits("orphan", "gone"), waits("first", undefined)]
   const shown = (said) => chat.lineOf(box({ messages: line }), [...here, ...there], said).map(({ take }) => take)
-  assert.deepEqual(shown(here), ["one", "two", "orphan"])
-  assert.deepEqual(shown(there), ["other", "behind", "orphan"])
-  // A conversation being opened: what opens one is there.
+  assert.deepEqual(shown(here), ["one", "two", "orphan", "first"])
+  assert.deepEqual(shown(there), ["other", "behind", "orphan", "first"])
   assert.deepEqual(shown([]), ["orphan", "first"])
+})
+
+it("shows what waits for its person beside the answer asked anew, too", () => {
+  const all = [turn("a"), turn("b", "a"), turn("c", "a"), turn("x")]
+  const shown = (held, after, ...said) => chat.lineOf(box({ messages: [waits("m", after, { held }), waits("n", "m")] }), all, said).map(({ take }) => take)
+  assert.deepEqual(shown(true, "b", all[0], all[2]), ["m", "n"])
+  assert.deepEqual(shown(false, "b", all[0], all[2]), [])
+  // Another conversation answers another question.
+  assert.deepEqual(shown(true, "a", all[3]), [])
+  assert.deepEqual(shown(true, "a", { ...turn("y"), asked: { text: "a" } }), ["m", "n"])
 })
 
 it("lets a message that waits for its person hold up only those behind it", () => {

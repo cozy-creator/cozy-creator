@@ -11,7 +11,7 @@ use std::{
 
 use api::{
     calcifer::{
-        On,
+        Event, On,
         project::{MessageChange, MessageNow, MessageSay, Pickup, Returned},
     },
     error::{Error, Kind},
@@ -35,7 +35,10 @@ use super::{
     folder::{Ask, Lock, Target, WalkFile},
     graph, keyed, new_key, planned, takes_held, unseen, vault, written,
 };
-use crate::api::{Api, Refusal, parse};
+use crate::{
+    api::{Api, Refusal, parse},
+    store::RunJournal as _,
+};
 
 /// A message in line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +136,7 @@ fn follows(messages: &[Message], key: &str, after: Option<&String>) -> Result<()
 }
 
 /// How the turn before a message stands.
+#[derive(Clone, Copy, PartialEq)]
 enum Before {
     Going,
     /// Answered, by this version.
@@ -141,15 +145,16 @@ enum Before {
     Over(Option<u32>),
 }
 
-/// The turn a chat `name` has come to from turn `from`: by itself, from what an answer called for, or by what its person said a call returned.
-/// `answered`: past none that has no answer to go on from.
-fn come_to(lock: &Lock, name: &str, from: &str, answered: bool) -> String {
+/// The turn a chat `name` has come to from turn `from`, whoever asked those after it. `named`: its person named `from`, so only what an
+/// answer called for goes on from there, by itself or by what a person said it returned, and nothing past the last answer.
+fn come_to(lock: &Lock, name: &str, from: &str, named: bool) -> String {
     let (mut at, mut seen) = (from.to_owned(), BTreeSet::new());
     while seen.insert(at.clone()) {
-        let after = |after: Option<&String>| after == Some(&at);
-        let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| after(take.chat.as_ref().and_then(|next| next.after.as_ref()))).map(|take| &take.key);
-        let sent = || lock.pending.iter().find(|(_, pending)| after(pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key));
-        let landed = || lock.asset(name)?.versions.iter().filter(|version| after(version.turn.as_ref().and_then(|turn| turn.after.as_ref())) && (!answered || version.answers())).max_by_key(|version| version.number).map(|version| version.id.as_str());
+        let after = |asks: bool, after: Option<&String>| after == Some(&at) && !(named && asks);
+        let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.chat.as_ref().is_some_and(|next| after(next.asks, next.after.as_ref()))).map(|take| &take.key);
+        let goes_on = |turn: Option<&chat::Turn>| turn.is_some_and(|turn| after(turn.asks(), turn.after.as_ref()));
+        let sent = || lock.pending.iter().find(|(_, pending)| goes_on(pending.version.turn.as_ref())).map(|(key, pending)| pending.job_of(key));
+        let landed = || lock.asset(name)?.versions.iter().filter(|version| goes_on(version.turn.as_ref()) && (!named || version.answers())).max_by_key(|version| version.number).map(|version| version.id.as_str());
         let Some(next) = asked.map(String::as_str).or_else(sent).or_else(landed) else { break };
         at = next.to_owned();
     }
@@ -224,16 +229,15 @@ async fn step(api: &Arc<Api>, project: &Arc<Project>, key: &str) -> Result<(), E
     let lock = project.folder.lock()?;
     let Some(message) = lock.walk.messages.iter().find(|message| message.key == key && message.goes != Goes::Held).cloned() else { return Ok(()) };
     let Some(name) = called(project, &message.of)? else { return holds(project, &message, None) };
-    let after = match before(&lock, &name, &message) {
+    let turn = before(&lock, &name, &message);
+    match turn {
         Some(Before::Going) => return Ok(()),
         Some(Before::Over(_)) if message.goes == Goes::Next => return holds(project, &message, None),
         Some(Before::Over(None)) => return holds(project, &message, Some(chat::deleted(&name))),
-        Some(Before::Over(after)) => after,
-        Some(Before::Done(after)) => Some(after),
-        None => None,
-    };
+        _ => {}
+    }
     drop(lock);
-    match asks(api, project, &message, &name, after).await {
+    match asks(api, project, &message, &name, turn).await {
         Err(error) if !matches!(error.code.as_str(), RACED | PLAN_CHANGED | GONE | "file_held" | "project_io") => {
             // Not its fault: the project was locked under it.
             if vault::admit_work(project).await.is_err() { Ok(()) } else { holds(project, &message, Some(error)) }
@@ -248,7 +252,12 @@ fn gone() -> Error {
     Error::new(Kind::Conflict, GONE, "That message was sent or taken back already.")
 }
 
-async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &str, after: Option<u32>) -> Result<(), Error> {
+async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &str, turn: Option<Before>) -> Result<(), Error> {
+    let after = match turn {
+        Some(Before::Over(after)) => after,
+        Some(Before::Done(after)) => Some(after),
+        Some(Before::Going) | None => None,
+    };
     let mut asked = runs(vec![name.to_owned()], 1, message.target.on.clone());
     asked.hub.clone_from(&message.target.hub);
     asked.question = Some(message.text.clone());
@@ -256,6 +265,10 @@ async fn asks(api: &Arc<Api>, project: &Arc<Project>, message: &Message, name: &
     asked.takes = vec![message.key.clone()];
     asked.pickup = after.map(|after| Pickup { take: format!("<{name}.{after}>"), out_frame: 0 });
     let with = |_: &Ask| {
+        // Another was asked there since.
+        if before(&project.folder.lock()?, name, message) != turn {
+            return Err(Error::new(Kind::Conflict, RACED, "The chat has gone on since. Try again."));
+        }
         let mut there = false;
         project.folder.update_walk(|walk| {
             walk.walk.messages.retain(|held| {
@@ -309,9 +322,14 @@ pub(super) fn stopped(project: &Project, lock: &Lock, takes: &[String], wanted: 
     })
 }
 
-/// `project` is being locked: what its person wrote stays, and nothing of it is asked by itself once it's open again. A question asked that
-/// no run has yet is such a message too from here.
-pub(super) fn locked(project: &Project) -> Result<(), Error> {
+/// `project` is being locked, before its runs end: what its person wrote stays, and nothing of it is asked by itself once it's open again. A
+/// question whose answer has no word yet is such a message too from here. Tried again, it keeps none twice.
+pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
+    let store = api.calcifer.project_store(&project.id).ok();
+    let says = |run: u64| {
+        let run = store.as_ref().and_then(|store| store.run_by_number(run).ok()?);
+        run.is_some_and(|run| api.calcifer.live_text(&run.id).iter().any(|event| matches!(event, Event::OutputTextDelta { .. })))
+    };
     project.folder.act(|| {
         let walk = project.folder.walk_now()?;
         let mut kept = vec![];
@@ -321,8 +339,9 @@ pub(super) fn locked(project: &Project) -> Result<(), Error> {
                 let (Some(next), Some(i)) = (&take.chat, doc.find(&take.asset)) else { continue };
                 let text = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
                 let of = project.folder.reading_boxes(|written| written.get(&take.asset).map(unseen::id_of))?;
-                let sent = walk.pending.iter().any(|(key, pending)| pending.job_of(key) == take.key && pending.run > 0);
-                let Some(of) = of.filter(|_| !sent && (!text.trim().is_empty() || !next.returned.is_empty())) else { continue };
+                let answered = walk.pending.iter().any(|(key, pending)| pending.job_of(key) == take.key && pending.run > 0 && says(pending.run));
+                let kept_already = walk.walk.messages.iter().any(|message| Some(&message.of) == of.as_ref() && message.after == next.after && message.text == text);
+                let Some(of) = of.filter(|_| !answered && !kept_already && (!text.trim().is_empty() || !next.returned.is_empty())) else { continue };
                 let on = take.target.on.iter().filter(|on| !matches!(on, On::New(_))).cloned().collect::<Vec<_>>();
                 let target = Target { any: on.is_empty(), on, hub: take.target.hub.clone() };
                 kept.push((take.key.clone(), Message { key: new_key(), of, text, after: next.after.clone(), returned: next.returned.clone(), target, goes: Goes::Held, failure: None }));

@@ -476,7 +476,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                 onSend={() => {
                   doing.current++
                   atEnd.current = true
-                  store.changeMessage(name, message.take, { send: { after: behind ?? from?.id } })
+                  store.changeMessage(name, message.take, { send: { after: message.after ? (behind ?? from?.id) : undefined } })
                 }}
                 onChange={() => void change(message)}
                 onBack={() => {

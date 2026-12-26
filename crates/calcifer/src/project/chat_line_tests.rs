@@ -136,14 +136,38 @@ fn nothing_follows_an_answer_that_failed() {
         assert_eq!(chat.says_send(&line[0].take, Some(&gone)).await, 200);
         chat.till("a refusal", |chat| chat.project.folder.walk_now().unwrap().walk.messages.iter().any(|message| message.failure.is_some())).await;
         assert_eq!(texts(&chat.line().await), [("and then", true)]);
-        // It goes on from the last answer there is, past the failure.
+        // It goes on from the answer its person names, past the failure and past what was asked there before.
         chat.lets(true);
         let good = chat.asks_after(None, "Hello FACT-marigold.").await;
+        chat.asks_after(Some(good), "Is it raining?").await;
         let failed = chat.asks_after(Some(good), &"word ".repeat(1_100)).await;
         assert!(chat.shown("chat").await.pop().unwrap().4.is_some() && failed > good);
         assert_eq!(chat.says_send(&line[0].take, Some(&chat.id_of(good))).await, 200);
         chat.till("its answer", |chat| chat.newest("chat") > failed && chat.idle()).await;
         assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(line[0].take.clone(), Some(chat.id_of(good))));
+        chat.down().await;
+    });
+}
+
+/// Two pages can each put a message after one answer before they hear of each other: the second goes after the first. A Stop for an answer
+/// that has just landed leaves the message asked after it alone.
+#[test]
+fn two_messages_after_one_answer_go_one_after_the_other() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        let first = chat.begins("Hello.").await;
+        let one = chat.lines("one", Some(&first)).await;
+        let two = chat.lines("two", Some(&first)).await;
+        chat.lets(false);
+        chat.till("three answers", |chat| chat.newest("chat") >= 3 && chat.idle()).await;
+        let all = ids(&chat.row("chat").await);
+        assert_eq!(all, [(first.clone(), None), (one.clone(), Some(first)), (two.clone(), Some(one))]);
+
+        let next = chat.begins("Go on.").await;
+        chat.post("cancel", json!({"names": [], "takes": [two]})).await;
+        chat.lets(false);
+        chat.till("its answer", |chat| chat.newest("chat") >= 4 && chat.idle()).await;
+        assert_eq!(ids(&chat.row("chat").await).last().unwrap(), &(next, Some(two)));
         chat.down().await;
     });
 }
@@ -193,7 +217,7 @@ fn a_copy_keeps_the_line_for_its_person() {
     });
 }
 
-/// A lock keeps what no run has yet, a question asked too, encrypted as the rest is, and nothing of it is asked by itself after.
+/// A lock keeps what has no word of an answer yet, a question asked too, encrypted as the rest is, and nothing of it is asked by itself after.
 #[test]
 fn a_lock_keeps_what_was_not_sent() {
     deep(async {
@@ -223,6 +247,13 @@ fn a_lock_keeps_what_was_not_sent() {
         assert_eq!(chat.says_send(&line[0].take, None).await, 200);
         chat.till("both answers", |chat| chat.model.heard().len() == 2 && chat.idle()).await;
         assert_eq!((texts(&chat.line().await), chat.shown("chat").await.pop().unwrap().2.as_str()), (vec![], "FACT-marigold"));
+
+        // Asked of a model that hasn't said a word yet.
+        let next = chat.begins("Go on.").await;
+        chat.lines("and then", Some(&next)).await;
+        locked_and_opened(&chat.api, &vault);
+        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        assert_eq!(texts(&chat.line().await), [("HOLD Go on.", true), ("and then", false)]);
         chat.down().await;
     });
 }

@@ -136,15 +136,19 @@ export function heardOf(view: NodeRecord, chat: ChatUi): ChatUi {
   return sent?.length === chat.sent?.length && line?.length === chat.line?.length && back?.length === chat.back?.length ? chat : { ...chat, sent, line, back }
 }
 
-/** The messages in line in the conversation `said`, one of `turns`, in the order they go (cl-1743). One that went on from what isn't there
- *  any more is shown wherever one looks. */
+/** The messages in line in the conversation `said`, one of `turns`, in the order they go (cl-1743). One that opens a conversation, or went on
+ *  from what isn't there any more, is shown wherever one looks; one that waits for its person, also where the turn before it was asked anew. */
 export function lineOf(view: NodeRecord, turns: Turn[], said: Turn[]): MessageNow[] {
   const chat = heardOf(view, view.ui.chat ?? {})
   const all = [...(view.asset?.messages ?? []), ...(chat.line ?? [])].filter((one) => !chat.back?.includes(one.take))
   const here = new Set(said.map((turn) => turn.id))
   const there = new Set(turns.map((turn) => turn.id).filter((id) => !here.has(id)))
-  return all.filter(({ take, after }) => {
-    const elsewhere = after ? there.has(after) : said.length > 0
+  const anew = (id: string) => {
+    const turn = turns.find((one) => one.id === id)
+    return turn !== undefined && beside(said, turn).some((other) => turn.after !== undefined || other.asked?.text === turn.asked?.text)
+  }
+  return all.filter(({ take, after, held }) => {
+    const elsewhere = Boolean(after && there.has(after) && !(held && anew(after)))
     if (elsewhere) there.add(take)
     return !elsewhere
   })
