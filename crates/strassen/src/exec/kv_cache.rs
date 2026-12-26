@@ -3307,6 +3307,9 @@ impl TieredKvStore {
                 }
                 #[cfg(feature = "cuda")]
                 VramBacking::EncodedCuda { packed, layout } => {
+                    // With `ForceVram` it isn't read from RAM instead. Where the card has no room, the CPU would decode it, and that its values are
+                    // exactly the card's isn't shown (the test allows 1%). The same request could then give a third result, beside those with and
+                    // without the cache. As a lack of memory it leads the model to the one without.
                     let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
                     if has_to_be_there && !ctx.store.is_cuda_device(packed) {
                         return Err(ExecError::OutOfMemory {
