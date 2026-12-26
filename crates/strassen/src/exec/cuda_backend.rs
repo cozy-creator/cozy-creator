@@ -1683,29 +1683,13 @@ impl LiveExecBackend {
                 .filter(|&b| b > 0)
                 .or_else(|| self.engine.mem_info().map(|(_, total)| total))
                 .unwrap_or(0);
-            let can_keep = self.cuda_state.as_ref().is_some_and(|state| {
-                let prepared_out_bytes = state
-                    .prepared_outputs
-                    .values()
-                    .fold(0usize, |acc, (b, _)| acc.saturating_add(b.bytes()));
-                let scratch_bytes = state
-                    .idle_scratch_bytes()
-                    .saturating_sub(prepared_out_bytes) as u64;
-                // The number of expert slots is chosen for all of a model's steps together.
-                let headroom = if experts::has_slots(&state.pinned) { 0 } else { CROSS_PLAN_HEADROOM_BYTES };
-                state.staged.is_empty()
-                    && usable_budget_bytes > 0
-                    && state
-                        .pinned
-                        .total_bytes()
-                        .saturating_add(scratch_bytes)
-                        .saturating_add(headroom)
-                        <= usable_budget_bytes
-            });
+            // What the answer worked with stays too: the next request needs it again, and whoever lacks room gets it back first.
+            let can_keep = self.cuda_state.is_some();
             if can_keep {
                 let _ = self.engine.sync_compute();
                 let _ = self.engine.sync_copy();
                 if let Some(state) = self.cuda_state.as_mut() {
+                    if let Some(ring) = state.dma_ring.as_mut() { let _ = ring.drain(); }
                     state.prepared_outputs.clear();
                     state.direct_device_input_ptrs.clear();
                     state.import_staging_cursor = 0;
