@@ -1491,6 +1491,7 @@ impl OomStepDownRunner {
     ) -> Result<(BoundExecOutput, StepDownReceipt), ExecError> {
         let in_use = tensors_of(inputs);
         let surviving = surviving_bytes(graph, output_bindings);
+        let kept_by = |backend: &B| backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
         let (room, kept) = self.count(ladder, backend, &in_use, surviving);
         let (counted, lacked_bytes) = self.start(ladder, room, kept);
         let first = self.first_or(counted, ladder, backend, room, kept, &in_use);
@@ -1543,7 +1544,7 @@ impl OomStepDownRunner {
                         fit.room_bytes = backend.room().unwrap_or(u64::MAX);
                     }
                     if fit.rung > counted {
-                        let kept = backend.kept_bytes(&in_use).saturating_add(surviving).saturating_add(self.keep_free);
+                        let kept = kept_by(backend);
                         let seemed = fit.room_bytes.min(room).saturating_sub(kept);
                         fit.lacked_bytes = seemed.saturating_sub(ladder.taken(fit.rung));
                     }
@@ -1603,7 +1604,15 @@ impl OomStepDownRunner {
                 backend.drain_ephemeral_keep_pinned();
             }
             if ends {
-                return Err(ExecError::LadderExhausted { attempted: attempts.len(), last_error: reason, short });
+                // Without this no one can tell a card that's too small from a plan that's too large.
+                let last_error = match backend.room().filter(|_| of_gpu && !self.first_plan_only) {
+                    Some(room) => format!(
+                        "{reason}; the smallest plan needs {} MiB of the GPU beside {} that stay, and {} are usable",
+                        plan.peak_total_vram_bytes >> 20, kept_by(backend) >> 20, room >> 20
+                    ),
+                    None => reason,
+                };
+                return Err(ExecError::LadderExhausted { attempted: attempts.len(), last_error, short });
             }
             tracing::info!(
                 graph = %graph.fingerprint,
