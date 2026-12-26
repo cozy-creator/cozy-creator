@@ -154,10 +154,7 @@ pub(super) fn group_members(leader: &Birth) -> Vec<Birth> {
 /// Owed is the time its live threads waited runnable for a CPU (`schedstat` run delay): busy
 /// cores or a container's spent CPU quota slow a working process, never still it.
 pub(super) fn meter(pid: u32) -> Option<(u64, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
-    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
-    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let (used, moved) = used(pid)?;
     let waited: u64 = fs::read_dir(format!("/proc/{pid}/task"))
         .into_iter()
         .flatten()
@@ -165,9 +162,15 @@ pub(super) fn meter(pid: u32) -> Option<(u64, u64)> {
         .filter_map(|task| fs::read_to_string(task.path().join("schedstat")).ok())
         .filter_map(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
         .sum();
-    let cpu = ticks
-        .saturating_mul(1_000_000_000 / hertz)
-        .saturating_add(waited);
+    Some((used.saturating_add(waited), moved))
+}
+
+pub(super) fn used(pid: u32) -> Option<(u64, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<_> = stat.rsplit_once(") ")?.1.split_whitespace().collect();
+    let ticks = fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?;
+    let hertz = rustix::param::clock_ticks_per_second().max(1);
+    let cpu = ticks.saturating_mul(1_000_000_000 / hertz);
     let moved = fs::read_to_string(format!("/proc/{pid}/io"))
         .ok()
         .and_then(|io| {

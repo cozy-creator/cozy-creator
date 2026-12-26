@@ -730,6 +730,7 @@ enum GpuSampleSource {
 pub struct ProcessSampler {
     leader: Birth,
     scoped_tid: Option<u32>,
+    used_only: bool,
     #[cfg(feature = "gpu")]
     gpu_devices: Vec<GpuSampleSource>,
 }
@@ -740,9 +741,16 @@ impl ProcessSampler {
         Self {
             leader,
             scoped_tid: None,
+            used_only: false,
             #[cfg(feature = "gpu")]
             gpu_devices: Vec::new(),
         }
+    }
+
+    /// Leaves out the time a process waited for a CPU ([`process::used`]): for one that may doze beside a busy computer's work.
+    pub fn used_only(mut self) -> Self {
+        self.used_only = true;
+        self
     }
 
     /// Creates a sampler for `leader` with NVML GPU monitoring on the given `CUDA_VISIBLE_DEVICES`
@@ -765,6 +773,7 @@ impl ProcessSampler {
         Self {
             leader,
             scoped_tid: None,
+            used_only: false,
             gpu_devices,
         }
     }
@@ -816,7 +825,7 @@ impl ProcessSampler {
             }
 
             for pid in &pids {
-                obs.meters.insert(*pid, process::meter(*pid));
+                obs.meters.insert(*pid, if self.used_only { process::used(*pid) } else { process::meter(*pid) });
                 let threads = process::threads(*pid);
                 if !threads.is_empty() {
                     obs.threads.insert(*pid, threads);
