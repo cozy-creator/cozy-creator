@@ -6872,8 +6872,14 @@ pub(crate) mod tests {
         let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
         let (record, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
         let id = record.id.as_str();
+        engine.bind_prepared(id, Invocation { package: "maker".into(), ..Default::default() }, "bound", CallMemo::default(), None).unwrap();
         assert!(engine.claim_for_test(id).unwrap());
         engine.mark_owned_for_test(id, true);
+        let works = || {
+            engine.with_journal(|j| j.register_process(id, Birth::of(std::process::id()).unwrap())).unwrap();
+            assert!(engine.authorize_managed(id, None).unwrap());
+        };
+        works();
         let shown = || { let run = engine.get(id).unwrap(); (run.completed_units, run.progress.unwrap_or_default()) };
         let said = (3, json!({"stage": "denoising", "position": 3, "total": 8}).to_string());
         engine.observe_progress(id, said.0, said.1.clone()).unwrap();
@@ -6886,6 +6892,7 @@ pub(crate) mod tests {
         assert_eq!(shown(), next);
         // A run that begins anew on another executor counts from the start.
         assert!(engine.redeliver(id).unwrap());
+        works();
         engine.observe_progress(id, 1, said.1.clone()).unwrap();
         assert_eq!(shown().0, 1);
     }
