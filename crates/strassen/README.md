@@ -39,4 +39,4 @@ On a GPU, build with `--features cuda` and open the engine with `Engine::cuda(En
 
 ## Weights
 
-`CheckpointWeightStore` mounts TensorFS checkpoints (`mount_checkpoint`), `.safetensors` files or directories (`mount_safetensors_files`, `mount_safetensors_dir`) and GGUF files (`mount_gguf_file`). `author::contract` derives the weights a model needs from its `forward()` and reports whether a checkpoint fits.
+`CheckpointWeightStore` mounts TensorFS checkpoints (`mount_checkpoint`) and `.safetensors` files or directories (`mount_safetensors_files`, `mount_safetensors_dir`). `author::contract` derives the weights a model needs from its `forward()` and reports whether a checkpoint fits.

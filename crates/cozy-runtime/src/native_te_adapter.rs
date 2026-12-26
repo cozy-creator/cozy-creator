@@ -36,9 +36,8 @@ use strassen::engine::Engine;
 use strassen::exec::{HardwareBudget, LiveBackendConfig, LiveExecBackend, PinnedDmaConfig};
 use strassen::prelude::{DType, TensorDesc};
 use strassen_model::native_llm::{
-    LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, find_sibling_mmproj_gguf,
-    global_llm_arch_by_id, inspect_cozytensors_te_arch, inspect_gguf_te_arch, no_llm_loader,
-    mount_cozytensors_llm_into_store, mount_gguf_llm_into_store,
+    LlmArchProbe, MountedNativeLlm, cozytensors_uses_ggml_encoding, global_llm_arch_by_id,
+    inspect_cozytensors_te_arch, mount_cozytensors_llm_into_store, no_llm_loader,
 };
 use strassen_model::{
     ModelError, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService,
@@ -54,13 +53,21 @@ use crate::stage_memo::{
 /// Logical weight slot name inside the TE's dedicated [`CheckpointWeightStore`].
 const TE_SLOT_NAME: &str = "text_encoder";
 
+/// Explicit refusal remedy returned when a caller attempts to mount a raw `.gguf` file or
+/// non-`cozytensors/2` path directly at runtime (`cr-662`).
+const RAW_GGUF_RETIRED_REMEDY: &str =
+    "runtime raw .gguf mounting is retired; convert the checkpoint to cozytensors/2 with `tfs import <file.gguf>`";
+
 /// The LLM text encoder a construction binds: its checkpoint, component and identity.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct TeBinding {
-    /// Checkpoint digest (`sha256:<hex>`), `.gguf` file or `.cozytensors` folder.
+    /// Checkpoint digest (`sha256:<hex>`), or `.cozytensors` file/folder.
     pub snapshot: PathBuf,
     pub store: Option<PathBuf>,
     pub component: Option<String>,
+    /// Exact already-opened `cozytensors/2` checkpoint bound at Load (preserves inline views,
+    /// remote `ObjectFetcher`, and prevents re-opening or displacement by unrelated files).
+    pub checkpoint: Option<Arc<Checkpoint>>,
     pub weights_fingerprint: Option<String>,
     /// Display name for `loading text encoder (<name>)` stages.
     pub model_name: Option<String>,
@@ -68,6 +75,23 @@ pub struct TeBinding {
     pub stage_memo: StageMemoHandle,
     /// The call's own, for the frames of its reference videos.
     pub folder: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for TeBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeBinding")
+            .field("snapshot", &self.snapshot)
+            .field("store", &self.store)
+            .field("component", &self.component)
+            .field(
+                "checkpoint_sha256",
+                &self.checkpoint.as_ref().map(|ck| ck.id().sha256.as_str()),
+            )
+            .field("weights_fingerprint", &self.weights_fingerprint)
+            .field("model_name", &self.model_name)
+            .field("folder", &self.folder)
+            .finish()
+    }
 }
 
 struct ThreadWake(Thread);
@@ -102,7 +126,6 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeTeSourceKind {
     CozytensorsCheckpoint,
-    GgufFile,
 }
 
 /// Why the native path cannot serve a binding or request.
@@ -148,17 +171,12 @@ pub fn is_native_te_arch_eligible(arch_id: &str) -> bool {
     global_llm_arch_by_id(arch_id).is_some_and(|spec| spec.supports_native_text_encoder())
 }
 
-/// Resolved native TE weight source (either an opened TensorFS `.cozytensors` [`Checkpoint`] or
-/// a standalone `.gguf` file on disk).
+/// Resolved native TE weight source (an opened TensorFS `cozytensors/2` [`Checkpoint`]).
 #[derive(Clone)]
 pub enum ResolvedNativeTeSource {
     Cozytensors {
         checkpoint: Arc<Checkpoint>,
         component: Option<String>,
-        fingerprint: String,
-    },
-    GgufFile {
-        path: PathBuf,
         fingerprint: String,
     },
 }
@@ -175,11 +193,6 @@ impl std::fmt::Debug for ResolvedNativeTeSource {
                 .field("component", component)
                 .field("fingerprint", fingerprint)
                 .finish(),
-            Self::GgufFile { path, fingerprint } => f
-                .debug_struct("ResolvedNativeTeSource::GgufFile")
-                .field("path", path)
-                .field("fingerprint", fingerprint)
-                .finish(),
         }
     }
 }
@@ -189,16 +202,13 @@ impl ResolvedNativeTeSource {
     pub const fn kind(&self) -> NativeTeSourceKind {
         match self {
             Self::Cozytensors { .. } => NativeTeSourceKind::CozytensorsCheckpoint,
-            Self::GgufFile { .. } => NativeTeSourceKind::GgufFile,
         }
     }
 
     #[inline]
     pub fn fingerprint(&self) -> &str {
         match self {
-            Self::Cozytensors { fingerprint, .. } | Self::GgufFile { fingerprint, .. } => {
-                fingerprint.as_str()
-            }
+            Self::Cozytensors { fingerprint, .. } => fingerprint.as_str(),
         }
     }
 
@@ -206,15 +216,19 @@ impl ResolvedNativeTeSource {
     pub fn component_key(&self) -> &str {
         match self {
             Self::Cozytensors { component, .. } => component.as_deref().unwrap_or("default"),
-            Self::GgufFile { .. } => "gguf",
         }
     }
 
     /// The component as its model names it.
     fn component_name(&self) -> &str {
         match self {
-            Self::Cozytensors { component: Some(name), .. } => name,
-            _ => "text_encoder",
+            Self::Cozytensors {
+                component: Some(name),
+                ..
+            } => name,
+            Self::Cozytensors {
+                component: None, ..
+            } => "text_encoder",
         }
     }
 
@@ -226,7 +240,6 @@ impl ResolvedNativeTeSource {
                 component,
                 ..
             } => cozytensors_uses_ggml_encoding(checkpoint, component.as_deref()),
-            Self::GgufFile { .. } => true,
         }
     }
 
@@ -239,7 +252,6 @@ impl ResolvedNativeTeSource {
                 component,
                 ..
             } => inspect_cozytensors_te_arch(checkpoint, component.as_deref()),
-            Self::GgufFile { path, .. } => inspect_gguf_te_arch(path),
         }
     }
 
@@ -253,15 +265,36 @@ impl ResolvedNativeTeSource {
     }
 }
 
-/// Resolve a native TE weight source from `binding` and already-opened `bound_checkpoints`.
+fn dir_contains_gguf(dir: &Path) -> bool {
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        })
+    })
+}
+
+/// Resolve a native TE weight source strictly to a `cozytensors/2` [`Checkpoint`] from `binding`
+/// and already-opened `bound_checkpoints` (`cr-662`).
 ///
-/// Prefers already-opened `Checkpoint`s in `bound_checkpoints` (preserving any attached remote
-/// `ObjectFetcher` and avoiding redundant header parsing), then falls back to TensorFS store
-/// lookup or local `.cozytensors` / `.gguf` files on disk.
+/// Resolution priority:
+/// 0. `binding.checkpoint` (exact validated checkpoint from Load, preserving inline views and
+///    remote `ObjectFetcher` so unrelated files or conflicting snapshots cannot displace it).
+/// 1. Exact 64-hex SHA-256 digest in `bound_checkpoints`, then `binding.store`.
+/// 2. Direct `.cozytensors` thin header file or valid `.cozytensors` folder (checked before any
+///    stray files in a mixed directory so `.gguf` files can never displace a valid v2 checkpoint).
+/// 3. Empty `binding.snapshot`: explicit `text_encoder` / `llm` bound slot, then embedded
+///    `text_encoder` component in `bound_checkpoints`.
+///
+/// Fails loudly with [`Error::Unsupported`] (never falling back silently to another slot) if the
+/// caller passes a raw `.gguf` path or an existing file/directory without a valid `cozytensors/2`
+/// checkpoint.
 pub fn resolve_native_te_source(
     binding: &TeBinding,
     bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
-) -> Option<ResolvedNativeTeSource> {
+) -> strassen::Result<Option<ResolvedNativeTeSource>> {
     let component = binding
         .component
         .as_deref()
@@ -270,105 +303,125 @@ pub fn resolve_native_te_source(
         .map(str::to_owned);
     let fingerprint_or = |fallback: String| binding.weights_fingerprint.clone().unwrap_or(fallback);
 
+    // 0. Exact already-opened checkpoint bound at Load (preserves inline views, remote
+    //    `ObjectFetcher`, and prevents displacement by conflicting snapshot paths or stray files).
+    if let Some(ref ck) = binding.checkpoint {
+        return Ok(Some(ResolvedNativeTeSource::Cozytensors {
+            checkpoint: Arc::clone(ck),
+            component: component.or_else(|| {
+                ck.header()
+                    .component("text_encoder")
+                    .map(|_| "text_encoder".to_owned())
+            }),
+            fingerprint: fingerprint_or(ck.id().sha256.clone()),
+        }));
+    }
+
     let snap = binding.snapshot.as_path();
     let raw = snap.to_string_lossy();
     let trimmed = raw.trim();
-    let digest = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
-    let is_hex64 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
 
-    if is_hex64 {
-        let digest_lc = digest.to_ascii_lowercase();
-        // 1. Match an already-opened bound checkpoint by exact SHA-256 digest.
-        if let Some((_, ck)) = bound_checkpoints
-            .iter()
-            .find(|(_, ck)| ck.id().sha256.eq_ignore_ascii_case(&digest_lc))
-        {
-            return Some(ResolvedNativeTeSource::Cozytensors {
-                checkpoint: Arc::clone(ck),
-                component,
-                fingerprint: fingerprint_or(ck.id().sha256.clone()),
-            });
-        }
-        // 2. Open directly from local TensorFS store.
-        if let Some(store_root) = binding.store.as_deref().filter(|p| p.join("blobs").is_dir())
-            && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
-            && let Ok(ck) = store.checkpoint_by_digest(&digest_lc)
-        {
-            let fingerprint = fingerprint_or(ck.id().sha256.clone());
-            return Some(ResolvedNativeTeSource::Cozytensors {
-                checkpoint: Arc::new(ck),
-                component,
-                fingerprint,
-            });
-        }
-    }
+    if !trimmed.is_empty() {
+        let digest = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+        let is_hex64 = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
 
-    // 3. Direct `.gguf` file on disk.
-    if snap.is_file()
-        && snap
+        if is_hex64 {
+            let digest_lc = digest.to_ascii_lowercase();
+            // 1. Match an already-opened bound checkpoint by exact SHA-256 digest.
+            if let Some((_, ck)) = bound_checkpoints
+                .iter()
+                .find(|(_, ck)| ck.id().sha256.eq_ignore_ascii_case(&digest_lc))
+            {
+                return Ok(Some(ResolvedNativeTeSource::Cozytensors {
+                    checkpoint: Arc::clone(ck),
+                    component,
+                    fingerprint: fingerprint_or(ck.id().sha256.clone()),
+                }));
+            }
+            // 2. Open directly from local TensorFS store.
+            if let Some(store_root) = binding.store.as_deref().filter(|p| p.join("blobs").is_dir())
+                && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
+                && let Ok(ck) = store.checkpoint_by_digest(&digest_lc)
+            {
+                let fingerprint = fingerprint_or(ck.id().sha256.clone());
+                return Ok(Some(ResolvedNativeTeSource::Cozytensors {
+                    checkpoint: Arc::new(ck),
+                    component,
+                    fingerprint,
+                }));
+            }
+            // Explicit digest not found: never silently fall back to an unrelated bound slot.
+            return Ok(None);
+        }
+
+        // 3. Direct `.gguf` path: fail loudly with an explicit unsupported-format refusal
+        //    (never silently fall back to another bound slot).
+        if snap
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-    {
-        return Some(ResolvedNativeTeSource::GgufFile {
-            path: snap.to_path_buf(),
-            fingerprint: fingerprint_or(snap.display().to_string()),
-        });
-    }
+        {
+            return Err(Error::Unsupported(format!(
+                "unsupported raw GGUF text-encoder source '{}': {RAW_GGUF_RETIRED_REMEDY}",
+                snap.display()
+            )));
+        }
 
-    // 4. Local `.cozytensors` folder or thin header file.
-    if (snap.is_dir()
-        || (snap.is_file()
-            && snap
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("cozytensors"))))
-        && let Ok(ck) = Checkpoint::folder(snap, None)
-    {
-        let fingerprint = fingerprint_or(ck.id().sha256.clone());
-        return Some(ResolvedNativeTeSource::Cozytensors {
-            checkpoint: Arc::new(ck),
-            component,
-            fingerprint,
-        });
-    }
-
-    // 5. Plain directory containing a non-`mmproj` `.gguf` file.
-    if snap.is_dir()
-        && let Ok(entries) = std::fs::read_dir(snap)
-    {
-        let mut ggufs: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
-                    && !p
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().to_ascii_lowercase().contains("mmproj"))
-            })
-            .collect();
-        ggufs.sort();
-        if let Some(gguf_path) = ggufs.into_iter().next() {
-            let fingerprint = fingerprint_or(gguf_path.display().to_string());
-            return Some(ResolvedNativeTeSource::GgufFile {
-                path: gguf_path,
+        // 4. Local `.cozytensors` folder or thin header file (checked BEFORE inspecting stray
+        //    files in a directory so a valid v2 folder is never displaced by `.gguf` files).
+        if (snap.is_dir()
+            || (snap.is_file()
+                && snap
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("cozytensors"))))
+            && let Ok(ck) = Checkpoint::folder(snap, None)
+        {
+            // Reuse an already-opened bound checkpoint with the same digest if present so any
+            // attached remote `ObjectFetcher` is preserved.
+            let checkpoint = bound_checkpoints
+                .iter()
+                .find(|(_, bound)| bound.id().sha256 == ck.id().sha256)
+                .map(|(_, bound)| Arc::clone(bound))
+                .unwrap_or_else(|| Arc::new(ck));
+            let fingerprint = fingerprint_or(checkpoint.id().sha256.clone());
+            return Ok(Some(ResolvedNativeTeSource::Cozytensors {
+                checkpoint,
+                component,
                 fingerprint,
-            });
+            }));
         }
+
+        // 5. Existing directory or file without a valid `.cozytensors` checkpoint: fail loudly
+        //    with an explicit unsupported-format refusal (NO silent fallback to another slot).
+        if snap.is_dir() {
+            let detail = if dir_contains_gguf(snap) {
+                format!(
+                    "directory '{}' contains raw .gguf file(s) without a valid cozytensors/2 checkpoint: {RAW_GGUF_RETIRED_REMEDY}",
+                    snap.display()
+                )
+            } else {
+                format!(
+                    "directory '{}' is not a valid cozytensors/2 checkpoint folder: import it into cozytensors/2 with `tfs import`",
+                    snap.display()
+                )
+            };
+            return Err(Error::Unsupported(detail));
+        }
+        if snap.is_file() {
+            return Err(Error::Unsupported(format!(
+                "file '{}' is not a valid cozytensors/2 checkpoint: import it into cozytensors/2 with `tfs import`",
+                snap.display()
+            )));
+        }
+
+        // Non-existent non-`.gguf` snapshot path: missing source, never fall back to another slot.
+        return Ok(None);
     }
 
-    // 6. Bound slot carrying a `cozytensors/2` LLM text-encoder component (or a legacy v1
-    //    `text_encoder` slot so callers refuse it loudly with `V2_REQUIRED_ERROR`).
-    for (slot_name, ck) in bound_checkpoints {
-        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+    // 6. Empty snapshot: resolve from bound slots, preferring explicit text-encoder slots over
+    //    embedded `text_encoder` components (and preserving legacy v1 hits so callers refuse them
+    //    loudly with `V2_REQUIRED_ERROR`).
+    let is_candidate = |ck: &Arc<Checkpoint>| {
         let hdr = ck.header();
-        let has_te_comp = component
-            .as_deref()
-            .is_some_and(|c| hdr.component(c).is_some())
-            || hdr.component("text_encoder").is_some();
-        if !(leaf == "text_encoder" || has_te_comp) {
-            continue;
-        }
         let is_llm_v2_comp = hdr.is_v2()
             && hdr.components().iter().any(|c| {
                 hdr.component_arch(&c.name).is_some_and(|arch| {
@@ -379,21 +432,45 @@ pub fn resolve_native_te_source(
                             | tensorfs::format::COZY_ARCH_QWEN3_5_LM
                             | tensorfs::format::COZY_ARCH_QWEN4_LM
                     ) || arch.contains(".lm/")
+                        || arch.contains("_lm/")
                 })
             });
-        if !hdr.is_v2() || is_llm_v2_comp {
-            return Some(ResolvedNativeTeSource::Cozytensors {
-                checkpoint: Arc::clone(ck),
-                component: component.or_else(|| {
-                    hdr.component("text_encoder")
-                        .map(|_| "text_encoder".to_owned())
-                }),
-                fingerprint: fingerprint_or(ck.id().sha256.clone()),
-            });
+        !hdr.is_v2() || is_llm_v2_comp
+    };
+
+    let build_bound = |ck: &Arc<Checkpoint>| {
+        let hdr = ck.header();
+        ResolvedNativeTeSource::Cozytensors {
+            checkpoint: Arc::clone(ck),
+            component: component.clone().or_else(|| {
+                hdr.component("text_encoder")
+                    .map(|_| "text_encoder".to_owned())
+            }),
+            fingerprint: fingerprint_or(ck.id().sha256.clone()),
+        }
+    };
+
+    // Pass 1: explicit text-encoder slots (`text_encoder`, `text_encoder_2`, `llm`).
+    for (slot_name, ck) in bound_checkpoints {
+        let leaf = slot_name.rsplit('.').next().unwrap_or(slot_name);
+        if matches!(leaf, "text_encoder" | "text_encoder_2" | "llm") && is_candidate(ck) {
+            return Ok(Some(build_bound(ck)));
         }
     }
 
-    None
+    // Pass 2: embedded `text_encoder` (or explicitly requested component) on another bound slot.
+    for (_, ck) in bound_checkpoints {
+        let hdr = ck.header();
+        let has_te_comp = component
+            .as_deref()
+            .is_some_and(|c| hdr.component(c).is_some())
+            || hdr.component("text_encoder").is_some();
+        if has_te_comp && is_candidate(ck) {
+            return Ok(Some(build_bound(ck)));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Evaluate native TE eligibility for `engine` and `resolved_source`.
@@ -459,7 +536,7 @@ pub fn evaluate_native_te_eligibility_with_predicate(
     let Some(source) = resolved_source else {
         return unavailable(
             R::MissingCheckpointSource,
-            "no local TensorFS checkpoint or GGUF text-encoder source resolved".into(),
+            "no cozytensors/2 text-encoder checkpoint source resolved".into(),
         );
     };
     if source.requires_ggml_ops() && !cuda_ggml_ops_available {
@@ -499,7 +576,21 @@ pub fn evaluate_te_binding_load(
     bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
 ) -> NativeTeEligibility {
     let gpu_build = cfg!(feature = "cuda");
-    let source = resolve_native_te_source(binding, bound_checkpoints);
+    let source = match resolve_native_te_source(binding, bound_checkpoints) {
+        Ok(src) => src,
+        Err(Error::Unsupported(detail)) => {
+            return NativeTeEligibility::Unavailable {
+                reason: NativeTeUnavailableReason::UnsupportedCheckpointFormat,
+                detail,
+            };
+        }
+        Err(err) => {
+            return NativeTeEligibility::Unavailable {
+                reason: NativeTeUnavailableReason::NativeLoadUnsupported,
+                detail: err.to_string(),
+            };
+        }
+    };
     evaluate_native_te_eligibility_with_env(
         gpu_build,
         cfg!(target_os = "macos"),
@@ -528,7 +619,8 @@ pub fn check_te_binding_servable(
             );
             let model = binding.model_name.as_ref().map(|name| format!("{name}: ")).unwrap_or_default();
             Err(match reason {
-                NativeTeUnavailableReason::UnsupportedArchitecture => format!("{model}{detail}"),
+                NativeTeUnavailableReason::UnsupportedArchitecture
+                | NativeTeUnavailableReason::UnsupportedCheckpointFormat => format!("{model}{detail}"),
                 _ => LlmUnavailable.to_string(),
             })
         }
@@ -575,8 +667,8 @@ impl std::fmt::Debug for StrassenNativeTeService {
 }
 
 impl StrassenNativeTeService {
-    /// Load a native [`StrassenNativeTeService`] from a resolved `.cozytensors` or `.gguf` source
-    /// bound to `engine`'s `varena` memory pool.
+    /// Load a native [`StrassenNativeTeService`] from a resolved `cozytensors/2` checkpoint bound
+    /// to `engine`'s `varena` memory pool.
     pub fn from_source(
         engine: Arc<Engine>,
         source: &ResolvedNativeTeSource,
@@ -596,10 +688,6 @@ impl StrassenNativeTeService {
                 component.as_deref(),
                 true,
             )?,
-            ResolvedNativeTeSource::GgufFile { path, .. } => {
-                let mmproj = find_sibling_mmproj_gguf(path);
-                mount_gguf_llm_into_store(&store, TE_SLOT_NAME, path, mmproj.as_deref(), true)?
-            }
         };
         Self::from_mounted(engine, store, mounted, vram_cap_bytes, true)
     }
@@ -1572,9 +1660,32 @@ impl<'a> NativeTeAdapter<'a> {
         bound_checkpoints: &[(&str, &Arc<Checkpoint>)],
         label: impl Into<String>,
     ) -> Self {
-        let resolved_source = resolve_native_te_source(&binding, bound_checkpoints);
-        let has_ggml = engine.is_cuda() && engine.has_ggml_kernels();
-        let eligibility = evaluate_native_te_eligibility(&engine, has_ggml, resolved_source.as_ref());
+        let (resolved_source, eligibility) =
+            match resolve_native_te_source(&binding, bound_checkpoints) {
+                Ok(resolved_source) => {
+                    let has_ggml = engine.is_cuda() && engine.has_ggml_kernels();
+                    let eligibility = evaluate_native_te_eligibility(
+                        &engine,
+                        has_ggml,
+                        resolved_source.as_ref(),
+                    );
+                    (resolved_source, eligibility)
+                }
+                Err(Error::Unsupported(detail)) => (
+                    None,
+                    NativeTeEligibility::Unavailable {
+                        reason: NativeTeUnavailableReason::UnsupportedCheckpointFormat,
+                        detail,
+                    },
+                ),
+                Err(err) => (
+                    None,
+                    NativeTeEligibility::Unavailable {
+                        reason: NativeTeUnavailableReason::NativeLoadUnsupported,
+                        detail: err.to_string(),
+                    },
+                ),
+            };
         Self {
             engine,
             binding,
@@ -1647,7 +1758,12 @@ impl<'a> NativeTeAdapter<'a> {
         match miss {
             NativeTeMiss::Unavailable { reason, detail } => {
                 tracing::warn!(label = %self.label, ?reason, %detail, "{}", LlmUnavailable);
-                ModelError::LlmUnavailable(LlmUnavailable)
+                match reason {
+                    NativeTeUnavailableReason::UnsupportedCheckpointFormat => {
+                        ModelError::Weights(detail)
+                    }
+                    _ => ModelError::LlmUnavailable(LlmUnavailable),
+                }
             }
             NativeTeMiss::Fatal(err) => err,
         }
@@ -2941,19 +3057,81 @@ mod tests {
         assert!(!is_native_te_arch_eligible("qwen25vl"));
         assert!(!is_native_te_arch_eligible("qwen3_5_moe"));
 
-        // 5. Standalone GGUF files: qualified Qwen3/Qwen3-VL/Qwen3.5 are Eligible when CUDA ggml
-        //    ops are available, refused when ggml ops are absent, and unregistered Gemma4 stays refused.
-        let gguf_qwen3 = dir.path().join("qwen3.gguf");
-        write_minimal_gguf_header(&gguf_qwen3, "qwen3");
-        let gguf_qwen3_src = ResolvedNativeTeSource::GgufFile {
-            path: gguf_qwen3,
-            fingerprint: "fp-gguf-q3".into(),
+        // 5. GGML-encoded `cozytensors/2` checkpoints require CUDA ggml ops (`Q8_0`/`Q4_K`):
+        //    Eligible when CUDA ggml ops are available, refused when ggml ops are absent.
+        let ggml_store = tensorfs::store::Store::shared(dir.path().join("qwen3_ggml")).unwrap();
+        let ggml_chunk = ggml_store.put_bytes(&vec![0u8; ALIGN as usize]).unwrap();
+        let ggml_hdr = Header::new_v2(
+            vec![ggml_chunk.clone()],
+            None,
+            vec![tensorfs::format::ComponentV2 {
+                component: Component {
+                    name: "text_encoder".into(),
+                    class: ClassRef::new("transformers", "5", "Qwen3Model"),
+                    config: serde_json::json!({
+                        "model_type": "qwen3",
+                        "num_hidden_layers": 2,
+                        "hidden_size": 32,
+                        "num_attention_heads": 2,
+                        "num_key_value_heads": 1,
+                        "head_dim": 16,
+                        "intermediate_size": 64,
+                        "vocab_size": 16
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+                    tensors: vec![CozyTensor {
+                        key: "blk.0.attn_q.weight".into(),
+                        dtype: CozyDtype::F32,
+                        shape: vec![2, 32],
+                        body: Body::Encoded {
+                            encoding: tensorfs::format::Encoding {
+                                scheme: "ggml.q8_0".into(),
+                                params: Metadata::from([(
+                                    "block_size".into(),
+                                    tensorfs::format::Value::Int(32),
+                                )]),
+                            },
+                            parts: vec![tensorfs::format::Part {
+                                role: "blocks".into(),
+                                dtype: CozyDtype::U8,
+                                shape: vec![2, 1, 34],
+                                chunk: 0,
+                                offset: 0,
+                                length: 68,
+                            }],
+                        },
+                    }],
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                },
+                arch: tensorfs::format::COZY_ARCH_QWEN3_LM.into(),
+                groups: BTreeMap::from([(
+                    tensorfs::format::GROUP_PINNED_SHARED,
+                    tensorfs::format::GroupMeta {
+                        kind: tensorfs::format::GroupKind::PinnedShared,
+                        aligned_bytes: ggml_chunk.length,
+                    },
+                )]),
+                tensor_groups: vec![tensorfs::format::GROUP_PINNED_SHARED],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let ggml_ref = ggml_store.put_bytes(&ggml_hdr.to_cbor().unwrap()).unwrap();
+        let ggml_ck = Arc::new(ggml_store.checkpoint(&ggml_ref).unwrap());
+        let ggml_src = ResolvedNativeTeSource::Cozytensors {
+            checkpoint: ggml_ck,
+            component: Some("text_encoder".into()),
+            fingerprint: "fp-ggml-v2".into(),
         };
+        assert!(ggml_src.requires_ggml_ops());
         assert_eq!(
-            evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_qwen3_src)),
+            evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&ggml_src)),
             NativeTeEligibility::Eligible {
                 arch_id: "qwen3",
-                source: NativeTeSourceKind::GgufFile,
+                source: NativeTeSourceKind::CozytensorsCheckpoint,
             }
         );
         assert_eq!(
@@ -2962,31 +3140,10 @@ mod tests {
                 false,
                 true,
                 false,
-                Some(&gguf_qwen3_src),
+                Some(&ggml_src),
             )),
             Some(R::CudaGgmlOpsUnavailable)
         );
-
-        let gguf_gemma4 = dir.path().join("gemma4.gguf");
-        write_minimal_gguf_header(&gguf_gemma4, "gemma4");
-        let gguf_src = ResolvedNativeTeSource::GgufFile {
-            path: gguf_gemma4.clone(),
-            fingerprint: "fp-gguf-g4".into(),
-        };
-        assert_eq!(
-            gguf_src.inspect_arch().unwrap(),
-            LlmArchProbe::Unregistered("gemma4".into())
-        );
-        assert_eq!(
-            reason(evaluate_native_te_eligibility_with_env(true, false, true, true, Some(&gguf_src))),
-            Some(R::UnsupportedArchitecture)
-        );
-        let binding = TeBinding {
-            snapshot: gguf_gemma4,
-            ..TeBinding::default()
-        };
-        let refused = check_te_binding_servable(&binding, &[]).unwrap_err();
-        assert!(cfg!(not(feature = "cuda")) || refused.contains("gemma4"), "{refused}");
 
         // 6. Legacy `cozytensors/1` text_encoder MUST report UnsupportedCheckpointFormat with
         //    V2_REQUIRED_ERROR on both CUDA and non-CUDA builds (never masked as NonCudaBackend).
@@ -3032,6 +3189,295 @@ mod tests {
             }
             other => panic!("expected UnsupportedCheckpointFormat for v1 TE, got: {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolve_native_te_source_enforces_strict_v2_and_refuses_raw_gguf_without_fallback() {
+        use NativeTeUnavailableReason as R;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("v2_store");
+        let v2_ck = build_synthetic_cozytensors_ckpt(&store_dir, "qwen3", "Qwen3Model");
+        let v2_ck_alt = build_synthetic_cozytensors_ckpt(
+            &dir.path().join("v2_store_alt"),
+            "qwen3_vl",
+            "Qwen3VLForConditionalGeneration",
+        );
+
+        let assert_refused_unsupported = |binding: &TeBinding,
+                                          bound: &[(&str, &Arc<Checkpoint>)],
+                                          must_contain: &[&str]| {
+            let err = resolve_native_te_source(binding, bound)
+                .expect_err("raw GGUF / non-v2 source must fail loudly without fallback")
+                .to_string();
+            for needle in must_contain {
+                assert!(err.contains(needle), "expected {needle:?} in error: {err}");
+            }
+            match evaluate_te_binding_load(binding, bound) {
+                NativeTeEligibility::Unavailable { reason, detail } => {
+                    assert_eq!(reason, R::UnsupportedCheckpointFormat);
+                    for needle in must_contain {
+                        assert!(
+                            detail.contains(needle),
+                            "expected {needle:?} in load detail: {detail}"
+                        );
+                    }
+                }
+                other => panic!("expected UnsupportedCheckpointFormat, got: {other:?}"),
+            }
+            let servable_err = check_te_binding_servable(binding, bound).unwrap_err();
+            for needle in must_contain {
+                assert!(
+                    servable_err.contains(needle),
+                    "expected {needle:?} in servable error: {servable_err}"
+                );
+            }
+            let engine = Engine::cpu(SmArch::Sm120);
+            let adapter = NativeTeAdapter::new(engine, binding.clone(), None, bound, "RawRefusal");
+            let req = TextEncodeRequest::new("hello", 16).with_expected_hidden_dim(8);
+            match adapter.encode(&req) {
+                Err(ModelError::Weights(detail)) => {
+                    for needle in must_contain {
+                        assert!(
+                            detail.contains(needle),
+                            "expected {needle:?} in invoke error: {detail}"
+                        );
+                    }
+                }
+                other => panic!("expected ModelError::Weights on invoke, got: {other:?}"),
+            }
+        };
+
+        // 1. Direct `.gguf` file: refused loudly even when a valid v2 TE is bound (NO silent fallback).
+        let gguf_file = dir.path().join("qwen3.gguf");
+        write_minimal_gguf_header(&gguf_file, "qwen3");
+        assert_refused_unsupported(
+            &TeBinding {
+                snapshot: gguf_file.clone(),
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+            &["cozytensors/2", "tfs import"],
+        );
+
+        // 2. Plain directory with a `.gguf` file: refused loudly (NO silent fallback).
+        let plain_gguf_dir = dir.path().join("plain_gguf_dir");
+        std::fs::create_dir_all(&plain_gguf_dir).unwrap();
+        write_minimal_gguf_header(&plain_gguf_dir.join("qwen3.gguf"), "qwen3");
+        assert_refused_unsupported(
+            &TeBinding {
+                snapshot: plain_gguf_dir,
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+            &["cozytensors/2", "tfs import"],
+        );
+
+        // 3. Projector-only directory (`mmproj*.gguf` only): refused loudly (NO silent fallback).
+        let proj_only_dir = dir.path().join("mmproj_only");
+        std::fs::create_dir_all(&proj_only_dir).unwrap();
+        write_minimal_gguf_header(&proj_only_dir.join("mmproj-bf16.gguf"), "clip");
+        assert_refused_unsupported(
+            &TeBinding {
+                snapshot: proj_only_dir,
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+            &["cozytensors/2", "tfs import"],
+        );
+
+        // 4. Plain directory with unrelated non-GGUF files (no `.cozytensors`): refused loudly.
+        let plain_other_dir = dir.path().join("plain_other");
+        std::fs::create_dir_all(&plain_other_dir).unwrap();
+        std::fs::write(plain_other_dir.join("README.txt"), b"not a checkpoint").unwrap();
+        assert_refused_unsupported(
+            &TeBinding {
+                snapshot: plain_other_dir,
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+            &["cozytensors/2", "tfs import"],
+        );
+
+        // 5. Mixed directory containing a valid v2 `.cozytensors` folder PLUS stray `.gguf` +
+        //    `mmproj.gguf` + unrelated files: valid v2 checkpoint MUST win and NEVER be displaced!
+        let mixed_dir = dir.path().join("mixed_v2_and_gguf");
+        std::fs::create_dir_all(&mixed_dir).unwrap();
+        let v2_header_bytes = v2_ck.header().to_cbor().unwrap();
+        let v2_thin_file = mixed_dir.join("model.cozytensors");
+        std::fs::write(&v2_thin_file, &v2_header_bytes).unwrap();
+        write_minimal_gguf_header(&mixed_dir.join("stray-qwen3.gguf"), "qwen3");
+        write_minimal_gguf_header(&mixed_dir.join("mmproj-bf16.gguf"), "clip");
+        std::fs::write(mixed_dir.join("notes.txt"), b"unrelated").unwrap();
+
+        let resolved_mixed = resolve_native_te_source(
+            &TeBinding {
+                snapshot: mixed_dir,
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[],
+        )
+        .unwrap()
+        .expect("mixed directory must resolve its valid v2 cozytensors checkpoint");
+        assert_eq!(resolved_mixed.kind(), NativeTeSourceKind::CozytensorsCheckpoint);
+        assert_eq!(
+            resolved_mixed.inspect_arch().unwrap(),
+            LlmArchProbe::Registered("qwen3")
+        );
+
+        // Direct thin `.cozytensors` file resolves cleanly too.
+        let resolved_file = resolve_native_te_source(
+            &TeBinding {
+                snapshot: v2_thin_file,
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[],
+        )
+        .unwrap()
+        .expect("thin v2 .cozytensors file must resolve");
+        assert_eq!(
+            resolved_file.inspect_arch().unwrap(),
+            LlmArchProbe::Registered("qwen3")
+        );
+
+        // 6. Legacy v1 thin `.cozytensors` folder is refused with V2_REQUIRED_ERROR.
+        let v1_dir = dir.path().join("v1_folder");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        let v1_store = tensorfs::store::Store::shared(dir.path().join("v1_folder_store")).unwrap();
+        let v1_chunk = v1_store.put_bytes(&vec![0u8; ALIGN as usize]).unwrap();
+        let v1_hdr = Header::new(
+            vec![v1_chunk],
+            None,
+            vec![Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("transformers", "5", "Qwen3Model"),
+                config: tensorfs::format::Config::new(),
+                tensors: vec![CozyTensor {
+                    key: "token_embd.weight".into(),
+                    dtype: CozyDtype::F32,
+                    shape: vec![2, 4],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 32,
+                    }),
+                }],
+                assets: BTreeMap::new(),
+                config_file: None,
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        std::fs::write(v1_dir.join("model.cozytensors"), v1_hdr.to_cbor().unwrap()).unwrap();
+        match evaluate_te_binding_load(
+            &TeBinding {
+                snapshot: v1_dir,
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[],
+        ) {
+            NativeTeEligibility::Unavailable { reason, detail } => {
+                assert_eq!(reason, R::UnsupportedCheckpointFormat);
+                assert!(detail.contains(tensorfs::format::V2_REQUIRED_ERROR), "{detail}");
+            }
+            other => panic!("expected UnsupportedCheckpointFormat for v1 folder, got: {other:?}"),
+        }
+
+        // 7. Exact digest in `bound_checkpoints` reuses exact `Arc<Checkpoint>`, exact digest in
+        //    `binding.store` opens cleanly, and a conflicting digest does NOT fall back to another slot.
+        let resolved_bound_digest = resolve_native_te_source(
+            &TeBinding {
+                snapshot: PathBuf::from(format!("sha256:{}", v2_ck.id().sha256)),
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+        )
+        .unwrap()
+        .expect("exact bound digest must resolve");
+        let ResolvedNativeTeSource::Cozytensors { checkpoint: got_ck, .. } = resolved_bound_digest;
+        assert!(Arc::ptr_eq(&got_ck, &v2_ck));
+
+        let resolved_store_digest = resolve_native_te_source(
+            &TeBinding {
+                snapshot: PathBuf::from(format!("sha256:{}", v2_ck.id().sha256)),
+                store: Some(store_dir.clone()),
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[],
+        )
+        .unwrap()
+        .expect("exact store digest must resolve");
+        assert_eq!(
+            resolved_store_digest.inspect_arch().unwrap(),
+            LlmArchProbe::Registered("qwen3")
+        );
+
+        let missing_digest = resolve_native_te_source(
+            &TeBinding {
+                snapshot: PathBuf::from(format!("sha256:{}", "f".repeat(64))),
+                store: Some(store_dir.clone()),
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck)],
+        )
+        .unwrap();
+        assert!(
+            missing_digest.is_none(),
+            "conflicting/missing explicit digest must not silently fall back to another bound slot"
+        );
+
+        // 8. Inline view / explicit `TeBinding.checkpoint` wins even when `snapshot` conflicts
+        //    with a stray `.gguf` path, preserving exact `Arc<Checkpoint>` identity.
+        let ro_store = tensorfs::store::ReadOnlyStore::open(&store_dir).unwrap();
+        let inline_view = Arc::new(ro_store.view(&v2_header_bytes, &[]).unwrap());
+        let resolved_inline = resolve_native_te_source(
+            &TeBinding {
+                snapshot: gguf_file,
+                checkpoint: Some(Arc::clone(&inline_view)),
+                component: Some("text_encoder".into()),
+                ..TeBinding::default()
+            },
+            &[("text_encoder", &v2_ck_alt)],
+        )
+        .unwrap()
+        .expect("explicit bound checkpoint / inline view must win over conflicting snapshot");
+        let ResolvedNativeTeSource::Cozytensors {
+            checkpoint: got_view,
+            ..
+        } = resolved_inline;
+        assert!(Arc::ptr_eq(&got_view, &inline_view));
+
+        // 9. Empty snapshot resolves embedded TE (`model` slot carrying `text_encoder`), and an
+        //    explicit `text_encoder` slot takes precedence over an embedded TE.
+        let resolved_embedded = resolve_native_te_source(
+            &TeBinding::default(),
+            &[("model", &v2_ck)],
+        )
+        .unwrap()
+        .expect("embedded text_encoder component must resolve");
+        let ResolvedNativeTeSource::Cozytensors {
+            checkpoint: got_emb,
+            ..
+        } = resolved_embedded;
+        assert!(Arc::ptr_eq(&got_emb, &v2_ck));
+
+        let resolved_explicit = resolve_native_te_source(
+            &TeBinding::default(),
+            &[("model", &v2_ck), ("text_encoder", &v2_ck_alt)],
+        )
+        .unwrap()
+        .expect("explicit text_encoder slot must win over embedded TE");
+        let ResolvedNativeTeSource::Cozytensors {
+            checkpoint: got_exp,
+            ..
+        } = resolved_explicit;
+        assert!(Arc::ptr_eq(&got_exp, &v2_ck_alt));
     }
 
     #[test]

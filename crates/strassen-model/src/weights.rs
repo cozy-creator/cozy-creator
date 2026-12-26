@@ -5,7 +5,6 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tensorfs::store::Checkpoint;
@@ -83,7 +82,6 @@ pub struct BoundWeightSlot {
     pub name: String,
     pub checkpoint: Option<Arc<Checkpoint>>,
     pub component: Option<String>,
-    pub path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for BoundWeightSlot {
@@ -92,7 +90,6 @@ impl std::fmt::Debug for BoundWeightSlot {
             .field("name", &self.name)
             .field("has_checkpoint", &self.checkpoint.is_some())
             .field("component", &self.component)
-            .field("path", &self.path)
             .finish()
     }
 }
@@ -154,7 +151,6 @@ impl WeightSlots {
             name,
             checkpoint: None,
             component: None,
-            path: None,
         });
         entry.checkpoint = Some(checkpoint);
         if component.is_some() {
@@ -198,19 +194,6 @@ impl WeightSlots {
         weights.insert_checkpoint("transformer", checkpoint, Some("transformer".into()));
         weights.insert_resource(QUANT_POLICY_RESOURCE_KEY, Arc::new(policy));
         weights
-    }
-
-    /// Attach a checkpoint path placeholder (useful for offline tests or lazy slots).
-    pub fn insert_path(&mut self, slot_name: impl Into<String>, path: PathBuf) -> &mut Self {
-        let name = slot_name.into();
-        let entry = self.slots.entry(name.clone()).or_insert_with(|| BoundWeightSlot {
-            name,
-            checkpoint: None,
-            component: None,
-            path: None,
-        });
-        entry.path = Some(path);
-        self
     }
 
     /// Attach a host-managed shared sub-model resource (e.g. a tokenizer).
@@ -266,11 +249,6 @@ impl WeightSlots {
         self.slots
             .get(slot_name)
             .and_then(|s| s.component.as_deref())
-    }
-
-    /// Look up an attached filesystem path for `slot_name`, if recorded.
-    pub fn path(&self, slot_name: &str) -> Option<&Path> {
-        self.slots.get(slot_name).and_then(|s| s.path.as_deref())
     }
 
     /// Sorted list of all bound slot names.
