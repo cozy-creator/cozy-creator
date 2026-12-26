@@ -3020,12 +3020,11 @@ mod tests {
         let items = items.map(|(key, spec)| v1::Predicted { key, spec, interface: None });
         machine.prepare(v1::Prepare { items: items.to_vec() }).await.unwrap();
         says("its request (2 fields)", String::new()).await;
-        // A project's run, its function no interactive one.
+        // A project's run.
         let (project, token, _) = project(dir.path());
         let in_project = machine.with_private(project, token);
-        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: v1::RunSpec { priority: v1::RequestPriority::Interactive, ..marked(Default::default()) } };
+        let run = v1::RunRequest { id: format!("{MARK}-in-project"), spec: marked(Default::default()) };
         in_project.submit_batch(v1::RunBatch { runs: vec![run], ..Default::default() }).await.unwrap().0.remove(0).unwrap();
-        says("interactive priority", String::new()).await;
         // Its own project is told by name what it waits for.
         let mut told = in_project.events(&format!("{MARK}-in-project"), 0).await.unwrap();
         while !matches!(told.next().await.unwrap().unwrap().event, v1::Event::State(state) if state.waiting.contains("can't connect") && state.waiting.contains(MARK)) {}
@@ -3762,10 +3761,8 @@ mod tests {
         let (project, token, other) = project(dir.path());
         let mut held = None;
         let mut host = host;
-        use v1::RequestPriority::{Background, Interactive, Speculative};
-        // Only Cozy's own functions run as interactive.
-        let cases = [("running", "", Speculative, Speculative), ("compiling", &*slow_to_compile, Interactive, Background), ("silent", "", Speculative, Speculative)];
-        for (id, ahead, asked, ran_at) in cases {
+        use v1::Priority::{Batch, Interactive};
+        for (id, ahead, asked) in [("running", "", Batch), ("compiling", &*slow_to_compile, Interactive), ("silent", "", Batch)] {
             drop(held.take());
             let machine = host.machine().with_private(project.clone(), token.clone());
             let (sha, wasm, card_digest, card) = stage_pkg(&format!("acme/{id}"), build_pkg(&format!("{ahead} (loop $s (br $s))")));
@@ -3838,7 +3835,7 @@ mod tests {
                     break ended;
                 }
             };
-            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(ran_at)), "{id} went on until its fuel was gone");
+            assert_eq!((ended.reason.unwrap().code.as_str(), ended.priority), ("machine_stopped", Some(asked)), "{id} went on until its fuel was gone");
         }
         host.shutdown();
     }

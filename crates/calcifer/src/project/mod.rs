@@ -1697,6 +1697,7 @@ struct Unsent {
     made: Map<String, Value>,
     needs: Vec<usize>,
     ready: bool,
+    priority: v1::Priority,
 }
 
 /// Where a job whose turn is next goes: what each of its machines would do with it, and where the plan placed it.
@@ -4850,7 +4851,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, on, scope, source: None, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
 }
 
@@ -5935,6 +5936,7 @@ impl Walk {
                         return None;
                     }
                     let ask = walk.walk.asks.iter().find(|ask| ask.id == job.ask)?;
+                    let priority = ask.takes.iter().find(|take| take.key == job.key).map(folder::Take::priority).unwrap_or_default();
                     let target = ask.goes(&job.key);
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
@@ -5942,7 +5944,7 @@ impl Walk {
                     if api::calcifer::tool::is_auto(&with) {
                         return None;
                     }
-                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id) })
+                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority })
                 })
                 .take(plan::PLANNED)
                 .collect();
@@ -6205,7 +6207,7 @@ impl Walk {
                 let (key, hub, with) = (&unsent.key, &unsent.target.hub, &unsent.with);
                 let asked = asking.as_deref().map(|asking| (asking, unsent.asset.as_str()));
                 let on = self.sending(&unsent.ask, &self.wider(&unsent.target));
-                let quotable = self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await;
+                let quotable = self.quotable(key.clone(), on, hub, with, unsent.made.clone(), asked).await.map(|job| placement::Job { priority: unsent.priority, ..job });
                 match unsent.ready {
                     true => Done::Quoted { key: unsent.key, quotable },
                     false => Done::Foreseen { key: unsent.key, quotable },
@@ -7711,8 +7713,7 @@ impl Walk {
             payload: Some(v1::Json::parse(payload.to_string()).expect("a payload is JSON")),
             inputs,
             models,
-            // Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
-            priority: if pending.take.as_ref().and_then(|take| take.chat.as_ref()).is_some_and(|asked| asked.waited) { v1::RequestPriority::Interactive } else { v1::RequestPriority::default() },
+            priority: pending.take.as_ref().map(|take| take.priority()).unwrap_or_default(),
             ..Default::default()
         };
         // The request its machine was told it may get, if it was (cl-1123): it names that item, which made it ready.
@@ -8840,6 +8841,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             _ => 0,
         },
         gpu,
+        priority: row.spec.priority,
         on: set.to_vec(),
         scope: None,
         source: None,
@@ -8873,7 +8875,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -8889,7 +8891,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

@@ -149,11 +149,11 @@ mod tests {
         let reply = json!({
             "model": "sdxl/image",
             "executed_machine": "gpu-b",
-            "effective_priority": "background",
+            "effective_priority": "normal",
         });
         assert_eq!(
             route_fields(&reply).collect::<Vec<_>>(),
-            [("model", "sdxl/image"), ("executed_machine", "gpu-b"), ("effective_priority", "background")]
+            [("model", "sdxl/image"), ("executed_machine", "gpu-b"), ("effective_priority", "normal")]
         );
         let missing = json!({"model": "sdxl/image", "executed_machine": " ", "requested_priority": "interactive"});
         assert_eq!(route_fields(&missing).collect::<Vec<_>>(), [("model", "sdxl/image")]);

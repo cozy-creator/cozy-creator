@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use api::machine::{InterconnectClass, RequestPriority};
+use api::machine::InterconnectClass;
+pub use api::machine::Priority;
 use executor_api::{AttemptId, GpuResidency, JobId, PhysicalGpuId, ScopeId, StagePhase};
 use serde::{Deserialize, Serialize};
 
@@ -174,62 +175,6 @@ impl CommState {
     }
 }
 
-/// Unified 3-tier scheduler priority ordered highest -> lowest (`High < Regular < Flex`, `cr-497`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Priority {
-    /// Interactive latency-sensitive work (chat, PE, fast edits). Can shrink or pause `Regular` and `Flex`.
-    High = 0,
-    /// Standard user renders. Can shrink or pause `Flex`; FIFO finish-first within `Regular`.
-    #[default]
-    Regular = 1,
-    /// Low-priority batch/speculative fill. Always yields first to `High` and `Regular`.
-    Flex = 2,
-}
-
-/// Priority class ordered lowest -> highest (`Background < Normal < Interactive < Child`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum JobPriority {
-    Background,
-    #[default]
-    Normal,
-    Interactive,
-    Child,
-}
-impl JobPriority {
-    /// Scheduling priority class when a job does NOT have a parked GPU parent awaiting it.
-    /// Legacy `JobPriority::Child` collapses to `Normal` so unparked workflow children never
-    /// jump ahead of interactive renders (`GEMINI-NEXT-11` §4 #4).
-    pub const fn scheduling_class(self) -> Self {
-        match self {
-            Self::Child => Self::Normal,
-            other => other,
-        }
-    }
-
-    /// Map onto the unified 3-tier scheduler priority (`High` / `Regular` / `Flex`).
-    pub const fn to_tier(self) -> Priority {
-        match self {
-            Self::Interactive => Priority::High,
-            Self::Normal | Self::Child => Priority::Regular,
-            Self::Background => Priority::Flex,
-        }
-    }
-
-    pub fn to_request_priority(self) -> RequestPriority {
-        match self {
-            Self::Child | Self::Interactive => RequestPriority::Interactive,
-            Self::Normal => RequestPriority::Background,
-            Self::Background => RequestPriority::Speculative,
-        }
-    }
-
-    pub fn is_non_interactive(self) -> bool {
-        matches!(self, Self::Normal | Self::Background)
-    }
-}
-
 const fn default_true() -> bool {
     true
 }
@@ -240,7 +185,7 @@ pub struct JobSpec {
     pub id: JobId,
     pub scope_id: ScopeId,
     pub caller_id: Option<JobId>,
-    pub priority: JobPriority,
+    pub priority: Priority,
     pub enqueued_at: Tick,
     pub model_key: String,
     pub allowed_widths: Vec<u32>,
@@ -288,7 +233,7 @@ impl Default for JobSpec {
             id: JobId::default(),
             scope_id: ScopeId::default(),
             caller_id: None,
-            priority: JobPriority::default(),
+            priority: Priority::default(),
             enqueued_at: Tick::default(),
             model_key: String::new(),
             allowed_widths: Vec::new(),

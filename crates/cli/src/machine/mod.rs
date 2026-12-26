@@ -149,7 +149,7 @@ enum Verb {
     },
     /// Create a short-lived single-use pairing token to share this computer's machine.
     Share {
-        /// Trust tier granted to the joining peer (`compute` or `vault`).
+        /// `compute`: the joining computer may run work here, behind yours. `vault`: it's yours too, so it may also sync encrypted projects, and its chats and rewrites go first and pause a render here, as this computer's do.
         #[arg(long, default_value = "compute", value_name = "compute|vault", value_parser = peer_tier)]
         tier: PeerTier,
         /// Token lifetime in seconds (default 300, max 900).

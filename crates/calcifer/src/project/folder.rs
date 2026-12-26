@@ -1016,6 +1016,16 @@ pub(crate) struct Take {
     pub no_enhance: bool,
 }
 
+impl Take {
+    /// Someone reads a message's answer as it's written. A box rendered, a chat's too, is one of what may be many.
+    pub(super) fn priority(&self) -> api::machine::Priority {
+        match self.chat.as_ref().is_some_and(|asked| asked.waited) {
+            true => api::machine::Priority::Interactive,
+            false => api::machine::Priority::Normal,
+        }
+    }
+}
+
 impl Lock {
     /// The files whose hash starts with `prefix`.
     pub(crate) fn matching(&self, prefix: &str) -> Vec<&File> {

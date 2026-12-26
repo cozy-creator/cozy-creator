@@ -69,12 +69,20 @@ pub(crate) struct Invocation {
     /// A child run's outermost ancestor on a GPU, whose GPU its calls share.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub family: String,
-    /// Scheduling priority class (`xs-262`, Owner decision 2026-12-17).
-    #[serde(default, skip_serializing_if = "api::machine::RequestPriority::is_default")]
-    pub priority: api::machine::RequestPriority,
+    /// As it was asked for; what a run calls has its caller's (cl-1607). What it runs at: `priority()`.
+    #[serde(default, skip_serializing_if = "api::machine::Priority::is_normal", deserialize_with = "api::machine::priority_or_normal")]
+    pub priority: api::machine::Priority,
     /// Project authority scope for isolating cross-request KV prefix caches across projects (`cr-445`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_scope: Option<String>,
+}
+
+impl Invocation {
+    /// What nobody asked for yet gives way to any other run. It's told by its mark, never stored: an engine from before cl-1607 can't
+    /// read the word `batch`.
+    pub(crate) fn priority(&self) -> api::machine::Priority {
+        if self.background { api::machine::Priority::Batch } else { self.priority }
+    }
 }
 
 /// One file input: the declared field path, its exact bytes (sha256 and length, held in the
