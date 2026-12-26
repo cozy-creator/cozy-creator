@@ -6,7 +6,7 @@
 //! staging, custody, and run settlement.
 pub(crate) use executor_api::is_frame_cuda_poisoned as is_reply_cuda_poisoned;
 use executor_api::{
-    CUDA_CONTEXT_POISONED_CODE, JobId, PhysicalGpuId, is_sticky_cuda_fault,
+    CUDA_CONTEXT_POISONED_CODE, GiveBackRam, JobId, PhysicalGpuId, is_sticky_cuda_fault,
 };
 use platform::contain::{host_memory, host_pressure::HostMode};
 use platform::process::{Birth, Exact};
@@ -1765,7 +1765,7 @@ impl Pool {
             })
             .collect();
         let running = memory::Running::default();
-        let host = memory::Host::watch(config.host.mode, running.clone(), &notes);
+        let host = memory::Host::watch(config.host.mode, running.clone(), tenants.clone(), &notes);
         let launcher = Arc::new(crate::child_launcher::ChildLauncher::new()?);
         let memo = if config.zero_trace {
             None
@@ -2020,16 +2020,31 @@ impl Pool {
             .collect()
     }
 
-    /// The host is short of RAM: one idle holder of it goes. A shortage that nobody can relieve is logged once.
+    /// The host is short of RAM: one idle holder of it goes, or else the running ones give some back. A shortage that nobody
+    /// can relieve is logged once.
     fn host_short(&self, host: &memory::Host) {
+        if host.is_over() {
+            self.scheduler.ram_is_back();
+        }
         let Some(look) = host.found() else { return };
-        let gone = self.give_host_ram();
+        let (missing, needed) = (look.room().unsigned_abs(), look.needed());
+        let mut gone = self.give_host_ram();
         if gone.is_some() {
             host.went();
-        } else if !host.tell() {
-            return;
+        } else {
+            let asked = self.scheduler.give_back_host_ram(GiveBackRam { bytes: missing, needed });
+            let in_vain = host.asked_in_vain();
+            // Ended by the kernel, it could take Engine with it.
+            if in_vain && look.has_come_to_the_last() {
+                gone = self.scheduler.stop_for_host_ram(look.can_wait()).map(|what| (what, vec![]));
+            }
+            if gone.is_some() {
+                host.stopped();
+            } else if asked && !in_vain || !host.tell() {
+                return;
+            }
         }
-        let ((ended, models), missing) = (gone.unwrap_or_default(), look.room().unsigned_abs());
+        let (ended, models) = gone.unwrap_or_default();
         tracing::info!(missing_mib = missing >> 20, ?look, ended, ?models, "the host is short of RAM");
         self.notes.note(serde_json::json!({"event": "host_short", "missing": missing, "look": look, "ended": ended, "models": models}));
     }
@@ -5559,11 +5574,11 @@ impl Pool {
                 let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
                 seen.times.pause(crate::machine::lifecycle::now_ms() as u64);
                 *times = std::mem::take(&mut seen.times);
-                let _ = engine.append_log(
-                    id,
-                    "info",
-                    &format!("paused at step {next_step}/{total_steps}; waiting for scheduler resume"),
-                );
+                let (level, why) = match self.host.as_ref().is_some_and(|host| host.has_stopped()) {
+                    true => ("warning", "other programs need this computer's RAM, and it goes on from there once some is free"),
+                    false => ("info", "waiting for scheduler resume"),
+                };
+                let _ = engine.append_log(id, level, &format!("paused at step {next_step}/{total_steps}; {why}"));
                 return Ok(PermanentGangStep::Paused(resume_rx));
             }
             Ok(GangExecOutcome::Settled(frame, stderr_end)) => Ok((frame, stderr_end)),
@@ -9979,7 +9994,7 @@ mod option_b_pool_tests {
         use crate::scheduler::shell::{SpawnedWorker, WorkerSpawner};
         use std::sync::atomic::AtomicU64;
 
-        struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, computer: Arc<Mutex<memory::Look>>, root: PathBuf }
+        struct EvictTestSpawner { inc: AtomicU64, fail_load: Arc<Mutex<BTreeSet<String>>>, released: Arc<Mutex<Vec<Vec<String>>>>, asked: Arc<Mutex<Vec<GiveBackRam>>>, computer: Arc<Mutex<memory::Look>>, root: PathBuf }
         fn report(gpu: &str, inc: u64, resident_models: Vec<executor_api::ResidentModel>) -> executor_api::Frame {
             let residency = executor_api::GpuResidency { gpu: PhysicalGpuId::new(gpu), worker_incarnation: inc, nvml_free_bytes: 32 << 30, resident_models, ..Default::default() };
             executor_api::Frame { event: Some(executor_api::Event::ResidencyReport), gpu_residency: vec![residency], ..Default::default() }
@@ -9991,7 +10006,7 @@ mod option_b_pool_tests {
                 let (writer, mut peer_write) = (Arc::new(Mutex::new(engine_stream.try_clone()?)), peer_read.try_clone()?);
                 let worker_root = self.root.join(format!("w-{inc}"));
                 fs::create_dir_all(&worker_root)?;
-                let (fail_set, released, computer, gpu_str) = (Arc::clone(&self.fail_load), Arc::clone(&self.released), Arc::clone(&self.computer), gpu.0.clone());
+                let (fail_set, released, asked, computer, gpu_str) = (Arc::clone(&self.fail_load), Arc::clone(&self.released), Arc::clone(&self.asked), Arc::clone(&self.computer), gpu.0.clone());
                 std::thread::spawn(move || {
                     let (mut reader, mut active_leases) = (crate::seam::FrameReader::default(), BTreeMap::<String, Vec<String>>::new());
                     let mut send = |f: &executor_api::Frame| serde_json::to_vec(f).ok().is_some_and(|b| crate::seam::write_body(&mut peer_write, &b).is_ok());
@@ -10008,9 +10023,11 @@ mod option_b_pool_tests {
                             }
                             executor_api::Command::Release(rel) => {
                                 for c in &rel.constructions { active_leases.remove(c); }
-                                computer.lock().unwrap().outside += 8 << 30;
+                                computer.lock().unwrap().outside += 16 << 30;
                                 released.lock().unwrap().push(rel.constructions);
                             }
+                            // As one that is loading, or waits for its video to be written: nothing comes back.
+                            executor_api::Command::GiveBackRam(ram) => asked.lock().unwrap().push(ram),
                             executor_api::Command::Hello => {
                                 let leases: Vec<String> = active_leases.values().flatten().cloned().collect();
                                 let _ = send(&executor_api::Frame {
@@ -10054,8 +10071,8 @@ mod option_b_pool_tests {
             driver_version: "570.0".into(), memory_bytes: 32 << 30, pci_bus_id: "0000:01:00.0".into(), compute_cap: "8.9".into(), memory_class: "discrete".into(),
         }];
         let released = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-        let computer = Arc::new(Mutex::new(memory::Look::default()));
-        let spawner = Arc::new(EvictTestSpawner { inc: AtomicU64::new(0), fail_load: Arc::new(Mutex::new(BTreeSet::from(["c-prewarm-fail".to_owned()]))), released: Arc::clone(&released), computer: Arc::clone(&computer), root: dir.path().join("workers") });
+        let (computer, asked) = (Arc::new(Mutex::new(memory::Look::default())), Arc::new(Mutex::new(Vec::new())));
+        let spawner = Arc::new(EvictTestSpawner { asked: Arc::clone(&asked), inc: AtomicU64::new(0), fail_load: Arc::new(Mutex::new(BTreeSet::from(["c-prewarm-fail".to_owned()]))), released: Arc::clone(&released), computer: Arc::clone(&computer), root: dir.path().join("workers") });
         let pool = Pool::new_with_spawner(&dir.path().join("pool"), cfg, store.clone(), Some(spawner)).expect("pool");
         pool.set_store_writer(Arc::clone(&writer));
         let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
@@ -10178,8 +10195,9 @@ mod option_b_pool_tests {
         wait_pred(Box::new(|| lease_counts(&writer) == (1, 8192)));
         wait_idle();
 
-        // 5. cr-514: another program takes this computer's RAM, and the loaded model holds some. In use it stays, however
-        // often it looks, and nobody else can help: logged once. The run's end is a look too, and the model goes.
+        // 5. cr-514: another program takes this computer's RAM, and the loaded model holds some. In use it's asked to give some
+        // back. If nothing comes for a whole look, nobody can help: logged once, however often it looks. The run's end is a
+        // look too, and the model goes.
         released.lock().unwrap().clear();
         *computer.lock().unwrap() = memory::Look { available: 20 << 30, outside: 13 << 30, reserve: 14 << 30, ..Default::default() };
         let seen = Arc::clone(&computer);
@@ -10193,14 +10211,35 @@ mod option_b_pool_tests {
             notes.filter(|note| note["event"] == "host_short").map(|note| (note["missing"].as_u64().unwrap(), note["models"].to_string())).collect::<Vec<_>>()
         };
         let running = acquire_grant(Priority::Interactive, "c-fg-qwen");
-        for _ in 0..5 {
+        let look_often = || for _ in 0..5 {
             host.nudge();
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        wait_pred(Box::new(|| shortages() == [(1 << 30, "[]".to_owned())]));
+        };
+        look_often();
+        wait_pred(Box::new(|| asked.lock().unwrap().contains(&GiveBackRam { bytes: 1 << 30, needed: 0 })));
+        assert_eq!(shortages(), []);
+        computer.lock().unwrap().outside = 2 << 30;
+        wait_pred(Box::new(|| { host.nudge(); shortages() == [(12 << 30, "[]".to_owned())] }));
+        assert_eq!(asked.lock().unwrap().last(), Some(&GiveBackRam { bytes: 12 << 30, needed: 3 << 29 }));
         assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![], (1, 8192)), "a model was let go during its run");
         running.finish(true, "");
-        wait_pred(Box::new(|| shortages() == [(1 << 30, "[]".to_owned()), (1 << 30, r#"["c-fg-qwen"]"#.to_owned())]));
+        wait_pred(Box::new(|| shortages() == [(12 << 30, "[]".to_owned()), (12 << 30, r#"["c-fg-qwen"]"#.to_owned())]));
+        // The next one too, and others come to the last of the RAM: its worker ends, and the scheduler starts another.
+        let worker = || pool.scheduler().gpu_occupancy()[0].worker_incarnation;
+        let (first, last) = (worker(), acquire_grant(Priority::Interactive, "c-last"));
+        computer.lock().unwrap().outside = 512 << 20;
+        wait_pred(Box::new(|| { host.nudge(); worker() > first }));
+        last.finish(false, "its worker ended");
+        // Nothing starts before there is some again.
+        let ((tx, next), id) = (std::sync::mpsc::channel(), pool.host_budget.alloc_job_id());
+        pool.scheduler().submit_job(
+            JobSpec { id, model_key: "c-next".into(), allowed_widths: vec![1], ..JobSpec::default() },
+            JobMeta::default(), JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })),
+        );
+        wait_pred(Box::new(|| pool.scheduler().waits_for_ram(id)));
+        assert!(next.try_recv().is_err());
+        computer.lock().unwrap().outside = 20 << 30;
+        next.recv().unwrap().unwrap().finish(true, "");
         drop(events);
         host.stop();
         assert_eq!((released.lock().unwrap().clone(), lease_counts(&writer)), (vec![vec!["c-fg-qwen".to_owned()]], (0, 0)));

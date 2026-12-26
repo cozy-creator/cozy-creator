@@ -3144,6 +3144,22 @@ fn oversized_prefix_does_not_displace_a_smaller_cached_turn() {
     assert_eq!(cache.entries[0].bytes(), 16);
 }
 
+#[test]
+fn a_saved_chat_that_lost_a_tensor_is_not_read() {
+    let mut store = crate::exec::DeviceTensorStore::new();
+    let mut tensor = || store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+    let mut cache = LlmPrefixCache::new(4);
+    let [whole, lost, other] = [(); 3].map(|()| tensor());
+    for (tokens, state) in [(1, vec![&whole]), (2, vec![&lost, &other])] {
+        let kept = state.into_iter().enumerate().map(|(layer, value)| ((layer, "gdn"), (Keep::Latest, value.clone()))).collect();
+        let state = ModelState { target: State { cap: 0, kept }, head: None };
+        cache.insert(CachedPrefixEntry { tokens: vec![tokens], state, ..Default::default() }, 1 << 20);
+    }
+    let released = cache.take_lost(|saved| saved.id() != lost.id());
+    assert_eq!(released.iter().map(DeviceTensorId::id).collect::<Vec<_>>(), [lost.id(), other.id()]);
+    assert_eq!((cache.entries.len(), cache.entries[0].tokens.clone()), (1, vec![1]));
+}
+
 impl LlmPrefixCache {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
@@ -3303,6 +3319,15 @@ impl LlmPrefixCache {
                 *value = grown.clone();
             }
         }
+    }
+
+    /// Drops the entries of which something isn't kept any more, and returns their tensors for release.
+    pub(crate) fn take_lost(&mut self, kept: impl Fn(&DeviceTensorId) -> bool) -> Vec<DeviceTensorId> {
+        let mut to_release = Vec::new();
+        for lost in self.entries.extract_if(.., |entry| !entry.state.values().all(&kept)) {
+            Self::entry_release_ids(lost, &mut to_release);
+        }
+        to_release
     }
 
     /// Drain all entries and return their retained `DeviceTensorId`s for release.

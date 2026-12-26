@@ -9,7 +9,7 @@ use platform::signal::{wait_any, Signal};
 use platform::process::Exact;
 use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::{self, Write}, path::PathBuf,
     sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError, atomic::{AtomicBool, Ordering}},
-    thread::JoinHandle, time::{Duration, SystemTime, UNIX_EPOCH}};
+    thread::JoinHandle, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const ROTATE_BYTES: u64 = 4 << 20;
 
@@ -240,7 +240,17 @@ pub(crate) struct Look {
     /// Outside this machine, on a shared computer, and what its other programs keep of it; -1 where neither counts.
     pub outside: i64,
     pub reserve: i64,
+    /// What the model processes hold beside files, and how many calls run on them.
+    pub held: u64,
+    pub calls: u64,
 }
+
+/// From so much on it matters to other programs what the models hold.
+const HOLD_MUCH: u64 = 2 << 30;
+/// So much less has to be held for something to have come back: what a run holds goes up and down by itself.
+const CAME_BACK: u64 = 64 << 20;
+/// The least time between two looks when nothing happens.
+const LEAST_BETWEEN: Duration = Duration::from_secs(1);
 
 impl Look {
     /// What is left past both. Negative: the host is short of that much.
@@ -248,7 +258,32 @@ impl Look {
         let room = if self.available < 0 { i64::MAX } else { self.available.saturating_sub(self.need) };
         // A person's computer keeps its reserve for its own programs with no call running too: an idle executor's
         // pinned pages are what gives it back.
-        if self.outside < 0 { room } else { room.min(self.outside - self.reserve) }
+        if self.outside < 0 { room } else { room.min(self.outside - self.reserve - self.need) }
+    }
+
+    /// When to look again if nothing happens: before other programs, taking 2 GB a second, could have come to their reserve. This
+    /// ends nothing, it reads a number, only while the models hold much or runs wait for RAM (`waits`), and no system says in time
+    /// that memory gets short, or ever that there is some again: Linux swapped 2 GB without a sign, and Windows' notification came
+    /// with 640 MB left.
+    fn next(&self, waits: bool) -> Option<Duration> {
+        let time = Duration::from_millis(u64::try_from(self.room()).unwrap_or(0) >> 21);
+        (self.outside >= 0 && (self.held >= HOLD_MUCH || waits)).then(|| time.clamp(LEAST_BETWEEN, Duration::from_secs(5)))
+    }
+
+    /// Whether other programs have so little left that what runs has to stop if nothing comes back.
+    pub(crate) fn has_come_to_the_last(&self) -> bool {
+        u64::try_from(self.outside).is_ok_and(|outside| outside < varena::ledger::host::LAST_ROOM)
+    }
+
+    /// Whether that still leaves the time for a step to end.
+    pub(crate) fn can_wait(&self) -> bool {
+        u64::try_from(self.outside).is_ok_and(|outside| outside >= varena::ledger::host::LAST_ROOM / 2)
+    }
+
+    /// What other programs are short of that they have to have.
+    pub(crate) fn needed(&self) -> u64 {
+        let reserve = u64::try_from(self.reserve).unwrap_or(0);
+        u64::try_from(self.outside).map_or(0, |outside| varena::ledger::host::needed(reserve).saturating_sub(outside))
     }
 }
 
@@ -257,16 +292,23 @@ impl Look {
 struct Shortage {
     /// The look that found it last; empty once something was let go, until the next one.
     look: Look,
-    /// It was logged as one nobody can relieve.
+    /// It was logged as one nobody can relieve: no idle holder goes, and nothing that runs gives any back.
     told: bool,
+    /// When what runs was asked for RAM, or there was nothing to ask, and how the look was that led to it.
+    asked: Option<(Instant, Look)>,
+    /// Runs were stopped for it, and wait until it is over.
+    stopped: bool,
+    /// They can go on: one that stopped them is over.
+    over: bool,
 }
 
 /// The host rule (#1851) on the platform's watcher: each pressure event, or a nudge (Engine's
 /// own events, where the kernel gives none), is a look. What the calls running on these GPUs
 /// must keep free, the most they grew between two looks ([`Growth`]), against the live budget, page cache counted as room.
 /// Each look that finds it short, the events thread hears it ([`react`]): the pool lets one idle holder of RAM
-/// go, a process without a GPU first. Only a look begun after that counts for the next one. That and each run's end is a
-/// look too. No timer.
+/// go, a process without a GPU first, and with none has the running ones give some back. Only a look begun after that counts
+/// for the next one. That and each run's end is a look too, and so is some time while the models hold much ([`Look::next`]).
+/// The kernel's limit follows what they hold down, never ahead of it: it would end a run that is about to give memory back.
 pub(crate) struct Host {
     short: Arc<Signal>,
     shortage: Arc<Mutex<Shortage>>,
@@ -278,7 +320,7 @@ pub(crate) struct Host {
 impl Host {
     /// Watches until [`Host::stop`] or drop; None (a memory-log note says why) where the platform
     /// gives no pressure events.
-    pub(crate) fn watch(mode: HostMode, running: Running, log: &MemoryLog) -> Option<Arc<Host>> {
+    pub(crate) fn watch(mode: HostMode, running: Running, tenants: Tenants, log: &MemoryLog) -> Option<Arc<Host>> {
         let notes = log.clone();
         let mut keep = Keep::default();
         // The processes the last note named, and how many calls each ran: a note when they change.
@@ -286,13 +328,21 @@ impl Host {
         // The contained machine's limit the last note named.
         let mut limit: Option<u64> = None;
         Self::watch_with(mode, log, move || {
+            let calls = host_calls(&running);
+            let need = keep.look(&calls);
+            let pids: Vec<u32> = tenants.lock().unwrap_or_else(PoisonError::into_inner).keys().copied().collect();
+            let held: u64 = pids.into_iter().filter_map(|pid| host_memory::resident(pid).ok()).map(|now| now.anon).sum();
+            let outside = if mode == HostMode::Shared { host_memory::available_outside() } else { -1 };
+            let mut reserve = varena::ledger::host::reserve(held + u64::try_from(outside).unwrap_or(0));
             // A contained machine's limit follows the computer's other programs first: the
             // budget read below is then the kernel's.
-            let reserve = varena::ledger::host::budget().reserve.max(0) as u64;
-            match platform::contain::follow(varena::ledger::host::machine) {
-                Some(Ok(budget)) if limit != Some(budget.max) => {
-                    notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
-                    limit = Some(budget.max);
+            match platform::contain::follow(|facts| varena::ledger::host::machine(facts, need)) {
+                Some(Ok(budget)) => {
+                    reserve = budget.reserve;
+                    if limit != Some(budget.max) {
+                        notes.note(serde_json::json!({"event": "host_limit", "budget": budget}));
+                        limit = Some(budget.max);
+                    }
                 }
                 Some(Err(error)) if limit.is_some() => {
                     notes.note(serde_json::json!({"event": "host_limit_unwritten", "why": error.to_string()}));
@@ -300,7 +350,6 @@ impl Host {
                 }
                 _ => (),
             }
-            let calls = host_calls(&running);
             let named: Vec<(u32, u64)> = calls.iter().map(|call| (call.pid, call.running)).collect();
             if named != noted {
                 notes.note(serde_json::json!({"event": "host_calls", "calls": calls}));
@@ -308,14 +357,16 @@ impl Host {
             }
             Look {
                 available: host_memory::read().room(),
-                need: i64::try_from(keep.look(&calls)).unwrap_or(i64::MAX),
-                outside: if mode == HostMode::Shared { host_memory::available_outside() } else { -1 },
+                need: i64::try_from(need).unwrap_or(i64::MAX),
+                outside,
                 reserve: i64::try_from(reserve).unwrap_or(i64::MAX),
+                held,
+                calls: calls.iter().map(|call| call.running).sum(),
             }
         })
     }
 
-    /// [`Host::watch`], with `look` for what each look reads.
+    /// [`Host::watch`], with `read` for what each look reads.
     pub(crate) fn watch_with(mode: HostMode, log: &MemoryLog, mut read: impl FnMut() -> Look + Send + 'static) -> Option<Arc<Host>> {
         let armed = host_pressure::Pressure::arm(mode).and_then(|pressure| Ok((pressure, Arc::new(Signal::new()?))));
         let (mut pressure, short) = armed
@@ -327,7 +378,8 @@ impl Host {
         let shortage = Arc::new(Mutex::new(Shortage::default()));
         let (signal, known) = (short.clone(), shortage.clone());
         let watching = std::thread::Builder::new().name("host-pressure".into()).spawn(move || {
-            while !stopped.load(Ordering::Acquire) && pressure.wait().is_ok() {
+            let mut next = None;
+            while !stopped.load(Ordering::Acquire) && pressure.wait(next).is_ok() {
                 if stopped.load(Ordering::Acquire) {
                     break;
                 }
@@ -335,11 +387,17 @@ impl Host {
                 let mut known = known.lock().unwrap_or_else(PoisonError::into_inner);
                 let look = read();
                 if look.room() >= 0 {
-                    *known = Shortage::default();
+                    *known = Shortage { over: known.stopped || known.over, ..Default::default() };
+                    if known.over {
+                        signal.set();
+                    }
                 } else {
+                    // Some came back, or other calls run now: they are asked anew.
+                    known.asked = known.asked.filter(|(_, then)| look.held + CAME_BACK > then.held && look.calls == then.calls);
                     known.look = look;
                     signal.set();
                 }
+                next = look.next(known.stopped);
             }
         });
         let thread = match watching {
@@ -385,11 +443,34 @@ impl Host {
 
     /// Something was let go: looks again.
     pub(crate) fn went(&self) {
-        self.shortage
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .look = Look::default();
+        let mut shortage = self.shortage.lock().unwrap_or_else(PoisonError::into_inner);
+        (shortage.look, shortage.asked) = (Look::default(), None);
+        drop(shortage);
         self.nudge();
+    }
+
+    /// Runs were stopped, and wait until [`Host::is_over`].
+    pub(crate) fn stopped(&self) {
+        self.shortage.lock().unwrap_or_else(PoisonError::into_inner).stopped = true;
+        self.went();
+    }
+
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.shortage.lock().unwrap_or_else(PoisonError::into_inner).stopped
+    }
+
+    /// Whether a shortage that stopped runs is over, told once.
+    pub(crate) fn is_over(&self) -> bool {
+        std::mem::take(&mut self.shortage.lock().unwrap_or_else(PoisonError::into_inner).over)
+    }
+
+    /// What runs was asked for RAM, if there was anything to ask. Whether that was in vain before: a whole look has gone by, and
+    /// nothing came back. A model that is being loaded, or waits for a video to be written, has no step in which to give, and
+    /// counts as one that can't.
+    pub(crate) fn asked_in_vain(&self) -> bool {
+        let mut shortage = self.shortage.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = shortage.look;
+        shortage.asked.get_or_insert_with(|| (Instant::now(), look)).0.elapsed() >= LEAST_BETWEEN
     }
 
     /// Whether nobody was told yet that nothing can relieve this shortage; now they are.
@@ -465,6 +546,9 @@ impl MemoryLog {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod other_programs;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

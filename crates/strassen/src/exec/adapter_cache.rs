@@ -445,6 +445,20 @@ impl BakedWeightCache {
         stale.into_iter().filter(|k| inner.remove_key(k)).count()
     }
 
+    /// Drops the oldest until `bytes` are gone, or only borrowed ones are left. Returns how many are.
+    pub(crate) fn give_back(&self, bytes: usize) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reap_retired();
+        let before = inner.stats.current_bytes;
+        while before - inner.stats.current_bytes < bytes
+            && let Some(oldest) = inner.oldest_unborrowed()
+        {
+            inner.remove_key(&oldest);
+            inner.stats.evictions += 1;
+        }
+        before - inner.stats.current_bytes
+    }
+
     pub fn clear(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.reap_retired();
