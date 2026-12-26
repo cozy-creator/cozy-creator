@@ -36,7 +36,10 @@ with sync_playwright() as pw:
             else: rows[f"{key}: {name}"] = []
         return rows
     def models(name):
-        dbl(name); chip = g.p.locator(".tool-switcher-trigger").first; said = chip.inner_text(); chip.click(); g.wait(600); all = [o.inner_text() for o in g.p.locator(".tool-switcher-option").all()]; g.shot(f"models-of-{name}"); g.p.keyboard.press("Escape"); g.wait(500); return said, all
+        dbl(name); chip = g.p.locator(".focus-viewport .tool-switcher-trigger").first
+        if not chip.count():
+            g.shot(f"no-list-{name}"); line = g.js("() => document.querySelector('.focus-viewport .tool-line, .focus-viewport .image-tool')?.innerText ?? document.querySelector('.focus-viewport')?.innerText ?? 'no Focus'"); print("no list of models on", name, "but", line.replace("\n", " | ")[:300]); return line, []
+        said = chip.inner_text(); chip.click(); g.wait(600); all = [o.inner_text() for o in g.p.locator(".tool-switcher-option").all()]; g.shot(f"models-of-{name}"); g.p.keyboard.press("Escape"); g.wait(500); return said, all
     g.open(proj); g.wait(2500); g.p.keyboard.press("f"); g.wait(1500); g.shot("canvas")
     tools = g.js("async () => (await (await fetch('/v1/tools')).json()).tools.filter((t) => t.makes === 'text').map((t) => [t.id, t.category, !!t.hidden_in_palette])"); print("Calcifer's tools that make text", tools)
     check("Calcifer still has caption, and says that it isn't offered", base or ["qwen3/caption", "text_tool", True] in tools)
