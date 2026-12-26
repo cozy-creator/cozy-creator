@@ -48,6 +48,8 @@ pub const H3_IMAGE_NOISE_AUG: f32 = H3_KEYFRAME_NOISE_AUG;
 pub const H3_IMAGE_TEXT_LAYER: usize = 50;
 pub const H3_IMAGE_MAX_TOKENS: usize = 4096;
 pub const H3_IMAGE_VAE_SHORT_EDGES: (u32, u32) = (1024, 2048);
+/// The most a reference that isn't edited goes in at, in H3-Image and P-H3-Image.
+pub const H3_IMAGE_REFERENCE_MAX_PIXELS: u64 = 4 << 20;
 pub const H3_IMAGE_VISION_SHORT_EDGES: (u32, u32) = (1024, 1024);
 
 pub const H3_IMAGE_TAG: u8 = H3_VIDEO_TAG;
@@ -409,12 +411,34 @@ pub fn bound_short_edge(width: u32, height: u32, edges: (u32, u32)) -> Result<(u
     Ok(strassen_media::aspect::bound_short_edge(width, height, edges, H3_IMAGE_GRID)?)
 }
 
+/// The size at which a reference is encoded: the authors' short side and, unless it's the picture to
+/// edit, at most [`H3_IMAGE_REFERENCE_MAX_PIXELS`]. Where a very wide one can't have both, the limit wins.
+pub fn reference_size(width: u32, height: u32, is_edit: bool) -> Result<(u32, u32)> {
+    let bound = bound_short_edge(width, height, H3_IMAGE_VAE_SHORT_EDGES)?;
+    if is_edit { Ok(bound) } else { limited_reference_size((width, height), bound) }
+}
+
+/// `size`, or `source`'s ratio at [`H3_IMAGE_REFERENCE_MAX_PIXELS`] where `size` has more.
+pub fn limited_reference_size(source: (u32, u32), size: (u32, u32)) -> Result<(u32, u32)> {
+    let fits = |(w, h): (u32, u32)| u64::from(w) * u64::from(h) <= H3_IMAGE_REFERENCE_MAX_PIXELS;
+    if fits(size) {
+        return Ok(size);
+    }
+    let limit = H3_IMAGE_REFERENCE_MAX_PIXELS;
+    let mut size = strassen_media::aspect::size_in_range(source.0, source.1, limit, limit, H3_IMAGE_GRID)?;
+    while !fits(size) {
+        let long = if size.0 >= size.1 { &mut size.0 } else { &mut size.1 };
+        *long -= H3_IMAGE_GRID;
+    }
+    Ok(size)
+}
+
+/// Latent rows and columns of a reference encoded at `width`x`height`.
 pub fn reference_latent_grid(width: u32, height: u32) -> Result<(u32, u32)> {
-    let (bw, bh) = bound_short_edge(width, height, H3_IMAGE_VAE_SHORT_EDGES)?;
-    let (lat_h, lat_w) = (bh / H3_VAE_SPATIAL_COMPRESSION, bw / H3_VAE_SPATIAL_COMPRESSION);
+    let (lat_h, lat_w) = (height / H3_VAE_SPATIAL_COMPRESSION, width / H3_VAE_SPATIAL_COMPRESSION);
     if lat_h < 2 || lat_w < 2 {
         return Err(MinimaxH3Error::Geometry(format!(
-            "reference image ({width}x{height} -> {bw}x{bh}) produces latent grid ({lat_h}x{lat_w}) < 2x2"
+            "reference image ({width}x{height}) produces latent grid ({lat_h}x{lat_w}) < 2x2"
         )));
     }
     Ok((lat_h, lat_w))
@@ -1308,6 +1332,43 @@ pub fn register_llm_prompt_loaders(registry: &mut strassen_model::LlmArchRegistr
 /// [`strassen_model::LlmArchRegistry`] (idempotent).
 pub fn register_global_llm_prompt_loaders() {
     strassen_model::register_global_prompt_asset_loader(std::sync::Arc::new(H3ImagePePromptLoader));
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn a_reference_has_at_most_four_megapixels_and_the_edited_picture_its_own_size() {
+        // The authors' rule stands where it means 4 MP or less.
+        for (source, size) in [
+            ((4096, 4096), (2048, 2048)),
+            ((1920, 1080), (1920, 1080)),
+            ((2389, 1024), (2389, 1024)),
+            ((512, 512), (1024, 1024)),
+        ] {
+            for is_edit in [false, true] {
+                assert_eq!(reference_size(source.0, source.1, is_edit).unwrap(), size);
+            }
+        }
+        for (w, h) in [(3840, 2160), (2160, 3840), (4778, 2048), (3000, 2000), (6000, 1200), (640, 3840)] {
+            let (rw, rh) = reference_size(w, h, false).unwrap();
+            let pixels = u64::from(rw) * u64::from(rh);
+            let share = pixels as f64 / H3_IMAGE_REFERENCE_MAX_PIXELS as f64;
+            assert!((0.95..=1.0).contains(&share), "{w}x{h} went in at {rw}x{rh}");
+            let bent = f64::from(rw) / f64::from(rh) / (f64::from(w) / f64::from(h));
+            assert!((0.97..=1.03).contains(&bent), "{w}x{h} went in at {rw}x{rh}");
+            // Up to H3-Image's own widest shape the short side stays in the authors' range.
+            if f64::from(w.max(h)) / f64::from(w.min(h)) <= H3_IMAGE_MAX_ASPECT {
+                assert!(rw.min(rh) >= H3_IMAGE_VAE_SHORT_EDGES.0);
+            }
+            assert_eq!(reference_latent_grid(rw, rh).unwrap(), (rh / 16, rw / 16));
+            assert_eq!(
+                reference_size(w, h, true).unwrap(),
+                bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).unwrap()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
