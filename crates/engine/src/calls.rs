@@ -602,12 +602,21 @@ impl Calls {
             .map_or(Some(crate::access::Ready::Yes), |runs| runs.source_ready(key))
     }
 
-    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`).
-    pub(crate) fn resume_beside(&self, engine: &Engine, id: &str) -> io::Result<()> {
+    /// The preparing runs of run `id`'s project, or of none, that nothing here prepares are taken up (`runs::resume_scope`). What a project's
+    /// asked for is in its folder, which only its own thread asks. If that can't read it now, the project is opened anew by who next asks
+    /// for it, which takes them up.
+    pub(crate) fn resume_beside(&self, engine: &Arc<Engine>, id: &str) -> io::Result<()> {
         let Some(runs) = self.runs.upgrade() else { return Ok(()) };
-        let scope = engine.private_storage(id)?;
-        let project = scope.as_ref().map(|scope| scope.project_id.clone());
-        crate::private_io::within(scope, || crate::runs::resume_scope(&runs, project.as_deref()))
+        let Some(scope) = engine.private_storage(id)? else { return crate::runs::resume_scope(&runs, None) };
+        let (runs, project, id) = (Arc::downgrade(&runs), scope.project_id.clone(), id.to_owned());
+        engine.later_in(scope, move |engine| {
+            let Some(runs) = runs.upgrade() else { return };
+            if let Err(error) = crate::runs::resume_scope(&runs, Some(&project)) {
+                tracing::warn!("a run that waited isn't prepared again yet: {}", crate::private_io::kind(&error));
+            }
+            if engine.left_preparing(&id) { crate::private_io::opens_anew(engine, &project); }
+        });
+        Ok(())
     }
 
     pub(crate) fn tensorfs(&self, id: &str) -> Option<api::machine::TensorFSOptions> {

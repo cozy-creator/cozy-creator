@@ -27,7 +27,8 @@ use strassen_model::entrypoint_pkg::{
 use strassen_model::geometry::validated_edit_frame;
 use strassen_model::{
     BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or, stage_image_references,
+    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
+    should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -374,6 +375,8 @@ async fn run_ph3_entrypoint<'r>(
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
         req, meta.dit_lane, norm.seed, PH3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
+    let interior_preserve =
+        !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
     let kv_policy = H3ImageKvPolicy::for_profile(profile, steps_per_img);
@@ -425,8 +428,7 @@ async fn run_ph3_entrypoint<'r>(
                     audio_dim: PH3_IMAGE_AUDIO_DIM,
                 },
                 allow_latent_blend: false,
-                allow_outpaint_artifacts: !norm.upscale
-                    && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len()),
+                allow_outpaint_artifacts: interior_preserve,
             },
         )?;
         let refined_text = req.import(ckpt.refined_text).await?;
@@ -457,8 +459,6 @@ async fn run_ph3_entrypoint<'r>(
         let (target_width, target_height) =
             resolve_ph3_target_canvas(norm, ref_decoded.first().map(|&(w, h, _)| (w, h)), vae_grid)?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
-        let interior_preserve =
-            !norm.upscale && is_pure_outpaint(norm.edit_frame, &norm.prompt, layout.references.len());
         let (outpaint_mask, _) = if norm.upscale {
             (None, None)
         } else {
@@ -734,6 +734,20 @@ async fn run_ph3_entrypoint<'r>(
 
     // 6. Post-denoise `H3ViTDecoder(PH3Image3d)` 256×256 tiled decode with headroom relief + typed OOM retry.
     let shape_5d = [1usize, dit_cfg.in_channels as usize, 1, target_lat_h as usize, target_lat_w as usize];
+    let in_place_snapback = should_apply_in_place_edit_snapback(
+        norm.has_edit_target,
+        norm.upscale,
+        interior_preserve,
+        norm.edit_frame,
+        !layout.references.is_empty(),
+    )
+    .then(|| {
+        (
+            layout.references[0].artifact_id.as_str(),
+            norm.edit_frame,
+            "p-h3-image",
+        )
+    });
     decode_and_finish_h3_image(
         req,
         &latent_5d,
@@ -748,6 +762,7 @@ async fn run_ph3_entrypoint<'r>(
             decode_op_name: "ph3_vae_decode",
             output_tap_name: TAP_PH3_OUTPUT,
             output_format: norm.output_format,
+            in_place_snapback,
         },
     )
     .await

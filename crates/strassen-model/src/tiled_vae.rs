@@ -22,7 +22,8 @@ use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, with_bounded_media_pool,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
+    stitch_tiles_f32, with_bounded_media_pool,
 };
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
@@ -356,7 +357,7 @@ impl SpatialTileAccumulator {
 }
 
 /// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`
-/// using `EndpointRamp` (zero-copy Rayon 16-bit fast path for `BF16`/`FP16`), `FeatherAccum`,
+/// using `EndpointRamp` (zero-copy Rayon fast path for `BF16`, `FP16`, and `F32`), `FeatherAccum`,
 /// `CosineFeather`, or `HaloCrop`.
 pub fn stitch_host_tiles(
     out_h: &HostTensor,
@@ -369,6 +370,17 @@ pub fn stitch_host_tiles(
             return stitch_batched_tiles_16bit_to_ncthw_f32(
                 out_h.bytes(),
                 out_h.dtype() == DType::Fp16,
+                out_h.shape(),
+                num_rows,
+                num_cols,
+                &grid.y.overlaps,
+                &grid.x.overlaps,
+            )
+            .map_err(|e| tiled_err("stitch_host_tiles", e));
+        }
+        if out_h.dtype() == DType::F32 {
+            return stitch_batched_tiles_f32_to_ncthw_f32(
+                out_h.bytes(),
                 out_h.shape(),
                 num_rows,
                 num_cols,
@@ -428,35 +440,39 @@ where
         return decode_tile_batch(req, state, tiles_f32, tile_shape).await;
     }
 
-    let (mut raw16, mut raw16_sh, mut raw16_dt) = (Vec::<u8>::new(), None::<Vec<usize>>, None::<DType>);
-    let (mut chunks, mut all_16bit, mut start) = (Vec::<(Vec<f32>, Vec<usize>)>::new(), true, 0usize);
+    let (mut raw_bytes, mut raw_sh, mut raw_dt) = (Vec::<u8>::new(), None::<Vec<usize>>, None::<DType>);
+    let (mut chunks, mut uniform_raw, mut start) = (Vec::<(Vec<f32>, Vec<usize>)>::new(), true, 0usize);
     while start < tiles {
         req.check_cancelled()?;
         let len = (tiles - start).min(eff_batch);
         let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len).map_err(|e| tiled_err("slice_chunk", e))?;
         let host = decode_tile_batch(req, state, &sub_buf, &sub_sh).await?;
         let hdt = host.dtype();
-        if all_16bit && matches!(hdt, DType::Bf16 | DType::Fp16) && raw16_dt.is_none_or(|p| p == hdt) {
-            raw16_dt = Some(hdt);
-            raw16.extend_from_slice(host.bytes());
-            match &mut raw16_sh {
+        if uniform_raw && matches!(hdt, DType::Bf16 | DType::Fp16 | DType::F32) && raw_dt.is_none_or(|p| p == hdt) {
+            if raw_dt.is_none() {
+                let per_tile_bytes = host.bytes().len() / host.shape()[0].max(1);
+                raw_bytes.reserve(per_tile_bytes.saturating_mul(tiles));
+            }
+            raw_dt = Some(hdt);
+            raw_bytes.extend_from_slice(host.bytes());
+            match &mut raw_sh {
                 Some(sh) => sh[0] += host.shape()[0],
-                None => raw16_sh = Some(host.shape().to_vec()),
+                None => raw_sh = Some(host.shape().to_vec()),
             }
         } else {
-            if all_16bit && let (Some(sh), Some(dt)) = (raw16_sh.take(), raw16_dt.take()) {
-                let prev = HostTensor::from_raw(TensorDesc::contiguous(sh, dt), std::mem::take(&mut raw16))?;
+            if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh.take(), raw_dt.take()) {
+                let prev = HostTensor::from_raw(TensorDesc::contiguous(sh, dt), std::mem::take(&mut raw_bytes))?;
                 let psh = prev.shape().to_vec();
                 chunks.push((prev.to_f32()?, psh));
             }
-            all_16bit = false;
+            uniform_raw = false;
             let sh = host.shape().to_vec();
             chunks.push((host.to_f32()?, sh));
         }
         start += len;
     }
-    if all_16bit && let (Some(sh), Some(dt)) = (raw16_sh, raw16_dt) {
-        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw16);
+    if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh, raw_dt) {
+        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw_bytes);
     }
     let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
     let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0).map_err(|e| tiled_err("concat_chunks", e))?;
@@ -1948,5 +1964,34 @@ mod tests {
         assert!(matches!(cancel_res[1], Err(AuthorError::Cancelled)));
         assert_eq!((cancel_attempts.load(Ordering::SeqCst), cancel_resets.load(Ordering::SeqCst), cancel_bus.p2p_sends.load(Ordering::SeqCst)), (2, 0, 0));
         assert!(cancel_reliefs.iter().all(|c| c.load(Ordering::SeqCst) == 0));
+    }
+
+    #[test]
+    fn stitch_host_tiles_f32_endpoint_ramp_matches_stitch_tiles_f32() {
+        let grid = TileGridPlan::build(20, 24, 12, 4, 4).unwrap();
+        let (nr, nc) = (grid.num_rows(), grid.num_cols());
+        let (th, tw) = (grid.y.lengths[0], grid.x.lengths[0]);
+        assert!(grid.all_tiles_same_size());
+        let shape = vec![nr * nc, 3, th, tw];
+        let vals: Vec<f32> = (0..shape.iter().product::<usize>())
+            .map(|i| ((i as f32 * 0.173).cos()) * 1.5 + (i as f32) * 1e-6)
+            .collect();
+        let host = HostTensor::from_f32(&vals, shape.clone()).unwrap();
+        let (fast, fast_sh) = stitch_host_tiles(&host, &grid, SpatialBlendMode::EndpointRamp).unwrap();
+
+        let mut rows = Vec::with_capacity(nr);
+        for r in 0..nr {
+            let mut row = Vec::with_capacity(nc);
+            for c in 0..nc {
+                row.push(slice_axis_f32(&vals, &shape, 0, r * nc + c, 1).unwrap());
+            }
+            rows.push(row);
+        }
+        let (ref_vals, ref_sh) = stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps).unwrap();
+        assert_eq!(fast_sh, ref_sh);
+        assert_eq!(fast.len(), ref_vals.len());
+        for (i, (&a, &b)) in fast.iter().zip(&ref_vals).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "F32 stitch_host_tiles mismatch at {i}: {a} vs {b}");
+        }
     }
 }

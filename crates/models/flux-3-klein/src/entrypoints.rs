@@ -43,8 +43,9 @@ use strassen_model::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
     ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
-    resolve_prepared_or, validate_ref_grids_tokens,
+    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, checked_grid_area,
+    image_dit_package, load_full_res_edit_snapback_source, plan_image_dit_geometry,
+    resolve_prepared_or, should_apply_in_place_edit_snapback, validate_ref_grids_tokens,
 };
 
 use crate::config::{
@@ -1847,7 +1848,10 @@ async fn run_klein_entrypoint<'r>(
     let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
-    if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
+    let interior_preserve_post = !layout.upscale
+        && !layout.references.is_empty()
+        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+    let (rgba_out, out_w, out_h, remaining_crop_box) = if let (Some(mask), Some(canvas), Some(frame), Some(source)) =
         (&outpaint_mask, &raw_edit_source, &layout.edit_frame, layout.references.first())
     {
         let paste = outpaint_paste_allowed(
@@ -1857,13 +1861,49 @@ async fn run_klein_entrypoint<'r>(
             op: "flux3_klein::paste_original".into(),
             detail: e.to_string(),
         })?;
-    }
+        (rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
+    } else if should_apply_in_place_edit_snapback(
+        layout.has_edit_target,
+        layout.upscale,
+        interior_preserve_post,
+        layout.edit_frame,
+        !layout.references.is_empty(),
+    ) {
+        let (cropped, cw, ch) = match layout.single_ref_crop_box {
+            Some((l, t, cw, ch))
+                if cw > 0 && ch > 0 && l + cw <= layout.width && t + ch <= layout.height =>
+            {
+                let (sw, lu, tu, cwu, chu) = (
+                    layout.width as usize,
+                    l as usize,
+                    t as usize,
+                    cw as usize,
+                    ch as usize,
+                );
+                let mut out = Vec::with_capacity(cwu * chu * 4);
+                for y in tu..(tu + chu) {
+                    let start = (y * sw + lu) * 4;
+                    out.extend_from_slice(&rgba_full[start..start + cwu * 4]);
+                }
+                (out, cw, ch)
+            }
+            _ => (rgba_full, layout.width, layout.height),
+        };
+        let src = load_full_res_edit_snapback_source(
+            req,
+            &layout.references[0].artifact_id,
+            layout.edit_frame,
+            "flux3_klein::edit_snapback",
+        )
+        .await?;
+        let snapped = apply_in_place_edit_snapback_rgba8(&src, cropped, cw, ch, "flux.3-klein")?;
+        (snapped, cw, ch, None)
+    } else {
+        (rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
+    };
     req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
-    finish_rgba8_webp_output(
-        req, rgba_full, layout.width, layout.height, layout.single_ref_crop_box,
-    )
-    .await
+    finish_rgba8_webp_output(req, rgba_out, out_w, out_h, remaining_crop_box).await
 }
 
 // ============================================================================
