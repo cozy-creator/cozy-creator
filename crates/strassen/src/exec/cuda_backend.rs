@@ -9347,9 +9347,12 @@ impl ExecBackend for LiveExecBackend {
         // model's other steps do.
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            let idle_first = self.cuda_state.as_ref().is_some_and(|state| {
-                (self.model_fits || experts::beside_slots(&state.pinned, &required_pinned))
-                    && state.pinned.bytes_beside(&required_pinned) > 0
+            let idle_first = self.cuda_state.as_ref().and_then(|state| {
+                let slots = experts::beside_slots(&state.pinned, &required_pinned);
+                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits))?;
+                // Beside slots at least what the plan counts, which has the small buffers in it that are still to be made.
+                let counted = plan.peak_total_vram_bytes + others + self.tensor_store.resident_tensor_bytes();
+                Some(self.memory_limit().filter(|_| slots).map_or(0, |limit| counted.saturating_sub(limit)))
             });
             return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, idle_first);
         }
@@ -12319,8 +12322,9 @@ impl LiveExecBackend {
         plan: &CompiledPlan,
         required_pinned: &BTreeMap<WeightKey, WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
-        // Whether idle tensors leave before weights that this plan doesn't read, as another step reads them again.
-        idle_first: bool,
+        // Idle tensors leave before weights that this plan doesn't read, as another step reads them again: for what the step
+        // lacks, and at least so many bytes.
+        idle_first: Option<u64>,
     ) -> Result<(), ExecError> {
         bind_cuda_plan_with_ulysses(graph, plan, self.prepared_ulysses_rank)?;
         let required_arena_bytes = arena_reservation(plan)?;
@@ -12522,11 +12526,11 @@ impl LiveExecBackend {
             true => 0,
             false => lacking(required_arena_bytes as u64),
         };
-        if idle_first && retains && lacking > 0 {
+        if let Some(bytes) = idle_first.map(|least| least.max(lacking)).filter(|&bytes| retains && bytes > 0) {
             let (in_use, mut moved) = (self.active_direct_input_ids.union(&self.running).copied().collect(), 0);
             // Without room in RAM weights leave after all.
             if let Err(error) =
-                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, lacking, &BTreeSet::new(), &in_use, &mut moved)
+                idle_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, bytes, &BTreeSet::new(), &in_use, &mut moved)
             {
                 tracing::warn!("idle tensors stay on the GPU: {error}");
             }
@@ -12551,7 +12555,7 @@ impl LiveExecBackend {
             cuda.sync_compute_stream()
                 .map_err(|e| map_strassen_err("prepare_cuda_evict_sync", 0, e))?;
             let (evicted, freed_bytes) = state.pinned.evict_where(evicts);
-            if idle_first && !victims.is_empty() {
+            if idle_first.is_some() && !victims.is_empty() {
                 let kept = self.tensor_store.bytes_of(&self.active_direct_input_ids.union(&self.running).copied().collect());
                 let idle_tensors = self.tensor_store.resident_tensor_bytes().saturating_sub(kept);
                 let (weights, reads) = (evicted.len(), required_pinned.len());
