@@ -222,7 +222,7 @@ pub struct Queued {
     /// None of its machines can run it for another reason: it waits, nothing of it sent or downloaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_machine: Option<NoMachine>,
-    /// It waits for its prompt's rewrite.
+    /// It waits for rewrites: its own prompt's, or those of others it goes with.
     #[serde(default)]
     pub rewriting: bool,
 }

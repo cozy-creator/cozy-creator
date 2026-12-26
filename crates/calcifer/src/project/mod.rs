@@ -266,7 +266,7 @@ pub(crate) struct Project {
     canceled: Notify,
     /// What was canceled by its id.
     canceled_ids: Mutex<Canceled>,
-    /// The takes that wait for their prompts' rewrites, by id.
+    /// The takes that wait for rewrites, their own prompt's or those of others they go with, by id.
     rewriting: Mutex<HashSet<String>>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
@@ -1722,7 +1722,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
             let why = match waits.as_slice() {
-                [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "its prompt is being rewritten".to_owned(),
+                [] if project.rewriting.lock().expect("rewriting lock").contains(&job.key) => "prompts are being rewritten".to_owned(),
                 [] => "next".to_owned(),
                 [a, b, c] => format!("after {a}, {b}, {c}"),
                 [a, b, c, more @ ..] => format!("after {a}, {b}, {c} and {} more", more.len()),
@@ -4252,7 +4252,7 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
         let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
-        let rewriting = project.rewriting.lock().expect("rewriting lock").contains(&job.key);
+        let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
     graph.open_jobs().into_iter().map(row).collect()
@@ -5166,7 +5166,7 @@ struct Ready {
     offer: Option<Offer>,
 }
 
-/// A run being sent, or a take whose prompt is being rewritten, until that's over.
+/// A run being sent, or a take that waits for rewrites, until that's over.
 struct OnTheWay<'a>(&'a Mutex<HashSet<String>>, String);
 
 impl<'a> OnTheWay<'a> {
@@ -7299,6 +7299,8 @@ impl Walk {
             };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            // Until it's sent, as it waits for the others' rewrites too.
+            let mut _rewriting = None;
             let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
@@ -7380,7 +7382,7 @@ impl Walk {
                                 Some(made_before) => made_before,
                                 None => {
                                     member.awaits_rewrite();
-                                    let _rewriting = OnTheWay::new(&self.project.rewriting, &key);
+                                    _rewriting = Some(OnTheWay::new(&self.project.rewriting, &key));
                                     self.sync();
                                     crate::events::project_settled(&self.folder().dir);
                                     rewrite.await

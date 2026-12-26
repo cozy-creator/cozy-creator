@@ -2891,7 +2891,7 @@ no_room?: NoRoom | null,
  */
 no_machine?: NoMachine | null,
 /**
- * It waits for its prompt's rewrite.
+ * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
 rewriting: boolean, };
 

@@ -1550,7 +1550,12 @@ fn a_canceled_render_never_runs_with_its_group() {
         let running = v1::RunState { id: of_first.id.to_string(), number: of_first.number, state: "running".into(), ..Default::default() };
         store.accept(of_first.id.as_str(), "rental", &running).unwrap();
         chat.api.calcifer.ended_here(&of_first.id, Ok(json!({"prompt": "A red fox at dawn."})));
-        chat.till(|chat| chat.project.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "shot_1")).await;
+        // It's made ready, and says for as long as it waits for the other that prompts are being rewritten.
+        chat.till(|chat| {
+            let walk = chat.project.folder.walk_now().unwrap();
+            let says = super::queue(&chat.project, &walk).into_iter().any(|item| item.name == "shot_1" && (item.rewriting || item.run.is_some()));
+            walk.pending.values().any(|pending| pending.asset == "shot_1") && says
+        }).await;
         assert_eq!(post("cancel", json!({"names": ["shot_1"]})).await.0, 200);
         assert_eq!(post("cancel", json!({"names": ["shot_2"]})).await.0, 200);
         chat.canceled(other).await;
