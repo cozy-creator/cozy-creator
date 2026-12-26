@@ -12183,7 +12183,7 @@ impl LiveExecBackend {
                     groups,
                     ..
                 },
-            ) if choice.kernel_id == "cudnn_conv2d_bf16" => {
+            ) if choice.kernel_id == "cudnn_conv2d_bf16_ex" => {
                 if *groups == *in_channels && *groups == *out_channels && *groups > 1 {
                     return Ok(0);
                 }
