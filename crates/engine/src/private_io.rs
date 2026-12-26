@@ -821,6 +821,12 @@ pub(crate) async fn request_optional<T>(
     }
 }
 
+/// The project in whose name `resource_key` put `key`.
+pub(crate) fn keyed_by(key: &str) -> Option<&str> {
+    let (length, rest) = key.strip_prefix("local-private:")?.split_once(':')?;
+    rest.get(..length.parse().ok()?)
+}
+
 /// Namespace a metadata/cache resource without changing its wire identity or signer.
 /// Logical project identity stays stable across physical key-generation rotation.
 pub(crate) fn resource_key(key: &str) -> String {

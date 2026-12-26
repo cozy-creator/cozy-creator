@@ -1,19 +1,18 @@
 //! A lock never waits on a machine that doesn't answer (cl-1064; Paul: "lock must succeed when asked"). While a lock waits on
 //! `local`, its status is asked every second, given two to answer; three misses in a row and the lock goes on without it. The
 //! project's runs there settle here as canceled, its view is ended, and the machine's clean-up is owed: the view's path (new at each
-//! unlock) and the project's folder, in state.db, nothing else of the project. Calcifer pays it when the machine next answers, and
-//! before any new work goes to it: everything the machine ran in that view is cancelled, then retired. A slow machine judged wrongly
-//! costs nothing but that deferred clean-up: its runs were ended by the lock, and it is told the rest when it answers.
+//! unlock), the project's id and its folder, in state.db until it's paid, nothing else of the project. Calcifer pays it when the
+//! machine next answers, and before any new work goes to it: the project's runs there are cancelled, then every record of it goes. A
+//! slow machine judged wrongly costs nothing but that deferred clean-up: its runs were ended by the lock, and it is told the rest when
+//! it answers.
 use std::{
     future::Future,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
+use api::machine::ViewGone;
 use tracing::{info, warn};
 
 use crate::machines::Machines;
@@ -37,8 +36,6 @@ fn verdict(name: &str, answers: bool) {
     if answers { unanswered.remove(name); } else { unanswered.insert(name.to_owned(), std::time::Instant::now()); }
 }
 
-/// Whether state.db may hold an owed clean-up: true at start, so the first answer looks; false once a look finds none.
-static MAYBE_OWED: AtomicBool = AtomicBool::new(true);
 /// One payer at a time.
 static PAYING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -130,30 +127,35 @@ impl Machines {
         (ended, said)
     }
 
-    /// A lock that couldn't reach `local` owes it the clean-up of the project at `folder`, mounted at `view`; it ended `ended` of
+    /// A lock that couldn't reach `local` owes it the clean-up of project `id` at `folder`, mounted at `view`; it ended `ended` of
     /// the project's processes there.
-    pub(crate) fn owe(&self, view: &Path, folder: &Path, ended: u32) -> crate::store::Result<()> {
-        self.store().owe("local", view, folder, ended)?;
-        MAYBE_OWED.store(true, Ordering::Relaxed);
+    pub(crate) fn owe(&self, id: &str, view: &Path, folder: &Path, ended: u32) -> crate::store::Result<()> {
+        self.store().owe("local", &ViewGone { project: id.to_owned(), view: view.to_owned() }, folder, ended)?;
+        self.maybe_owed.store(true, Ordering::Relaxed);
         Ok(())
     }
 
-    /// Whether `local` is owed a clean-up of the project in `folder` (cl-1064): only that project's runs wait for it.
-    pub(crate) fn owes(&self, folder: &Path) -> bool {
-        self.maybe_owed() && self.store().owed_to("local").is_ok_and(|owed| owed.iter().any(|(_, owed)| owed == folder))
-    }
-
-    /// The folders `local` is owed a clean-up of (cl-1064): nothing is warmed for them on it until it's paid.
-    pub(crate) fn owed_folders(&self) -> Vec<std::path::PathBuf> {
+    /// The projects `local` is owed a clean-up of (cl-1064), wherever their folders are now: their runs wait for it, and nothing is warmed
+    /// for them on it.
+    pub(crate) fn owed_projects(&self) -> Vec<String> {
         if !self.maybe_owed() {
             return vec![];
         }
-        self.store().owed_to("local").map(|owed| owed.into_iter().map(|(_, folder)| folder).collect()).unwrap_or_default()
+        self.owed().map(|owed| owed.into_iter().map(|(gone, _)| gone.project).collect()).unwrap_or_default()
+    }
+
+    /// What `local` is owed, each with its project's folder. That says which project it is where the debt doesn't: one from before it did.
+    fn owed(&self) -> crate::store::Result<Vec<(ViewGone, PathBuf)>> {
+        let mut owed = self.store().owed_to("local")?;
+        for (gone, folder) in owed.iter_mut().filter(|(gone, _)| gone.project.is_empty()) {
+            gone.project = crate::project::vault::project_id(folder).unwrap_or_default();
+        }
+        Ok(owed)
     }
 
     /// Whether `local` may still be owed a clean-up (cheap: no read once one found none).
     pub(crate) fn maybe_owed(&self) -> bool {
-        MAYBE_OWED.load(Ordering::Relaxed)
+        self.maybe_owed.load(Ordering::Relaxed)
     }
 
     /// Pays what locks owe `local`, now that it answers: each view's runs cancelled and its records retired. True once nothing is
@@ -163,7 +165,7 @@ impl Machines {
             return true;
         }
         let _paying = PAYING.lock().await;
-        let owed: Vec<(PathBuf, PathBuf)> = match self.store().owed_to("local") {
+        let owed = match self.owed() {
             Ok(owed) => owed,
             Err(e) => {
                 warn!("the clean-ups locks owe local could not be read: {e}");
@@ -171,19 +173,21 @@ impl Machines {
             }
         };
         if owed.is_empty() {
-            MAYBE_OWED.store(false, Ordering::Relaxed);
+            self.maybe_owed.store(false, Ordering::SeqCst);
+            // A lock may have noted one since that look.
+            if self.store().owed_to("local").is_ok_and(|owed| !owed.is_empty()) { self.maybe_owed.store(true, Ordering::SeqCst); }
             return true;
         }
         let Ok(Some(link)) = self.calcifer.link("local") else { return false };
-        for (view, folder) in owed {
-            match tokio::time::timeout(ASK_WITHIN * 5, link.project_gone_at(&view)).await {
+        for (gone, folder) in owed {
+            match tokio::time::timeout(ASK_WITHIN * 5, link.project_gone_at(&gone)).await {
                 Ok(Ok(())) => {
-                    if let Err(e) = self.store().paid("local", &view) {
+                    if let Err(e) = self.store().paid("local", &gone.view) {
                         warn!("local did a locked project's clean-up, not yet recorded: {e}");
                         return false;
                     }
                     // Only now its sealed view goes: nothing local ran there is left to write into it.
-                    if let Err(e) = crate::project::vault::retire_owed_view(&folder, &view) {
+                    if let Err(e) = crate::project::vault::retire_owed_view(&folder, &gone.view) {
                         warn!("a locked project's ended view stays in its folder: {}", e.code);
                     }
                     info!("local did the clean-up a lock owed it for this project");

@@ -255,8 +255,7 @@ async fn project_gone(State(m): State<Machine>, Path(project): Path<String>, hea
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-/// What a lock that couldn't reach this machine owes it (cl-1064): every project it ran in the vault view named has its runs there
-/// stopped and its records retired now (`end_project`), since none of them can settle in a view gone. Calcifer sends it before any new work, whenever this machine answers.
+/// See `Runs::view_gone`.
 async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Bytes) -> Answer {
     if !m.identity.lifecycle.is_local() {
         return Err(Error::forbidden("local_private_only", "only this computer's local machine runs its projects").into());
@@ -264,21 +263,8 @@ async fn project_gone_at(State(m): State<Machine>, headers: HeaderMap, body: Byt
     let caller = m.caller(&headers)?;
     caller.machine()?;
     m.require_owner(&caller, "project_owner_only", "only this machine's owner may manage its project storage")?;
-    let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its path"))?;
-    m.call(move |runs| {
-        let projects = runs.service.engine.projects_at(&gone.view).map_err(|error| Error::conflict("private_storage_busy", error.to_string()))?;
-        for project in projects {
-            // Now too, however long its runs take to stop.
-            runs.drop_caches(&project);
-            runs.service.engine.end_project(&project, &gone.view).map_err(|error| match error.kind() {
-                std::io::ErrorKind::AlreadyExists => Error::conflict("project_present", error.to_string()),
-                _ => Error::conflict("private_storage_busy", error.to_string()),
-            })?;
-        }
-        // Done: the births kept for the view go with it.
-        crate::private_io::forget_births(&gone.view);
-        Ok(())
-    }).await?;
+    let gone: v1::ViewGone = serde_json::from_slice(&body).map_err(|_| Error::validation("view_gone_invalid", "a view gone names its project and its path"))?;
+    m.call(move |runs| runs.view_gone(&gone)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

@@ -567,6 +567,21 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
     }
 }
 
+/// A store made before a clean-up named its project still has what's owed, and takes more.
+#[test]
+fn a_clean_up_noted_without_its_project_is_still_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().join("state.db");
+    drop(Store::open(&at).unwrap());
+    Connection::open(&at).unwrap().execute_batch("ALTER TABLE machine_owed DROP COLUMN project;
+        INSERT INTO machine_owed (machine, view, folder) VALUES ('local', '/views/old', '/film')").unwrap();
+    let store = Store::open(&at).unwrap();
+    let gone = |project: &str, view: &str| api::machine::ViewGone { project: project.into(), view: view.into() };
+    store.owe("local", &gone("its-id", "/views/new"), Path::new("/film"), 0).unwrap();
+    let film = std::path::PathBuf::from("/film");
+    assert_eq!(store.owed_to("local").unwrap(), [(gone("its-id", "/views/new"), film.clone()), (gone("", "/views/old"), film)]);
+}
+
 /// A deletion is finished as it returns, whatever else Calcifer writes: neither its writes nor its checkpoints are in the way.
 #[test]
 fn a_deletion_is_finished_beside_other_writes() {

@@ -15,7 +15,8 @@ bookkeeping (uploads, uses, run objects, held memos) are the project's, in `.vau
 Paul, 2026-11-15: once an encrypted project is locked "there is no traces of it on the computer elsewhere, in any way. There are
 no temp files leftover, no records of the prompts or the runs, etc." At lock, Engine retires every machine journal row of the
 project's runs and every row its scope keyed. Calcifer's index holds only an opaque handle and the folder of an encrypted project,
-unlocked or locked, so a list can offer Unlock (cl-1598). While Calcifer has it open, its id, code and keys are in Calcifer's
+unlocked or locked, so a list can offer Unlock (cl-1598), and its id too while a machine still has to be told of its lock
+(cl-1064). While Calcifer has it open, its id, code and keys are in Calcifer's
 memory, read from its own project.db and keybag. Locked, the list names it by the id and code in its own plaintext keybag (cl-1171); the handle
 never leaves Calcifer. The `J1` encrypted-vault journey searches the disk for it, unlocked and locked (`crates/cozy-journeys`).
 

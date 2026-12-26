@@ -1120,6 +1120,10 @@ fn unflushed() -> std::sync::Arc<platform::durable::Durable> {
     std::sync::Arc::new(platform::durable::Durable::for_path(std::path::PathBuf::new(), false))
 }
 
+/// The tables with rows in a project's name (`private_io::resource_key`), and the column that has it.
+const KEYED: [(&str, &str); 10] = [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
+    ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")];
+
 impl Journal {
     /// What its writes so far wait on to be on disk (`Durable::wait`).
     pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
@@ -1578,8 +1582,7 @@ impl Journal {
         for id in ids {
             delete_execution(&tx, id)?;
         }
-        for (table, column) in [("installations", "actor"), ("preparations", "actor"), ("warm_sets", "actor"), ("resolutions", "actor"), ("native_outputs", "actor"),
-            ("held_names", "name"), ("objects", "actor"), ("held_memos", "actor"), ("held_memo_objects", "actor"), ("update_run_ids", "actor")] {
+        for (table, column) in KEYED {
             tx.execute(&format!("DELETE FROM {table} WHERE substr({column},1,length(?1))=?1"), [&prefix]).map_err(db_error)?;
         }
         for sha256 in &digests {
@@ -1598,7 +1601,7 @@ impl Journal {
         Ok(())
     }
 
-    /// Every project with runs journaled here, and the folders it ran in (its views' roots), or their digests (`private_io::unplaced`).
+    /// Every project this names, with the folders of its runs here, if any (its views' roots), or their digests (`private_io::unplaced`).
     pub(crate) fn project_roots(&self) -> io::Result<std::collections::BTreeMap<String, std::collections::BTreeSet<std::path::PathBuf>>> {
         let mut statement = self.connection.prepare("SELECT DISTINCT json_extract(invocation,'$.local_private.project_id'), json_extract(invocation,'$.local_private.view_root')
             FROM executions WHERE json_extract(invocation,'$.local_private.project_id') IS NOT NULL").map_err(db_error)?;
@@ -1607,6 +1610,12 @@ impl Journal {
         for row in rows {
             let (project, root) = row.map_err(db_error)?;
             projects.entry(project).or_default().extend(root.map(std::path::PathBuf::from));
+        }
+        for (table, column) in KEYED {
+            let mut statement = self.connection.prepare(&format!("SELECT DISTINCT {column} FROM {table} WHERE {column}>='local-private:' AND {column}<'local-private;'")).map_err(db_error)?;
+            for key in statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)? {
+                if let Some(project) = crate::private_io::keyed_by(&key.map_err(db_error)?) { projects.entry(project.to_owned()).or_default(); }
+            }
         }
         Ok(projects)
     }

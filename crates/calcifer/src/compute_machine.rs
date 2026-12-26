@@ -70,8 +70,8 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Notifies the local machine that project `id`'s folder is gone.
     fn project_gone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>>;
 
-    /// Notifies the local machine that vault view `view` is gone.
-    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>>;
+    /// Notifies the local machine that a project's vault view is gone.
+    fn project_gone_at<'a>(&'a self, gone: &'a v1::ViewGone) -> BoxFuture<'a, Result<(), MachineError>>;
 
     /// Seals and closes the currently selected private project workspace.
     fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>>;
@@ -279,8 +279,8 @@ impl ComputeMachine for RemoteMachine {
         Box::pin(self.machine.project_gone(id))
     }
 
-    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
-        Box::pin(self.machine.project_gone_at(view))
+    fn project_gone_at<'a>(&'a self, gone: &'a v1::ViewGone) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(self.machine.project_gone_at(gone))
     }
 
     fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
@@ -661,8 +661,8 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.project_gone(id).await.map_err(map_in_process_error) })
     }
 
-    fn project_gone_at<'a>(&'a self, view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
-        Box::pin(async move { self.inner.project_gone_at(view).await.map_err(map_in_process_error) })
+    fn project_gone_at<'a>(&'a self, gone: &'a v1::ViewGone) -> BoxFuture<'a, Result<(), MachineError>> {
+        Box::pin(async move { self.inner.project_gone_at(gone.clone()).await.map_err(map_in_process_error) })
     }
 
     fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
@@ -910,15 +910,29 @@ pub(crate) mod tests {
         id: String,
         /// Its status says it serves, with a GPU: it is quoted, so runs are placed on it.
         serves: bool,
+        pub(crate) told: Arc<Told>,
+    }
+
+    /// What it heard of views that are gone. While it's `away` it answers neither that nor what its status is.
+    #[derive(Default)]
+    pub(crate) struct Told {
+        pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
+        pub(crate) away: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl Told {
+        async fn back(&self) {
+            let _ = self.away.subscribe().wait_for(|away| !away).await;
+        }
     }
 
     impl FakeMachine {
         pub(crate) fn new(id: &str) -> Self {
-            Self { id: id.into(), serves: false }
+            Self { id: id.into(), serves: false, told: Arc::default() }
         }
 
         pub(crate) fn serving(id: &str) -> Self {
-            Self { id: id.into(), serves: true }
+            Self { id: id.into(), serves: true, told: Arc::default() }
         }
 
         fn frame(&self) -> v1::StatusFrame {
@@ -945,6 +959,7 @@ pub(crate) mod tests {
             Arc::new(Self {
                 id: format!("{}?project={}", self.id, scope.storage.project_id),
                 serves: self.serves,
+                told: self.told.clone(),
             })
         }
 
@@ -960,9 +975,10 @@ pub(crate) mod tests {
                     Arc::new(Self {
                         id: format!("{}?scope={scope_id}", self.id),
                         serves: self.serves,
+                        told: self.told.clone(),
                     })
                 }
-                None => Arc::new(Self { id: self.id.clone(), serves: self.serves }),
+                None => Arc::new(Self { id: self.id.clone(), serves: self.serves, told: self.told.clone() }),
             }
         }
 
@@ -974,8 +990,12 @@ pub(crate) mod tests {
             Box::pin(async { Ok(()) })
         }
 
-        fn project_gone_at<'a>(&'a self, _view: &'a Path) -> BoxFuture<'a, Result<(), MachineError>> {
-            Box::pin(async { Ok(()) })
+        fn project_gone_at<'a>(&'a self, gone: &'a v1::ViewGone) -> BoxFuture<'a, Result<(), MachineError>> {
+            Box::pin(async {
+                self.told.back().await;
+                self.told.gone.lock().unwrap().push(gone.clone());
+                Ok(())
+            })
         }
 
         fn close_private(&self) -> BoxFuture<'_, Result<(), MachineError>> {
@@ -1042,7 +1062,10 @@ pub(crate) mod tests {
 
         fn status(&self) -> BoxFuture<'_, Result<v1::StatusFrame, MachineError>> {
             let frame = self.frame();
-            Box::pin(async move { Ok(frame) })
+            Box::pin(async move {
+                self.told.back().await;
+                Ok(frame)
+            })
         }
 
         fn watch(&self) -> BoxFuture<'_, Result<MachineStream<v1::StatusFrame>, MachineError>> {

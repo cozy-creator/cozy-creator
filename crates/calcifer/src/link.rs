@@ -155,8 +155,8 @@ impl Link {
         self.machine.project_gone(id).await.map_err(LinkError::from)
     }
 
-    pub(crate) async fn project_gone_at(&self, view: &Path) -> Result<(), LinkError> {
-        self.machine.project_gone_at(view).await.map_err(LinkError::from)
+    pub(crate) async fn project_gone_at(&self, gone: &v1::ViewGone) -> Result<(), LinkError> {
+        self.machine.project_gone_at(gone).await.map_err(LinkError::from)
     }
 
     pub(crate) async fn close_private(&self) -> Result<(), LinkError> {
