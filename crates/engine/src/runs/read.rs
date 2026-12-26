@@ -228,12 +228,6 @@ impl Runs {
         let runs = self.page(actor, &LIVE.map(String::from), 0, false, 256)?;
         Ok(runs.into_iter().filter(|run| !crate::ahead::hidden(&run.id)).collect())
     }
-    /// The ids of the runs `actor` itself sent that have not ended, its lists' included.
-    pub(crate) fn live_ids(&self, actor: VerifiedActor) -> Result<Vec<String>, Error> {
-        let own = actor_id(actor);
-        let records = (self.service.engine.actor_page(Some(&own), 0, 0, false, &LIVE.map(String::from), usize::MAX)).map_err(problem)?;
-        records.iter().filter(|record| scope_allows(record)).map(|record| self.state_of(record).map(|state| state.id)).collect()
-    }
     /// The runs here not ended that read `model` (org/name), each once by the id its sender gave it: one downloading it now, and
     /// one whose plan binds it (a child by its root's). `asker` hears its own by their ids, any other's counted (cl-1223).
     pub(crate) fn reading(&self, model: &str, asker: &str) -> Result<crate::others::Others, Error> {
