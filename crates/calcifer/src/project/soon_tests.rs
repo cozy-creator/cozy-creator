@@ -9,7 +9,14 @@ use super::{
 /// The tidying up after an answer that landed is done again at the next start, which asks nothing twice and lands nothing twice.
 #[test]
 fn a_power_loss_takes_only_the_tidying_up_after_an_answer() {
-    deep(async {
+    // Its run may still name the version whose file was on its way, or none.
+    for coming in [true, false] {
+        tidied_up_again(coming);
+    }
+}
+
+fn tidied_up_again(coming: bool) {
+    deep(async move {
         let chat = Chat::new(SMALL, 8_192).await;
         super::bind_calcifer(chat.root.path()).unwrap();
         chat.sends("chat", "HOLD Hello.", None, 1).await;
@@ -25,7 +32,7 @@ fn a_power_loss_takes_only_the_tidying_up_after_an_answer() {
                 folder.keep_snapshot(&ask.digest, &words)?;
                 folder.update_walk(|walk| {
                     walk.walk.asks.push(ask.clone());
-                    walk.walk.runs.insert(run, Some(Coming { name: "chat".into(), id: take.clone(), number: 1, take: false }));
+                    walk.walk.runs.insert(run, coming.then(|| Coming { name: "chat".into(), id: take.clone(), number: 1, take: false }));
                 })
             })
             .unwrap();
