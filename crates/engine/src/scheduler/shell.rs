@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use executor_api::{
     AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
     DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
-    InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release, Start,
+    InitNcclComm, Invoke, Level, Load, Map, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release, Start,
     Yield as WireYield,
 };
 use platform::ipc::LocalStream;
@@ -39,18 +39,39 @@ use crate::storage::SharedStoreWriter;
 use executor_api::{JobId, PhysicalGpuId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SchedulerReleaseOutcome { NotManaged, Confirmed, Unconfirmed }
+pub(crate) enum SchedulerReleaseOutcome {
+    NotManaged,
+    Confirmed,
+    /// It has left the GPU and stays in RAM, as a paused job goes on with it.
+    InRam,
+    Unconfirmed,
+}
+
+/// What a worker is asked to do with models that it isn't running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LetGo {
+    /// It forgets them.
+    All,
+    /// Only their GPU memory.
+    Gpu,
+}
 
 struct PendingUnloadConfirm {
     gpu: PhysicalGpuId, owner: WorkerLeaseOwner, constructions: Vec<String>, lease_ids: Vec<String>,
-    client: WorkerClient, waiter: Option<(mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)>,
+    let_go: LetGo, client: WorkerClient, waiter: Option<(mpsc::Receiver<io::Result<Frame>>, Option<Arc<platform::signal::Signal>>)>,
 }
 
-fn hello_confirms_unload(frame: &Frame, constructions: &[String], lease_ids: &[String]) -> bool {
+/// Whether the worker's report says that it still has what `let_go` takes from this model.
+fn still_there(frame: &Frame, construction: &str, let_go: LetGo) -> bool {
+    use executor_api::ResidencyTier::{Cold, Gpu};
+    frame.resident_models.as_deref().unwrap_or_default().iter().any(|m| {
+        m.construction == construction && if let_go == LetGo::Gpu { m.tier == Gpu } else { m.tier != Cold }
+    })
+}
+
+fn hello_confirms_unload(frame: &Frame, constructions: &[String], lease_ids: &[String], let_go: LetGo) -> bool {
     lease_ids.iter().all(|id| !frame.hello.active_leases.iter().any(|a| a == id))
-        && frame.resident_models.as_deref().is_none_or(|models| {
-            !models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && constructions.iter().any(|c| c == &m.construction))
-        })
+        && !constructions.iter().any(|c| still_there(frame, c, let_go))
 }
 
 /// Lock-free per-GPU occupancy snapshot exported by the reactor for status and quoting.
@@ -584,9 +605,9 @@ struct WorkerClient {
     /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; preserved
     /// across `Start` switches and pruned on `Release` or worker-reported cache eviction).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
+    /// Constructions with an in-flight or unconfirmed `Release` or `Map` to RAM; cleared once a FIFO `Hello`
     /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
-    unconfirmed_unloads: Arc<Mutex<BTreeSet<String>>>,
+    unconfirmed_unloads: Arc<Mutex<BTreeMap<String, LetGo>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -890,6 +911,8 @@ enum InboxMsg {
         pid: u32,
         constructions: Vec<String>,
         why: &'static str,
+        /// A model that a paused job goes on with only leaves the GPU.
+        keep_paused: bool,
         reply: mpsc::Sender<Option<Vec<PendingUnloadConfirm>>>,
     },
     EvictIdle {
@@ -902,10 +925,10 @@ enum InboxMsg {
     },
     HoldFiles { job_id: JobId, bytes: u64, reply: mpsc::Sender<bool> },
     ShortOfRam { reply: mpsc::Sender<ShortOfRam> },
-    /// Released constructions the worker's `Hello` no longer lists.
+    /// Released constructions the worker's `Hello` no longer lists, or no longer on the GPU.
     UnloadsAnswered {
         client: WorkerClient,
-        gone: BTreeSet<String>,
+        gone: BTreeMap<String, LetGo>,
     },
     FreeMemoryRead(Vec<(PhysicalGpuId, FreeMemory)>),
     RefreshIdleNvmlFree {
@@ -1283,7 +1306,7 @@ impl NodeScheduler {
             let ok = match item.client.wait_rpc_observed("hello", false, &rx, wake.as_deref(), liveness, &self.inbox) {
                 Ok(frame) if frame.ok => {
                     let _ = self.leases.reconcile_unloading_from_hello(&item.owner, &frame.hello.active_leases);
-                    hello_confirms_unload(&frame, &item.constructions, &item.lease_ids)
+                    hello_confirms_unload(&frame, &item.constructions, &item.lease_ids, item.let_go)
                 }
                 _ => false,
             };
@@ -1321,16 +1344,19 @@ impl NodeScheduler {
         rx.recv().map_or(0, |pending| self.confirm_unloads_with_liveness(pending, &liveness).len() as u32)
     }
 
-    pub(crate) fn release_constructions_outcome(&self, pid: u32, constructions: &[String], why: &'static str) -> SchedulerReleaseOutcome {
+    pub(crate) fn release_constructions_outcome(
+        &self, pid: u32, constructions: &[String], why: &'static str, keep_paused: bool,
+    ) -> SchedulerReleaseOutcome {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), why, reply }).is_err() {
+        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), why, keep_paused, reply }).is_err() {
             return SchedulerReleaseOutcome::Unconfirmed;
         }
         match rx.recv() {
             Ok(None) => SchedulerReleaseOutcome::NotManaged,
             Ok(Some(pending)) => {
+                let in_ram = pending.iter().any(|item| item.let_go == LetGo::Gpu);
                 if !pending.is_empty() && !self.confirm_unloads(pending).is_empty() {
-                    SchedulerReleaseOutcome::Confirmed
+                    if in_ram { SchedulerReleaseOutcome::InRam } else { SchedulerReleaseOutcome::Confirmed }
                 } else {
                     SchedulerReleaseOutcome::Unconfirmed
                 }
@@ -1341,7 +1367,7 @@ impl NodeScheduler {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
-        matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
+        matches!(self.release_constructions_outcome(pid, constructions, "test", false), SchedulerReleaseOutcome::Confirmed)
     }
 
     pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
@@ -1721,19 +1747,32 @@ impl Reactor {
         idle
     }
 
-    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str) -> Option<PendingUnloadConfirm> {
+    fn begin_worker_unload(
+        &self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool, why: &str, let_go: LetGo,
+    ) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
         if constructions.is_empty() { return None; }
         let seen = self.core.gpu_status_overlays().remove(gpu).unwrap_or_default();
         tracing::info!(%gpu, ?constructions, why, gpu_free_mib = seen.nvml_free_bytes >> 20, reclaimable_mib = seen.varena_reclaimable_bytes >> 20,
-            host_ram_mib = seen.host_ram_used_bytes >> 20, "a worker lets go of loaded models");
-        c.clear_loaded_constructions(constructions);
-        if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
+            host_ram_mib = seen.host_ram_used_bytes >> 20, stay_in_ram = let_go == LetGo::Gpu, "a worker lets go of loaded models");
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
-        let lease_ids = self.leases.begin_unload(&owner, constructions);
-        c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).extend(constructions.iter().cloned());
+        let lease_ids = match let_go {
+            LetGo::All => {
+                c.clear_loaded_constructions(constructions);
+                if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
+                self.leases.begin_unload(&owner, constructions)
+            }
+            // It stays loaded there, and keeps its hold on its files.
+            LetGo::Gpu => {
+                for construction in constructions {
+                    c.send_wire(&WireCommand::Map(Map { construction: construction.clone(), level: Level::Ram, ..Map::default() })).ok()?;
+                }
+                Vec::new()
+            }
+        };
+        c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).extend(constructions.iter().map(|name| (name.clone(), let_go)));
         let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, None, wait_confirm && c.birth.is_some()).ok()?;
-        Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
+        Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, let_go, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
     fn run(mut self, rx: mpsc::Receiver<InboxMsg>) {
@@ -1948,12 +1987,14 @@ impl Reactor {
                         }
                     }
                 }
-                InboxMsg::ReleaseConstructions { pid, constructions, why, reply } => {
+                InboxMsg::ReleaseConstructions { pid, constructions, why, keep_paused, reply } => {
+                    let stay = keep_paused && constructions.iter().all(|name| self.core.a_paused_job_needs(name));
+                    let let_go = if stay { LetGo::Gpu } else { LetGo::All };
                     let matched: Vec<_> = self.workers.iter().filter(|(_, w)| w.pid == Some(pid)).collect();
                     let out = (!matched.is_empty()).then(|| matched.into_iter().filter_map(|(gpu, w)| {
                         let wait_confirm = w.client.as_ref().is_some_and(|c| !c.has_blocking_rpc())
                             && !self.core.has_suspended_parent_on_gpu(gpu);
-                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why)
+                        self.begin_worker_unload(gpu, w, &constructions, wait_confirm, why, let_go)
                     }).collect());
                     let _ = reply.send(out);
                 }
@@ -2047,8 +2088,8 @@ impl Reactor {
                     let step = idle.into_iter().find_map(|(_, gpu)| {
                         let w = self.workers.get(&gpu)?;
                         let asked = w.client.as_ref()?.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains(model)).cloned().collect();
-                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM")
+                        let holds: Vec<String> = w.holds_ram.iter().filter(|&model| !asked.contains_key(model)).cloned().collect();
+                        self.begin_worker_unload(&gpu, w, &holds, true, "the computer is short of RAM", LetGo::All)
                     });
                     let _ = reply.send(step);
                 }
@@ -2075,16 +2116,16 @@ impl Reactor {
                         set.extend(c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         set.extend(self.leases.resident_constructions(&owner));
                         set.extend(self.leases.unloading_constructions(&owner));
-                        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+                        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).keys().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
-                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why, LetGo::All) {
                             pending.push(confirm);
                         }
                     }
                     let _ = reply.send(pending);
                 }
                 InboxMsg::UnloadsAnswered { client, gone } => {
-                    client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| !gone.contains(c));
+                    client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c, let_go| gone.get(c) != Some(let_go));
                 }
                 InboxMsg::FreeMemoryRead(readings) => {
                     self.readings.extend(readings);
@@ -2928,7 +2969,7 @@ impl Reactor {
                     setup_lock: Arc::new(Mutex::new(())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
-                    unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+                    unconfirmed_unloads: Arc::new(Mutex::new(BTreeMap::new())),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -4213,12 +4254,7 @@ fn handle_worker_frame(
         let _ = leases.reconcile_unloading_from_hello(&owner, &frame.hello.active_leases);
         let still_leased: BTreeSet<String> = leases.unloading_constructions(&owner).into_iter().collect();
         let mut gone = client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        gone.retain(|c| {
-            !still_leased.contains(c)
-                && !frame.resident_models.as_deref().is_some_and(|models| {
-                    models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && m.construction == *c)
-                })
-        });
+        gone.retain(|c, let_go| (*let_go == LetGo::Gpu || !still_leased.contains(c)) && !still_there(&frame, c, *let_go));
         // Queued behind the worker's report: a release counts as unanswered until that report is applied.
         if !gone.is_empty() {
             let _ = inbox.send(InboxMsg::UnloadsAnswered { client: client.clone(), gone });
@@ -7141,7 +7177,7 @@ mod tests {
             reused: Arc::new(AtomicBool::new(false)),
             loaded: Arc::new(Mutex::new(BTreeSet::new())),
             wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
-            unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
+            unconfirmed_unloads: Arc::new(Mutex::new(BTreeMap::new())),
             alive: Arc::new(AtomicBool::new(true)),
             stderr_from: Arc::clone(&stderr_from),
             progress_counter: Arc::new(AtomicU64::new(0)),

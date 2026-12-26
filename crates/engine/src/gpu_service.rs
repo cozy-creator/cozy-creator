@@ -725,6 +725,8 @@ struct ExecutorModels {
     hello_leases: Vec<String>,
     /// Each construction a call of its runs on, and how many.
     live: BTreeMap<String, usize>,
+    /// Those that left the GPU and stay in RAM for a paused run, until it has run again.
+    in_ram: BTreeSet<String>,
 }
 
 /// Executor `pid`'s entry in `Pool::models`, gone when its process exits.
@@ -2116,10 +2118,15 @@ impl Pool {
         &self, gpu: &PhysicalGpuId, inc: u64, pid: Option<u32>, ordinal: usize, construction: &str,
         overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
     ) -> bool {
-        overlays.get(gpu).is_some_and(|ov| ov.warm_models.iter().any(|m| m == construction))
-            || self.worker_leases.has_resident(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: inc }, construction)
+        if overlays.get(gpu).is_some_and(|ov| ov.warm_models.iter().any(|m| m == construction)) { return true; }
+        if self.waits_in_ram(pid, construction) { return false; }
+        self.worker_leases.has_resident(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: inc }, construction)
             || pid.is_some_and(|p| self.models.lock().unwrap().get(&p).is_some_and(|e| e.constructions.contains_key(construction)))
             || self.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new(construction, ordinal))
+    }
+
+    fn waits_in_ram(&self, pid: Option<u32>, construction: &str) -> bool {
+        pid.is_some_and(|p| self.models.lock().unwrap().get(&p).is_some_and(|e| e.in_ram.contains(construction)))
     }
 
     fn refresh_nvml_free_after_standalone_evict(&self, ordinal: usize) {
@@ -2159,14 +2166,15 @@ impl Pool {
                 names.extend(entry.constructions.keys().filter(|c| !entry.live.contains_key(*c)).cloned());
             }
         }
-        if let Some(ov) = self.scheduler.gpu_status_overlays().get(gpu) {
-            names.extend(ov.warm_models.iter().cloned());
-        }
         for (key, entry) in self.levels.lock().unwrap().iter() {
             if key.start == ordinal && pid.is_none_or(|p| entry.owner.pid == p)
             {
                 names.insert(key.construction.clone());
             }
+        }
+        names.retain(|c| !self.waits_in_ram(pid, c));
+        if let Some(ov) = self.scheduler.gpu_status_overlays().get(gpu) {
+            names.extend(ov.warm_models.iter().cloned());
         }
         names.retain(|c| !c.is_empty() && keep != Some(c.as_str()));
         names.into_iter().collect()
@@ -2204,7 +2212,7 @@ impl Pool {
         cands.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let (mut confirmed, mut reclaimed) = (Vec::new(), 0u64);
         for (_, name, est) in cands {
-            if !self.release_constructions(pid, std::slice::from_ref(&name), "its GPU memory is needed") {
+            if !self.take_from_gpu(pid, &name) {
                 tracing::warn!(gpu = %gpu, ordinal, pid, construction = %name, "idle permanent construction release unconfirmed; keeping accounting charged");
                 continue;
             }
@@ -3141,6 +3149,7 @@ impl Pool {
             if self.worker_leases.has_resident(&owner, construction) || weightless_ok {
                 if let Some(entry) = models.get_mut(&pid) {
                     entry.constructions.insert(construction.to_owned(), manifests.to_vec());
+                    entry.in_ram.remove(construction);
                 }
                 if let Some(&ord) = ordinals.get(idx) {
                     resident_ordinals.push((ord as usize, pid));
@@ -3185,11 +3194,27 @@ impl Pool {
     /// Returns `true` ONLY when release was confirmed (managed permanent workers must acknowledge
     /// via FIFO `Hello` barrier; unconfirmed/failed releases keep accounting & bytes charged).
     pub(crate) fn release_constructions(&self, pid: u32, which: &[String], why: &'static str) -> bool {
+        self.release_or_keep_in_ram(pid, which, why, false)
+    }
+
+    /// [`Self::release_constructions`] of a model whose GPU memory another one needs. If a paused run goes on with it, it stays
+    /// in RAM: loaded, with its session and its LoRAs.
+    fn take_from_gpu(&self, pid: u32, which: &String) -> bool {
+        self.release_or_keep_in_ram(pid, std::slice::from_ref(which), "its GPU memory is needed", true)
+    }
+
+    fn release_or_keep_in_ram(&self, pid: u32, which: &[String], why: &'static str, keep_paused: bool) -> bool {
         if self.models.lock().unwrap().get(&pid).is_some_and(|e| which.iter().any(|c| e.live.contains_key(c))) {
             return false;
         }
-        let standalone = match self.scheduler.release_constructions_outcome(pid, which, why) {
+        let standalone = match self.scheduler.release_constructions_outcome(pid, which, why, keep_paused) {
             SchedulerReleaseOutcome::Confirmed => false,
+            SchedulerReleaseOutcome::InRam => {
+                if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) { entry.in_ram.extend(which.iter().cloned()); }
+                self.levels.lock().unwrap().retain(|k, e| !(e.owner.pid == pid && which.iter().any(|c| c == &k.construction)));
+                self.remove_resident_vram_for_pid(pid, which);
+                return true;
+            }
             SchedulerReleaseOutcome::Unconfirmed => return false,
             SchedulerReleaseOutcome::NotManaged => true,
         };
@@ -3200,7 +3225,7 @@ impl Pool {
                 Some(entry) if which.iter().any(|c| entry.live.contains_key(c)) => return false,
                 Some(entry) => {
                     let sent = !standalone || entry.line.as_ref().is_some_and(|l| l.send(&Command::Release(executor_api::Release { constructions: which.to_vec() })));
-                    if sent { for c in which { entry.constructions.remove(c); } }
+                    if sent { for c in which { entry.constructions.remove(c); entry.in_ram.remove(c); } }
                     sent
                 }
             }
@@ -6968,6 +6993,7 @@ impl Pool {
                     if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
                         for c in &to_remove {
                             entry.constructions.remove(c.as_str());
+                            entry.in_ram.remove(c.as_str());
                         }
                     }
                 }

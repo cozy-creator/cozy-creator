@@ -301,6 +301,10 @@ impl Core {
     pub(super) fn paused_without_gpus(&self, job_id: JobId) -> bool {
         self.paused.contains_key(&job_id) && self.waiting_comm_key(job_id).is_none()
     }
+    /// A paused job goes on with this model.
+    pub(super) fn a_paused_job_needs(&self, model: &str) -> bool {
+        self.paused.values().any(|job| job.spec.model_key == model)
+    }
     pub fn is_job_yielding(&self, job_id: JobId) -> bool {
         self.running.get(&job_id).is_some_and(|run| {
             run.gang_gpus.iter().any(|g| {
