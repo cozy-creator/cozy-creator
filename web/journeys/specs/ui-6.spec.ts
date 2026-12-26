@@ -154,7 +154,31 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(turns(page).first()).toContainText("My name is Wren")
     await shots.snap(page, "after_reload")
 
-    // 9. Thinking, turned on in Settings, shows as it's thought and folds away once it answers.
+    // 9. What's written while it answers waits in line, through a reload too, and is asked in turn (cl-1743).
+    const before = await turns(page).count()
+    await composer(page).click()
+    await page.keyboard.type("Count from 1 to 400, one number on each line, nothing else.")
+    await page.keyboard.press("Enter")
+    await expect(turns(page)).toHaveCount(before + 1)
+    await expect(turns(page).last().locator(".chat-answer .md")).toBeVisible({ timeout: 240_000 })
+    const line = chat(page).locator(".chat-line li")
+    for (const words of ["My neighbour's goat is called Basil. Answer only: noted.", "What is my neighbour's goat called? One word."]) {
+      await page.keyboard.type(words)
+      await expect(chat(page).getByRole("button", { name: "Stop" })).toBeVisible()
+      await page.keyboard.press("Enter")
+      await expect(composer(page)).toHaveText("")
+    }
+    await expect(line).toHaveCount(2)
+    await shots.snap(page, "in_line")
+    await page.reload()
+    await expect(line).toHaveCount(2, { timeout: 30_000 })
+    await expect(turns(page)).toHaveCount(before + 3, { timeout: 240_000 })
+    await expect(turns(page).last()).not.toHaveAttribute("data-writing", /.*/, { timeout: 240_000 })
+    await expect(turns(page).last().locator(".chat-answer .md")).toContainText(/Basil/i)
+    await expect(line).toHaveCount(0)
+    await shots.snap(page, "line_answered")
+
+    // 10. Thinking, turned on in Settings, shows as it's thought and folds away once it answers.
     await chat(page).getByRole("button", { name: "Settings" }).click()
     await expect(chat(page).locator(".chat-settings")).not.toContainText("Prompt")
     await chat(page).locator(".chat-settings").getByLabel("Thinking").check({ force: true })
@@ -169,12 +193,12 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(turns(page).last().locator(".chat-answer table")).toContainText("13")
     await shots.snap(page, "thought")
 
-    // 10. At rest on the canvas, its box shows the answer.
+    // 11. At rest on the canvas, its box shows the answer.
     await page.getByRole("button", { name: "Back to canvas" }).click()
     await waitForCanvasReady(page)
     await shots.snap(page, "on_the_canvas")
 
-    // 11. A box with functions shows each call and what it returned, and answers from it. Looking at them changes no draft.
+    // 12. A box with functions shows each call and what it returned, and answers from it. Looking at them changes no draft.
     runCozy(["apply", "-f", "-"], proj.projectDir, AGENT)
     await expect.poll(() => readInspection(page, (insp) => insp.pointFor("agent", "body"))).toBeTruthy()
     await page.keyboard.press("f")
@@ -215,7 +239,7 @@ test("@gpu UI-6: a chat box talked to on the canvas: streamed, stopped, asked ag
     await expect(composer(page)).toHaveText("half a thought")
     await shots.snap(page, "calls_after_reload")
 
-    // 12. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
+    // 13. Another app on this computer needs only the project's address, whatever it sends as a key (cl-1485).
     await page.getByRole("button", { name: "Menu" }).click()
     await page.getByRole("menuitem", { name: "Project settings" }).click()
     const address = (await page.locator(".sect", { hasText: "Use in other apps" }).locator("code").innerText()).trim()
