@@ -173,7 +173,7 @@ export function EnhancedPromptDrawer({
   const outdated = !rewrite && Boolean(activeRaw?.prompt)
   const reqKey =
     store.projectId && tool
-      ? `${store.projectId}|${name}|${tool}|${models}|${editFrame}|${basis ?? ""}|${enhancerMode}|${prompt.trim()}`
+      ? `${store.projectId}|${name}|${tool}|${models}|${editFrame}|${enhancerMode}|${prompt.trim()}`
       : ""
 
   const [open, setOpen] = useState(false)
@@ -254,7 +254,7 @@ export function EnhancedPromptDrawer({
       void triggerEnhance({ speculative: true, force: false })
     }, IDLE_ENHANCE_MS)
     return () => window.clearTimeout(timer)
-  }, [prompt, enhancerMode, waits, models, editFrame, basis, store.projectId, tool, serverTool, triggerEnhance])
+  }, [prompt, enhancerMode, waits, models, editFrame, store.projectId, tool, serverTool, triggerEnhance])
 
   // Speculative pre-enhance immediately once a switched tool has committed on Calcifer (`cl-1740`).
   useEffect(() => {
