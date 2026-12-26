@@ -23,7 +23,7 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, aspect_ratio_mismatches,
-    extend_prompt, is_blank_edit_prompt, is_pure_outpaint,
+    is_blank_edit_prompt, is_pure_outpaint, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::SourceImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
@@ -1385,28 +1385,15 @@ fn build_qwen2_layout(
         Some(orig) => renumber_promoted_angle_ref_labels(&prompt_text, orig, prompt_ref_count),
         None => prompt_text,
     };
-    let effective_prompt = if upscale_source_prepended {
+    let mut effective_prompt = if upscale_source_prepended {
         let extra = references.len() - 1;
         upscale_request(&shift_angle_ref_labels(&renumbered, extra), extra > 0)
     } else {
         renumbered
     };
 
-    let interior_preserve =
-        !f.upscale && is_pure_outpaint(f.edit_frame, &effective_prompt, references.len());
-    if interior_preserve {
-        // Carry the resolved Workflow (1) pure-outpaint decision into `layout.edit_frame` so
-        // filling a blank prompt below never flips `is_pure_outpaint` back to `false` at run time.
-        f.edit_frame = f.edit_frame.map(|ef| ef.with_preserve_interior(true));
-    }
-    // When the user leaves the prompt blank (empty or bare `<image1>` tag from Canvas) on a
-    // Workflow (1) pure outpaint, `OutpaintFill::White` needs an explicit continuation prompt so
-    // Qwen-Image 2.1 extends the scene instead of keeping the padded border margins blank.
-    let effective_prompt = if interior_preserve && is_blank_edit_prompt(&effective_prompt) {
-        extend_prompt("<image1>")
-    } else {
-        effective_prompt
-    };
+    let interior_preserve = !f.upscale
+        && settle_pure_outpaint(&mut f.edit_frame, &mut effective_prompt, references.len(), "<image1>");
     let planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",

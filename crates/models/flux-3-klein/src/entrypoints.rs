@@ -23,7 +23,7 @@ use strassen_components::vae::autoencoder_kl_net::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
-    extend_prompt, is_pure_outpaint, outpaint_paste_allowed, patch_places,
+    is_pure_outpaint, outpaint_paste_allowed, patch_places, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
@@ -1420,11 +1420,8 @@ async fn run_klein_entrypoint<'r>(
     } else {
         // 1. Prompt encoding (native on-device `qwen_lm::qwen3_vl` or host TE bridge).
         let _ = enter_text_encode_stage(req, TE_SLOT);
-        let interior_preserve = !layout.upscale
-            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
-        let extend = (interior_preserve && is_blank_edit_prompt(&layout.effective_prompt)).then(|| extend_prompt("image 1"));
-        let prompt = extend.as_ref().unwrap_or(&layout.effective_prompt);
-        let (pos_embeds, pos_seq) = encode_klein_prompt(req, prompt, cfg.joint_attention_dim).await?;
+        let (pos_embeds, pos_seq) =
+            encode_klein_prompt(req, &layout.effective_prompt, cfg.joint_attention_dim).await?;
         req.tap("text.hidden", &pos_embeds)?;
 
         let neg_pair = if !cfg.flow_map && layout.guidance_scale > 1.0 {
@@ -1436,6 +1433,8 @@ async fn run_klein_entrypoint<'r>(
         };
 
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
+        let interior_preserve = !layout.upscale
+            && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
@@ -1918,14 +1917,14 @@ fn build_klein_layout(
         .unwrap_or(if spec.common.upscale { FLUX3_UPSCALE_DEFAULT_DENOISE } else { 1.0 });
     let has_placed_refs = boxes_vec.iter().any(Option::is_some);
     let has_edit_target = !spec.common.upscale && has_edit && !ref_media.is_empty();
-    let effective_prompt = resolve_flux3_effective_prompt(
+    let mut effective_prompt = resolve_flux3_effective_prompt(
         &spec.common.prompt.text, &boxes_vec, !ref_media.is_empty(), &spec.regions,
     );
     let is_single_upscale_canvas = spec.common.upscale && ref_media.is_empty() && spec.common.init_image.is_some();
     let total_cond_refs = ref_media.len() + usize::from(is_single_upscale_canvas);
 
     let interior_preserve = !spec.common.upscale
-        && is_pure_outpaint(spec.common.edit_frame, &effective_prompt, total_cond_refs);
+        && settle_pure_outpaint(&mut spec.common.edit_frame, &mut effective_prompt, total_cond_refs, "image 1");
     let mut planned = plan_image_dit_geometry(
         ImageDitGeometryPolicy {
             model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",

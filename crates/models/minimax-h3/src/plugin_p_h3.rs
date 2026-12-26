@@ -17,8 +17,8 @@ use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen::{Error, QuantLane};
 use strassen_media::edit_frame::{
-    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, extend_prompt, is_blank_edit_prompt,
-    is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect,
+    EditFrame, OutpaintBlendMode, OutpaintFill, OutpaintStrategy, is_blank_edit_prompt,
+    is_pure_outpaint, outpaint_paste_allowed, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::entrypoint_pkg::{
@@ -507,10 +507,8 @@ async fn run_ph3_entrypoint<'r>(
             let resized = cover_crop_if_needed(rgb, w, h, vw, vh)?;
             media_items.push(Media::Image(req.stage_host_image(HostImage::from_rgb8(vw, vh, resized)?)?));
         }
-        let extend = (interior_preserve && is_blank_edit_prompt(&norm.prompt)).then(|| extend_prompt("<Picture 1>"));
-        let formatted_prompt = format_ph3_preformatted_prompt(
-            extend.as_ref().unwrap_or(&norm.prompt), media_items.len(), norm.has_edit_target || norm.upscale,
-        );
+        let formatted_prompt =
+            format_ph3_preformatted_prompt(&norm.prompt, media_items.len(), norm.has_edit_target || norm.upscale);
         let (hidden, seq_len, text_tags) = encode_qwen3_vl_prompt(
             req, &formatted_prompt, &media_items, p_h3_image_taps(), meta.connector.config.input_dim(), "p_h3_image::encode_text",
         )
@@ -755,13 +753,13 @@ fn finalize_ph3_hints(
 ) -> ModelResult<EntrypointPrepareHints> {
     let (planned_steps, is_upscale) = (req.planned_steps(), req.upscale);
     let refs = std::mem::take(&mut req.references);
-    let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
     let edit_preserve = !is_upscale
-        && (is_pure_outpaint(req.edit_frame, &req.prompt, refs.len())
+        && (settle_pure_outpaint(&mut req.edit_frame, &mut req.prompt, refs.len(), "<Picture 1>")
             || (refs.is_empty()
                 && req.edit_frame.is_some_and(|ef| {
                     ef.has_outpaint() && (ef.preserve_interior || is_blank_edit_prompt(&req.prompt))
                 })));
+    let encoded_prompt = ph3_encoded_prompt(&req.prompt, (req.has_edit_target || is_upscale) && !refs.is_empty());
     let mut hints = build_h3_image_prepare_hints(
         ctx, encoded_prompt, req.width, req.height, planned_steps, req.seed, req.megapixels,
         req.aspect_ratio.clone(), is_upscale.then_some(req.denoise), edit_preserve, "ph3_ref",

@@ -271,6 +271,19 @@ pub fn outpaint_paste_allowed(
     sx.max(sy) <= crate::KEEP_MAX_UPSCALE
 }
 
+/// Whether a request only extends its picture ([`is_pure_outpaint`]), settled while it is prepared: `frame` then says so itself, and where the
+/// person wrote nothing, `prompt` says what to do. With no words at all a model may frame the picture instead (cr-629).
+pub fn settle_pure_outpaint(frame: &mut Option<EditFrame>, prompt: &mut String, reference_count: usize, picture: &str) -> bool {
+    let pure = is_pure_outpaint(*frame, prompt, reference_count);
+    if pure {
+        *frame = frame.map(|f| f.with_preserve_interior(true));
+        if is_blank_edit_prompt(prompt) {
+            *prompt = format!("Extend {picture} naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged.");
+        }
+    }
+    pure
+}
+
 /// Returns `true` when `prompt` carries no edit instruction (empty, whitespace-only, or
 /// only bare media/subject reference tags such as `<Picture 1>`, `<image1>`, `image 1`)
 /// (`cr-584`).
@@ -696,14 +709,6 @@ pub fn overlap_patches((x, y, w, h): (u32, u32, u32, u32), patch_px: u32) -> Opt
     let (col, row) = (x.div_ceil(p), y.div_ceil(p));
     let (cols, rows) = (((x + w) / p).checked_sub(col)?, ((y + h) / p).checked_sub(row)?);
     (cols > 0 && rows > 0).then_some((col, row, cols, rows))
-}
-
-/// What the model is told when `picture` is to be extended and the person wrote nothing. With no words at all it may frame the picture
-/// instead.
-pub fn extend_prompt(picture: &str) -> String {
-    format!(
-        "Extend {picture} naturally to expand the scene seamlessly to the edges of the frame, continuing the existing environment, lighting, textures, and background while keeping the original subject and composition unchanged."
-    )
 }
 
 /// The row and column of each patch of [`overlap_patches`], in reading order.
