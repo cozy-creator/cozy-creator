@@ -32,9 +32,10 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, ModelError, ResolvedImageRef, Result as ModelResult, StepCheckpointReader,
     StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
-    checked_grid_area, detect_component_quant_lane, estimate_reference_tokens,
-    expect_flow_outpaint_host, prefetch_checkpoint_needs, reference_conditioned_seed,
-    stage_image_references, validate_ref_grids_tokens,
+    apply_in_place_edit_snapback_rgb8, checked_grid_area, detect_component_quant_lane,
+    estimate_reference_tokens, expect_flow_outpaint_host, load_full_res_edit_snapback_source,
+    prefetch_checkpoint_needs, reference_conditioned_seed, stage_image_references,
+    validate_ref_grids_tokens,
 };
 use tensorfs::store::Checkpoint;
 
@@ -1742,6 +1743,9 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     pub(crate) decode_op_name: &'a str,
     pub(crate) output_tap_name: &'a str,
     pub(crate) output_format: ImageFormat,
+    /// Optional `(primary_ref_artifact_id, edit_frame, model_label)` for automatic drift-less
+    /// localized edit snapback (`cr-667`) on in-place `<edit:name>` runs (non-upscale, non-outpaint).
+    pub(crate) in_place_snapback: Option<(&'a str, Option<EditFrame>, &'a str)>,
 }
 
 pub(crate) async fn decode_and_finish_h3_image(
@@ -1782,6 +1786,15 @@ pub(crate) async fn decode_and_finish_h3_image(
         )
         .map_err(|e| invalid_op("preserve_unchanged_rgb8_masked", e))?
         .0
+    } else if let Some((ref_artifact_id, edit_frame, model_label)) = spec.in_place_snapback {
+        let src = load_full_res_edit_snapback_source(
+            req,
+            ref_artifact_id,
+            edit_frame,
+            "h3_image::edit_snapback",
+        )
+        .await?;
+        apply_in_place_edit_snapback_rgb8(&src, chunk.data, out_w, out_h, model_label)?
     } else {
         chunk.data
     };
