@@ -344,3 +344,4 @@ with sync_playwright() as pw:
     for f in (*((opened_after, how_long, names_often) if os.environ.get("ONLY") else ()), on_canvas, renamed_later, escaped, renamed_going, renamed_meanwhile, onto_card, onto_open, cropped, onto_open_prompt, while_going, words_first, render_refused, other_name, canceled, in_text, renamed_after, two_of_a_name, asked_chat, chat_works, asks_first, unnamed, reloaded_mention, left_draft, undone, refused, reloaded, pasted, remembered, on_timeline, restarted, early, onto_prompt, locked, first_file):
         if not os.environ.get("ONLY") or f.__name__ in os.environ["ONLY"].split("+"): part(f)
     bad = [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]; print("5xx", bad); print("4xx", [(r["m"], r["u"][:110], r["status"]) for r in g.reqs if 400 <= r.get("status", 0) < 500]); print("console", g.bad); print("FAILS", kind, len(FAILS), FAILS, flush=True); g.close()
+sys.exit(bool(FAILS))

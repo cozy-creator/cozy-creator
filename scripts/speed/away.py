@@ -56,7 +56,7 @@ with sync_playwright() as pw:
         b = g.p.locator(".focus-viewport").get_by_role("button", name=name).first
         try: b.click(timeout=ms); return True
         except Exception as e: print("couldn't press", name, str(e)[:200].replace("\n", " ")); return False
-    def went(n, path): return [w for w in writes(n) if w[0].endswith(path) and isinstance(w[2], int)]
+    def went(n, path): return [w for w in writes(n) if ("/" + w[0]).endswith("/" + path.strip("/")) and isinstance(w[2], int)]
     def back(n, what):
         up(); check(f"{what}: once Calcifer is back, the cancel reaches it", soon(lambda: any(w[2] == 200 for w in went(n, "cancel")), 90000), writes(n)); g.wait(9000)
     start(); r = record(); say("what Calcifer made of the answers", r); check("each chat asks to render", soon(lambda: sorted(record()["works"]) == sorted(chats), 5000), r); g.shot(f"{tag}-0-canvas")
@@ -81,3 +81,4 @@ with sync_playwright() as pw:
     if not os.environ.get("RENT"):
         chat = chats[4]; dbl(chat); n = len(g.reqs); down(); g.wait(2000); press(re.compile("^Render")); g.wait(2000); up(); check("not taken back: it goes once Calcifer is back", soon(lambda: went(n, "/work"), 90000), writes(n)); g.wait(6000); r = record(); check("not taken back: it's rendered, once", len(went(n, "/work")) == 1 and r["asks"] == [lamps[chat]] or r["runs"] == 1, r, writes(n)); g.shot(f"{tag}-{chat}-goes"); esc()
     print("5xx", [(r["u"][:90], r["status"]) for r in g.reqs if r.get("status", 0) >= 500]); print("4xx", [(r["m"], r["u"][:90], r["status"]) for r in g.reqs if 400 <= r.get("status", 0) < 500][:12]); print("console", g.bad[:12]); print("FAILS", tag, len(FAILS), FAILS, flush=True); g.close()
+sys.exit(bool(FAILS))

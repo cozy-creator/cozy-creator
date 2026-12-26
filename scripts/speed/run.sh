@@ -29,4 +29,5 @@ nproc; free -g | sed -n 2p; google-chrome --version
 for part in "$@"; do set=()
   if [[ $part == disk=* ]]; then sync; sudo dmsetup suspend slow; delay "${part#disk=}" | sudo dmsetup reload slow; sudo dmsetup resume slow; echo "one small write and sync:"; for _ in 1 2 3; do dd if=/dev/zero of="$W/t" bs=4k count=1 conv=fsync 2>&1 | tail -1; done; continue; fi
   if [[ $part == page=* ]]; then ln -sfn "$RUNNER_TEMP/src-${part#page=}/web/app/dist" "$RUNNER_TEMP/page"; export PAGE=${part#page=}; echo "PAGE $PAGE"; continue; fi
-  case $part in *,*) IFS=, read -ra set <<< "${part%,*}" ;; esac; echo "PART $part"; env "${set[@]}" "$W/venv/bin/python" "$here/${part##*,}.py" || echo "PART $part ended $?"; done
+  case $part in *,*) IFS=, read -ra set <<< "${part%,*}" ;; esac; echo "PART $part"; env "${set[@]}" "$W/venv/bin/python" "$here/${part##*,}.py" || { echo "PART $part ended $?"; bad=1; }; done
+exit "${bad:-0}"
