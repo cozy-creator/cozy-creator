@@ -201,13 +201,13 @@ pub fn validate_enhanced_output(
     Ok(cleaned.to_owned())
 }
 
-/// Whether `text` is Qwen4's notes on the way to a prompt: a line begins with a bold label (`1. **Analyze the Request:**`, `**Refining:**`),
-/// which no guide asks for.
+/// Whether `text` is Qwen4's notes on the way to a prompt: a line begins with a bold label or title (`1. **Analyze the Request:**`,
+/// `**FLUX.3 Klein Prompt** — Text-to-Image`), which no guide asks for.
 pub fn holds_notes(text: &str) -> bool {
     let list = |c: char| c.is_whitespace() || c.is_ascii_digit() || "-*•.)".contains(c);
     text.lines().any(|line| {
         let Some((label, after)) = line.split_once("**").filter(|(before, _)| before.chars().all(list)).and_then(|(_, rest)| rest.split_once("**")) else { return false };
-        label.trim_end().ends_with(':') || after.trim_start().starts_with(':')
+        label.trim_end().ends_with([':', '：']) || after.trim_start().starts_with([':', '：', '—', '–', '|', '·'])
     })
 }
 
@@ -453,11 +453,13 @@ mod tests {
 
     #[test]
     fn notes_on_the_way_to_a_prompt_are_no_prompt() {
-        // Two answers of the RC on 2026-12-26, cut short, and what it put under a third.
+        // Answers of the RC on 2026-12-26, cut short: two with notes, what it put under a third and over a fourth. The last is made up.
         for notes in [
             "1.  **Analyze the Request:**\n    *   **User Prompt:** \"A red moth\"\n\nA square album cover of a red moth.",
             "- User wants a large wall print.\n\n**Drafting the prompt:**\n\nA map.\n\n**Refining:** This is good.",
             "A cat naps on a sill.\n\n**Negative prompt:** blurry",
+            "**FLUX.3 Klein Prompt** — Text-to-Image · 1:1\n\nA cat naps on a sill.",
+            "**分析请求**：一只红色的飞蛾\n\n黑色天鹅绒上的红色飞蛾。",
         ] {
             assert!(holds_notes(notes), "{notes}");
         }
