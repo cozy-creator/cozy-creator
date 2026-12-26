@@ -597,10 +597,11 @@ pub fn mount_h3_vae_on_store(
     let is_encoder_slot = slot.contains("encoder");
     let is_decoder_slot = slot.contains("decoder");
     let has_encoded = !is_encoder_slot
-        && comp
-            .tensors
-            .iter()
-            .any(|t| matches!(t.body, tensorfs::format::Body::Encoded { .. }));
+        && comp.tensors.iter().any(|t| {
+            !(is_decoder_slot
+                && (t.key.starts_with("encoder.") || t.key.starts_with("quant_conv.")))
+                && matches!(t.body, tensorfs::format::Body::Encoded { .. })
+        });
     let native = if has_encoded {
         strassen::DType::Bf16
     } else {
