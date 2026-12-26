@@ -1,9 +1,11 @@
 //! cr-571: the power goes at any moment of a run that a real Calcifer sends to its own engine. Such a run writes three databases: the
-//! project's, the project's records of what the engine does, and the engine's journal. Each comes back as its first saves, with all it had
-//! flushed and maybe later ones, whatever the others kept. A new Calcifer starts from every state that can leave, and is asked for the
-//! same run again, as a client that got no answer asks.
+//! project's, the project's records of what the engine does, and the engine's journal. A power loss leaves each at one of its saves since
+//! its last flush. Here each goes through all of these, with both others at their first or last. A new Calcifer starts from every such
+//! state, and is asked for the same run again, as a client that got no answer asks.
 //!
 //! What one flush makes sure only grows as it ends, so what is there as each ends covers every moment between two of them.
+//!
+//! All else is taken as it stood at that flush, files too: this doesn't show that a file's bytes are on the disk before the row that names it.
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -97,7 +99,10 @@ fn flushed(log: &Path, sure: u64) {
         if salts(&beside(&copy.join(DATABASES[n]), "-wal")) == *of { *sure } else { 0 }
     }));
     if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
-        watched.sure[n] = (salts(log), sure);
+        let of = salts(log);
+        // How much of the engine's journal is sure is only known as the length of its log's file, which stays if the log begins anew.
+        assert!(n != 2 || watched.asked == 0 || watched.sure[n].0 == of, "the journal's log began anew");
+        watched.sure[n] = (of, sure);
         watched.flushes[n] += 1;
     }
 }
