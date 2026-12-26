@@ -469,6 +469,7 @@ impl Doing {
                     }
                     let made: Vec<&str> = takes.keys().map(String::as_str).collect();
                     lines.extend(said.iter().cloned());
+                    lines.push(tried("placeholder", "").to_owned());
                     (kept.came)(Came::Did(Did { output: lines.join("\n"), said: format!("Rendered {}", history::listing(&made)), ..Did::default() }))
                 });
             }
