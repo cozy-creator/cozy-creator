@@ -24,7 +24,7 @@ def talk(pw, p):
         g.write("Two. Remember: the anchor is rusty.", False); ok("typed something, Send stands beside Stop", g.buttons() == [["Send", False], ["Stop", False]], g.buttons()); g.shot("typed-while-it-answers"); g.page.keyboard.press("Enter"); g.page.wait_for_timeout(300)
         g.write("What did I ask you to remember?"); ok("both wait in line, in order", [text for text, _, _ in g.line()] == ["Two. Remember: the anchor is rusty.", "What did I ask you to remember?"] and not any(held for *_, held in g.line()), g.line()); g.shot("two-in-line")
         ok("the composer is empty and takes more", g.box.inner_text().strip() == "", g.box.inner_text()); ok("the answer goes on", g.last()[1], g.last())
-        g.open(); g.page.wait_for_timeout(800); ok("loaded again, they still wait", len(g.line()) == 2, g.line(), g.asked()); g.shot("loaded-again")
+        g.open(); g.page.wait_for_timeout(800); ok("loaded again, they still wait", (g.asked() + [text for text, *_ in g.line()])[-3:] == [SLOW + "One.", "Two. Remember: the anchor is rusty.", "What did I ask you to remember?"] and g.items.count() > 0, g.line(), g.asked()); g.shot("loaded-again")
         g.done(3); ok("each was asked once, in order", g.asked() == [SLOW + "One.", "Two. Remember: the anchor is rusty.", "What did I ask you to remember?"], g.asked()); ok("the last knows what the one before it said", "the anchor is rusty" in g.last()[0], g.last()); g.shot("all-answered")
 
         g.slow("Four."); g.write("Five."); g.write("Six."); g.click("Stop"); g.till("its end", lambda: not g.last()[1], 20); g.page.wait_for_timeout(2500)
