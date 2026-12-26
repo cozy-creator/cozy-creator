@@ -62,12 +62,15 @@ it("says nothing of a machine before the run is read, canceling it too", async (
 })
 
 it("names its prompt's rewriter while that comes to a machine, with its size and no progress (cl-1754)", async () => {
-  const { rewriterOf } = await vite.ssrLoadModule("/src/panels/machines/activity.ts")
+  const { createRunContextCache } = await vite.ssrLoadModule("/src/canvas/board/RunContextCache.ts")
   const { store, read } = page(() => new Promise(() => {}))
   await read()
   let asked = 0
   const said = (machines) => {
-    const hero = store.get("hero"), { state, count, leads } = faceOf({ view: { ...hero, ui: { ...hero.ui, queued: true, rewriting: true } }, rewriter: rewriterOf(machines, "p"), canceling: false, boxOf: () => undefined, slot: `rewriter ${asked++}` }, 0)
+    const queries = { getQueryData: () => ({ machines }), getQueryCache: () => ({ subscribe: () => () => {}, findAll: () => [] }) }
+    const hero = store.get("hero"), view = { ...hero, ui: { ...hero.ui, queued: true, rewriting: true } }
+    const { rewriter } = createRunContextCache({ client: {}, queries, projectId: () => "p", tools: () => new Map(), invalidate() {} }).contextOf(view) ?? {}
+    const { state, count, leads } = faceOf({ view, rewriter, canceling: false, boxOf: () => undefined, slot: `rewriter ${asked++}` }, 0)
     return [[state, count].filter(Boolean).join(" "), leads]
   }
   const coming = (project_id, target, ...waiting_on) => [{ name: "pod", status: {

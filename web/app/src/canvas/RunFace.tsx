@@ -303,7 +303,7 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
         <b>
           {face.leads ? (
             <Link className="face-words face-leads" to={to(leadsTo(face.leads))} title={`See its ${face.phase === "install" ? "install" : "download"} on its machine`} onClick={(event) => event.stopPropagation()}>
-              {face.state}
+              {face.count ? `${face.state} ` : face.state}
             </Link>
           ) : (
             <span className="face-words">{face.count ? `${face.state} ` : face.state}</span>
