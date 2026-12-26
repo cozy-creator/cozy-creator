@@ -2,6 +2,22 @@
 import re
 from fit_lib import *
 
+# What the page is told on its stream, as it arrives, and what a summary's line says, by the page's own clock.
+SPY = """() => { window.told = []; window.drawn = []
+  const note = (event) => {
+    if (event.type === 'run.updated') window.told.push([performance.now(), 'run', event.run.number, event.run.status, (event.run.text ?? []).map((one) => one.text ?? '').join('').length, event.run.target ?? ''])
+    if (event.type === 'project.changed') for (const row of event.rows ?? []) if (row.name === 'chat') window.told.push([performance.now(), 'row', event.seq ?? null, event.cursor?.sequence ?? null, JSON.stringify(row.sums ?? []), JSON.stringify((row.takes ?? []).map((take) => [take.run, take.summing]))])
+    if (event.type === 'project.changed' && !event.rows) window.told.push([performance.now(), 'no rows', event.whole, JSON.stringify(event.assets ?? null)])
+  }
+  const real = window.fetch
+  window.fetch = async (...of) => { const answer = await real(...of); const url = String(of[0]?.url ?? of[0])
+    if (/\\/v1\\/events(\\?|$)/.test(url) && answer.body) { const copy = answer.clone(); (async () => { const reader = copy.body.pipeThrough(new TextDecoderStream()).getReader(); let held = ''
+      for (;;) { const { done, value } = await reader.read(); if (done) break; held += value; const lines = held.split('\\n'); held = lines.pop(); for (const line of lines) if (line.startsWith('data:')) try { note(JSON.parse(line.slice(5))) } catch {} } })().catch(() => {}) }
+    if (/\\/runs\\/\\d+(\\?|$)/.test(url)) window.told.push([performance.now(), 'read', url.replace(/.*\\/runs\\//, '')])
+    return answer }
+  const look = () => { const said = [...document.querySelectorAll('.chat-note[data-summing]')].at(-1)?.childNodes; const words = said ? [...said].filter((node) => node.nodeType === 3).map((node) => node.data).join('') : ''; if (window.drawn.at(-1)?.[1] !== words) window.drawn.push([performance.now(), words]) }
+  new MutationObserver(look).observe(document, { subtree: true, childList: true, characterData: true }) }"""
+
 class Page:
     """The chat box, open in Focus in a real browser."""
     def __init__(s, pw, p, profile=None):
@@ -12,7 +28,7 @@ class Page:
         note = lambda kind, what: s.bad.append((kind, what[:400]))
         page.on("console", lambda m: m.type == "error" and note("console", f"{m.text} {(m.location or {}).get('url', '')}"))
         page.on("pageerror", lambda e: note("page", str(e))); page.on("response", lambda r: r.status >= 500 and note("5xx", f"{r.status} {r.request.method} {r.url}"))
-        s.open()
+        page.add_init_script(f"({SPY})()"); s.open()
     def open(s):
         page = s.page; page.goto(s.p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000)
         page.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=30000); page.evaluate("() => document.querySelector('.canvas-root').canvasInspection.idle()")
@@ -49,6 +65,7 @@ class Page:
         while time.time() - t < wait:
             if ok(): return True
             s.page.wait_for_timeout(50)
+        for kind in ("drawn", "told"): say("   ", kind, s.page.evaluate("(kind) => { const now = performance.now(); return window[kind].filter((one) => now - one[0] < 45000).slice(-160).map((one) => [Math.round(one[0] - now), ...one.slice(1)]) }", kind))
         s.shot("missing"); return check(f"{s.p.dir.name}: {what}", False, (s.says(), s.last()))
     def last(s):
         return s.page.evaluate("() => { const turn = [...document.querySelectorAll('section.focus-viewport .chat-turn')].at(-1); return turn ? [turn.querySelector('.chat-answer > .md, .chat-answer .chat-text')?.innerText.trim() ?? [...turn.querySelectorAll('.chat-answer .md')].at(-1)?.innerText.trim() ?? '', turn.hasAttribute('data-writing'), [...turn.querySelectorAll('.chat-note, .chat-failed')].map((e) => e.innerText).join(' | ')] : ['', false, ''] }")

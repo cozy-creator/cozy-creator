@@ -1,25 +1,11 @@
 """How often the line of a summary under way shows how far it is, and if it doesn't, why: what the page was told on its stream (taken as it arrives, before the page has it) beside what it drew, each with the page's own clock."""
 import statistics
 from fit_page import *
-SPY = """() => { window.told = []; window.drawn = []
-  const note = (event) => {
-    if (event.type === 'run.updated') window.told.push([performance.now(), 'run', event.run.number, event.run.status, (event.run.text ?? []).map((one) => one.text ?? '').join('').length, event.run.target ?? ''])
-    if (event.type === 'project.changed') for (const row of event.rows ?? []) if (row.name === 'chat') window.told.push([performance.now(), 'row', event.seq ?? null, event.cursor?.sequence ?? null, JSON.stringify(row.sums ?? []), JSON.stringify((row.takes ?? []).map((take) => [take.run, take.summing]))])
-    if (event.type === 'project.changed' && !event.rows) window.told.push([performance.now(), 'no rows', event.whole, JSON.stringify(event.assets ?? null)])
-  }
-  const real = window.fetch
-  window.fetch = async (...of) => { const answer = await real(...of); const url = String(of[0]?.url ?? of[0])
-    if (/\\/v1\\/events(\\?|$)/.test(url) && answer.body) { const copy = answer.clone(); (async () => { const reader = copy.body.pipeThrough(new TextDecoderStream()).getReader(); let held = ''
-      for (;;) { const { done, value } = await reader.read(); if (done) break; held += value; const lines = held.split('\\n'); held = lines.pop(); for (const line of lines) if (line.startsWith('data:')) try { note(JSON.parse(line.slice(5))) } catch {} } })().catch(() => {}) }
-    if (/\\/runs\\/\\d+(\\?|$)/.test(url)) window.told.push([performance.now(), 'read', url.replace(/.*\\/runs\\//, '')])
-    return answer }
-  const look = () => { const said = [...document.querySelectorAll('.chat-note[data-summing]')].at(-1)?.childNodes; const words = said ? [...said].filter((node) => node.nodeType === 3).map((node) => node.data).join('') : ''; if (window.drawn.at(-1)?.[1] !== words) window.drawn.push([performance.now(), words]) }
-  new MutationObserver(look).observe(document, { subtree: true, childList: true, characterData: true }) }"""
 p = Project(h, "plain", True); installed(p); chatted(p); missed, never, first = [], [], []
 with sync_playwright() as pw:
     launched = pw.chromium.launch; keep = {}
     class Spied(Page):
-        def open(s): s.page.add_init_script(f"({SPY})()") if not keep.get("spied") else None; keep["spied"] = True; super().open()
+        pass
     g = Spied(pw, p)
     try:
         for n in range(int(os.environ.get("ROUNDS", "24"))):
