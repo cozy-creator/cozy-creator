@@ -1,6 +1,6 @@
 //! A chat made to fit its model (cl-1543): the model that answered last sums up the older turns (`compaction`), as an ordinary run of the
 //! project. That happens ahead of time, once an answer leaves little room: behind everything anyone asked for, and out of the way of what
-//! waits for its machine. A question that fits the GPU isn't held up by it; one that doesn't waits for the summary under way, or for one of
+//! waits for its machine or, until its first word, for that machine's. A question that fits the GPU isn't held up by it; one that doesn't waits for the summary under way, or for one of
 //! its own.
 //!
 //! A summary under way ahead of time is in the walk's record (`Owed::sums`) from the write that lists its answer, and goes as it's kept
@@ -409,20 +409,21 @@ impl Walk {
     }
 
     /// `run`, a summary made ahead of time, once it ended. None: it was called off, to be asked for again now, as a question waits for it that
-    /// it would be queued behind others of, or as another run waited for its machine, and that one ended.
+    /// it would be queued behind others of, or as another run waited for its machine, or came before its first word, and that one ended.
     async fn out_of_the_way(&self, asking: &Asking<'_>, run: &Run) -> Result<Option<Run>, Error> {
         let (api, key) = (self.host.api(), asking.key);
         let awaited = || self.project.sums.borrow().awaited(key);
         let (mut heard, mut changed) = (api.calcifer.subscribe(), self.project.sums.subscribe());
-        let behind = self.host.speculative(&run.id);
+        let behind = self.host.priority(&run.id) == Some(Priority::Batch);
         let ends = self.host.ended(&run.id);
         tokio::pin!(ends);
         let in_line = |id: &RunId| api.calcifer.in_line(id);
+        let there = |id: &RunId| self.host.any(id).and_then(|run| run.machine);
         // It waits for its turn while this one runs there. What goes beside this one isn't in line, and one in line itself holds nothing up.
-        let holds_up = |id: &RunId| {
-            let there = |id: &RunId| self.host.any(id).and_then(|run| run.machine);
-            in_line(id) && !in_line(&run.id) && there(id) == there(&run.id) && !self.host.speculative(id)
-        };
+        let holds_up = |id: &RunId| in_line(id) && !in_line(&run.id) && there(id) == there(&run.id) && self.host.priority(id) != Some(Priority::Batch);
+        // Someone waits for its words. While this one still reads its conversation, side by side, they'd wait for that too.
+        let slows = |id: &RunId| there(id) == there(&run.id) && self.host.priority(id) == Some(Priority::Interactive);
+        let mut writes = self.host.any(&run.id).is_some_and(|run| run.text.iter().any(|text| !text.text.is_empty()));
         let mut moved = true;
         let other = loop {
             // Its machine takes it at once, however long it's in line there.
@@ -433,7 +434,11 @@ impl Walk {
                 ended = &mut ends => return ended.map(Some),
                 _ = changed.changed() => true,
                 event = heard.recv() => match event {
-                    Ok((id, event)) if id == run.id => matches!(event, Event::Queued { .. } | Event::Waiting { .. }),
+                    Ok((id, event)) if id == run.id => {
+                        writes |= matches!(event, Event::OutputTextDelta { .. } | Event::ReasoningTextDelta { .. });
+                        matches!(event, Event::Queued { .. } | Event::Waiting { .. })
+                    }
+                    Ok((id, Event::Created { .. } | Event::Queued { .. } | Event::InProgress { .. })) if behind && !writes && !awaited() && slows(&id) => break Some(id),
                     Ok((id, Event::Waiting { .. })) if !awaited() && holds_up(&id) => break Some(id),
                     Ok(_) => false,
                     Err(_) => true,
