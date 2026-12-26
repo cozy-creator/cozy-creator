@@ -4117,7 +4117,7 @@ mod model_need_tests {
         runs: &Arc<Runs>, function: &str, input: Value, models: &[stored::ModelChoice], caller: (bool, &str),
     ) -> Result<(Plan, String), Refused> {
         let engine = &runs.service.engine;
-        let plans = || engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+        let plans = || engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
         let before: Vec<String> = plans().into_iter().map(|plan| plan.id).collect();
         let run = prepare(runs, asked_of(function, input, models, caller))?;
         let plan = plans().into_iter().find(|plan| !before.contains(&plan.id)).expect("a plan of its own");
@@ -4222,7 +4222,7 @@ mod model_need_tests {
             Spec { hub: Some(source.clone()), ..asked_of("generate", json!({}), &models, (true, "")) }
         };
         let strengths = |runs: &Arc<Runs>| -> Vec<f64> {
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let plans = plans.iter().map(|plan| serde_json::from_slice::<Plan>(&plan.document).unwrap());
             plans.flat_map(|plan| plan.slots).filter_map(|slot| slot.adapted).flat_map(|adapted| adapted.adapters).map(|lora| lora.strength).collect()
         };
@@ -4254,7 +4254,7 @@ mod model_need_tests {
         stoppable.stop.cancel();
         let answer = runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable);
         assert_eq!(answer.map(drop).map_err(|refused| refused.code), Err(crate::published::CANCELED));
-        assert!(runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap().is_empty());
+        assert!(runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap().is_empty());
         assert!(prepared(&runs, "generate", json!({}), &models).is_ok());
 
         // Nor does a video run take an ffmpeg it stopped waiting for as one that works.
@@ -4432,6 +4432,38 @@ mod model_need_tests {
                 prepared(&runs);
             }
         }
+    }
+
+    /// Only a project has its runs' plan, what they came to and what the Hub answered, and there's one for all that ask the same.
+    #[test]
+    fn a_projects_runs_are_planned_in_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let engine = &runs.service.engine;
+        let view = platform::durable::canonical(dir.path()).unwrap().join("film");
+        std::fs::create_dir(&view).unwrap();
+        let storage = api::machine::LocalPrivateStorage { project_id: crate::uuid::simple().to_string(), generation: 1, view_root: view.clone(), ordinary: true };
+        let marker = api::machine::LocalPrivateMarker { format_version: 1, storage: storage.clone(), token: "a".repeat(64) };
+        std::fs::write(view.join(api::machine::LOCAL_PRIVATE_MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
+        crate::private_io::register(&storage, &marker.token, "actor").unwrap();
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let count = |at: &rusqlite::Connection| -> rusqlite::Result<[i64; 3]> {
+            let of = |table: &str| at.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get::<_, i64>(0));
+            Ok([of("preparations")?, of("resolutions")?, of("held_names")?])
+        };
+        for number in 1..=2 {
+            let run = read::lease_tests::accept_claimed(&runs, "actor", &format!("project-{number}"), number, "", 0).id;
+            let stoppable = engine.stoppable(&run);
+            crate::private_io::within(Some(storage.clone()), || runs.prepare("actor", &run, asked_of("generate", json!({}), &models, (true, "")), &stoppable)).unwrap();
+            assert_eq!(engine.planned(count).unwrap(), [0; 3]);
+            let [plans, resolutions, names] = crate::private_io::within(Some(storage.clone()), || engine.planned(count)).unwrap();
+            assert_eq!((plans, resolutions, names >= 1), (1, 1, true));
+        }
+        let request: String = crate::private_io::within(Some(storage), || engine.planned(|at| at.query_row("SELECT key FROM resolutions", [], |row| row.get(0)))).unwrap();
+        assert!(!crate::journal::holds(dir.path(), &request));
+        prepare(&runs, asked_of("generate", json!({}), &models, (true, ""))).unwrap();
+        assert!(crate::journal::holds(dir.path(), &request), "of the same request in no project");
     }
 
     /// A peer's run that uploads what it makes reads none of the owner's weights, though it names them by a hash made since.
@@ -4791,7 +4823,7 @@ mod model_need_tests {
             assert!(!store.holds(&weights));
             publish(Some(&now_tree));
             ask(&named).unwrap();
-            let plans = runs.service.engine.read_journal(|j| j.preparations_of("actor", "held")).unwrap();
+            let plans = runs.service.engine.planned(|at| crate::plans::all(at, "actor", "held")).unwrap();
             let mut plans: Vec<Plan> = plans.iter().map(|plan| serde_json::from_slice(&plan.document).unwrap()).collect();
             let files = plans.iter().flat_map(|plan| &plan.slots).map(|slot| slot.binding.snapshot.to_string());
             assert_eq!(files.collect::<Vec<_>>(), [now.id()], "the answer kept from before isn't used");

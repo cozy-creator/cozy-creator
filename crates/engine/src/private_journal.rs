@@ -398,6 +398,11 @@ pub(crate) fn may_ask() -> io::Result<()> {
     Err(lacking())
 }
 
+/// Refused while this thread works for everybody (`for_all`), as what isn't in memory of a project is left out there.
+pub(crate) fn for_one() -> io::Result<()> {
+    if FOR_ALL.get() { Err(lacking()) } else { Ok(()) }
+}
+
 /// `work` for everybody, such as Status: what it would need a project's folder for is left out.
 pub(crate) fn for_all<T>(work: impl FnOnce() -> T) -> T {
     struct Outer(bool);
