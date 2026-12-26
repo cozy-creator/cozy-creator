@@ -8481,60 +8481,6 @@ impl StrassenKernelOps {
         )
     }
 
-    /// Single-pass fused per-head Q/K RMSNorm + full/partial interleaved or split-half RoPE on
-    /// BF16 activations with IEEE FP32 `norm_q`/`norm_k` weights (`qk_norm_rope_bf16_w_f32`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn fused_qk_rmsnorm_rope_bf16_w_f32(
-        &self,
-        q: CuDevicePtr,
-        k: Option<CuDevicePtr>,
-        q_weight: Option<CuDevicePtr>,
-        k_weight: Option<CuDevicePtr>,
-        cos_table: CuDevicePtr,
-        sin_table: CuDevicePtr,
-        batch: i32,
-        seq: i32,
-        heads: i32,
-        head_dim: i32,
-        rotary_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        interleaved: bool,
-        eps: f32,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let func = self.ew().fused_qk_rmsnorm_rope_bf16_w_f32.ok_or_else(|| {
-            Error::Kernel(
-                "loaded sidecar is missing qk_norm_rope_bf16_w_f32; rebuild with crates/strassen/scripts/build_sidecar.sh"
-                    .into(),
-            )
-        })?;
-        let k_ptr = k.map_or(std::ptr::null_mut(), |p| p as *mut c_void);
-        let qw_ptr = q_weight.map_or(std::ptr::null(), |p| p as *const f32);
-        let kw_ptr = k_weight.map_or(std::ptr::null(), |p| p as *const f32);
-        // SAFETY: Caller supplies valid BF16 Q/K, F32 weight, and F32 cos/sin tables matching shape & strides.
-        check_cu("qk_norm_rope_bf16_w_f32", unsafe {
-            func(
-                q as *mut c_void,
-                k_ptr,
-                qw_ptr,
-                kw_ptr,
-                cos_table as *const f32,
-                sin_table as *const f32,
-                batch,
-                seq,
-                heads,
-                head_dim,
-                rotary_dim,
-                q_seq_stride,
-                k_seq_stride,
-                i32::from(interleaved),
-                eps,
-                stream.raw(),
-            )
-        })
-    }
-
     /// Single-pass fused tanh-gated residual (`Qwen-Image-2` `GateMode::Tanh`):
     /// `out[r, c] = residual[r, c] + tanh(gate[g_r, c]?) * x[r, c]` (supports in-place `out == residual`).
     #[allow(clippy::too_many_arguments)]

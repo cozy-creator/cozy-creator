@@ -1835,10 +1835,6 @@ impl WeightResolver for CheckpointWeightStore {
             && RowTable::new(self, entry, String::new(), cols).is_ok()
     }
 
-    fn read_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        CheckpointWeightStore::read_f32(self, slot, key)
-    }
-
     fn load_weight_rows(
         &self,
         slot: &str,
@@ -2035,9 +2031,6 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     }
     fn serves_rows(&self, slot: &str, key: &str) -> bool {
         (**self).serves_rows(slot, key)
-    }
-    fn read_f32(&self, slot: &str, key: &str) -> AuthorResult<Vec<f32>> {
-        (**self).read_f32(slot, key)
     }
     fn load_weight_rows(
         &self,

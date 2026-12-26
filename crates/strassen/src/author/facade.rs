@@ -2587,14 +2587,6 @@ impl<'r> Request<'r> {
             .map(|meta| meta.bytes)
     }
 
-    /// Decode a small checkpoint weight tensor (such as a per-head `norm_q`/`norm_k` vector)
-    /// to `Vec<f32>` for `key` in `slot` (or the request's default weight slot when `slot` is `None`).
-    pub fn read_weight_f32(&self, slot: Option<&str>, key: &str) -> AuthorResult<Vec<f32>> {
-        let h = self.host.borrow();
-        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
-        h.weight_resolver().read_f32(resolved_slot, key)
-    }
-
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);

@@ -61,9 +61,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cudnn_sdpa_f16" | "cudnn_sdpa_causal_f16" | "cuda_backend::single_head_sdpa_tiled_f16" => {
             (OpTag::Attention, FP16)
         }
-        "cuda_backend::single_head_sdpa_tiled_f32" => (OpTag::Attention, F32),
         "cuda_backend::rope" => (OpTag::RoPE, DENSE),
-        "qk_norm_rope_bf16" | "qk_norm_rope_bf16_w_f32" => (OpTag::QkNormRope, BF16),
+        "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
         "cudnn_conv2d_bf16" => (OpTag::Conv2d, BF16),
         "cudnn_conv2d_f16" => (OpTag::Conv2d, FP16),
@@ -1007,7 +1006,6 @@ fn check_operands(
                 kernel_id,
                 "cuda_backend::single_head_sdpa_tiled_bf16"
                     | "cuda_backend::single_head_sdpa_tiled_f16"
-                    | "cuda_backend::single_head_sdpa_tiled_f32"
             ) {
                 ensure(
                     p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense,
@@ -1218,11 +1216,7 @@ fn check_operands(
                     )
                 },
             )?;
-            let expected_w_dtype = match kernel_id {
-                "qk_norm_rope_bf16_w_f32" => DType::F32,
-                _ => ins[0].dtype,
-            };
-            check_weights(&[Some(q_weight), Some(k_weight)], expected_w_dtype, hd)?;
+            check_weights(&[Some(q_weight), Some(k_weight)], ins[0].dtype, hd)?;
             check_rope_tables(&ins[2..], s, hd)
         }
         OpKind::SiluMul => {
@@ -2331,15 +2325,10 @@ fn check_operands(
             has_kv_len,
             has_scatter_pos,
             select_block_size,
-            right_pad_queries,
             ..
         } => {
             ensure(sliding_window.is_none(), || {
                 "CUDA kv_attention sliding_window is not yet supported on this backend".to_owned()
-            })?;
-            ensure(!*right_pad_queries || (!*has_prefix && *has_new_kv), || {
-                "kv_attention right_pad_queries requires stateless attention (!has_prefix && has_new_kv)"
-                    .to_owned()
             })?;
             let base_ins = match (*has_prefix, *has_new_kv) {
                 (false, true) => 4,
@@ -3466,124 +3455,6 @@ mod tests {
             Accumulation::Bf16
         );
         bind_cuda_plan(&g, &plan).expect("single_head_sdpa_tiled binds cleanly");
-    }
-
-    #[test]
-    fn single_head_sdpa_tiled_f32_binds_exact_on_sm89_and_sm120() {
-        use crate::exec::graph::{Accumulation, GraphBuilder, PrecisionReq};
-        let params = AttentionParams {
-            heads: 1,
-            kv_heads: 1,
-            head_dim: 512,
-            mask: AttentionMask::Dense,
-            scale: None,
-        };
-        let mut b = GraphBuilder::new();
-        let f32_bshd = TensorDesc::new(vec![1, 16, 1, 512], DType::F32, Layout::Bshd);
-        let q = b.input("q", f32_bshd.clone());
-        let k = b.input("k", f32_bshd.clone());
-        let v = b.input("v", f32_bshd);
-        let out = b.attention(
-            "single_head_512_f32",
-            q,
-            k,
-            v,
-            params,
-            PrecisionReq::exact_dense(),
-            &[],
-            &[],
-        );
-        b.mark_output(out);
-        let g = b.finish().unwrap();
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let plan = ladder_on(&g, target)
-                .expect("F32 single-head D=512 plans cleanly")
-                .primary()
-                .expect("tier 0")
-                .clone();
-            assert_eq!(
-                plan.arena.kernel_choices[0].kernel_id,
-                "cuda_backend::single_head_sdpa_tiled_f32"
-            );
-            assert_eq!(
-                plan.arena.kernel_choices[0].effects.accumulation,
-                Accumulation::F32
-            );
-            bind_cuda_plan(&g, &plan).expect("single_head_sdpa_tiled_f32 binds cleanly");
-        }
-    }
-
-    #[test]
-    fn qk_norm_rope_f32_weights_binds_capture_safe_on_sm89_and_sm120_and_rejects_mismatch() {
-        use crate::exec::graph::{CanonicalF32, GraphBuilder, PrecisionReq, WeightRef};
-
-        let build = |q_enc: WeightEncoding, k_enc: WeightEncoding| {
-            let mut b = GraphBuilder::new();
-            let q = b.input("q", bf16(&[1, 16, 4, 128]));
-            let k = b.input("k", bf16(&[1, 16, 4, 128]));
-            let cos = b.input("cos", TensorDesc::contiguous(vec![16, 64], DType::F32));
-            let sin = b.input("sin", TensorDesc::contiguous(vec![16, 64], DType::F32));
-            let qw = WeightRef::new("dit", "attn.norm_q.weight", q_enc.device_bytes(&[128]).unwrap(), q_enc);
-            let kw = WeightRef::new("dit", "attn.norm_k.weight", k_enc.device_bytes(&[128]).unwrap(), k_enc);
-            let outs = b.push_op(
-                "qk_norm_rope",
-                OpKind::QkNormRope {
-                    heads: 4,
-                    kv_heads: 4,
-                    head_dim: 128,
-                    eps: CanonicalF32::new(1e-6),
-                    interleaved: true,
-                    q_weight: qw,
-                    k_weight: kw,
-                },
-                vec![q, k, cos, sin],
-                vec![
-                    ("q_out".to_owned(), bf16(&[1, 16, 4, 128])),
-                    ("k_out".to_owned(), bf16(&[1, 16, 4, 128])),
-                ],
-                PrecisionReq::exact_dense(),
-                &[],
-                &[],
-            );
-            b.mark_output(outs[0]);
-            b.mark_output(outs[1]);
-            b.finish().unwrap()
-        };
-
-        // 1. F32 norm_q/norm_k weights on BF16 Q/K bind cleanly and stay capture_safe on Sm89 & Sm120.
-        let g_f32 = build(WeightEncoding::F32, WeightEncoding::F32);
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let plan = ladder_on(&g_f32, target)
-                .expect("F32-weight QkNormRope plans")
-                .primary()
-                .expect("tier 0")
-                .clone();
-            assert_eq!(plan.arena.kernel_choices[0].kernel_id, "qk_norm_rope_bf16_w_f32");
-            assert!(plan.arena.kernel_choices[0].capture_safe);
-            bind_cuda_plan(&g_f32, &plan).expect("F32-weight QkNormRope binds cleanly");
-        }
-
-        // 2. BF16 norm_q/norm_k weights remain backward-compatible.
-        let g_bf16 = build(WeightEncoding::Bf16, WeightEncoding::Bf16);
-        let plan_bf16 = ladder_on(&g_bf16, ExecTarget::Sm120)
-            .unwrap()
-            .primary()
-            .expect("tier 0")
-            .clone();
-        assert_eq!(plan_bf16.arena.kernel_choices[0].kernel_id, "qk_norm_rope_bf16");
-        bind_cuda_plan(&g_bf16, &plan_bf16).expect("BF16-weight QkNormRope still binds cleanly");
-
-        // 3. Mismatched F32 q_weight + BF16 k_weight is refused at bind time.
-        let g_bad = build(WeightEncoding::F32, WeightEncoding::Bf16);
-        let plan_bad = ladder_on(&g_bad, ExecTarget::Sm120)
-            .unwrap()
-            .primary()
-            .expect("tier 0")
-            .clone();
-        assert!(
-            bind_cuda_plan(&g_bad, &plan_bad).is_err(),
-            "mismatched Q/K norm weight dtypes must be refused at bind time"
-        );
     }
 
     #[test]
