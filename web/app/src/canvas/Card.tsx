@@ -322,6 +322,7 @@ const CardBody = memo(function CardBody({
     drawn,
     cropping,
     editTargetImg,
+    pictureInFrame: store.pictureInFrame(name),
     draftCount: cardDrafts.length,
     hasRefs: focusRefs.length > 0,
   })

@@ -1801,10 +1801,21 @@ export class CanvasStore {
   editTargetImage(
     name: string,
   ): { targetName: string; version?: number; sha256: string; width: number; height: number } | null {
+    return this.get(name)?.asset?.tool ? this.pictureOf(name, this.editTargetOf(name)) : null
+  }
+
+  /** The picture that fills the frame of a tool that asks for nothing else, Upscale or Remove background: the frame takes its shape. */
+  pictureInFrame(name: string) {
+    const fields = this.toolFieldsOf(name)
+    if (mainText(fields) || fields.some((field) => field.type === "shape")) return null
+    const slot = fields.find((field) => field.type === "slot" && !field.hidden)
+    const said = slot && this.valueOf(name, slot.field)
+    return typeof said === "string" ? this.pictureOf(name, mentionsIn(said)[0] ?? null) : null
+  }
+
+  private pictureOf(name: string, mention: string | null) {
     const rec = this.get(name)
-    if (!rec?.asset?.tool) return null
-    const mention = this.editTargetOf(name)
-    if (!mention) return null
+    if (!rec || !mention) return null
     const read = this.mentionOf(mention, rec.localName)
     const of = read ? this.get(read.name) : undefined
     if (!of?.asset || of.asset.kind !== "image") return null
