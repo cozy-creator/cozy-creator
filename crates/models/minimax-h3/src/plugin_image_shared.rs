@@ -1755,6 +1755,24 @@ pub(crate) async fn decode_and_finish_h3_image(
     outpaint_mask: Option<&[u8]>,
     spec: &H3ImageDecodeSpec<'_>,
 ) -> AuthorResult<Image> {
+    // cr-666, a trial build, never to be merged: /tmp/cr666 gets the latents, and may hold others to decode instead and another tile size.
+    let trial = std::path::Path::new("/tmp/cr666");
+    let (mut trial_latent, mut trial_cfg) = (None, spec.dec_cfg.clone());
+    if trial.is_dir() {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let shape = spec.latent_shape.iter().map(usize::to_string).collect::<Vec<_>>().join("x");
+        let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let _ = std::fs::write(trial.join(format!("latent-{at}-{shape}.f32")), bytes(latent)).inspect_err(|e| tracing::warn!("cr666: {e}"));
+        if let Ok(raw) = std::fs::read(trial.join("inject.f32")).inspect_err(|_| ()) && raw.len() == latent.len() * 4 {
+            trial_latent = Some(raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<f32>>());
+        }
+        if let Ok(said) = std::fs::read_to_string(trial.join("tile")) {
+            let n = said.split_whitespace().filter_map(|w| w.parse().ok()).collect::<Vec<usize>>();
+            if let [size, overlap] = n[..] { (trial_cfg.tile_size, trial_cfg.min_overlap) = (size, overlap); }
+        }
+        tracing::warn!("cr666: latents {shape} written, injected {}, tiles {} with {}, decoder {:?}", trial_latent.is_some(), trial_cfg.tile_size, trial_cfg.min_overlap, spec.vae_decoder_dtype);
+    }
+    let latent = trial_latent.as_deref().unwrap_or(latent);
     req.stage("decoding");
     let mut cur_free = req.memory_phase(MemoryPhase::Inspect).free_vram_bytes;
     if spec.pre_relieve_if_tight && cur_free > 0 && cur_free < spec.relieve_bytes {
@@ -1768,7 +1786,7 @@ pub(crate) async fn decode_and_finish_h3_image(
     let chunk = decode_h3_vit_image_rgb8(
         req,
         VAE_DECODER_SLOT,
-        spec.dec_cfg,
+        &trial_cfg,
         latent,
         spec.latent_shape,
         spec.vae_decoder_dtype,
