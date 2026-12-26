@@ -1318,7 +1318,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
-            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
+            named_gpuless = !ask.on.is_empty() && !ask.chosen && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));

@@ -851,6 +851,8 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
+        // Among the idle ones above, not by a person's word (cl-1754).
+        chosen: priority == ::api::machine::Priority::Batch,
         // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
         // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
         priority: priority.max(::api::machine::Priority::Normal),
