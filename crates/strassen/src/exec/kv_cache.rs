@@ -2265,6 +2265,13 @@ impl<'a> KvExecContext<'a> {
         }
     }
 
+    fn is_on_a_card(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.cuda.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Query live VRAM headroom from `varena::GpuMemoryManager` (on CUDA) or caller-supplied hint.
     fn live_vram_headroom(&self) -> Option<u64> {
         #[cfg(feature = "cuda")]
@@ -2521,7 +2528,10 @@ impl TieredKvStore {
                 return (false, avail);
             }
         }
+        // One that has to be on the card isn't measured against what is free there now: the allocation itself makes room or fails.
+        let asks_the_card = self.config.policy == KvResidencyPolicy::ForceVram && ctx.is_on_a_card();
         if additional_alloc_bytes > 0
+            && !asks_the_card
             && let Some(live) = ctx.live_vram_headroom()
         {
             let effective_live = live.saturating_add(existing_vram);
@@ -3297,13 +3307,24 @@ impl TieredKvStore {
                 }
                 #[cfg(feature = "cuda")]
                 VramBacking::EncodedCuda { packed, layout } => {
+                    // With `ForceVram` it isn't read from RAM instead. Where the card has no room, the CPU would decode it, and that its values are
+                    // exactly the card's isn't shown (the test allows 1%). The same request could then give a third result, beside those with and
+                    // without the cache. As a lack of memory it leads the model to the one without.
+                    let has_to_be_there = self.config.policy == KvResidencyPolicy::ForceVram;
+                    if has_to_be_there && !ctx.store.is_cuda_device(packed) {
+                        return Err(ExecError::OutOfMemory {
+                            location: format!("kv_read_layer: layer {layer} has left the card"),
+                            requested_bytes: layout.total_bytes as u64,
+                            available_bytes: 0,
+                        });
+                    }
                     let mut read = Self::expand_on_card(ctx, entry, packed, *layout);
                     if matches!(read, Err(ExecError::OutOfMemory { .. })) {
                         self.staging.release_all_buffers();
                         read = Self::expand_on_card(ctx, entry, packed, *layout);
                     }
                     return match read {
-                        Err(ExecError::OutOfMemory { .. }) => self.read_into_host_ram(ctx, layer),
+                        Err(ExecError::OutOfMemory { .. }) if !has_to_be_there => self.read_into_host_ram(ctx, layer),
                         read => read,
                     };
                 }
@@ -4083,6 +4104,19 @@ impl TieredKvStore {
         self.staging.invalidate_layer(layer);
         if let Some(old) = self.layers[layer].take() {
             self.release_layer_entry(store, old);
+        }
+        // Weights that a step doesn't read leave the card for it, not a cache that has to be there.
+        if self.config.policy == KvResidencyPolicy::ForceVram {
+            match &entry.backing {
+                LayerBacking::Vram(VramBacking::Direct { k, v }) => {
+                    store.stays_on_device(k);
+                    store.stays_on_device(v);
+                }
+                #[cfg(feature = "cuda")]
+                LayerBacking::Vram(VramBacking::EncodedCuda { packed, .. }) => store.stays_on_device(packed),
+                LayerBacking::Vram(VramBacking::EncodedCpu { packed, .. }) => store.stays_on_device(packed),
+                _ => {}
+            }
         }
         match entry.tier() {
             KvTier::Vram => self.vram_bytes = self.vram_bytes.saturating_add(entry.stored_bytes),
@@ -5085,6 +5119,73 @@ mod tests {
             let [got, want] = [got, want].map(|bytes| decode_f32_slice(bytes, DType::Bf16).unwrap());
             assert!(!on_card && got.iter().zip(&want).all(|(a, b)| (a - b).abs() <= b.abs() / 100.0));
         }
+    }
+
+    #[test]
+    fn a_cache_that_has_to_be_on_the_card_stays_when_tensors_leave() {
+        let engine = Engine::cpu(crate::SmArch::Sm120);
+        for (dtype, leave) in [(KvStorageDType::Fp8E4m3, 3), (KvStorageDType::Bf16, 1)] {
+            let mut store = DeviceTensorStore::with_host_ram_budget(None, varena::PinnedHostBudget::with_limit(16 << 20));
+            let [k, v, _other] = [1, 2, 3].map(|seed| make_tensor_bf16(&mut store, &[1, 16, 4, 8], seed, 1.0).0);
+            let config = KvCacheConfig::new(2).with_storage_dtype(dtype).with_policy(KvResidencyPolicy::ForceVram);
+            let mut cache = TieredKvStore::new(config).unwrap();
+            for layer in 0..2 {
+                cache.write_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), layer, &k, &v).unwrap();
+            }
+            // In BF16 the cache keeps K and V as they are.
+            let none = std::collections::BTreeSet::new();
+            assert_eq!(store.evict_lru_to_host_ram_candidates_excluding(u64::MAX, &none, &none).len(), leave, "{dtype:?}");
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_cache_that_has_to_be_on_the_card_makes_its_room_there() {
+        const MIB: usize = 1 << 20;
+        let config = crate::EngineConfig::default().with_vram_budget_bytes(4 << 30);
+        let Ok(engine) = Engine::cuda(config) else {
+            eprintln!("[skip] a_cache_that_has_to_be_on_the_card_makes_its_room_there: no CUDA GPU");
+            return;
+        };
+        let cuda = engine.cuda_inner().unwrap();
+        let buf = |bytes: usize| DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), bytes, cuda.compute_stream()).unwrap();
+        // A model that nobody uses leaves room for K, V and two of the four layers.
+        let model = varena::GpuMemoryManager::open(cuda.device()).unwrap().free_bytes().checked_sub(144 * MIB).unwrap();
+        let idle = Arc::new(std::sync::Mutex::new(vec![buf(model)]));
+        let (held, holds) = (Arc::clone(&idle), Arc::clone(&idle));
+        let left = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leaves = Arc::clone(&left);
+        let _hook = engine.register_warm_cache_reclaim_hook(
+            "idle",
+            move || holds.lock().unwrap().len() * model,
+            move |_| {
+                leaves.fetch_add(held.lock().unwrap().drain(..).count(), std::sync::atomic::Ordering::Relaxed);
+                0
+            },
+        );
+        let mut store = DeviceTensorStore::new();
+        // 32 MiB each.
+        let desc = TensorDesc::contiguous([1, 4096, 8, 512], DType::Bf16);
+        let mut on_the_card = || {
+            store.insert_cuda_device(desc.clone(), buf(32 * MIB), 32 * MIB as u64).unwrap()
+        };
+        let (k, v) = (on_the_card(), on_the_card());
+        let config = KvCacheConfig::new(4).with_storage_dtype(KvStorageDType::Fp8E4m3).with_policy(KvResidencyPolicy::ForceVram);
+        let mut cache = TieredKvStore::new(config).unwrap();
+        for layer in 0..4 {
+            let tier = cache.write_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), layer, &k, &v);
+            assert_eq!(tier.unwrap(), KvTier::Vram, "layer {layer}");
+        }
+        assert_eq!(left.load(std::sync::atomic::Ordering::Relaxed), 1, "the idle model leaves once");
+        // Without room for a layer the reader hears of it, whatever took the layer off the card.
+        let Some(LayerBacking::Vram(VramBacking::EncodedCuda { packed, .. })) = cache.layers[0].as_ref().map(|layer| &layer.backing) else {
+            panic!("the first layer is on the card")
+        };
+        assert!(store.evict_to_host_ram_cuda(cuda, packed).unwrap() > 0);
+        let read = cache.read_layer(&mut KvExecContext::from_engine(&mut store, &engine, None), 0);
+        assert!(matches!(read, Err(ExecError::OutOfMemory { .. })), "{read:?}");
+        cache.clear(&mut store);
+        assert_eq!(cache.vram_bytes, 0);
     }
 
     #[test]
