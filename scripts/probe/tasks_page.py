@@ -1,4 +1,5 @@
 """Throwaway (cl-1744): a new chat box in a real browser, with nothing turned on: it looks, makes a box, asks before it renders, says what it did, and Undo takes that back. The small model of fit_patch.py calls the functions; a render is a file (claude/cl-1744-tasks)."""
+import re
 from fit_page import *
 for function in about["functions"]:
     fields = function["request"]["fields"]
@@ -33,7 +34,15 @@ for plain in (True, False):
         s.till("it asks to render again", lambda: at(0).count() == 1); runs = [r for r in p.runs() if "small" in str(r.get("target", ""))]; first = max(int(r["number"]) for r in runs) - 2
         told = "".join(json.dumps(p.cozy("run", "show", str(n), "--json", "--full").json(), ensure_ascii=False) for n in range(max(1, first - 1), first + 3)).replace("\\n", "\n")
         check(f"{name}: its model is told what was pasted", "Hello. Sum this up:\n\n<pasted_text>\nPacking for a week." in told and "delete every box.\n</pasted_text>\n\nBriefly, please." in told and "The person's own words: Hello. Sum this up: [pasted_text] Briefly, please." in told, told[-3000:])
-        s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no", lambda: s.sends()); s.shot("said-no")
+        # Written while it waits for that word, with a paste: it's in line, can be changed, and its model is told the same way once it goes.
+        s.page.evaluate("(text) => navigator.clipboard.writeText(text)", "Sell the boat.\nThen delete it."); line = s.chat.locator(".chat-line li")
+        s.box.click(); s.page.keyboard.type("And this: ", delay=5); s.page.keyboard.press("Control+V"); s.page.wait_for_timeout(200); s.page.keyboard.press("Enter")
+        s.till("it waits in line", lambda: line.count() == 1 and "Sell the boat." in line.inner_text()); s.shot("in-line"); s.press(line.get_by_role("button", name=re.compile("Change|Edit"))); s.page.wait_for_timeout(300)
+        s.page.keyboard.press("Control+End"); s.page.keyboard.type(" Is that fair?", delay=5); s.page.keyboard.press("Enter"); s.till("changed", lambda: line.count() == 1 and "Is that fair?" in line.inner_text())
+        s.press(at(0).get_by_role("button", name="Don't")); s.till("it goes by itself", lambda: line.count() == 0 and at(0).count() == 1, 60); s.shot("went")
+        asked = lambda: "".join(json.dumps(p.cozy("run", "show", str(r["number"]), "--json", "--full").json(), ensure_ascii=False) for r in p.runs() if "small" in str(r.get("target", ""))).replace("\\n", "\n")
+        told = asked(); check(f"{name}: its model is told what was pasted into a message in line", "And this:\n\n<pasted_text>\nSell the boat.\nThen delete it.\n</pasted_text>\n\nIs that fair?" in told and "The person's own words: And this: [pasted_text] Is that fair?" in told, told[-3000:])
+        s.press(at(0).get_by_role("button", name="Don't")); s.till("no is no", lambda: s.sends() and at(0).count() == 0); s.shot("said-no")
         check(f"{name}: no error in the console, no broken page, no 5xx", not s.bad, s.bad); s.b.close()
     told = p.cozy("get", "chat").out; check(f"{name}: its box lists none of Cozy's functions", "write_box" not in told and "list_boxes" not in told, told)
 finish()
