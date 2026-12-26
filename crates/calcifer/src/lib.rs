@@ -2340,6 +2340,11 @@ impl Calcifer {
         lock(&self.live).get(id).map_or(WaitKind::Other, |live| live.waits_for)
     }
 
+    /// Whether run `id` is in line on its machine: ready, and waiting for its turn.
+    pub(crate) fn in_line(&self, id: &RunId) -> bool {
+        lock(&self.live).get(id).is_some_and(|live| live.place.is_some())
+    }
+
     /// It waits `reason`, a wait for `kind`, and for `gpus` when that's a wait for GPUs its machine said (cl-1247): followers hear the
     /// reason and the GPUs when either changes.
     fn waits(&self, id: &RunId, reason: String, kind: WaitKind, gpus: Option<::api::calcifer::GpuWait>) {
@@ -4625,8 +4630,7 @@ pub(crate) fn project_of(row: &RunRow) -> Option<(String, String)> {
     project::of_landing(&row.out_dir).map(project::identity)
 }
 
-/// Whether `run` is yet to begin, here or on the machine that has it.
-pub(crate) fn queued(run: &Run) -> bool {
+fn queued(run: &Run) -> bool {
     run.status == RunStatus::Queued
         || (run.status == RunStatus::InProgress && run.machine_state.as_deref() == Some("queued"))
 }

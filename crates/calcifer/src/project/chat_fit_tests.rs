@@ -413,7 +413,7 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
         chat.till("the question to wait", |chat| chat.summing().is_some()).await;
         assert_eq!(chat.summing().unwrap().answer, chat.id_of(7));
         assert!(!chat.stopping(&behind));
-        follow_tests::in_line(&chat.api.calcifer, &behind, "waiting for a free GPU").await;
+        follow_tests::waits(&chat.api.calcifer, &behind, "waiting for a free GPU", Some(1)).await;
         chat.till("it to be called off", |chat| chat.stopping(&behind)).await;
         chat.api.calcifer.ended_here(&behind, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
         chat.till("it to go first", |chat| chat.keyed_now("compact-") == 2 && chat.summing().is_some()).await;
@@ -427,7 +427,7 @@ fn a_question_waits_for_a_summary_only_if_it_has_to() {
     });
 }
 
-/// A summary made ahead of time is called off while another run is in line on its machine, and asked for again once that ended.
+/// A summary made ahead of time is called off when another run waits its turn on that machine, and asked for again once that ended.
 #[test]
 fn a_summary_makes_way_for_other_runs() {
     deep(async {
@@ -443,9 +443,10 @@ fn a_summary_makes_way_for_other_runs() {
         chat.till("the other run", |chat| chat.keyed_now("") == 9).await;
         let other = chat.runs().await.into_iter().find(|run| run.spec.payload.as_ref().unwrap().get().contains("HOLD")).unwrap();
         assert!(follow_tests::begin(&chat.api.calcifer, &other.id, "preparing"));
+        follow_tests::waits(&chat.api.calcifer, &other.id, "waiting for its model to download", None).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!chat.stopping(&summary), "nothing is in its way yet");
-        follow_tests::in_line(&chat.api.calcifer, &other.id, &format!("waiting for {summary} to finish")).await;
+        assert!(!chat.stopping(&summary), "it holds nothing up yet");
+        follow_tests::waits(&chat.api.calcifer, &other.id, &format!("waiting for {summary} to finish"), Some(1)).await;
         chat.till("the summary to be called off", |chat| chat.stopping(&summary)).await;
         chat.api.calcifer.ended_here(&summary, Err(Error::new(Kind::Conflict, "canceled", "It was canceled.")));
         chat.model.sums(Sums::Well);
