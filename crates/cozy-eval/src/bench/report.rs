@@ -1303,9 +1303,9 @@ pub fn generate_report(
             .map(normalize_gpu_id)
             .unwrap_or_else(|| "unknown".to_owned());
         gpus_with_data.insert(gpu_id.clone());
-        // The newest: one made at another size or with another ComfyUI stays in the cache beside it.
+        // The newest that finished: one made at another size or with another ComfyUI stays in the cache beside it.
         let cell = comfy_cells_map.entry((gpu_id, rec.model.clone(), rec.case_id.clone())).or_insert(rec);
-        if rec.created_at > cell.created_at {
+        if (rec.status == "ok", &rec.created_at) > (cell.status == "ok", &cell.created_at) {
             *cell = rec;
         }
     }
@@ -2567,6 +2567,11 @@ mod tests {
         (old.cache_key, old.created_at) = ("comfyui-same-old".to_owned(), "2026-12-17T00:00:00Z".to_owned());
         old.output_blob = Some(cache.put_blob_bytes(&png, "png").unwrap().1);
         cache.put_record(&old).unwrap();
+        // And a newer one that failed.
+        let mut failed = cache.get_record("comfyui", "comfyui-same").unwrap().unwrap();
+        (failed.cache_key, failed.created_at) = ("comfyui-same-retry".to_owned(), "2026-12-19T00:00:00Z".to_owned());
+        (failed.status, failed.warm_median_s, failed.wall_s, failed.execution_s, failed.output_blob) = ("oom".to_owned(), None, None, None, None);
+        cache.put_record(&failed).unwrap();
         let cfg = BenchReportConfig { current_version: Some("rc/0.30.0".to_owned()), skip_eval: true, ..BenchReportConfig::default() };
         let summary = generate_report(&cache, &tmp.path().join("report"), &cfg, &BenchScorers::none()).unwrap();
         assert_eq!((summary.comfy_speed_wins, summary.comfy_speed_losses, summary.comfy_sizes_differ), (1, 0, 2));
