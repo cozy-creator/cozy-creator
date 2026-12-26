@@ -17,6 +17,8 @@ use strassen::{Error, Result};
 use tensorfs::format::Dtype as TensorFsDtype;
 use tensorfs::store::Checkpoint;
 
+use crate::error::{ModelError, Result as ModelResult};
+
 /// A small LRU of *inactive* stacks. The key must include slot order,
 /// checkpoint identities and strengths. The active stack stays in the session.
 pub struct AdapterStackCache<K, V> {
@@ -608,6 +610,44 @@ pub fn assemble_lokr_factor(
             "LoKr adapter {adapter_name:?} {module:?}.{label}: must supply either non-empty 2D full tensor or matching ({label}_a, {label}_b) pair"
         ))),
     }
+}
+
+/// Parse a 5D `[1, expected_channels, T, H, W]` video latent tensor (plus optional
+/// `__metadata__.text` prompt string) from raw `.safetensors` bytes using Strassen's hardened
+/// [`SafetensorsArchive`] parser.
+pub fn load_safetensors_5d_latents_f32(
+    bytes: &[u8],
+    tensor_key: &str,
+    expected_channels: usize,
+) -> ModelResult<([usize; 5], Vec<f32>, Option<String>)> {
+    let archive = SafetensorsArchive::from_bytes(bytes)
+        .map_err(|e| ModelError::InvalidInput(format!("invalid latents safetensors: {e}")))?;
+    let text_meta = archive
+        .metadata_str("text")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let (raw_shape, vals) = archive.read_f32(tensor_key).map_err(|e| {
+        ModelError::InvalidInput(format!(
+            "failed to read `{tensor_key}` from safetensors: {e}"
+        ))
+    })?;
+    let shape: [usize; 5] = raw_shape.try_into().map_err(|_| {
+        ModelError::InvalidInput(format!(
+            "expected 5D [1, {expected_channels}, T, H, W] `{tensor_key}` tensor, got rank {}",
+            raw_shape.len()
+        ))
+    })?;
+    if shape[0] != 1
+        || shape[1] != expected_channels
+        || shape[2] == 0
+        || shape[3] == 0
+        || shape[4] == 0
+    {
+        return Err(ModelError::InvalidInput(format!(
+            "unexpected `{tensor_key}` shape {shape:?} (expected [1, {expected_channels}, T>0, H>0, W>0])"
+        )));
+    }
+    Ok((shape, vals, text_meta))
 }
 
 /// Serialize `F32` tensors and `__metadata__` into a standard `.safetensors` byte buffer bounded
@@ -1544,5 +1584,60 @@ mod tests {
             inject_exact_trigger_token("Vfx_edit: a cat", "vfx_edit:"),
             "vfx_edit: Vfx_edit: a cat"
         );
+    }
+
+    #[test]
+    fn load_safetensors_5d_latents_f32_validates_shape_dims_and_metadata_text() {
+        let make_blob = |shape: &[usize], vals: &[f32], text: Option<&str>| {
+            let mut meta = BTreeMap::new();
+            if let Some(t) = text {
+                meta.insert("text".to_owned(), t.to_owned());
+            }
+            encode_f32_safetensors(&meta, &[("latents", shape, vals)], 16 * 1024).unwrap()
+        };
+
+        let vals = vec![1.5_f32, -2.0, 0.25, 3.75];
+        let blob = make_blob(&[1, 2, 2, 1, 1], &vals, Some("  cinematic twilight  "));
+        let (shape, got, text) = load_safetensors_5d_latents_f32(&blob, "latents", 2).unwrap();
+        assert_eq!(shape, [1, 2, 2, 1, 1]);
+        assert_eq!(got, vals);
+        assert_eq!(text.as_deref(), Some("cinematic twilight"));
+
+        // Blank / whitespace-only or missing metadata text returns None.
+        let blank_meta = make_blob(&[1, 2, 2, 1, 1], &vals, Some("   \t\n "));
+        assert_eq!(load_safetensors_5d_latents_f32(&blank_meta, "latents", 2).unwrap().2, None);
+        let no_meta = make_blob(&[1, 2, 2, 1, 1], &vals, None);
+        assert_eq!(load_safetensors_5d_latents_f32(&no_meta, "latents", 2).unwrap().2, None);
+
+        // Channel, batch, rank, positive-dim, missing-key, and corrupt-bytes refusals.
+        assert!(matches!(
+            load_safetensors_5d_latents_f32(&blob, "latents", 3),
+            Err(ModelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            load_safetensors_5d_latents_f32(&blob, "missing", 2),
+            Err(ModelError::InvalidInput(_))
+        ));
+        let bad_batch = make_blob(&[2, 2, 1, 1, 1], &vals, None);
+        assert!(matches!(
+            load_safetensors_5d_latents_f32(&bad_batch, "latents", 2),
+            Err(ModelError::InvalidInput(_))
+        ));
+        let bad_rank = make_blob(&[1, 2, 2, 1], &vals, None);
+        assert!(matches!(
+            load_safetensors_5d_latents_f32(&bad_rank, "latents", 2),
+            Err(ModelError::InvalidInput(_))
+        ));
+        for zero_shape in [[1, 2, 0, 1, 1], [1, 2, 1, 0, 1], [1, 2, 1, 1, 0]] {
+            let zero_blob = make_blob(&zero_shape, &[], None);
+            assert!(matches!(
+                load_safetensors_5d_latents_f32(&zero_blob, "latents", 2),
+                Err(ModelError::InvalidInput(_))
+            ));
+        }
+        assert!(matches!(
+            load_safetensors_5d_latents_f32(b"not-safetensors", "latents", 2),
+            Err(ModelError::InvalidInput(_))
+        ));
     }
 }
