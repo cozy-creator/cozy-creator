@@ -735,7 +735,7 @@ fn it_opens_only_as_a_save_left_it() {
     let to = dir.path().join("to.db");
     let state = |database: &Connection| -> Vec<(i64, i64, i64)> {
         found(database).unwrap();
-        let ask: Vec<_> = (0..5)
+        let ask: Vec<_> = (0..6)
             .map(|table| format!("SELECT {table}, k, save FROM t{table}"))
             .collect();
         let mut ask = database
@@ -756,7 +756,7 @@ fn it_opens_only_as_a_save_left_it() {
         let (kind, ours) = (story / 150, story >= 300);
         let from = dir.path().join(format!("{story}.db"));
         let writer = create(&from);
-        for table in 0..5 {
+        for table in 0..6 {
             let new = format!("CREATE TABLE t{table}(k INTEGER PRIMARY KEY, save INTEGER)");
             writer.execute_batch(&new).unwrap();
         }
@@ -777,7 +777,11 @@ fn it_opens_only_as_a_save_left_it() {
         let reader = Connection::open(&from).unwrap();
         for save in 1..=20 {
             let add = format!("INSERT OR REPLACE INTO t{} VALUES (?1, ?2)", below(5));
+            let back = "INSERT OR REPLACE INTO t5 VALUES (1, ?1)";
+            writer.execute_batch("BEGIN").unwrap();
             writer.execute(&add, (below(40) as i64, save)).unwrap();
+            writer.execute(back, [save % 2]).unwrap();
+            writer.execute_batch("COMMIT").unwrap();
             states.push(state(&writer));
             if save as u64 == copied {
                 if ours {
@@ -814,6 +818,7 @@ fn it_opens_only_as_a_save_left_it() {
         assert!(!ours || there >= copied as usize);
     }
     let right = !opened.contains(&0) && !refused[..2].contains(&0) && refused[2] == 0;
+    println!("BACK {opened:?}, {refused:?}");
     assert!(right, "{opened:?}, {refused:?}");
 }
 
