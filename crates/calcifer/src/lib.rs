@@ -1798,7 +1798,7 @@ impl Calcifer {
     /// Whether `run`, as its machine's `StatusFrame` reports from OS/GPU meters, has confirmed
     /// stall evidence (`design/liveness.md` §2, cl-1375). Calcifer never re-judges by frame age.
     fn stalled(&self, run: &Run) -> Option<Stalled> {
-        if run.status != RunStatus::InProgress || queued(run) || self.waits_for(&run.id) == WaitKind::Gpus {
+        if run.status != RunStatus::InProgress || self.waits_to_run(run) {
             return None;
         }
         let machine = run.machine.clone()?;
@@ -2338,6 +2338,11 @@ impl Calcifer {
     /// What `id` waits for now, as what acts on its wait reads it.
     fn waits_for(&self, id: &RunId) -> WaitKind {
         lock(&self.live).get(id).map_or(WaitKind::Other, |live| live.waits_for)
+    }
+
+    /// Whether `run` is in line, here, at its machine or for that one's GPUs.
+    pub(crate) fn waits_to_run(&self, run: &Run) -> bool {
+        queued(run) || self.waits_for(&run.id) == WaitKind::Gpus
     }
 
     /// It waits `reason`, a wait for `kind`, and for `gpus` when that's a wait for GPUs its machine said (cl-1247): followers hear the
