@@ -68,10 +68,11 @@ impl Drop for Holder {
 /// Another program takes 256 MiB at a time, up to `share` of what the computer has available, beside a model that holds two fifths of it
 /// and gives back what it's asked for. `running`: the model's frames wake the watcher; an idle one has only the kernel's own events.
 fn others_take(share: f64, running: bool) {
-    let root = contain::contain("test").expect("a delegated cgroup");
+    let namespace = contain::namespace(std::path::Path::new("contained"));
+    let root = contain::contain(&namespace).expect("a delegated cgroup");
     let others = root.parent().unwrap().join("others");
     fs::create_dir_all(&others).unwrap();
-    let scope = Scope::create("test").unwrap();
+    let scope = Scope::create(&namespace).unwrap();
     assert!(scope.cgroup_relative().is_some(), "no cgroup of its own");
 
     let available = || host_memory::available_outside() as usize / MIB;
