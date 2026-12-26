@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
+use strassen_media::edit_frame::aspect_ratio_mismatches;
 use strassen_media::resize::{
     PaddedReferenceRgba, fit_crop_rgba8_to_grid, fit_cropped_grid_dims, fit_pad_rgba8_to_grid,
     fit_padded_grid_dims,
@@ -48,6 +49,17 @@ pub fn prepared_reference_dims(src_w: u32, src_h: u32, total_cond_refs: usize) -
             .map(|(_, c)| c)
             .map_err(|e| strassen::Error::Config(e.to_string()))
     }
+}
+
+/// The picture to edit beside other references goes in at the output's size, so that each of its patches
+/// lies where it does in the output; another shape keeps its own at the output's area. In BFL's own code
+/// they match too, as the output takes the first reference's size.
+pub fn edited_reference_dims(src: (u32, u32), canvas: (u32, u32)) -> strassen_model::Result<(u32, u32)> {
+    if !aspect_ratio_mismatches(src.0, src.1, canvas.0, canvas.1) {
+        return Ok(canvas);
+    }
+    let megapixels = f64::from(canvas.0) * f64::from(canvas.1) / strassen_media::BINARY_MEGAPIXEL;
+    FLUX3_CANVAS.resolve_aspect_size("FLUX.3 Klein", src.0, src.1, megapixels)
 }
 
 pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<PaddedReferenceRgba> {
@@ -312,6 +324,16 @@ mod tests {
             &rows,
         );
         assert!(merged.contains("<obj_1>") && !merged.contains("<plan_a>") && merged.contains("red fox") && merged.contains("extra_b"));
+    }
+
+    #[test]
+    fn the_edited_picture_beside_others_has_the_outputs_size() {
+        assert_eq!(edited_reference_dims((3000, 4000), (1248, 1664)).unwrap(), (1248, 1664));
+        assert_eq!(edited_reference_dims((750, 1000), (1536, 2048)).unwrap(), (1536, 2048));
+        // Another shape keeps its own, at the output's area.
+        let (w, h) = edited_reference_dims((2000, 1000), (1024, 1024)).unwrap();
+        assert!(w == 2 * h || w.abs_diff(2 * h) <= 64);
+        assert!((950_000..=1_150_000).contains(&(w * h)));
     }
 
     #[test]

@@ -41,7 +41,8 @@ use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
+    ImageDitResolvedLayout, ModelError, PrepareMeta, ResolvedImageRef, StepCheckpointReader,
+    StepCheckpointWriter,
     TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, checked_grid_area, image_dit_package, plan_image_dit_geometry,
     resolve_prepared_or, validate_ref_grids_tokens,
@@ -58,7 +59,7 @@ use crate::layout::{
     prepare_multi_reference_rgba, prepare_single_reference_rgba, reference_canvas,
     resolve_flux3_effective_prompt,
 };
-pub use crate::layout::prepared_reference_dims;
+pub use crate::layout::{edited_reference_dims, prepared_reference_dims};
 use crate::model::{
     flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_head,
@@ -134,6 +135,39 @@ fn klein_standard_ref_rgba(
         (rgba.to_vec(), src_w, src_h)
     };
     Ok((buf, None, w, h))
+}
+
+/// Whether `r` is the picture to edit, by its role or by an edit frame, with others beside it.
+fn edited_beside_references(
+    layout: &ImageDitResolvedLayout,
+    r: &ResolvedImageRef,
+    total_cond_refs: usize,
+    patch_px: u32,
+) -> bool {
+    let framed = layout.edit_frame.is_some() && layout.references.first().is_some_and(|first| first.artifact_id == r.artifact_id);
+    (r.is_edit || framed) && total_cond_refs > 1 && patch_px == FLUX3_PATCH_PX
+}
+
+fn klein_ref_rgba(
+    rgba: &[u8],
+    (src_w, src_h): (u32, u32),
+    layout: &ImageDitResolvedLayout,
+    r: &ResolvedImageRef,
+    total_cond_refs: usize,
+    patch_px: u32,
+) -> Result<(Vec<u8>, Option<Vec<u8>>, u32, u32)> {
+    if !edited_beside_references(layout, r, total_cond_refs, patch_px) {
+        return klein_standard_ref_rgba(rgba, (src_w, src_h), total_cond_refs, patch_px);
+    }
+    let (w, h) = (r.prep_width, r.prep_height);
+    if (src_w, src_h) == (w, h) {
+        return Ok((rgba.to_vec(), None, w, h));
+    }
+    let rgba = resize_cover_crop_rgba8(
+        rgba, src_w as usize, src_h as usize, w as usize, h as usize, RoundingMode::HalfAwayFromZero,
+    )
+    .map_err(|e| AuthorError::InvalidOp { op: "flux3_klein::edited_reference".into(), detail: e.to_string() })?;
+    Ok((rgba, None, w, h))
 }
 
 /// Canonical Qwen3-VL-4B chat prompt framing for FLUX.3 Klein.
@@ -1447,14 +1481,16 @@ async fn run_klein_entrypoint<'r>(
             req,
             layout,
             klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
-            |_, canvas_dims| {
-                if patch_px == FLUX3_PATCH_PX {
+            |r, canvas_dims| {
+                if edited_beside_references(layout, r, total_cond_refs, patch_px) {
+                    Ok((r.prep_width, r.prep_height))
+                } else if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
+            |rgba, dims, r| klein_ref_rgba(rgba, dims, layout, r, total_cond_refs, patch_px),
         )
         .await?;
         let mut ref_tensors =
@@ -1969,6 +2005,9 @@ fn build_klein_layout(
                     (ew, eh)
                 }
             } else { (sw, sh) };
+            if idx == 0 && (has_edit_target || ef.is_some()) && total_cond_refs > 1 {
+                return edited_reference_dims((rw, rh), (ew, eh));
+            }
             prepared_reference_dims(rw, rh, total_cond_refs).map_err(|e| ModelError::InvalidInput(e.to_string()))
         },
     )?;
@@ -2087,13 +2126,15 @@ mod tests {
             edit_frame,
             klein_ref_prep_policy(patch_px, 4, interior_preserve),
             |canvas_dims| {
-                if patch_px == FLUX3_PATCH_PX {
+                if edited_beside_references(layout, &layout.references[idx], total_cond_refs, patch_px) {
+                    Ok((layout.references[idx].prep_width, layout.references[idx].prep_height))
+                } else if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
                 } else {
                     Ok(canvas_dims)
                 }
             },
-            |buf, dims| klein_standard_ref_rgba(buf, dims, total_cond_refs, patch_px),
+            |buf, dims| klein_ref_rgba(buf, dims, layout, &layout.references[idx], total_cond_refs, patch_px),
         )
     }
 
@@ -2520,7 +2561,7 @@ mod tests {
             expected_tall
         );
 
-        // 3. Multi-ref with primary outpaint keeps admission ref tokens aligned with multi-ref cap.
+        // 3. Multi-ref with primary outpaint: the picture to edit has the canvas's area, the other 1 MP.
         let staged_multi = make_staged(&[("img0", 1024, 1024), ("img1", 1024, 1024)]);
         let multi_hints = pkg
             .prepare_invocation(
@@ -2543,14 +2584,11 @@ mod tests {
         let multi_layout = multi_hints.prepared_state::<KleinResolvedLayout>().unwrap();
         let expected_4mp_wide = resolve_flux3_klein_size(2048, 1024, 4.0).unwrap();
         assert_eq!((multi_layout.width, multi_layout.height), expected_4mp_wide);
-        // Under `cr-584`, multi-ref edits keep reference 0 clean & unpadded (overlap 1024x1024)
-        // and disable `edit_preserve` interior locking/pasting.
+        // Multi-ref edits keep reference 0 clean & unpadded (its whole overlap) and disable
+        // `edit_preserve` interior locking/pasting.
         assert!(multi_hints.features.get("edit_preserve").is_none());
-        let expected_multi_prep = prepared_reference_dims(1024, 1024, 2).unwrap();
-        assert_eq!(
-            (multi_layout.references[0].prep_width, multi_layout.references[0].prep_height),
-            expected_multi_prep
-        );
+        let sizes: Vec<_> = multi_layout.references.iter().map(|r| (r.prep_width, r.prep_height)).collect();
+        assert_eq!(sizes, [(2048, 2048), (1024, 1024)]);
 
         // 4. Pixel-level verification of `prepare_klein_reference_rgba` for pure crop and outpaint.
         let (sw, sh) = (64u32, 64u32);
