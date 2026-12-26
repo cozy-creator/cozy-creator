@@ -381,6 +381,33 @@ async fn a_project_moved_while_it_works_goes_on_where_it_is() {
     }
 }
 
+/// cl-1757: moved while a run waits for another of its turn, to go with it. The other's end at the old place would have it recorded, but the
+/// project is open where it is now, and sends it from there under the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_project_sends_nothing_more_from_where_it_was() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "moved-sending");
+    let api = computer(temp.path());
+    plain_tests::rental(&api, temp.path());
+    let was = api.projects.open(&api, &root).unwrap();
+    let on = On::Machine("rental".into());
+    let run = SubmitRun {
+        project: Some(was.id.clone()), on: on.clone(), hub: String::new(), kind: ::api::calcifer::Kind::Call, target: "minimax-h3/generate".into(), spec: Default::default(),
+        inputs: vec![], held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
+    };
+    let together = host::Host::for_project(&api, &was.id).together(&was, on);
+    let [ready, other] = [(); 2].map(|()| together.member());
+    let mut sent = Box::pin(ready.submit("a take's key", run));
+    assert!((&mut sent).now_or_never().is_none());
+    let moved = root.with_file_name("elsewhere");
+    std::fs::rename(&root, &moved).unwrap();
+    let now = api.projects.open(&api, &moved).unwrap();
+    drop(other);
+    assert_eq!(sent.await.unwrap_err().code, host::UNSENT);
+    assert!(api.projects.store(&api, &now.id).await.unwrap().keyed("a take's key").unwrap().is_none());
+    off(&api).await;
+}
+
 /// A project whose folder is gone for a moment as a run needs it answers `project_moved`, and is back before anything else asks. Here its
 /// `project.db` can't be read while `away`, so each look says so with the folder in its place. No run fails for that: each waits, and goes
 /// on by itself.
