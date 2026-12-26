@@ -8,10 +8,13 @@ def forms(text):
     for skip in range(3): b = base64.b64encode(raw[skip:]); yield b[: len(b) // 4 * 4 - 4]
 NEEDLES = {what: list(forms(text)) for what, text in WHAT.items()}; KEY = re.compile(rb"compact-[0-9a-f]{32}-\d")
 def holds(data): return [what for what, needles in NEEDLES.items() if any(n in data for n in needles)] + (["a summary's key"] if KEY.search(data) else [])
+def mounted():
+    """What a program shows as a folder (FUSE), wherever that is. A folder of the same name that isn't one is searched."""
+    return {line.split()[1] for line in open("/proc/mounts") if line.split()[2].startswith("fuse")}
 def written():
     """Every file on a disk written since the start. An open project's view isn't on one: it's a mount, read from what is as it's asked for."""
     for d, dirs, files in os.walk("/"):
-        dirs[:] = [x for x in dirs if (at := os.path.join(d, x)) not in ("/proc", "/sys", "/dev") and not (x == "view" and ".vault-runtime" in d and os.path.ismount(at))]
+        dirs[:] = [x for x in dirs if (at := os.path.join(d, x)) not in ("/proc", "/sys", "/dev") and not (x == "view" and at in mounted())]
         for f in files:
             at = os.path.join(d, f)
             try: s = os.lstat(at)
