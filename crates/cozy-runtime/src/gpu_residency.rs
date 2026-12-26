@@ -180,8 +180,10 @@ pub fn estimate_invoke_activation_working_set(
         let h = (hidden_dim as u64).max(256);
         // Bytes for each token and third of its width, with the MLP whole and cut. MiniMax H3 is the only model that states
         // its tokens; its attention is 4/3 as wide as the rest. Whole, it takes 124 KB a token at 5,376 (measured, cr-590).
-        // Cut, attention needs the most: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V,
-        // together 90 (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
+        // Cut, attention needs the most. On one card it goes by up to 8 groups of heads (`strassen::exec::heads`), whose last
+        // needs the hidden rows, their norm in both widths, its own Q, K and V and the results of all before it. On several
+        // it's whole: the hidden rows, Q, K, V and the result, 68 KB, and in 8 bits copies of Q, K and V, together 90
+        // (measured, cr-619). Sol adds a scale for each row, and two bytes and a bit for each pair of blocks of
         // 64 and each of H3's 56 heads. With several cards the buffers to exchange them come on top: Q, K, V and the
         // result by heads, and packed without a card's own share (`UlyssesRankWorkspace`), 86 KB a token on two cards
         // (measured, cr-590) and 108 on eight. For the others it's a guess: 8 BF16 tensors `[tokens of the card, h]`, and a
@@ -191,10 +193,11 @@ pub fn estimate_invoke_activation_working_set(
         let sol = copies == AttentionCopies::Sol && g.sol_steps;
         let (whole, cut) = match (g.sequence_tokens, copies) {
             (None, _) => (48, 12),
+            (Some(_), _) if cards == 1 => (69, 26),
             (Some(_), AttentionCopies::None) => (69 + exchange, 38 + exchange),
             (Some(_), _) => (69 + exchange, if sol { 51 } else { 50 } + exchange),
         };
-        let pairs = if sol { fewest.saturating_mul(fewest) / 4096 * 119 / cards } else { 0 };
+        let pairs = if sol && cards > 1 { fewest.saturating_mul(fewest) / 4096 * 119 / cards } else { 0 };
         let bytes = |tokens: u64, each: u64, beside: u64| {
             let tokens = tokens.div_ceil(cards).max(1);
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
@@ -1614,37 +1617,34 @@ mod tests {
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
         let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
-        // On every number of cards H3 offers, the least holds what the exchange allocates, and at most 2 % of it more.
+        // On every number of cards H3 offers, the least holds whole attention, 90 KB a token, and what the exchange allocates,
+        // and at most 2 % of that more.
         for cards in [2, 4, 7, 8] {
-            let least = |ranks, tokens| {
-                estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, ranks, EightBit).1
-            };
             let plan = strassen::dist::UlyssesPlan::new(cards, 20_000 * cards, 56, 128).unwrap();
             let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
             let exchanged = (4 * 2 * (plan.head_shard_elems(0) + packed)) as u64;
-            let held = least(cards, 20_000 * cards as u32) - least(1, 20_000);
+            let geometry = video(20_000 * cards as u32);
+            let held = estimate_invoke_activation_working_set(Some(geometry), 5376, 0, cards, EightBit).1 - 20_000 * 50 * 5376 / 3;
             let page = 2 * MIB;
             assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
-        // 5 s with a clip as long, on cards: the least plan took 7,040 MiB beside its weights in dense steps. 75,463 tokens
-        // took 6,516 in those and 6,850 with Sol, 37,746 took 3,400 (cr-619).
-        let least = |copies, tokens| {
-            let geometry = video(tokens).with_sol_steps(true);
-            estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies).1 / MIB
-        };
-        for (copies, tokens, taken) in [(EightBit, 81_162, 7040), (EightBit, 75_463, 6516), (Sol, 75_463, 6850), (Sol, 37_746, 3400)] {
-            let least = least(copies, tokens);
-            assert!(least <= taken && least + 130 > taken, "{copies:?} {tokens}: {least} of {taken} MiB");
+        // On one card the attention goes by groups of heads where a step doesn't fit whole. The planner's least for 15 s from
+        // text is 4,754 MiB beside the weights, dense and with Sol (minimax-h3's
+        // `a_step_of_15_s_fits_in_6_gib_by_groups_of_heads`).
+        let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
+        assert!((4754..4754 + 100).contains(&least(109_190)), "{} MiB", least(109_190));
+        for copies in [AttentionCopies::None, EightBit, Sol] {
+            let admit = |limit, tokens| admit_in(copies, limit, video(tokens).with_sol_steps(true));
+            assert!(admit(6, 81_162).is_ok(), "5 s with a clip as long");
+            assert!(admit(6, 109_190).is_ok(), "15 s from text");
+            assert!(refused(admit(6, 120_000)));
+            assert!(refused(admit(10, 233_174)));
+            assert!(admit(12, 233_174).is_ok(), "15 s with a clip as long");
         }
-        let clip = video(81_162);
-        assert!(refused(admit(6, clip)));
-        assert!(admit(8, clip).is_ok());
-        assert!(admit_in(Sol, 8, clip).is_ok(), "none of its steps come late enough for Sol");
-        assert!(refused(admit_in(Sol, 8, clip.with_sol_steps(true))));
-        assert!(admit_in(Sol, 10, clip.with_sol_steps(true)).is_ok());
-        assert!(admit(6, video(37_838)).is_ok());
-        // Attention in 16 bits needs less, whoever chose it: 5 s with 6 s of clip then fit in 8 GiB.
+        // On several it stays whole, and in 16 bits needs less, whoever chose it.
+        let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies).1;
+        assert!(on_two(AttentionCopies::None) < on_two(EightBit) && on_two(EightBit) < on_two(Sol));
         for (profile, pinned, arch, copies) in [
             (InferenceProfile::Fast, None, SmArch::Sm89, Sol),
             (InferenceProfile::Fast, Some(AttentionBackend::Auto), SmArch::Sm120, Sol),
@@ -1656,12 +1656,11 @@ mod tests {
             (InferenceProfile::Fast, None, SmArch::Sm90, AttentionCopies::None),
         ] {
             assert_eq!(AttentionCopies::of(profile, pinned, arch), copies, "{profile:?} {pinned:?} {arch:?}");
-            assert_eq!(refused(admit_in(copies, 8, video(90_000))), copies != AttentionCopies::None);
         }
         // A clip counts as thinned out as it can be, but others make room for all of it.
         let thinned = admit_in(AttentionCopies::None, 6, sized.with_sequence_tokens(56_940, 81_182)).unwrap();
         assert_eq!(thinned.peak_activation_bytes, admit(24, video(81_182)).unwrap().peak_activation_bytes);
-        assert!(thinned.min_activation_bytes < 3800 * MIB);
+        assert!(thinned.min_activation_bytes < 2600 * MIB);
     }
 
     #[test]

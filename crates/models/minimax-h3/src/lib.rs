@@ -1204,7 +1204,8 @@ mod tests {
     use crate::plugin_video_req::h3_turbo_sparse_schedule;
     use strassen::author::MemoryWeightResolver;
     use strassen::exec::kernels::ExecTarget;
-    use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+    use strassen::exec::schedule_opt::act_quant_layout;
+    use strassen::exec::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepared, compile_plan_ladder_prepared_with_policy};
     use strassen::exec::{AttentionMask, Sparsity, WeightEncoding, bind_cuda_plan};
     use strassen::prelude::*;
     use strassen::SmArch;
@@ -1334,6 +1335,138 @@ mod tests {
         bind_cuda_plan(&g, plan).expect("H3 DiT block (Sol INT8 + partial RoPE + SwiGluLinear + INT8 GEMM) binds on Sm120");
         assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "block_sparse_attention_int8_mma"));
         assert!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "gemm_int8_mma"));
+    }
+
+    /// What a kernel asks for beside its operands: comfy-kitchen's attention in 8 bits a copy of Q, K and V and with Sol
+    /// tables for each head, a projection in 8 bits its input in 8 bits, and any other little.
+    fn room_of_its_own(graph: &strassen::exec::graph::OpGraph, node: &strassen::exec::graph::OpNode) -> u64 {
+        use strassen::exec::graph::OpKind;
+        let input = graph.value_desc(node.inputs[0]).unwrap();
+        match &node.op {
+            OpKind::Attention(params) => {
+                let rows = input.shape[1];
+                let scales = 3 * rows / 2;
+                let for_sol = if matches!(params.mask, AttentionMask::Dense) { 0 } else { 43 * rows + rows * rows / 4096 * 17 / 8 };
+                ((3 * rows * params.head_dim + scales + for_sol) * params.heads) as u64
+            }
+            OpKind::Linear { .. } => act_quant_layout(input.shape[0], input.shape[1]).unwrap().1,
+            OpKind::SwiGluLinear { .. } => act_quant_layout(input.shape[0], input.shape[1] / 2).unwrap().1,
+            _ => 1 << 20,
+        }
+    }
+
+    /// What a whole step of 15 s from text needs, first and last layer included, with its attention in groups of heads. 8 GiB
+    /// leave some 7,490 MiB on an RTX 4090, 6 GiB leave 5,440 (cr-619).
+    #[test]
+    fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
+        let mut cfg = MinimaxH3Config::fl2va();
+        // Every block needs the same, and checking each plan of all 50 takes an unoptimized build minutes.
+        let blocks = std::mem::replace(&mut cfg.num_layers, 4);
+        let geom = H3SequenceGeometry::build(H3_DEFAULT_WIDTH, H3_DEFAULT_HEIGHT, 362, 36, Vec::new()).unwrap();
+        let (rows, text, audio, video) = (geom.total_tokens, 36, geom.audio_tokens, geom.target_video_tokens);
+        let (h, ff, inner) = (cfg.hidden_size as usize, cfg.ffn_dim as usize, cfg.attn_inner_dim() as usize);
+        let (hd, half) = (cfg.attention_head_dim as usize, H3_ROPE_HALF_ROTARY_DIM);
+        let (video_width, audio_width) = (cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize);
+        let mut r = MemoryWeightResolver::new();
+        let mut weight = |key: String, shape: Vec<usize>, encoding| _ = r.insert_shaped("model", format!("{key}.weight"), shape, encoding).unwrap();
+        weight("proj_in".into(), vec![h, video_width], WeightEncoding::F32);
+        weight("audio_proj_in".into(), vec![h, audio_width], WeightEncoding::F32);
+        weight("norm_out.norm".into(), vec![h], WeightEncoding::Bf16);
+        for i in 0..cfg.num_layers {
+            let p = format!("transformer_blocks.{i}");
+            weight(format!("{p}.attn.norm_q"), vec![hd], WeightEncoding::Bf16);
+            weight(format!("{p}.attn.norm_k"), vec![hd], WeightEncoding::Bf16);
+            for (key, shape) in [
+                ("attn.to_q", [inner, h]),
+                ("attn.to_k", [inner, h]),
+                ("attn.to_v", [inner, h]),
+                ("attn.to_out.0", [h, inner]),
+                ("ff.net.0.proj", [2 * ff, h]),
+                ("ff.net.2", [h, ff]),
+            ] {
+                weight(format!("{p}.{key}"), shape.to_vec(), WeightEncoding::Int8);
+            }
+        }
+        for key in ["proj_in", "audio_proj_in"] {
+            r.insert_shaped("model", format!("{key}.bias"), vec![h], WeightEncoding::F32).unwrap();
+        }
+        let segment = |start, len, tag| crate::runner::H3PackedSegment { start, len, t_slot: 0, tag };
+        let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, SmArch::Sm89);
+        // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
+        for (step_idx, kernel, on_a_card) in [
+            (0, "attention_int8_mma", [10_358, 6_996, 5_500, 5_126]),
+            (6, "block_sparse_attention_int8_mma", [10_940, 7_662, 5_500, 5_126]),
+        ] {
+            let spec = crate::runner::H3Ref2VaStepSpec {
+                blocks: crate::runner::H3DitBlockSpec {
+                    segments: vec![segment(0, text, H3_TEXT_TAG), segment(text, audio, H3_AUDIO_TAG), segment(text + audio, video, H3_VIDEO_TAG)],
+                    step_idx,
+                    total_steps: 8,
+                    global_seq_len: rows,
+                    protected_prefix: text + audio,
+                    attn_policy: policy.clone(),
+                    outlier_key_blocks: vec![false; cfg.num_layers],
+                    sequence_parallel: false,
+                    ff_stripes: 8,
+                    fold_norm_weights: true,
+                },
+                pack_runs: vec![
+                    crate::runner::H3PackRun::Static { offset: 0, len: text },
+                    crate::runner::H3PackRun::TargetAudio { offset: 0, len: audio },
+                    crate::runner::H3PackRun::TargetVideo { offset: 0, len: video },
+                ],
+                target_video_len: video,
+                target_audio_len: audio,
+                update_video: true,
+                update_audio: true,
+                video_proj_name: None,
+            };
+            let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
+            let inputs = [
+                ("video", of(&[video, video_width], DType::F32)),
+                ("audio", of(&[audio, audio_width], DType::F32)),
+                ("text", of(&[text, h], DType::Bf16)),
+                ("adaln", of(&[blocks, 3, 6, h], DType::Bf16)),
+                ("norm_out", of(&[2, 2, h], DType::Bf16)),
+                ("cos", of(&[rows, half], DType::F32)),
+                ("sin", of(&[rows, half], DType::F32)),
+                ("video_head", of(&[video_width, h], DType::F32)),
+                ("video_bias", of(&[video_width], DType::F32)),
+                ("audio_head", of(&[audio_width, h], DType::F32)),
+                ("audio_bias", of(&[audio_width], DType::F32)),
+                ("dt", of(&[1], DType::F32)),
+            ];
+            let g = Ops::record_multi(&inputs, &r, |ops, xs| {
+                let (video, audio) = crate::runner::forward_h3_ref2va_dit_velocities(
+                    ops, &cfg, &spec, xs[0], Some(xs[1]), Some(xs[2]), None, xs[3], xs[4], xs[5], xs[6], Some((xs[7], xs[8])), Some((xs[9], xs[10])),
+                )?;
+                Ok(vec![ops.add(xs[0], ops.scale_by(video.unwrap(), xs[11])?)?, ops.add(xs[1], ops.scale_by(audio.unwrap(), xs[11])?)?])
+            })
+            .unwrap();
+            // Every plan there is within `usable` is checked as it is before it runs, those whose weights come and go too.
+            let plans = |graph: &strassen::exec::graph::OpGraph, tight, usable| {
+                let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+                let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
+                let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
+                for plan in ladder.plans().unwrap() {
+                    assert!(!tight || plan.quant_act_scratch_bytes > 0);
+                    strassen::exec::check::verify_schedule(graph, plan).unwrap();
+                    bind_cuda_plan(graph, plan).unwrap();
+                    assert!(plan.arena.kernel_choices.iter().any(|choice| choice.kernel_id == kernel));
+                }
+                ladder.least_bytes().unwrap()
+            };
+            let in_groups = |groups| {
+                let cut = strassen::exec::heads::in_groups(&g, groups).expect("H3's attention can be taken apart");
+                let least = plans(&cut, true, 60 << 30);
+                assert_eq!(plans(&cut, true, least), least);
+                least >> 20
+            };
+            let whole = plans(&g, false, 60 << 30) >> 20;
+            let calculated = [whole, in_groups(2), in_groups(4), in_groups(8)];
+            eprintln!("15 s, {kernel}: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
+            assert!(calculated.iter().zip(on_a_card).all(|(&calculated, card): (&u64, u64)| calculated.abs_diff(card) <= 4), "{calculated:?} for {on_a_card:?}");
+        }
     }
 
     #[test]
