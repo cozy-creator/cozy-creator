@@ -324,6 +324,8 @@ impl Service {
                 "tensorfs: completed boot lease reconciliation -> Active"
             );
         }
+        // The store deletes nothing before that. A vault's runs are looked at as it opens (`open_scope`).
+        if self.engine.sealed_vault().is_none() { self.engine.finish_purges(); }
         Ok(())
     }
     /// Observation only. Unknown births stay reserved; CPU dispatch stays available.
