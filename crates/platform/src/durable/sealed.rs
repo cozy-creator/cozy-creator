@@ -293,6 +293,10 @@ unsafe extern "C" fn open_file(
                 if methods.xShmMap.is_some() {
                     methods.xShmLock = Some(lock);
                     methods.xShmUnmap = Some(unmap);
+                    #[cfg(all(test, unix))]
+                    {
+                        methods.xShmBarrier = Some(between);
+                    }
                 }
                 methods.xFileControl = Some(control);
                 methods.xWrite = Some(copy);
@@ -365,7 +369,37 @@ unsafe fn words<'a>(database: *mut ffi::sqlite3_file) -> Option<&'a [AtomicU32]>
     }
 }
 
-/// What the index of the log of `database` says.
+// What this thread does once, as it next is between the two copies of the index's header that it writes.
+#[cfg(all(test, unix))]
+thread_local!(pub(super) static BETWEEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) });
+
+#[cfg(all(test, unix))]
+unsafe extern "C" fn between(file: *mut ffi::sqlite3_file) {
+    // SAFETY: SQLite's own call, on its own method. It also makes it between its two reads of the header, which is whole then.
+    unsafe {
+        (*(*ours(file)).own).xShmBarrier.expect("it has one")(file);
+        let differ = |words: &[AtomicU32]| {
+            (0..12).any(|at| {
+                words[at].load(Ordering::SeqCst) != words[at + 12].load(Ordering::SeqCst)
+            })
+        };
+        if words(file).is_some_and(differ)
+            && let Some(then) = BETWEEN.take()
+        {
+            then();
+        }
+    }
+}
+
+/// Leaves the index of the log of `database` as a writer does that dies between the two.
+#[cfg(all(test, unix))]
+pub(super) fn dies_between(database: &Connection) {
+    // SAFETY: an open file of this module's.
+    let words = unsafe { words(file(database).unwrap()) }.unwrap();
+    words[12 + 2].fetch_add(1, Ordering::SeqCst);
+}
+
+/// What the index of the log of `database` says. None while a writer is between the two copies of its header.
 unsafe fn index(database: *mut ffi::sqlite3_file) -> Option<Index> {
     // SAFETY: as above, and only read here.
     let words = unsafe { words(database)? };
@@ -681,7 +715,12 @@ unsafe extern "C" fn copy(
     unsafe {
         if (*ours(file)).copies == Copies::Unknown {
             let log = (*ours(file)).log;
-            if !index(file).is_some_and(|index| whole(log, &index)) {
+            // A writer is just between the two copies of the index's header, or died there: that says nothing of the log. SQLite takes this
+            // for a reader in the way and copies nothing now. The next checkpoint does, and has the index made anew if nobody writes it.
+            let Some(index) = index(file) else {
+                return ffi::SQLITE_BUSY;
+            };
+            if !whole(log, &index) {
                 let why = io::Error::other("a part of it isn't on the disk as it was written");
                 (*ours(log)).shared.as_ref().expect("a log").refuse(why);
                 return ffi::SQLITE_IOERR_READ;

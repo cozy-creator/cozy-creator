@@ -680,3 +680,49 @@ fn a_checkpoint_flushes_what_another_saved() {
     copy_all(&project.writer, "PASSIVE").unwrap();
     assert_eq!(project.cut(), 6);
 }
+
+/// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,
+/// can't tell what the log holds: it copies nothing, and no save is refused for it.
+#[test]
+fn a_checkpoint_beside_a_half_written_index_refuses_no_save() {
+    for dies in [false, true] {
+        let project = Project::new();
+        let other = open(&project.path);
+        sealed::flushed_by(&other, &project.durable).unwrap();
+        put(&project.writer, 6).unwrap();
+        let ((tell, writer), (go, goes)) = (mpsc::channel(), mpsc::channel::<()>());
+        // The checkpoint has read the index, and flushes the log before it copies.
+        disk().as_mut().unwrap().during = Some(Box::new(move || {
+            if dies {
+                sealed::dies_between(&other);
+                return;
+            }
+            let (stops, stopped) = mpsc::channel();
+            let writes = thread::spawn(move || {
+                sealed::BETWEEN.set(Some(Box::new(move || {
+                    stops.send(()).unwrap();
+                    let _ = goes.recv();
+                })));
+                put(&other, 7).unwrap();
+            });
+            stopped.recv().unwrap();
+            tell.send(writes).unwrap();
+        }));
+        let copied = || {
+            let ask = "PRAGMA wal_checkpoint(PASSIVE)";
+            let row = |row: &rusqlite::Row| Ok([row.get(1)?, row.get(2)?]);
+            project.writer.query_row(ask, [], row)
+        };
+        let [pages, there]: [i64; 2] = copied().unwrap();
+        assert!(there < pages, "{there} of {pages}: it met nobody");
+        let mut last = 6;
+        if !dies {
+            go.send(()).unwrap();
+            writer.recv().unwrap().join().unwrap();
+            last = 7;
+        }
+        project.save(last + 1).unwrap();
+        let [pages, there] = copied().unwrap();
+        assert_eq!((there, project.cut()), (pages, last + 1));
+    }
+}
