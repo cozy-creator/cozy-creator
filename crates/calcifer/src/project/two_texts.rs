@@ -1,8 +1,10 @@
 //! A text that two computers each wrote anew before they synced (cl-1574). One of the two stands whole, the same on every computer; the other is
 //! kept beside it, so that the project's warnings name it and Undo brings it.
+use api::calcifer::node::plain;
 use serde::Deserialize;
 
 use super::super::{edits::{Merged, anew, merged}, written::text_renamed};
+use super::two_tools::{Apart, At, Put};
 use super::*;
 
 /// A text that didn't stand has an entry of its own at the root of the document, which a build that doesn't know it carries along.
@@ -38,6 +40,9 @@ fn key_of(id: &str, field: &str, text: &str) -> String {
     format!("{BESIDE}{}", &hex::encode(key.finalize())[..32])
 }
 
+/// Where two sides parted, and the boxes that both changed since, by their heads.
+type Pairs = BTreeMap<(Vec<ChangeHash>, Vec<ChangeHash>), (Vec<ChangeHash>, BTreeSet<String>)>;
+
 /// A box, by id, and the keys to a text in its fields.
 type Place = (String, Vec<String>);
 
@@ -52,8 +57,8 @@ struct Both {
     other: String,
     /// Not one text object on both sides, so the merge has put nothing of the two together.
     apart: bool,
-    /// One side has no such field any more.
-    gone: bool,
+    /// One side has no such field any more; whether it's the other one.
+    gone: Option<bool>,
 }
 
 impl Both {
@@ -71,10 +76,10 @@ impl Both {
 }
 
 impl Document {
-    /// Decides each text that `sides` changed apart, where it's two texts now and not two changes of one. It goes by what the sides say at the
-    /// place, not by how the merge put their letters together. The others' words are parted (`part_words`). After `settle_names`. Whether it
-    /// changed any.
-    pub(in crate::project) fn settle_texts(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
+    /// Decides each text that `sides` changed apart, where it's two texts now and not two changes of one, and which of a box's settings stand
+    /// (`settings_of_both`). It goes by what the sides say at the place, not by how the merge put it together. The other words are parted
+    /// (`part_words`). After `settle_names`. Whether it changed any.
+    pub(in crate::project) fn settle_boxes(&mut self, sides: &[ChangeHash]) -> Result<bool, Error> {
         let mut sides = sides.to_vec();
         sides.sort_unstable();
         let Some(boxes) = self.doc.get(ROOT, "boxes").map_err(invalid)?.filter(|_| sides.len() > 1).map(|(_, boxes)| boxes) else { return Ok(false) };
@@ -83,13 +88,14 @@ impl Document {
         let mut stands: BTreeMap<Place, (ObjId, String)> = BTreeMap::new();
         // The texts that don't stand there, and those that one of them has become since.
         let (mut beside, mut gone): (BTreeMap<Place, (ObjId, BTreeSet<String>)>, BTreeSet<String>) = (BTreeMap::new(), BTreeSet::new());
+        let mut pairs = Pairs::new();
         // More than two go in pairs: each with what's decided of those before it.
         for nth in 1..sides.len() {
             let (before, side) = (&sides[..nth], &sides[nth..=nth]);
-            let parted = self.parted(before, side);
-            let changed = self.boxes_changed(&boxes, &parted, before)?;
-            let mut both = self.boxes_changed(&boxes, &parted, side)?;
-            both.retain(|id| changed.contains(id) && names.contains_key(id));
+            let (parted, mut both) = self.pair(&mut pairs, &boxes, &names, before, side)?;
+            let knows = |lost: &Lost, heads: &[ChangeHash]| self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some());
+            // Also where all that one of them changed is what it tells of.
+            both.extend(kept.iter().filter(|lost| names.contains_key(&lost.id) && knows(lost, before) != knows(lost, side)).map(|lost| lost.id.clone()));
             if both.is_empty() {
                 continue;
             }
@@ -113,8 +119,7 @@ impl Document {
                     let (becomes, written, place) = (text.becomes(), text.written(), (id.clone(), text.steps.clone()));
                     // One that lost before is told of beside what stands by now, if one side changed that and didn't know of the other.
                     for lost in kept.iter().filter(|lost| lost.id == id && lost.field == text.steps[0] && lost.text != text.was) {
-                        let knows = |heads: &[ChangeHash]| self.doc.get_at(ROOT, lost.key(), heads).is_ok_and(|held| held.is_some());
-                        if text.one == lost.stands && knows(before) && !knows(side) || text.other == lost.stands && knows(side) && !knows(before) {
+                        if text.one == lost.stands && knows(lost, before) && !knows(lost, side) || text.other == lost.stands && knows(lost, side) && !knows(lost, before) {
                             beside.entry(place.clone()).or_insert_with(|| (text.parent.clone(), BTreeSet::new())).1.insert(lost.text.clone());
                         }
                     }
@@ -142,14 +147,16 @@ impl Document {
                 }
             }
         }
+        let (settings, apart) = self.settle_settings(&mut pairs, &boxes, &names, &sides)?;
         let mut puts = vec![];
         for ((_, steps), (parent, words)) in stands {
             if self.words_in(&parent, &steps)? != words {
                 puts.push((parent, steps.into_iter().next_back().expect("a place"), words));
             }
         }
-        if !puts.is_empty() {
-            let leaves = format!("{:?}", puts.iter().map(|(parent, key, words)| (parent.to_string(), key, words)).collect::<Vec<_>>());
+        if !puts.is_empty() || !settings.is_empty() {
+            let texts = puts.iter().map(|(parent, key, words)| (parent.to_string(), key, words)).collect::<Vec<_>>();
+            let leaves = format!("{texts:?}{:?}", settings.iter().map(Put::leaves).collect::<Vec<_>>());
             self.alike(&leaves, |held| {
                 // A text of its own, not the mixed one made right: letters put back in it would be new ones, and what another goes on typing on the
                 // old ones would land beside them.
@@ -157,6 +164,7 @@ impl Document {
                     let text = held.doc.put_object(parent, key.as_str(), ObjType::Text).map_err(invalid)?;
                     held.doc.splice_text(&text, 0, 0, words).map_err(invalid)?;
                 }
+                held.put_right(&settings)?;
                 held.doc.commit();
                 held.read_again()
             })?;
@@ -171,6 +179,9 @@ impl Document {
                 rows.insert(lost.key(), lost.row());
             }
         }
+        let (apart, ended) = self.apart_rows(apart);
+        rows.extend(apart);
+        gone.extend(ended);
         gone.retain(|key| !rows.contains_key(key) && self.projection.contains_key(key));
         rows.retain(|key, row| root_value(&self.projection, key) != Some(row));
         if !gone.is_empty() || !rows.is_empty() {
@@ -185,7 +196,78 @@ impl Document {
                 held.read_again()
             })?;
         }
-        Ok(parted || !puts.is_empty() || !gone.is_empty() || !rows.is_empty())
+        Ok(parted || !puts.is_empty() || !settings.is_empty() || !gone.is_empty() || !rows.is_empty())
+    }
+
+    /// How the settings of the boxes that `sides` changed apart are set right, and what the sides had whose tool doesn't stand, by its key. One side
+    /// has the tool that stands, and each other is measured against it.
+    fn settle_settings(&mut self, pairs: &mut Pairs, boxes: &ObjId, names: &Names, sides: &[ChangeHash]) -> Result<(Vec<Put>, BTreeMap<String, Apart>), Error> {
+        let called: Vec<Side> = sides.iter().map(|side| self.called_at(boxes, std::slice::from_ref(side), names)).collect();
+        // What's told of already stays so where a side goes on without knowing.
+        let kept = self.apart_unknown(boxes, sides, &called)?;
+        let (mut puts, mut apart): (Vec<Option<Put>>, BTreeMap<String, Apart>) = (vec![], kept.clone());
+        let (mut ids, mut called_then) = (BTreeSet::new(), BTreeMap::new());
+        for second in 1..sides.len() {
+            for first in 0..second {
+                let (parted, both) = self.pair(pairs, boxes, names, &sides[first..=first], &sides[second..=second])?;
+                called_then.insert((first, second), self.called_at(boxes, &parted, names));
+                ids.extend(both);
+            }
+        }
+        for id in &ids {
+            let tool = |fields: Option<ObjId>, heads: &[ChangeHash]| {
+                let (value, tool) = self.doc.get_at(fields?, "tool", heads).ok()??;
+                said_at(&self.doc, &tool, value, heads).ok()?.as_str().map(|tool| plain(tool).to_owned())
+            };
+            let Some(now) = self.fields_at_heads(boxes, id, &self.heads) else { continue };
+            let stands = tool(Some(now.clone()), &self.heads);
+            let own = sides.iter().position(|side| tool(self.fields_at_heads(boxes, id, std::slice::from_ref(side)), std::slice::from_ref(side)) == stands).unwrap_or(0);
+            // By place, which side's value it is: of two that aren't the same, neither is put.
+            let mut at: BTreeMap<String, usize> = BTreeMap::new();
+            for nth in (0..sides.len()).filter(|nth| *nth != own) {
+                let (first, second) = (own.min(nth), own.max(nth));
+                let (parted, both) = self.pair(pairs, boxes, names, &sides[first..=first], &sides[second..=second])?;
+                if !both.contains(id) {
+                    continue;
+                }
+                let state = |heads| self.fields_at_heads(boxes, id, heads);
+                let was = At { heads: &parted, fields: state(&parted), called: &called_then[&(first, second)] };
+                let [one, other] = [first, second].map(|side| At { heads: &sides[side..=side], fields: state(&sides[side..=side]), called: &called[side] });
+                let (found, had, went_on) = self.settings_of_both(id, &now, &was, &one, &other, &kept)?;
+                went_on.iter().for_each(|key| _ = apart.entry(key.clone()).and_modify(|apart| apart.other.clear()));
+                apart.extend(had.map(|had| (had.key(), had)));
+                for put in found {
+                    let place = put.place();
+                    match at.get(&place) {
+                        None => {
+                            at.insert(place, puts.len());
+                            puts.push(Some(put));
+                        }
+                        Some(&nth) if puts[nth].as_ref() != Some(&put) => puts[nth] = None,
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+        Ok((puts.into_iter().flatten().collect(), apart))
+    }
+
+    /// Where two sides parted, and the boxes that both changed since.
+    fn pair(&mut self, pairs: &mut Pairs, boxes: &ObjId, names: &Names, one: &[ChangeHash], other: &[ChangeHash]) -> Result<(Vec<ChangeHash>, BTreeSet<String>), Error> {
+        let key = (one.to_vec(), other.to_vec());
+        if !pairs.contains_key(&key) {
+            let parted = self.parted(one, other);
+            let changed = self.boxes_changed(boxes, &parted, one)?;
+            let mut both = self.boxes_changed(boxes, &parted, other)?;
+            both.retain(|id| changed.contains(id) && names.contains_key(id));
+            pairs.insert(key.clone(), (parted, both));
+        }
+        Ok(pairs[&key].clone())
+    }
+
+    pub(super) fn fields_at_heads(&self, boxes: &ObjId, id: &str, heads: &[ChangeHash]) -> Option<ObjId> {
+        let (_, held) = self.doc.get_at(boxes, id, heads).ok()??;
+        self.doc.get_at(&held, "fields", heads).ok()?.map(|(_, fields)| fields)
     }
 
     /// The words at the end of `steps`, in the map `parent`.
@@ -256,19 +338,23 @@ impl Document {
     fn texts_of_both(&self, boxes: &ObjId, id: &str, heads: [&[ChangeHash]; 3]) -> Result<Vec<Both>, Error> {
         let Some((_, held)) = self.doc.get(boxes, id).map_err(invalid)? else { return Ok(vec![]) };
         let Some((AmValue::Object(ObjType::Map), fields)) = self.doc.get(&held, "fields").map_err(invalid)? else { return Ok(vec![]) };
-        let at = |heads: &[ChangeHash]| {
-            let (_, held) = self.doc.get_at(boxes, id, heads).ok()??;
-            self.doc.get_at(&held, "fields", heads).ok()?.map(|(_, fields)| fields)
-        };
-        let sides = heads.map(at);
-        let tools = [1, 2].map(|side| self.doc.get_at(sides[side].as_ref()?, "tool", heads[side]).ok()?.map(|(value, id)| said_at(&self.doc, &id, value, heads[side]).ok()));
+        let sides = heads.map(|heads| self.fields_at_heads(boxes, id, heads));
+        let tools = [1, 2].map(|side| {
+            let (value, id) = self.doc.get_at(sides[side].as_ref()?, "tool", heads[side]).ok()??;
+            said_at(&self.doc, &id, value, heads[side]).ok()?.as_str().map(|tool| plain(tool).to_owned())
+        });
         let tool = root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)?.get("fields")?.get("tool"));
         let mut found = vec![];
         let look = Look { doc: &self.doc, prose: Prose::of(tool, self.packages.as_deref()), heads };
         look.map(&fields, sides, &mut vec![], &mut found)?;
-        // A field that went with another tool stays gone.
+        // A field that another tool took out is there if the tool that stands has it, and else goes (`settings_of_both`).
         if tools[0] != tools[1] {
-            found.retain(|text| text.steps.len() > 1 || !text.gone);
+            let one_stands = tools[0].as_deref() == tool.and_then(Value::as_str).map(plain);
+            found.retain_mut(|text| {
+                let Some(one_has) = text.gone.filter(|_| text.steps.len() == 1) else { return true };
+                *if one_has { &mut text.other } else { &mut text.one } = text.was.clone();
+                one_has == one_stands
+            });
         }
         Ok(found)
     }
@@ -299,7 +385,7 @@ impl Look<'_> {
             let text = held.iter().any(|held| is(held, ObjType::Text));
             if self.prose.has(&key) || text && self.prose.keeps(&key) {
                 let apart = !(is(&held[1], ObjType::Text) && is(&held[2], ObjType::Text)) || held[1].as_ref().map(|(_, id)| id) != held[2].as_ref().map(|(_, id)| id);
-                let gone = held[0].is_some() && (held[1].is_none() || held[2].is_none());
+                let gone = (held[0].is_some() && held[1].is_some() != held[2].is_some()).then_some(held[1].is_some());
                 let mut words = held.into_iter().zip(self.heads).map(|(held, heads)| match held {
                     Some((value, id)) => Ok(match said_at(self.doc, &id, value, heads)? {
                         Value::String(words) => Some(words),
@@ -387,7 +473,8 @@ fn says(value: &Value, words: &str) -> bool {
 /// changed that text.
 pub(in crate::project) fn with_lost(found: &Value, wanted: &Value, lost: &Lost) -> Value {
     match (found, wanted) {
-        (Value::String(stands), Value::String(was)) if *stands == lost.stands && anew(stands, was) => lost.text.clone().into(),
+        // An empty field stands against no text: the step brings back what it emptied.
+        (Value::String(stands), Value::String(was)) if !stands.is_empty() && *stands == lost.stands && anew(stands, was) => lost.text.clone().into(),
         (Value::Array(items), Value::Array(were)) if items.len() == were.len() => items.iter().zip(were).map(|(found, wanted)| with_lost(found, wanted, lost)).collect(),
         (Value::Object(fields), Value::Object(were)) => {
             were.iter().map(|(key, wanted)| (key.clone(), fields.get(key).map_or_else(|| wanted.clone(), |found| with_lost(found, wanted, lost)))).collect::<Map<_, _>>().into()

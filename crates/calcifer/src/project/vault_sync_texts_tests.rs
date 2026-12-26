@@ -3,7 +3,7 @@ use super::{*, undo::{Computer, Dice, ask}};
 use crate::project::edits::edits;
 use serde_json::{Value, json};
 
-async fn save(of: &Computer, name: &str, fields: Value) {
+pub(super) async fn save(of: &Computer, name: &str, fields: Value) {
     let (status, said) = ask("PATCH", of, &format!("assets/{name}"), json!({"fields": fields})).await;
     assert_eq!(status, 200, "{name}: {said}");
 }
@@ -243,6 +243,41 @@ async fn undo_of_a_small_change_keeps_the_other_text_told_of() {
             continue;
         }
         let steps = [("undo", on_a, vec![on_b.to_owned()]), ("undo", on_b, vec![]), ("redo", on_a, vec![on_b.to_owned()]), ("redo", &more[..], vec![on_b.to_owned()])];
+        for (way, right, lost) in steps {
+            let (status, said) = ask("POST", &a, &format!("history/{way}"), json!({})).await;
+            assert_eq!(status, 200, "{way}: {said}");
+            assert_eq!((field(&a, "one", "description"), told(&a)), (json!(right), lost), "{way}");
+        }
+        return;
+    }
+    panic!("A's text never stood");
+}
+
+/// One empties their text without knowing that it stands against another's. Undo brings their own text back, and the next step the other's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_of_an_emptied_text_brings_what_it_emptied() {
+    for (on_a, on_b) in [(LIGHTHOUSE, STORM), (STORM, LIGHTHOUSE)] {
+        let f = Fixture::new().await;
+        edit(&f.a, |_, written| {
+            written.stamp_vocab();
+            written.boxes[0].set("description", json!(FOX));
+        });
+        f.replicas().await;
+        let (a, b) = (calcifer(&f, "ca", &f.a).await, calcifer(&f, "cb", &f.b).await);
+        save(&a, "one", json!({"description": on_a})).await;
+        save(&b, "one", json!({"description": on_b})).await;
+        for of in [&a, &b] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        if field(&b, "one", "description") != json!(on_a) {
+            continue;
+        }
+        save(&a, "one", json!({"description": ""})).await;
+        for of in [&a, &b, &a] {
+            f.sync_open(&of.1, &of.0).await.unwrap();
+        }
+        assert_eq!((field(&a, "one", "description"), told(&a)), (json!(""), vec![on_b.to_owned()]));
+        let steps = [("undo", on_a, vec![on_b.to_owned()]), ("undo", on_b, vec![]), ("redo", on_a, vec![on_b.to_owned()]), ("redo", "", vec![on_b.to_owned()])];
         for (way, right, lost) in steps {
             let (status, said) = ask("POST", &a, &format!("history/{way}"), json!({})).await;
             assert_eq!(status, 200, "{way}: {said}");
