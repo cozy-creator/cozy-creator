@@ -7359,7 +7359,14 @@ impl Walk {
                                 cancel,
                                 ..Default::default()
                             };
-                            let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false)).await;
+                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
+                            let outcome = match (&mut rewrite).now_or_never() {
+                                Some(made_before) => made_before,
+                                None => {
+                                    member.awaits_rewrite();
+                                    rewrite.await
+                                }
+                            };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
                                     let ep = res.to_crdt_entry(standing.basis.clone());
@@ -7890,7 +7897,7 @@ impl Walk {
         if stopped {
             return Ok(());
         }
-        // With the others, unless it left them to wait for an install.
+        // With the others, unless it left them to wait for something of its own.
         let sent = match member.on().as_ref() == Some(&submit.on) {
             true => match member.submit(key, submit.clone()).await {
                 // Its batch never reached Calcifer's record, or met a moment's outage: sent alone, under the same key, as often as that takes.
