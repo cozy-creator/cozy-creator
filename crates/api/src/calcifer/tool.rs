@@ -490,6 +490,9 @@ pub struct ToolField {
     #[serde(rename = "type")]
     pub ty: FieldType,
     pub label: String,
+    /// What it's for, in its author's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1572,6 +1575,7 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
     let mut out = ToolField {
         field: field.name.clone(),
         label: text("label").unwrap_or_else(|| capitalized(&words(&field.name))),
+        description: text("description"),
         required: field.wire == Wire::Required,
         default: default.filter(|value| !value.is_null()),
         auto: field.ty.optional(),

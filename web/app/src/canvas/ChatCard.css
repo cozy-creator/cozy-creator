@@ -282,3 +282,22 @@
 .chat-lets p {
   margin: 4px 0 0;
 }
+.chat-line {
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.chat-line li + li {
+  margin-top: 10px;
+}
+.chat-line .chat-asked {
+  margin-bottom: 0;
+  border: 1px dashed var(--line2);
+  background: none;
+}
+.chat-line .chat-note {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+}

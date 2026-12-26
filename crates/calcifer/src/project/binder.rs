@@ -141,6 +141,8 @@ struct PromptBindState {
 struct Binder<'a> {
     call: &'a Call<'a>,
     bound: Bound,
+    /// It writes a pickup's take, the one use of what a take left to be gone on from (its `latents`).
+    picking: bool,
     /// Mentions that name nothing, as written.
     nothing: Vec<String>,
     /// Mentions of a video by angle, where the video isn't an orbit.
@@ -186,6 +188,7 @@ impl<'a> Binder<'a> {
         Self {
             call,
             bound: Bound::default(),
+            picking: false,
             nothing: vec![],
             unturned: vec![],
             malformed_edits: vec![],
@@ -1894,6 +1897,7 @@ impl<'a> Binder<'a> {
         for extra in &extras.fields {
             let value = match extra.name.as_str() {
                 "own" => json!(named.own),
+                _ if !self.picking && matches!(extra.ty.plain(), Type::Asset(kind) if kind == "latents") => Value::Null,
                 role => named.files.get(role).filter(|_| ours).map_or(Value::Null, |sha256| json!(sha256)),
             };
             out.insert(extra.name.clone(), value);
@@ -1971,10 +1975,13 @@ impl<'a> Binder<'a> {
     fn pickup(&mut self, field: &Field, ptr: &str, members: &Struct, take: &Value, out_frame: u32) -> Result<Value, Error> {
         let name = self.call.name;
         let at = format!("{}.take", field.name);
+        self.picking = true;
         let took = match members.fields.iter().find(|member| member.name == "take") {
-            Some(member) => self.typed(&at, &pointer(ptr, "take"), &member.ty, take)?,
-            None => None,
+            Some(member) => self.typed(&at, &pointer(ptr, "take"), &member.ty, take),
+            None => Ok(None),
         };
+        self.picking = false;
+        let took = took?;
         let Some(took) = took else {
             let shown = take.get("file").unwrap_or(take);
             let said = format!("{name}: {} isn't a take Cozy can pick up from.", shown.as_str().map_or_else(|| shown.to_string(), str::to_owned));
@@ -1983,6 +1990,12 @@ impl<'a> Binder<'a> {
         let landed = snapped(out_frame, snap(members));
         if landed != out_frame {
             self.warn(format!("{name}: a pickup can't land on frame {out_frame}, so it picks up at frame {landed}."));
+        }
+        // What the take left is its end: a pickup before that goes on from the video there.
+        let frames = took["file"].as_str().and_then(|file| self.call.lock.files.get(file)).map_or(0, |file| file.frames);
+        let mut took = took;
+        if u64::from(landed) < frames && let Some(latents) = took.get_mut("latents") {
+            *latents = Value::Null;
         }
         let mut out = Map::new();
         for member in &members.fields {

@@ -464,6 +464,64 @@ pub enum WorkSay {
     },
 }
 
+/// A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageNow {
+    /// The take that will answer it. A cancel of that take takes it back.
+    pub take: String,
+    pub text: String,
+    /// `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+    /// The turn it goes on from: an answer's id, there or under way, or the take of the message before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// It isn't asked until a person says so (`MessageChange::send`): what it waited for was stopped or failed, or the project was locked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
+    /// Why it couldn't be asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Error>,
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/messages`: puts a message in line in chat `name`, answered with all that are (`MessageNow`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageSay {
+    /// The id its asker makes for the take that will answer it (`Runs::takes`).
+    pub take: String,
+    pub text: String,
+    /// The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<Returned>,
+    /// The machines that may answer it, as `Runs::on`. It rents none.
+    #[serde(default)]
+    pub on: Vec<On>,
+}
+
+/// `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send: Option<MessageSend>,
+}
+
+/// A person says that a message goes: on from `after`, or as a conversation of its own, as soon as nothing goes on there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MessageSend {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default)]
+    pub on: Vec<On>,
+}
+
 /// What the call of id `call` returned.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1050,6 +1108,9 @@ pub struct Asset {
     /// The summaries of its older messages being made ahead of the next question.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sums: Vec<SumNow>,
+    /// What's written to it while it answers, in line, in the order written (cl-1743).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<MessageNow>,
     /// Its memo key's inputs now; None while something it reads has no state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<String>,

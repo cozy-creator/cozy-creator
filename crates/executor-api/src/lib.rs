@@ -1060,6 +1060,9 @@ pub struct TextFrame {
     /// Starting UTF-8 byte offset of `delta` within the item's committed part text.
     #[serde(skip_serializing_if = "is_zero")]
     pub byte_offset: u64,
+    /// The call says no more: every word of its outputs is told, and what's left is to keep them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// The result document the invoke produced (`RESULT_DOCUMENT` or inline `< 4 MiB` JSON):

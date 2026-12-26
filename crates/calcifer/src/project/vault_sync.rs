@@ -1094,6 +1094,8 @@ async fn sync_project_dir_with_gate(
         .map_err(|_| Error::internal("vault_sync_join", "vault media scan stopped"))??
     };
     let local_blobs = local_media.len() as u64;
+    // What stays on a machine was never in the project's folder, so no backup has it either.
+    let stays = |sha: &str| snapshot.lock.files.get(sha).is_some_and(folder::File::stays);
     if rotating
         && (pre_pull_media
             .keys()
@@ -1103,7 +1105,7 @@ async fn sync_project_dir_with_gate(
                 .assets
                 .values()
                 .flat_map(folder::Asset::files)
-                .any(|sha| !local_media.contains_key(folder::hex_of(sha))))
+                .any(|sha| !stays(sha) && !local_media.contains_key(folder::hex_of(sha))))
     {
         return Err(Error::conflict(
             "vault_rotation_media",

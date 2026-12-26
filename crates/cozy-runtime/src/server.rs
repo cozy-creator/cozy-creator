@@ -8592,10 +8592,17 @@ pub fn send_committed_text_delta<W: Write + ?Sized>(
             sequence,
             byte_offset,
             delta: delta.to_owned(),
+            ended: false,
         }),
         ..Frame::default()
     };
     write_frame(writer, &frame)
+}
+
+/// Says that a call's last word is out, before its result is worked out and kept.
+pub(crate) fn send_text_end<W: Write + ?Sized>(writer: &mut W, request_id: &str, output: &str) -> io::Result<()> {
+    let text = executor_api::TextFrame { output: output.to_owned(), ended: true, ..Default::default() };
+    write_frame(writer, &Frame { event: Some(Event::Progress), kind: Kind::Text, request_id: request_id.to_owned(), text: Some(text), ..Frame::default() })
 }
 
 /// Emit one streaming text-delta `Event::Progress` (`Kind::Text`) frame over IPC (`cr-401`).

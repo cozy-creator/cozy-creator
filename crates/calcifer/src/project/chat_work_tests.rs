@@ -4,7 +4,7 @@ use api::{calcifer::{Agreed, On, project::{By, History, JobState, WorkAsks, Work
 use serde_json::{Map, Value, json};
 
 use super::{
-    Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
+    Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
     folder::{Lock, Version}, functions, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
 use crate::{api::Api, rentals::RenderOrder, store::RunJournal as _, vlm::{ChatRequest, VlmBackend, complete_chat}};
@@ -81,6 +81,14 @@ impl Chat {
         // In one write: a walk going meanwhile takes away what's sent with no run of its own.
         self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &calling(calls)).map(drop)).unwrap();
         chat_work::go_on(&self.api, &self.project);
+        id_of(self.n)
+    }
+
+    /// The next answer lands, going on from the last by itself, and calls nothing.
+    fn says_words(&mut self, words: &str) -> String {
+        self.n += 1;
+        let version = turn(self.n, u32::from(self.n), Some(self.n - 1), "");
+        self.project.folder.act(|| Walk::new(&self.api, &self.project).land(&sent(&self.project, version, false), &ended(RunStatus::Completed, Some(words))).map(drop)).unwrap();
         id_of(self.n)
     }
 
@@ -577,6 +585,39 @@ fn a_render_is_a_persons_to_agree_to() {
         chat.till(|chat| chat.went_on(&answer)).await;
         let did = chat.turn(&answer).did["call_0"].clone();
         assert!(did.failed && did.output.contains("shot_2"), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A message in line is no yes, and no no: it waits until its person has decided and the chat has gone on from that, and goes on from there
+/// then.
+#[test]
+fn a_message_in_line_is_never_a_yes() {
+    deep(async {
+        let mut chat = Chat::new().await;
+        let answer = chat.answers("Render it", &[("render", json!({"names": ["shot_1"]}))]);
+        chat.till(|chat| chat.asked().is_some()).await;
+        let take = "project-000000000000000000000000000000aa";
+        let (status, line) = chat.asks(reqwest::Method::POST, "assets/chat/messages", json!({"take": take, "text": "Yes, please", "after": answer, "on": ["rental"]})).await;
+        assert_eq!((status, &line[0]["text"], &line[0]["held"]), (202, &json!("Yes, please"), &Value::Null), "{line}");
+        let in_line = |chat: &Chat| chat.project.folder.walk_now().unwrap().walk.messages.len();
+        chat_line::go_on(&chat.api, &chat.project);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(chat.asked().is_some() && in_line(&chat) == 1 && !chat.went_on(&answer));
+
+        assert_eq!(chat.says(json!({"say": "refuse", "answer": answer, "call": "call_0"})).await.0, 200);
+        chat.till(|chat| chat.went_on(&answer)).await;
+        assert_eq!(in_line(&chat), 1);
+        // Its run is its machine's, which is none here: the chat's own next answer lands by hand.
+        let going = chat.project.folder.walk_now().unwrap();
+        let of_itself: Vec<String> = going.walk.asks.iter().flat_map(|ask| &ask.takes).map(|take| take.key.clone()).chain(going.pending.iter().map(|(key, pending)| pending.job_of(key).to_owned())).collect();
+        chat.project.folder.update_walk(|walk| { walk.walk.asks.clear(); walk.pending.clear(); }).unwrap();
+        assert!(!of_itself.is_empty());
+        let next = chat.says_words("All right, I won't.");
+        chat_line::go_on(&chat.api, &chat.project);
+        chat.till(|chat| in_line(chat) == 0 && chat.went_on(&next)).await;
+        let walk = chat.project.folder.walk_now().unwrap();
+        assert!(walk.walk.asks.iter().flat_map(|ask| &ask.takes).any(|asked| asked.key == take) || walk.pending.iter().any(|(key, pending)| pending.job_of(key) == take));
         chat.api.down().await.unwrap();
     });
 }

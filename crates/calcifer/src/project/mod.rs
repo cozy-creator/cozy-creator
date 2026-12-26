@@ -11,6 +11,7 @@ mod assets;
 mod canvas;
 mod chat;
 mod chat_fit;
+mod chat_line;
 mod chat_work;
 pub(crate) mod code;
 mod db;
@@ -61,6 +62,8 @@ mod migrate_tests;
 mod chat_tests;
 #[cfg(test)]
 mod chat_fit_tests;
+#[cfg(test)]
+mod chat_line_tests;
 #[cfg(test)]
 mod chat_work_tests;
 #[cfg(test)]
@@ -354,6 +357,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
         .route("/v1/projects/{id}/assets/{name}/work", post(chat_work::say))
+        .route("/v1/projects/{id}/assets/{name}/messages", post(chat_line::add))
+        .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
         .route("/v1/projects/{id}/read", post(assets::read_many))
         .route("/v1/projects/{id}/assets/{name}/versions", post(assets::join))
         .route("/v1/projects/{id}/assets/{name}/versions/{number}", delete(assets::discard).patch(assets::patch_version))
@@ -1038,8 +1043,26 @@ impl Holding {
         doc.worded(&mut fields, &reserved);
         let own: Vec<binder::Inline> = inline.iter().map(|(named, _)| named.clone()).collect();
         // Its pickup is written (`pickup.take=…`), which the binder reads as a run's own gesture.
-        let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &own, enhanced: None };
-        let mut bound = binder::bind(&call)?;
+        let mut gone = BTreeSet::new();
+        let mut bound = loop {
+            let call = binder::Call { name: target, tool: target, package, title, callable, fields: &fields, reserved: &reserved, doc: &doc, own: None, lock: &lock, stand: &stand, gone: &gone, pickup: None, inline: &own, enhanced: None };
+            let mut bound = binder::bind(&call)?;
+            // What a machine kept of a take, and can't hand over any more: the run does without it, as Render does.
+            let mut left = vec![];
+            for (_, _, sha256) in tools::files_in(&Value::Object(bound.payload.clone()), &folder, &lock, &HashMap::new()) {
+                let Some(file) = lock.files.get(&sha256).filter(|file| file.stays() && file.media().is_none() && !gone.contains(&sha256)) else { continue };
+                if !folder.file_exists(&file.path) && self.calcifer.bring(&sha256, &file.machine).await.is_err() {
+                    left.push((sha256, file.machine.clone()));
+                }
+            }
+            if left.is_empty() {
+                bound.warnings.extend(gone.iter().filter_map(|sha256| lock.files.get(sha256)).map(|file: &folder::File| {
+                    format!("{target}: {} no longer has what this take left there, so it works from the video.", file.machine)
+                }));
+                break bound;
+            }
+            gone.extend(left.into_iter().map(|(sha256, _)| sha256));
+        };
         // The run's own files go as a cut clip does: by their digest, from where they are here.
         let mut cut: HashMap<String, PathBuf> = inline.iter().map(|(named, path)| (named.file.clone(), path.clone())).collect();
         cut.extend(given.iter().map(|file| (file.digest.to_string(), file.path.clone())));
@@ -1539,6 +1562,7 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     carry_on(api, store, &mut project.walking.lock().expect("walking lock"))?;
     chat_work::go_on(api, project);
     chat_fit::go_on(api, project);
+    chat_line::go_on(api, project);
     Ok(())
 }
 
@@ -2986,6 +3010,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         starred: asset.starred,
         work: vec![],
         sums: vec![],
+        messages: vec![],
         inputs: standing.inputs.clone(),
         basis: standing.basis.clone(),
         path: main_path(lock, &files),
@@ -3414,7 +3439,8 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         let has_lock_row = back.assets.contains_key(&from_key)
             || lock.pending.values().any(|pending| name_key(&pending.asset) == from_key)
             || !lock.walk.works.is_empty()
-            || !lock.walk.sums.is_empty();
+            || !lock.walk.sums.is_empty()
+            || !lock.walk.messages.is_empty();
         let saved_reads = lock.assets.values().flat_map(|held| held.on_record())
             .chain(lock.pending.values().map(|pending| &pending.version)).filter_map(|version| version.fields.as_ref())
             .any(|fields| fields.iter().any(|(key, value)| key != format::ENHANCED
@@ -3554,6 +3580,7 @@ pub(super) fn renamed(lock: &mut Lock, from: &str, to: &str) {
         work.renamed(from, to);
     }
     lock.walk.sums.values_mut().filter(|sum| name_key(&sum.name) == key).for_each(|sum| to.clone_into(&mut sum.name));
+    lock.walk.messages.iter_mut().for_each(|message| message.renamed(from, to));
     lock.walk.runs.values_mut().flatten().filter(|coming| name_key(&coming.name) == key).for_each(|coming| to.clone_into(&mut coming.name));
 }
 
@@ -3929,7 +3956,8 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
             Some(field) => {
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -4264,6 +4292,7 @@ fn cancelled(api: &Arc<Api>, project: &Arc<Project>, names: &[String], takes: &[
     let (dropped, canceled) = stop_jobs(api, project, &wanted, why).map_err(Refusal)?;
     chat_work::stopped(folder, &lock, &wanted).map_err(Refusal)?;
     chat_fit::halted(api, project, &wanted).map_err(Refusal)?;
+    chat_line::stopped(project, &lock, &takes, &wanted).map_err(Refusal)?;
     project.asked.notify_one();
     sync_jobs(project, numbered(api, &project.id)).map_err(Refusal)?;
     // `all` stops what its machines have ready ahead for it too; the walker drops what fewer leave unneeded from their lists.
@@ -5510,8 +5539,9 @@ impl Walk {
                 walk.walk.asked.clear();
             }
         })?;
-        // A chat may wait for what it made.
+        // A chat may wait for what it made, and a message for the chat.
         chat_work::go_on(&self.host.api(), &self.project);
+        chat_line::go_on(&self.host.api(), &self.project);
         let mut ended = self.ended.lock().expect("ended lock");
         if !ended.iter().any(|done| done == id) {
             ended.push(id.to_owned());
@@ -8029,6 +8059,7 @@ impl Walk {
             (name, inputs, run_number) = (Some(pending.asset), Some(pending.version.inputs), Some(pending.run));
         }
         crate::events::project_settled(&self.folder().dir);
+        chat_line::go_on(&self.host.api(), &self.project);
         Followed { key, name, inputs, run: run_number.filter(|run| *run > 0), landed }
     }
 

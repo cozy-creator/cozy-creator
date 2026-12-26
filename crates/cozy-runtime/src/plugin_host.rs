@@ -51,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta, send_text_end,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1130,6 +1130,14 @@ impl<'a> IpcRunProgressSink<'a> {
         }
     }
 
+    /// Its last word is out.
+    fn on_text_end(&mut self, output: &str) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        self.io_error = send_text_end(&mut self.writer, &self.request_id, output).err();
+    }
+
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
     }
@@ -2116,6 +2124,9 @@ impl PluginHost {
                         chunk,
                     );
                 });
+                if stream_res.is_ok() {
+                    progress_sink.on_text_end(&text_output_field);
+                }
                 let io_err = progress_sink.take_io_error();
                 if let Some(io_err) = io_err {
                     return Err(Error::Io(io_err));
@@ -2494,6 +2505,7 @@ impl PluginHost {
                                     .insert("caller_adapters".into(), Value::Array(callers));
                             }
                             run_warnings = std::mem::take(&mut outcome.meta.warnings);
+                            run_warnings.extend(undeclared_outputs(spec, &call.entrypoint, &outcome.emitted_sidecars));
                             let peak = outcome
                                 .meta
                                 .peak_vram_bytes
@@ -2673,6 +2685,24 @@ fn insert_primary_binding_weights(
     );
     load_weights.insert_checkpoint("model", Arc::clone(active_dit), active_model_comp);
     load_weights.insert_checkpoint("primary", Arc::clone(&bind.primary_checkpoint), primary_comp);
+}
+
+/// A warning for each file beside the main output that `entrypoint`'s interface doesn't name: nothing that reads the
+/// interface can keep it or pass it on.
+fn undeclared_outputs(
+    spec: &cozy_plugin_spec::ModelSpec,
+    entrypoint: &str,
+    emitted: &[EmittedSidecar],
+) -> Vec<Value> {
+    let result = spec.entrypoint(entrypoint).and_then(|ep| serde_json::from_str::<Value>(ep.result_json?).ok());
+    let declares = |name: &str| result.as_ref().and_then(|result| result["fields"].as_array())
+        .is_some_and(|fields| fields.iter().any(|field| field["name"] == name));
+    emitted.iter().filter(|file| !declares(&file.output_id))
+        .map(|file| serde_json::json!({
+            "field": file.output_id, "kind": "warn", "requested": "", "applied": "", "source": "runtime",
+            "reason": format!("{}/{entrypoint} made `{}`, which its interface doesn't name, so it isn't kept", spec.id, file.output_id),
+        }))
+        .collect()
 }
 
 fn convert_entrypoint_output(
@@ -2957,6 +2987,18 @@ mod tests {
         writer.push_rgb8_chunk_owned(vec![0; 256 * 256 * 3 * 12], 12).unwrap();
         writer.finish().unwrap();
         req.image_from_host(HostImage::from_rgb8(8, 8, vec![64u8; 8 * 8 * 3])?, &ImageEncode::png()).await
+    }
+
+    #[test]
+    fn a_file_the_interface_does_not_name_is_said() {
+        let made = |output_id: &str| EmittedSidecar {
+            output_id: output_id.into(), ref_name: String::new(), spool_filename: String::new(),
+            kind: "tensor".into(), media_type: String::new(), bytes: vec![], extra_fields: Default::default(),
+        };
+        let h3 = &cozy_model_catalog::models::minimax_h3::SPEC;
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents")]), Vec::<Value>::new());
+        assert_eq!(undeclared_outputs(h3, "generate", &[made("latents"), made("av_context")])[0]["field"], "av_context");
+        assert_eq!(undeclared_outputs(&TEST_SPEC, "generate", &[made("latents")]).len(), 1);
     }
 
     const TEST_ENTRYPOINTS: &[cozy_plugin_spec::EntrypointSpec] =

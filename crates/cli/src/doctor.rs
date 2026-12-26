@@ -561,6 +561,11 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
             ),
         ));
     }
+    // A GPU that Cozy supports, but no folder to look in.
+    if status.probe.backend.is_some() {
+        let dir = ctx.home.sidecars();
+        return Some(Check::bad("gpu sidecars", format!("can't create the folder for the GPU's libraries in {}", dir.display())));
+    }
 
     if !status.probe.unsupported_sm_arches.is_empty() {
         return Some(Check::bad(
@@ -577,25 +582,20 @@ async fn gpu_sidecars_check(ctx: &Context, install_gpu: bool, fix: bool) -> Opti
     None
 }
 
+/// The version of Cozy's cuDNN. Where that's missing, [`gpu_sidecars_check`] says so.
 fn cudnn_check(ctx: &Context) -> Option<Check> {
     let exe = installed(&ctx.home).ok();
     let status = api::sidecars::inspect_local(&ctx.home, exe.as_deref());
     if !matches!(status.probe.backend, Some(api::sidecars::GpuBackend::Cuda(_))) {
         return None;
     }
-    let lib_dirs = status
-        .dirs
-        .as_ref()
-        .map(api::sidecars::SidecarDirs::all_lib_dirs)
-        .unwrap_or_default();
-    match platform::gpu::probe_cudnn_version(&lib_dirs) {
+    let target = api::sidecars::CURRENT_TARGET;
+    let package = api::sidecars::cuda_runtime(status.dirs.as_ref()?, target, api::sidecars::cuda_runtime_digest(target))?;
+    match platform::gpu::probe_cudnn_version(&[&package]) {
         Some((major, minor, patch)) => {
             Some(Check::ok("cudnn", format!("cuDNN {major}.{minor}.{patch}")))
         }
-        None => Some(Check::bad(
-            "cudnn",
-            "cuDNN 9 not found; run `cozy doctor --install-gpu` or `cozy update --sidecars`",
-        )),
+        None => Some(Check::bad("cudnn", format!("cuDNN 9 can't be opened: delete {}, then run `cozy doctor --install-gpu`", package.display()))),
     }
 }
 

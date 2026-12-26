@@ -11,7 +11,10 @@ use std::{
 };
 
 #[cfg(feature = "ffmpeg")]
-use platform::{liveness::SAMPLE_INTERVAL, process::meter};
+use platform::{
+    liveness::SAMPLE_INTERVAL,
+    process::{meter, spawn_without_huge_pages},
+};
 
 thread_local! {
     static COUNTED_IN: RefCell<Option<Arc<AtomicU64>>> = const { RefCell::new(None) };
@@ -49,9 +52,17 @@ impl Sign {
 #[must_use]
 pub struct Watch(#[expect(dead_code, reason = "dropped, it ends the watching thread")] Option<Sender<()>>);
 
+/// Starts an FFmpeg or FFprobe, watched. `x264` asks for huge pages, which can hold it up for minutes before its first frame (cr-656).
+#[cfg(feature = "ffmpeg")]
+pub fn start(cmd: &mut Command) -> io::Result<(Child, Watch)> {
+    let child = spawn_without_huge_pages(cmd)?;
+    let watch = watch(&child);
+    Ok((child, watch))
+}
+
 /// Gives this run a sign for each second in which `child` has moved bytes.
 #[cfg(feature = "ffmpeg")]
-pub fn watch(child: &Child) -> Watch {
+fn watch(child: &Child) -> Watch {
     let Some(sign) = Sign::of_this_run() else { return Watch(None) };
     let ((over, ends), pid) = (mpsc::channel(), child.id());
     std::thread::spawn(move || {
@@ -71,7 +82,6 @@ pub fn watch(child: &Child) -> Watch {
 /// [`Command::output`], watched.
 #[cfg(feature = "ffmpeg")]
 pub fn output(cmd: &mut Command) -> io::Result<Output> {
-    let child = cmd.spawn()?;
-    let _watch = watch(&child);
+    let (child, _watch) = start(cmd)?;
     child.wait_with_output()
 }

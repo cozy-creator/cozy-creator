@@ -814,13 +814,8 @@ fn run_ffmpeg_stdout_bounded_cancellable(
     context: &str,
 ) -> Result<Vec<u8>> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(MediaError::Runtime(format!("{context} cancelled"))); }
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let (mut child, _watch) = signs::start(cmd.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()))
         .map_err(|e| MediaError::Runtime(format!("failed to invoke {context}: {e}")))?;
-    let _watch = signs::watch(&child);
     let mut stdout = child
         .stdout
         .take()
@@ -1387,13 +1382,12 @@ impl Mp4StreamWriter {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let (mut child, watch) = signs::start(&mut cmd).map_err(|e| {
             MediaError::Runtime(format!(
                 "failed to spawn ffmpeg ({}) for MP4 stream writer: {e}",
                 ffmpeg_bin.display()
             ))
         })?;
-        let watch = signs::watch(&child);
         let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
         let stdin = match child.stdin.take() {
             Some(s) => s,
@@ -1828,12 +1822,11 @@ pub fn apply_image_conditioning_crf_rgb8(
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
 
-    let mut child = enc.spawn().map_err(|e| {
+    let (mut child, _watch) = signs::start(&mut enc).map_err(|e| {
         MediaError::Runtime(format!(
             "failed to spawn ffmpeg for conditioning CRF encode: {e}"
         ))
     })?;
-    let _watch = signs::watch(&child);
     let stderr_thread = child.stderr.take().map(spawn_stderr_drain);
     let encoded = child.stdout.take().map_or_else(Stdio::null, Stdio::from);
     let write_res = if let Some(mut stdin) = child.stdin.take() {

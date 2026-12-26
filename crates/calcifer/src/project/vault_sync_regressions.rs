@@ -428,6 +428,22 @@ impl Fixture {
     }
 }
 
+/// What a machine keeps of a take was never in the project's folder: it doesn't hold up a rotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_stays_on_a_machine_does_not_hold_up_a_rotation() {
+    let f = Fixture::new().await;
+    let (_, digest) = import(&f.a, MEDIA);
+    let left = format!("sha256:{}", "c".repeat(64));
+    edit(&f.a, |lock, _| {
+        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        lock.joined_import("one", "image", [("image".into(), digest.clone()), ("latents".into(), left.clone())].into());
+    });
+    f.sync(&f.a).await;
+    let second = new_generation(&f.a, &f.created.keybag, password()).unwrap().0;
+    let keys = Arc::new(SyncKeys::derive(&second.secret).unwrap());
+    sync_project_dir(&f.a, keys, &second.keybag.to_bytes().unwrap(), "nas", &f.client).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn interrupted_rotation_restores_the_last_durable_generation() {
     let f = Fixture::new().await;
