@@ -194,7 +194,8 @@ fn called(project: &Project, of: &str) -> Result<Option<String>, Error> {
 pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     let Ok(walk) = project.folder.walk_now() else { return };
     for message in walk.walk.messages.into_iter().filter(|message| message.goes != Goes::Held) {
-        if let Some(working) = Working::new(project, &message.key) {
+        // Not the answer's own key, or its calls and its summary would take this for theirs, and not begin.
+        if let Some(working) = Working::new(project, &format!("in line {}", message.key)) {
             project.spawn(drive(api.clone(), project.clone(), message.key, working));
         }
     }
