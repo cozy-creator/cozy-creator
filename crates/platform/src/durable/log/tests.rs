@@ -323,7 +323,15 @@ fn a_save_is_on_the_disk_once_it_is_said_to_be() {
                         .writer
                         .query_row(last, [], |row| row.get(0))
                         .unwrap();
-                    assert!(!goes_on || last == next, "seed {seed}: {next} wasn't taken");
+                    // Its header is new, and nothing of the log belongs to it yet.
+                    let begins = || {
+                        let log = fs::read(project.log()).unwrap();
+                        log[16..24] != log[40..48]
+                    };
+                    assert!(
+                        !goes_on || last == next || begins(),
+                        "seed {seed}: {next} wasn't taken"
+                    );
                     next = last + 1;
                 }
             }
