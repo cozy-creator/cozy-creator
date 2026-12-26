@@ -961,13 +961,16 @@ fn stacked() -> (Arc<CheckpointWeightStore>, impl Fn(&mut AuthorSession, Option<
 fn only_the_first_word_tries_a_plan_that_finds_no_room() {
     let (store, ask) = stacked();
     for engine in engines() {
+        // On a card a step tries again after something idle has left it.
+        let most = if engine.is_cuda() { 4 } else { 2 };
         let mut session = session_with(engine, &store);
         let (said, ..) = ask(&mut session, None, DraftPolicy::Off);
         let every_layer = session.peak_plan_vram_bytes() - LAYER_BYTES;
         session.backend_mut().inject_oom_above = Some((every_layer, 99, crate::Memory::Gpu));
         assert_eq!(ask(&mut session, Some(1 << 30), DraftPolicy::Off).0, said);
         // Once for the prompt, which is a step of its own.
-        assert_eq!(session.backend_mut().inject_oom_above.unwrap().1, 97);
+        let tried = 99 - session.backend_mut().inject_oom_above.unwrap().1;
+        assert!((2..=most).contains(&tried), "{tried} tries");
     }
 }
 
@@ -981,17 +984,33 @@ fn a_draft_head_keeps_its_room_where_that_pays() {
         let (said, drafted, _) = ask(&mut session, None, DraftPolicy::Auto);
         assert!(drafted);
         // With room for what a chat keeps, but not for the head.
-        let all_blocks = session.peak_plan_vram_bytes() + LAYER_BYTES / 4;
+        const LIMIT: u64 = 1 << 30;
+        session.backend_mut().config_mut().oom_limit_bytes = Some(LIMIT);
+        // What a card holds that isn't counted one by one, such as whole pages, is more than a few of these blocks.
+        let beside = LIMIT - session.backend().room_for_model().unwrap();
+        let all_blocks = session.peak_plan_vram_bytes() + LAYER_BYTES / 4 + beside;
         for (policy, warnings) in [(DraftPolicy::Auto, 0), (DraftPolicy::Force(2), 1), (DraftPolicy::Force(2), 1)] {
             let before = session.stats().streamed_bytes_h2d_total;
             assert_eq!(ask(&mut session, Some(all_blocks), policy), (said.clone(), false, warnings), "{policy:?}");
             assert_eq!(session.stats().streamed_bytes_h2d_total, before, "every block stays");
         }
-        // Nor for blocks that only seem to lack room.
-        session.backend_mut().uncounted = LAYER_BYTES / 2;
-        assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
-        session.backend_mut().uncounted = 0;
+        // Nor for blocks that only seem to lack room, which only the CPU can pretend.
+        if !engine.is_cuda() {
+            session.backend_mut().uncounted = LAYER_BYTES / 2;
+            assert_eq!(ask(&mut session, Some(all_blocks), DraftPolicy::Auto), (said.clone(), false, 0));
+            session.backend_mut().uncounted = 0;
+        }
+        // Most blocks are copied in anyway.
+        for _ in 0..2 {
+            let few_blocks = all_blocks - 4 * LAYER_BYTES;
+            assert_eq!(ask(&mut session, Some(few_blocks), DraftPolicy::Auto), (said.clone(), true, 0));
+        }
+        assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said.clone(), true, 0));
 
+        // The rest needs a card for each of several sessions.
+        if engine.is_cuda() {
+            continue;
+        }
         // What the head's weights round up to is counted until they are on the card.
         let least = |loaded: bool| {
             let mut limits = (0..40).map(|n| all_blocks + n * LAYER_BYTES / 8);
@@ -1003,13 +1022,6 @@ fn a_draft_head_keeps_its_room_where_that_pays() {
         };
         let [loaded, not] = [true, false].map(|loaded| least(loaded).unwrap());
         assert!(all_blocks < loaded && loaded < not, "{all_blocks} {loaded} {not}");
-
-        // Most blocks are copied in anyway.
-        for _ in 0..2 {
-            let few_blocks = all_blocks - 4 * LAYER_BYTES;
-            assert_eq!(ask(&mut session, Some(few_blocks), DraftPolicy::Auto), (said.clone(), true, 0));
-        }
-        assert_eq!(ask(&mut session, None, DraftPolicy::Auto), (said.clone(), true, 0));
 
         // Where not even the largest plan keeps them all, blocks are copied without the head too.
         let few_blocks = all_blocks - 4 * LAYER_BYTES;
