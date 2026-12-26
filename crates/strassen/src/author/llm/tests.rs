@@ -1942,4 +1942,20 @@ mod encode_text_tests {
             }
         }
     }
+
+    #[test]
+    fn a_saved_chat_that_lost_a_tensor_is_not_read() {
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut tensor = || store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+        let mut cache = LlmPrefixCache::new(4);
+        let [whole, lost, other] = [(); 3].map(|()| tensor());
+        for (tokens, state) in [(1, vec![&whole]), (2, vec![&lost, &other])] {
+            let kept = state.into_iter().enumerate().map(|(layer, value)| ((layer, "gdn"), (Keep::Latest, value.clone()))).collect();
+            let state = ModelState { target: State { cap: 0, kept }, head: None };
+            cache.insert(CachedPrefixEntry { tokens: vec![tokens], state, ..Default::default() }, 1 << 20);
+        }
+        let released = cache.take_lost(|saved| saved.id() != lost.id());
+        assert_eq!(released.iter().map(DeviceTensorId::id).collect::<Vec<_>>(), [lost.id(), other.id()]);
+        assert_eq!((cache.entries.len(), cache.entries[0].tokens.clone()), (1, vec![1]));
+    }
 }

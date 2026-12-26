@@ -438,6 +438,15 @@ impl LlmPrefixCache {
         }
     }
 
+    /// Drops the entries of which something isn't kept any more, and returns their tensors for release.
+    pub(crate) fn take_lost(&mut self, kept: impl Fn(&DeviceTensorId) -> bool) -> Vec<DeviceTensorId> {
+        let mut to_release = Vec::new();
+        for lost in self.entries.extract_if(.., |entry| !entry.state.values().all(&kept)) {
+            Self::entry_release_ids(lost, &mut to_release);
+        }
+        to_release
+    }
+
     /// Drain all entries and return their retained `DeviceTensorId`s for release.
     pub(crate) fn drain_all(&mut self) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();
