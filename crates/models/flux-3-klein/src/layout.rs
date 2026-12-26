@@ -13,7 +13,8 @@ use strassen_media::resize::{
 use strassen_model::ImageCanvasSpec;
 
 use crate::config::{
-    FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_SIDE, FLUX3_MIN_SIDE, FLUX3_MULTI_REFERENCE_MAX_PIXELS,
+    FLUX3_EDITED_BESIDE_REFERENCES_MAX_PIXELS, FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_SIDE, FLUX3_MIN_SIDE,
+    FLUX3_MULTI_REFERENCE_MAX_PIXELS,
     FLUX3_PATCH_PX,
 };
 
@@ -33,22 +34,26 @@ pub fn resolve_flux3_klein_size(aspect_w: u32, aspect_h: u32, target_megapixels:
 }
 
 /// `(fitted_size, canvas_size)` of a lone FLUX.3 Klein reference image (never upscaled; canvas
-/// rounded up to 16 px, clamped to `[64, 4096]` per side and `<= 4 MiP`).
-pub fn reference_canvas(width: u32, height: u32) -> strassen::Result<((u32, u32), (u32, u32))> {
-    fit_padded_grid_dims(width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, FLUX3_MATCH_MAX_PIXELS)
+/// rounded up to 16 px, clamped to `[64, 4096]` per side and `<= max_pixels`).
+pub fn reference_canvas(width: u32, height: u32, max_pixels: u64) -> strassen::Result<((u32, u32), (u32, u32))> {
+    fit_padded_grid_dims(width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, max_pixels)
         .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
-/// BFL fit a lone picture under 4 MiP and each of several under 1 MiP. The picture to edit keeps the
-/// first rule, however many references come with it.
-pub fn fitted_as_single(total_cond_refs: usize, is_edit: bool) -> bool {
-    total_cond_refs <= 1 || is_edit
+/// BFL fit a lone picture under 4 MiP and each of several under 1 MiP (`None`). The picture to edit is
+/// fitted as a lone one beside others too, under a limit of its own.
+pub fn lone_fit_max_pixels(total_cond_refs: usize, is_edit: bool) -> Option<u64> {
+    if total_cond_refs <= 1 {
+        Some(FLUX3_MATCH_MAX_PIXELS)
+    } else {
+        is_edit.then_some(FLUX3_EDITED_BESIDE_REFERENCES_MAX_PIXELS)
+    }
 }
 
 /// Exact prepared reference pixel dimensions matching single/multi-reference prep without decoding pixels.
-pub fn prepared_reference_dims(src_w: u32, src_h: u32, as_single: bool) -> strassen::Result<(u32, u32)> {
-    if as_single {
-        Ok(reference_canvas(src_w, src_h)?.1)
+pub fn prepared_reference_dims(src_w: u32, src_h: u32, lone_fit: Option<u64>) -> strassen::Result<(u32, u32)> {
+    if let Some(max_pixels) = lone_fit {
+        Ok(reference_canvas(src_w, src_h, max_pixels)?.1)
     } else {
         fit_cropped_grid_dims(src_w, src_h, FLUX3_PATCH_PX, FLUX3_MULTI_REFERENCE_MAX_PIXELS)
             .map(|(_, c)| c)
@@ -56,8 +61,8 @@ pub fn prepared_reference_dims(src_w: u32, src_h: u32, as_single: bool) -> stras
     }
 }
 
-pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32) -> strassen::Result<PaddedReferenceRgba> {
-    fit_pad_rgba8_to_grid(rgba8, width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, FLUX3_MATCH_MAX_PIXELS)
+pub fn prepare_single_reference_rgba(rgba8: &[u8], width: u32, height: u32, max_pixels: u64) -> strassen::Result<PaddedReferenceRgba> {
+    fit_pad_rgba8_to_grid(rgba8, width, height, FLUX3_PATCH_PX, FLUX3_MIN_SIDE, FLUX3_MAX_SIDE, max_pixels)
         .map_err(|e| strassen::Error::Config(e.to_string()))
 }
 
@@ -327,7 +332,7 @@ mod tests {
         };
         // 1. Single-ref reflect pad (40x36 -> 64x64) & symmetric pad (16x16 -> 64x64) + exact pass-through.
         let src_pad = half_split(40, 36, [0, 255, 0, 0]);
-        let prep_s = prepare_single_reference_rgba(&src_pad, 40, 36).unwrap();
+        let prep_s = prepare_single_reference_rgba(&src_pad, 40, 36, FLUX3_MATCH_MAX_PIXELS).unwrap();
         assert_eq!((prep_s.width, prep_s.height, prep_s.crop_box), (64, 64, Some((12, 14, 52, 50))));
         assert_eq!(&prep_s.rgba8[(32 * 64 + 16) * 4..][..4], &[255, 0, 0, 255]);
         assert_eq!(&prep_s.rgba8[(32 * 64 + 42) * 4..][..4], &[0, 255, 0, 0]);
@@ -335,9 +340,9 @@ mod tests {
         assert_eq!(prep_s.rgba8[(32 * 64 + 60) * 4 + 3], 0);
 
         let small = [10u8, 20, 30, 128].repeat(16 * 16);
-        let prep_sym = prepare_single_reference_rgba(&small, 16, 16).unwrap();
+        let prep_sym = prepare_single_reference_rgba(&small, 16, 16, FLUX3_MATCH_MAX_PIXELS).unwrap();
         assert!(prep_sym.width == 64 && prep_sym.height == 64 && prep_sym.rgba8.chunks_exact(4).all(|px| px == [10, 20, 30, 128]));
-        let exact = prepare_single_reference_rgba(&prep_sym.rgba8, 64, 64).unwrap();
+        let exact = prepare_single_reference_rgba(&prep_sym.rgba8, 64, 64, FLUX3_MATCH_MAX_PIXELS).unwrap();
         assert_eq!((exact.crop_box, exact.rgba8), (None, prep_sym.rgba8));
 
         // 2. Multi-ref center-crop (40x36 -> 32x32) & premultiplied downscale (1040x1040 -> 1008x1008, zero dark fringe).
@@ -345,7 +350,7 @@ mod tests {
         assert_eq!((cw, ch), (32, 32));
         assert_eq!((&crop_rgba[(16 * 32 + 4) * 4..][..4], crop_rgba[(16 * 32 + 28) * 4 + 3]), (&[255u8, 0, 0, 255][..], 0));
         let (down, dw, dh) = prepare_multi_reference_rgba(&half_split(1040, 1040, [0, 0, 0, 0]), 1040, 1040).unwrap();
-        assert_eq!((dw, dh), prepared_reference_dims(1040, 1040, false).unwrap());
+        assert_eq!((dw, dh), prepared_reference_dims(1040, 1040, None).unwrap());
         assert_eq!((dw, dh), (1008, 1008));
         let mid_row = (dh as usize / 2) * dw as usize * 4;
         for px in down[mid_row..mid_row + dw as usize * 4].chunks_exact(4) {
@@ -355,7 +360,7 @@ mod tests {
                 assert_eq!(px, [0, 0, 0, 0]);
             }
         }
-        assert!(prepare_single_reference_rgba(&[0u8; 4], 0, 1).is_err());
+        assert!(prepare_single_reference_rgba(&[0u8; 4], 0, 1, FLUX3_MATCH_MAX_PIXELS).is_err());
         assert!(prepare_multi_reference_rgba(&[0u8; 3], 1, 1).is_err());
     }
 }
