@@ -535,6 +535,14 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
+/// `field` of `held` as the page reads it: an Edit's `tracks` as its `timeline`.
+pub(crate) fn on_the_wire(held: &Map<String, Value>, field: &str) -> Value {
+    match held.get("tracks") {
+        Some(tracks) if field == "timeline" => serde_json::to_value(Timeline { tracks: vec![Track { clips: clips_of(tracks) }] }).expect("clips serialize"),
+        _ => held.get(field).cloned().unwrap_or_default(),
+    }
+}
+
 /// `fields` as the file writes them, the wire's `timeline` as `tracks`.
 pub(crate) fn in_the_file(fields: &Map<String, Value>) -> Result<(Map<String, Value>, Vec<String>), Error> {
     let mut written = fields.clone();

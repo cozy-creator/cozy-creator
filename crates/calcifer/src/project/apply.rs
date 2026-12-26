@@ -925,7 +925,7 @@ impl Planning<'_> {
             was: &was,
             now: &now,
             heads: &heads,
-            ask: AssetPatch { fields: Map::new(), tool: None, typed: None },
+            ask: AssetPatch { fields: Map::new(), tool: None, made_on: BTreeMap::new(), typed: None },
             changed: vec![],
             approved: None,
             card: CardChange::default(),

@@ -12,6 +12,7 @@ import { FocusFrame } from "../FocusFrame"
 import { Thumb } from "../Media"
 import { valuesOf } from "../shown"
 import { sentFieldsOf } from "../state"
+import { mergeValue } from "../words"
 import { clipOf, frameAt, indexAt, isStill, lay, moved, named, type Placed, split, timecode, trimmedIn, trimmedOut, wire, xOf } from "./model"
 import { Monitor, Strip } from "./Monitor"
 import { Playhead, Ruler, Transport } from "./Player"
@@ -175,7 +176,16 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const comes = useRef(false)
   const armed = useRef<{ index: number; side: "in" | "out" } | null>(null)
   const writing = useRef(false)
-  const pendingWrite = useRef<Record<string, unknown> | null>(null)
+  const pendingWrite = useRef<{ timeline: unknown } | null>(null)
+  // The cut the draft was drawn from. None: a version's goes back whole.
+  const drawn = useRef<{ timeline?: unknown }>({})
+  const drafting = useRef(false)
+  drafting.current = draft !== null
+  const begin = useCallback(() => {
+    if (drafting.current) return
+    const targetName = resolveName()
+    drawn.current = viewed || !targetName ? {} : { timeline: store.drawnFrom(targetName, "timeline") }
+  }, [resolveName, store, viewed])
   const flushWrite = useCallback(async () => {
     if (writing.current || !pendingWrite.current) return
     writing.current = true
@@ -189,7 +199,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
         writing.current = false
         return
       }
-      const answer = await store.patchInTurn(targetName, fields)
+      const answer = await store.patchInTurn(targetName, fields, drawn.current)
+      drawn.current = fields
       answered = answer.etag
       for (const warning of answer.warnings ?? []) say(warning)
     } catch (error) {
@@ -289,16 +300,17 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
 
   const commit = useCallback(
     (next: ClipNow[]) => {
+      if (!gesture.current) begin()
       gesture.current = false
       awaited.current = null
       setDraft(next)
-      pendingWrite.current = { ...pendingWrite.current, timeline: wire(next) }
+      pendingWrite.current = { timeline: wire(next) }
       void flushWrite()
       // What's on the screen is what the edit is now, whichever version it carried on from.
       const targetName = resolveName()
       if (targetName) store.view(targetName)
     },
-    [flushWrite, resolveName, store],
+    [begin, flushWrite, resolveName, store],
   )
   const current = useRef(clips)
   current.current = clips
@@ -426,6 +438,7 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       const frozenScale = pixels.current
       setFrozen(frozenScale)
       setTrim({ index, side })
+      begin()
       gesture.current = true
       let latest: ClipNow[] | null = null
       follow(
@@ -437,12 +450,12 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
         () => {
           setFrozen(null)
           setTrim(null)
-          gesture.current = false
           if (latest) commit(latest)
+          gesture.current = false
         },
       )
     },
-    [commit, pull, xAt],
+    [begin, commit, pull, xAt],
   )
 
   /** Out of the cut, with Undo: the cut as it was goes back. */
@@ -453,8 +466,10 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
       if (!gone) return
       setSelected(null)
       armed.current = null
-      commit(before.filter((_, n) => n !== index))
-      say(`Removed ${gone.name ?? named(gone)} from the edit`, undefined, { action: { label: "Undo", run: () => commit(before) } })
+      const after = before.filter((_, n) => n !== index)
+      commit(after)
+      const undo = () => commit(mergeValue(() => false, "", after, before, current.current) as ClipNow[])
+      say(`Removed ${gone.name ?? named(gone)} from the edit`, undefined, { action: { label: "Undo", run: undo } })
     },
     [commit],
   )

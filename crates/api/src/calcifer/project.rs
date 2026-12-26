@@ -1037,7 +1037,7 @@ pub struct Asset {
     /// Its inputs, flat, each by a control's `field`: what `PATCH /v1/projects/{id}/assets/{name}` sets, as it applies now.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub fields: Map<String, Value>,
-    /// Names what a write of its fields read: `If-Match` on `PATCH`. An edit of another node doesn't move it. None for what has no lines of its own.
+    /// Names its fields as they are: equal to `PATCH`'s `was`, nobody else wrote them in between. An edit of another node doesn't move it. None for what has no lines of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     /// What stopped its last try: until a version lands, it's tried again, or its inputs change.
@@ -1167,7 +1167,7 @@ pub struct NewAsset {
     pub placed: BTreeMap<String, u64>,
 }
 
-/// What a write of an asset answers: its name, and what `If-Match` names from here on.
+/// What a write of an asset answers: its name, and its ETag from here on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AssetMade {
@@ -1219,6 +1219,10 @@ pub struct AssetPatch {
     pub fields: Map<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
+    /// The project document's heads each of `fields` was made on (a read's): what was written since then merges with it, and stands beside it. Where
+    /// both changed the same value, this one stands. A field without heads is put whole.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub made_on: BTreeMap<String, Vec<String>>,
     /// Words typed, as splices made on the project at `heads`: merged by character with whatever was written since (cl-904).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
@@ -1550,7 +1554,7 @@ pub struct Approved {
     pub path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// What `If-Match` names from here on.
+    /// Its ETag from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
 }
@@ -1573,7 +1577,7 @@ pub struct Unpinned {
     /// What settling it said.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    /// What `If-Match` names from here on.
+    /// Its ETag from here on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
 }
