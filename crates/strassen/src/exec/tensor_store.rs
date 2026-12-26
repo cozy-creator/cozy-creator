@@ -1442,7 +1442,14 @@ impl DeviceTensorStore {
         entry.writer.is_some()
     }
 
-    /// Whether [`Self::write_behind`] let `writer` do so, the last time it asked.
+    /// Whether `writer` may write the tensor where it is, as nobody else holds it or [`Self::write_behind`] let it. With
+    /// `from`, only if that's still behind all that was saved.
+    pub(crate) fn may_write(&self, handle: &DeviceTensorId, writer: (u64, u64), from: Option<usize>) -> bool {
+        self.lookup_entry(handle, "may_write").is_ok_and(|entry| {
+            entry.refcount == 1 || entry.writer == Some(writer) && from.is_none_or(|from| from >= entry.saved_to)
+        })
+    }
+
     pub(crate) fn writes_behind(&self, handle: &DeviceTensorId, writer: (u64, u64)) -> bool {
         self.entries.get(&handle.id).is_some_and(|entry| entry.writer == Some(writer))
     }
