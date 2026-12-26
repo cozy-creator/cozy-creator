@@ -515,13 +515,13 @@ impl Calcifer {
             .row_owner(&row)
             .ok()
             .flatten()
-            .map(|owner| (owner.project_id().to_owned(), owner.root().to_owned()));
+            .map(|owner| owner.located());
         let machine_owned = machine_name.to_owned();
         let req = v1::SavedOutputsRequest { outputs: marks };
         self.spawn_task(async move {
             let scoped_link = match owner {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, &machine_owned, &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, &machine_owned, &link).await {
                         Ok(scoped) => scoped,
                         Err(error) => {
                             export_warning(&row, format_args!("marking remote outputs saved skipped: {}", error.message));
@@ -540,7 +540,7 @@ impl Calcifer {
     /// Purges a settled local run's duplicate rows and scratch from the in-process engine's
     /// `executions.sqlite3` once all outputs have landed locally (`cl-1331`). Skips remote
     /// machines (which keep encrypted vault outputs per `cl-1357`).
-    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<(String, PathBuf)>) {
+    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<crate::project::Located>) {
         if row.state != RunState::Settled || row.machine.as_deref() != Some("local") {
             return;
         }
@@ -562,8 +562,8 @@ impl Calcifer {
         let sent_id = row.sent_id();
         self.spawn_task(async move {
             let scoped_link = match project {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, "local", &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, "local", &link).await {
                         Ok(l) => l,
                         Err(_) => return,
                     }
@@ -634,7 +634,7 @@ impl Calcifer {
             if run.owner!=owner.project_id() { return Err(Failure::Refused("it was copied from another project's history".into())); }
             // Not proven yet (a new view after an unlock, a machine restarting, its namespace sealed by a lock): asked again,
             // proven afresh, never a loss (cl-1060).
-            return crate::private_io::existing_run_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
+            return crate::private_io::existing_run_link(&owner.located(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
         }
         Ok(link)
     }

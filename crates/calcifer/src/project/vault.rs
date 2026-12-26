@@ -1496,7 +1496,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
 }
 
 /// [`transition`] now or not at all: a recovery in `view`, asked under its caller's own read of the project, would wait on itself.
-fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
+pub(super) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
     let (root, who) = (&*guarded(root), holder());
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();

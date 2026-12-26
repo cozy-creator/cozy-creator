@@ -628,8 +628,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     let encrypted = crate::private_io::of_path(dir)?.is_some_and(|scope| !scope.storage.ordinary);
     let files = (staged.into_iter())
         .map(|input| crate::AheadFile {
-            project: project.id().to_owned(),
-            root: project.folder_root().to_owned(),
+            project: project.located(),
             folder: dir.to_string_lossy().into_owned(),
             boxes: vec![name.to_owned()],
             encrypted,
