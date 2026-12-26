@@ -64,7 +64,7 @@ const page = async (calcifer = { rev: 1, takes: [], fields: { prompt: "one" } })
     asked = false
     const prev = store.getById(ID)
     store.commitRecord({ ...prev, asset: asset(), serverAsset: asset(), overlay: { kind: "idle" } })
-    store.applyReconciledAsset(ID, prev, asset(), false, false, { began: Number.MAX_SAFE_INTEGER, queued: new Set(), noRoom: new Map(), noMachine: new Map(), warnings: new Map() })
+    store.applyReconciledAsset(ID, prev, asset(), false, false, { seqAt: () => 1, queued: new Set(), noRoom: new Map(), noMachine: new Map(), warnings: new Map() })
   }
   return { store, calcifer, client, answer, queue, turn, reread, all: async () => { while (await turn()); } }
 }

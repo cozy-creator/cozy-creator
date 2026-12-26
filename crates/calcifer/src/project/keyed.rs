@@ -50,6 +50,16 @@ struct Claim {
     taken: Option<String>,
     /// What it answers, said in its act.
     answer: Option<super::db::Said>,
+    /// The revision its last act left the project at.
+    seq: Option<u64>,
+}
+
+/// The project's revision that has a write, in its answer: what a page is told of it at a lower one is older (cl-1704).
+const REVISION: &str = "cozy-revision";
+
+/// The act of the write going committed as revision `seq`.
+pub(super) fn committed(seq: u64) {
+    let _ = CLAIM.try_with(|claim| claim.borrow_mut().seq = Some(seq));
 }
 
 /// The key of the write this act is of, once: it commits with the act's effect.
@@ -159,8 +169,9 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
     let response = match &project {
         Some(project) => {
             let folder = &project.folder;
-            match folder.keyed(&key) {
-                Err(error) => Refusal(error).into_response(),
+            let mut seq = None;
+            let mut response = match folder.keyed(&key) {
+                Err(error) => return Refusal(error).into_response(),
                 Ok(Some(kept)) if kept.digest != digest => conflict(&key),
                 Ok(Some(kept)) => match folder.settled() {
                     Ok(()) => replay(kept.answer),
@@ -171,10 +182,17 @@ async fn keyed(api: Arc<Api>, key: String, request: Request, next: Next) -> Resp
                     let claim = Claim { key: Some((key.clone(), digest.clone())), ..Claim::default() };
                     // Where the canvas stands is said anew at each move: no answer of it is kept, so none waits on the disk.
                     let view = is_project_part(request.uri().path(), "view");
-                    let response = CLAIM.scope(RefCell::new(claim), next.run(request)).await;
+                    let response = CLAIM.scope(RefCell::new(claim), async {
+                        let response = next.run(request).await;
+                        seq = CLAIM.with(|claim| claim.borrow().seq);
+                        response
+                    }).await;
                     if view { response } else { keep_here(folder, &key, digest, response).await }
                 }
-            }
+            };
+            // Said again, or with nothing to commit: the project as it is has it.
+            response.headers_mut().insert(REVISION, HeaderValue::from(seq.unwrap_or_else(|| folder.seq())));
+            response
         }
         None => {
             // Creation has no project yet. Its effect/response belongs only to the
@@ -416,6 +434,7 @@ mod tests {
             key: Some(("reclaim-key-1".to_owned(), "digest-1".to_owned())),
             taken: None,
             answer: None,
+            seq: None,
         });
         let (claimed_key, recorded) = CLAIM
             .scope(claim, async {

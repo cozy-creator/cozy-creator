@@ -289,6 +289,79 @@ test("UI-5: Another writer's photo stays when a read of its box is answered late
   }
 })
 
+test("UI-5: Another writer's photo shows and stays, whichever comes late: the answer to the save before it, its event, or both", async ({ page }, testInfo) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("ui-5", testInfo)
+  const proj = createScratchProject("ui5_order")
+  type Kind = "answer" | "event" | "read"
+  type Late = { hold: Kind[]; waiting: Record<Kind, Array<() => void>>; told: number }
+  const hero = () => JSON.parse(runCozy(["get", "hero", "--json"], proj.projectDir)).nodes.hero as { rev: string; character: { raws: string[] } }
+  const looks = JSON.stringify([{ id: "default", name: "Default", prompt: "", takes: [] }])
+  const write = (photos: string[], rev = "") =>
+    runCozy(["apply", "-f", "-"], proj.projectDir, `hero:\n  kind: image\n${rev && `  rev: "${rev}"\n`}  character:\n    raws: ${JSON.stringify(photos)}\n    looks: ${looks}\n`)
+  try {
+    runCozy(["apply", "-f", "-"], proj.projectDir, ["n1", "n2", "hat"].map((name) => `${name}:\n  kind: image\n`).join(""))
+    write(["<n1>", "<n2>"])
+    // What `hold` names waits here for the test to hand it on: the answer to a save, a read of boxes, or all that the stream says from then on.
+    await page.addInitScript(() => {
+      const own = window.fetch, late: Late = { hold: [], waiting: { answer: [], event: [], read: [] }, told: 0 }
+      Object.assign(window, { lateReads: late })
+      const held = async (kind: Kind) => { if (late.hold.includes(kind)) await new Promise<void>((go) => late.waiting[kind].push(go)) }
+      window.fetch = async (...asked) => {
+        const answer = await own(...asked)
+        if (answer.body && answer.headers.get("Content-Type")?.startsWith("text/event-stream")) {
+          const read = new TextDecoder()
+          const stream = new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({ async transform(said, to) {
+            await held("event")
+            to.enqueue(said)
+            if (read.decode(said, { stream: true }).includes("project.changed")) late.told++
+          } })
+          return new Response(answer.body.pipeThrough(stream), answer)
+        }
+        const kind = asked[1]?.method === "PATCH" && String(asked[0]).endsWith("/assets/hero") ? "answer" : answer.url.endsWith("/read") ? "read" : null
+        if (kind) { await answer.clone().text(); await held(kind) }
+        return answer
+      }
+    })
+    const late = <T,>(what: (late: Late, given: Kind[]) => T, given: Kind[] = []) => page.evaluate(`(${what})(window.lateReads, ${JSON.stringify(given)})`) as Promise<T>
+    const letGo = (kind: Kind) => late((held, [kind]) => { held.hold = held.hold.filter((one) => one !== kind); for (const go of held.waiting[kind].splice(0)) go() }, [kind])
+    await page.goto(`${proj.url}/nodes/hero`)
+    const photo = (name: string) => page.locator('[data-focused-asset="hero"]').getByRole("button", { name: `Remove ${name} from references` })
+    await expect(photo("n1")).toBeVisible({ timeout: 20_000 })
+
+    const cases: Array<{ holds: Kind[]; writes: "before" | "after" }> = [
+      // The save's own event is there before its answer, and the other writer's comes after both.
+      { holds: ["answer"], writes: "after" },
+      { holds: ["answer"], writes: "before" },
+      { holds: ["event"], writes: "before" },
+      { holds: ["answer", "event"], writes: "before" },
+    ]
+    for (const { holds, writes } of cases) {
+      const what = `${holds.join(" and ")} late, the other writer ${writes}`
+      if (!hero().character.raws.includes("<n1>")) write(["<n1>", "<n2>"], hero().rev)
+      await expect(photo("n1"), what).toBeVisible()
+      await expect(photo("hat"), what).toHaveCount(0)
+      const told = await late((held, given) => { held.hold = given; return held.told }, [...holds, "read"])
+      await photo("n1").click()
+      await expect.poll(() => hero().character.raws, what).toEqual(["<n2>"])
+      if (!holds.includes("event")) await expect.poll(() => late((held) => held.told), what).toBeGreaterThan(told)
+      if (writes === "before") write(["<n2>", "<hat>"], hero().rev)
+      for (const kind of holds) await letGo(kind)
+      if (writes === "after") write(["<n2>", "<hat>"], hero().rev)
+      await expect(photo("hat"), what).toBeVisible()
+      await expect(photo("n1"), what).toHaveCount(0)
+      await letGo("read")
+      await photo("n2").click()
+      await expect.poll(() => hero().character.raws, what).toEqual(["<hat>"])
+      await expect(photo("hat"), what).toBeVisible()
+      await shots.snap(page, `${holds.join("_")}_late_${writes}`)
+    }
+    health.assertClean("UI-5 whatever comes late")
+  } finally {
+    proj.cleanup()
+  }
+})
+
 test("UI-5: A clip dropped into an Edit stays as it's left, trimmed, taken out or moved while its file is still coming or just there", async ({ page }, testInfo) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)

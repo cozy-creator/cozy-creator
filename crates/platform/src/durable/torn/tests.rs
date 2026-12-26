@@ -1,7 +1,7 @@
 //! The calls by which SQLite reads, writes and cuts files, and `super::read`, stand for an encrypted folder: a block is read or written
 //! as a whole, and a torn one only written.
 #![allow(unsafe_code)]
-use super::{Kept, beside, kept, views::Behind};
+use super::{Kept, Log, beside, kept, views::Behind};
 use crate::durable::{Durable, sealed};
 use rusqlite::{Connection, OpenFlags, ffi};
 use std::{
@@ -176,24 +176,59 @@ fn tear(database: &Path, block: u64) {
     block_fails(database, block, ALWAYS, true);
 }
 
+/// This block of the database can't be read either.
+fn tear_too(database: &Path, block: u64) {
+    let file = File::open(database).unwrap();
+    let blocks = BTreeMap::from([(block, ALWAYS)]);
+    let number = file.metadata().unwrap().ino();
+    TORN.lock().unwrap().insert(number, (file, blocks));
+}
+
+/// These blocks of the log.
+fn tear_all(database: &Path, blocks: &[u64]) {
+    tear(database, blocks[0]);
+    for (_, torn) in TORN.lock().unwrap().values_mut() {
+        torn.extend(blocks.iter().map(|block| (*block, ALWAYS)));
+    }
+}
+
 fn try_open(database: &Path) -> rusqlite::Result<Connection> {
     sealed::open(database, OpenFlags::default(), Duration::from_secs(5))
 }
 
+const LOG: &str = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0";
+const SAVED: &str =
+    "CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)";
+
 /// Whose saves end where the next one begins, as those of earlier builds.
 fn create(database: &Path) -> Connection {
     let open = try_open(database).unwrap();
-    open.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL; CREATE TABLE saved(n INTEGER PRIMARY KEY, what TEXT); CREATE INDEX by_what ON saved(what)").unwrap();
+    let how = format!("{LOG}; PRAGMA synchronous=NORMAL; {SAVED}");
+    open.execute_batch(&how).unwrap();
     open
 }
 
-/// One whose saves end twice, each in a block that the next doesn't begin in (`sealed::flushed_by`), or as `create` has it.
+/// One whose saves end twice, each in a block that the next doesn't begin in, as those of builds from before cl-1623, or as `create` has it.
 fn create_as(database: &Path, twice: bool) -> Connection {
     let open = create(database);
     if twice {
-        sealed::flushed_by(&open, &Durable::for_path(database.to_owned(), true)).unwrap();
+        flushed(&open, database);
+        sealed::as_before(&open);
     }
     open
+}
+
+/// One whose saves end three times.
+fn create_ours(database: &Path) -> Connection {
+    let open = try_open(database).unwrap();
+    open.execute_batch(LOG).unwrap();
+    flushed(&open, database);
+    open.execute_batch(SAVED).unwrap();
+    open
+}
+
+fn flushed(open: &Connection, database: &Path) {
+    sealed::flushed_by(open, &Durable::for_path(database.to_owned(), true)).unwrap();
 }
 
 fn save(database: &Connection, n: i64) {
@@ -692,7 +727,7 @@ fn a_part_of_the_lost_save_in_the_database_is_seen() {
 }
 
 /// Whichever blocks of a log can't be read any more, and however much of it was copied before: a project opens only as one of its saves
-/// left it.
+/// left it. In a log of today's these are behind what was flushed, and it does open.
 #[test]
 fn it_opens_only_as_a_save_left_it() {
     let _one = encrypted();
@@ -716,9 +751,9 @@ fn it_opens_only_as_a_save_left_it() {
         random ^= random << 17;
         random % most
     };
-    let (mut opened, mut refused) = ([0; 2], [0; 2]);
-    for story in 0..300 {
-        let twice = story >= 150;
+    let (mut opened, mut refused) = ([0; 3], [0; 3]);
+    for story in 0..450 {
+        let (kind, ours) = (story / 150, story >= 300);
         let from = dir.path().join(format!("{story}.db"));
         let writer = create(&from);
         for table in 0..5 {
@@ -726,48 +761,60 @@ fn it_opens_only_as_a_save_left_it() {
             writer.execute_batch(&new).unwrap();
         }
         copy_all(&writer, "TRUNCATE").unwrap();
-        match twice {
-            true => sealed::flushed_by(&writer, &Durable::for_path(from.clone(), true)).unwrap(),
-            false => writer.execute_batch("PRAGMA synchronous=OFF").unwrap(),
+        match kind {
+            0 => writer.execute_batch("PRAGMA synchronous=OFF").unwrap(),
+            _ => flushed(&writer, &from),
+        }
+        if kind == 1 {
+            sealed::as_before(&writer);
         }
         // Mostly the whole log is in the database.
-        let copied = 20 - below(3) * below(4);
-        let mut states = vec![state(&writer)];
+        let copied = match ours {
+            true => 19 - below(12),
+            false => 20 - below(3) * below(4),
+        };
+        let (mut states, mut sure) = (vec![state(&writer)], 0);
+        let reader = Connection::open(&from).unwrap();
         for save in 1..=20 {
             let add = format!("INSERT OR REPLACE INTO t{} VALUES (?1, ?2)", below(5));
             writer.execute(&add, (below(40) as i64, save)).unwrap();
             states.push(state(&writer));
             if save as u64 == copied {
+                if ours {
+                    // Its read keeps the log from beginning anew.
+                    let reads = "BEGIN; SELECT COUNT(*) FROM t0";
+                    reader.execute_batch(reads).unwrap();
+                    sure = end(&writer) / BLOCK;
+                }
                 copy_all(&writer, "PASSIVE").unwrap();
             }
         }
-        let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1);
+        let (was, blocks) = (Was::of(&from), (end(&writer) - 1) / BLOCK + 1 - sure);
         let many = 1 + below(blocks.min(12));
-        let first = [blocks - many, below(blocks - many + 1)][below(2) as usize];
+        let first = sure + [blocks - many, below(blocks - many + 1)][below(2) as usize];
         // All in a row, or only some of them.
         let some = below(2) == 0;
         let blocks: Vec<_> = (first..first + many)
             .filter(|_| !some || below(2) == 0)
             .collect();
         was.put(&to);
-        tear(&to, first);
-        for (_, torn) in TORN.lock().unwrap().values_mut() {
-            torn.extend(blocks.iter().map(|block| (*block, ALWAYS)));
-        }
+        tear_all(&to, &[&[first], &blocks[..]].concat());
         let Ok(database) = try_open(&to) else {
             was.is(&to);
             assert!(kept(&to).is_empty());
-            refused[usize::from(twice)] += 1;
+            refused[kind] += 1;
             continue;
         };
-        opened[usize::from(twice)] += 1;
+        opened[kind] += 1;
         let now = state(&database);
         let there = states.iter().rposition(|state| *state == now);
         let there = there.unwrap_or_else(|| panic!("{many} blocks: no save left it so"));
-        assert!(20 - there <= kept(&to)[0].saves.unwrap() as usize);
+        let said = kept(&to)[0].saves;
+        assert!(said.is_none_or(|said| 20 - there <= said as usize));
+        assert!(!ours || there >= copied as usize);
     }
-    let all = opened.iter().chain(&refused).all(|many| *many > 0);
-    assert!(all, "{opened:?}, {refused:?}");
+    let right = !opened.contains(&0) && !refused[..2].contains(&0) && refused[2] == 0;
+    assert!(right, "{opened:?}, {refused:?}");
 }
 
 /// A page whose header is torn, and behind it the save's last one: that is no copy of it. Whichever two blocks can't be read any more, and
@@ -1010,5 +1057,557 @@ fn a_log_torn_as_it_began_begins_again() {
         save(&database, n);
         drop(database);
         assert_eq!(count(&path), n);
+    }
+}
+
+/// The power goes while a checkpoint writes a block of the database, which the log has. SQLite asks for the first one before it looks there.
+#[test]
+fn a_block_of_the_database_is_torn_as_the_log_is_copied() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    (1..=10).for_each(|n| save(&writer, n));
+    copy_all(&writer, "PASSIVE").unwrap();
+    (11..=20).for_each(|n| save(&writer, n));
+    let was = Was::of(&from);
+    let last = (end(&writer) - 1) / BLOCK;
+    copy_all(&writer, "TRUNCATE").unwrap();
+    let copied = fs::read(&from).unwrap();
+    let blocks = was.database.chunks(BLOCK as usize);
+    let written: Vec<_> = (0..)
+        .zip(blocks.zip(copied.chunks(BLOCK as usize)))
+        .filter_map(|(block, (old, new))| (old != new).then_some(block))
+        .collect();
+    assert!(written[0] == 0 && written.len() > 1);
+    for block in written {
+        // A plain disk gives back a half of the new one.
+        let new = (block * BLOCK) as usize..(block * BLOCK + BLOCK / 2) as usize;
+        was.put(&to);
+        let mut half = was.database.clone();
+        half[new.clone()].copy_from_slice(&copied[new]);
+        fs::write(&to, half).unwrap();
+        assert_eq!(count(&to), 20, "a half of block {block}");
+
+        was.put(&to);
+        tear_too(&to, block);
+        let database = try_open(&to).unwrap();
+        assert_eq!(found(&database).unwrap(), 20, "block {block}");
+        save(&database, 21);
+        drop(database);
+        assert_eq!(count(&to), 21);
+        assert!(kept(&to).is_empty());
+
+        // A save was on its way meanwhile, so the end of the log is torn as well.
+        was.put(&to);
+        tear(&to, last);
+        tear_too(&to, block);
+        assert!((19..=20).contains(&count(&to)));
+        let kept = kept(&to).pop().unwrap();
+        let (mut there, torn) = (was.database.clone(), (block * BLOCK) as usize);
+        there[torn..torn + BLOCK as usize].fill(0);
+        assert!(fs::read(&kept.database).unwrap() == there);
+    }
+
+    // Nothing else has it.
+    let small = "UPDATE saved SET what = upper(what) WHERE n = 1";
+    writer.execute(small, []).unwrap();
+    let was = Was::of(&from);
+    was.put(&to);
+    tear_too(&to, 0);
+    let said = try_open(&to).unwrap_err().to_string();
+    assert!(said.contains("its log doesn't have that part"), "{said}");
+}
+
+/// How often each save ends in a log that can be read.
+fn how_often(log: Vec<u8>) -> Vec<usize> {
+    let log = Log {
+        bytes: log,
+        torn: vec![],
+    };
+    let ends = log.ends().unwrap().0;
+    let frames: Vec<_> = log.bytes[32..ends].chunks_exact(PAGE as usize).collect();
+    let mut often = vec![0];
+    for (at, page) in frames.iter().enumerate() {
+        let same = |other: &[u8]| other[..8] == page[..8] && other[24..] == page[24..];
+        match page[4..8] != [0; 4] {
+            true if at > 0 && same(frames[at - 1]) => *often.last_mut().unwrap() += 1,
+            true => often.push(1),
+            false => {}
+        }
+    }
+    often[1..].to_vec()
+}
+
+/// However long a log and its saves are, and also if SQLite wrote a part of one before its end and changed it again. SQLite's own files, by
+/// which earlier builds read it, find the same.
+#[test]
+fn each_save_ends_three_times() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    writer.execute_batch("PRAGMA cache_size=8").unwrap();
+    let begin = end(&writer);
+    for n in 1..=700 {
+        save(&writer, n);
+        if n % 50 == 0 {
+            let many = "BEGIN; UPDATE saved SET what = what || n; UPDATE saved SET what = n || what WHERE n < 9; COMMIT";
+            writer.execute_batch(many).unwrap();
+        }
+    }
+    let was = Was::of(&from);
+    assert!(end(&writer) > begin + (64 << 20), "{}", end(&writer));
+    let often = how_often(was.log.clone());
+    assert!(often.len() > 700 && often.iter().all(|often| *often == 3));
+
+    was.put(&to);
+    let other = Connection::open(&to).unwrap();
+    assert_eq!(found(&other).unwrap(), 700);
+}
+
+/// Several saves were on their way to the disk as the power went, so later ones can be there without the first. Whatever is there of them,
+/// the project opens with all that were on the disk before: in the middle of a log, in one that begins anew, and also if a checkpoint had
+/// copied some of them. One stays shut only if its log had just begun anew and nothing in it shows who wrote it.
+#[test]
+fn saves_that_went_to_the_disk_together_are_lost_together() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    let mut dice = 1_u64;
+    let mut roll = |sides: u64| {
+        dice = dice
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (dice >> 33) % sides
+    };
+    let (mut gaps, mut shut) = (0, 0);
+    for (copied, anew) in [(0, false), (3, false), (6, false), (6, true)] {
+        let from = dir.path().join(format!("{copied}-{anew}.db"));
+        let writer = create_ours(&from);
+        let reader = Connection::open(&from).unwrap();
+        for n in 1..=6 {
+            save(&writer, n);
+            if n == copied && !anew {
+                // Its read keeps the log from beginning anew.
+                let reads = "BEGIN; SELECT COUNT(*) FROM saved";
+                reader.execute_batch(reads).unwrap();
+                copy_all(&writer, "PASSIVE").unwrap();
+            }
+        }
+        // The next save writes the block that this one ends in once more.
+        let mut sure = end(&writer) / BLOCK;
+        if anew {
+            copy_all(&writer, "RESTART").unwrap();
+            sure = 0;
+        }
+        let mut old = Was::of(&from).log;
+        (7..=12).for_each(|n| save(&writer, n));
+        let was = Was::of(&from);
+        // The new header is on the disk before a page is written.
+        old.resize(was.log.len(), 0);
+        old[..32].copy_from_slice(&was.log[..32]);
+        let blocks = sure..end(&writer).div_ceil(BLOCK);
+        for _ in 0..400 {
+            let mut left = Was {
+                database: was.database.clone(),
+                log: was.log.clone(),
+            };
+            let (most, mut torn, mut last) = (1 + roll(4), vec![], true);
+            for block in blocks.clone() {
+                let side = roll(5);
+                if side < most / 2 {
+                    let at = (block * BLOCK) as usize..((block + 1) * BLOCK) as usize;
+                    left.log[at.clone()].copy_from_slice(&old[at]);
+                } else if side < most {
+                    torn.push(block);
+                }
+                last = side >= most / 2;
+            }
+            if torn.is_empty() {
+                continue;
+            }
+            left.put(&to);
+            tear_all(&to, &torn);
+            let log = beside(&to, "-wal");
+            let ours = Log::read(&log).unwrap().unwrap().is_ours(PAGE as usize);
+            let database = match try_open(&to) {
+                Ok(database) => database,
+                Err(why) => {
+                    assert!(anew && !ours, "{copied} {anew} {torn:?}: {why}");
+                    left.is(&to);
+                    shut += 1;
+                    continue;
+                }
+            };
+            let there = found(&database).unwrap();
+            assert!((6..=12).contains(&there), "{there} saves with {torn:?}");
+            if let Some(kept) = kept(&to).first() {
+                // Nothing shows a save of which nothing is there.
+                let right = |said| 12 - there <= i64::from(said) || !ours || !last;
+                assert!(kept.saves.is_none_or(right));
+                gaps += u32::from(kept.saves != Some(1));
+            }
+            // What was put right is still known for one of ours.
+            save(&database, 100);
+            let often = how_often(fs::read(&log).unwrap());
+            assert!(!ours || often.iter().all(|often| *often == 3));
+        }
+    }
+    println!("{gaps} gaps, {shut} shut");
+    assert!(gaps > 300);
+}
+
+/// If an earlier build wrote a single save of a log, a gap in it may be in front of saves that were reported (cl-1631): an encrypted project
+/// stays shut then. A gap that can be read ends the log for SQLite, so it opens as far as that, and the person is told.
+#[test]
+fn a_log_that_an_earlier_build_wrote_to_is_not_ours() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    for (name, theirs) in [
+        ("none", vec![]),
+        ("begun", (1..=6).collect()),
+        ("one", vec![3]),
+        ("went on", (8..=12).collect()),
+        ("behind", vec![10]),
+    ] {
+        let from = dir.path().join(format!("{name}.db"));
+        let writer = create_ours(&from);
+        let earlier = try_open(&from).unwrap();
+        flushed(&earlier, &from);
+        sealed::as_before(&earlier);
+        let mut ends = vec![];
+        for n in 1..=12 {
+            save(
+                if theirs.contains(&n) {
+                    &earlier
+                } else {
+                    &writer
+                },
+                n,
+            );
+            ends.push(end(&writer));
+        }
+        let (was, ours) = (Was::of(&from), theirs.is_empty());
+        let lost = ends[6].div_ceil(BLOCK)..ends[7] / BLOCK;
+        was.put(&to);
+        tear_all(&to, &lost.clone().collect::<Vec<_>>());
+        match ours {
+            true => {
+                assert_eq!(count(&to), 7);
+                assert!(kept(&to)[0].saves.is_none_or(|said| said >= 5));
+            }
+            false => was.stays(&to, "-wal"),
+        }
+
+        let mut left = Was {
+            database: was.database.clone(),
+            log: was.log.clone(),
+        };
+        left.log[(lost.start * BLOCK) as usize..(lost.end * BLOCK) as usize].fill(0);
+        left.put(&to);
+        assert_eq!(count(&to), 7, "{name}");
+        match ours {
+            true => assert!(kept(&to).is_empty()),
+            false => {
+                let kept = kept(&to).pop().unwrap();
+                assert!(kept.saves >= Some(5) && fs::read(&kept.log).unwrap() == left.log);
+                assert!(fs::read(&kept.database).unwrap() == left.database);
+            }
+        }
+    }
+}
+
+/// Of a page that lost its end, the rest can be as the database has it. That is no part of the lost save.
+#[test]
+fn what_a_lost_page_has_in_common_with_the_database_is_no_sign_of_it() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    let other = "CREATE TABLE other(n INTEGER PRIMARY KEY)";
+    writer.execute_batch(other).unwrap();
+    save(&writer, 1);
+    copy_all(&writer, "RESTART").unwrap();
+    writer.execute("INSERT INTO other VALUES (1)", []).unwrap();
+    let begin = end(&writer);
+    // Its first page changes in its last byte alone.
+    let small = "UPDATE saved SET what = substr(what, 1, length(what) - 1) || 'y'";
+    writer.execute(small, []).unwrap();
+    let mut left = Was::of(&from);
+    let block = (begin + PAGE) / BLOCK;
+    left.log[((block + 1) * BLOCK) as usize..].fill(0);
+    left.put(&to);
+    tear(&to, block);
+    let database = try_open(&to).unwrap();
+    assert_eq!(found(&database).unwrap(), 1);
+    let ask = "SELECT COUNT(*) FROM saved WHERE what LIKE '%y'";
+    let changed: i64 = database.query_row(ask, [], |row| row.get(0)).unwrap();
+    assert_eq!((changed, kept(&to)[0].saves), (0, Some(1)));
+}
+
+/// A save also writes pages in which nothing changed. That the database has those of a lost one is no sign of it.
+#[test]
+fn a_page_that_a_lost_save_left_as_it_was_is_no_sign_of_it() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    let new = "CREATE TABLE more(n INTEGER PRIMARY KEY, what TEXT)";
+    writer.execute_batch(new).unwrap();
+    let more = "INSERT INTO more VALUES (?1, printf('%.5000c', 'x'))";
+    writer.execute(more, [1]).unwrap();
+    writer.execute(more, [2]).unwrap();
+    // The second one's last page is free then, and stays as it is until the next takes it.
+    writer.execute("DELETE FROM more", []).unwrap();
+    copy_all(&writer, "RESTART").unwrap();
+    writer.execute(more, [2]).unwrap();
+    let was = Was::of(&from);
+    let same = (32..end(&writer) as usize)
+        .step_by(PAGE as usize)
+        .filter(|at| {
+            let page = u32::from_be_bytes(was.log[*at..at + 4].try_into().unwrap()) as usize;
+            let there = (page - 1) * BLOCK as usize..page * BLOCK as usize;
+            was.log[at + 24..at + PAGE as usize] == was.database[there]
+        });
+    assert!(same.count() > 0);
+    was.put(&to);
+    tear(&to, 1);
+    let database = try_open(&to).unwrap();
+    assert_eq!(found(&database).unwrap(), 0);
+    let ask = "SELECT COUNT(*) FROM more";
+    let there: i64 = database.query_row(ask, [], |row| row.get(0)).unwrap();
+    assert_eq!((there, kept(&to)[0].saves), (0, Some(1)));
+}
+
+/// A save that takes something back leaves a page as the database has it, though nothing of it was copied. A lower page shows that no
+/// checkpoint came so far.
+#[test]
+fn a_page_that_a_lost_save_took_back_is_no_sign_of_it() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    let flags = "CREATE TABLE flag(n INTEGER PRIMARY KEY, up INT); INSERT INTO flag VALUES (1, 0)";
+    writer.execute_batch(flags).unwrap();
+    (1..=3).for_each(|n| save(&writer, n));
+    copy_all(&writer, "RESTART").unwrap();
+    writer.execute("UPDATE flag SET up = 1", []).unwrap();
+    save(&writer, 4);
+    let sure = end(&writer);
+    let back = "BEGIN; UPDATE flag SET up = 0; INSERT INTO saved VALUES (5, printf('%.12000c', 'y')); COMMIT";
+    writer.execute_batch(back).unwrap();
+    let was = Was::of(&from);
+    for block in sure.div_ceil(BLOCK)..end(&writer).div_ceil(BLOCK) {
+        was.put(&to);
+        tear(&to, block);
+        let database = try_open(&to).unwrap();
+        let ask = "SELECT up FROM flag";
+        let up: i64 = database.query_row(ask, [], |row| row.get(0)).unwrap();
+        let there = (found(&database).unwrap(), up);
+        let said = kept(&to).pop().map(|kept| kept.saves);
+        // It is there once more in its last page's copies, or lost as a whole.
+        assert!(
+            there == (5, 0) || (there, &said) == ((4, 1), &Some(Some(1))),
+            "block {block}: {there:?}, {said:?}"
+        );
+    }
+
+    // The first save of a log that began anew, without its header: the lowest page that can be checked is as it was.
+    let from = dir.path().join("began.db");
+    let writer = create_ours(&from);
+    for table in ["a", "b", "c", "d"] {
+        let create = format!(
+            "CREATE TABLE {table}(n INTEGER PRIMARY KEY, up INT); INSERT INTO {table} VALUES (1, 0)"
+        );
+        writer.execute_batch(&create).unwrap();
+    }
+    copy_all(&writer, "RESTART").unwrap();
+    let back = "BEGIN; UPDATE a SET up = 1; UPDATE b SET up = 1; UPDATE c SET up = 1; UPDATE c SET up = 0; UPDATE d SET up = 1; COMMIT";
+    writer.execute_batch(back).unwrap();
+    Was::of(&from).put(&to);
+    tear(&to, 0);
+    let database = try_open(&to).unwrap();
+    let ask = "SELECT a.up + b.up + c.up + d.up FROM a, b, c, d";
+    let up: i64 = database.query_row(ask, [], |row| row.get(0)).unwrap();
+    assert_eq!((up, kept(&to)[0].saves), (0, Some(1)));
+}
+
+/// A checkpoint copied two saves, and a third came behind it, which changed a lower page. That the database doesn't have that one says nothing of
+/// how far the checkpoint came: with any block of the two gone bad, no mix opens.
+#[test]
+fn a_page_changed_behind_a_copy_is_no_sign_that_nothing_was_copied() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    for table in ["a", "b", "c", "d"] {
+        let create = format!(
+            "CREATE TABLE {table}(n INTEGER PRIMARY KEY, up INT); INSERT INTO {table} VALUES (1, 0)"
+        );
+        writer.execute_batch(&create).unwrap();
+    }
+    copy_all(&writer, "RESTART").unwrap();
+    let state = |database: &Connection| -> [i64; 4] {
+        let ask = "SELECT a.up, b.up, c.up, d.up FROM a, b, c, d";
+        let row = |row: &rusqlite::Row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]);
+        database.query_row(ask, [], row).unwrap()
+    };
+    let reader = Connection::open(&from).unwrap();
+    let mut states = vec![state(&writer)];
+    for (n, save) in [
+        "UPDATE d SET up = 1",
+        "UPDATE b SET up = 1; UPDATE c SET up = 1; UPDATE d SET up = 2",
+        "UPDATE a SET up = 1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writer
+            .execute_batch(&format!("BEGIN; {save}; COMMIT"))
+            .unwrap();
+        states.push(state(&writer));
+        if n == 1 {
+            // Its read keeps the log from beginning anew.
+            reader
+                .execute_batch("BEGIN; SELECT COUNT(*) FROM a")
+                .unwrap();
+            copy_all(&writer, "PASSIVE").unwrap();
+        }
+    }
+    let was = Was::of(&from);
+    let (mut opened, mut shut) = (0, 0);
+    for block in 0..end(&writer).div_ceil(BLOCK) {
+        was.put(&to);
+        tear(&to, block);
+        match try_open(&to) {
+            Ok(database) => {
+                let now = state(&database);
+                assert!(states.contains(&now), "block {block}: {now:?}");
+                opened += 1;
+            }
+            Err(_) => shut += 1,
+        }
+    }
+    assert!(
+        opened > 0 && shut > 0,
+        "{opened} opened, {shut} stayed shut"
+    );
+}
+
+/// How many saves may be missing is said only if it can be told: a large save is one, and the older pages of a log that the database has all
+/// of are none.
+#[test]
+fn only_what_may_be_missing_is_counted() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    (1..=60).for_each(|n| save(&writer, n));
+    copy_all(&writer, "RESTART").unwrap();
+    let was = Was::of(&from);
+    // As the next save writes the log's first block.
+    was.put(&to);
+    tear(&to, 0);
+    assert_eq!((count(&to), kept(&to)[0].saves), (60, Some(1)));
+
+    let from = dir.path().join("large.db");
+    let writer = create_ours(&from);
+    (1..=3).for_each(|n| save(&writer, n));
+    let sure = end(&writer);
+    let large = "INSERT INTO saved VALUES (4, printf('%.400000c', 'y'))";
+    writer.execute(large, []).unwrap();
+    let was = Was::of(&from);
+    let blocks = sure.div_ceil(BLOCK)..end(&writer) / BLOCK;
+    was.put(&to);
+    tear(&to, (blocks.start + blocks.end) / 2);
+    assert_eq!((count(&to), kept(&to)[0].saves), (3, Some(1)));
+    // Of all that is behind it nothing can be read, so nothing shows how many saves it was.
+    was.put(&to);
+    tear_all(&to, &blocks.collect::<Vec<_>>());
+    assert_eq!((count(&to), kept(&to)[0].saves), (3, None));
+}
+
+/// A block that went bad after it was flushed, and a checkpoint of all that went as far as some page of the database, or to the end: none
+/// opens as a mix.
+#[test]
+fn a_flushed_block_that_goes_bad_makes_no_mix() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from.db"), dir.path().join("to.db"));
+    let writer = create_ours(&from);
+    copy_all(&writer, "RESTART").unwrap();
+    (1..=6).for_each(|n| save(&writer, n));
+    let was = Was::of(&from);
+    let end = end(&writer);
+    let newest: BTreeMap<_, _> = (32..end as usize)
+        .step_by(PAGE as usize)
+        .map(|at| {
+            (
+                u32::from_be_bytes(was.log[at..at + 4].try_into().unwrap()),
+                at + 24,
+            )
+        })
+        .collect();
+    let (mut database, mut shut, mut opened) = (was.database.clone(), 0, 0);
+    for (page, at) in newest {
+        let there = (page as usize - 1) * BLOCK as usize;
+        let all = database.len().max(there + BLOCK as usize);
+        database.resize(all, 0);
+        database[there..there + BLOCK as usize].copy_from_slice(&was.log[at..at + BLOCK as usize]);
+        let left = Was {
+            database: database.clone(),
+            log: was.log.clone(),
+        };
+        for block in 1..end.div_ceil(BLOCK) {
+            left.put(&to);
+            tear(&to, block);
+            match try_open(&to) {
+                Ok(database) => {
+                    found(&database).unwrap();
+                    opened += 1;
+                }
+                Err(_) => {
+                    left.is(&to);
+                    shut += 1;
+                }
+            }
+        }
+    }
+    println!("{opened} opened, {shut} stayed shut");
+    assert!(opened > 0 && shut > 0);
+}
+
+/// SQLite reads nothing of a log whose first save has a gap. What an earlier build reported may be behind it.
+#[test]
+fn a_log_of_an_earlier_build_without_its_first_save_is_kept() {
+    let _one = encrypted();
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.db");
+    for ours in [true, false] {
+        let from = dir.path().join(format!("{ours}.db"));
+        let writer = match ours {
+            true => create_ours(&from),
+            false => create_as(&from, true),
+        };
+        (1..=3).for_each(|n| save(&writer, n));
+        copy_all(&writer, "RESTART").unwrap();
+        (4..=8).for_each(|n| save(&writer, n));
+        let mut left = Was::of(&from);
+        left.log[BLOCK as usize..2 * BLOCK as usize].fill(0);
+        left.put(&to);
+        assert_eq!(count(&to), 3);
+        match kept(&to).pop() {
+            None => assert!(ours),
+            Some(kept) => {
+                assert!(!ours && kept.saves >= Some(5));
+                assert!(fs::read(&kept.log).unwrap() == left.log);
+                // Once is enough.
+                fs::remove_file(kept.log).unwrap();
+                assert_eq!(count(&to), 3);
+                assert!(super::kept(&to).is_empty());
+            }
+        }
     }
 }

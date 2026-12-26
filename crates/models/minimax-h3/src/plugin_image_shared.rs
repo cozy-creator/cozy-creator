@@ -2667,37 +2667,27 @@ mod tests {
         }
         let ref_noise: Vec<f32> = (0..ref_lat.len()).map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1).collect();
         let target_init = vec![0.25_f32; H3_IMAGE_LATENT_CHANNELS * 4 * 4];
-        let cons = SpatialRefPruneConfig::for_profile(InferenceProfile::Quality).unwrap();
-        let pruned = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert!(pruned.cond_row_count < 144, "expected white-canvas compression, got {}", pruned.cond_row_count);
+        let cons = SpatialRefPruneConfig::conservative();
+        let pack = |refs: usize, latents: &[f32], guide: Option<&SpatialRgbGuide>, protect_first_ref: bool, source: Option<(u32, u32, u32, u32)>| {
+            pack_h3_image_condition_and_target_latents_with_prune(
+                &vec![(rh, rw, latents); refs],
+                &vec![(rh, rw, ref_noise.as_slice()); refs],
+                &target_init,
+                4,
+                4,
+                H3_IMAGE_NOISE_AUG,
+                Some(&cons),
+                guide.map(|g| vec![g.clone(); refs]).as_deref(),
+                protect_first_ref,
+                source,
+            )
+            .unwrap()
+        };
+        let pruned = pack(2, &ref_lat, None, false, None);
+        assert!(pruned.cond_row_count < 288, "expected white-canvas compression, got {}", pruned.cond_row_count);
         assert!(pruned.ref_compressed_coords.is_some());
-        let protected = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            None,
-            true,
-            None,
-        )
-        .unwrap();
-        assert_eq!(protected.cond_row_count, 144, "protect_first_ref must keep ref 0 100% uncompressed");
-        assert!(protected.ref_compressed_coords.is_none());
+        let protected = pack(2, &ref_lat, None, true, None);
+        assert_eq!(protected.cond_row_count, 144 + pruned.cond_row_count / 2, "protect_first_ref must keep ref 0 100% uncompressed");
         assert_eq!(pruned.target_rows, protected.target_rows);
 
         // 2a. RGB-guided H3 packing compresses noisy unit-variance VAE latents cleanly over a
@@ -2721,58 +2711,24 @@ mod tests {
             }
         }
         let rgb_guide = SpatialRgbGuide::from_rgb8(&sheet_rgb, img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
-        let noisy_latent_only = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &noisy_ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-        assert_eq!(noisy_latent_only.cond_row_count, 144, "noisy VAE latents alone must drop 0");
-        let noisy_rgb_guided = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &noisy_ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            Some(&[rgb_guide]),
-            false,
-            None,
-        )
-        .unwrap();
+        assert_eq!(pack(2, &noisy_ref_lat, None, false, None).cond_row_count, 288, "noisy VAE latents alone must drop 0");
+        let noisy_rgb_guided = pack(2, &noisy_ref_lat, Some(&rgb_guide), false, None);
         assert!(
-            noisy_rgb_guided.cond_row_count < 80,
+            noisy_rgb_guided.cond_row_count < 160,
             "RGB-guided H3 packing must compress white margins on noisy latents, got {}",
             noisy_rgb_guided.cond_row_count
         );
         assert!(noisy_rgb_guided.ref_compressed_coords.is_some());
         assert_eq!(noisy_rgb_guided.target_rows, protected.target_rows);
+        let lone = pack(1, &noisy_ref_lat, Some(&rgb_guide), false, None);
+        assert_eq!(lone.cond_row_count, 144, "a lone reference stays whole");
+        assert!(lone.ref_compressed_coords.is_none());
 
         // An extended picture (cr-629): the model gets the source's 4×3 patches alone, at the places the whole canvas gives them. None is
         // thinned out, though a flat wall is just what the thinning drops: the added sides grow from it.
         let wall = SpatialRgbGuide::from_rgb8(&vec![255u8; img_w * img_h * 3], img_w, img_h, (rh / 2) as usize, (rw / 2) as usize).unwrap();
-        let extended = pack_h3_image_condition_and_target_latents_with_prune(
-            &[(rh, rw, &ref_lat)],
-            &[(rh, rw, &ref_noise)],
-            &target_init,
-            4,
-            4,
-            H3_IMAGE_NOISE_AUG,
-            Some(&cons),
-            Some(&[wall]),
-            true,
-            Some((4, 5, 4, 3)),
-        )
-        .unwrap();
-        let (all, some) = (protected.cond_rows.as_ref().unwrap(), extended.cond_rows.as_ref().unwrap());
+        let (whole, extended) = (pack(1, &ref_lat, None, true, None), pack(1, &ref_lat, Some(&wall), true, Some((4, 5, 4, 3))));
+        let (all, some) = (whole.cond_rows.as_ref().unwrap(), extended.cond_rows.as_ref().unwrap());
         let canvas = build_h3_image_packed_layout(&text_tags, &[(rh, rw)], rh, rw).unwrap();
         let alone = build_h3_image_packed_layout_with_compressed_refs(
             &text_tags,

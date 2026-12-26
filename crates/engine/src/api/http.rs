@@ -1213,19 +1213,23 @@ async fn unlock_vault_scope(
     Ok(json(StatusCode::OK, &resp))
 }
 
-/// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more. With nobody else who uses it, flushes `journal.czvb1`,
-/// drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether it's locked.
+/// `POST /v1/vault-scopes/{scope}/lock`: the caller has it open no more, and those of its runs it names are canceled. With nobody else
+/// who uses it, flushes `journal.czvb1`, drops SQLite, and zeroizes `K_scope`, now or when what goes on in it is over; answers whether
+/// it's locked.
 async fn lock_vault_scope(
     State(m): State<Machine>,
     Path(scope): Path<String>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
     if let Err(msg) = crate::sealed_vault::validate_scope_id(&scope) {
         return Err(Error::validation("invalid_project_scope", msg).into());
     }
-    let actor = actor_id(caller.actor);
+    let asked: v1::VaultLockRequest = if body.is_empty() { Default::default() } else { read(&body, "the vault lock request")? };
+    asked.cancel.iter().try_for_each(|id| run_id(id))?;
+    let (signer, actor) = (caller.actor, actor_id(caller.actor));
     let lifecycle = m.identity.lifecycle.clone();
     let resp = m
         .call(move |runs| {
@@ -1235,6 +1239,10 @@ async fn lock_vault_scope(
                     "this machine does not have an encrypted worker vault enabled",
                 ));
             };
+            // By their names alone, without its key: a machine that lost its caller for a moment has forgotten who had the project open.
+            if vault.unlocked_scopes().contains(&scope) {
+                crate::sealed_vault::within_scope(scope.clone(), || asked.cancel.iter().try_for_each(|id| runs.cancel(signer, id).map(drop)))?;
+            }
             let locked = vault
                 .leave(&scope, &actor)
                 .and_then(|()| runs.lock_if_unused(&scope, &lifecycle))
@@ -4059,6 +4067,7 @@ mod tests {
         .unwrap()
         .vault_key(&scope_2, &worker_spki)
         .unwrap();
+        let _connected_too = follow(&mut app, &auth_b).await;
         let resp = send(
             &mut app,
             Request::builder()

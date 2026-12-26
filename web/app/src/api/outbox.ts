@@ -3,6 +3,9 @@ import type { AssetPatch } from "./calcifer"
 import { ApiError } from "./client"
 import { isProjectRetired, projectRetired } from "./transport"
 
+/** Told the project's revision that the answer to a write named (`Cozy-Revision`): the write is in that one. */
+export type Heard = (at: number) => void
+
 declare const inTurn: unique symbol
 /** The signal of a try behind every file before it. What starts a run takes no other (`WriteInTurn`), so none can be sent past the queue. */
 export type InTurn = AbortSignal & { readonly [inTurn]: true }
@@ -10,10 +13,10 @@ export type InTurn = AbortSignal & { readonly [inTurn]: true }
 /** One thing a person did. The page already shows it; this is its way to Calcifer. */
 export type Action<T = unknown> = Doing<T> & (
   /** One try. `once` ends it. `action` is made with the action and goes with every try (`Write.action`), so every try is the same ask. */
-  | { uses?: undefined; send: (once: AbortSignal, action: string) => Promise<T> }
+  | { uses?: undefined; send: (once: AbortSignal, action: string, heard: Heard) => Promise<T> }
   /** It uses the project as it is now, a render or a question to a chat: all before it goes first, and all after it later. It's never sent without
    *  what one before it was to bring. By these names it can be taken back (`giveUp`). */
-  | { uses: readonly string[]; send: (once: InTurn, action: string) => Promise<T> }
+  | { uses: readonly string[]; send: (once: InTurn, action: string, heard: Heard) => Promise<T> }
 )
 
 export interface Doing<T> {
@@ -34,10 +37,10 @@ export interface Doing<T> {
   edit?: string
   /** Local project privacy scope; never serialized or sent as authority. */
   project?: string | null
-  /** Calcifer has it. */
-  done?(answer: T): void
+  /** Calcifer has it, and the project from its revision `at` on, if the answer named one. */
+  done?(answer: T, at?: number): void
   /** Calcifer said no: what the page showed goes, and a line says why. */
-  refused?(error: unknown): void
+  refused?(error: unknown, at?: number): void
   /** A try whose answer never came may have landed, and this try's refusal may only say so: what to take for its answer, or nothing. */
   landed?(error: ApiError): T | undefined
   /** The page's own view under this key (what's selected, where the canvas is), no change of the person's: it isn't counted as waiting or
@@ -246,13 +249,13 @@ export class Outbox {
   }
 
   /** `action` is refused, and with what it was to bring, all that was to use the project after it. */
-  private refuse(action: Action<any>, error: unknown) {
+  private refuse(action: Action<any>, error: unknown, at?: number) {
     // Locked before the page heard of it: this file is lost with the rest.
     if (action.project && isFile(action) && error instanceof ApiError && error.body.code === "project_locked") this.miss(action.project, 1)
     const brought = action.brings?.()
     const uses = brought ? this.queue.slice(this.queue.indexOf(action)).filter((later) => later.uses && later.project === action.project) : []
     for (const one of [action, ...uses]) this.settle(one)
-    action.refused?.(error)
+    action.refused?.(error, at)
     for (const one of uses) one.refused?.(new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: `${brought} wasn't saved` }))
   }
 
@@ -316,9 +319,9 @@ export class Outbox {
       const trying = new AbortController()
       this.active.set(action, trying)
       this.trying = trying
-      let answer: T
+      let answer: T, at: number | undefined
       try {
-        answer = await action.send(trying.signal as InTurn, id)
+        answer = await action.send(trying.signal as InTurn, id, (revision) => void (at = revision))
       } catch (error) {
         if (this.cancelled.has(action)) return
         if (lost(error)) {
@@ -332,14 +335,14 @@ export class Outbox {
           this.active.delete(action)
           return this.hold(action, again)
         }
-        if (was === undefined) return this.refuse(action, error)
+        if (was === undefined) return this.refuse(action, error, at)
         this.settle(action)
-        action.done?.(was)
+        action.done?.(was, at)
         return
       }
       if (this.cancelled.has(action)) return
       this.settle(action)
-      action.done?.(answer)
+      action.done?.(answer, at)
       return
     }
   }

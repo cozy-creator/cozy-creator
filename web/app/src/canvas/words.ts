@@ -241,7 +241,12 @@ const paired = (character: unknown) => {
 const unpaired = (character: unknown) => {
   if (!isMap(character) || !Array.isArray(character.raws) || character.rawPins != null) return character
   const photos = character.raws as unknown[]
-  return { ...character, raws: photos.map((photo) => (isMap(photo) ? photo.ref : photo)), rawPins: photos.map((photo) => (isMap(photo) ? (photo.pin ?? null) : null)) }
+  return listed({ ...character, raws: photos.map((photo) => (isMap(photo) ? photo.ref : photo)), rawPins: photos.map((photo) => (isMap(photo) ? (photo.pin ?? null) : null)) })
+}
+/** A Character as Calcifer has it: no list of pins if no photo has one (character.rs `listed`). */
+export function listed<T extends { rawPins: unknown[] }>(character: T): Omit<T, "rawPins"> & Partial<Pick<T, "rawPins">> {
+  const { rawPins, ...rest } = character
+  return rawPins.some((pin) => pin !== null) ? character : rest
 }
 
 /** `ours` and `theirs`, each made from `base` in the field `key`, as one, as Calcifer saves it (crdt.rs `saved_over`): prose by its words (`merge`),

@@ -1747,6 +1747,8 @@ pub(super) enum Made {
 pub(super) struct NodeSnapshot {
     pub written: Arc<Written>,
     pub heads: Arc<Vec<String>>,
+    /// The project's revision all of it is from.
+    pub seq: u64,
     pub lock: Arc<Lock>,
     pub walk: Arc<WalkFile>,
     pub canvas: Arc<BTreeMap<String, CardRow>>,
@@ -2105,6 +2107,7 @@ impl Folder {
             let files = super::stamp(&self.dir.join(FILES));
             self.fill(Arc::make_mut(&mut stored.lock), &stored.measured);
             let loads = held.as_ref().map_or(0, |held| held.loads + 1);
+            stored.seq = self.onward(stored.seq);
             *held = Some(Held { seen, loads, stored, files, shown: 0 });
         }
         drop(reading);
@@ -2120,6 +2123,16 @@ impl Folder {
     /// Native CRDT conflicts are kept visible even though an ordinary value read chooses one: as the last commit found them.
     pub(crate) fn crdt_conflicts(&self) -> Result<Vec<String>, Error> {
         Ok(self.held()?.as_ref().map(|held| (*held.stored.conflicts).clone()).unwrap_or_default())
+    }
+
+    /// Revision `seq` as it's said of this project, and the highest said since Calcifer began: one put back from a copy, or written anew as it's
+    /// encrypted, goes on above that, or a page would take what it says for older than what it shows (cl-1704).
+    fn onward(&self, seq: u64) -> u64 {
+        static SAID: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Mutex::default);
+        let mut said = SAID.lock().expect("revisions lock");
+        let highest = said.entry(self.shared.key.0.clone()).or_default();
+        *highest = if seq < *highest { *highest + 1 } else { seq };
+        *highest
     }
 
     /// The revision: one more with each commit.
@@ -2245,6 +2258,7 @@ impl Folder {
             held.shown += u64::from(shown);
             held.stored = after;
             held.files = files;
+            self.onward(held.stored.seq);
             // What it began from was all there was, and nothing read again since: this commit is the only change. Else the next read
             // reads it all, with what another connection committed.
             if current && held.seen == seen {
@@ -2265,6 +2279,7 @@ impl Folder {
         };
         // It's committed and everyone sees it, on the disk or not.
         let now = seq.unwrap_or(act.base.seq);
+        super::keyed::committed(now);
         for told in act.after.into_inner() {
             told(now);
         }
@@ -2736,7 +2751,7 @@ impl Folder {
 
     fn snapshot_of(stored: &Stored) -> NodeSnapshot {
         let mut snapshot = NodeSnapshot {
-            written: stored.written.clone(), heads: stored.heads.clone(),
+            written: stored.written.clone(), heads: stored.heads.clone(), seq: stored.seq,
             lock: stored.lock.clone(), walk: stored.walk.clone(),
             canvas: stored.canvas.clone(),
         };

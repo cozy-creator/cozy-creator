@@ -2463,6 +2463,7 @@ mod plugin_tests {
             residency_mode: Some(json!("vmm")),
             single_image_output: false,
             encode_only: false,
+            profile: None,
         };
 
         let err = plugin

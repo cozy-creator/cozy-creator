@@ -17,6 +17,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::packages_store::PackagesStore;
 use super::{
+    character::{from_the_document, in_the_document, listed, paired, unpaired},
     db::{CardRow, OpRow, Stored},
     edits::{alone, edits},
     folder::{self, Asset, File, Lock, TOMBSTONE, Version},
@@ -781,7 +782,8 @@ impl Document {
             let Some((AmValue::Object(ObjType::Map), found)) = self.doc.get_at(&at, step, &heads).map_err(invalid)? else { return Ok(None) };
             at = found;
         }
-        said_at(&self.doc, &at, AmValue::Object(ObjType::Map), &heads).map(Some)
+        let Value::Object(fields) = said_at(&self.doc, &at, AmValue::Object(ObjType::Map), &heads)? else { return Ok(None) };
+        Ok(Some(fields.into_iter().map(|(key, value)| (key.clone(), read_field(&key, value))).collect::<Map<_, _>>().into()))
     }
 
     /// The words at `path` of box `id`, as the projection holds them: "" for none or for what isn't words.
@@ -862,7 +864,7 @@ impl Document {
     /// The name and the fields of box `id`, also of one that is deleted.
     pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
         let held = root_records(&self.projection, "boxes")?.get(id)?;
-        Some((text(held, "name"), object(held, "fields")?.clone()))
+        Some((text(held, "name"), object(held, "fields")?.iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect()))
     }
 
     pub(super) fn identity(&self) -> Option<(String, String)> {
@@ -1009,7 +1011,11 @@ fn settled(merged: &Projection, sides: &[Side], names: &Names) -> Projection {
                 "boxes" => {
                     row["name"] = names[id].clone().into();
                     for (key, value) in row.get_mut("fields").and_then(Value::as_object_mut).into_iter().flatten() {
-                        mentions(key, value, &|side| side.at("boxes", id, &["fields", key]));
+                        let was = read_field(key, value.clone());
+                        let mut is = was.clone();
+                        mentions(key, &mut is, &|side| side.at("boxes", id, &["fields", key]));
+                        // A Character's pins go with the new names of its photos.
+                        if is != was { *value = if key == "character" { in_the_document(&is) } else { is }; }
                     }
                 }
                 "canvas" => {
@@ -1077,7 +1083,7 @@ fn written_of(projection: &Projection) -> Written {
         .collect();
     let mut boxes = Vec::new();
     for (id, record) in record_entries(projection, "boxes").filter(|(_, record)| present(record)) {
-        let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), value.clone())).collect();
+        let fields = ordered(record.get("field_order"), object(record, "fields")).into_iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect();
         boxes.push((record["order"].as_u64().unwrap_or_default(), Boxed { id: id.clone(), name: text(record, "name"), fields, at: None }));
     }
     boxes.sort_by(|(a, first), (b, second)| (a, &first.id).cmp(&(b, &second.id)));
@@ -1113,6 +1119,14 @@ fn ordered<'a>(order: Option<&Value>, values: Option<&'a Map<String, Value>>) ->
         .collect();
     rows.extend(values.iter().filter(|(key, _)| !listed.contains(key.as_str())));
     rows
+}
+/// A box's fields as the document keeps them.
+fn fields_of(held: &Boxed) -> Value {
+    held.fields.iter().map(|(key, value)| (key.clone(), if key == "character" { in_the_document(value) } else { value.clone() })).collect::<Map<_, _>>().into()
+}
+/// Field `key` of a box, read from the document.
+fn read_field(key: &str, value: Value) -> Value {
+    if key == "character" { from_the_document(value) } else { value }
 }
 fn map_of(values: &[(String, Value)]) -> Value {
     Value::Object(values.iter().cloned().collect())
@@ -1249,7 +1263,7 @@ pub(super) fn identify_history(stored: &Stored, ops: &mut [OpRow]) {
 pub(super) fn value(stored: &Stored, ops: &[OpRow], previous: &Value, identity: Option<(String, String)>) -> Value {
     let mut boxes = tombstoned(previous, "boxes");
     for (index, held) in stored.written.boxes.iter().enumerate() {
-        boxes.insert(held.id.clone(), json!({ "present": true, "name": held.name, "order": index, "fields": map_of(&held.fields), "field_order": keys_of(&held.fields) }));
+        boxes.insert(held.id.clone(), json!({ "present": true, "name": held.name, "order": index, "fields": fields_of(held), "field_order": keys_of(&held.fields) }));
     }
     let identities: BTreeMap<_, _> = stored
         .written
@@ -1309,7 +1323,7 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
             let unchanged = old.get(held.id.as_str()).is_some_and(|old| *old == held)
                 && boxes.get(&held.id).is_some_and(|row| present(row));
             if !unchanged {
-                boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":map_of(&held.fields),"field_order":keys_of(&held.fields)})));
+                boxes.insert(held.id.clone(), Arc::new(json!({"present":true,"name":held.name,"order":index,"fields":fields_of(held),"field_order":keys_of(&held.fields)})));
             }
         }
     }
@@ -1678,18 +1692,21 @@ fn alike(was: &Value, is: &Value) -> bool {
 /// `now` in `field` with the step from `found` to `wanted` taken where all is still as `found` has it: a whole text, an entry of a map, an item of a
 /// list. What was changed since stays, and so does a text with something new inside it.
 pub(super) fn taken_back(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
-    step(prose, field, found, wanted, now, false)
+    stepped(prose, field, found, wanted, now, false)
 }
 
 /// What `field` says once `wanted`, made from `found`, is saved over `now`: what was written since stays, and where both changed the same, `wanted`
-/// stands, also in an item that was taken out since (cl-1684). A Character's photos and their pins are two lists in step, so they go as pairs.
+/// stands, also in an item that was taken out since (cl-1684).
 pub(super) fn saved_over(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value) -> Value {
-    use super::character::{paired, unpaired};
-    let [found, wanted, now] = [found, wanted, now].map(whole);
+    stepped(prose, field, &whole(found), &whole(wanted), &whole(now), true)
+}
+
+/// `step`, with a Character's photos and their pins, two lists in step, as pairs.
+fn stepped(prose: &Prose, field: &str, found: &Value, wanted: &Value, now: &Value, wins: bool) -> Value {
     if field != "character" {
-        return step(prose, field, &found, &wanted, &now, true);
+        return step(prose, field, found, wanted, now, wins);
     }
-    unpaired(step(prose, field, &paired(&found), &paired(&wanted), &paired(&now), true))
+    listed(unpaired(step(prose, field, &paired(found), &paired(wanted), &paired(now), wins)))
 }
 
 /// `value` with each `1.0` in it as `1`: the page has one kind of number, and what differs only in that wasn't changed.
@@ -3079,6 +3096,41 @@ mod tests {
             as_text(&mut other.doc, "9:16");
             one.merge_incremental(&[other.doc.save()]).unwrap();
             assert_eq!(reads(&one), "9:16");
+        }
+    }
+
+    /// Earlier builds kept a Character's pins as a second list. Such a project reads as before, one whose lists aren't in step has no pins, and
+    /// its next change puts them by photo.
+    #[test]
+    fn a_character_from_an_earlier_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = |character: Value| Stored {
+            written: Arc::new(Written { head: vec![], boxes: vec![Boxed { id: "hero-id".into(), name: "hero".into(), fields: vec![("character".into(), listed(character))], at: None }] }),
+            ..Default::default()
+        };
+        let pin = |of: &str| json!({"sha256": of});
+        let looks = json!([{"id": "default"}]);
+        for (pins, right) in [
+            (json!([pin("a"), null]), json!({"raws": ["<n1.1>", "<n2>"], "rawPins": [pin("a"), null], "looks": looks})),
+            (json!([null, null]), json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})),
+            (json!([pin("a"), null, null]), json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})),
+        ] {
+            let mut doc = Document::new(dir.path());
+            doc.initialize(value(&said(json!({"raws": ["<n1.1>", "<n2>"], "looks": looks})), &[], &Value::Null, Some(("proj-1".into(), "Test".into())))).unwrap();
+            let at = |doc: &AutoCommit| ["boxes", "hero-id", "fields", "character"].iter().fold(ROOT, |at, key| doc.get(&at, *key).unwrap().unwrap().1);
+            let character = at(&doc.doc);
+            doc.doc.delete(&character, "pins").unwrap();
+            put(&mut doc.doc, &character, Prop::Map("rawPins".into()), None, &pins, false).unwrap();
+            doc.doc.commit();
+            let mut doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
+            let reads = |doc: &Document| written_of(&doc.projection).boxes[0].get("character").cloned().unwrap();
+            assert_eq!(reads(&doc), right);
+            let mut next = right.clone();
+            next["looks"][0]["name"] = json!("Default");
+            doc.update_stored(&said(right), &said(next.clone()), &[]).unwrap();
+            let doc = Document::from_automerge(doc.doc, dir.path()).unwrap();
+            assert_eq!(reads(&doc), next);
+            assert_eq!(doc.doc.keys(at(&doc.doc)).collect::<Vec<_>>(), ["looks", "pins", "raws"]);
         }
     }
 }

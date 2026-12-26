@@ -8,12 +8,11 @@ globalThis.window = globalThis.document = { visibilityState: "visible", addEvent
 for (const kind of ["HTMLElement", "HTMLInputElement", "HTMLSelectElement", "HTMLTextAreaElement"]) globalThis[kind] ??= class {}
 for (const kind of ["localStorage", "sessionStorage"]) Object.defineProperty(globalThis, kind, { value: { getItem: () => null, setItem() {}, removeItem() {} }, configurable: true })
 
-let vite, CanvasStore, faceOf, nextProjectOrder
+let vite, CanvasStore, faceOf
 before(async () => {
   vite = await createServer({ root: fileURLToPath(new URL("..", import.meta.url)), configFile: false, appType: "custom", logLevel: "error", server: { middlewareMode: true, ws: false } })
   ;({ CanvasStore } = await vite.ssrLoadModule("/src/canvas/CanvasStore.ts"))
   ;({ faceOf } = await vite.ssrLoadModule("/src/canvas/RunFace.tsx"))
-  ;({ nextProjectOrder } = await vite.ssrLoadModule("/src/api/projectOrder.ts"))
 })
 after(() => vite.close())
 
@@ -25,9 +24,8 @@ const page = (answer) => {
   store.applyCanvas({ hero: { x: 0, y: 0 } })
   let at = 0
   const read = async (...making) => {
-    const began = nextProjectOrder()
     at++
-    store.applyState({ id: "p", name: "p", assets: [{ name: "hero", kind: "image", tool: "a/paint", etag: `e${at}`, versions: 0, prefixes: [], takes: [], making, fields: {} }], queue: [], entities: [], heads: [`${at}`], began, wholeBegan: began })
+    store.applyState({ id: "p", name: "p", assets: [{ name: "hero", kind: "image", tool: "a/paint", etag: `e${at}`, versions: 0, prefixes: [], takes: [], making, fields: {} }], queue: [], entities: [], heads: [`${at}`], seq: at })
     await new Promise((done) => setImmediate(done))
   }
   return { store, asked, read }
