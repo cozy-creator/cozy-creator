@@ -1,0 +1,34 @@
+"""cl-1762 in the page, with a build that doesn't mind that there's no card: a box's render has no room for its model. What does the box say, and does the render go on once a model was removed there?"""
+from floor_lib import *
+from playwright.sync_api import sync_playwright
+SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True); TOOL = os.environ.get("TOOL", "qwen-image-2/image"); errors, bad = [], []
+h = Home("home", os.environ["COZY_MINE"]); vol = Vol(T / "disk", 500); h.cozy("config", "set", "machine.store", vol.at / "store"); h.start()
+for m, more in (("black-forest-labs/flux-3-klein", ["--lane", "int8"]), ("cyberdelia/cyberrealistic-xl", []), ("hzwer/practical-rife", []), ("birefnet", [])): o = h.cozy("model", "install", m, "--on", "local", "--json", *more, timeout=1200); say(m, o.code, "" if o.code == 0 else said(o))
+have = held(h); say("held:", {k: v["total_bytes"] for k, v in have.items()}); uses = vol.at / "store/uses"; names = {c["manifest"].split(":")[-1]: m for m, v in have.items() for c in v["checkpoints"]}; h.kill()
+ages = dict(zip(sorted(have, key=lambda m: -have[m]["total_bytes"]), (23, 9, 3, 60)))
+for f in uses.iterdir():
+    lines = f.read_text().split() if f.is_file() else []; m = names.get(f.name) or next((names[l] for l in lines if l in names), None)
+    if m: at = time.time() - ages[m] * 86400; os.utime(f, (at, at))
+vol.leave(58); h.start(); p = Project(h, "harbour", True); p.cozy("machine", "use", "local")
+o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({"harbour": {"kind": "image", "rewriter": "off", TOOL: {"prompt": "a wooden sailing boat leaves the harbour at dawn"}}}), text=True, capture_output=True); say("the box:", o.returncode, (o.stdout + o.stderr)[-300:])
+pw = sync_playwright().start(); chrome = pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); page = chrome.new_page(viewport={"width": 1440, "height": 900})
+page.on("console", lambda m: m.type == "error" and errors.append(m.text[:300])); page.on("pageerror", lambda e: errors.append("PAGE " + str(e)[:300])); page.on("response", lambda r: r.status >= 500 and bad.append((r.status, r.url)))
+page.goto(p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").wait_for(timeout=30000); base = page.url.split("?")[0].rstrip("/")
+def shot(name): page.wait_for_timeout(900); page.screenshot(path=str(SHOTS / f"{name}.png")); say("picture", name)
+q = h.popen("render", "harbour", cwd=p.dir); t = time.time()
+queue = lambda: next((a for a in (p.cozy("status", "--json").json() or {}).get("queue") or [] if a.get("name") == "harbour"), {})
+while time.time() - t < 90 and not queue().get("no_room"): time.sleep(1)
+say("its queue says:", json.dumps(queue())[:1800]); shot("1-the-canvas"); page.goto(base + "/nodes/harbour"); note = page.locator(".no-room"); 
+try: note.wait_for(timeout=20000)
+except Exception as e: say("no notice:", str(e)[:200], page.inner_text("body")[:1500])
+say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
+say("before:", f"{vol.free():.1f} GB free", list(held(h)))
+for n in range(3):
+    b = page.locator(".no-room .heldrow button")
+    if not b.count(): break
+    row = page.locator(".no-room .heldrow").first.inner_text().replace("\n", " "); b.first.click(); page.wait_for_timeout(2500); say(f"removed {row!r}:", f"{vol.free():.1f} GB free", list(held(h)), "| the notice:", (note.first.inner_text().split("\n")[0] if note.count() else "gone"), "| said:", page.evaluate("() => [...document.querySelectorAll('.note, .toast')].map((e) => e.innerText)")); shot(f"3-after-removing-{n + 1}")
+t = time.time()
+while time.time() - t < 40 and queue().get("no_room"): time.sleep(1)
+check("it waits for no room any more", not queue().get("no_room"), queue()); page.wait_for_timeout(4000); shot("4-it-goes-on"); say("then:", json.dumps(queue())[:500], f"{vol.free():.1f} GB free"); say("runs:", json.dumps(p.runs())[:600])
+page.goto(base + "/machines/local"); page.wait_for_timeout(2500); shot("5-the-machine")
+q.kill(); say("the terminal said:", (q.communicate()[1] or "")[-2500:]); say("5xx:", bad, "console:", errors); chrome.close(); pw.stop(); h.kill(); finish()
