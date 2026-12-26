@@ -67,6 +67,13 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
 
     #[inline] pub(super) fn len(&self) -> usize { self.entries.len() }
     #[inline] pub(super) fn total_bytes(&self) -> u64 { self.total_bytes }
+
+    /// Whether there are weights of more than one model here.
+    pub(super) fn is_shared(&self) -> bool {
+        let ends = self.entries.first_key_value().zip(self.entries.last_key_value());
+        ends.is_some_and(|((first, _), (last, _))| first.0 != last.0)
+    }
+
     #[inline] pub(super) fn contains_key(&self, key: &WeightKey) -> bool { self.entries.contains_key(key) }
     #[inline] pub(super) fn get(&self, key: &WeightKey) -> Option<&V> { self.entries.get(key).map(|e| &e.buf) }
 
@@ -104,6 +111,17 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
     /// Notes that the step reads this weight. Says whether it is here.
     pub(super) fn read(&mut self, key: &WeightKey) -> bool {
         self.entries.get_mut(key).map(|entry| entry.last_read = self.steps).is_some()
+    }
+
+    /// The last step prepared.
+    pub(super) fn step(&self) -> u64 {
+        self.steps
+    }
+
+    /// Bytes of the weights that can leave, that no step from `step` on has read and `needed` doesn't name.
+    pub(super) fn unread_since(&self, step: u64, needed: &BTreeSet<WeightKey>) -> u64 {
+        let unread = self.idle_victims(u64::MAX, |key| self.entries[key].last_read >= step || needed.contains(key));
+        unread.iter().map(|key| self.entries[key].bytes).sum()
     }
 
     // A slab remains allocated until the last slice drops. Retire all its keys in one
@@ -380,7 +398,7 @@ mod tests {
     use crate::SmArch;
     use crate::author::{MemoryWeightResolver, Net};
     use crate::exec::cuda_backend::LiveExecBackend;
-    use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, execute_plan};
+    use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, Stays, execute_plan};
     use crate::exec::graph::{DType, GraphBuilder, OpGraph, PrecisionReq, TensorDesc, ValId, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder};
@@ -442,6 +460,16 @@ mod tests {
         assert_eq!(cache.bytes_beside(&BTreeMap::from([(wkey("k"), ())])), 3 + 4 + 2);
     }
 
+    fn budget() -> HardwareBudget {
+        HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        }
+    }
+
     /// Three layers with a weight of `width` squared each, `slot`'s `name`.0 to `name`.2, their plans and an input.
     fn three_layers(slot: &str, name: &str, width: usize) -> (OpGraph, PlanLadder, BTreeMap<ValId, Vec<u8>>) {
         let mut gb = GraphBuilder::new();
@@ -454,14 +482,7 @@ mod tests {
         }
         gb.mark_output(x);
         let g = gb.finish().unwrap();
-        let b = HardwareBudget {
-            usable_vram_bytes: 64 << 20,
-            vram_cap_bytes: None,
-            pcie_h2d_gbps: 25.0,
-            steps: 1,
-            block_compute_ms_hint: 1.0,
-        };
-        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap();
+        let ladder = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap();
         let inputs = BTreeMap::from([(g.inputs[0], vec![0u8; 16 * width])]);
         (g, ladder, inputs)
     }
@@ -478,9 +499,9 @@ mod tests {
         let (gb, lb, ib) = three_layers("model", "b", 16);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         // An error names one allocation. Room is made for all weights that the plan still has to load.
-        let (whole, none) = (&lb.plans[0], BTreeSet::new());
+        let (whole, none) = (lb.primary().unwrap(), BTreeSet::new());
         let peak = whole.peak_total_vram_bytes;
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, false), 3 * 1024);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &none, Stays::Running), 3 * 1024);
         OomStepDownRunner::run(&ga, &la, &mut be, &ia).unwrap();
         OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
         assert_eq!(be.resident_pinned_weight_count(), 6);
@@ -488,7 +509,7 @@ mod tests {
         // Against a limit that the tensors in use pass by themselves no weight helps.
         let used = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
         be.config.oom_limit_bytes = Some(peak);
-        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()]), false), 0);
+        assert_eq!(be.release_idle(&gb, whole, peak, (1, 0), &BTreeSet::from([used.id()]), Stays::Running), 0);
         be.config.oom_limit_bytes = None;
         be.release_tensor(&used).unwrap();
 
@@ -506,7 +527,8 @@ mod tests {
         be.inject_oom_once_at_node = Some(gb.blocks[2].enter_node);
         let (_, receipt) = OomStepDownRunner::run(&gb, &lb, &mut be, &ib).unwrap();
         assert_eq!(receipt.step_downs, 1);
-        assert_eq!(be.resident_pinned_weight_count(), lb.plans[1].resident_weights(&gb).count());
+        let smaller = lb.plan(receipt.winning_tier_index).unwrap();
+        assert_eq!(be.resident_pinned_weight_count(), smaller.resident_weights(&gb).count());
         assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
 
         // If the caller can give up something before weights, only those of other models leave, and no lower tier runs.
@@ -553,7 +575,7 @@ mod tests {
             Err(ExecError::LadderExhausted { attempted: 1, short, .. }) => short,
             other => panic!("{other:?}"),
         };
-        let limit = ladder.plans[0].peak_total_vram_bytes + 32;
+        let limit = ladder.peak(0) + 32;
         be.config.oom_limit_bytes = Some(limit);
         be.inject_oom_once_at_node = Some(graph.blocks[2].enter_node);
         let short = lacked(&mut be);
@@ -571,6 +593,54 @@ mod tests {
         assert_eq!(refused, Shortage { at: ShortAt::GpuFull, ..ram });
     }
 
+    #[test]
+    fn weights_leave_before_live_state_does_and_a_running_chats_leaves_last() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        let steps = [("other", "a"), ("model", "a"), ("model", "b")].map(|(slot, name)| {
+            for b in 0..3 {
+                be.insert_weight_f32(slot, format!("{name}.{b}"), &vec![1.0; 256]);
+            }
+            three_layers(slot, name, 16)
+        });
+        for (graph, ladder, inputs) in &steps {
+            OomStepDownRunner::run(graph, ladder, &mut be, inputs).unwrap();
+        }
+        // All working memory leaves before a weight does.
+        let without_scratch = be.making_room(1024, &BTreeSet::new(), |be| match be.idle_scratch_bytes() {
+            0 => Ok(be.resident_pinned_weight_count()),
+            held => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} B of scratch")))),
+        });
+        assert_eq!(without_scratch.unwrap(), 9);
+        // A card that has room once only so many weights are on it.
+        let state_beside = |be: &mut LiveExecBackend, weights: usize, in_use: &BTreeSet<u64>| {
+            be.making_room(1024, in_use, |be| match be.resident_pinned_weight_count() {
+                held if held > weights => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu(format!("{held} weights")))),
+                held => Ok(held),
+            })
+        };
+        let chat = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[1; 64]).unwrap();
+        be.running = BTreeSet::from([chat.id()]);
+        assert_eq!(state_beside(&mut be, 4, &BTreeSet::new()).unwrap(), 4);
+        assert!(!be.tensor_store.is_in_host_ram_tier(&chat).unwrap());
+        // Of the weights, the last step's own are the last to go.
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+        let (graph, ladder, inputs) = &steps[2];
+        OomStepDownRunner::run(graph, ladder, &mut be, inputs).unwrap();
+        assert_eq!(be.stats().pinned_bytes_uploaded_total, loaded);
+        // None goes for state that the limit has no room for beside the tensors that stay.
+        be.config.oom_limit_bytes = Some(1024 + 63);
+        assert!(state_beside(&mut be, 0, &BTreeSet::from([chat.id()])).is_err());
+        assert_eq!(be.resident_pinned_weight_count(), 4);
+        be.config.oom_limit_bytes = None;
+        let without_chat = be.making_room(1024, &BTreeSet::new(), |be| match be.tensor_store.is_in_host_ram_tier(&chat) {
+            Ok(true) => Ok(be.resident_pinned_weight_count()),
+            _ => Err(crate::Error::OutOfMemory(crate::OutOfMemory::gpu("the chat is still there"))),
+        });
+        assert_eq!(without_chat.unwrap(), 0);
+        be.release_tensor(&chat).unwrap();
+    }
+
     /// Fails if a saved chat that nobody reads keeps a draft head off the card, or if what the request keeps leaves for one.
     #[test]
     fn a_saved_chat_makes_way_for_a_step_that_may_push_no_weights_out() {
@@ -582,7 +652,7 @@ mod tests {
         be.config.oom_limit_bytes = Some(100);
         let fits = |be: &mut LiveExecBackend, bytes| {
             be.idle_tensors_make_way(bytes);
-            be.weights_stay_beside(bytes)
+            be.weights_stay_beside(bytes, 0, &BTreeSet::new())
         };
         assert!(!fits(&mut be, 36), "nothing says what is kept");
         be.running = BTreeSet::from([kept.id()]);
@@ -602,13 +672,13 @@ mod tests {
             for b in 0..3 {
                 be.insert_weight_f32("model", format!("{name}.{b}"), &vec![0.001; 1 << 20]);
             }
-            let (graph, mut ladder, inputs) = three_layers("model", name, 1 << 10);
-            (graph, ladder.plans.remove(0), inputs)
+            let (graph, ladder, inputs) = three_layers("model", name, 1 << 10);
+            (graph, ladder.primary().unwrap().clone(), inputs)
         });
         let state = be.import_tensor(TensorDesc::contiguous([1, 1 << 20], DType::F32), &vec![0; WEIGHT as usize]).unwrap();
         // Beside the arena and what a chat keeps there is room for eight of the nine weights.
         be.config.oom_limit_bytes = Some(steps[0].1.arena.total_arena_bytes + 9 * WEIGHT);
-        let mut run = |be: &mut LiveExecBackend, i: usize| {
+        let run = |be: &mut LiveExecBackend, i: usize| {
             let (graph, plan, inputs) = &steps[i];
             execute_plan(graph, plan, be, inputs).unwrap();
             be.stats().pinned_bytes_uploaded_last_run
@@ -636,14 +706,7 @@ mod tests {
                 |net, ins| net.linear(name, ins[0], 16),
             )
             .unwrap();
-            let b = HardwareBudget {
-                usable_vram_bytes: 64 << 20,
-                vram_cap_bytes: None,
-                pcie_h2d_gbps: 25.0,
-                steps: 1,
-                block_compute_ms_hint: 1.0,
-            };
-            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &b).unwrap().plans.remove(0);
+            let p = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget()).unwrap().primary().unwrap().clone();
             let i = BTreeMap::from([(g.inputs[0], vec![0u8; rows * 16 * 4])]);
             (g, p, i)
         };
@@ -700,7 +763,7 @@ mod tests {
         assert!(matches!(be.set_require_cuda(true), Err(ExecError::CudaRequired { .. })));
         let mut cpu_be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let g = Net::record(&[("x", TensorDesc::contiguous([1, 4], DType::F32))], &MemoryWeightResolver::new(), |net, ins| net.add(ins[0], ins[0])).unwrap();
-        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().plans.remove(0);
+        let mut plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &HardwareBudget { usable_vram_bytes: 64 << 20, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 }).unwrap().primary().unwrap().clone();
         plan.target = ExecTarget::Sm120;
         assert!(matches!(cpu_be.prepare(&g, &plan), Err(ExecError::CudaRequired { .. })));
     }

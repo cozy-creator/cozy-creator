@@ -24,6 +24,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Instant;
 
 use serde_json::Value;
 use strassen::Engine;
@@ -726,6 +727,7 @@ struct WorkerLoopState {
 }
 
 struct ActiveTask<'r> {
+    arrived: Instant,
     cancel: Arc<AtomicBool>,
     lane: LaneState,
     reply_tx: mpsc::Sender<Result<LlmWorkerOutcome>>,
@@ -736,6 +738,17 @@ struct ActiveTask<'r> {
     graph_caps_start: u64,
     graph_reps_start: u64,
     fut: Pin<Box<dyn Future<Output = AuthorResult<Value>> + 'r>>,
+}
+
+/// Chats take turns, unless the card can't hold the state of all: then it would be copied for every token, so the one
+/// that came first goes on to its end. One that is canceled doesn't wait.
+fn next_task<'r>(active: &mut VecDeque<ActiveTask<'r>>, all_fit: bool) -> Option<ActiveTask<'r>> {
+    if all_fit {
+        return active.pop_front();
+    }
+    let canceled = active.iter().position(|task| task.cancel.load(Ordering::Acquire));
+    let next = canceled.or_else(|| (0..active.len()).min_by_key(|&at| active[at].arrived));
+    active.remove(next?)
 }
 
 fn accumulate_llm_stats(dst: &mut LlmRuntimeStats, delta: LlmRuntimeStats) {
@@ -874,6 +887,7 @@ fn admit_job<'r>(
         ..LaneState::new(cancel_token)
     };
     Some(ActiveTask {
+        arrived: Instant::now(),
         cancel: job.cancel,
         lane,
         reply_tx,
@@ -1006,7 +1020,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
                 }
                 active_counter.store(active.len(), Ordering::Release);
 
-                while let Some(mut task) = active.pop_front() {
+                while let Some(mut task) = next_task(&mut active, pool.with_host_mut(|h| h.running_chats_fit())) {
                     // Drain any newly arrived concurrent requests or out-of-band controls between
                     // EVERY single token step so concurrent chats interleave immediately!
                     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -1608,6 +1622,45 @@ mod tests {
             follow_b.raw_output["cached"].as_u64().unwrap_or(0) > 0,
             "proj-B prefix must remain isolated and hit after forgetting proj-A"
         );
+    }
+
+    /// Two chats of which only one fits took turns, and every token copied both their states.
+    #[test]
+    fn the_answer_that_came_first_goes_on_when_not_all_fit() {
+        let start = Instant::now();
+        let came = |second: u64| start + std::time::Duration::from_secs(second);
+        // As turns left them: the first one is last in line.
+        let mut active: VecDeque<_> = [2, 3, 1]
+            .map(|second| {
+                let cancel = Arc::new(AtomicBool::new(false));
+                ActiveTask {
+                    arrived: came(second),
+                    lane: LaneState::new(CancelToken::from_flag(Arc::clone(&cancel))),
+                    cancel,
+                    reply_tx: mpsc::channel().0,
+                    peak_vram_bytes: 0,
+                    llm_stats: LlmRuntimeStats::default(),
+                    pinned_uploaded_start: 0,
+                    pinned_evicted_start: 0,
+                    graph_caps_start: 0,
+                    graph_reps_start: 0,
+                    fut: Box::pin(std::future::pending()),
+                }
+            })
+            .into();
+        let turns = |active: &mut VecDeque<ActiveTask<'_>>, all_fit| {
+            [(); 4].map(|()| {
+                let task = next_task(active, all_fit).unwrap();
+                let second = (task.arrived - start).as_secs();
+                active.push_back(task);
+                second
+            })
+        };
+        assert_eq!(turns(&mut active, true), [2, 3, 1, 2]);
+        assert_eq!(turns(&mut active, false), [1; 4]);
+        active.iter().find(|task| task.arrived == came(3)).unwrap().cancel.store(true, Ordering::Release);
+        assert_eq!(turns(&mut active, false), [3; 4], "a canceled one ends at once");
+        assert!(next_task(&mut VecDeque::new(), false).is_none());
     }
 
     #[test]

@@ -608,6 +608,18 @@ impl DeviceTensorStore {
     pub fn resident_tensor_bytes(&self) -> u64 {
         self.resident_tensor_bytes
     }
+    /// What the tensors `ids` take on the device, or will once they are back there.
+    pub(crate) fn bytes_of(&self, ids: &BTreeSet<u64>) -> u64 {
+        ids.iter().filter_map(|id| self.entries.get(id)).map(|entry| entry.byte_len).sum()
+    }
+    /// [`Self::bytes_of`] with every tensor that [`Self::stays_on_device`].
+    pub(crate) fn bytes_kept_with(&self, ids: &BTreeSet<u64>) -> u64 {
+        self.entries.iter().filter(|(id, entry)| entry.stays || ids.contains(*id)).map(|(_, entry)| entry.byte_len).sum()
+    }
+    /// Every tensor, and whether it is in RAM.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (u64, bool)> + '_ {
+        self.entries.iter().map(|(&id, entry)| (id, matches!(entry.backing, TensorBacking::HostRamTier { .. })))
+    }
     #[inline]
     pub fn host_ram_tier_bytes(&self) -> u64 {
         self.host_ram_tier_bytes
@@ -883,7 +895,6 @@ impl DeviceTensorStore {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn is_in_host_ram_tier(&self, handle: &DeviceTensorId) -> Result<bool, ExecError> {
         let entry = self.lookup_entry(handle, "is_in_host_ram_tier")?;
         Ok(matches!(entry.backing, TensorBacking::HostRamTier { .. }))
@@ -1063,7 +1074,6 @@ impl DeviceTensorStore {
 
     /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back to
     /// CPU-resident backing (`Q1 Option-B`, crate-private, zero disk I/O).
-    #[allow(dead_code)]
     pub(crate) fn restore_from_host_ram_cpu(
         &mut self,
         handle: &DeviceTensorId,
@@ -1136,14 +1146,13 @@ impl DeviceTensorStore {
         Ok(byte_len)
     }
 
-    /// Planner-owned restore from the `PinnedHostBudget`-charged host-RAM tier back into CUDA
-    /// VRAM (`Q1 Option-B`, crate-private, zero disk I/O).
+    /// Moves a tensor from the host-RAM tier back to the device, into `buf`.
     #[cfg(feature = "cuda")]
-    #[allow(dead_code)]
     pub(crate) fn restore_from_host_ram_cuda(
         &mut self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
+        buf: DeviceBuf,
     ) -> Result<u64, ExecError> {
         self.validate_handle(handle, None, None, "restore_from_host_ram_cuda")?;
         let byte_len = self.entries[&handle.id].byte_len;
@@ -1151,18 +1160,6 @@ impl DeviceTensorStore {
             TensorBacking::HostRamTier { bytes, .. } => Arc::clone(bytes),
             TensorBacking::CudaDevice(_) | TensorBacking::CpuResident(_) => return Ok(0),
         };
-        let alloc_len = if bytes.is_empty() {
-            0
-        } else {
-            bytes.len().max(256)
-        };
-        let buf = DeviceBuf::alloc_on_stream(
-            cuda.driver_arc(),
-            cuda.device(),
-            alloc_len,
-            cuda.compute_stream(),
-        )
-        .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_alloc", alloc_len as u64, e))?;
         if !bytes.is_empty() {
             buf.upload_sync(&bytes, cuda.compute_stream())
                 .map_err(|e| map_strassen_err("restore_from_host_ram_cuda_h2d", byte_len, e))?;
@@ -2867,8 +2864,9 @@ mod tests {
             },
         )
         .unwrap()
-        .plans
-        .remove(0);
+        .primary()
+        .unwrap()
+        .clone();
 
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
         let ref_kv = backend
