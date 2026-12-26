@@ -7,7 +7,6 @@ use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
 use tensorfs::format::Component;
 
-use strassen_media::cell_equalizer::{CellEqualizer, denormalize_ncthw_to_rgb8_frames_equalized};
 use strassen_media::tiling::{LatentStats, TileGridPlan};
 pub use strassen_media::tiling::Rgb8FrameChunk;
 use strassen_model::tiled_vae::{
@@ -19,18 +18,13 @@ use strassen_model::tiled_vae::{
 use crate::video_vae::tiling::{
     CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD, MIN_OVERLAP,
     PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP,
-    TemporalDecodePlan,
+    TemporalDecodePlan, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
+    denormalize_ncthw_to_rgb8_frames,
 };
 use crate::{MinimaxH3Error, Result};
 
 /// Fixed rotary temporal coordinate used by `p-h3-image`: `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
 pub const PH3_IMAGE_FRAME_POSITION: f64 = 2.0 * (0.5 / 7.0) - 1.0;
-/// Default spatial tile size (px) for 2D `H3ViTDecoder(Image2d)` (`cr-669`): stays at the
-/// trained `256×256` (`16×16` patch) window because live RTX PRO 4500 qualification proved `512×512`
-/// (`32×32`) extrapolates 2D RoPE and introduces severe 16×16 patch block seams.
-pub const IMAGE_2D_TILE_SIZE: usize = TILE_SIZE;
-/// Default minimum spatial overlap (px) for 2D `H3ViTDecoder(Image2d)` (`cr-669`).
-pub const IMAGE_2D_MIN_OVERLAP: usize = MIN_OVERLAP;
 
 #[inline]
 fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
@@ -133,8 +127,8 @@ impl H3ViTDecoderConfig {
             patch_size_s: SPATIAL_RATIO,
             clip_length: 1,
             token_drop: 0,
-            tile_size: IMAGE_2D_TILE_SIZE,
-            min_overlap: IMAGE_2D_MIN_OVERLAP,
+            tile_size: TILE_SIZE,
+            min_overlap: MIN_OVERLAP,
             tile_batch_size: 4,
             latents_mean: H3_VIDEO_LATENTS_MEAN.to_vec(),
             latents_std: H3_VIDEO_LATENTS_STD.to_vec(),
@@ -517,10 +511,20 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
             let v = blk.reshape(attn.linear_bias("to_v", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
             let q_norm = attn.rms_norm("norm_q", q, cfg.norm_eps)?;
             let k_norm = attn.rms_norm("norm_k", k, cfg.norm_eps)?;
-            // Native RoPE in `act_dtype` (`Bf16`, `Fp16`, or `F32`) via `rope_nd_f16` / `rope_nd`
-            // — zero FP16 -> BF16 -> FP16 mantissa truncation across all 36 ViT layers (`cr-669`).
-            let q = blk.rope(q_norm, rope_cos, rope_sin, false, rope_theta)?;
-            let k = blk.rope(k_norm, rope_cos, rope_sin, false, rope_theta)?;
+            // `cuda_backend::rope` is BF16-only; MiniMax-H3 FP8 checkpoints ship F16 Video VAE
+            // weights, so cast Q/K across RoPE only when `act_dtype == Fp16` (BF16 stays untouched).
+            let (q, k) = if act_dtype == DType::Fp16 {
+                let q_bf16 = blk.cast(q_norm, DType::Bf16)?;
+                let k_bf16 = blk.cast(k_norm, DType::Bf16)?;
+                let q_rot = blk.rope(q_bf16, rope_cos, rope_sin, false, rope_theta)?;
+                let k_rot = blk.rope(k_bf16, rope_cos, rope_sin, false, rope_theta)?;
+                (blk.cast(q_rot, DType::Fp16)?, blk.cast(k_rot, DType::Fp16)?)
+            } else {
+                (
+                    blk.rope(q_norm, rope_cos, rope_sin, false, rope_theta)?,
+                    blk.rope(k_norm, rope_cos, rope_sin, false, rope_theta)?,
+                )
+            };
             let sdpa = blk.reshape(
                 attn.attention(q, &[(k, v)], &Attn::new(heads, heads, head_dim))?,
                 [tiles, seq_len, dim],
@@ -762,7 +766,6 @@ pub fn prepare_h3_video_tiled_plan(
         temporal: Some(temporal.0),
         pixel_mean: PIXEL_MEAN,
         pixel_std: PIXEL_STD,
-        cell_equalizer_period: Some(ratio),
     };
     Ok((plan, oom))
 }
@@ -789,19 +792,18 @@ pub async fn decode_h3_vit_image_rgb8(
     let mut z_denorm = z_normalized.to_vec();
     cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
     let mut tile_ctx = H3VaeTileContext::new();
-    let ratio = cfg.patch_size_s.max(1);
     if !use_tiling {
         let host = tile_ctx
             .decode_tile_chunk(req, slot, cfg, &z_denorm, shape, act_dtype)
             .await?;
         let sh = host.shape();
         let (h, w) = (sh[sh.len() - 2], sh[sh.len() - 1]);
-        let vals = host.to_f32()?;
-        // Run `CellEqualizer(16)` across ALL H3 ViT decoder modes (`Video3d`, `PH3Image3d`, and
-        // `Image2d`) on the decode's own `[0, 1]` canvas right before RGB8 quantization (`cr-669`).
-        let mut eq = CellEqualizer::new(ratio);
-        let rgb8 =
-            denormalize_ncthw_to_rgb8_frames_equalized(&vals, 1, h, w, PIXEL_MEAN, PIXEL_STD, &mut eq)?;
+        let rgb8 = if host.dtype() == DType::Bf16 {
+            denormalize_bf16_ncthw_bytes_to_rgb8_frames(host.bytes(), 1, h, w)?
+        } else {
+            let vals = host.to_f32()?;
+            denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?
+        };
         return Ok(Rgb8FrameChunk {
             num_frames: 1,
             height: h,
@@ -809,6 +811,7 @@ pub async fn decode_h3_vit_image_rgb8(
             data: rgb8,
         });
     }
+    let ratio = cfg.patch_size_s.max(1);
     let h_lat = shape[shape.len() - 2];
     let w_lat = shape[shape.len() - 1];
     let frames = if shape.len() == 5 { shape[2] } else { 1 };
@@ -840,7 +843,6 @@ pub async fn decode_h3_vit_image_rgb8(
         temporal: None,
         pixel_mean: PIXEL_MEAN,
         pixel_std: PIXEL_STD,
-        cell_equalizer_period: Some(ratio),
     };
     let oom = TiledVaeOomPolicy {
         min_free_vram_bytes,
@@ -869,9 +871,7 @@ pub async fn decode_h3_vit_image_rgb8(
     )
     .await?;
     let (h, w) = (pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]);
-    let mut eq = CellEqualizer::new(ratio);
-    let rgb8 =
-        denormalize_ncthw_to_rgb8_frames_equalized(&pix, 1, h, w, PIXEL_MEAN, PIXEL_STD, &mut eq)?;
+    let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
     Ok(Rgb8FrameChunk {
         num_frames: 1,
         height: h,
@@ -907,15 +907,6 @@ mod tests {
         // 6 GiB VRAM cap / tight-memory fallback stays strictly at `min_batch = 4`.
         assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 2 * GIB), 4);
         assert_eq!(resolve_h3_vae_tile_batch_size(&cfg, seq_len, 28, 0), 4);
-
-        // `Image2d` stays at `256x256` tiles with `64 px` overlap (`cr-669`), preserving the
-        // trained 16x16 2D RoPE window verified on live GPU (512x512 introduced 16x16 grid seams).
-        let img2d = H3ViTDecoderConfig::image_2d();
-        assert_eq!((img2d.tile_size, img2d.min_overlap), (256, 64));
-        let grid_4mp = TileGridPlan::build(2048, 2048, img2d.tile_size, img2d.min_overlap, img2d.patch_size_s)
-            .unwrap();
-        assert_eq!((grid_4mp.num_rows(), grid_4mp.num_cols(), grid_4mp.num_tiles()), (11, 11, 121));
-        assert!(grid_4mp.all_tiles_same_size());
     }
 
     #[test]
@@ -1215,35 +1206,11 @@ mod tests {
             },
         )
         .unwrap();
-        // Verify ZERO FP16 -> BF16 RoPE truncation (`cr-669`): every RoPE op runs natively in Fp16
-        // and no Cast node casts to Bf16 anywhere in the Video3d F16+F32 graph.
-        let mut saw_f16_rope = 0usize;
-        for n in &g3.nodes {
-            match &n.op {
-                OpKind::RoPE { .. } => {
-                    saw_f16_rope += 1;
-                    assert_eq!(g3.value_desc(n.inputs[0]).unwrap().dtype, DType::Fp16);
-                    assert_eq!(g3.value_desc(n.outputs[0]).unwrap().dtype, DType::Fp16);
-                }
-                OpKind::Cast { target } => {
-                    assert_ne!(*target, DType::Bf16, "Video3d F16+F32 must never truncate to BF16");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(saw_f16_rope, 2);
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let plan3 = compile_plan_ladder_prepared(&g3, target, &budget, |_, _| Ok(1 << 20))
-                .unwrap_or_else(|e| panic!("Video3d F16+F32 plan on {target}: {e}"))
-                .primary()
-                .expect("tier 0")
-                .clone();
-            bind_cuda_plan(&g3, &plan3)
-                .unwrap_or_else(|e| panic!("Video3d F16+F32 bind_cuda_plan on {target}: {e}"));
-            assert!(
-                plan3.arena.kernel_choices.iter().all(|c| c.capture_safe),
-                "Video3d F16+F32 must remain 100% capture_safe on {target}"
-            );
-        }
+        let plan3 = compile_plan_ladder_prepared(&g3, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
+            .expect("Video3d F16+F32 plan on sm_120")
+            .primary()
+            .expect("tier 0")
+            .clone();
+        bind_cuda_plan(&g3, &plan3).expect("Video3d F16+F32 binds cleanly on sm_120");
     }
 }

@@ -689,7 +689,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         )? {},
     };
 
-    // 6. Unpatchify -> 512×512 tiled 2D `H3ViTDecoder(Image2d)` + `CellEqualizer(16)` decode with typed OOM retry.
+    // 6. Unpatchify -> 256×256 tiled 2D `H3ViTDecoder(Image2d)` decode with 1× typed OOM retry.
     let latent_4d = unpatchify_h3_target_rows(&denoised_rows, target_lat_h, target_lat_w)?;
     let latent_shape = [1usize, cfg.dit.in_channels as usize, target_lat_h as usize, target_lat_w as usize];
     if req.tap_enabled() {

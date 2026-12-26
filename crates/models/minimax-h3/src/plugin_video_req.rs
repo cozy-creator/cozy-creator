@@ -46,9 +46,6 @@ use crate::{
 
 /// MiniMax-H3 blocks that always run dense (never sparse Sol).
 pub const H3_DENSE_LAYERS: &[usize] = &[0, 1];
-/// MiniMax-H3 Video DiT outlier-key blocks (`norm_k` gain outliers) that always run lossless Exact
-/// 16-bit attention across every Sol schedule (`cr-669`).
-pub const H3_OUTLIER_LAYERS: &[usize] = &[45, 48, 49];
 
 /// Canonical MiniMax-H3 Turbo Sol sparse schedule (`4+4` Fast / `2+6` Aggressive).
 pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
@@ -61,7 +58,7 @@ pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttent
         dense_last_steps: 0,
         tau_x100: 100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
@@ -76,7 +73,7 @@ pub const fn h3_regular_sparse_schedule(profile: InferenceProfile) -> SparseAtte
         dense_last_steps: 0,
         tau_x100: 100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
@@ -91,7 +88,7 @@ pub const fn h3_upscale_sparse_schedule(profile: InferenceProfile) -> SparseAtte
         dense_last_steps: 0,
         tau_x100,
         dense_layers: H3_DENSE_LAYERS,
-        outlier_layers: H3_OUTLIER_LAYERS,
+        outlier_layers: &[],
     }
 }
 
