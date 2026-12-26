@@ -1136,20 +1136,42 @@ fn gather_follower_slices<S>(
     let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
     let frames_per_chunk = (TILED_VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
     let t_start = Instant::now();
+    // Defer local blend/denorm/sink errors until ALL followers' deterministic P2P sends have been
+    // drained via matching `recv_bytes` calls so no follower can deadlock inside `ncclSend`.
+    let mut sink_err: Option<AuthorError> = None;
 
     for peer in 1..win_plan.active_ranks() {
         let layout = SliceFrameLayout::compute(temporal, pix_h, pix_w, out_c, &win_plan.slice_for_rank(peer))?;
         if layout.head_f32_frames > 0 {
             let head_f32 = recv_f32_p2p(req, peer, layout.head_f32_bytes / 4, "head_f32")?;
-            let prev = prev_ov.take().ok_or_else(|| tiled_err("p2p_gather", format!("missing overlap before peer {peer}")))?;
-            let head_sh = [1, out_c, layout.head_f32_frames, pix_h, pix_w];
-            if let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
-                let blended = blend_f32(&prev.0, &prev.1, &head_f32, &head_sh, temporal.frame_overlap, -3)
-                    .map_err(|e| tiled_err("blend_seam", e))?;
-                emit_ncthw_f32_to_rgb8(blended, temporal.output_frames.saturating_sub(emitted), plan.pixel_mean, plan.pixel_std)
-            })? {
-                emitted += ch.num_frames;
-                on_frames(state, ch)?;
+            if sink_err.is_none() {
+                match prev_ov.take() {
+                    Some(prev) => {
+                        let head_sh = [1, out_c, layout.head_f32_frames, pix_h, pix_w];
+                        match with_bounded_media_pool(win_plan.world_size, || {
+                            let blended = blend_f32(&prev.0, &prev.1, &head_f32, &head_sh, temporal.frame_overlap, -3)
+                                .map_err(|e| tiled_err("blend_seam", e))?;
+                            emit_ncthw_f32_to_rgb8(
+                                blended,
+                                temporal.output_frames.saturating_sub(emitted),
+                                plan.pixel_mean,
+                                plan.pixel_std,
+                            )
+                        }) {
+                            Ok(Some(ch)) => {
+                                emitted += ch.num_frames;
+                                if let Err(err) = on_frames(state, ch) {
+                                    sink_err = Some(err);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => sink_err = Some(err),
+                        }
+                    }
+                    None => {
+                        sink_err = Some(tiled_err("p2p_gather", format!("missing overlap before peer {peer}")));
+                    }
+                }
             }
         }
         let mut recvd = 0usize;
@@ -1160,14 +1182,23 @@ fn gather_follower_slices<S>(
             if raw.len() != take * frame_bytes {
                 return Err(tiled_err("p2p_gather", format!("peer {peer} RGB8 len {} != {}", raw.len(), take * frame_bytes)));
             }
-            emitted += take;
-            on_frames(state, Rgb8FrameChunk { num_frames: take, height: pix_h, width: pix_w, data: raw })?;
+            if sink_err.is_none() {
+                emitted += take;
+                if let Err(err) = on_frames(state, Rgb8FrameChunk { num_frames: take, height: pix_h, width: pix_w, data: raw }) {
+                    sink_err = Some(err);
+                }
+            }
             recvd += take;
         }
         if layout.tail_f32_frames > 0 {
             let tail = recv_f32_p2p(req, peer, layout.tail_f32_bytes / 4, "tail_f32")?;
-            prev_ov = Some((tail, vec![1, out_c, layout.tail_f32_frames, pix_h, pix_w]));
+            if sink_err.is_none() {
+                prev_ov = Some((tail, vec![1, out_c, layout.tail_f32_frames, pix_h, pix_w]));
+            }
         }
+    }
+    if let Some(err) = sink_err {
+        return Err(err);
     }
     if let Some(ov) = prev_ov.take()
         && let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
@@ -1513,19 +1544,34 @@ fn make_staging_mp4_path(final_path: &Path, nonce: u64, attempt: usize) -> PathB
 }
 
 fn validate_final_mp4_path(final_path: &Path) -> AuthorResult<()> {
+    if final_path.as_os_str().is_empty() {
+        return Err(tiled_err(
+            "decode_tiled_distributed_to_mp4",
+            "MP4 output path must not be empty",
+        ));
+    }
     if final_path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(tiled_err(
             "decode_tiled_distributed_to_mp4",
             "MP4 output path contains NUL byte",
         ));
     }
-    if let Ok(meta) = std::fs::symlink_metadata(final_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            format!("refusing to publish MP4 to symlink {}", final_path.display()),
-        ));
+    if let Ok(meta) = std::fs::symlink_metadata(final_path) {
+        if meta.file_type().is_symlink() {
+            return Err(tiled_err(
+                "decode_tiled_distributed_to_mp4",
+                format!("refusing to publish MP4 to symlink {}", final_path.display()),
+            ));
+        }
+        if meta.file_type().is_dir() {
+            return Err(tiled_err(
+                "decode_tiled_distributed_to_mp4",
+                format!(
+                    "refusing to publish MP4 to existing directory {}",
+                    final_path.display()
+                ),
+            ));
+        }
     }
     let parent = final_path
         .parent()
@@ -2552,6 +2598,101 @@ mod tests {
                 list_dir_entries(dir_fail.path()).is_empty(),
                 "{fail_mode} must leave 0 staging files behind, found {:?}",
                 list_dir_entries(dir_fail.path())
+            );
+        }
+
+        // (d) Upfront path hardening: empty path and existing directory fail fast on W=2 before
+        //     any GPU decode and without hanging followers or leaving staging files.
+        let dir_path_check = tempfile::tempdir().unwrap();
+        for bad_path in [PathBuf::new(), dir_path_check.path().to_path_buf()] {
+            let (path_res, path_bus, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&bad_path, 64, 64).with_preset("ultrafast"),
+                );
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, ch| Ok(ch),
+                    async |_, _, _, _| -> AuthorResult<HostTensor> {
+                        panic!("decode must not run on invalid final output path")
+                    },
+                ))
+            });
+            assert!(matches!(path_res[0], Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(path_res[1], Ok(None)));
+            assert_eq!(path_bus.p2p_sends.load(Ordering::SeqCst), 0);
+            assert!(list_dir_entries(dir_path_check.path()).is_empty());
+        }
+
+        // (e) W=2 P2P drain safety: rank-0 sink error during peer 1's slice (`deliver_start_frame`
+        //     past rank 0's 17-frame window, hitting both peer 1's seam at 17 and RGB8 at 22) must
+        //     still drain ALL of peer 1's deterministic P2P sends so peer 1 finishes cleanly with
+        //     0 leftover queue items, 0 partial output, and 0 leaked `.part-*` staging files.
+        for deliver_start in [17usize, 22usize] {
+            let dir_drain = tempfile::tempdir().unwrap();
+            let out_drain = dir_drain.path().join("peer1_sink_err.mp4");
+            let (drain_res, drain_bus, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&out_drain, 64, 64).with_preset("ultrafast"),
+                )
+                .with_frame_range(deliver_start, total_frames);
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, _| Err(tiled_err("peer1_sink", "injected sink failure on peer 1")),
+                    async |_, _, _, sh| {
+                        let ot = sh[2] * 4;
+                        HostTensor::from_f32(
+                            &vec![0.0_f32; sh[0] * 3 * ot * 64 * 64],
+                            [sh[0], 3, ot, 64, 64],
+                        )
+                    },
+                ))
+            });
+            assert!(
+                matches!(
+                    drain_res[0],
+                    Err(AuthorError::InvalidOp { ref op, .. }) if op == "tiled_vae::peer1_sink"
+                ),
+                "rank 0 must return peer1_sink error for deliver_start={deliver_start}, got {:?}",
+                drain_res[0]
+            );
+            assert!(
+                matches!(drain_res[1], Ok(None)),
+                "peer 1 must finish all P2P sends cleanly without hanging for deliver_start={deliver_start}"
+            );
+            assert!(
+                drain_bus.p2p_sends.load(Ordering::SeqCst) >= 2,
+                "peer 1 must send both head_f32 and rgb8"
+            );
+            assert!(
+                drain_bus
+                    .p2p
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .all(VecDeque::is_empty),
+                "rank 0 must drain every peer-1 P2P send cleanly with 0 leftover queue items"
+            );
+            assert!(!out_drain.exists());
+            assert!(
+                list_dir_entries(dir_drain.path()).is_empty(),
+                "must leave 0 staging files behind, found {:?}",
+                list_dir_entries(dir_drain.path())
             );
         }
     }
