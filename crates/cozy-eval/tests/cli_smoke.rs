@@ -1407,12 +1407,15 @@ fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
     assert_eq!(ssim_sc["dinov2_i"], json!({"configured": false, "measured_records": 0}));
 
     // 4c. Live (non-dry-run) `bench rc --no-vlm --dinov2-weights` hits cache, skips VLM, and runs SSIM + DINOv2-I.
+    // Only the machine's memory limit is asked for.
+    std::fs::write(dir.path().join("cozy.sh"), "#!/bin/sh\necho '{\"status\": {\"gpus\": [{\"index\": 0}]}}'\n").unwrap();
+    assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(dir.path().join("cozy")).status().unwrap().success());
     let rep_rc = dir.path().join("rep_rc_no_vlm");
     let rc_run = Command::new(bin)
         .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
             "--suite", suite_path.to_str().unwrap(), "--models", "flux.3-klein", "--cases", "edit",
             "--cache-dir", cache_dir.to_str().unwrap(), "--out", rep_rc.to_str().unwrap(),
-            "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
+            "--cozy-bin", dir.path().join("cozy").to_str().unwrap(),
             "--no-vlm", "--dinov2-weights", dino_weights.to_str().unwrap()])
         .output()
         .unwrap();

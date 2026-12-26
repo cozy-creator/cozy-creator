@@ -480,7 +480,7 @@ pub(super) async fn caption_asset(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        priority: ::api::machine::RequestPriority::Interactive,
+        priority: ::api::machine::Priority::Interactive,
         allow_rent: true,
         cancel: Some(project_cancel_signal(&api, &project.root)),
     };
@@ -527,7 +527,7 @@ struct EnhanceAssetRequest {
     /// Optional mode override (`"qwen4"`, `"official"`, `"off"`); defaults to global Settings.
     #[serde(default)]
     mode: Option<String>,
-    /// True for background blur/idle pre-enhancement (Speculative priority, never rents a GPU).
+    /// True for background blur/idle pre-enhancement (it goes to an idle machine alone, and never rents one).
     #[serde(default)]
     speculative: bool,
     /// Asked for by Refresh: written again whatever is saved.
@@ -782,7 +782,7 @@ pub(super) async fn enhance_asset(
         project: Some(project.id.clone()),
         on: asked.on,
         hub,
-        speculative: asked.speculative,
+        priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
         cancel,
         ..Default::default()
     };

@@ -53,8 +53,9 @@ const EXAMPLES: &str = "Examples
 
 Only the named nodes render: a node reads each box it mentions as it is now, its approved take else its newest, and one with no take
 yet says to render that first. Rendering a node already rendering joins matching active takes (and submits the rest when -n asks for
-more); explicit --on targets only join active takes on those machines (never a new rental). Stopping this command never cancels
-the render (cozy run cancel <run> does), and running it again joins it.";
+more); explicit --on targets only join active takes on those machines (never a new rental), and one still waiting because no machine
+it was sent to can run it, which then goes to those. Stopping this command never cancels the render (cozy run cancel <run> does), and
+running it again joins it.";
 
 /// Render nodes, as the page's Render does, and follow them until their takes land.
 #[derive(clap::Args, Debug)]
@@ -1038,7 +1039,7 @@ mod tests {
     #[test]
     fn durable_recovery_requires_the_same_take() {
         let mut job = shot("requested", None);
-        let pending = TakeNow { id: job.id.clone(), number: None, run: Some(9), queued: true, asked: None, after: None, character_look: None };
+        let pending = TakeNow { id: job.id.clone(), number: None, run: Some(9), queued: true, asked: None, after: None, character_look: None, why: None };
         assert!(!recovered(&mut job, &[pending], &[]).unwrap());
         assert_eq!(job.run, Some(9));
         let mut version: VersionPrefix = serde_json::from_value(json!({

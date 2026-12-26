@@ -788,7 +788,7 @@ mod wasm_target_tests {
         let dir = tempfile::tempdir().unwrap();
         let scope = crate::private_io::descriptor_for_mounted(dir.path(), "own-package", 1).unwrap();
         let root = scope.storage.view_root.clone();
-        let keep = |bytes: &[u8]| crate::runs::files::hold_for(&root, bytes).unwrap();
+        let keep = |bytes: &[u8]| crate::runs::files::hold_for("own-package", &root, bytes).unwrap();
         let module = b"\0asm\x01\x00\x00\x00\x01\x04\x01\x60\x00\x00";
         let sha256 = keep(module).to_string().trim_start_matches("sha256:").to_owned();
         let member = Member { length: module.len() as u64, sha256, executable: false };

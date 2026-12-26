@@ -13,9 +13,9 @@ pub(crate) mod shell;
 pub mod types;
 
 pub use self::allocate::{
-    AllocationContext, AllocationPlan, EXPAND_HYSTERESIS_MS, FLEX_STARVE_AGE_MS, GpuSlot,
-    JobRunState, MAX_CONSECUTIVE_HIGH, MAX_RESIZES_PER_JOB, MIN_RESIDENCY_MS,
-    MIN_RUN_STEPS_BEFORE_REPAUSE, MIN_YIELD_REMAINING_STEPS, PAUSE_MIN_REMAINING_MS, Priority,
+    AllocationContext, AllocationPlan, BATCH_STARVE_AGE_MS, EXPAND_HYSTERESIS_MS, GpuSlot,
+    JobRunState, MAX_CONSECUTIVE_INTERACTIVE, MAX_RESIZES_PER_JOB, MIN_RESIDENCY_MS,
+    MIN_RUN_STEPS_BEFORE_REPAUSE, MIN_YIELD_REMAINING_STEPS, PAUSE_MIN_REMAINING_MS,
     RunnableJob, YieldDecision, YieldReason, plan_allocation,
 };
 pub use self::core::Core;
@@ -28,7 +28,7 @@ pub use self::host_budget::{
     SharedWeightSlabEntry,
 };
 pub use self::types::{
-    CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobPriority,
-    JobSpec, PairwiseTopology, PausedJob, Tick,
+    CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobSpec,
+    PairwiseTopology, PausedJob, Priority, Tick,
 };
 pub use executor_api::{AttemptId, JobId, PhysicalGpuId, ScopeId, StagePhase};

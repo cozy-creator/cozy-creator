@@ -149,7 +149,7 @@ impl Default for PlanTopology {
 #[derive(Clone, Debug)]
 pub struct PlanQueueJob {
     pub job: Job,
-    pub priority: v1::RequestPriority,
+    pub priority: v1::Priority,
     pub model_key: Option<String>,
     pub workload_tokens: usize,
 }
@@ -158,7 +158,7 @@ impl PlanQueueJob {
     pub fn new(job: Job) -> Self {
         Self {
             job,
-            priority: v1::RequestPriority::Background,
+            priority: v1::Priority::Normal,
             model_key: None,
             workload_tokens: 0,
         }
@@ -417,7 +417,7 @@ fn pick_next_non_interactive(
     active_served: usize,
     max_coalesce_batch: usize,
 ) -> Option<usize> {
-    // Prefer Background (normal) over Speculative whenever any Background job waits.
+    // Prefer Normal over Batch whenever any Normal job waits.
     let highest_non_interactive_prio = remaining
         .iter()
         .filter(|&&idx| !jobs[idx].priority.is_interactive())
@@ -789,37 +789,37 @@ mod tests {
         let jobs = vec![
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: Some((1, Some(30_000.0))) },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/h3/generate".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/h3/generate".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/h3/generate".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/h3/generate".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/h3/generate".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(150_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("org/qwen/generate".into()),
                 workload_tokens: 0,
             },
@@ -847,13 +847,13 @@ mod tests {
             let jobs = vec![
                 PlanQueueJob {
                     job: Job { widths: vec![1, 2], one_ms: Some(one_ms), scaling, ready_ms: Some(0.0), running: None },
-                    priority: v1::RequestPriority::Background,
+                    priority: v1::Priority::Normal,
                     model_key: None,
                     workload_tokens: 92_000,
                 },
                 PlanQueueJob {
                     job: Job { widths: vec![1, 2], one_ms: Some(one_ms), scaling, ready_ms: Some(0.0), running: None },
-                    priority: v1::RequestPriority::Background,
+                    priority: v1::Priority::Normal,
                     model_key: None,
                     workload_tokens: 92_000,
                 },
@@ -871,13 +871,13 @@ mod tests {
         let jobs4 = vec![
             PlanQueueJob {
                 job: Job { widths: vec![1, 2, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: None,
                 workload_tokens: 50_000,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1, 2, 4], one_ms: Some(170_000.0), scaling, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: None,
                 workload_tokens: 50_000,
             },
@@ -899,7 +899,7 @@ mod tests {
         let topo = PlanTopology { gpu_states_preseeded: true, ..PlanTopology::default() };
         let ask = PlanQueueJob {
             job: Job { widths: vec![1], one_ms: Some(1_500.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-            priority: v1::RequestPriority::Interactive,
+            priority: v1::Priority::Interactive,
             model_key: Some("qwen4/ask".into()),
             workload_tokens: 512,
         };
@@ -918,19 +918,19 @@ mod tests {
         let jobs = vec![
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(10_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Background,
+                priority: v1::Priority::Normal,
                 model_key: Some("bg".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(1_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Interactive,
+                priority: v1::Priority::Interactive,
                 model_key: Some("int1".into()),
                 workload_tokens: 0,
             },
             PlanQueueJob {
                 job: Job { widths: vec![1], one_ms: Some(1_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-                priority: v1::RequestPriority::Interactive,
+                priority: v1::Priority::Interactive,
                 model_key: Some("int2".into()),
                 workload_tokens: 0,
             },
@@ -954,7 +954,7 @@ mod tests {
         };
         let gang2 = PlanQueueJob {
             job: Job { widths: vec![2], one_ms: Some(40_000.0), scaling: Scaling::PRIOR, ready_ms: Some(0.0), running: None },
-            priority: v1::RequestPriority::Background,
+            priority: v1::Priority::Normal,
             model_key: None,
             workload_tokens: 32_000,
         };

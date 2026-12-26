@@ -556,6 +556,14 @@ pub(crate) fn with_edit_roles(key: String, roles: &[bool]) -> Result<String> {
     canonical_prefixed_key("cozy", &json!({"render": key, "edit_roles": roles}))
 }
 
+/// A run with less of the GPU's memory has a key of its own; one with all of it keeps the key it always had.
+pub(crate) fn with_gpu_memory_limit(key: String, limit: Option<u64>) -> Result<String> {
+    let (Some(limit), Some((track, _))) = (limit, key.split_once('-')) else {
+        return Ok(key);
+    };
+    canonical_prefixed_key(track, &json!({"render": key, "gpu_memory_limit": limit}))
+}
+
 fn canonical_prefixed_key(prefix: &str, payload: &Value) -> Result<String> {
     let bytes = serde_json_canonicalizer::to_vec(payload)?;
     let full = hex::encode(Sha256::digest(&bytes));
@@ -565,6 +573,16 @@ fn canonical_prefixed_key(prefix: &str, payload: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_memory_limit_has_a_record_of_its_own() {
+        for key in ["cozy-0123456789abcdef01234567", "comfy-0123456789abcdef01234567"] {
+            let keys = [None, Some(8 << 30), Some(6 << 30)].map(|limit| with_gpu_memory_limit(key.to_owned(), limit).unwrap());
+            assert_eq!(keys[0], key, "runs saved so far are still found");
+            assert_eq!(BTreeSet::from(keys.clone()).len(), 3);
+            assert!(keys.iter().all(|k| k.split_once('-').unwrap().0 == key.split_once('-').unwrap().0));
+        }
+    }
 
     #[test]
     fn every_metric_file_invalidates_saved_scores() {

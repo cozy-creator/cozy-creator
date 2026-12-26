@@ -110,6 +110,7 @@ pub(super) struct Take<'a> {
     pub file: Option<String>,
     id: &'a str,
     run: Option<u64>,
+    why: Option<&'a str>,
     // Borrow the record so an ordinary read of just the latest take doesn't
     // clone the entire history's prompts, cuts and measurement details.
     landed: Option<(&'a folder::Version, &'a Lock)>,
@@ -130,6 +131,7 @@ impl Take<'_> {
         let mut take = Map::new();
         if let Some(number) = self.number { take.insert("number".to_owned(), json!(number)); }
         take.insert("state".to_owned(), json!(self.state));
+        if let Some(why) = self.why { take.insert("why".to_owned(), json!(why)); }
         if let Some(file) = &self.file { take.insert("file".to_owned(), json!(file)); }
         if let Some(run) = self.run { take.insert("run".to_owned(), json!(run)); }
         if !self.id.is_empty() { take.insert("id".to_owned(), json!(self.id)); }
@@ -198,7 +200,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
                 .map(|path| path.to_string_lossy().into_owned());
             Take {
                 number: Some(version.number), state: if version.is_failed() { "failed" } else { "done" }, file, id: &version.id,
-                run: version.run, landed: Some((version, lock)),
+                run: version.run, why: None, landed: Some((version, lock)),
             }
         })
         .collect();
@@ -210,7 +212,7 @@ pub(super) fn takes<'a>(name: &str, lock: &'a Lock, dir: &FsPath, going: &'a [Ta
     let (running, queued): (Vec<&TakeNow>, Vec<&TakeNow>) = pending.partition(|take| !take.queued);
     takes.extend(running.into_iter().chain(queued).map(|take| Take {
         number: take.number, state: if take.queued { "queued" } else { "running" }, file: None,
-        id: &take.id, run: take.run, landed: None,
+        id: &take.id, run: take.run, why: take.why.as_deref(), landed: None,
     }));
     takes
 }
@@ -474,7 +476,7 @@ mod tests {
         super::super::db::create(&path, &stored, &[], &[]).unwrap();
         let reopened = super::super::db::open(&path).unwrap();
         let loaded = super::super::db::load(&reopened, &path).unwrap();
-        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None }];
+        let going = [TakeNow { id: lock.asset("shot").unwrap().version(3).unwrap().id.clone(), number: None, run: Some(41), queued: false, asked: None, after: None, character_look: None, why: None }];
         let rows = takes("shot", &loaded.lock, dir.path(), &going);
         assert_eq!(rows.len(), 1);
         let (selected, _) = shown(&rows, None, Shown::One(3));
@@ -541,7 +543,7 @@ mod tests {
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
         let loaded: Lock = serde_json::from_slice(&serde_json::to_vec(&lock).unwrap()).unwrap();
-        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None }];
+        let pending = [TakeNow { id: "later".to_owned(), number: Some(4), run: Some(99), queued: false, asked: None, after: None, character_look: None, why: None }];
         let rows = takes("shot", &loaded, FsPath::new("project"), &pending);
         let summary = rows[0].value(false);
         assert_eq!(summary["availability"], "missing");

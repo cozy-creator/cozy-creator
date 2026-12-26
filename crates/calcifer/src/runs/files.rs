@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse as _, Response},
 };
 use futures_util::StreamExt as _;
+use platform::durable::FileId;
 use tokio::sync::watch;
 use api::{
     calcifer::File,
@@ -147,12 +148,13 @@ impl StoreHandle {
     }
 }
 
-fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
-    let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", why);
-    let mut writer = StoreWriter::open_exclusive(&path).map_err(|e| unusable(e.to_string()))?;
-    writer
-        .complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())
-        .map_err(|e| unusable(e.to_string()))?;
+fn unusable(why: tensorfs::store::Error) -> Error {
+    Error::new(Kind::Unavailable, "file_store_unusable", why.to_string())
+}
+
+fn open_active_writer(path: PathBuf) -> Result<StoreHandle, tensorfs::store::Error> {
+    let mut writer = StoreWriter::open_exclusive(&path)?;
+    writer.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new())?;
     let _ = platform::durable::set_mode(writer.root(), 0o700);
     let handle = writer.handle();
     Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)), _standalone: None })
@@ -161,7 +163,30 @@ fn open_active_writer(path: PathBuf) -> Result<StoreHandle, Error> {
 #[derive(serde::Deserialize)]
 pub(crate) struct UploadScope { project: Option<String> }
 
-static PRIVATE_STORES: LazyLock<Mutex<HashMap<PathBuf, StoreHandle>>> = LazyLock::new(Mutex::default);
+/// A project's own store, open from its first use on, and the folder it's in. `store` is held while it opens, which may never end.
+struct Private { project: String, folder: FileId, store: Mutex<Option<StoreHandle>>, left: watch::Sender<bool> }
+impl Private {
+    fn store(&self) -> std::sync::MutexGuard<'_, Option<StoreHandle>> { self.store.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+/// By the folder each was opened in. Not held while one is asked.
+static PRIVATE_STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<Private>>>> = LazyLock::new(Mutex::default);
+
+/// `project` is in the folder `at` now, or nowhere: a store of its own that's open elsewhere is let go of, and one of another project that
+/// was opened in this folder or by its path. What's being uploaded into it goes on where its project is now (`put_in`). By a thread of
+/// its own: a drive that's away may never answer.
+pub(crate) fn leave(project: &str, at: Option<&Path>) {
+    let folder = at.and_then(|at| FileId::at(at).ok());
+    let left: Vec<_> = PRIVATE_STORES.lock().expect("private upload stores").extract_if(|root, open| {
+        let its = [open.project == project, at == Some(root), folder == Some(open.folder)];
+        its.contains(&true) && its.contains(&false)
+    }).map(|(_, open)| open).collect();
+    if left.is_empty() { return; }
+    std::thread::spawn(move || for open in left {
+        let mut store = open.store();
+        drop(store.take());
+        open.left.send_replace(true);
+    });
+}
 
 pub(crate) fn release_private(root: &Path) -> Result<(), Error> {
     let active = UPLOADS.lock().expect("uploads lock").iter().any(|((path, _), (_, upload))|
@@ -171,23 +196,39 @@ pub(crate) fn release_private(root: &Path) -> Result<(), Error> {
     let keys: Vec<_> = stores.keys().filter(|path| crate::project::vault::logical(path) == root).cloned().collect();
     let gone: Vec<_> = keys.into_iter().filter_map(|path| stores.remove(&path)).collect();
     drop(stores);
-    drop(gone);
+    for open in gone { drop(open.store().take()); }
     Ok(())
 }
 
 fn scoped(api: &Arc<Api>, scope: &UploadScope) -> Result<StoreHandle, Refusal> {
     let Some(project) = &scope.project else { return store().map_err(Refusal) };
-    let root = crate::project::private_upload_root(api, project).map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Conflict,"project_storage_required","The project's storage isn't available right now.")))?;
-    private_store(&root).map_err(Refusal)
+    private(api, &mut project.clone()).map(|(store, _)| store).map_err(Refusal)
 }
 
-fn private_store(root: &Path) -> Result<StoreHandle, Error> {
+/// The store of the project `named`, by its id from then on, as its name may go with its folder's; and whether it has left it (`leave`).
+fn private(api: &Arc<Api>, named: &mut String) -> Result<(StoreHandle, watch::Receiver<bool>), Error> {
+    let (project, root) = crate::project::private_upload_root(api, named)?;
+    *named = project;
+    crate::store::blocking(|| private_store(named, &root))
+}
+
+fn private_store(project: &str, root: &Path) -> Result<(StoreHandle, watch::Receiver<bool>), Error> {
     crate::project::vault::require_path(root)?;
-    let mut stores = PRIVATE_STORES.lock().expect("private upload stores");
-    if let Some(handle) = stores.get(root) { return Ok(handle.clone()); }
-    let handle = open_active_writer(root.join(".vault-uploads"))?;
-    stores.insert(root.to_owned(), handle.clone());
-    Ok(handle)
+    let folder = FileId::at(root).map_err(|why| Error::new(Kind::Unavailable, "file_store_unusable", why.to_string()))?;
+    let new = || Arc::new(Private { project: project.to_owned(), folder, store: Mutex::default(), left: watch::Sender::new(false) });
+    let open = PRIVATE_STORES.lock().expect("private upload stores").entry(root.to_owned()).or_insert_with(new).clone();
+    let left = open.left.subscribe();
+    let mut store = open.store();
+    if let Some(store) = store.as_ref() { return Ok((store.clone(), left)); }
+    // Both clients ask again a few times, then say this.
+    let held = || Error::new(Kind::Unavailable, "file_held", "A file from before this project's folder was moved is still being saved, or another Cozy has the project open.");
+    // Left while this waited for it: opened there, it would make the folder that went anew.
+    if *left.borrow() { return Err(held()); }
+    let opened = open_active_writer(root.join(".vault-uploads")).map_err(|why| match why {
+        tensorfs::store::Error::StoreBusy { .. } => held(),
+        why => unusable(why),
+    })?;
+    Ok((store.insert(opened).clone(), left))
 }
 
 fn read_only_held(root: &Path, digest: &Digest) -> Option<PathBuf> {
@@ -199,8 +240,8 @@ fn read_only_held(root: &Path, digest: &Digest) -> Option<PathBuf> {
 /// Where `digest` is held for the project whose files are under `root`: its own store, else what's held for anyone (`PUT /v1/files`).
 /// The one place a file is held, for an import, an apply, a run's binder and the held probe alike.
 pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
-    let existing = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
-    let in_private = match existing {
+    let open = PRIVATE_STORES.lock().expect("private upload stores").get(root).cloned();
+    let in_private = match open.and_then(|open| open.store().clone()) {
         Some(handle) => held_in(handle.store(), digest),
         None => read_only_held(&root.join(".vault-uploads"), digest),
     };
@@ -306,7 +347,7 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
         }
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
-    let handle = open_active_writer(root.clone())?;
+    let handle = open_active_writer(root.clone()).map_err(unusable)?;
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
     now.standalone = Some((root, Arc::downgrade(&standalone), closed));
@@ -435,14 +476,17 @@ pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
 /// `bytes` as a file the runs of `project` read, held where its uploads are (`project_put`): a Responses request's pictures and videos
 /// sent as `data:` URLs (xs-209).
 pub(crate) fn hold_in(api: &Arc<Api>, project: &str, bytes: &[u8]) -> Result<Digest, Error> {
-    let root = crate::project::private_upload_root(api, project)?
-        .ok_or_else(|| Error::new(Kind::Conflict, "project_storage_required", "The project's storage isn't available right now."))?;
-    hold_for(&root, bytes)
+    let mut project = project.to_owned();
+    loop {
+        let (store, left) = private(api, &mut project)?;
+        let held = hold_with(&store, bytes);
+        if held.is_ok() || !*left.borrow() { return held; }
+    }
 }
 
-/// `bytes` held with the uploads of the project whose files are under `root`, where [`held_for`] looks first.
-pub(crate) fn hold_for(root: &Path, bytes: &[u8]) -> Result<Digest, Error> {
-    hold_with(&private_store(root)?, bytes)
+/// `bytes` held with the uploads of `project`, whose files are under `root`, where [`held_for`] looks first.
+pub(crate) fn hold_for(project: &str, root: &Path, bytes: &[u8]) -> Result<Digest, Error> {
+    hold_with(&private_store(project, root)?.0, bytes)
 }
 
 /// `digest`'s upload as `length` bytes: going, or begun from what the store kept of an earlier one.
@@ -497,17 +541,8 @@ fn held_header(ranges: &[(u64, u64)]) -> (axum::http::HeaderName, HeaderValue) {
 /// The file `name`: a whole body or one part (`Content-Range`). A part leaves it unnamed: `204`, with what is held in `Cozy-Held`.
 /// The write that completes it answers `201` once its bytes hash to its name, and one that finds it held `200`.
 pub(crate) async fn project_put(State(api): State<Arc<Api>>, Query(scope): Query<UploadScope>, UrlPath(name): UrlPath<String>, headers: HeaderMap, body: Body) -> Result<Response, Refusal> {
-    if scope.project.is_none() { return Err(Refusal(Error::new(Kind::Usage, "project_upload_scope", "A project upload needs to name its project."))); }
-    let (root, held) = crate::project::vault::admit_project_root(&api, scope.project.as_deref().expect("checked scope")).await.map_err(Refusal)?;
-    // Going until its answer, beside its `Upload`'s own (which outlives a request that went before it).
-    let _uploading = crate::project::vault::uploading(&root);
-    put_in(
-        Some((scoped(&api, &scope)?, Gate { root, held })),
-        name,
-        headers,
-        body,
-    )
-    .await
+    let Some(project) = scope.project else { return Err(Refusal(Error::new(Kind::Usage, "project_upload_scope", "A project upload needs to name its project."))) };
+    put_in(Some((api, project)), name, headers, body).await
 }
 
 pub(crate) async fn put(UrlPath(name): UrlPath<String>, headers: HeaderMap, body: Body) -> Result<Response, Refusal> {
@@ -534,9 +569,10 @@ impl Gate {
     }
 }
 
-/// `project`: its store and its gate; else this computer's store, let go whenever a machine starts or stops, and gone on with after.
+/// Into the store of `project`, by its name, let go of when its folder went (`leave`); else into this computer's, let go of whenever a
+/// machine starts or stops. Either way it goes on in the store as it is then, or says why it can't.
 async fn put_in(
-    project: Option<(StoreHandle, Gate)>,
+    mut project: Option<(Arc<Api>, String)>,
     name: String,
     headers: HeaderMap,
     body: Body,
@@ -547,15 +583,20 @@ async fn put_in(
         let file = file(digest, path)?;
         Ok((status, [held_header(&whole(file.length))], Json(file)).into_response())
     };
-    let (private, mut gate) = project.unzip();
     let mut moving = writing().moving.subscribe();
     let (mut stream, mut at) = (body.into_data_stream(), start);
     loop {
-        let storage = match &private {
-            Some(storage) => storage.clone(),
+        let (storage, mut moves, gate, _uploading) = match &mut project {
+            Some((api, project)) => {
+                let (root, held) = crate::project::vault::admit_project_root(api, project).await.map_err(Refusal)?;
+                // Going until its answer, beside its `Upload`'s own (which outlives a request that went before it).
+                let uploading = crate::project::vault::uploading(&root);
+                let (storage, left) = private(api, project).map_err(Refusal)?;
+                (storage, left, Some(Gate { root, held }), Some(uploading))
+            }
             None => {
                 let _ = moving.wait_for(|moving| !moving).await;
-                store().map_err(Refusal)?
+                (store().map_err(Refusal)?, moving.clone(), None, None)
             }
         };
         if let Some((path, pin)) = held_pinned(storage.store(), &digest) {
@@ -572,7 +613,7 @@ async fn put_in(
             }
             let answered = answer(StatusCode::OK, &path);
             // Nothing is written: the rest of the body is read with no hold on the project or the store.
-            drop((pin, gate, storage, private));
+            drop((pin, gate, storage));
             // An already-held object needs no write, but the caller still sends this body. Leaving
             // it unread makes HTTP/1 close the connection when the remainder is not buffered yet.
             while let Some(data) = stream.next().await {
@@ -608,16 +649,25 @@ async fn put_in(
             gate.as_ref().map(|gate| gate.root.clone()),
         )
         .await?;
+        // Moved to another drive while it came, its folder may have a copy from before the last of it.
+        if at > start && !upload.held().iter().any(|&(from, to)| from <= start && at <= to) {
+            return Err(Refusal(Error::new(Kind::Unavailable, "file_held", "Part of this file was lost as the project's folder moved. Send it again.")));
+        }
         let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let (told, root) = (moves.clone(), gate.as_ref().map(|gate| gate.root.clone()));
+        let left = move || root.as_ref().is_some_and(|root| *told.borrow() || !root.is_dir());
         let landing = upload.clone();
         let began = at;
-        let writer =
-            tokio::task::spawn_blocking(move || land(&landing, began, end, receiver, gate));
+        let writer = tokio::task::spawn_blocking(move || {
+            let landed = land(&landing, began, end, receiver, gate, &left);
+            // In a folder that went, no file can be given its name, nor its hold be asked for again.
+            if left() { Ok(None) } else { landed.map(Some) }
+        });
         let (mut unread, mut let_go) = (None, false);
         loop {
             let frame = tokio::select! {
                 biased;
-                Ok(()) = moving.changed(), if private.is_none() => {
+                Ok(()) = moves.changed() => {
                     let_go = true;
                     break;
                 }
@@ -643,17 +693,14 @@ async fn put_in(
             }
         }
         drop(sender);
-        let (settled, landed) = writer
+        let landed = writer
             .await
             .map_err(|e| Refusal(Error::new(Kind::Internal, "file_unwritable", e.to_string())))??;
         if let Some(refusal) = unread {
             return Err(refusal);
         }
-        if let_go {
-            // What came is on disk, and the next turn goes on from it.
-            gate = landed;
-            continue;
-        }
+        // What came is on disk, and the next turn goes on from it.
+        let Some(settled) = landed.filter(|_| !let_go) else { continue };
         return match settled {
             Settled::Partly(held) => {
                 Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response())
@@ -682,14 +729,16 @@ async fn put_in(
     }
 }
 
-/// Writes what `receiver` brings to `upload` from byte `at`, none past `end`, and settles it once no more comes.
+/// Writes what `receiver` brings to `upload` from byte `at`, none past `end`, and settles it once no more comes, unless its project has
+/// `left`.
 fn land(
     upload: &Upload,
     mut at: u64,
     end: u64,
     mut receiver: tokio::sync::mpsc::Receiver<Bytes>,
     gate: Option<Gate>,
-) -> Result<(Settled, Option<Gate>), Refusal> {
+    left: &impl Fn() -> bool,
+) -> Result<Settled, Refusal> {
     // Its read, held by this blocking task now: what it asks of the project here is granted beside it.
     let mut gate = gate.map(|Gate { root, held }| Gate {
         root,
@@ -724,12 +773,12 @@ fn land(
         at += data.len() as u64;
     }
     drop(receiver);
-    let gate = match (gate, &wrote) {
-        (Some(gate), Ok(())) => Some(gate.kept()?),
+    let _gate = match (gate, &wrote) {
+        (Some(gate), Ok(())) if !left() => Some(gate.kept()?),
         (gate, _) => gate,
     };
-    let settled = upload.settle()?;
-    wrote.map(|()| (settled, gate))
+    let settled = if left() { Settled::Partly(upload.held()) } else { upload.settle()? };
+    wrote.map(|()| settled)
 }
 
 /// Whether Calcifer holds `name`: `200` with its length and media type, else `404`; `Cozy-Held` says which bytes either way. A page asks
@@ -737,7 +786,11 @@ fn land(
 pub(crate) async fn project_head(State(api): State<Arc<Api>>, Query(scope): Query<UploadScope>, UrlPath(name): UrlPath<String>) -> Result<Response, Refusal> {
     if scope.project.is_none() { return Err(Refusal(Error::new(Kind::Usage, "project_upload_scope", "A project upload needs to name its project."))); }
     let _admission = crate::project::vault::admit_project(&api, scope.project.as_deref().expect("checked scope")).await.map_err(Refusal)?;
-    head_in(scoped(&api, &scope)?, name).await
+    match scoped(&api, &scope) {
+        // The answer to a `HEAD` has no words: none of it is held, and the `PUT` that follows says why it can't be.
+        Err(Refusal(why)) if why.code == "file_held" => Ok((StatusCode::NOT_FOUND, [held_header(&[])]).into_response()),
+        storage => head_in(storage?, name).await,
+    }
 }
 
 pub(crate) async fn head(UrlPath(name): UrlPath<String>) -> Result<Response, Refusal> {
@@ -840,7 +893,7 @@ mod writer_ownership_tests {
         let uploads_root = root.join(".vault-uploads");
 
         // Opening private_store acquires owner.lock and transitions to Active.
-        let handle = private_store(&root).unwrap();
+        let (handle, _) = private_store("a-project", &root).unwrap();
         assert_eq!(
             handle.writer.lock().unwrap().state(),
             tensorfs::store::WriterState::Active
@@ -869,6 +922,36 @@ mod writer_ownership_tests {
         let ro_path = held_for(&root, &digest).expect("held_for must read via ReadOnlyStore");
         assert_eq!(std::fs::read(&ro_path).unwrap(), payload);
         drop(exclusive);
+    }
+
+    /// A project's store doesn't open, as on a drive that doesn't answer: others go, and are looked into, meanwhile. It's let go of once
+    /// it has opened.
+    #[cfg(unix)]
+    #[test]
+    fn a_store_that_does_not_open_holds_up_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let (silent, other) = (dir.path().join("silent"), dir.path().join("other"));
+        let leases = silent.join(".vault-uploads/leases");
+        std::fs::create_dir_all(&leases).unwrap();
+        let lease = leases.join("one.json");
+        assert!(std::process::Command::new("mkfifo").arg(&lease).status().unwrap().success());
+        let at = silent.clone();
+        let opens = std::thread::spawn(move || private_store("silent", &at));
+        // Opened once the store reads it, which then waits for what it says.
+        let lease = std::fs::File::options().write(true).open(&lease).unwrap();
+        let (tells, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            leave("other", None);
+            leave("silent", None);
+            tells.send(held_for(&other, &Digest::of(b"never sent"))).unwrap();
+        });
+        assert_eq!(told.recv_timeout(std::time::Duration::from_secs(20)).unwrap(), None);
+        assert!(!opens.is_finished());
+        drop(lease);
+        let (store, mut left) = opens.join().unwrap().unwrap();
+        drop(store);
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(left.wait_for(|left| *left)).unwrap();
+        StoreWriter::open_exclusive(silent.join(".vault-uploads")).unwrap();
     }
 
     #[tokio::test]

@@ -142,13 +142,13 @@ impl InstalledWasm {
         let card_bytes = serde_json::to_vec(&card_doc)
             .map_err(|e| Error::internal("wasm_card_encode", e.to_string()))?;
         // A project's own package is held with that project's files, and so is what it says of itself.
-        let project = crate::private_io::current().filter(|_| self.package.starts_with("local/")).map(|project| project.storage.view_root);
+        let project = crate::private_io::current().filter(|_| self.package.starts_with("local/")).map(|project| project.storage);
         let card_digest = match &project {
-            Some(project) => crate::runs::files::hold_for(project, &card_bytes)?,
+            Some(project) => crate::runs::files::hold_for(&project.project_id, &project.view_root, &card_bytes)?,
             None => crate::runs::files::hold(&card_bytes)?,
         };
         let card_path = match &project {
-            Some(project) => crate::runs::files::held_for(project, &card_digest),
+            Some(project) => crate::runs::files::held_for(&project.view_root, &card_digest),
             None => crate::runs::files::held(&card_digest),
         }
         .ok_or_else(|| Error::internal("wasm_card_unheld", "held wasm install card disappeared".to_owned()))?;

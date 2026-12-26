@@ -1449,7 +1449,7 @@ components:
         outputs: {type: array, items: {$ref: '#/components/schemas/Product'}}
         priority:
           type: string
-          enum: [speculative, background, interactive]
+          enum: [batch, normal, interactive]
           description: 'The priority it was scheduled at, whatever it asked for. Absent from a machine that predates it.'
         reason: {oneOf: [{$ref: '#/components/schemas/Reason'}, {type: 'null'}]}
         result:

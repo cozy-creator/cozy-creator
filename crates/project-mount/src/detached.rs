@@ -1393,10 +1393,11 @@ pub(crate) fn supervise_detached(arguments: &[std::ffi::OsString]) -> Result<()>
         .stdin
         .take()
         .ok_or(Error::Invalid("securefs stdin is unavailable"))?;
-    provider_input
-        .write_all(&secret)
-        .map_err(io_error("unlock securefs"))?;
+    let sent = provider_input.write_all(&secret);
     drop(provider_input);
+    if let Err(error) = sent.map_err(io_error("unlock securefs")) {
+        return Err(provider.untaken("mount", &mut child.child, error));
+    }
     drop(secret);
 
     let words = child.child.stderr.take().map(Words::listen);

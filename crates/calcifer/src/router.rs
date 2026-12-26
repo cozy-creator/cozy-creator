@@ -7,7 +7,7 @@
 //! 2. **Compact expert catalog digest** (`build_catalog_digest`): packs candidate tools into
 //!    one-line summaries and selects the Top-K (`K <= 12`) compatible checkpoints and LoRAs by
 //!    lightweight keyword/tag/style overlap so the routing prompt stays compact (< ~2,000 tokens).
-//! 3. **Structured Qwen4-35B JSON call + deterministic validation** (`route_with_backend` /
+//! 3. **Structured Qwen4-35B JSON call + deterministic validation** (`route_with_api_options` /
 //!    `validate_and_finalize_plan`): reuses `crate::vlm::VlmBackend` (temperature `0.2`,
 //!    `max_tokens: 4096`, vision thumbnails), strips `<think>` / code fences, validates tool,
 //!    checkpoint family, LoRA family/strength/triggers, whitelisted parameters, user-set framing
@@ -1472,81 +1472,6 @@ fn sanitize_digest_token(raw: &str) -> String {
     raw.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-/// Runs the full 3-stage Auto routing pipeline against a resolved [`VlmBackend`] and prebuilt
-/// [`ToolCatalog`] + installed [`Tool`] list.
-pub(crate) async fn route_with_backend(
-    backend: &VlmBackend,
-    catalog: &ToolCatalog,
-    full_tools: &[Tool],
-    input: RouteInput,
-    cancel: Option<watch::Receiver<bool>>,
-) -> Result<AutoRoutePlan, Error> {
-    if input.original_prompt.trim().is_empty() {
-        return Err(Error::new(
-            Kind::Validation,
-            "auto_prompt_empty",
-            "Write a prompt before routing with cozy/auto.",
-        ));
-    }
-
-    // Stage 1: Deterministic hard filter.
-    let candidates = filter_candidate_tools(
-        catalog,
-        &input.node_kind,
-        &input.original_prompt,
-        &input.mentions,
-    );
-    if candidates.is_empty() {
-        return Err(Error::new(
-            Kind::Unavailable,
-            "auto_no_candidate_tools",
-            format!(
-                "No installed tools are available for Auto routing on a {} box.",
-                input.node_kind
-            ),
-        ));
-    }
-
-    // Stage 2: Compact expert catalog digest (< ~2,000 tokens).
-    let digest = build_catalog_digest(
-        &candidates,
-        &catalog.checkpoints,
-        &catalog.loras,
-        full_tools,
-        &input.original_prompt,
-        &input.mentions,
-    );
-
-    // Stage 3: Qwen4-35B structured JSON call + deterministic validation.
-    let (system, user) = build_router_messages(&input, &digest);
-    let chat_req = ChatRequest {
-        system,
-        user,
-        plain: false,
-        images: input.images.clone(),
-        max_edge: None,
-        max_tokens: ROUTER_MAX_TOKENS,
-        temperature: ROUTER_TEMPERATURE,
-        top_p: None,
-        top_k: None,
-        presence_penalty: None,
-        thinking: false,
-        stop: Vec::new(),
-        priority: ::api::machine::RequestPriority::Interactive,
-        allow_rent: true,
-        cancel,
-    };
-    let raw_output = vlm::complete_chat(backend, chat_req).await?;
-    validate_and_finalize_plan(
-        &raw_output,
-        router_model_name(backend),
-        &input,
-        &candidates,
-        catalog,
-        full_tools,
-    )
-}
-
 /// High-level entry point used by `project/mod.rs::send()`:
 /// refreshes the TensorHub expert catalog cache (bounded TTL with offline fallback), fetches
 /// benchmark routing scores + keyword-matched LoRAs, builds the installed [`ToolCatalog`], and
@@ -1571,6 +1496,7 @@ pub(crate) async fn route_with_api(
         None,
         input,
         refresh_catalog,
+        ::api::machine::Priority::Normal,
         cancel,
     )
     .await
@@ -1693,6 +1619,7 @@ pub(crate) async fn route_with_api_options(
     max_vram_gb: Option<u32>,
     input: RouteInput,
     refresh_catalog: bool,
+    priority: ::api::machine::Priority,
     cancel: Option<watch::Receiver<bool>>,
 ) -> Result<(AutoRoutePlan, vlm::ChatExecution), Error> {
     let prepared = prepare_route_with_api(
@@ -1719,7 +1646,7 @@ pub(crate) async fn route_with_api_options(
         presence_penalty: None,
         thinking: false,
         stop: Vec::new(),
-        priority: ::api::machine::RequestPriority::Interactive,
+        priority,
         allow_rent: true,
         cancel,
     };

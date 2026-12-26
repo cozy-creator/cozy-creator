@@ -302,6 +302,7 @@ pub fn schema(tools: &[Tool]) -> Value {
         "properties": {
             "number": {"type": "integer", "readOnly": true},
             "state": {"enum": STATES, "readOnly": true},
+            "why": {"type": "string", "readOnly": true, "description": "Why a queued take waits, when none of its machines can run it"},
             "file": {"type": "string"},
             "id": {"type": "string", "readOnly": true, "description": "Stable project take identity when recorded"},
             "origin": {"enum": ["generated", "imported", "composed", "unknown"], "readOnly": true},

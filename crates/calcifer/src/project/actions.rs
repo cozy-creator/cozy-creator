@@ -87,7 +87,7 @@ pub(super) async fn read(
 
 /// Adopt one matching group in full. Never replace a requested pickup
 /// with an unrelated running job or drop a requested copy.
-pub(super) fn bind(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
+pub(super) fn bind(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &folder::WalkFile, stuck: &dyn Fn(&str) -> bool, lines: &mut Vec<Said>) -> Result<Vec<String>, Error> {
     let named = |asset: &str| ask.takes.iter().any(|take| name_key(&take.asset) == name_key(asset));
     let shown = board.jobs.iter().filter(|job| open(job)).map(|job| (job.asset.as_str(), job.id.as_str()));
     let owed = going(board, walk).map(|(take, _)| (take.asset.as_str(), take.key.as_str()));
@@ -100,7 +100,7 @@ pub(super) fn bind(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
         let going: Vec<&Take> = live(held, walk).collect();
         let whole = going.len() == ask.takes.len() && current.len() == ask.takes.len() && going.iter().all(|take| current.contains(take.key.as_str()));
         let mut found = whole.then(|| answers(ask, doc, lock, going))?;
-        ask.takes.iter().map(|take| found.remove(&take.key).filter(|held| held.target == take.target)).collect::<Option<Vec<_>>>()
+        ask.takes.iter().map(|take| found.remove(&take.key).filter(|held| held.target == take.target || takes_over(held, &take.target, stuck))).collect::<Option<Vec<_>>>()
     });
     let Some(group) = group else {
         return Err(Error::new(
@@ -187,9 +187,10 @@ fn joined(take: &Take) -> Said {
 }
 
 /// Takes out of `ask` each take that one of `walk` already answers (`Runs::join`): of the same box, asked the same way, and rendering where
-/// `ask` may go. The ids of those.
-pub(super) fn join(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &folder::WalkFile, lines: &mut Vec<Said>) -> Vec<String> {
-    let going: Vec<&Take> = going(board, walk).filter(|(held, job)| goes(*job, &held.target, &ask.target)).map(|(held, _)| held).collect();
+/// `ask` may go, or `stuck` where it was asked to. The ids of those.
+pub(super) fn join(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &folder::WalkFile, stuck: &dyn Fn(&str) -> bool, lines: &mut Vec<Said>) -> Vec<String> {
+    let free = |held: &Take, job| goes(job, &held.target, &ask.target) || takes_over(held, &ask.target, stuck);
+    let going: Vec<&Take> = going(board, walk).filter(|(held, job)| free(held, *job)).map(|(held, _)| held).collect();
     let (found, mut ids) = (answers(ask, doc, lock, going), vec![]);
     ask.takes.retain(|take| {
         let Some(held) = found.get(&take.key) else { return true };
@@ -198,6 +199,38 @@ pub(super) fn join(ask: &mut Ask, doc: &Doc, lock: &Lock, board: &Board, walk: &
         false
     });
     ids
+}
+
+/// The joined `takes` not sent yet, and what their render brings up, go where `asked` says from now on (cl-1676). An `asked` that names no
+/// machine leaves them where they were asked to go, and one bound for a new rental stays with it. The renders that go elsewhere, each with
+/// its takes that stay.
+pub(super) fn moves(owed: &mut folder::Owed, takes: &[String], asked: &Target) -> BTreeMap<String, BTreeSet<String>> {
+    let mut moved = BTreeMap::new();
+    for held in owed.asks.iter_mut().filter(|_| names(asked)) {
+        let (go, stay): (Vec<&mut Take>, Vec<&mut Take>) =
+            held.takes.iter_mut().partition(|take| takes.contains(&take.key) && take.target != *asked && !rents(&take.target));
+        if go.is_empty() {
+            continue;
+        }
+        moved.insert(held.id.clone(), stay.into_iter().map(|take| take.key.clone()).collect());
+        go.into_iter().for_each(|take| take.target.clone_from(asked));
+        held.target.clone_from(asked);
+    }
+    moved
+}
+
+fn rents(target: &Target) -> bool {
+    target.on.iter().any(|on| matches!(on, On::New(_)))
+}
+
+/// Whether `asked` says itself where it may go, on machines there are already.
+fn names(asked: &Target) -> bool {
+    !asked.any && !rents(asked)
+}
+
+/// Whether `held`, none of whose machines can run it, goes where `asked` names instead.
+fn takes_over(held: &Take, asked: &Target, stuck: &dyn Fn(&str) -> bool) -> bool {
+    names(asked) && !rents(&held.target) && held.target.hub == asked.hub && stuck(&held.key)
 }
 
 /// Whether `job`, asked to go to `held`, is where `asked` may go too: on a machine it names, or bound for only those.
@@ -281,11 +314,11 @@ mod tests {
             let walk = owed(current.clone(), sent);
             for mut other in [shots(1), shots(3), changed.clone(), span.clone(), look.clone()] {
                 let count = other.takes.len();
-                assert_eq!(bind(&mut other, &boxes(), &Lock::default(), &board, &walk, &mut vec![]).unwrap_err().code, "render_action_busy");
+                assert_eq!(bind(&mut other, &boxes(), &Lock::default(), &board, &walk, &|_| false, &mut vec![]).unwrap_err().code, "render_action_busy");
                 assert_eq!(other.takes.len(), count);
             }
             let mut same = shots(2);
-            assert_eq!(bind(&mut same, &boxes(), &Lock::default(), &board, &walk, &mut vec![]).unwrap(), ["key0", "key1"]);
+            assert_eq!(bind(&mut same, &boxes(), &Lock::default(), &board, &walk, &|_| false, &mut vec![]).unwrap(), ["key0", "key1"]);
             assert!(same.takes.is_empty());
         }
 
@@ -297,8 +330,8 @@ mod tests {
             let mut retry = shots(1);
             retry.takes[0].seed = Some(seed);
             let walk = owed(retry, true);
-            assert_eq!(bind(&mut shots(1), &boxes(), &lock, &board, &walk, &mut vec![]).is_ok(), joins);
-            assert_eq!(join(&mut shots(1), &boxes(), &lock, &board, &walk, &mut vec![]).len() == 1, joins);
+            assert_eq!(bind(&mut shots(1), &boxes(), &lock, &board, &walk, &|_| false, &mut vec![]).is_ok(), joins);
+            assert_eq!(join(&mut shots(1), &boxes(), &lock, &board, &walk, &|_| false, &mut vec![]).len() == 1, joins);
         }
     }
 
@@ -320,7 +353,7 @@ mod tests {
             let (active, mut ask) = (to(held, 1), to(&target, 1));
             ask.takes[0].key = "new".into();
             change(&mut ask);
-            let ids = join(&mut ask, &boxes(), &Lock::default(), &going(machine), &owed(active, machine.is_some()), &mut vec![]);
+            let ids = join(&mut ask, &boxes(), &Lock::default(), &going(machine), &owed(active, machine.is_some()), &|_| false, &mut vec![]);
             (ids, ask.takes.len())
         };
         let (joined, alone) = ((vec!["key0".to_owned()], 0), (vec![], 1));
@@ -346,10 +379,29 @@ mod tests {
         assert_eq!(asks(&on(&["aresh"]), Some("aresh"), Target { on: vec![On::Any], ..Target::default() }, same), joined);
         assert_eq!(asks(&any, Some("aresh"), any.clone(), &|ask| ask.takes[0].rewriter = Some("no-such".into())), alone);
 
+        // Joined and not sent, it goes where the new one says, and so does what its render brings up; the other take of that render doesn't.
+        let rents = Target { on: vec![On::New("rtx-4090".into())], ..Target::default() };
+        for (held, asked, goes) in [(on(&["aresh"]), on(&["aresh", "valen"]), true), (on(&["aresh"]), any.clone(), false), (rents, Target { on: vec![On::Any], ..Target::default() }, false)] {
+            let mut walk = owed(to(&held, 2), false).walk;
+            let moved = moves(&mut walk, &["key0".into()], &asked);
+            assert_eq!(moved, if goes { BTreeMap::from([("ask".into(), BTreeSet::from(["key1".into()]))]) } else { BTreeMap::new() });
+            let now = if goes { &asked } else { &held };
+            assert_eq!(["key0", "brought up", "key1"].map(|key| walk.asks[0].goes(key)), [now, now, &held]);
+        }
+
+        // None of its machines can run it: an ask that names others takes it over, one for a new rental doesn't, nor is one bound for a new
+        // rental taken over while it waits for another that's stuck.
+        let (new, valen, aresh) = (Target { on: vec![On::New("rtx-4090".into())], ..Target::default() }, on(&["valen"]), on(&["aresh"]));
+        for (held, asked, stuck, takes) in [(&aresh, &valen, true, true), (&aresh, &valen, false, false), (&aresh, &new, true, false), (&new, &valen, true, false)] {
+            let walk = owed(to(held, 1), false);
+            assert_eq!(join(&mut to(asked, 1), &boxes(), &Lock::default(), &going(None), &walk, &|_| stuck, &mut vec![]).len() == 1, takes);
+            assert_eq!(bind(&mut to(asked, 1), &boxes(), &Lock::default(), &going(None), &walk, &|_| stuck, &mut vec![]).is_ok(), takes);
+        }
+
         // Two asked and one going: that one, and one more.
         let mut two = to(&any, 2);
         (two.takes[0].key, two.takes[1].key) = ("new-0".into(), "new-1".into());
-        assert_eq!(join(&mut two, &boxes(), &Lock::default(), &going(None), &owed(to(&any, 1), false), &mut vec![]), ["key0"]);
+        assert_eq!(join(&mut two, &boxes(), &Lock::default(), &going(None), &owed(to(&any, 1), false), &|_| false, &mut vec![]), ["key0"]);
         assert_eq!(two.takes.len(), 1);
     }
 

@@ -968,6 +968,7 @@ pub(crate) struct NodeScheduler {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    pauses: Arc<RwLock<BTreeSet<(JobId, JobId)>>>,
     short_of_ram: Arc<RwLock<BTreeSet<JobId>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
@@ -1008,6 +1009,7 @@ impl NodeScheduler {
         let occupancy = Arc::new(RwLock::new(Vec::new()));
         let worker_liveness = Arc::new(RwLock::new(Vec::new()));
         let short_of_memory = Arc::new(RwLock::new(BTreeMap::new()));
+        let pauses = Arc::new(RwLock::new(BTreeSet::new()));
         let short_of_ram = Arc::new(RwLock::new(BTreeSet::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
@@ -1041,6 +1043,7 @@ impl NodeScheduler {
             occupancy: Arc::clone(&occupancy),
             worker_liveness: Arc::clone(&worker_liveness),
             short_of_memory: Arc::clone(&short_of_memory),
+            pauses: Arc::clone(&pauses),
             short_of_ram: Arc::clone(&short_of_ram),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
@@ -1072,6 +1075,7 @@ impl NodeScheduler {
             occupancy,
             worker_liveness,
             short_of_memory,
+            pauses,
             short_of_ram,
             host_budget,
             shared_pool,
@@ -1218,6 +1222,10 @@ impl NodeScheduler {
         self.short_of_memory.read().unwrap_or_else(|e| e.into_inner()).get(&job).cloned()
     }
 
+    /// Whether `waiting` gets a GPU of `running` before that ends (`Core::pauses`).
+    pub(crate) fn pauses(&self, waiting: JobId, running: JobId) -> bool {
+        self.pauses.read().unwrap_or_else(|e| e.into_inner()).contains(&(waiting, running))
+    }
     /// Whether this job waits only for the computer's RAM: a GPU would have it.
     pub(crate) fn waits_for_ram(&self, job: JobId) -> bool {
         self.short_of_ram.read().unwrap_or_else(|e| e.into_inner()).contains(&job)
@@ -1503,6 +1511,7 @@ struct Reactor {
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     short_of_memory: Arc<RwLock<BTreeMap<JobId, (PhysicalGpuId, u64, u64)>>>,
+    pauses: Arc<RwLock<BTreeSet<(JobId, JobId)>>>,
     short_of_ram: Arc<RwLock<BTreeSet<JobId>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
@@ -2223,6 +2232,7 @@ impl Reactor {
 
     fn publish_snapshots(&self) {
         *self.short_of_memory.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_memory();
+        *self.pauses.write().unwrap_or_else(|e| e.into_inner()) = self.core.pauses();
         *self.short_of_ram.write().unwrap_or_else(|e| e.into_inner()) = self.core.short_of_ram(self.now_tick());
         let mut ov = self.core.gpu_status_overlays();
         for (gpu, overlay) in &mut ov {
@@ -4201,7 +4211,7 @@ fn handle_worker_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::types::JobPriority;
+    use crate::scheduler::types::Priority;
     use executor_api::{Outcome, ResidencyTier, ResidentModel, ResultRef};
     use std::sync::atomic::AtomicU64;
     use std::sync::Condvar;
@@ -4884,7 +4894,7 @@ mod tests {
         let (tx1, rx1) = mpsc::channel();
         let spec1 = JobSpec {
             id: JobId(1),
-            priority: JobPriority::Normal,
+            priority: Priority::Normal,
             model_key: "minimax-h3".into(),
             allowed_widths: vec![2],
             is_gang_capable: true,
@@ -4935,7 +4945,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(2),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "minimax-h3".into(),
                 allowed_widths: vec![2],
                 is_gang_capable: true,
@@ -4997,7 +5007,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(3),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "minimax-h3".into(),
                 allowed_widths: vec![2],
                 is_gang_capable: true,
@@ -5015,7 +5025,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(4),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "minimax-h3".into(),
                 allowed_widths: vec![2],
                 is_gang_capable: true,
@@ -5118,7 +5128,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: jid,
-                priority: JobPriority::Interactive,
+                priority: Priority::Interactive,
                 model_key: "qwen4".into(),
                 allowed_widths: vec![1],
                 preferred_gpus: vec![gpu_id(1)],
@@ -5156,11 +5166,11 @@ mod tests {
     #[test]
     fn unified_yield_pause_resume_on_same_permanent_worker_and_2gpu_gang_shrink_e2e() {
         // Owner decision (2026-12-23, cr-497): unified step-boundary yield exits Invoke cleanly,
-        // freeing the permanent worker for High-priority work on the SAME worker (zero standalone
+        // freeing the permanent worker for Interactive work on the SAME worker (zero standalone
         // borrower needed), and supports shrinking/pausing multi-GPU gangs seamlessly.
         let spool_dir = tempfile::tempdir().expect("spool tempdir");
 
-        // Part A: 1-GPU Regular pauses ([0] -> []) for High on the SAME permanent worker -> resumes ([] -> [0]).
+        // Part A: 1-GPU Normal pauses ([0] -> []) for Interactive on the SAME permanent worker -> resumes ([] -> [0]).
         let spawner = MockSpawner::new();
         spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { yield_at_step: Some((3, 20)), ..Default::default() });
         let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
@@ -5176,7 +5186,7 @@ mod tests {
         bg_payload.invoke_template.spool = spool_dir.path().to_path_buf();
         let bg = sched.submit_job(
             JobSpec {
-                id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                id: JobId(1), priority: Priority::Normal, model_key: "minimax-h3".into(),
                 allowed_widths: vec![1], is_gang_capable: false, total_steps: Some(20),
                 per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 32 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB,
                 ..JobSpec::default()
@@ -5186,10 +5196,10 @@ mod tests {
         );
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
-        // High-priority GangInvoke executes directly on GPU 0's permanent worker after Regular yields!
+        // Interactive GangInvoke executes directly on GPU 0's permanent worker after Normal yields!
         let (tx_int, rx_int) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: Priority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), ..Default::default() },
             JobAction::GangInvoke { payload: make_gang_payload("run-int-1", "qwen4"), reply: tx_int },
         );
@@ -5218,7 +5228,7 @@ mod tests {
         assert!(ts[0] <= ts[1] && ts[1] <= ts[2]);
         sched.stop();
 
-        // Part B: 2-GPU Regular gang ([0, 1]) yields for 1-GPU High -> shrinks to 1 GPU ([0]) with checkpoint while High runs on GPU 1!
+        // Part B: 2-GPU Normal gang ([0, 1]) yields for 1-GPU Interactive -> shrinks to 1 GPU ([0]) with checkpoint while Interactive runs on GPU 1!
         let sp2 = MockSpawner::new();
         for i in 0..2 { sp2.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { yield_at_step: Some((4, 20)), ..Default::default() }); }
         let g2 = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
@@ -5229,7 +5239,7 @@ mod tests {
         g2_payload.invoke_template.spool = spool_dir.path().to_path_buf();
         sched2.submit_job(
             JobSpec {
-                id: JobId(10), priority: JobPriority::Normal, model_key: "minimax-h3".into(),
+                id: JobId(10), priority: Priority::Normal, model_key: "minimax-h3".into(),
                 allowed_widths: vec![1, 2], is_gang_capable: true, total_steps: Some(20),
                 per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 8 * GIB, per_rank_host_ram_credit_bytes: 32 * GIB,
                 ..JobSpec::default()
@@ -5243,15 +5253,15 @@ mod tests {
                 && ov.get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())
         }));
 
-        // Hold High on GPU 1 via ExclusiveLease so Regular shrinks to 1 GPU on GPU 0 and completes concurrently!
+        // Hold Interactive on GPU 1 via ExclusiveLease so Normal shrinks to 1 GPU on GPU 0 and completes concurrently!
         let (tx_i2, rx_i2) = mpsc::channel();
         sched2.submit_job(
-            JobSpec { id: JobId(20), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(20), priority: Priority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx_i2 },
         );
         let l2 = rx_i2.recv_timeout(Duration::from_secs(5)).expect("high lease").expect("lease ok");
-        assert_eq!(l2.gpu, gpu_id(1), "High should reclaim non-rank-0 GPU 1 while Regular keeps rank 0");
+        assert_eq!(l2.gpu, gpu_id(1), "Interactive should reclaim non-rank-0 GPU 1 while Normal keeps rank 0");
         let bg2_frame = rx_g2.recv_timeout(Duration::from_secs(5)).expect("shrunk gang finished").expect("bg2 ok");
         assert_eq!(bg2_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-bg-2gpu"));
         // Yield was sent ONLY to rank 0 (GPU 0) with fenced `attempt_id`, and it went on from its state with width 1 on GPU 0.
@@ -5275,7 +5285,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
         let (tx, ended) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::GangInvoke { payload: make_gang_payload("bg-paused-late", "minimax-h3"), reply: tx },
         );
@@ -5306,10 +5316,10 @@ mod tests {
         let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
         let job = |id, priority| JobSpec { id: JobId(id), priority, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() };
         let (tx, ended) = mpsc::channel();
-        sched.submit_job(job(1, JobPriority::Normal), JobMeta::default(), JobAction::GangInvoke { payload: make_gang_payload("bg-goes-on", "minimax-h3"), reply: tx });
+        sched.submit_job(job(1, Priority::Normal), JobMeta::default(), JobAction::GangInvoke { payload: make_gang_payload("bg-goes-on", "minimax-h3"), reply: tx });
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
         let (tx, urgent) = mpsc::channel();
-        sched.submit_job(job(2, JobPriority::Interactive), JobMeta::default(), JobAction::ExclusiveLease { reply: tx });
+        sched.submit_job(job(2, Priority::Interactive), JobMeta::default(), JobAction::ExclusiveLease { reply: tx });
         let urgent = urgent.recv_timeout(Duration::from_secs(5)).expect("urgent lease").expect("lease ok");
         let states = || std::fs::read_dir("/proc/self/fd").unwrap().flatten().filter(|fd| {
             std::fs::read_link(fd.path()).is_ok_and(|to| to.to_string_lossy().contains("state-of-bg-goes-on"))
@@ -5347,16 +5357,16 @@ mod tests {
         let mut bg_payload = make_gang_payload("bg-cancel-paused", "minimax-h3");
         bg_payload.invoke_template.spool = dir.path().join("spool");
         sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], total_steps: Some(20), per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::GangInvoke { payload: bg_payload, reply: tx_bg },
         );
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
-        // Hold GPU 0 with a High ExclusiveLease so Regular stays Paused while we cancel it!
+        // Hold GPU 0 with a Interactive ExclusiveLease so Normal stays Paused while we cancel it!
         let (tx_hi, rx_hi) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: Priority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx_hi },
         );
@@ -5371,7 +5381,7 @@ mod tests {
             assert!(!held.windows(11).any(|part| part == b"mock-step-2"), "{:?} holds a paused job's state", file.path());
         }
 
-        // Cancel Regular while Paused -> wakes caller immediately AND frees its state.
+        // Cancel Normal while Paused -> wakes caller immediately AND frees its state.
         sched.cancel_job(JobId(1), "user canceled while paused");
         let err = rx_bg.recv_timeout(Duration::from_secs(3)).expect("canceled paused job reply").expect_err("must error on cancel");
         assert!(err.to_string().contains("user canceled while paused"), "got: {err}");
@@ -5395,7 +5405,7 @@ mod tests {
         let run_gang = |id: u64, req: &str, pref: Vec<PhysicalGpuId>| {
             let (tx, rx) = mpsc::channel();
             sched.submit_job(
-                JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![2], is_gang_capable: true, preferred_gpus: pref, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+                JobSpec { id: JobId(id), priority: Priority::Normal, model_key: "h3".into(), allowed_widths: vec![2], is_gang_capable: true, preferred_gpus: pref, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
                 JobMeta::default(),
                 JobAction::GangInvoke { payload: make_gang_payload(req, "h3"), reply: tx },
             );
@@ -5443,7 +5453,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.telemetry_reported && o.host_ram_used_bytes == 8 * GIB)));
         let (tx, rx) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "gpu-qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 0, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "gpu-qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 0, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::GangInvoke { payload: make_gang_payload("b4b-1", "gpu-qwen4"), reply: tx },
         );
@@ -5465,13 +5475,13 @@ mod tests {
 
         // (a) One-shot WAL failure on JobFinished(1) while Job 2 is queued -> exactly one release, zero duplicate dispatch, replay equality!
         let (tx1, rx1) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx1 });
+        sched.submit_job(JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx1 });
         let lease1 = rx1.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         let dispatches_j2 = Arc::new(AtomicU64::new(0));
         let d2_clone = Arc::clone(&dispatches_j2);
         let (tx2, rx2) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::OnDispatch(Box::new(move |res| { if res.is_ok() { d2_clone.fetch_add(1, Ordering::AcqRel); } let _ = tx2.send(res); })),
         );
@@ -5489,7 +5499,7 @@ mod tests {
 
         // (b) Persistent WAL failure halts new SubmitJob admissions cleanly until cleared!
         let (tx3, rx3) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(3), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx3 });
+        sched.submit_job(JobSpec { id: JobId(3), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx3 });
         let lease3 = rx3.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         let hold_fail = Arc::new(AtomicBool::new(true));
         let hf_clone = Arc::clone(&hold_fail);
@@ -5497,7 +5507,7 @@ mod tests {
         lease3.finish(true, "");
         std::thread::sleep(Duration::from_millis(40));
         let (tx4, rx4) = mpsc::channel();
-        sched.submit_job(JobSpec { id: JobId(4), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx4 });
+        sched.submit_job(JobSpec { id: JobId(4), priority: Priority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx4 });
         assert!(rx4.recv_timeout(Duration::from_secs(2)).expect("j4 reply").is_err(), "new admissions must halt while WAL recovery is pending");
         hold_fail.store(false, Ordering::Release);
         assert!(sched.replay(None).expect("replay after halt recovery").hash_matches);
@@ -5524,7 +5534,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
         let (tx, rx) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(41), priority: JobPriority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(41), priority: Priority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::ExclusiveLease { reply: tx },
         );
@@ -5561,7 +5571,7 @@ mod tests {
         payload: Box<GangInvokePayload>, via_grant: bool,
     ) -> io::Result<Frame> {
         let spec = JobSpec {
-            id: JobId(id), priority: JobPriority::Normal, model_key: payload.construction.clone(),
+            id: JobId(id), priority: Priority::Normal, model_key: payload.construction.clone(),
             allowed_widths: vec![width], is_gang_capable: width > 1, preferred_gpus: pref,
             per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default()
         };
@@ -5969,7 +5979,7 @@ mod tests {
             enter_rx.recv_timeout(Duration::from_secs(2)).expect("inc 1 spawning");
             let (tx, rx) = mpsc::channel();
             sbo.submit_job(
-                JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+                JobSpec { id: JobId(1), priority: Priority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
                 JobMeta::default(),
                 JobAction::GangInvoke { payload: make_gang_payload("bo-req", "h3"), reply: tx },
             );
@@ -6002,7 +6012,7 @@ mod tests {
         assert!(occ[0].out_of_service && occ[0].spawn_fault_reason.is_none(), "concurrent hardware Xid must remain out_of_service after respawn: {:?}", occ[0]);
         let (tx_x, rx_x) = mpsc::channel();
         sx.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: Priority::Normal, model_key: "h3".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
             JobMeta::default(),
             JobAction::GangInvoke { payload: make_gang_payload("after-xid", "h3"), reply: tx_x },
         );
@@ -6135,7 +6145,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(900),
-                priority: JobPriority::Interactive,
+                priority: Priority::Interactive,
                 model_key: "qwen-32b-q8".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 4 * GIB,
@@ -6617,7 +6627,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(1),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "flux3-klein".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 10 * GIB,
@@ -6701,7 +6711,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             sched.submit_job(JobSpec {
                 id: JobId(id),
-                priority: if child { JobPriority::Child } else { JobPriority::Normal },
+                priority: Priority::Normal,
                 allowed_widths: vec![if child { 2 } else { 1 }],
                 is_gang_capable: child,
                 per_rank_vram_bytes: 4 * GIB,
@@ -6761,7 +6771,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(100),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "parent-model".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 6 * GIB,
@@ -6794,7 +6804,7 @@ mod tests {
             sched.submit_job(
                 JobSpec {
                     id: cid,
-                    priority: JobPriority::Child,
+                    priority: Priority::Normal,
                     model_key: "child-model".into(),
                     allowed_widths: vec![1],
                     per_rank_vram_bytes: 6 * GIB,
@@ -6857,7 +6867,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(103),
-                priority: JobPriority::Child,
+                priority: Priority::Normal,
                 model_key: "child-cancel".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 4 * GIB,
@@ -6936,7 +6946,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(200),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "parent-model".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 6 * GIB,
@@ -6980,7 +6990,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(201),
-                priority: JobPriority::Normal,
+                priority: Priority::Normal,
                 model_key: "oversized-grandchild".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 10 * GIB,
@@ -7019,7 +7029,7 @@ mod tests {
         sched.submit_job(
             JobSpec {
                 id: JobId(202),
-                priority: JobPriority::Background,
+                priority: Priority::Batch,
                 model_key: "small-grandchild".into(),
                 allowed_widths: vec![1],
                 per_rank_vram_bytes: 4 * GIB,

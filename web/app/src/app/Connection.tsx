@@ -283,8 +283,12 @@ export class Bridge {
         head ? this.client.projectHead(id) : undefined,
       ])
       if (this.privateBlocked.has(id) || (this.privacyEpoch.get(id) ?? 0) !== epoch) return
-      // A box the stream said more of since is as it said: this read is older.
-      const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.assets ?? []), ...(event.gone ?? [])]))
+      // What the stream brought meanwhile goes in first, not with the next frame: the state would count as new as this read with a box in it
+      // from before both, and what a person typed and saved since would go from their field for that frame (cl-1702).
+      this.clearInlineFlush()
+      this.flushInline()
+      // A box the stream brought since is as it said: this read is older. One it only named is read again after this.
+      const newer = new Set(heard.since(read?.covered).flatMap(({ event }) => [...(event.rows ?? []).map(({ name }) => name), ...(event.gone ?? [])]))
       const asked = (read?.found ?? []).filter(({ name }) => !newer.has(name))
       const at = read?.heads ?? []
       const heads: Record<string, string[]> = Object.fromEntries(at.length ? asked.map((asset) => [asset.name, at]) : [])

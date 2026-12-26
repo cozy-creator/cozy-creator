@@ -1243,15 +1243,6 @@ impl Engine {
         overlay_observation(scope.as_deref(), &mut record, &owned, &progress);
         Ok(record)
     }
-    /// The priority `record` is scheduled at: its root's, and below every run's for a guess.
-    pub(crate) fn priority(&self, record: &Execution) -> api::machine::RequestPriority {
-        let root = Some(&record.invocation.root).filter(|root| !root.is_empty()).and_then(|root| self.get(root).ok());
-        let root = &root.as_ref().unwrap_or(record).invocation;
-        if record.invocation.background || root.background {
-            return api::machine::RequestPriority::Speculative;
-        }
-        root.priority
-    }
     pub(crate) fn workspace_id(&self) -> String {
         self.read_journal(|j| Ok(j.workspace_id().to_owned()))
             .unwrap_or_default()
@@ -3217,6 +3208,7 @@ impl Engine {
                 self.run_table.evict_flushed_top_level(&key);
                 self.ended(&record);
             }
+            self.let_go(&record);
         }
         flushed.map(|()| record)
     }
