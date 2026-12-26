@@ -120,7 +120,7 @@ def leaks(root, *needles):
             except Exception: continue
             seen += 1
             found = next((w for w in want if w in data), None)
-            if found: hit.append(os.path.join(d, f)); say("    a needle:", found, "in", os.path.join(d, f)) if len(hit) < 9 else None
+            if found: hit.append(os.path.join(d, f)); say(f"    needle {want.index(found)}, {len(found)} bytes, in", os.path.join(d, f)) if len(hit) < 9 else None # Never itself: the runner writes its log to its disk, which fit_trace searches.
     return hit, seen
 
 def differ(a, b, at=""):
