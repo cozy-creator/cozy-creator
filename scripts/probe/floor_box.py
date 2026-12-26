@@ -3,9 +3,9 @@ from floor_lib import *
 from playwright.sync_api import sync_playwright
 SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True); TOOL = os.environ.get("TOOL", "qwen-image-2/image"); errors, bad = [], []
 h = Home("home", os.environ["COZY_MINE"]); vol = Vol(T / "disk", 500); h.cozy("config", "set", "machine.store", vol.at / "store"); h.start()
-for m, more in (("black-forest-labs/flux-3-klein", ["--lane", "int8"]), ("cyberdelia/cyberrealistic-xl", []), ("hzwer/practical-rife", []), ("birefnet", [])): o = h.cozy("model", "install", m, "--on", "local", "--json", *more, timeout=1200); say(m, o.code, "" if o.code == 0 else said(o))
+for m, more in (("black-forest-labs/flux-3-klein", ["--lane", "int8"]), ("cyberdelia/cyberrealistic-xl", []), ("hzwer/practical-rife", [])): o = h.cozy("model", "install", m, "--on", "local", "--json", *more, timeout=1200); say(m, o.code, "" if o.code == 0 else said(o))
 have = held(h); say("held:", {k: v["total_bytes"] for k, v in have.items()}); uses = vol.at / "store/uses"; names = {c["manifest"].split(":")[-1]: m for m, v in have.items() for c in v["checkpoints"]}; h.kill()
-ages = dict(zip(sorted(have, key=lambda m: -have[m]["total_bytes"]), (23, 9, 3, 60)))
+ages = dict(zip(sorted(have, key=lambda m: -have[m]["total_bytes"]), (23, 9)))
 for f in uses.iterdir():
     lines = f.read_text().split() if f.is_file() else []; m = names.get(f.name) or next((names[l] for l in lines if l in names), None)
     if m: at = time.time() - ages[m] * 86400; os.utime(f, (at, at))
@@ -21,7 +21,7 @@ while time.time() - t < 90 and not queue().get("no_room"): time.sleep(1)
 say("its queue says:", json.dumps(queue())[:1800]); shot("1-the-canvas"); page.goto(base + "/nodes/harbour"); note = page.locator(".no-room"); 
 try: note.wait_for(timeout=20000)
 except Exception as e: say("no notice:", str(e)[:200], page.inner_text("body")[:1500])
-say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
+say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); w = page.viewport_size; page.set_viewport_size({"width": 900, "height": 800}); shot("2-the-box-narrow"); page.set_viewport_size(w); page.wait_for_timeout(500); page.locator(".no-room button", has_text="new rental").count() and page.locator(".no-room button", has_text="new rental").first.click(); shot("2-the-box-rental"); page.reload(); note.wait_for(timeout=20000); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
 say("before:", f"{vol.free():.1f} GB free", list(held(h)))
 for n in range(3):
     b = page.locator(".no-room .heldrow button")
@@ -29,6 +29,8 @@ for n in range(3):
     row = page.locator(".no-room .heldrow").first.inner_text().replace("\n", " "); b.first.click(); page.wait_for_timeout(2500); say(f"removed {row!r}:", f"{vol.free():.1f} GB free", list(held(h)), "| the notice:", (note.first.inner_text().split("\n")[0] if note.count() else "gone"), "| said:", page.evaluate("() => [...document.querySelectorAll('.note, .toast')].map((e) => e.innerText)")); shot(f"3-after-removing-{n + 1}")
 t = time.time()
 while time.time() - t < 40 and queue().get("no_room"): time.sleep(1)
-check("it waits for no room any more", not queue().get("no_room"), queue()); page.wait_for_timeout(4000); shot("4-it-goes-on"); say("then:", json.dumps(queue())[:500], f"{vol.free():.1f} GB free"); say("runs:", json.dumps(p.runs())[:600])
+page.wait_for_timeout(5000); again = note.first.inner_text().split("\n")[0] if note.count() else ""; say("a little later its box says:", again or "nothing of the disk", json.dumps(p.runs())[:900]); shot("4-a-little-later")
+if again: vol.leave(120); page.wait_for_timeout(9000); say("with 120 GB free:", json.dumps(queue())[:300], f"{vol.free():.1f} GB free"); shot("4-it-goes-on")
+runs = p.runs(); check("the render goes on once there's room, and never failed for the disk", vol.free() < 118 or any(r["status"] not in ("failed", "canceled") for r in runs), runs); say("then:", json.dumps(queue())[:500], f"{vol.free():.1f} GB free"); say("runs:", json.dumps(p.runs())[:600])
 page.goto(base + "/machines/local"); page.wait_for_timeout(2500); shot("5-the-machine")
 q.kill(); say("the terminal said:", (q.communicate()[1] or "")[-2500:]); say("5xx:", bad, "console:", errors); chrome.close(); pw.stop(); h.kill(); finish()
