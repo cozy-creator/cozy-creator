@@ -279,6 +279,7 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("ui-5", testInfo)
   const proj = createScratchProject("ui5_typing")
+  const other = createScratchProject("ui5_typing_other")
   type Stream = { down: boolean; cut: Array<() => void> }
   const stream = <T,>(what: (stream: Stream) => T) => page.evaluate(`(${what})(window.eventStream)`) as Promise<T>
   const prompt = () => {
@@ -333,6 +334,17 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
     await back()
     await expect.poll(prompt, { timeout: 20_000 }).toBe("a red fox, quick and  sly\nwith <hat>  waits on a pier")
 
+    // Back at the page while its stream is still gone, though Calcifer answers: a lock wouldn't be heard, so it stays covered.
+    await breakOff()
+    await expect(field).toBeHidden()
+    const asked = page.waitForResponse((answer) => answer.url().endsWith("/vault"))
+    await page.evaluate(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    await asked
+    await page.evaluate(() => new Promise<void>((done) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(() => done())))))
+    await expect(field).toBeHidden()
+    await back()
+    await expect(field).toBeVisible({ timeout: 20_000 })
+
     // A real restart, with a letter every 35 ms all the way.
     const words = " for the boat that never came back from the far side of the bay"
     await health.expectNoAnswer(async () => {
@@ -342,6 +354,31 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
       await expect(field).toBeVisible({ timeout: 20_000 })
     })
     await expect.poll(prompt, { timeout: 20_000 }).toBe(`a red fox, quick and  sly\nwith <hat>  waits${words} on a pier`)
+
+    // Another project opens at a box of the same name: what was typed for the first one doesn't go into it.
+    runCozy(["apply", "-f", "-"], other.projectDir, 'shot:\n  kind: image\n  qwen-image-2/image:\n    prompt: "another project"\n')
+    const goTo = (to: string) => page.evaluate((to) => { history.pushState({}, "", to); dispatchEvent(new PopStateEvent("popstate")) }, to)
+    await goTo(`${other.url}/nodes/shot`)
+    await expect(field).toHaveText("another project", { timeout: 20_000 })
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
+    // What the page shows now may just be on its way to the stream that breaks off, and that one is gone.
+    await health.expectHttpStatus(404, async () => {
+      await breakOff()
+      await expect(field).toBeHidden()
+      await page.keyboard.type(" secret")
+      await expect(kept).toBeVisible()
+      await goTo(`${other.url}/nodes/shot`)
+      await back()
+      await expect(field).toHaveText("another project", { timeout: 20_000 })
+    })
+    await expect(page.getByText("What you typed just now is lost: another project is open.").first()).toBeVisible()
+    expect(runCozy(["get", "shot", "--json"], other.projectDir)).not.toContain("secret")
+    expect(prompt()).not.toContain("secret")
+    await goTo(`${proj.url}/nodes/shot`)
+    await expect(field).toContainText("a red fox", { timeout: 20_000 })
+    await field.click()
 
     await breakOff()
     await expect(field).toBeHidden()
@@ -361,6 +398,7 @@ test("UI-5: What is typed while an encrypted project is covered goes in where it
 
     health.assertClean("UI-5 typing under the cover")
   } finally {
+    other.cleanup()
     proj.cleanup()
   }
 })

@@ -2250,7 +2250,7 @@ export class CanvasStore {
       const was = prevRecords.get(id)
       if (was && was.overlay.kind !== "deleting") {
         const unsaved: Record<string, unknown> = { ...sentFieldsOf(was), ...draftsOf(was) }
-        const typed = [...(this.typedFrom.get(id) ?? [])].some(([field, { value }]) => field in unsaved && !same(value, unsaved[field]))
+        const typed = [...(this.typedFrom.get(id) ?? [])].some(([field, { value }]) => field in unsaved && !same(endTrimmed(value), endTrimmed(unsaved[field])))
         if (typed) this.note(`${was.localName} was deleted, and what you typed in it is lost`)
         this.removeRecord(id, was)
       } else this.purgeRecord(id)

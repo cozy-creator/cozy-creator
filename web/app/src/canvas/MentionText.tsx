@@ -935,7 +935,7 @@ export function MentionText({
     // Typing goes on from what it says.
     caretToEnd(box.current)
   }, [focus])
-  useEffect(() => { if (box.current) typeOn(box.current, asset, place) }, [asset, place])
+  useEffect(() => { if (box.current) typeOn(box.current, store.projectId, asset, place) }, [store, asset, place])
 
   useEffect(() => {
     document.addEventListener("selectionchange", remember)
