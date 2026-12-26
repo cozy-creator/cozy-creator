@@ -44,8 +44,7 @@ pub(crate) struct Took {
     /// Its size as its machine kept it (its function's own variables, cl-1286), else as `JobSize::of` reads its input: what a quote
     /// scales it from (`like`).
     pub size: JobSize,
-    /// What it was asked.
-    pub asked: Map<String, Value>,
+    pub asked: Asked,
     /// Effective per-GPU VRAM cap in bytes under which this run executed (`0`: uncapped, `cl-1452`).
     pub memory_limit_bytes: u64,
 }
@@ -146,7 +145,7 @@ impl Took {
             stages,
             tail_ms,
             size: measured.size,
-            asked: Map::new(),
+            asked: Asked::default(),
             memory_limit_bytes: measured.memory_limit_bytes,
         })
     }
@@ -175,18 +174,31 @@ impl Took {
     }
 }
 
-/// Whether two inputs ask for as much: each size they say (`JobSize::of`) but `scaled`'s, and the turbo switch, which changes the steps
-/// of a run that names none. A video twice as long is timed by no run of the shorter one (cr-627).
-pub(crate) fn as_much(asked: &Map<String, Value>, ran: &Map<String, Value>, scaled: &[&str]) -> bool {
-    let sizes = |input: &Map<String, Value>| {
-        let mut values = JobSize::of(&Value::Object(input.clone())).values;
-        values.retain(|name, _| !scaled.contains(&name.as_str()));
-        values
-    };
-    let (asked_sizes, ran_sizes) = (sizes(asked), sizes(ran));
-    asked.get("turbo") == ran.get("turbo")
-        && asked_sizes.len() == ran_sizes.len()
-        && asked_sizes.iter().all(|(name, want)| ran_sizes.get(name).is_some_and(|had| (want - had).abs() <= SAME_SIZE * had.abs()))
+/// What a run is asked.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Asked {
+    pub input: Map<String, Value>,
+    /// The files it reads; None: whoever asks doesn't know.
+    pub files: Option<usize>,
+}
+
+impl Asked {
+    /// Whether `ran` asked for as much, and so times this: each size either names (`JobSize::of`), the files it reads, and the turbo switch,
+    /// which changes the steps of a run that names none (cr-627). `scaled`: the sizes that may differ where this names them, as its time is
+    /// scaled by them; one it doesn't name is its function's own, so `ran` mustn't have named it either.
+    pub(crate) fn as_much(&self, ran: &Asked, scaled: &[&str]) -> bool {
+        let sizes = |asked: &Asked| JobSize::of(&Value::Object(asked.input.clone())).values;
+        let (mut want, mut had) = (sizes(self), sizes(ran));
+        for name in scaled {
+            if want.remove(*name).is_some() {
+                had.remove(*name);
+            }
+        }
+        self.input.get("turbo") == ran.input.get("turbo")
+            && self.files.zip(ran.files).is_none_or(|(want, had)| want == had)
+            && want.len() == had.len()
+            && want.iter().all(|(name, want)| had.get(name).is_some_and(|had| (want - had).abs() <= SAME_SIZE * had.abs()))
+    }
 }
 
 fn steps_of(track: &Track) -> Option<Steps> {
@@ -719,18 +731,23 @@ mod tests {
 
     #[test]
     fn a_run_is_timed_by_those_that_asked_for_as_much() {
-        let input = |value: Value| value.as_object().unwrap().clone();
-        let short = input(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }));
+        let asked = |input: Value, files| Asked { input: input.as_object().unwrap().clone(), files: Some(files) };
+        let short = asked(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 1);
+        let alike = |input: Value, files, scaled: &[&str]| asked(input, files).as_much(&short, scaled);
         let scaled = ["megapixels", "steps"];
-        let alike = |other: Value, scaled: &[&str]| as_much(&input(other), &short, scaled);
-        assert!(alike(serde_json::json!({ "duration_s": 5.2, "megapixels": 4.0, "steps": 30 }), &scaled));
-        assert!(!alike(serde_json::json!({ "duration_s": 15, "megapixels": 1.0, "steps": 8 }), &scaled));
-        assert!(!alike(serde_json::json!({ "megapixels": 1.0, "steps": 8 }), &scaled));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "turbo": true }), &scaled));
+        assert!(alike(serde_json::json!({ "duration_s": 5.2, "megapixels": 4.0, "steps": 30 }), 1, &scaled));
+        assert!(!alike(serde_json::json!({ "duration_s": 15, "megapixels": 1.0, "steps": 8 }), 1, &scaled));
+        assert!(!alike(serde_json::json!({ "megapixels": 1.0, "steps": 8 }), 1, &scaled));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8, "turbo": true }), 1, &scaled));
+        // A size it doesn't name is its function's own, and nothing scales the other's to that.
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "steps": 8 }), 1, &scaled));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0 }), 1, &scaled));
+        // A picture changed or extended takes longer than one from text.
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 0, &scaled));
         // A run is called slow only by those of its own pixels and steps.
-        assert!(alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), &[]));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 4.0, "steps": 8 }), &[]));
-        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 30 }), &[]));
+        assert!(alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 8 }), 1, &[]));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 4.0, "steps": 8 }), 1, &[]));
+        assert!(!alike(serde_json::json!({ "duration_s": 5, "megapixels": 1.0, "steps": 30 }), 1, &[]));
     }
 
     /// A video made with three reference clips, asked for again with twice the steps: the clips stay three (cr-627).

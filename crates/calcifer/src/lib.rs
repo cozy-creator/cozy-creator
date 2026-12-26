@@ -2489,7 +2489,8 @@ impl Calcifer {
             spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
         let limit = self.memory_limit_of(machine);
-        eta::Prior::of(&self.history_like(target, limit, &input), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
+        let asked = eta::Asked { input: input.clone(), files: Some(spec.inputs.len()) };
+        eta::Prior::of(&self.history_like(target, limit, &asked), machine, &self.gpu_of(machine), megapixels(&input)).map(|prior| prior.with_steps(steps))
     }
 
     /// This computer's runs of `target` at one GPU on `machine`, else on others of its GPU, newest first: what a machine's estimate
@@ -2515,7 +2516,7 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on one GPU of each card it ran on away from this computer, by those runs: each card's
     /// name as its machine said it, and ms (cl-897).
     pub(crate) fn away_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Vec<(String, f64)> {
-        let away: Vec<eta::Took> = self.history_like(target, 0, input).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
+        let away: Vec<eta::Took> = self.history_like(target, 0, &eta::Asked { input: input.clone(), files: None }).into_iter().filter(|took| took.width <= 1 && took.machine != "local").collect();
         let mut cards: Vec<String> = away.iter().filter(|took| !took.gpu.is_empty()).map(|took| took.gpu.clone()).collect();
         cards.sort();
         cards.dedup();
@@ -2531,7 +2532,7 @@ impl Calcifer {
     /// What a run of `target` like `input` takes on this computer, by its own runs of it.
     pub(crate) fn here_ms(&self, target: &str, input: &serde_json::Map<String, serde_json::Value>) -> Option<f64> {
         let steps = input.get("steps").and_then(serde_json::Value::as_u64);
-        let prior = eta::Prior::of(&self.history_like(target, self.memory_limit_of("local"), input), "local", "", megapixels(input))?;
+        let prior = eta::Prior::of(&self.history_like(target, self.memory_limit_of("local"), &eta::Asked { input: input.clone(), files: None }), "local", "", megapixels(input))?;
         (prior.basis == ::api::calcifer::EtaBasis::Machine).then(|| prior.with_steps(steps).total_ms())
     }
 
@@ -2543,10 +2544,10 @@ impl Calcifer {
             .collect()
     }
 
-    /// Those of them that asked for as much as `input`, but for its pixels and steps, which `eta::Prior` scales.
-    fn history_like(&self, target: &str, memory_limit_bytes: u64, input: &serde_json::Map<String, serde_json::Value>) -> Vec<eta::Took> {
+    /// Those of them that asked for as much as `asked`, but for its pixels and steps, which `eta::Prior` scales.
+    fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
         let mut history = self.history_for(target, memory_limit_bytes);
-        history.retain(|took| eta::as_much(input, &took.asked, &["megapixels", "steps"]));
+        history.retain(|took| asked.as_much(&took.asked, &["megapixels", "steps"]));
         history
     }
 
@@ -2565,9 +2566,9 @@ impl Calcifer {
                 let made = result.as_ref().and_then(|result| Some(result.get("width")?.as_f64()? * result.get("height")?.as_f64()? / 1e6));
                 let took = eta::Took::of(row.machine.as_deref()?, &outcome.gpu, row.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), made)?;
                 // Its size as its machine kept it, its function's own variables (cl-1286); else as its input is guessed.
-                let asked: serde_json::Map<String, serde_json::Value> = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
-                let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(asked.clone())) } else { took.size.clone() };
-                Some(eta::Took { size, asked, ..took })
+                let input: serde_json::Map<String, serde_json::Value> = row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default();
+                let size = if took.size.values.is_empty() { v1::JobSize::of(&serde_json::Value::Object(input.clone())) } else { took.size.clone() };
+                Some(eta::Took { size, asked: eta::Asked { input, files: Some(row.spec.inputs.len()) }, ..took })
             })
             .collect()
     }

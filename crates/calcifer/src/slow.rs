@@ -120,6 +120,10 @@ fn input(row: &store::RunRow) -> Map<String, Value> {
     row.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok()).unwrap_or_default()
 }
 
+fn asked_of(row: &store::RunRow) -> eta::Asked {
+    eta::Asked { input: input(row), files: Some(row.spec.inputs.len()) }
+}
+
 fn minutes(ms: f64) -> String {
     ::api::calcifer::clock(ms as i64)
 }
@@ -133,11 +137,11 @@ impl Calcifer {
         let base = row.target.split('@').next()?;
         let filter = store::RunFilter { status: Some(Status::Completed), target: Some(base.to_owned()), limit: 60, ..Default::default() };
         let (rows, ..) = self.row_store(row).and_then(|store| store.runs(&filter)).ok()?;
-        let asked = input(row);
+        let asked = asked_of(row);
         let (like, extents): (Vec<eta::Took>, Vec<Extent>) = (rows.iter())
             .filter(|other| other.id != row.id && other.target.split('@').next() == Some(base) && other.spec.lane == row.spec.lane)
             .filter(|other| !other.warnings.iter().any(|warning| SLOWED.contains(&warning.code.as_str())))
-            .filter(|other| eta::as_much(&asked, &input(other), &[]))
+            .filter(|other| asked.as_much(&asked_of(other), &[]))
             .filter_map(|other| {
                 let outcome = other.outcome.as_ref()?;
                 let took = eta::Took::of(other.machine.as_deref()?, &outcome.gpu, other.started_at_ms?, outcome.execution_ms, outcome.measurements.as_ref()?.get(), None)?;
@@ -159,14 +163,14 @@ impl Calcifer {
         // release: its source's benchmarks, as placement's quotes take them (cl-1161).
         let machines = self.machines()?;
         let (references, whose) = (crate::placement::references(&machines.hubs, std::slice::from_ref(&row.target)), "its release's");
-        let size = v1::JobSize::of(&Value::Object(asked.clone()));
+        let size = v1::JobSize::of(&Value::Object(asked.input.clone()));
         let warm_ms = references.time(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() })?.ms;
         // Timed from its start, load and all: a cold run is held to the cold time where the benchmark has one.
         let (total_ms, basis) = match references.measured(&row.target, &gpu, &size, ::api::estimate::Runs { lane: &row.spec.lane, ..Default::default() }) {
             Some((_, bench)) => (warm_ms * bench.cold_ms.map_or(1.0, |cold| cold as f64 / bench.warm_ms.max(1) as f64).max(1.0), format!("{whose} benchmark of an {card}")),
             None => (warm_ms, format!("an estimate from {whose} benchmarks on other cards, scaled to an {card}")),
         };
-        Some(Bar { total_ms, lead_ms: None, stages: vec![], width: 1, basis, extent: Extent::of(&asked) })
+        Some(Bar { total_ms, lead_ms: None, stages: vec![], width: 1, basis, extent: Extent::of(&asked.input) })
     }
 
     fn barred(prior: eta::Prior, of: &[&eta::Took], basis: String, scale: f64, extent: Extent) -> Bar {
