@@ -374,8 +374,10 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let mut ref_vae_resized = Vec::with_capacity(ref_decoded.len());
         let mut ref_raw_grids = Vec::with_capacity(ref_decoded.len());
-        for &(w, h, ref rgb) in &ref_decoded {
-            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID {
+        for (idx, &(w, h, ref rgb)) in ref_decoded.iter().enumerate() {
+            // The lock and the source's places need the canvas's own patches, also where a reference would be smaller.
+            let extended = idx == 0 && interior_preserve && outpaint_overlap_tok_rect.is_some();
+            let (vw, vh, grid) = if vae_grid == H3_IMAGE_GRID && !extended {
                 let (vw, vh) = bound_short_edge(w, h, H3_IMAGE_VAE_SHORT_EDGES).map_err(|e| invalid_op("bound_short_edge", e))?;
                 let grid = reference_latent_grid(vw, vh).map_err(|e| invalid_op("reference_latent_grid", e))?;
                 (vw, vh, grid)

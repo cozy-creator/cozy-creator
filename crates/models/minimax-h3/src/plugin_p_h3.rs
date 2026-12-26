@@ -748,7 +748,7 @@ fn finalize_ph3_hints(
     if !is_upscale && is_pure_outpaint(req.edit_frame, &req.prompt, refs.len()) {
         // It repeats what fills the added sides, and with the source alone it enlarges the picture, as nothing holds the inside (cr-635).
         return Err(ModelError::InvalidInput(
-            "P-H3-Image can't extend a picture with its interior locked yet. FLUX.3 Klein, MiniMax-H3-Image and Qwen-Image 2 can.".into(),
+            "P-H3-Image can't extend a picture and leave its interior as it is yet. FLUX.3 Klein, MiniMax-H3-Image and Qwen-Image 2 can.".into(),
         ));
     }
     let edit_preserve = !is_upscale
