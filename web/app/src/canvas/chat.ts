@@ -37,7 +37,7 @@ export interface Turn {
   summing?: SumNow
   /** Why the messages up to here couldn't be summed up. */
   unsummed?: string
-  /** It's longer than fits the GPU that answered, and not summed up. */
+  /** The GPU that answered had no room for all of it, and it isn't summed up. */
   slow?: boolean
   /** Once it landed. */
   number?: number

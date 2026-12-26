@@ -4046,7 +4046,7 @@ fn ended_partway(
         return err;
     }
     let why = match stop {
-        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said },
+        StopReason::Capacity { .. } => return AuthorError::ContextLengthExceeded { prompt: said + 1, limit: said, on_card: false },
         StopReason::MaxTokens if written < MAX_ANSWER_TOKENS as usize && limit.is_none_or(|limit| said < limit) => {
             "it ended partway; more `max_tokens` may finish it".to_owned()
         }
@@ -7439,7 +7439,8 @@ fn auto_draft_vram_ok(host: &dyn RequestHost, session: &Session<'_>) -> bool {
 /// How long a conversation can get, in tokens ([`crate::Request::room`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
-    /// The longest that fits the card beside its model. A longer one is read too, with the weights streamed if it must be.
+    /// The longest that fits the card beside its model, with a second state for a question while it's summed up. A longer one
+    /// is read too, with the weights streamed if it must be, and refused only if not even its one state finds room.
     pub fits: usize,
     /// A chat is best summed up before it's longer than this.
     pub target: usize,
@@ -7747,7 +7748,7 @@ pub(crate) fn start_generate<'s, 'r>(
         if let Some(limit) = max_ctx
             && prompt.len() + usize::from(opts.max_tokens > 0) > limit
         {
-            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit });
+            return Err(AuthorError::ContextLengthExceeded { prompt: prompt.len(), limit, on_card: false });
         }
         // Upfront speculative draft capability validation BEFORE mutating `session` (Codex P4.3/P4.4):
         // refuse missing draft heads cleanly without touching any prior session state!
@@ -8295,6 +8296,17 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             Ok(res)
                         }
                         Err(err) => {
+                            // Not even one state of it had room. Whoever can shorten it hears how long one fits.
+                            let prompt = self.prompt.len();
+                            let no_room = !tried_drafting && err.lacks_room_on_card();
+                            let fits = no_room.then(|| room_of(host, self.session, model, prompt, &wrap_tensor).ok()).flatten().flatten();
+                            let err = match fits.filter(|&fits| fits < prompt) {
+                                Some(limit) => {
+                                    tracing::warn!("a conversation of {prompt} tokens, where {limit} fit, has no room: {err}");
+                                    AuthorError::ContextLengthExceeded { prompt, limit, on_card: true }
+                                }
+                                None => err,
+                            };
                             previous.recorded_buckets = std::mem::take(&mut self.session.recorded_buckets);
                             *self.session = previous;
                             Err(err)
@@ -9952,7 +9964,8 @@ mod mtp_auto_tests {
         assert_eq!(most_tokens(&[takes(40_960)], 30e9 as u64, 40_960), 40_960);
     }
 
-    /// A conversation longer than fits its card is read all the same, and says what does fit.
+    /// A conversation longer than fits its card is read all the same, and says what does fit. Once there's no memory for it,
+    /// it's refused with that number, and a shorter one with what happened.
     #[test]
     fn a_conversation_longer_than_fits_its_card_is_read() {
         let store = make_weights(peaked_head(5, 4.0), peaked_head(5, 4.0));
@@ -9965,15 +9978,24 @@ mod mtp_auto_tests {
             .with_tokenizer("m", tiny_tokenizer())
             .with_card_bytes(1);
         let opts = GenerateOptions { max_tokens: 1, draft: DraftPolicy::Off, ..GenerateOptions::default() };
-        with_request(&mut host, |req| {
-            let mut s = req.session("m");
-            for tokens in [PROMPT_PIECE, PROMPT_PIECE + 404] {
+        let mut ask = |tokens: usize, no_memory: bool| {
+            host.session_mut().backend_mut().inject_oom_above = no_memory.then_some((0, u32::MAX));
+            with_request(&mut host, |req| {
+                let mut s = req.session("m");
                 let prompt = Tokens { turn_boundaries: vec![tokens - 4], ..Tokens::from_ids(&vec![2; tokens]) };
-                assert_eq!(block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts)).unwrap().tokens.len(), 1);
-            }
-            let room = req.room(&mut s, &TINY_MTP_LM).unwrap();
-            assert_eq!(room, Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE }));
-        });
+                let said = block_on(req.generate(&mut s, &prompt, &TINY_MTP_LM, &opts))?;
+                assert_eq!(said.tokens.len(), 1);
+                req.room(&mut s, &TINY_MTP_LM)
+            })
+        };
+        let (short, long) = (PROMPT_PIECE, PROMPT_PIECE + 404);
+        ask(short, false).unwrap();
+        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE }));
+        let refused = ask(long, true).unwrap_err();
+        assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{refused}");
+        let lacked = ask(short, true).unwrap_err();
+        assert!(lacked.is_oom(), "{lacked}");
+        ask(long, false).unwrap();
     }
 
     #[test]
@@ -10039,7 +10061,7 @@ mod mtp_auto_tests {
         assert!(of_all.to_string().ends_with("it reached its `max_tokens` (32768)"), "{of_all}");
         let no_room = run(None, 260, never, most(16)).unwrap_err();
         assert!(
-            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260 }),
+            matches!(no_room, AuthorError::ContextLengthExceeded { prompt: 261, limit: 260, on_card: false }),
             "{no_room}"
         );
         let stop = Bounded::new(vec![",".to_owned()]).unwrap();
