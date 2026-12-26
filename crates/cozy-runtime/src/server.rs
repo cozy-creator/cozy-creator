@@ -2696,52 +2696,54 @@ impl ExecutorSession {
                 || slot_lower == "llm"
                 || slot_lower == "clip"
                 || slot_lower.ends_with(".text_encoder");
-            if !binding.snapshot.is_empty() || binding.view.is_some() {
-                let te_candidate = if ck.header().component("text_encoder").is_some() {
-                    Some("text_encoder".to_owned())
-                } else if is_explicit_text_encoder_slot {
-                    ck.header()
-                        .component("model")
-                        .or_else(|| ck.header().components().first())
-                        .map(|comp| comp.name.clone())
+            let te_candidate = if ck.header().component("text_encoder").is_some() {
+                Some("text_encoder".to_owned())
+            } else if is_explicit_text_encoder_slot {
+                ck.header()
+                    .component("model")
+                    .or_else(|| ck.header().components().first())
+                    .map(|comp| comp.name.clone())
+            } else {
+                None
+            };
+            if let Some(comp_name) = te_candidate {
+                let should_assign = if is_explicit_text_encoder_slot {
+                    !text_encoder_explicit
                 } else {
-                    None
+                    !text_encoder_explicit && text_encoder_binding.is_none()
                 };
-                if let Some(comp_name) = te_candidate {
-                    let should_assign = if is_explicit_text_encoder_slot {
-                        !text_encoder_explicit
+                if should_assign {
+                    text_encoder_weights_fingerprint = ck
+                        .header()
+                        .component(&comp_name)
+                        .filter(|c| !c.tensors.is_empty())
+                        .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
+                    let snapshot_path = if binding.view.is_some() {
+                        PathBuf::from(format!("sha256:{}", ck.id().sha256))
+                    } else if !binding.snapshot.is_empty() {
+                        PathBuf::from(&binding.snapshot)
+                    } else if let Some(ref p) = store_path && p.is_file() {
+                        p.clone()
                     } else {
-                        !text_encoder_explicit && text_encoder_binding.is_none()
+                        PathBuf::from(format!("sha256:{}", ck.id().sha256))
                     };
-                    if should_assign {
-                        text_encoder_weights_fingerprint = ck
-                            .header()
-                            .component(&comp_name)
-                            .filter(|c| !c.tensors.is_empty())
-                            .and_then(|_| component_weights_fingerprint(&ck, &comp_name).ok());
-                        let snapshot_path = if !binding.snapshot.is_empty() {
-                            PathBuf::from(&binding.snapshot)
-                        } else {
-                            PathBuf::from(format!("sha256:{}", ck.id().sha256))
-                        };
-                        text_encoder_binding = Some((
-                            snapshot_path,
-                            store_path
-                                .clone()
-                                .or_else(|| self.config.store_root().map(Path::to_path_buf)),
-                            comp_name,
-                            Arc::clone(&ck),
-                        ));
-                        text_encoder_model_name = if !binding.model.trim().is_empty() {
-                            Some(binding.model.clone())
-                        } else if !binding.package.trim().is_empty() {
-                            Some(binding.package.clone())
-                        } else {
-                            None
-                        };
-                        if is_explicit_text_encoder_slot {
-                            text_encoder_explicit = true;
-                        }
+                    text_encoder_binding = Some((
+                        snapshot_path,
+                        store_path
+                            .clone()
+                            .or_else(|| self.config.store_root().map(Path::to_path_buf)),
+                        comp_name,
+                        Arc::clone(&ck),
+                    ));
+                    text_encoder_model_name = if !binding.model.trim().is_empty() {
+                        Some(binding.model.clone())
+                    } else if !binding.package.trim().is_empty() {
+                        Some(binding.package.clone())
+                    } else {
+                        None
+                    };
+                    if is_explicit_text_encoder_slot {
+                        text_encoder_explicit = true;
                     }
                 }
             }
@@ -12504,7 +12506,137 @@ mod tests {
         assert_eq!(te.binding.snapshot, klein_path);
         assert_eq!(te.binding.store.as_deref(), Some(store_root.as_path()));
         assert_eq!(te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(te.binding.checkpoint.is_some());
         assert!(te.unservable.is_some());
+    }
+
+    #[test]
+    fn on_load_inline_view_ignores_conflicting_snapshot_and_store_file_binds_te() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("tfs-store");
+        let _store = Store::shared(&store_root).unwrap();
+        let header_cbor = build_synthetic_klein_with_text_encoder_header_cbor();
+        let expected_sha = tensorfs::format::ObjectRef::of(&header_cbor).sha256;
+        let klein_file = dir.path().join("klein-via-store.cozytensors");
+        fs::write(&klein_file, &header_cbor).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig {
+            default_vram_bytes: 24 * 1024 * 1024 * 1024,
+            root: Some(store_root.clone()),
+            ..ServerConfig::default()
+        });
+        assert!(session.handle_command(Command::Hello).unwrap().ok);
+        assert!(
+            session
+                .handle_command(Command::Start(Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    package_interface: Default::default(),
+                    call_interfaces: vec![],
+                    constructions: vec![],
+                    memo: None,
+                    gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
+                    shared: false,
+                    display_limit: vec![],
+                    display_pace: None,
+                    wasm_module: None,
+                    wasm_sha256: None,
+                }))
+                .unwrap()
+                .ok
+        );
+
+        // 1. Inline `view: Some(...)` with a stale/conflicting `.gguf` `snapshot` MUST bind the
+        //    exact view checkpoint and canonicalize `te.binding.snapshot` to `sha256:<view_sha>`
+        //    so the conflicting snapshot never leaks into `stage_memo` keys or logs.
+        let view_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "klein-inline-view".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![Binding {
+                    model: "flux3-klein".into(),
+                    snapshot: "/tmp/stale-conflicting.gguf".into(),
+                    store: store_root.to_string_lossy().into_owned(),
+                    view: Some(executor_api::View {
+                        header: base64::engine::general_purpose::STANDARD.encode(&header_cbor),
+                        own: Vec::new(),
+                    }),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(view_reply.ok, "inline view Load failed: {:?}", view_reply.detail);
+        let view_te = session
+            .constructions
+            .get("klein-inline-view")
+            .unwrap()
+            .llm_te
+            .as_ref()
+            .expect("inline view must bind LLM text encoder");
+        assert_eq!(
+            view_te.binding.snapshot,
+            PathBuf::from(format!("sha256:{expected_sha}"))
+        );
+        assert_eq!(
+            view_te
+                .binding
+                .checkpoint
+                .as_ref()
+                .map(|ck| ck.id().sha256.as_str()),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(view_te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(view_te.binding.weights_fingerprint.is_some());
+        assert_eq!(view_te.binding.model_name.as_deref(), Some("flux3-klein"));
+
+        // 2. Thin `.cozytensors` file passed via `binding.store` with empty `binding.snapshot`
+        //    MUST still populate `TeBinding.checkpoint`, `snapshot`, `weights_fingerprint`, and `model_name`.
+        let store_file_reply = session
+            .handle_command(Command::Load(Box::new(Load {
+                construction: "klein-store-file".into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "cuda:0".into(),
+                models: vec![Binding {
+                    model: "flux3-klein-file".into(),
+                    snapshot: String::new(),
+                    store: klein_file.to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            })))
+            .unwrap();
+        assert!(
+            store_file_reply.ok,
+            "thin store-file Load failed: {:?}",
+            store_file_reply.detail
+        );
+        let file_te = session
+            .constructions
+            .get("klein-store-file")
+            .unwrap()
+            .llm_te
+            .as_ref()
+            .expect("thin .cozytensors file bound via store must bind LLM text encoder");
+        assert_eq!(file_te.binding.snapshot, klein_file);
+        assert_eq!(
+            file_te
+                .binding
+                .checkpoint
+                .as_ref()
+                .map(|ck| ck.id().sha256.as_str()),
+            Some(expected_sha.as_str())
+        );
+        assert_eq!(file_te.binding.component.as_deref(), Some("text_encoder"));
+        assert!(file_te.binding.weights_fingerprint.is_some());
+        assert_eq!(file_te.binding.model_name.as_deref(), Some("flux3-klein-file"));
     }
 
     #[test]

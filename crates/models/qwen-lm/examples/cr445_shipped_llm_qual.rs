@@ -573,13 +573,17 @@ struct LogitDumpMeta {
     steps: usize,
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    run()
+}
+
+fn run() -> std::process::ExitCode {
     qwen_lm::register_global_architectures();
     let args = match parse_cli() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("argument error: {e}");
-            std::process::exit(2);
+            return std::process::ExitCode::from(2);
         }
     };
     if let Some(gib) = args.ram_gib {
@@ -593,14 +597,14 @@ fn main() {
                 Ok(e) => (e, true),
                 Err(err) => {
                     eprintln!("Engine::cuda failed: {err}");
-                    std::process::exit(2);
+                    return std::process::ExitCode::from(2);
                 }
             }
         }
         #[cfg(not(feature = "cuda"))]
         {
             eprintln!("built without --features cuda");
-            std::process::exit(2);
+            return std::process::ExitCode::from(2);
         }
     } else {
         (Engine::cpu(SmArch::Sm120), false)
@@ -633,26 +637,30 @@ fn main() {
              pre-import with `tfs import` and pass --tensorfs-store <dir> --checkpoint <spec>)",
             gguf.display()
         );
-        let tmp = tempfile::tempdir().unwrap_or_else(|e| {
-            eprintln!("create temporary import directory failed: {e}");
-            std::process::exit(1);
-        });
+        let tmp = match tempfile::tempdir() {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("create temporary import directory failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         let store_dir = tmp.path().join("store");
         let scratch_dir = tmp.path().join("tmp");
-        std::fs::create_dir_all(&scratch_dir).unwrap_or_else(|e| {
+        if let Err(e) = std::fs::create_dir_all(&scratch_dir) {
             eprintln!("create temporary import scratch directory failed: {e}");
-            std::process::exit(1);
-        });
-        let mut writer = StoreWriter::open_exclusive(&store_dir).unwrap_or_else(|e| {
-            eprintln!("StoreWriter::open_exclusive failed: {e}");
-            std::process::exit(1);
-        });
-        writer
-            .complete_reconciliation(&Default::default(), &Default::default())
-            .unwrap_or_else(|e| {
-                eprintln!("StoreWriter::complete_reconciliation failed: {e}");
-                std::process::exit(1);
-            });
+            return std::process::ExitCode::from(1);
+        }
+        let mut writer = match StoreWriter::open_exclusive(&store_dir) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("StoreWriter::open_exclusive failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        if let Err(e) = writer.complete_reconciliation(&Default::default(), &Default::default()) {
+            eprintln!("StoreWriter::complete_reconciliation failed: {e}");
+            return std::process::ExitCode::from(1);
+        }
         let tfs_store = writer.store().clone();
         let mut sources = vec![gguf.display().to_string()];
         if let Some(ref mp) = args.mmproj {
@@ -670,26 +678,32 @@ fn main() {
             progress: &|_, _, _| {},
             stop: None,
         };
-        let (header, _) =
-            tensorfs_tools::import::into_store(&tfs_store, &req, None).unwrap_or_else(|e| {
+        let (header, _) = match tensorfs_tools::import::into_store(&tfs_store, &req, None) {
+            Ok(res) => res,
+            Err(e) => {
                 eprintln!(
                     "tensorfs-tools import of '{}' failed: {e}\n\
                      Hint: pre-import with `tfs import <file.gguf> ...` and run with \
                      --tensorfs-store <dir> --checkpoint <spec>",
                     gguf.display()
                 );
-                std::process::exit(1);
-            });
-        let ck = Arc::new(tfs_store.checkpoint(&header).unwrap_or_else(|e| {
-            eprintln!("open imported cozytensors/2 checkpoint failed: {e}");
-            std::process::exit(1);
-        }));
-        let m = mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false).unwrap_or_else(
-            |e| {
+                return std::process::ExitCode::from(1);
+            }
+        };
+        let ck = match tfs_store.checkpoint(&header) {
+            Ok(c) => Arc::new(c),
+            Err(e) => {
+                eprintln!("open imported cozytensors/2 checkpoint failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
+        let m = match mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false) {
+            Ok(m) => m,
+            Err(e) => {
                 eprintln!("mount_cozytensors_llm_into_store failed: {e}");
-                std::process::exit(1);
-            },
-        );
+                return std::process::ExitCode::from(1);
+            }
+        };
         _temp_gguf_dir = Some(tmp);
         _temp_gguf_writer = Some(writer);
         (
@@ -703,20 +717,29 @@ fn main() {
     } else {
         _temp_gguf_dir = None;
         _temp_gguf_writer = None;
-        let tfs = ReadOnlyStore::open(args.tensorfs_store.as_ref().unwrap()).unwrap_or_else(|e| {
-            eprintln!("ReadOnlyStore::open failed: {e}");
-            std::process::exit(1);
-        });
+        let tfs = match ReadOnlyStore::open(args.tensorfs_store.as_ref().unwrap()) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ReadOnlyStore::open failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         let spec = args.checkpoint.as_ref().unwrap();
-        let (ck, sha, lane) = open_tensorfs_checkpoint(&tfs, spec).unwrap_or_else(|e| {
-            eprintln!("open_tensorfs_checkpoint failed: {e}");
-            std::process::exit(1);
-        });
+        let (ck, sha, lane) = match open_tensorfs_checkpoint(&tfs, spec) {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("open_tensorfs_checkpoint failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         let ck = Arc::new(ck);
-        let m = mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false).unwrap_or_else(|e| {
-            eprintln!("mount_cozytensors_llm_into_store failed: {e}");
-            std::process::exit(1);
-        });
+        let m = match mount_cozytensors_llm_into_store(&store, "llm", &ck, None, false) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("mount_cozytensors_llm_into_store failed: {e}");
+                return std::process::ExitCode::from(1);
+            }
+        };
         (m, format!("{spec} (lane={lane:?}, sha256={sha})"))
     };
 
@@ -749,7 +772,7 @@ fn main() {
             Some(path) => std::fs::write(path, json).unwrap(),
             None => println!("{json}"),
         }
-        return;
+        return std::process::ExitCode::SUCCESS;
     }
 
     // Optional 32-step per-token F32 logits dump for stock llama.cpp b13235 parity!
@@ -1132,7 +1155,9 @@ fn main() {
         std::fs::write(p, &json).unwrap();
     }
     println!("{json}");
-    if !passed {
-        std::process::exit(1);
+    if passed {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::from(1)
     }
 }

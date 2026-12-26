@@ -287,10 +287,8 @@ fn finalize_vision(
     ctx: &CozytensorsConfigCtx<'_>,
     vision: &mut Option<Qwen3VlVisionConfig>,
     hidden_size: usize,
-    allow_cozy_mmproj: bool,
 ) -> (bool, Option<f64>) {
     if vision.is_none()
-        && allow_cozy_mmproj
         && let Some(mm_json) = ctx.sibling_mmproj_json
     {
         *vision = build_qwen3vl_vision_config_from_mmproj_json(
@@ -441,8 +439,12 @@ impl LlmArchSpec for Qwen3VlArchSpec {
         let declared = cfg.layers;
         let retained = retained_layers(ctx, declared);
         cfg.layers = retained;
+        let had_vision = cfg.vision.is_some();
         let (has_vision, video_sample_fps) =
-            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size, false);
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
+        if !had_vision && let Some(ref v) = cfg.vision {
+            cfg.deepstack_layers = v.deepstack_visual_indexes.len();
+        }
         finish_parsed(
             ctx,
             &cfg,
@@ -525,7 +527,7 @@ impl LlmArchSpec for Qwen35ArchSpec {
         cfg.has_mtp_draft =
             resolve_mtp_draft(ctx.store, ctx.slot, cfg.has_mtp_draft, declared, retained)?;
         let (has_vision, video_sample_fps) =
-            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size, false);
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
         finish_parsed(
             ctx,
             &cfg,
@@ -716,7 +718,7 @@ impl LlmArchSpec for Qwen4ArchSpec {
             resolve_mtp_draft(ctx.store, ctx.slot, cfg.has_mtp_draft, declared, retained)?;
         check_qwen4_ple_and_indexer(ctx.store, ctx.slot, &cfg, retained)?;
         let (has_vision, video_sample_fps) =
-            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size, true);
+            finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
         finish_parsed(
             ctx,
             &cfg,
@@ -1690,5 +1692,203 @@ mod tests {
         .expect("must refuse mtp.layers.*.indexer.* when qsa is undeclared")
         .to_string();
         assert!(err.contains("mtp.layers.0.self_attn.indexer.q_proj.weight") && err.contains("qsa"), "{err}");
+    }
+
+    #[test]
+    fn qwen3vl_and_qwen35_mount_sibling_mmproj_vision_component_without_inline_vision_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunk_ref = store
+            .put_bytes(&vec![0u8; (16 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+        let tok_ref = put_wordlevel_tokenizer_json(&store, "hello");
+
+        let mut reg = LlmArchRegistry::new();
+        register_architectures(&mut reg);
+
+        let mmproj_cfg: Config = json!({
+            "general.architecture": "clip",
+            "clip.projector_type": "qwen3vl_merger",
+            "clip.vision.block_count": 6,
+            "clip.vision.embedding_length": 64,
+            "clip.vision.attention.head_count": 4,
+            "clip.vision.feed_forward_length": 128,
+            "clip.vision.projection_dim": 32,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+            "clip.vision.image_mean": [0.5, 0.5, 0.5],
+            "clip.vision.image_std": [0.5, 0.5, 0.5]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let make_mm_tensor = |key: &str, shape: Vec<u64>, slot_idx: u64| {
+            let length = Dtype::BF16.byte_len(&shape).unwrap();
+            Tensor {
+                key: key.to_owned(),
+                dtype: Dtype::BF16,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 1,
+                    offset: slot_idx * tensorfs::format::ALIGN,
+                    length,
+                }),
+            }
+        };
+
+        let make_group = |n: usize, aligned_bytes: u64| {
+            (
+                BTreeMap::from([(
+                    GROUP_PINNED_SHARED,
+                    GroupMeta {
+                        kind: GroupKind::PinnedShared,
+                        aligned_bytes,
+                    },
+                )]),
+                vec![GROUP_PINNED_SHARED; n],
+            )
+        };
+
+        let chunk_ref_mm = store
+            .put_bytes(&vec![1u8; (8 * tensorfs::format::ALIGN) as usize])
+            .unwrap();
+
+        let mount_with_sibling = |arch: &str, model_cfg: Config, mm_tensors: Vec<Tensor>| {
+            let model_tensors = vec![
+                make_dummy_tensor("token_embd.weight", 0),
+                make_dummy_tensor("blk.0.attn_norm.weight", 1),
+                make_dummy_tensor("blk.1.attn_norm.weight", 2),
+                make_dummy_tensor("output.weight", 3),
+            ];
+            let (m_groups, m_tgroups) = make_group(model_tensors.len(), chunk_ref.length);
+            let (v_groups, v_tgroups) = make_group(mm_tensors.len(), chunk_ref_mm.length);
+            let hdr = Header::new_v2(
+                vec![chunk_ref.clone(), chunk_ref_mm.clone()],
+                None,
+                vec![
+                    ComponentV2 {
+                        component: Component {
+                            name: "model".into(),
+                            class: ClassRef::default(),
+                            config: model_cfg,
+                            tensors: model_tensors,
+                            assets: BTreeMap::from([("tokenizer.json".into(), tok_ref.clone())]),
+                            config_file: None,
+                        },
+                        arch: arch.into(),
+                        groups: m_groups,
+                        tensor_groups: m_tgroups,
+                    },
+                    ComponentV2 {
+                        component: Component {
+                            name: "mmproj".into(),
+                            class: ClassRef::default(),
+                            config: mmproj_cfg.clone(),
+                            tensors: mm_tensors,
+                            assets: BTreeMap::new(),
+                            config_file: None,
+                        },
+                        arch: tensorfs::format::COZY_ARCH_QWEN3_VL_VISION.into(),
+                        groups: v_groups,
+                        tensor_groups: v_tgroups,
+                    },
+                ],
+                Metadata::new(),
+            )
+            .unwrap();
+            let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            let ck = Arc::new(store.checkpoint(&href).unwrap());
+            let ws = CheckpointWeightStore::new();
+            mount_cozytensors_llm_into_store_with_registry(&reg, &ws, "model", &ck, Some("model"), false)
+                .unwrap()
+        };
+
+        let mm_tensors = || {
+            vec![
+                make_mm_tensor("v.patch_embd.weight", vec![4, 4], 0),
+                make_mm_tensor("v.position_embd.weight", vec![256, 4], 1),
+                make_mm_tensor("v.deepstack.1.fc1.weight", vec![4, 4], 2),
+                make_mm_tensor("v.deepstack.4.norm.weight", vec![16], 3),
+            ]
+        };
+
+        // 1. Qwen3-VL without inline `vision_config` adopts sibling `mmproj` and computes `deepstack_layers`.
+        let q3vl_cfg: Config = json!({
+            "model_type": "qwen3_vl",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "intermediate_size": 64,
+            "rope_scaling": { "mrope_section": [4, 2, 2] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mounted_q3vl = mount_with_sibling(COZY_ARCH_QWEN3_VL_LM, q3vl_cfg.clone(), mm_tensors());
+        assert!(mounted_q3vl.has_vision);
+        let parsed_q3vl: Qwen3VlConfig = serde_json::from_value(mounted_q3vl.config_json).unwrap();
+        let vis_q3vl = parsed_q3vl.vision.expect("Qwen3-VL must build vision config from sibling mmproj");
+        assert_eq!(vis_q3vl.depth, 6);
+        assert_eq!(vis_q3vl.hidden_size, 64);
+        assert_eq!(vis_q3vl.out_hidden_size, 32);
+        assert_eq!(vis_q3vl.num_position_embeddings, 256);
+        assert_eq!(vis_q3vl.deepstack_visual_indexes, vec![1, 4]);
+        assert_eq!(parsed_q3vl.deepstack_layers, 2);
+
+        // 2. Qwen3-VL with inline `vision_config` keeps inline config precedence over sibling `mmproj`.
+        let mut q3vl_inline = q3vl_cfg;
+        q3vl_inline.insert(
+            "vision_config".into(),
+            json!({
+                "depth": 12,
+                "hidden_size": 128,
+                "out_hidden_size": 32,
+                "num_heads": 8,
+                "intermediate_size": 256,
+                "patch_size": 16,
+                "spatial_merge_size": 2,
+                "deepstack_visual_indexes": [2]
+            }),
+        );
+        let mounted_inline = mount_with_sibling(COZY_ARCH_QWEN3_VL_LM, q3vl_inline, mm_tensors());
+        let parsed_inline: Qwen3VlConfig = serde_json::from_value(mounted_inline.config_json).unwrap();
+        let vis_inline = parsed_inline.vision.expect("inline vision_config preserved");
+        assert_eq!(vis_inline.depth, 12);
+        assert_eq!(vis_inline.hidden_size, 128);
+        assert_eq!(parsed_inline.deepstack_layers, 1);
+
+        // 3. Qwen3.5 without inline `vision_config` adopts sibling `mmproj`.
+        let q35_cfg: Config = json!({
+            "model_type": "qwen3_5",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "partial_rotary_factor": 0.5,
+            "rope_scaling": { "mrope_section": [2, 1, 1, 0] },
+            "intermediate_size": 64,
+            "full_attention_interval": 2,
+            "linear_conv_kernel_dim": 4,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 8
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let mounted_q35 = mount_with_sibling(COZY_ARCH_QWEN3_5_LM, q35_cfg, mm_tensors());
+        assert!(mounted_q35.has_vision);
+        let parsed_q35: Qwen35Config = serde_json::from_value(mounted_q35.config_json).unwrap();
+        let vis_q35 = parsed_q35.vision.expect("Qwen3.5 must build vision config from sibling mmproj");
+        assert_eq!(vis_q35.depth, 6);
+        assert_eq!(vis_q35.hidden_size, 64);
+        assert_eq!(vis_q35.out_hidden_size, 32);
+        assert_eq!(vis_q35.deepstack_visual_indexes, vec![1, 4]);
     }
 }
