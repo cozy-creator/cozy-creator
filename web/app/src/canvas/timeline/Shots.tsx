@@ -21,7 +21,7 @@ import { lay, timecode } from "./model"
 import { Strip } from "./Monitor"
 import { type Playback, Playhead, Ruler } from "./Player"
 import { clock, dividedAs, lasts, lengthIn, partSaid, resized, retold, withoutShot, withShot } from "./shots"
-import { CHANGED_S, doneOf, FIELD, isOneGo, markable, markedTo, type ShotsView, withMark, type Writes } from "./shotsView"
+import { CHANGED_S, doneOf, FIELD, isOneGo, markable, markedTo, type ShotsView, unrendered, withMark, type Writes } from "./shotsView"
 import { useDivision } from "./useDivision"
 import { type GenerationSpan, initialPlan, rateOf, type SourceTake, type VideoPlan } from "./videoPlan"
 import "./Shots.css"
@@ -69,7 +69,7 @@ function useUnchanged(view: NodeRecord) {
 
 function Write({ name, view, shots, slot }: Drawn<"write">) {
   const store = useCanvasStore()
-  const { plan, words, length, least, most, usual, longer } = shots
+  const { plan, words, length, least, most, usual } = shots
   const fps = rateOf(plan)
   const unchanged = useUnchanged(view)
   const [picked, pick] = useState<Picked>({ id: plan.generate[0].id })
@@ -109,8 +109,8 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
   const state = useDivision(name, view.asset?.tool ?? "", undivided, unsaid, (asked, answer) => keep(dividedAs(plan, asked.id, answer, asked.start)))
 
   const silent = plan.generate.findIndex((held) => !held.prompt.trim())
-  const why = oneGo || longer ? undefined : `Only one shot of up to ${most} s can be rendered for now`
-  const ready = oneGo || (longer && silent < 0)
+  const why = unrendered(plan, shots)
+  const ready = !why && (oneGo || silent < 0)
   const render = ready ? () => store.run(name) : undefined
   return (
     <>
@@ -166,7 +166,7 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
               <span>
                 {lasts(shot) / fps} s{said === lasts(shot) / fps ? ", from your words" : said && said < least && lasts(shot) === least * fps ? ", the shortest there is" : unsaid(shot) ? ", Auto" : ""}
               </span>
-              {state?.id === shot.id && <span role="status">{state.is === "reading" ? "Qwen4 reads it…" : "Qwen4 isn't free: it's divided once it renders"}</span>}
+              {state?.id === shot.id && <span role="status">{state.is === "reading" ? "Qwen4 reads it…" : why ? "Qwen4 isn't free" : "Qwen4 isn't free: it's divided once it renders"}</span>}
               {plan.generate.length > 1 && (
                 <button type="button" className="shot-back" onClick={() => remove(shot.id)}>
                   Remove
@@ -183,7 +183,7 @@ function Write({ name, view, shots, slot }: Drawn<"write">) {
         </div>
       </div>
       <RenderShots slot={slot} why={why} title={silent >= 0 && !oneGo ? `Shot ${silent + 1} says nothing yet` : undefined} long={`${Math.round(plan.frames / fps)} s`} onClick={render}>
-        {(oneGo || longer) && <RenderTime name={name} view={view} />}
+        {!why && <RenderTime name={name} view={view} />}
       </RenderShots>
     </>
   )
