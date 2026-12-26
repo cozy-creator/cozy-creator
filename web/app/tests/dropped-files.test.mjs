@@ -39,6 +39,7 @@ const { characterOf } = await load("canvas/character/model")
 const { ApiError } = await load("api/client")
 const { protectProjectView } = await load("app/view")
 const { nextProjectOrder } = await load("api/projectOrder")
+const { mergeValue, same } = await load("canvas/words")
 
 const settled = (ms = 60) => new Promise((done) => setTimeout(done, ms))
 let made = 0
@@ -55,7 +56,7 @@ const main = { output: "image", field: "image", path: "files/a.png", sha256: "aa
 const hero = { name: "hero", standing: "current", kind: "image", noun: "version", versions: 1, last_number: 1, prefixes: [{ number: 1, prefix: "aa", main }], version: 1, approved: 1, pinned: true, status: "", fields: { node_kind: "image" }, etag: "of hero", ...main }
 
 describe("While a dropped file is on its way to Calcifer", () => {
-  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets, beside, madeOn
+  let id, sent, drafts, uploads, refusal, called, machines, answered, worked, asked, away, outbox, store, placer, assets, client
   const gone = () => { if (away) throw new ApiError(0, { kind: "unavailable", code: "unreachable", message: "Cozy isn't answering" }) }
   const read = (list) => {
     const began = nextProjectOrder()
@@ -68,7 +69,6 @@ describe("While a dropped file is on its way to Calcifer", () => {
     drafts = new Map()
     uploads = []
     refusal = undefined
-    beside = (said) => said
     called = (name) => name
     machines = ["m"]
     answered = Promise.resolve()
@@ -77,7 +77,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
     away = false
     const etags = new Map()
     const held = new Map(list.map(({ name, fields }) => [name, fields]))
-    const client = {
+    client = {
       held: async () => {
         const upload = Promise.withResolvers()
         uploads.push(upload)
@@ -86,9 +86,8 @@ describe("While a dropped file is on its way to Calcifer", () => {
         return [[0, 64]]
       },
       put: async () => true,
-      patchAsset: async (_, name, { fields, typed, made_on }) => {
-        const said = beside({ ...fields, ...typed?.to })
-        madeOn = made_on
+      patchAsset: async (_, name, { fields, typed }) => {
+        const said = { ...fields, ...typed?.to }
         sent.push(`${name}: ${Object.values(said).map((value) => (typeof value === "string" ? value : JSON.stringify(value))).join()}`)
         const was = etags.get(name) ?? "none"
         const now = Object.fromEntries(Object.entries({ ...held.get(name), ...said }).filter(([, value]) => value !== null))
@@ -599,17 +598,60 @@ describe("While a dropped file is on its way to Calcifer", () => {
     assert.deepEqual(sent.slice(2), ["import ref", said("<ref>", "<hero>")])
   })
 
-  it("keeps another writer's clip beside one whose file is still coming", async () => {
+  /** The cut of `shot` with `clips`. */
+  const cut = (...clips) => ({ tracks: [{ clips: clips.map((clip) => (typeof clip === "string" ? { clip } : clip)) }] })
+  /** `shot` as an Edit that says `<hero>`, a file dropped into it, and Calcifer that merges each save by its heads, as it does. */
+  const editing = async () => {
+    const states = [{ heads: "s0", timeline: cut("<hero>") }]
+    const last = () => states.at(-1)
+    open({ ...card("shot"), fields: { node_kind: "video", timeline: cut("<hero>") } })
+    const readBack = () => {
+      const began = nextProjectOrder()
+      store.applyState({ id, assets: [{ ...card("shot"), fields: { node_kind: "video", timeline: last().timeline }, etag: last().heads }], entities: [], began, wholeBegan: began, heads: [last().heads] })
+    }
+    const save = (timeline) => { if (!same(timeline, last().timeline)) states.push({ heads: `s${states.length}`, timeline }) }
+    client.patchAsset = async (_, __, { fields, made_on }) => {
+      const was = last().heads, then = states.find(({ heads }) => heads === made_on?.timeline?.[0])
+      if ("timeline" in fields) save(then ? mergeValue(() => false, "timeline", then.timeline, fields.timeline, last().timeline) : fields.timeline)
+      return { etag: last().heads, was, fields: { timeline: last().timeline }, heads: [last().heads] }
+    }
+    readBack()
     await drop()
-    const cut = (...clips) => ({ tracks: [{ clips: clips.map((clip) => ({ clip })) }] })
-    // Another writer has added `<theirs>` since the page read the cut, and Calcifer merges it.
-    beside = (said) => ({ timeline: cut(...said.timeline.tracks[0].clips.map(({ clip }) => clip), "<theirs>") })
-    const { fields, heads } = await store.patchInTurn("shot", { timeline: cut("<hero>", "<ref>") }, { timeline: ["h0"] })
-    beside = (said) => said
-    assert.deepEqual([madeOn, fields.timeline], [{ timeline: ["h0"] }, cut("<hero>", "<ref>", "<theirs>")])
-    await landed()
-    assert.deepEqual([sent.at(-1), madeOn], [`shot: ${JSON.stringify(cut("<hero>", "<ref>", "<theirs>"))}`, { timeline: heads }])
-  })
+    // As the editor does it (VideoEditor.tsx): what a draft was drawn from, until the box is read.
+    let drawn = null
+    const commit = async (timeline) => {
+      drawn ??= store.drawnFrom("shot", "timeline")
+      await store.patchInTurn("shot", { timeline }, { timeline: drawn })
+      drawn = timeline
+    }
+    return { commit, save, readBack, clips: () => last().timeline.tracks[0].clips, letGo: () => { drawn = null } }
+  }
+
+  for (const [does, next, both] of [
+    ["trimmed", cut("<hero>", { clip: "<ref>", out: 40 }), [{ clip: "<hero>" }, { clip: "<ref>", out: 40 }, { clip: "<theirs>" }]],
+    ["taken out", cut("<hero>"), [{ clip: "<hero>" }, { clip: "<theirs>" }]],
+    ["moved", cut("<ref>", "<hero>"), null],
+  ]) {
+    it(`has a new clip that's ${does} before and after its file is there, once and as the person left it`, async () => {
+      for (const when of ["coming", "there", "read"]) {
+        const { commit, readBack, clips, letGo } = await editing()
+        await commit(cut("<hero>", "<ref>"))
+        if (when !== "coming") await landed()
+        if (when === "read") { readBack(); letGo() }
+        await commit(next)
+        await landed()
+        assert.deepEqual(clips(), next.tracks[0].clips, when)
+      }
+      if (!both) return
+      // Another writer adds a clip while the file is coming.
+      const { commit, save, clips } = await editing()
+      await commit(cut("<hero>", "<ref>"))
+      save(cut("<hero>", "<theirs>"))
+      await commit(next)
+      await landed()
+      assert.deepEqual(clips(), both)
+    })
+  }
 
   it("shows a cut whole while its files come one by one", async () => {
     placer.add([picture("one.png"), picture("two.png")], { x: 0, y: 500 })

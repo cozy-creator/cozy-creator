@@ -177,15 +177,14 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
   const armed = useRef<{ index: number; side: "in" | "out" } | null>(null)
   const writing = useRef(false)
   const pendingWrite = useRef<{ timeline: unknown } | null>(null)
-  // What the draft was made from: the cut as it's drawn, the one it's to be saved over, and the heads that one's at. None: a version's cut goes back whole.
-  const from = useRef<{ drawn: unknown; now: unknown; heads: string[] } | null>(null)
+  // The cut the draft was drawn from. None: a version's goes back whole.
+  const drawn = useRef<{ timeline?: unknown }>({})
   const drafting = useRef(false)
   drafting.current = draft !== null
   const begin = useCallback(() => {
     if (drafting.current) return
     const targetName = resolveName()
-    const read = viewed || !targetName ? null : store.readAt(targetName, "timeline")
-    from.current = read?.heads.length ? { drawn: read.value, now: read.value, heads: read.heads } : null
+    drawn.current = viewed || !targetName ? {} : { timeline: store.drawnFrom(targetName, "timeline") }
   }, [resolveName, store, viewed])
   const flushWrite = useCallback(async () => {
     if (writing.current || !pendingWrite.current) return
@@ -200,10 +199,8 @@ export function VideoEditor({ name, settings }: { name: string; settings?: React
         writing.current = false
         return
       }
-      const base = from.current
-      const timeline = base ? mergeValue(() => false, "timeline", base.drawn, fields.timeline, base.now) : fields.timeline
-      const answer = await store.patchInTurn(targetName, { timeline }, base ? { timeline: base.heads } : undefined)
-      if (answer.heads?.length) from.current = { drawn: fields.timeline, now: answer.fields?.timeline ?? null, heads: answer.heads }
+      const answer = await store.patchInTurn(targetName, fields, drawn.current)
+      drawn.current = fields
       answered = answer.etag
       for (const warning of answer.warnings ?? []) say(warning)
     } catch (error) {

@@ -397,6 +397,8 @@ interface LeftOut {
 interface Saying {
   id: NodeId
   fields: Record<string, unknown>
+  /** What the person changed each of them from, where it isn't what's kept here (`patchInTurn`). */
+  drawn: Record<string, unknown>
 }
 /** Whether `body` changes any field. */
 const saysAny = (body: AssetPatch) => Object.keys({ ...body.fields, ...body.typed?.fields }).length > 0
@@ -4832,8 +4834,8 @@ export class CanvasStore {
     return sent
   }
 
-  private saying(id: NodeId, fields: Record<string, unknown>): Saying {
-    const saying = { id, fields }
+  private saying(id: NodeId, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Saying {
+    const saying = { id, fields, drawn }
     this.sayings.add(saying)
     return saying
   }
@@ -4960,7 +4962,7 @@ export class CanvasStore {
         if (lost) then.push(() => this.unasked(id, rest.take!, question ?? "", new ApiError(409, { kind: "conflict", code: FILE_NOT_SAVED, message: "A file it names wasn't saved" })))
       }
       for (const left of this.unsaid.get(id)?.values() ?? []) left.full = change(left.full)
-      for (const saying of this.sayings) if (saying.id === id) saying.fields = all(saying.fields)
+      for (const saying of this.sayings) if (saying.id === id) Object.assign(saying, { fields: all(saying.fields), drawn: all(saying.drawn) })
     }
     renamed()
     for (const keep of then) keep()
@@ -5282,46 +5284,55 @@ export class CanvasStore {
     return this.setFields(name, { [field]: value }, edit)
   }
 
-  /** What `field` of box `name` says, and the heads it was read at. */
-  readAt(name: string, field: string): { value: unknown; heads: string[] } | null {
+  /** What `field` of box `name` says as a draft of it is begun: what's drawn on (`patchInTurn`). */
+  drawnFrom(name: string, field: string): unknown {
     const rec = this.get(name)
-    return rec ? { value: rec.asset?.fields?.[field] ?? null, heads: this.headsOf(rec.serverName ?? rec.localName) } : null
+    if (rec) this.begin(rec.id, field, true)
+    return rec?.asset?.fields?.[field] ?? null
   }
 
-  /** Saves `fields` of box `name`, in its turn. A field that names what's still being saved goes without that, and the answer has it as the page does:
-   *  with that still in it. */
-  patchInTurn(name: string, fields: Record<string, unknown>, madeOn?: Record<string, string[]>): Promise<AssetPatched> {
+  /** Saves `fields` of box `name`, in its turn. What each was `drawn` from is what this changed: that goes onto the newest there is of it here by
+   *  then, a save of what it names (`oweNames`) included. One without goes whole. */
+  patchInTurn(name: string, fields: Record<string, unknown>, drawn: Record<string, unknown> = {}): Promise<AssetPatched> {
     const rec = this.get(name)
     if (!rec) return Promise.reject(new Error(`Unknown box ${name}`))
+    const { id } = rec
     const edit = this.step(`Set ${this.fieldLabels(fields)} on ${rec.localName}`, [rec.localName])
-    const saying = this.saying(rec.id, fields)
+    const saying = this.saying(id, fields, drawn)
     let asked: AssetPatch | undefined
+    const body = (): AssetPatch => {
+      const said = { ...this.goingOut(saying) }
+      const madeOn: Record<string, string[]> = {}
+      const from = this.typedFrom.get(id)
+      for (const field of Object.keys(said)) {
+        const base = from?.get(field)
+        if (!base?.heads.length || !(field in saying.drawn)) continue
+        said[field] = mergeValue(this.proseOf(id), field, saying.drawn[field], said[field], this.unsaid.get(id)?.get(field)?.full ?? base.value)
+        madeOn[field] = base.heads
+      }
+      const goes = this.goAll(id, said)
+      for (const [field, sent] of Object.entries(goes ?? {})) if (from?.has(field)) from.get(field)!.sent = sent
+      return { fields: goes, ...(Object.keys(madeOn).length ? { made_on: madeOn } : {}) }
+    }
     return new Promise((done, refused) => {
-      this.act(rec.id, {
-        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= { fields: this.goAll(rec.id, this.goingOut(saying)), ...(madeOn ? { made_on: madeOn } : {}) }), write),
+      this.act(id, {
+        send: (served, write) => this.client.patchAsset(this.projectId!, served, (asked ??= body()), write),
         edit,
         done: (answer) => {
-          const left = this.unsaid.get(rec.id)
-          const late = Object.keys(fields).filter((field) => left?.has(field))
-          if (late.length) {
-            // What's left out goes later onto what this made of it, and what others changed is in that too (cl-1684).
-            const from = this.typedFrom.get(rec.id) ?? new Map()
-            for (const field of late) from.set(field, { value: left!.get(field)!.sent, heads: answer.heads ?? [], sent: left!.get(field)!.sent })
-            this.typedFrom.set(rec.id, from)
-            this.typedAnswered(rec.id, answer)
-          }
-          this.went(rec.id, saying.fields)
-          done(late.length ? { ...answer, fields: { ...answer.fields, ...Object.fromEntries(late.map((field) => [field, left!.get(field)!.full as JsonValue])) } } : answer)
+          this.typedAnswered(id, answer, asked!.fields, true)
+          this.went(id, saying.fields)
+          done(answer)
         },
         refused: (error) => {
-          this.disown(rec.id, this.goingOut(saying))
+          this.disown(id, this.goingOut(saying))
+          for (const field of Object.keys(fields)) delete this.typedFrom.get(id)?.get(field)?.sent
           refused(error)
         },
         gone: () => refused(new Error(`Box ${name} was deleted`)),
       })
       const now = (sent: Readonly<Record<string, unknown>>) => Object.fromEntries(Object.entries(sent).map(([field, value]) => [field, field in fields ? fields[field] : value]))
-      this.changeWords(rec.id, ({ sentFields }) => ({ sentFields: now(sentFields) }))
-      this.oweNames(rec.id, fields, edit)
+      this.changeWords(id, ({ sentFields }) => ({ sentFields: now(sentFields) }))
+      this.oweNames(id, fields, edit)
     })
   }
 
