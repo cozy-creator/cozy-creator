@@ -601,7 +601,6 @@ async fn denoise_by_block<'r>(
         .with_seq_axis(1)
         .with_policy(policy.kv_policy)
         .with_disk_spill(true)
-        .with_encrypt_disk(true)
         .with_staging_slots(2);
     if effective_vram > 0 && policy.kv_policy == KvResidencyPolicy::Auto {
         let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");

@@ -1903,7 +1903,6 @@ async fn denoise_h3_ref2va_with_kv_cache<'r>(
         .with_seq_axis(1)
         .with_policy(kv_policy)
         .with_disk_spill(true)
-        .with_encrypt_disk(true)
         .with_staging_slots(2);
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
 
