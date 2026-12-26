@@ -2145,7 +2145,14 @@ fn validate_with_dropped(
                     problems.push(format!("{err}."));
                 }
             }
-            Some(value) => problems.extend(check_field(field, value, &field.name)),
+            Some(value) => match super::goes::most_seconds(callable, &field.name) {
+                // The length of what's made in as many goes as it takes.
+                Some(most) => {
+                    let constraints = Constraints { le: Some(most), lt: None, ..field.constraints.clone() };
+                    problems.extend(check_field(&Field { constraints, ..field.clone() }, value, &field.name));
+                }
+                None => problems.extend(check_field(field, value, &field.name)),
+            },
         }
     }
     if problems.is_empty()

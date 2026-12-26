@@ -29,6 +29,7 @@ use crate::{api::{Api, IdempotencyKey, Refusal, parse}, hub::jobs::Job, project:
 pub(crate) mod bind;
 pub(crate) mod clip;
 pub(crate) mod files;
+pub(crate) mod goes;
 pub(crate) mod report;
 pub(crate) mod spec;
 pub(crate) mod target;
@@ -971,8 +972,12 @@ fn given(submit: &SubmitRun) -> Vec<(PathBuf, String)> {
 
 /// What a run was asked, from the spec it was sent: its payload, the models and LoRAs it chose as `input`'s `models` takes them,
 /// and its seed. None for what no one asked with a payload.
-pub(crate) fn asked(row: &crate::store::RunRow) -> Option<api::calcifer::RunAsked> {
-    let mut input: serde_json::Map<String, serde_json::Value> = serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?;
+/// One made in several goes was asked for all of them (`prompt`), not for the one it was last sent.
+pub(crate) fn asked(row: &crate::store::RunRow, prompt: &Prompt) -> Option<api::calcifer::RunAsked> {
+    let mut input: serde_json::Map<String, serde_json::Value> = match &prompt.goes {
+        Some(goes) => goes.asked().clone(),
+        None => serde_json::from_str(row.spec.payload.as_ref()?.get()).ok()?,
+    };
     let seed = input.get("seed").and_then(serde_json::Value::as_i64);
     let reference = |source: &str, model: &str, manifest: &str, release: &str| match (source, manifest, release) {
         (source, ..) if !source.is_empty() => source.to_owned(),
@@ -1014,12 +1019,14 @@ pub(crate) struct Prompt {
     pub(crate) unwritten: Option<Unwritten>,
     #[serde(default)]
     pub(crate) asked: api::calcifer::AskedPrompt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) goes: Option<Box<api::calcifer::goes::Goes>>,
 }
 
 impl Prompt {
     /// The job that keeps it; none when there's nothing to keep.
     pub(crate) fn job(&self) -> Option<Vec<u8>> {
-        (self.unwritten.is_some() || !self.asked.is_empty()).then(|| serde_json::to_vec(self).expect("serializes"))
+        (self.unwritten.is_some() || !self.asked.is_empty() || self.goes.is_some()).then(|| serde_json::to_vec(self).expect("serializes"))
     }
 }
 
@@ -1285,6 +1292,18 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // The price its renter agreed to (`POST /v1/run-quotes`), which a `new` run is admitted on: dropped here since cl-716 B, so every
     // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
+    // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
+    let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
+        if ask.project.is_none() && purpose == For::Run {
+            let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
+            return Err(Error::new(Kind::Usage, "project_needed", said).next("cozy project create"));
+        }
+        let (payload, files, _) = goes.go(false);
+        (submit.spec.payload, submit.spec.inputs) = (Some(bind::json_object(&payload)), files);
+        submit.goes = Some(Box::new(goes));
+    }
+    let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
@@ -1317,7 +1336,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, size, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -1393,9 +1412,18 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             mode: direct_enhancer_mode,
         };
         if let Some(rewriting) = prompt.rewriting() {
-            notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-            unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+            match submit.goes.as_mut() {
+                Some(goes) => goes.divide = true,
+                None => {
+                    notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
+                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+                }
+            }
         }
+    }
+    if let Some(goes) = &submit.goes {
+        let words = if goes.divide { "Qwen4 divides its description over them first." } else { "Each gets the prompt as it's written." };
+        notes.push(Note { level: NoteLevel::Info, message: format!("It's made in {} segments, one after the other, each from the end of the one before. {words}", goes.count()) });
     }
     // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
     // for it, go where named, warned.

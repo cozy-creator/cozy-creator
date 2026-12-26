@@ -1065,6 +1065,10 @@ pub struct GoesOnSpec {
     pub most: u32,
     /// The frames carried in from the go before.
     pub carries: u32,
+    /// How a go's words are put together from a divided description: `{on}` (how the go before ended, empty in the first), `{look}`,
+    /// `{people}`, `{place}`, `{light}`, `{camera}`, `{sound}`, `{music}`, `{happens}` and `{ends}`, each a sentence or empty. A line
+    /// whose names all come to nothing gets "N/A".
+    pub words: &'static str,
 }
 
 /// Static descriptor for one callable entrypoint exposed by a model plugin.
@@ -1591,7 +1595,7 @@ impl ModelSpec {
         if let Some(goes) = ep.goes_on {
             func.insert("goes_on".into(), json!({
                 "length": goes.length, "pickup": goes.pickup, "fps": goes.fps, "every": goes.every,
-                "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries,
+                "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries, "words": goes.words,
             }));
         }
 

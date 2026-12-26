@@ -698,7 +698,8 @@ fn resolve_duration_and_frames(
                  (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
             )));
         }
-        let aligned = frames_for_duration(d).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        // By its frames, not its whole seconds: a go of a longer shot ends where the next one begins.
+        let aligned = align_num_frames((raw_d * f64::from(H3_FPS)).round() as u32).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         let bounded = clamp_min_frames_with_warning(aligned, &format!("duration {d} s"), warnings);
         return Ok((d, bounded, explicit_duration));
     }

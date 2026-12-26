@@ -4199,13 +4199,14 @@ async fn retry(
     if row.kind != RunKind::Call {
         return Err(Refusal(Error::new(Kind::Usage, "retry_call_only", format!("{name} is no call of a function: nothing to retry"))));
     }
-    let (Some(hub), Some(asked)) = (row.hub.as_ref(), crate::runs::asked(&row)) else {
+    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
+    let (Some(hub), Some(asked)) = (row.hub.as_ref(), crate::runs::asked(&row, &prompt)) else {
         let said = format!("{name} ran local code, which goes from its folder");
         return Err(Refusal(Error::new(Kind::Usage, "retry_local_code", said).next(format!("cozy run {} …", row.target))));
     };
-    // One that ended before its prompt was rewritten has that done now.
-    let prompt = api.calcifer.prompt(&row).map_err(|e| Refusal(Error::internal("store_unreadable", e.to_string())))?;
-    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string());
+    // One that ended before its prompt was rewritten has that done now; one of several goes, whose words are divided, again.
+    let divided = prompt.goes.as_ref().is_some_and(|goes| goes.divides()).then(|| "qwen4".to_owned());
+    let rewriter = prompt.unwritten.map(|unwritten| unwritten.rewriting.mode.to_string()).or(divided);
     // Its input as it was bound: what its words named is in it already.
     let ask = api::calcifer::RunRequest { target: asked.target, input: Some(asked.input), hub: hub.to_string(), project: Some(project.id.clone()), plain: true, rewriter, ..Default::default() };
     vault::project_reply(&api, Some(&id), async {
@@ -4928,6 +4929,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         }
         None => None,
     };
+    let goes = package.callable(&renderer.function).map_or(1, |callable| crate::runs::goes::count(&callable, request.as_ref().and_then(Value::as_object).unwrap_or(&made)));
     let size = match cost.as_ref().filter(|cost| cost.sized()) {
         Some(cost) => cost.size.clone(),
         None => v1::JobSize::of(&Value::Object(made)),
@@ -4941,7 +4943,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
 }
 
@@ -7285,6 +7287,8 @@ impl Walk {
             };
             let mut active_enhanced: Option<format::EnhancedPrompt> = None;
             let mut enhance_note: Option<String> = None;
+            // Longer than its model makes in one go: its words are divided over them as it's sent, not rewritten.
+            let (long, mut divide) = (crate::runs::goes::count(&callable, &fields) > 1, false);
             let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
             if enhancer_mode != ::api::canonical_prompt::EnhancerMode::Off
                 && binder::primary_prompt_field(&callable).is_some()
@@ -7301,7 +7305,8 @@ impl Walk {
                 let eligible = ::api::builtins::find(&package.name).is_some()
                     || iface.prompt_guide.is_some()
                     || take_rewriter.is_some();
-                if eligible {
+                divide = long;
+                if eligible && !long {
                     let cached_ep = if is_auto {
                         asset
                             .enhanced
@@ -7622,7 +7627,7 @@ impl Walk {
                 })?;
             }
             let made_for_submit = effective_made.as_ref().unwrap_or(&asset.made);
-            self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref()).await
+            self.submit(&under, input, prompt, &package, asset, made_for_submit, pending, &settling, &stands, member, &unused, plate.as_ref(), divide).await
         };
         let sent = tokio::select! {
             sent = sent => sent,
@@ -7851,6 +7856,7 @@ impl Walk {
             stays: package.callable(&renderer.function).map(|callable| api::calcifer::tool::stays(&callable)).unwrap_or_default(),
             placed: target.any,
             prompt: AskedPrompt::default(),
+            goes: None,
         };
         Ok(Ready { submit, offer })
     }
@@ -7858,7 +7864,7 @@ impl Walk {
     /// Sends `input` to the function `package` names on one of the pending's machines (`ready`), as an ordinary run under `key`, recorded as
     /// pending (with `settle`: what it settles of the walk) in one write before it is sent. Its seed goes on top.
     #[allow(clippy::too_many_arguments)]
-    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>) -> Result<(), Error> {
+    async fn submit(&self, key: &str, mut payload: Map<String, Value>, prompt: AskedPrompt, package: &Package, asset: &format::Asset, made: &Map<String, Value>, mut pending: Pending, settle: &impl Fn(&mut folder::WalkFile), stands: &impl Fn(&folder::Owed) -> bool, member: host::Member, unused: &[Unused], plate: Option<&video_timeline::Plate>, divide: bool) -> Result<(), Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(&asset.name, "its tool has no function to run".into()))?;
         let name = asset.name.clone();
         if let Some(seed) = pending.version.seed.filter(|_| renderer.accepts.contains("seed")) {
@@ -7869,6 +7875,13 @@ impl Walk {
         let priority = pending.take.as_ref().map(|take| take.priority()).unwrap_or_default();
         let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
+        let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
+        if let Some(goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+            let (payload, files, _) = goes.go(false);
+            (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
+            self.say(Told::Said { message: format!("{name}: made in {} segments, one after the other.", goes.count()), name: Some(name.clone()) });
+            submit.goes = Some(Box::new(goes));
+        }
         submit.warnings.extend(unused.iter().map(|unused| Warning { code: api::calcifer::MENTION_UNUSED.into(), message: unused.line(&name) }));
         // Sent here alone, which asks nothing (cl-1066): said once, as the box's render goes (cl-897).
         if submit.on.is_local() && pending.target.on.len() == 1
@@ -8998,6 +9011,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         function: named,
         models,
         size: cost.as_ref().map_or_else(|| v1::JobSize::of(&payload), |cost| cost.size.clone()),
+        goes: 1,
         gpus: row.spec.gpus,
         files_bytes: match (&read, row.project_root.as_deref().is_some_and(vault::encrypted)) {
             (Some(read), true) => files_bytes(read, function, &payload, row.spec.inputs.iter().map(|input| (input.media_type.as_str(), input.length))),
@@ -9038,7 +9052,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
 /// offers, and a line for each machine that didn't answer.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -9054,7 +9068,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

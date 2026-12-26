@@ -2062,6 +2062,8 @@ impl<'a> Binder<'a> {
             match field.ty.plain() {
                 Type::Int | Type::Float if value.is_number() => {
                     let (low, high) = limits(field);
+                    // The length of what's made in as many goes as it takes.
+                    let high = crate::runs::goes::most_seconds(self.call.callable, key).or(high);
                     let at = value.as_f64().unwrap_or_default();
                     let held = at.clamp(low.unwrap_or(f64::NEG_INFINITY), high.unwrap_or(f64::INFINITY));
                     if held != at {

@@ -313,6 +313,8 @@ pub(crate) struct Job {
     pub function: String,
     pub models: Vec<v1::ModelRef>,
     pub size: JobSize,
+    /// How many goes it's made in, one after the other, each of `size`; 0 or 1: one.
+    pub goes: u32,
     /// The user's GPU count; 0: the machine chooses.
     pub gpus: u32,
     /// About what its files take where a machine keeps them in memory (`api::output_capacity::files`). 0: its project isn't encrypted.
@@ -867,6 +869,11 @@ async fn offered(api: &Arc<Api>, jobs: &[Job], machines: &[On], pictured: &[Resu
                 }
                 let supports_remote = picture.frame.node.has_capability(v1::node_cap::REMOTE_ARTIFACTS_V1);
                 let mut quotes = quote(picture, &asks, now);
+                for (&at, offer) in mine.iter().zip(&mut quotes) {
+                    if let (2.., Some(start), Some(finish)) = (jobs[at].goes, offer.start_at_ms, offer.finish_at_ms) {
+                        offer.finish_at_ms = Some(start + (finish - start) * i64::from(jobs[at].goes));
+                    }
+                }
                 if supports_remote {
                     for (&at, offer) in mine.iter().zip(&mut quotes) {
                         offer.colocation_hits = jobs[at]
