@@ -181,7 +181,7 @@ pub enum SlotMountKind {
         extract_slot_config: Option<SlotConfigExtractFn>,
     },
     /// Mount a qualified native LLM text encoder (resolved through [`crate::LlmArchRegistry`])
-    /// from either TensorFS `.cozytensors` or standalone `.gguf` (+ sibling `mmproj*.gguf`).
+    /// from a TensorFS `cozytensors/2` checkpoint.
     /// When `max_layers` is set, clamps the mounted slot config depth (`config_json_for_depth`).
     /// When no native TE is present and `fallback_template` is set, configures the fallback
     /// `InvocationEnv::text_encoder()` bridge template cleanly.
