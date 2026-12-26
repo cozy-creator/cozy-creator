@@ -111,7 +111,7 @@ async fn judged_in(api: &Arc<Api>, id: &str, asked: &FitAsk) -> Result<Fit, Refu
     };
     let hub = api.machines.hubs.default_origin();
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let asking = (!boxes.is_empty()).then(|| super::Asking::of(&project.folder)).flatten();
+    let asking = (!boxes.is_empty()).then(|| super::Asking::of(api, &project.folder)).flatten();
     let estimating = estimates(api, &project.id, &dir, &hub, boxes, asking.as_ref());
     // A machine that hasn't said what it has can't be judged: nothing is said of it.
     let Some(gpus) = gpus(api) else { return Ok(Fit { estimates: estimating.await, ..Fit::default() }) };
@@ -299,6 +299,13 @@ fn size_of(made: &Map<String, Value>) -> JobSize {
 /// As a card's memory is sold: a GB is 2^30 bytes.
 fn gb(bytes: u64) -> String {
     format!("{} GB", (bytes as f64 / (1u64 << 30) as f64).round().max(1.0))
+}
+
+/// `ms` on `machine` and what that costs, if it costs: `about 22 min on rensuke, about $0.57`.
+pub(crate) fn takes(api: &Api, machine: &On, ms: i64) -> String {
+    let price = match machine { On::Machine(name) => api.machines.hourly(name), _ => None };
+    let price = price.filter(|hourly| *hourly > 0).map(|hourly| format!(", {}", per_render(hourly, ms as f64))).unwrap_or_default();
+    format!("{} on {machine}{price}", about(ms as f64 / 1e3))
 }
 
 fn about(seconds: f64) -> String {

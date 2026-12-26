@@ -3001,6 +3001,11 @@ impl Calcifer {
             }
             Ok::<_, StoreError>(events)
         })?;
+        // Its clock is made again, for this go.
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            (live.clock, live.width) = (None, 0);
+            live.gpu_indices.clear();
+        }
         self.publish(id, events);
         Ok(true)
     }
