@@ -173,3 +173,19 @@ it("never says that it's as new as a read with a box in it from before that", as
     assert.deepEqual([...new Set(since)], [shown])
   }
 })
+
+it("takes nothing the stream says late of a box that was read since", async () => {
+  const { bridge, say, next, until, photos } = await page(whole(1, box("hero", ["n1"]), box("other", ["a"])))
+  bridge.readAgain("p", ["hero"])
+  const read = await next("hero")
+  read.answer({ found: [box("hero", ["n4"])], gone: [], heads: ["h4"], covered: at(4) })
+  await until(() => photos("hero")[0] === "n4")
+  say(changed(at(2), [box("hero", ["n2"]), box("other", ["b"])]))
+  await until(() => photos("other")[0] === "b")
+  assert.deepEqual(photos("hero"), ["n4"])
+  say(changed(at(3), [box("other", ["c"])], ["hero"]))
+  await until(() => photos("other")[0] === "c")
+  assert.deepEqual(photos("hero"), ["n4"])
+  say(changed(at(5), [box("hero", ["n5"])]))
+  await until(() => photos("hero")[0] === "n5")
+})

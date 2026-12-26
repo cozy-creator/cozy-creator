@@ -1,6 +1,6 @@
 // What the page reads that api/calcifer.ts, which api generates, does not declare: its own state, and JSON the API leaves
 // untyped, read as far as the page reads it.
-import type { NewMachine, ProjectState } from "./api/calcifer"
+import type { NewMachine, ProjectEventCursor, ProjectState } from "./api/calcifer"
 
 
 
@@ -44,8 +44,8 @@ export type Rent = Omit<Extract<NewMachine, { kind: "rent" }>, "kind">
 /** A project as this page holds it, with a page-local read-start order and any entities named by an older project file. */
 /** `headsOf`: the project document's heads each asset read alone was read at; the rest were read at `heads`. `wholeBegan`: when the last
  *  read of the whole project began; a read of some of its boxes says nothing of the others (`began` is that read's). `beganOf`: when the
- *  read of each asset read alone since then began. */
-export type Project = ProjectState & { began?: number; wholeBegan?: number; beganOf?: Record<string, number>; entities?: Entity[]; headsOf?: Record<string, string[]> }
+ *  read of each asset read alone since then began. `coveredOf`: the stream's event that read covers, as `covered` is the whole's. */
+export type Project = ProjectState & { began?: number; wholeBegan?: number; beganOf?: Record<string, number>; coveredOf?: Record<string, ProjectEventCursor>; entities?: Entity[]; headsOf?: Record<string, string[]> }
 
 /** A callable function declared by `cozy.package/1` (`functions`) or legacy `cozy.package.interface/1` (`entrypoints`). */
 export interface TargetFunction {
