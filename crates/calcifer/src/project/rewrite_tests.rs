@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, stage},
+    Project, apply, assets, db, folder, format::{self, Doc}, migrate_tests::build_test_api, nodes, plain_tests::{deep, first_run, priority, stage},
     vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault}, vlm_routes,
 };
 use crate::{api::Api, store::{NewRun, RunFilter, RunJournal as _, Task}};
@@ -102,6 +102,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
             let ran = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await;
             let (target, payload) = ran.unwrap_or_else(|_| panic!("no run was recorded: {said}"));
+            assert_eq!(priority(&api, &project).await, api::machine::Priority::Normal, "a render, its rewrite too, pauses no other: {said}");
             if let Some(words) = sends {
                 assert!(target.contains(TOOL), "{said}: {target}");
                 assert_eq!(payload["prompt"]["text"], json!(words), "{said}");

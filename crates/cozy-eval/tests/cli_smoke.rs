@@ -261,7 +261,7 @@ fn cli_bare_filenames_lora_forwarding_and_multi_model_label_refusal() {
     };
     let models = vec!["flux-3-klein".to_owned()];
     let agg = aggregate_report(std::slice::from_ref(&row), &models, &Default::default());
-    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+    let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
     let report = EvalReport::build(
         proto,
         models,
@@ -576,7 +576,7 @@ fn cli_ev020_compare_indeterminate_paired_parity_and_uninspectable_video_fail_cl
             .collect();
         let model_names: Vec<String> = models.iter().map(|s| (*s).to_owned()).collect();
         let agg = aggregate_report(&rows, &model_names, &std::collections::BTreeMap::new());
-        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default(), None).unwrap();
+        let gate = evaluate_gate(&proto, &agg, &GateThresholds::default()).unwrap();
         EvalReport::build(proto, model_names, vec![EvalTrack::TextToImage], agg, gate, rows).unwrap()
     };
 
@@ -1407,12 +1407,15 @@ fn cli_bench_rc_no_vlm_conflicts_and_native_scorer_coverage() {
     assert_eq!(ssim_sc["dinov2_i"], json!({"configured": false, "measured_records": 0}));
 
     // 4c. Live (non-dry-run) `bench rc --no-vlm --dinov2-weights` hits cache, skips VLM, and runs SSIM + DINOv2-I.
+    // Only the machine's memory limit is asked for.
+    std::fs::write(dir.path().join("cozy.sh"), "#!/bin/sh\necho '{\"status\": {\"gpus\": [{\"index\": 0}]}}'\n").unwrap();
+    assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(dir.path().join("cozy")).status().unwrap().success());
     let rep_rc = dir.path().join("rep_rc_no_vlm");
     let rc_run = Command::new(bin)
         .args(["bench", "rc", "--machine", "unused", "--version", "0.30.0-rc.1", "--gpu", "h100-sxm5-80gb",
             "--suite", suite_path.to_str().unwrap(), "--models", "flux.3-klein", "--cases", "edit",
             "--cache-dir", cache_dir.to_str().unwrap(), "--out", rep_rc.to_str().unwrap(),
-            "--cozy-bin", dir.path().join("no-cozy").to_str().unwrap(),
+            "--cozy-bin", dir.path().join("cozy").to_str().unwrap(),
             "--no-vlm", "--dinov2-weights", dino_weights.to_str().unwrap()])
         .output()
         .unwrap();

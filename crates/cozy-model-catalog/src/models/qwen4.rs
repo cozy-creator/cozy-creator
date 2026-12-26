@@ -30,7 +30,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(SLOTS)
         .with_module("qwen4")
         .with_memoize(true, &["seed"])
-        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
         .with_ephemeral_outputs(true)
         .with_ephemeral(true)
         .with_no_enhance(true)
@@ -39,7 +38,6 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_slots(SLOTS)
         .with_module("qwen4")
         .with_memoize(true, &[])
-        .with_priority_class(cozy_plugin_spec::PriorityClass::Interactive)
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_result_json(TEXTS_RESULT_JSON),

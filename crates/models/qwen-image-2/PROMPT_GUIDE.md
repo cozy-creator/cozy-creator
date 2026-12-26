@@ -29,7 +29,3 @@ Output **ONLY** the final prompt text as one continuous paragraph (no headings, 
   - When outpainting or extending borders, keep the existing original content intact unless the user also asked to modify it.
   - When placing a referenced subject into a new scene, carry over only what the user asked for without copying the reference photo's unrelated background.
   - When the user asks to change medium/style or uses an image only as a pose/composition guide, state that explicitly without locking unintended source traits.
-
-## Inferable Parameters (when structured `params` output is requested)
-- `aspect_ratio`: set only when the user describes framing or orientation (e.g., wide/cinematic/panoramic -> `"16:9"`, ultrawide -> `"21:9"`, vertical/tall/phone -> `"9:16"`, portrait -> `"3:4"`, landscape -> `"4:3"`, square -> `"1:1"`); omit when no framing is implied.
-- `edit_frame.preserve_interior`: set `true` **only** for pure outpainting / canvas expansion where the original interior image content should remain untouched; set `false` (or omit) whenever the prompt modifies, restyles, or swaps subjects inside the image.

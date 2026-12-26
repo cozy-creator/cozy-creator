@@ -23,6 +23,7 @@ use ::api::{
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
+    machine::Priority,
     param_inference::{
         InferableParamSpec, collect_explicit_fields, collect_inferable_params,
         sanitize_param_value,
@@ -162,8 +163,7 @@ pub(crate) struct PromptFor<'a> {
     pub interface: Option<&'a Interface>,
     pub made: &'a Map<String, Value>,
     pub canonical: &'a CanonicalPrompt,
-    /// Raw inputs for this call (used to detect active nested containers like `edit_frame` and
-    /// derive explicit user-locked keys when `explicit_fields` is `None`).
+    /// Raw inputs for this call (used to detect an `edit_frame` and derive explicit user-locked keys when `explicit_fields` is `None`).
     pub explicit_inputs: &'a Map<String, Value>,
     /// Optional pre-captured set of user-explicit fields (taken before schema defaults or
     /// normalization, e.g. on direct `cozy run`). When `None`, derived from `explicit_inputs`.
@@ -193,7 +193,8 @@ pub(crate) struct Place {
     /// Nobody named the machine in `on` for it: were that one lost, the rewrite is placed again.
     pub placed: bool,
     pub hub: String,
-    pub speculative: bool,
+    /// `Interactive`: someone asked for this rewrite and waits. `Normal`: part of a render. `Batch`: prepared while they type.
+    pub priority: Priority,
     pub cancel: Option<watch::Receiver<bool>>,
 }
 
@@ -1179,14 +1180,7 @@ pub(crate) fn apply_inferred_params_to_payload(
         let Some(clean) = sanitize_param_value(raw_val, spec) else {
             continue;
         };
-        if let Some((parent, child)) = key.split_once('.') {
-            if let Some(Value::Object(obj)) = payload.get_mut(parent)
-                && !obj.get(child).is_some_and(|v| !v.is_null())
-            {
-                obj.insert(child.to_owned(), clean.clone());
-                applied.insert(key.clone(), clean);
-            }
-        } else if !payload.get(key).is_some_and(|v| !v.is_null()) {
+        if !payload.get(key).is_some_and(|v| !v.is_null()) {
             payload.insert(key.clone(), clean.clone());
             applied.insert(key.clone(), clean);
         }
@@ -1857,7 +1851,10 @@ mod tests {
     #[tokio::test]
     async fn inferable_params_cache_key_validation_and_user_locked_precedence() {
         let qwen2 = ::api::builtins::find("qwen-image-2").expect("qwen-image-2");
-        let qwen2_iface = qwen2.interface();
+        let mut qwen2_iface = qwen2.interface();
+        for field in qwen2_iface.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
+            field.extra.insert("inferable".into(), json!(true));
+        }
         let qwen2_call = qwen2_iface
             .callables
             .iter()
@@ -1949,46 +1946,15 @@ mod tests {
             other => panic!("expected Enhanced, got {other:?}"),
         }
 
-        // 3. `apply_inferred_params_to_payload` strictly respects `explicit_fields`.
-        let mut payload = Map::from_iter([
-            ("prompt".into(), json!("wide sunset")),
-            ("aspect_ratio".into(), json!("1:1")),
-            (
-                "edit_frame".into(),
-                json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0}),
-            ),
-        ]);
+        // 3. `apply_inferred_params_to_payload` sets what's unset and never what's explicit.
+        let inferred = BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]);
+        let allowed = &rw_unset.inferable_params;
+        let mut payload = Map::from_iter([("aspect_ratio".into(), json!("1:1"))]);
         let explicit = BTreeSet::from(["aspect_ratio".to_owned()]);
-        let allowed = vec![
-            rw_unset.inferable_params[0].clone(),
-            InferableParamSpec {
-                name: "edit_frame.preserve_interior".into(),
-                ty: "bool".into(),
-                choices: vec![],
-                min: None,
-                min_exclusive: false,
-                max: None,
-                max_exclusive: false,
-                min_ratio: None,
-                max_ratio: None,
-                allowed_ratios: vec![],
-                default: Some(json!(false)),
-            },
-        ];
-        let applied = apply_inferred_params_to_payload(
-            &mut payload,
-            &BTreeMap::from([
-                ("aspect_ratio".into(), json!("16:9")),
-                ("edit_frame.preserve_interior".into(), json!(true)),
-            ]),
-            &allowed,
-            &explicit,
-        );
+        assert!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &explicit).is_empty());
         assert_eq!(payload["aspect_ratio"], json!("1:1"));
-        assert_eq!(payload["edit_frame"]["preserve_interior"], json!(true));
-        assert_eq!(
-            applied,
-            BTreeMap::from([("edit_frame.preserve_interior".into(), json!(true))])
-        );
+        payload.clear();
+        assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
+        assert_eq!(payload["aspect_ratio"], json!("16:9"));
     }
 }

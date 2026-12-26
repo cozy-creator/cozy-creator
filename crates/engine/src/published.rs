@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -51,6 +51,8 @@ pub(crate) struct Prepared {
     pub holds: Vec<Arc<Hold>>,
 }
 
+pub(crate) type Module = Box<dyn Fn() -> io::Result<Option<crate::ephemeral::Part>> + Send + Sync>;
+
 pub(crate) struct Request {
     /// The run this prepares for: a run waiting on its install is told so by this id.
     pub run: String,
@@ -78,8 +80,8 @@ pub(crate) struct Request {
     pub order: u64,
     /// The release's install card as its controller sent it (cl-1127): installed from in place of the Hub's plan.
     pub card: Option<Vec<u8>>,
-    /// Local path in Engine's object store to a `.wasm` module pushed alongside `card` (if any).
-    pub wasm_object: Option<PathBuf>,
+    /// Opens the `.wasm` module that was sent with `card`, if one was.
+    pub module: Option<Module>,
     /// The request payload (`Value::Null` when none, e.g. warm sets) used to evaluate `needs`
     /// predicates on `on_demand` model slots so unneeded slots skip Hub resolution and warnings.
     pub input: Value,
@@ -1456,7 +1458,7 @@ impl Publisher {
         self.install_native(service, actor, request, &release, card, native, job)
     }
 
-    /// Install a `.wasm` package generation from a controller-pushed object (`request.wasm_object`)
+    /// Install a `.wasm` package generation from a controller-pushed object (`request.module`)
     /// or Hub download URL, verifying `\0asm` magic, 32 MiB cap, and exact SHA-256 before binding
     /// `NativeExecutor::InProcessWasm` (for weightless packages) or `NativeExecutor::StrassenWasm`.
     fn install_wasm(
@@ -1469,6 +1471,7 @@ impl Publisher {
         job: &Job,
     ) -> Result<Installation, Failure> {
         const MAX_WASM_BYTES: usize = 32 * 1024 * 1024;
+        const MODULE: &str = "module.wasm";
         let wasm = card.wasm.as_ref().ok_or((
             "wasm_artifact_required",
             format!("{}@{release} carries no .wasm artifact", request.package),
@@ -1495,7 +1498,7 @@ impl Publisher {
             || api::interface::uses_custom_gpu_kernels(&card.interface);
         let weightless = !uses_custom_gpu_kernels && is_weightless_wasm_interface(&card.interface);
         let origin = request.origin();
-        let (identity, gen_dir, wasm_dest, native) = if weightless {
+        let (identity, native) = if weightless {
             let id_doc = json!({
                 "native": "engine-wasm-in-process",
                 "package": request.package,
@@ -1505,13 +1508,11 @@ impl Publisher {
                 "hub": origin,
             });
             let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-            let gen_dir = service.engine.packages_root(service.catalog.root()).map_err(io_failure)?.join(&identity);
-            let wasm_dest = gen_dir.join("module.wasm");
             let native = crate::native_executor::NativeExecutor::InProcessWasm {
-                wasm_module: wasm_dest.clone(),
+                wasm_module: MODULE.into(),
                 wasm_sha256: expected_sha.clone(),
             };
-            (identity, gen_dir, wasm_dest, native)
+            (identity, native)
         } else {
             let runtime = crate::native_executor::NativeDiscovery::from_env()
                 .select_runtime_for_wasm(&request.package)
@@ -1536,16 +1537,14 @@ impl Publisher {
                 id_doc["uses_custom_gpu_kernels"] = json!(true);
             }
             let identity = sha256::hex_digest(id_doc.to_string().as_bytes())[..32].to_string();
-            let gen_dir = service.engine.packages_root(service.catalog.root()).map_err(io_failure)?.join(&identity);
-            let wasm_dest = gen_dir.join("module.wasm");
             let native = crate::native_executor::NativeExecutor::StrassenWasm {
                 binary: runtime.binary,
                 multi_call: runtime.multi_call,
-                wasm_module: wasm_dest.clone(),
+                wasm_module: MODULE.into(),
                 wasm_sha256: expected_sha.clone(),
                 uses_custom_gpu_kernels,
             };
-            (identity, gen_dir, wasm_dest, native)
+            (identity, native)
         };
         let alias = self.native_release_alias(request, release, &native);
         if let Some(held) = service.engine.installation(actor, &alias).map_err(io_failure)? {
@@ -1554,26 +1553,10 @@ impl Publisher {
             }
         }
 
-        let wasm_bytes = if let Some(path) = &request.wasm_object {
-            use std::io::Read as _;
-            let meta = fs::symlink_metadata(path).map_err(io_failure)?;
-            if !meta.file_type().is_file() {
-                return Err((
-                    "wasm_module_invalid",
-                    format!(
-                        "{}@{release} .wasm object must be a regular file",
-                        request.package
-                    ),
-                ));
-            }
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true);
-            let file = platform::durable::open_nofollow(path, &opts)
-                .map_err(|e| io_failure(io::Error::other(e)))?;
+        let sent = request.module.as_ref().map(|module| module()).transpose().map_err(io_failure)?.flatten();
+        let wasm_bytes = if let Some(sent) = sent {
             let mut buf = Vec::new();
-            file.take((MAX_WASM_BYTES as u64) + 1)
-                .read_to_end(&mut buf)
-                .map_err(io_failure)?;
+            sent.take((MAX_WASM_BYTES as u64) + 1).read_to_end(&mut buf).map_err(io_failure)?;
             buf
         } else if !wasm.url.trim().is_empty() {
             let url = wasm.url.clone();
@@ -1635,13 +1618,17 @@ impl Publisher {
         fs::create_dir_all(&locks).map_err(io_failure)?;
         let lock = File::create(locks.join(format!("{identity}.lock"))).map_err(io_failure)?;
         lock.lock().map_err(io_failure)?;
+        let packages = service.engine.packages_root(service.catalog.root(), &request.package).map_err(io_failure)?;
+        let gen_dir = packages.join(&identity);
         if !gen_dir.join("generation.json").is_file() {
             if gen_dir.exists() {
                 fs::remove_dir_all(&gen_dir).map_err(io_failure)?;
             }
-            fs::create_dir_all(&gen_dir).map_err(io_failure)?;
+            // Below the folder it's in, so that a project that has gone meanwhile stays gone.
+            platform::durable::create_dir_below(packages.parent().unwrap_or(&packages), &gen_dir).map_err(io_failure)?;
             hold_generation(&gen_dir)?;
-            fs::write(&wasm_dest, &wasm_bytes).map_err(io_failure)?;
+            let mut module = File::create(gen_dir.join(MODULE)).map_err(io_failure)?;
+            module.write_all(&wasm_bytes).and_then(|()| module.sync_all()).map_err(io_failure)?;
             let application = api::interface::application(&card.interface).ok_or((
                 "package_prepare_interface_invalid",
                 "The package metadata is missing its application name.".to_string(),
@@ -3314,7 +3301,8 @@ fn hold_generation(dir: &Path) -> Result<(), Failure> {
 
 /// The generation at `dir` published: its record written last, by rename, so only a whole
 /// generation ever resolves (`catalog`).
-fn publish_generation(dir: &Path, record: &Value) -> Result<(), Failure> {
+pub(crate) fn publish_generation(dir: &Path, record: &Value) -> Result<(), Failure> {
+    fs::write(dir.join(INTERFACE), record["interface"].to_string()).map_err(io_failure)?;
     let staged = dir.join(".generation.json.new");
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -3560,6 +3548,8 @@ fn own_card(builtin: &api::builtins::BuiltinPackage) -> Card {
 }
 
 const CARD: &str = "release.json";
+/// A package's interface, for its workers.
+pub(crate) const INTERFACE: &str = "interface.json";
 
 /// Extract the lowercase 64-hex `.wasm` SHA-256 declared inside an install card JSON document, if any.
 pub(crate) fn card_wasm_sha256(card_bytes: &[u8]) -> Option<String> {
@@ -3703,7 +3693,7 @@ fn keep_card(generation: &Path, card: &Card) {
         .and_then(|bytes| fs::write(&staged, bytes))
         .and_then(|()| fs::rename(&staged, generation.join(CARD)));
     if let Err(error) = kept {
-        tracing::warn!("release card {}: {error}", generation.display());
+        tracing::warn!("a package's release card isn't kept: {}", crate::private_io::kind(&error));
     }
 }
 
@@ -4859,7 +4849,7 @@ mod tests {
         let request = |release: &str, card: Option<Value>| Request {
             run: String::new(), source: None, package: "_/flux.3-klein".into(), release: release.into(), digest: "sha256:of-its-controller".into(),
             installed: None, owner: String::new(), providers: Default::default(), entrypoint: "image".into(), choices: vec![], gpus: 1,
-            lane: String::new(), order: 0, card: card.map(|card| card.to_string().into_bytes()), wasm_object: None, input: Value::Null,
+            lane: String::new(), order: 0, card: card.map(|card| card.to_string().into_bytes()), module: None, input: Value::Null,
         };
 
         // No Hub: an old number, none, and the card another Cozy sent all mean the one here.
@@ -4991,7 +4981,7 @@ mod tests {
             lane: String::new(),
             order: 0,
             card: None,
-            wasm_object: None,
+            module: None,
             input: Value::Null,
         };
         let key_single = Publisher::resolution_key(&valid_inst, &req, &row_single, 1).unwrap();

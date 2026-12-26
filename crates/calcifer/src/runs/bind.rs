@@ -2210,6 +2210,8 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "role",
     "box",
     "asset_type",
+    "use_audio",
+    "voice_owner",
     "metadata",
 ];
 

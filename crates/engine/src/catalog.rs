@@ -2,6 +2,7 @@
 use crate::journal::Invocation;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -75,13 +76,16 @@ impl Generation {
 }
 #[derive(Clone)]
 pub(crate) struct HeldGeneration {
-    pub record: Generation,
+    pub record: Arc<Generation>,
+    /// The project whose folder it's in. None: it's with all others.
+    pub project: Option<String>,
+    directory: PathBuf,
     hold: Arc<File>,
 }
 #[derive(Clone)]
 pub(crate) struct Catalog {
     root: PathBuf,
-    /// Where an encrypted project's own packages are, if that isn't beside the others.
+    /// Where a rental keeps encrypted projects' packages: in memory. On this computer each has its own (`private_io::packages`).
     private: Option<PathBuf>,
 }
 fn invalid(detail: &str) -> io::Error {
@@ -154,7 +158,9 @@ impl Catalog {
             }
         }
         Ok(HeldGeneration {
-            record,
+            record: Arc::new(record),
+            project: crate::private_io::current().filter(|_| !directory.starts_with(&self.root)).map(|project| project.project_id),
+            directory,
             hold: Arc::new(hold),
         })
     }
@@ -162,6 +168,7 @@ impl Catalog {
     pub(crate) fn record(&self, identity: &str) -> io::Result<Generation> {
         self.read(&self.directory(identity)?, identity)
     }
+    /// Where it is: with all others, else with the current scope's encrypted project.
     pub(crate) fn directory(&self, identity: &str) -> io::Result<PathBuf> {
         if identity.len() != 32
             || !identity
@@ -172,17 +179,53 @@ impl Catalog {
                 "generation must name a published 32-hex installation",
             ));
         }
-        let private = self.private.as_ref().map(|private| private.join(identity)).filter(|path| path.is_dir());
-        Ok(private.unwrap_or_else(|| self.root.join(identity)))
+        let shared = self.root.join(identity);
+        if shared.is_dir() {
+            return Ok(shared);
+        }
+        let private = crate::private_io::packages()?.or_else(|| self.private.clone());
+        Ok(private.map(|packages| packages.join(identity)).filter(|path| path.is_dir()).unwrap_or(shared))
     }
     fn read(&self, directory: &Path, identity: &str) -> io::Result<Generation> {
         let manifest = platform::durable::open_nofollow(&directory.join("generation.json"), OpenOptions::new().read(true))?;
-        let record: Generation =
+        let mut record: Generation =
             serde_json::from_reader(io::BufReader::new(manifest)).map_err(io::Error::other)?;
         if record.identity != identity {
             return Err(invalid("generation identity differs from its installation"));
         }
+        if let Some(module) = record.native_executor.as_mut().and_then(|native| native.wasm_module_mut()) {
+            *module = directory.join(&*module);
+        }
         Ok(record)
+    }
+    /// The projects' own packages among those of all.
+    pub(crate) fn of_projects(&self) -> io::Result<HashSet<String>> {
+        let named = fs::read_dir(&self.root)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+        Ok(named.filter(|name| name.len() == 32 && self.read(&self.root.join(name), name).is_ok_and(|record| record.package.starts_with("local/"))).collect())
+    }
+    /// Copies package `identity` from where all packages are to `packages`, a project's own.
+    pub(crate) fn copy_into(&self, packages: &Path, identity: &str) -> io::Result<()> {
+        let (from, to) = (self.root.join(identity), packages.join(identity));
+        if to.join("generation.json").is_file() {
+            return Ok(());
+        }
+        if to.exists() {
+            fs::remove_dir_all(&to)?;
+        }
+        let mut record = self.read(&from, identity)?;
+        platform::durable::create_dir_below(packages.parent().unwrap_or(packages), &to)?;
+        for file in fs::read_dir(&from)? {
+            let file = file?;
+            if file.file_type()?.is_file() && file.file_name() != "generation.json" {
+                let mut copy = File::create(to.join(file.file_name()))?;
+                io::copy(&mut File::open(file.path())?, &mut copy)?;
+                copy.sync_all()?;
+            }
+        }
+        if let Some(module) = record.native_executor.as_mut().and_then(|native| native.wasm_module_mut()) {
+            *module = module.file_name().unwrap_or_default().into();
+        }
+        crate::published::publish_generation(&to, &serde_json::to_value(&record)?).map_err(|(_, why)| io::Error::other(why))
     }
     pub(crate) fn root(&self) -> &Path {
         &self.root
@@ -202,12 +245,26 @@ impl Catalog {
     }
 }
 impl HeldGeneration {
+    /// Its interface in a file of its own folder, for its workers.
+    pub(crate) fn interface_file(&self) -> io::Result<PathBuf> {
+        let path = self.directory.join(crate::published::INTERFACE);
+        if !path.is_file() {
+            let staged = path.with_extension(crate::uuid::simple().to_string());
+            fs::write(&staged, serde_json::to_vec(&self.record.interface)?)?;
+            fs::rename(&staged, &path)?;
+        }
+        Ok(path)
+    }
     /// One App's executor view, with the environment and lifetime hold unchanged.
     pub(crate) fn application(&self, application: &str) -> io::Result<Self> {
         if application.is_empty() || application == self.record.application {
             return Ok(self.clone());
         }
         Err(invalid("this environment holds no such application"))
+    }
+    /// Whether `other` is this same install.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        self.record.identity == other.record.identity && self.directory == other.directory
     }
     pub(crate) fn retention(&self) -> Arc<File> {
         self.hold.clone()

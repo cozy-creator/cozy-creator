@@ -577,17 +577,6 @@ pub fn compute_video_motion_amplitude(frames: &[RgbImage]) -> Result<VideoMotion
     })
 }
 
-/// Compute a detailed multi-frame FaceID report across keyframes `1..N` vs frame `0` (or vs an
-/// explicit `anchor_ref`), surfacing face-detection coverage, missed/extra face counts, match-rate
-/// curve, and luminance-flux motion amplitude so missed frames or frozen clips are never hidden.
-pub fn compute_video_face_id_report<D: FaceDetector, E: FaceEmbedder>(
-    frames: &[RgbImage],
-    anchor_ref: Option<&RgbImage>,
-    scorer: &FaceIdScorer<D, E>,
-) -> VideoFaceIdReport {
-    compute_video_face_id_report_multi_ref(frames, anchor_ref.map_or(&[], std::slice::from_ref), scorer)
-}
-
 /// Compute a detailed multi-frame FaceID report across video keyframes against ALL input reference
 /// images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when `anchor_refs` is
 /// empty). Reports face-detection coverage, missed/extra face counts, match-rate curve, and motion
@@ -754,56 +743,9 @@ fn finalize_video_face_id_report(
     }
 }
 
-/// Compute optional coverage-weighted temporal FaceID consistency across keyframes `1..N` vs frame
-/// `0` (or vs an explicit `anchor_ref` when provided).
-///
-/// Missed-face frames contribute `0.0` instead of being silently dropped from the average; use
-/// [`compute_video_face_id_report`] for full per-frame coverage, extra-face counts, match-rate
-/// curve, and motion amplitude.
-pub fn compute_video_face_id_consistency<D: FaceDetector, E: FaceEmbedder>(
-    frames: &[RgbImage],
-    anchor_ref: Option<&RgbImage>,
-    scorer: &FaceIdScorer<D, E>,
-) -> Option<f64> {
-    compute_video_face_id_report(frames, anchor_ref, scorer).coverage_weighted_similarity
-}
-
-/// Compute optional coverage-weighted temporal FaceID consistency across video keyframes against
-/// ALL input reference images in `anchor_refs` (falling back to frame `0` vs `frames[1..]` when
-/// `anchor_refs` is empty).
-///
-/// Missed-face frames contribute `0.0` instead of being silently dropped; use
-/// [`compute_video_face_id_report_multi_ref`] for full coverage, missing/extra faces, and motion
-/// amplitude diagnostics.
-pub fn compute_video_face_id_consistency_multi_ref<D: FaceDetector, E: FaceEmbedder>(
-    frames: &[RgbImage],
-    anchor_refs: &[RgbImage],
-    scorer: &FaceIdScorer<D, E>,
-) -> Option<f64> {
-    compute_video_face_id_report_multi_ref(frames, anchor_refs, scorer).coverage_weighted_similarity
-}
-
 // ---------------------------------------------------------------------------
 // Pure-Rust Deterministic Audio Metrics
 // ---------------------------------------------------------------------------
-
-/// Compute deterministic pure-Rust audio metrics on normalized mono PCM samples in `[-1.0, 1.0]`.
-pub fn compute_audio_metrics(
-    samples: &[f32],
-    sample_rate: u32,
-    video_duration_s: Option<f64>,
-    probed_audio_duration_s: Option<f64>,
-    cfg: &VideoEvalConfig,
-) -> AudioQualityMetrics {
-    compute_audio_metrics_with_channels(
-        samples,
-        sample_rate,
-        1,
-        video_duration_s,
-        probed_audio_duration_s,
-        cfg,
-    )
-}
 
 /// Compute deterministic pure-Rust audio metrics on interleaved PCM samples in `[-1.0, 1.0]` with
 /// explicit channel count (`1` for mono, `2` for stereo), preserving stereo energy rather than

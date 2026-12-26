@@ -2087,7 +2087,11 @@ impl PluginHost {
                     run_ctx.writer_mut(),
                     Arc::clone(&cancel_token),
                 );
-                let stream_res = worker.submit_and_stream(job, |delta| {
+                let stream_res = worker.submit_and_stream(job, |heard| {
+                    let delta = match heard {
+                        strassen_model::Heard::Words(delta) => delta,
+                        strassen_model::Heard::Sign => return progress_sink.on_sign(),
+                    };
                     let (part_kind, chunk) = match &delta.part {
                         strassen::prelude::Part::Text(s) => ("text", s.as_str()),
                         strassen::prelude::Part::Thinking(s) => ("thinking", s.as_str()),
@@ -4066,7 +4070,6 @@ mod tests {
         assert!(ep.no_enhance);
         let caps = pkg.spec().entrypoint_capabilities("enhance");
         assert!(caps.ephemeral_outputs);
-        assert!(caps.is_interactive());
 
         // Child schema hashes computed by prompt-enhancer MUST match qwen_lm's exact registered
         // Operation schema hashes bit-for-bit so Engine::calls schema verification never drifts.

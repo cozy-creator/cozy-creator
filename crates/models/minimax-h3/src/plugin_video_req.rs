@@ -13,11 +13,9 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-
 use cozy_model_catalog::models::minimax_h3::{
-    EditInput, Fl2vaSegmentInput, GenerateInput, Ref2vaSegmentInput, RegenerateShotInput,
-    RetakeInput, UpscaleInput,
+    EditInput, Fl2vaSegmentInput, GenerateInput, H3EditMode, H3Quality, Ref2vaSegmentInput,
+    RegenerateShotInput, RetakeInput, UpscaleInput,
 };
 use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
@@ -27,7 +25,7 @@ use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::Mp4Reader;
 use strassen_model::{
     EntrypointPrepareHints, ModelError, Result as ModelResult, parse_positive_canvas_pair,
-    parse_quality_profile, validate_time_range,
+    validate_time_range,
 };
 use tensorfs::sha256::hex_digest;
 
@@ -177,6 +175,12 @@ impl MediaSource {
         let (frames, fps) = self.video_frames()?;
         resample_frame_count_at_fps(frames, fps, H3_FPS)
     }
+
+    /// Whether a staged video container has an audio stream (`None` if unstaged or unreadable).
+    pub fn probe_video_has_audio(&self) -> Option<bool> {
+        let Self::Staged(path) = self else { return None };
+        Mp4Reader::probe(path).ok().map(|p| p.has_audio)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -184,6 +188,8 @@ pub struct H3ReferenceInput {
     pub kind: RefKind,
     pub source: MediaSource,
     pub has_audio: Option<bool>,
+    /// A sound that only lends a character its voice (`voice_owner`): it's never the video's own.
+    pub lends_voice: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +212,7 @@ pub struct PickupRequest {
     /// Where the new part starts, on the take's clock.
     pub start_s: f64,
     pub carry_frames: u32,
+    pub carry_audio: bool,
     /// Whether the result is the take up to there and the new part, or the new part alone.
     pub joined: bool,
 }
@@ -221,11 +228,12 @@ impl PickupRequest {
         joined: bool,
     ) -> ModelResult<(Self, Option<ContinuationRequest>)> {
         let mut carry_frames = carry.frames;
+        let carry_audio = carry.audio;
         let (frames, fps) = (take_video.as_ref())
             .and_then(MediaSource::video_frames)
             .unwrap_or((out_frame as usize, f64::from(H3_FPS)));
         let continuation = latents.filter(|_| out_frame as usize >= frames).map(|source| {
-            ContinuationRequest { source, carry_frames, carry_audio: carry.audio }
+            ContinuationRequest { source, carry_frames, carry_audio }
         });
         if let Some(ContinuationRequest { source: MediaSource::Staged(path), .. }) = &continuation {
             let bytes = std::fs::read(path).map_err(|e| {
@@ -241,53 +249,33 @@ impl PickupRequest {
             return Err(ModelError::InvalidInput(format!("a pickup at frame {out_frame} has nothing to go on from")));
         }
         let joined = joined && take_video.is_some();
-        Ok((Self { take_video, start_s, carry_frames, joined }, continuation))
+        Ok((Self { take_video, start_s, carry_frames, carry_audio, joined }, continuation))
     }
 }
 
-/// Audio handling policy for MiniMax-H3 video generation and editing (`cr-609`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum H3AudioMode {
-    /// Synthesize synchronized audio through the joint A/V DiT and Audio VAE.
-    #[default]
-    Generate,
-    /// Skip audio generation and Audio VAE completely; preserve the source/reference video's
-    /// original soundtrack verbatim (or emit video-only when the source has no audio track).
-    Original,
-    /// Skip audio generation and Audio VAE completely; emit a video-only MP4 with no audio track.
-    Mute,
+const fn plate_mode_from_edit(edit: H3EditMode) -> PlateMode {
+    match edit {
+        H3EditMode::CharacterSwap => PlateMode::CharacterSwap,
+        H3EditMode::HeadSwap => PlateMode::HeadSwap,
+        H3EditMode::MotionTransfer => PlateMode::MotionTransfer,
+        H3EditMode::StyleTransfer => PlateMode::StyleTransfer,
+        H3EditMode::VfxEdit => PlateMode::VfxEdit,
+    }
 }
 
-impl H3AudioMode {
-    pub fn parse(raw: &str) -> ModelResult<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "generate" => Ok(Self::Generate),
-            "original" => Ok(Self::Original),
-            "mute" | "none" | "off" => Ok(Self::Mute),
-            other => Err(ModelError::InvalidInput(format!(
-                "invalid `audio` mode {other:?}; expected `original`, `generate`, or `mute`"
-            ))),
-        }
+const fn profile_from_quality(quality: H3Quality) -> InferenceProfile {
+    match quality {
+        H3Quality::Draft => InferenceProfile::Aggressive,
+        H3Quality::Standard => InferenceProfile::Fast,
+        H3Quality::Full => InferenceProfile::Quality,
     }
+}
 
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Generate => "generate",
-            Self::Original => "original",
-            Self::Mute => "mute",
-        }
-    }
-
-    #[inline]
-    pub const fn generates_audio(self) -> bool {
-        matches!(self, Self::Generate)
-    }
-
-    #[inline]
-    pub const fn preserves_original_audio(self) -> bool {
-        matches!(self, Self::Original)
+const fn upscale_preset_from_quality(quality: H3Quality) -> UpscalePreset {
+    match quality {
+        H3Quality::Draft => UpscalePreset::Draft,
+        H3Quality::Standard => UpscalePreset::Standard,
+        H3Quality::Full => UpscalePreset::Full,
     }
 }
 
@@ -306,7 +294,11 @@ pub struct MinimaxH3Request {
     pub pickup: Option<PickupRequest>,
     pub retake: Option<RetakeRequest>,
     pub turbo: bool,
-    pub audio_mode: H3AudioMode,
+    /// Input audio axis (`cr-611`): feed source video / `<Audio 1>` conditioning audio into the
+    /// DiT (clean `t = 1.0`), and copy it verbatim onto the output when `generate_audio == false`.
+    pub hear_source_audio: bool,
+    /// Output audio axis (`cr-611`): denoise target audio tokens and decode through `AudioVAE`.
+    pub generate_audio: bool,
     pub duration_s: u32,
     pub num_frames: u32,
     pub explicit_duration: bool,
@@ -462,6 +454,8 @@ struct ParsedPromptRef {
     input: H3ReferenceInput,
     prompt_ref: PromptReference,
     always_include: bool,
+    explicit_use_audio: bool,
+    explicit_voice_owner: Option<String>,
 }
 
 fn inject_plate_trigger_preserving_sections(prompt: &str, mode: PlateMode) -> String {
@@ -537,16 +531,26 @@ fn parse_typed_prompt_references(
             continue;
         }
         let source = MediaSource::from_staged_media(&format!("prompt.references.{idx}.file"), &r.media);
-        let prompt_ref = PromptReference::new(name, prompt_kind)
+        let mut prompt_ref = PromptReference::new(name, prompt_kind)
             .with_description(r.description.as_deref().unwrap_or("").trim().to_owned());
+        if ref_kind == RefKind::Video {
+            prompt_ref = prompt_ref.with_use_audio(r.use_audio);
+        } else if ref_kind == RefKind::Audio
+            && let Some(ref owner) = r.voice_owner
+        {
+            prompt_ref = prompt_ref.with_voice_owner(owner.clone());
+        }
         out.push(ParsedPromptRef {
             input: H3ReferenceInput {
                 kind: ref_kind,
                 source,
                 has_audio,
+                lends_voice: prompt_ref.voice_owner.is_some(),
             },
             prompt_ref,
             always_include,
+            explicit_use_audio: r.use_audio,
+            explicit_voice_owner: r.voice_owner.clone(),
         });
     }
     out
@@ -708,8 +712,9 @@ struct StandardH3Plan {
     dim_overrides: (Option<u32>, Option<u32>),
     requested_turbo: bool,
     explicit_steps: Option<i64>,
-    audio_mode: H3AudioMode,
-    quality: String,
+    hear_source_audio: bool,
+    generate_audio: bool,
+    quality: H3Quality,
     seed: u64,
     export_av_context: bool,
     successor_carry_frames: u32,
@@ -736,8 +741,9 @@ impl Default for StandardH3Plan {
             dim_overrides: (None, None),
             requested_turbo: true,
             explicit_steps: None,
-            audio_mode: H3AudioMode::Generate,
-            quality: String::new(),
+            hear_source_audio: false,
+            generate_audio: true,
+            quality: H3Quality::Standard,
             seed: 42,
             export_av_context: true,
             successor_carry_frames: 22,
@@ -768,8 +774,10 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     let has_ref_anchor = !anchor_ref_indices.is_empty();
     let is_plate_edit =
         plan.plate.is_some() || has_ref_anchor || (guide_video.is_some() && plan.retake.is_none());
-    let generate_audio = plan.audio_mode.generates_audio();
-    if generate_audio
+    let hear_source_audio = plan.hear_source_audio;
+    let generate_audio = plan.generate_audio;
+    let allow_any_audio = hear_source_audio || generate_audio;
+    if allow_any_audio
         && !plan.parsed_refs.is_empty()
         && !is_plate_edit
         && plan.parsed_refs.iter().all(|r| r.input.kind == RefKind::Audio)
@@ -789,14 +797,40 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
 
     let (references, call_prompt_opt) = if !plan.parsed_refs.is_empty() || is_plate_edit {
         let mut ignored_audio_names: Vec<String> = Vec::new();
+        let guide_probed_silent = guide_video
+            .as_ref()
+            .is_some_and(|g| g.probe_video_has_audio() == Some(false));
+        let has_explicit_audio_ref = allow_any_audio
+            && plan
+                .parsed_refs
+                .iter()
+                .any(|r| r.prompt_ref.kind == PromptReferenceKind::Audio && !r.input.lends_voice);
         let mut prompt_refs: Vec<PromptReference> = Vec::with_capacity(plan.parsed_refs.len() + 1);
         for (idx, r) in plan.parsed_refs.iter().enumerate() {
-            if !generate_audio && r.prompt_ref.kind == PromptReferenceKind::Audio {
+            if !allow_any_audio && r.prompt_ref.kind == PromptReferenceKind::Audio {
                 ignored_audio_names.push(format!("<{}>", r.prompt_ref.name));
                 continue;
             }
+            if r.prompt_ref.kind != PromptReferenceKind::Audio && r.explicit_voice_owner.is_some() {
+                warnings.push(format!(
+                    "reference <{}> sets `voice_owner` on a non-audio attachment; ignoring `voice_owner`",
+                    r.prompt_ref.name
+                ));
+            }
             let mut pr = r.prompt_ref.clone().with_source_index(idx);
-            if !generate_audio {
+            if r.prompt_ref.kind == PromptReferenceKind::Video {
+                // On plate edits with an audio-bearing plate, do not auto-enable an auxiliary
+                // `<Video N>`'s soundtrack unless the user explicitly requested `use_audio=true`
+                // or the plate itself is probed silent.
+                let auto_video_audio = hear_source_audio
+                    && !has_explicit_audio_ref
+                    && (!is_plate_edit || guide_probed_silent);
+                let want_video_audio =
+                    allow_any_audio && (r.explicit_use_audio || auto_video_audio);
+                pr.use_audio =
+                    want_video_audio && r.input.source.probe_video_has_audio() != Some(false);
+            }
+            if !allow_any_audio {
                 pr.use_audio = false;
                 pr.has_voice = false;
             }
@@ -804,8 +838,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         }
         if !ignored_audio_names.is_empty() {
             warnings.push(format!(
-                "audio=\"{}\" ignores supplied audio reference(s) ({}); pass audio=\"generate\" to condition on them",
-                plan.audio_mode.as_str(),
+                "hear_source_audio=false with generate_audio=false ignores supplied audio reference(s) ({}); enable hear_source_audio or generate_audio to use them",
                 ignored_audio_names.join(", "),
             ));
         }
@@ -834,6 +867,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                     forced,
                     keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
                     continues: plan.continuation.is_some() || plan.pickup.is_some(),
+                    allow_audio_conditioning: allow_any_audio,
                     generate_audio,
                 },
             );
@@ -843,10 +877,10 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 .iter()
                 .filter(|p| p.source_index.is_some_and(|i| i < plan.bound_count))
             {
-                let selected = call
-                    .references
-                    .iter()
-                    .any(|r| r.source_index == bound.source_index && r.voice_owner.is_none());
+                let selected = call.references.iter().any(|r| {
+                    r.source_index == bound.source_index
+                        && (bound.voice_owner.is_some() || r.voice_owner.is_none())
+                });
                 if !selected {
                     return Err(ModelError::InvalidInput(format!(
                         "H3 could not include all media bound to <{}>. Check the reference limits and include a visual reference with audio.",
@@ -858,14 +892,17 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 .references
                 .iter()
                 .filter(|pref| pref.kind != PromptReferenceKind::AnchorVideo)
-                .filter(|pref| generate_audio || pref.kind != PromptReferenceKind::Audio)
+                .filter(|pref| allow_any_audio || pref.kind != PromptReferenceKind::Audio)
                 .filter_map(|pref| {
-                    pref.source_index.map(|i| {
+                    pref.source_index.and_then(|i| {
                         let mut input_ref = plan.parsed_refs[i].input.clone();
-                        if !generate_audio && input_ref.kind == RefKind::Video {
-                            input_ref.has_audio = Some(false);
+                        if pref.kind.ref_kind() != input_ref.kind {
+                            return None;
                         }
-                        input_ref
+                        if input_ref.kind == RefKind::Video {
+                            input_ref.has_audio = Some(pref.use_audio);
+                        }
+                        Some(input_ref)
                     })
                 })
                 .collect();
@@ -881,12 +918,23 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         (Vec::new(), None)
     };
 
-    if plan.audio_mode.preserves_original_audio()
+    if hear_source_audio && !generate_audio {
+        for voice in plan.parsed_refs.iter().filter(|r| r.input.lends_voice) {
+            warnings.push(format!(
+                "<{}> isn't used: `voice_owner` needs generate_audio=true, and this video gets no new sound",
+                voice.prompt_ref.name
+            ));
+        }
+    }
+    if hear_source_audio
+        && !generate_audio
         && guide_video.is_none()
-        && !references.iter().any(|r| r.kind == RefKind::Video)
+        && !references
+            .iter()
+            .any(|r| matches!(r.kind, RefKind::Video | RefKind::Audio) && !r.lends_voice)
     {
         warnings.push(
-            "audio=\"original\" requires a source or reference video; rendering silent video"
+            "hear_source_audio=true with generate_audio=false requires a source video or audio reference; rendering silent video"
                 .into(),
         );
     }
@@ -914,7 +962,19 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         let normalized = h3_prompt::normalize_prompt_headers(&plan.prompt);
         h3_prompt::encoder_prompt(false, &normalized)
     };
-    let synthesized_prompt = if generate_audio {
+    let has_active_public_audio = references.iter().any(|r| {
+        r.kind == RefKind::Audio && !r.lends_voice || r.kind == RefKind::Video && r.has_audio == Some(true)
+    });
+    let guide_may_have_audio = guide_video
+        .as_ref()
+        .is_some_and(|g| g.probe_video_has_audio() != Some(false));
+    let has_active_locked_audio =
+        hear_source_audio && (has_active_public_audio || guide_may_have_audio);
+    // Only force `overall_soundscape: N/A` / `non_diegetic_music: N/A` when no audio is being
+    // generated AND no active locked audio is heard (Q3 mute, or Q1 on a silent plate/video).
+    // When Q1 has active locked audio (`plate` audio, `<Audio 1>`, or `<Video 1>` audio), forcing
+    // `overall_soundscape: N/A` tells H3 the clip is silent and suppresses lip-sync / beat motion!
+    let synthesized_prompt = if generate_audio || has_active_locked_audio {
         raw_synthesized_prompt
     } else {
         h3_prompt::enforce_silent_audio_sections(
@@ -961,7 +1021,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         Carry::new(plan.successor_carry_frames, successor_carry_audio)
             .map_err(|e| ModelError::InvalidInput(format!("invalid carry config: {e}")))?;
     }
-    let profile = parse_quality_profile("minimax-h3", &plan.quality)?;
+    let profile = profile_from_quality(plan.quality);
 
     let mut req = MinimaxH3Request {
         prompt: plan.prompt,
@@ -976,7 +1036,8 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         pickup: plan.pickup,
         retake: plan.retake,
         turbo,
-        audio_mode: plan.audio_mode,
+        hear_source_audio,
+        generate_audio,
         duration_s,
         num_frames,
         explicit_duration,
@@ -1022,12 +1083,11 @@ pub fn prepare_generate_request(
     let carry_frames = u32::try_from(input.carried_frames).map_err(|_| {
         ModelError::InvalidInput(format!("invalid `carried_frames`: {}", input.carried_frames))
     })?;
-    let audio_mode = H3AudioMode::parse(&input.audio)?;
     let mut continuation = None;
     let mut pickup = None;
     let mut pickup_frames = None;
     if let Some(ref p) = input.pickup {
-        let carry = Carry::new(carry_frames, audio_mode.generates_audio())
+        let carry = Carry::new(carry_frames, input.generate_audio || input.hear_source_audio)
             .map_err(|e| ModelError::InvalidInput(format!("invalid pickup carry_frames: {e}")))?;
         let (asked, carried) = PickupRequest::new(
             MediaSource::from_opt_staged("pickup.take.file", p.take.video.as_ref()),
@@ -1054,8 +1114,9 @@ pub fn prepare_generate_request(
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
-        audio_mode,
-        quality: input.quality.clone(),
+        hear_source_audio: input.hear_source_audio,
+        generate_audio: input.generate_audio,
+        quality: input.quality,
         seed: input.seed.unwrap_or(42),
         successor_carry_frames: carry_frames,
         ..Default::default()
@@ -1081,8 +1142,7 @@ pub fn prepare_edit_request(
     input: &EditInput,
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    let mode = PlateMode::parse(&input.edit)
-        .map_err(|e| ModelError::InvalidInput(format!("invalid edit mode: {e}")))?;
+    let mode = plate_mode_from_edit(input.edit);
     let mut parsed_refs = parse_typed_prompt_references(&input.prompt.references);
     // A plate supplies motion privately. Without a separate picture, make its
     // opening visible to both encoders as a scene, never a fixed keyframe (#5492).
@@ -1092,12 +1152,14 @@ pub fn prepare_edit_request(
                 kind: RefKind::Image,
                 source: MediaSource::PlateOpening,
                 has_audio: Some(false),
+                lends_voice: false,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
+            explicit_use_audio: false,
+            explicit_voice_owner: None,
         });
     }
-    let audio_mode = H3AudioMode::parse(&input.audio)?;
     let bound_count = parsed_refs.len();
     let req = build_standard_h3_request(StandardH3Plan {
         prompt: input.prompt.text.clone(),
@@ -1108,8 +1170,9 @@ pub fn prepare_edit_request(
         explicit_duration_s: input.duration_s,
         dim_overrides,
         requested_turbo: input.turbo,
-        audio_mode,
-        quality: input.quality.clone(),
+        hear_source_audio: input.hear_source_audio,
+        generate_audio: input.generate_audio,
+        quality: input.quality,
         seed: input.seed.unwrap_or(42),
         ..Default::default()
     })?;
@@ -1139,7 +1202,7 @@ pub fn prepare_retake_request(
         }),
         dim_overrides,
         requested_turbo: input.turbo,
-        quality: input.quality.clone(),
+        quality: input.quality,
         seed: input.seed.unwrap_or(42),
         ..Default::default()
     })?;
@@ -1161,7 +1224,7 @@ pub fn prepare_fl2va_segment_request(
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
-        quality: input.quality.clone(),
+        quality: input.quality,
         seed: input.seed,
         export_av_context: input.next_context_frames > 0 || input.latents,
         successor_carry_frames: carry_frames_or_default(input.next_context_frames),
@@ -1212,9 +1275,12 @@ pub fn prepare_ref2va_segment_request(
                 kind: ref_kind,
                 source: MediaSource::from_staged_media(&format!("assets[{idx}].asset"), &item.asset),
                 has_audio,
+                lends_voice: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
+            explicit_use_audio: false,
+            explicit_voice_owner: None,
         });
     }
 
@@ -1263,7 +1329,7 @@ pub fn prepare_ref2va_segment_request(
         dim_overrides,
         requested_turbo: input.turbo,
         explicit_steps: input.steps,
-        quality: input.quality.clone(),
+        quality: input.quality,
         seed: input.seed,
         export_av_context: input.next_context_frames > 0 || input.latents,
         successor_carry_frames: carry_frames_or_default(input.next_context_frames),
@@ -1308,6 +1374,7 @@ impl MinimaxH3Request {
                 forced,
                 keyframes: true,
                 continues: false,
+                allow_audio_conditioning: true,
                 generate_audio: true,
             },
         );
@@ -1334,6 +1401,7 @@ impl MinimaxH3Request {
                     rgb: subject_rgb,
                 },
                 has_audio: Some(false),
+                lends_voice: false,
             }],
             first_frame,
             last_frame,
@@ -1344,7 +1412,8 @@ impl MinimaxH3Request {
             pickup: None,
             retake: None,
             turbo,
-            audio_mode: H3AudioMode::Generate,
+            hear_source_audio: false,
+            generate_audio: true,
             duration_s,
             num_frames,
             explicit_duration: true,
@@ -1384,6 +1453,64 @@ impl MinimaxH3Request {
         self.execution_mode().target_trunk()
     }
 
+    #[inline]
+    pub const fn preserves_source_audio(&self) -> bool {
+        self.hear_source_audio && !self.generate_audio
+    }
+
+    #[inline]
+    pub fn has_explicit_audio_ref(&self) -> bool {
+        self.references.iter().any(|r| r.kind == RefKind::Audio && !r.lends_voice)
+    }
+
+    #[inline]
+    pub fn has_video_audio_ref(&self) -> bool {
+        self.references
+            .iter()
+            .any(|r| r.kind == RefKind::Video && r.has_audio == Some(true))
+    }
+
+    /// Whether an edit plate (`guide_video`) should decode & pack its own audio into the DiT.
+    /// True only when `hear_source_audio` is enabled and neither an explicit `<Audio N>` nor an
+    /// audio-enabled `<Video N>` reference overrides the plate's soundtrack.
+    #[inline]
+    pub fn should_encode_guide_audio(&self) -> bool {
+        self.hear_source_audio
+            && !self.has_explicit_audio_ref()
+            && !self.has_video_audio_ref()
+    }
+
+    /// Whether this request may invoke `AudioVAE` (for target audio decode or conditioning encode).
+    pub fn needs_audio_vae(&self) -> bool {
+        if self.generate_audio {
+            return true;
+        }
+        if !self.hear_source_audio {
+            return false;
+        }
+        if self.references.iter().any(|r| r.kind == RefKind::Audio) || self.has_video_audio_ref() {
+            return true;
+        }
+        if let Some(ref guide) = self.guide_video
+            && guide.probe_video_has_audio().unwrap_or(true)
+        {
+            return true;
+        }
+        if self.continuation.as_ref().is_some_and(|c| c.carry_audio) {
+            return true;
+        }
+        if let Some(ref pick) = self.pickup
+            && pick.carry_audio
+            && pick
+                .take_video
+                .as_ref()
+                .is_none_or(|v| v.probe_video_has_audio().unwrap_or(true))
+        {
+            return true;
+        }
+        self.retake.is_some()
+    }
+
     pub fn populate_hints_features(&self, hints: &mut EntrypointPrepareHints) {
         hints.set_feature("width", self.width);
         hints.set_feature("height", self.height);
@@ -1392,7 +1519,8 @@ impl MinimaxH3Request {
         hints.set_feature("steps", self.steps);
         hints.set_feature("seed", self.seed);
         hints.set_feature("turbo", self.turbo);
-        hints.set_feature("audio_mode", self.audio_mode.as_str());
+        hints.set_feature("hear_source_audio", self.hear_source_audio);
+        hints.set_feature("generate_audio", self.generate_audio);
         hints.set_feature("profile", self.profile.as_str());
         if let Some(backend) = self.attention_backend {
             hints.set_feature("attention_backend", backend.as_str());
@@ -1440,14 +1568,35 @@ impl MinimaxH3Request {
         }
     }
 
-    /// Source video whose original audio track is preserved when `audio_mode == H3AudioMode::Original`.
+    /// Source audio or video file whose original audio track is muxed verbatim when
+    /// `hear_source_audio == true && generate_audio == false`.
+    /// Priority: explicit `<Audio 1>` > non-silent edit `plate` (`guide_video`, when not overridden
+    /// by an explicit `<Video N>` audio ref) > audio-enabled `<Video N>`.
     pub(crate) fn original_audio_source(&self) -> Option<&Path> {
-        if let Some(MediaSource::Staged(path)) = self.guide_video.as_ref() {
+        if let Some(path) = self.references.iter().find_map(|r| {
+            if r.kind == RefKind::Audio
+                && !r.lends_voice
+                && let MediaSource::Staged(path) = &r.source
+            {
+                Some(path.as_path())
+            } else {
+                None
+            }
+        }) {
             return Some(path);
+        }
+        if self.should_encode_guide_audio()
+            && let Some(ref guide) = self.guide_video
+            && let MediaSource::Staged(path) = guide
+            && guide.probe_video_has_audio() != Some(false)
+        {
+            return Some(path.as_path());
         }
         self.references.iter().find_map(|r| {
             if r.kind == RefKind::Video
+                && r.has_audio == Some(true)
                 && let MediaSource::Staged(path) = &r.source
+                && r.source.probe_video_has_audio() != Some(false)
             {
                 Some(path.as_path())
             } else {
@@ -1545,7 +1694,7 @@ fn build_upscale_request(
     fallback_description: Option<&str>,
     resolution_raw: &str,
     raw_strength: f64,
-    quality_raw: &str,
+    preset: UpscalePreset,
     seed: Option<u64>,
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mut warnings = Vec::new();
@@ -1565,8 +1714,6 @@ fn build_upscale_request(
     if let Some(w) = strength_warn {
         warnings.push(w);
     }
-    let preset = UpscalePreset::parse(quality_raw)
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let profile = match preset {
         UpscalePreset::Full => InferenceProfile::Quality,
         UpscalePreset::Standard => InferenceProfile::Fast,
@@ -1614,7 +1761,7 @@ pub fn prepare_upscale_request(input: &UpscaleInput) -> ModelResult<MinimaxH3Pre
         input.video.description.as_deref(),
         &input.to,
         input.denoise,
-        "standard",
+        UpscalePreset::Standard,
         None,
     )
 }
@@ -1632,7 +1779,7 @@ pub fn prepare_regenerate_shot_request(
         None,
         &input.resolution,
         input.denoise,
-        &input.quality,
+        upscale_preset_from_quality(input.quality),
         Some(input.seed),
     )
 }
@@ -2103,9 +2250,33 @@ mod tests {
     }
 
     #[test]
-    fn edit_defaults_to_original_audio_and_enforces_silent_prompt_sections() {
-        let edit_in = EditInput::from_wire_value(json!({
-            "plate": "plate_vid",
+    fn orthogonal_audio_quadrants_video_use_audio_and_voice_timbre_wiring() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
+
+        let dir = tempfile::tempdir().unwrap();
+        let silent_plate_path = dir.path().join("silent_plate.mp4");
+        let mut writer = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&silent_plate_path, 64, 64)
+                .with_silent()
+                .with_fps(24),
+        )
+        .unwrap();
+        writer
+            .push_rgb8_chunk(&vec![64u8; 64 * 64 * 3 * 24], 24)
+            .unwrap();
+        writer.finish().unwrap();
+
+        let staged_silent = StagedInputs::new().with(ResolvedStagedMedia::from_path(
+            "silent_plate",
+            MediaKind::Video,
+            silent_plate_path.clone(),
+        ));
+
+        // Q1 (EditInput default: hear_source_audio=true, generate_audio=false) on a PROBED-SILENT
+        // plate: zero audio heard, so `needs_audio_vae() == false`, `overall_soundscape` /
+        // `non_diegetic_music` are enforced `N/A`, and dangling audio-copy directives are stripped!
+        let mut edit_q1_silent = EditInput::from_wire_value(json!({
+            "plate": "silent_plate",
             "edit": "character_swap",
             "prompt": {
                 "text": "subject_definitions:\n<Subject 1> is the person from <Picture 1>.\nThe synchronized soundtrack of the guide plate is reused unchanged.\n\nsummary:\n[video editing + reference generation + audio reuse] Replace the dancer.\n\nretention_analysis:\nSoundtrack of the guide plate: fully_copy - reused.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nPreserve the original soundtrack.\n\nnon_diegetic_music:\nUpbeat pop music.",
@@ -2114,50 +2285,132 @@ mod tests {
                 ]
             }
         }))
-        .expect("parse EditInput");
-        let MinimaxH3PreparedRequest::Standard(req) =
-            prepare_edit_request(&edit_in, (None, None)).expect("prepare edit")
+        .expect("parse EditInput Q1 silent");
+        edit_q1_silent
+            .plate
+            .resolve_any_of("plate", &[MediaKind::Video], &staged_silent)
+            .unwrap();
+        let MinimaxH3PreparedRequest::Standard(req_q1_silent) =
+            prepare_edit_request(&edit_q1_silent, (None, None)).expect("prepare edit Q1 silent")
         else {
             panic!("expected Standard");
         };
-        assert_eq!(req.audio_mode, H3AudioMode::Original);
-        assert!(!req.successor_carry_audio);
-        assert!(req.effective_prompt.starts_with("body_swap:\n\n"));
-        assert!(req.effective_prompt.contains("overall_soundscape:\nN/A"));
-        assert!(req.effective_prompt.contains("non_diegetic_music:\nN/A"));
-        assert!(!req.effective_prompt.contains("Upbeat pop music"));
-        assert!(!req.effective_prompt.contains("audio reuse"));
-        assert!(!req.effective_prompt.contains("Soundtrack of the guide plate"));
+        assert!(req_q1_silent.hear_source_audio);
+        assert!(!req_q1_silent.generate_audio);
+        assert!(req_q1_silent.preserves_source_audio());
+        assert!(!req_q1_silent.needs_audio_vae());
+        assert_eq!(req_q1_silent.original_audio_source(), None);
+        assert!(!req_q1_silent.successor_carry_audio);
+        assert!(req_q1_silent.effective_prompt.starts_with("body_swap:\n\n"));
+        assert!(req_q1_silent.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(req_q1_silent.effective_prompt.contains("non_diegetic_music:\nN/A"));
+        assert!(!req_q1_silent.effective_prompt.contains("Upbeat pop music"));
+        assert!(!req_q1_silent.effective_prompt.contains("audio reuse"));
+        assert!(!req_q1_silent.effective_prompt.contains("Soundtrack of the guide plate"));
 
-        // Generate with `audio: "original"` + `<Video 1>` (Akatz flow) disables video ref audio
-        // conditioning and suppresses dangling `<Audio 1>` warnings.
-        let akatz_in = GenerateInput::from_wire_value(json!({
-            "audio": "original",
+        // Q1 with active locked audio (audio-bearing plate OR explicit `<Audio 1>`): MUST NOT
+        // overwrite `overall_soundscape` to `N/A`, because H3 treats `overall_soundscape: N/A`
+        // as silence and suppresses lip-sync / beat motion!
+        let edit_q1_aud = EditInput::from_wire_value(json!({
+            "plate": "plate_vid",
+            "edit": "vfx_edit",
             "prompt": {
-                "text": "subject_definitions:\n<Subject 1> is from <Picture 1>.\n<Video 1> is the source clip.\n<Audio 1> is copied.\n\nsummary:\n[video editing + reference generation + audio reuse] Swap subject.\n\ndetailed_description:\n[Shot 1] <Subject 1> dances.\n\noverall_soundscape:\nThe soundtrack <Audio 1> is copied in full.\n\nnon_diegetic_music:\nN/A",
+                "text": "detailed_description:\n<Hero> dances to <Beat>.\n\noverall_soundscape:\nUpbeat electronic beat and rhythm.",
                 "references": [
-                    { "key": "Picture 1", "type": "image", "file": "eve_face" },
-                    { "key": "Video 1", "type": "video", "file": "studio_vid" }
+                    { "key": "Hero", "type": "image", "file": "eve_face" },
+                    { "key": "Beat", "type": "audio", "file": "song_wav" }
                 ]
             }
         }))
-        .expect("parse GenerateInput audio=original");
-        let MinimaxH3PreparedRequest::Standard(akatz_req) =
-            prepare_generate_request(&akatz_in, (None, None)).expect("prepare akatz")
+        .expect("parse EditInput Q1 + Audio 1");
+        let MinimaxH3PreparedRequest::Standard(req_q1_aud) =
+            prepare_edit_request(&edit_q1_aud, (None, None)).expect("prepare edit Q1 + Audio 1")
         else {
             panic!("expected Standard");
         };
-        assert_eq!(akatz_req.audio_mode, H3AudioMode::Original);
-        assert!(akatz_req.warnings.is_empty(), "warnings: {:?}", akatz_req.warnings);
-        assert_eq!(akatz_req.references[1].has_audio, Some(false));
-        assert!(akatz_req.effective_prompt.contains("overall_soundscape:\nN/A"));
-        assert!(akatz_req.effective_prompt.contains("non_diegetic_music:\nN/A"));
-        assert!(!akatz_req.effective_prompt.contains("<Audio 1>"));
+        assert!(req_q1_aud.hear_source_audio);
+        assert!(!req_q1_aud.generate_audio);
+        assert!(!req_q1_aud.should_encode_guide_audio());
+        assert!(req_q1_aud.has_explicit_audio_ref());
+        assert!(req_q1_aud.needs_audio_vae());
+        assert!(req_q1_aud.effective_prompt.contains("<Audio 1> is the supplied audio reference for <Beat>."));
+        assert!(req_q1_aud.effective_prompt.contains("Upbeat electronic beat and rhythm."));
+        assert!(!req_q1_aud.effective_prompt.contains("overall_soundscape:\nN/A"));
 
-        // Explicit audio reference under `audio: "mute"` is dropped before `segment_call` with a
-        // clear warning and leaves no dangling `<Audio 1>` tag in the prompt.
-        let mute_with_audio_ref = GenerateInput::from_wire_value(json!({
-            "audio": "mute",
+        // Edit + auxiliary `<Video 1>` (without explicit `use_audio: true`) on a non-silent plate:
+        // does NOT auto-enable `<Video 1>` audio (no soundtrack collision with the plate!).
+        let edit_aux_vid = EditInput::from_wire_value(json!({
+            "plate": "plate_vid",
+            "edit": "vfx_edit",
+            "prompt": {
+                "text": "Apply the motion style from <RefClip>.",
+                "references": [
+                    { "key": "RefClip", "type": "video", "file": "ref_vid" }
+                ]
+            }
+        }))
+        .expect("parse EditInput + aux video");
+        let MinimaxH3PreparedRequest::Standard(req_aux_vid) =
+            prepare_edit_request(&edit_aux_vid, (None, None)).expect("prepare edit aux video")
+        else {
+            panic!("expected Standard");
+        };
+        assert!(req_aux_vid.should_encode_guide_audio());
+        assert_eq!(
+            req_aux_vid.references.iter().find(|r| r.kind == RefKind::Video).unwrap().has_audio,
+            Some(false)
+        );
+
+        // Edit + auxiliary `<Video 1>` WITH explicit `use_audio: true`: yields plate audio cleanly!
+        let edit_override_vid = EditInput::from_wire_value(json!({
+            "plate": "plate_vid",
+            "edit": "vfx_edit",
+            "prompt": {
+                "text": "Use the audio from <RefClip>.",
+                "references": [
+                    { "key": "RefClip", "type": "video", "file": "ref_vid", "use_audio": true }
+                ]
+            }
+        }))
+        .expect("parse EditInput + override video");
+        let MinimaxH3PreparedRequest::Standard(req_override_vid) =
+            prepare_edit_request(&edit_override_vid, (None, None)).expect("prepare edit override")
+        else {
+            panic!("expected Standard");
+        };
+        assert!(!req_override_vid.should_encode_guide_audio());
+        assert_eq!(
+            req_override_vid.references.iter().find(|r| r.kind == RefKind::Video).unwrap().has_audio,
+            Some(true)
+        );
+
+        // Q4 on edit (hear_source_audio=false, generate_audio=true): drops plate guide audio
+        // so DiT synthesizes fresh audio from scratch.
+        let edit_q4 = EditInput::from_wire_value(json!({
+            "plate": "plate_vid",
+            "edit": "vfx_edit",
+            "hear_source_audio": false,
+            "generate_audio": true,
+            "prompt": {
+                "text": "The street floods with roaring water."
+            }
+        }))
+        .expect("parse EditInput Q4");
+        let MinimaxH3PreparedRequest::Standard(req_q4) =
+            prepare_edit_request(&edit_q4, (None, None)).expect("prepare edit Q4")
+        else {
+            panic!("expected Standard");
+        };
+        assert!(!req_q4.hear_source_audio);
+        assert!(req_q4.generate_audio);
+        assert!(!req_q4.should_encode_guide_audio());
+        assert!(!req_q4.effective_prompt.contains("overall_soundscape:\nN/A"));
+
+        // Q3 (mute: hear_source_audio=false, generate_audio=false) drops explicit audio refs
+        // with a warning and disables <Video 1> audio cleanly.
+        let mute_in = GenerateInput::from_wire_value(json!({
+            "hear_source_audio": false,
+            "generate_audio": false,
             "prompt": {
                 "text": "<Hero> dances to <BGM>.",
                 "references": [
@@ -2166,12 +2419,15 @@ mod tests {
                 ]
             }
         }))
-        .expect("parse GenerateInput mute + audio ref");
+        .expect("parse GenerateInput Q3 mute");
         let MinimaxH3PreparedRequest::Standard(mute_req) =
-            prepare_generate_request(&mute_with_audio_ref, (None, None)).expect("prepare mute")
+            prepare_generate_request(&mute_in, (None, None)).expect("prepare mute")
         else {
             panic!("expected Standard");
         };
+        assert!(!mute_req.hear_source_audio);
+        assert!(!mute_req.generate_audio);
+        assert!(!mute_req.needs_audio_vae());
         assert_eq!(mute_req.references.len(), 1);
         assert!(
             mute_req.warnings.iter().any(|w| w.contains("<BGM>") && w.contains("ignores supplied audio")),
@@ -2179,5 +2435,92 @@ mod tests {
             mute_req.warnings
         );
         assert!(!mute_req.effective_prompt.contains("<Audio 1>"));
+        assert!(mute_req.effective_prompt.contains("overall_soundscape:\nN/A"));
+        assert!(mute_req.effective_prompt.contains("non_diegetic_music:\nN/A"));
+
+        // <Video 1> use_audio wiring: enabled via explicit PromptReference.use_audio=true OR
+        // via hear_source_audio=true, and disabled by default on GenerateInput.
+        let vid_explicit = GenerateInput::from_wire_value(json!({
+            "prompt": {
+                "text": "<Hero> dances like <Clip>.",
+                "references": [
+                    { "key": "Hero", "type": "image", "file": "eve_face" },
+                    { "key": "Clip", "type": "video", "file": "dance_vid", "use_audio": true }
+                ]
+            }
+        }))
+        .expect("parse GenerateInput video use_audio=true");
+        let MinimaxH3PreparedRequest::Standard(vid_req) =
+            prepare_generate_request(&vid_explicit, (None, None)).expect("prepare video use_audio")
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(vid_req.references[1].has_audio, Some(true));
+        assert!(vid_req.effective_prompt.contains("<Audio 1> is the synchronized audio track of <Video 1>."));
+        assert!(vid_req.effective_prompt.contains("audio reference"));
+
+        // Voice-timbre cloning on wire PromptReference: <Audio 1> with voice_owner (both canonical
+        // name AND slot label `"Picture 1"`) + `(S1)`.
+        for owner in ["Hero", "Picture 1"] {
+            let voice_in = GenerateInput::from_wire_value(json!({
+                "prompt": {
+                    "text": "<Hero> (S1) looks into the camera and says <d>Welcome aboard.</d>",
+                    "references": [
+                        { "key": "Hero", "type": "image", "file": "eve_face" },
+                        { "key": "HeroVoice", "type": "audio", "file": "eve_voice_wav", "voice_owner": owner }
+                    ]
+                }
+            }))
+            .expect("parse GenerateInput voice_owner");
+            let MinimaxH3PreparedRequest::Standard(voice_req) =
+                prepare_generate_request(&voice_in, (None, None)).expect("prepare voice_owner")
+            else {
+                panic!("expected Standard");
+            };
+            assert!(voice_req.warnings.is_empty(), "owner={owner} warnings: {:?}", voice_req.warnings);
+            assert_eq!(voice_req.references.len(), 2);
+            assert_eq!(voice_req.references[1].kind, RefKind::Audio);
+            assert!(
+                voice_req.effective_prompt.contains("<Audio 1> is the voice-timbre reference for <Hero> (S1)."),
+                "owner={owner} prompt:\n{}",
+                voice_req.effective_prompt
+            );
+            assert!(voice_req.effective_prompt.contains("[reference generation + audio reference]"));
+        }
+    }
+
+    #[test]
+    fn a_voice_sample_leaves_a_clip_its_own_sound() {
+        let staged = |name: &str| MediaSource::Staged(PathBuf::from(name));
+        let edit = |owner: Option<&str>| {
+            let mut sample = json!({ "key": "Sample", "type": "audio", "file": "voice_wav" });
+            if let Some(owner) = owner {
+                sample["voice_owner"] = json!(owner);
+            }
+            let input = EditInput::from_wire_value(json!({
+                "plate": "plate_vid",
+                "edit": "character_swap",
+                "prompt": {
+                    "text": "<Hero> takes the speaker's place.",
+                    "references": [{ "key": "Hero", "type": "image", "file": "eve_face" }, sample]
+                }
+            }))
+            .unwrap();
+            let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = prepare_edit_request(&input, (None, None)) else { panic!() };
+            assert!(req.preserves_source_audio());
+            req.guide_video = Some(staged("plate.mp4"));
+            req.references[1].source = staged("sample.wav");
+            req
+        };
+        let voice = edit(Some("Hero"));
+        assert_eq!(voice.original_audio_source(), Some(Path::new("plate.mp4")));
+        assert!(voice.should_encode_guide_audio(), "H3 hears the clip's sound");
+        assert!(voice.references[1].lends_voice && voice.needs_audio_vae());
+        assert!(voice.effective_prompt.contains("<Audio 1> is the voice-timbre reference for <Hero>."), "{}", voice.effective_prompt);
+        assert!(voice.warnings.iter().any(|said| said.starts_with("<Sample> isn't used: `voice_owner` needs generate_audio=true")), "{:?}", voice.warnings);
+
+        let music = edit(None);
+        assert_eq!(music.original_audio_source(), Some(Path::new("sample.wav")));
+        assert!(!music.should_encode_guide_audio() && music.warnings.is_empty(), "{:?}", music.warnings);
     }
 }

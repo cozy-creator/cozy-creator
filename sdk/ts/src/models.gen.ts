@@ -19,6 +19,8 @@ export interface ModelPromptReference {
   media: ModelMediaInput;
   role?: string | null;
   description?: string | null;
+  use_audio?: boolean;
+  voice_owner?: string | null;
 }
 
 /** Structured prompt object or plain text string. */
@@ -322,7 +324,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "ref2va_segment",
     title: "MiniMax H3",
-    summary: "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's.",
+    summary: "A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's.",
     runtime: "strassen",
     output: "video",
     internal: true,
@@ -748,7 +750,8 @@ export interface Flux3KleinUpscaleRequest {
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
   edit?: "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit";
-  audio?: "original" | "generate" | "mute";
+  hear_source_audio?: boolean;
+  generate_audio?: boolean;
   prompt?: ModelPromptInput;
   duration_s?: number | null;
   turbo?: boolean;
@@ -780,7 +783,8 @@ export interface MinimaxH3GenerateRequest {
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
   turbo?: boolean;
-  audio?: "generate" | "original" | "mute";
+  hear_source_audio?: boolean;
+  generate_audio?: boolean;
   quality?: "draft" | "standard" | "full";
   steps?: number | null;
   carried_frames?: 22 | 39 | 56;
@@ -796,7 +800,7 @@ export interface MinimaxH3QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), a redo's suffix, and its successor's. */
+/** Request payload for `minimax-h3/ref2va_segment` [internal]: A segment on Ref2VA: its references, the context it carries in (a predecessor's, a cut take's, or a video's frames encoded), and its successor's. */
 export interface MinimaxH3Ref2vaSegmentRequest {
   prompt: string;
   seed: number;
@@ -814,9 +818,6 @@ export interface MinimaxH3Ref2vaSegmentRequest {
   context?: null | ModelMediaInput;
   held?: null | { video: ModelMediaInput; latents?: null | ModelMediaInput; at: number };
   new_frames?: number | null;
-  suffix?: null | { video: ModelMediaInput; latents?: null | ModelMediaInput; at: number };
-  suffix_frames?: 0 | 22 | 39 | 56;
-  suffix_audio?: boolean;
   tail?: number;
   lead?: boolean;
   closes?: boolean;

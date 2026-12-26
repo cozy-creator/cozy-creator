@@ -50,7 +50,7 @@ pub use author::{
     FfnAct, FitMismatch, FitReport, ForwardFn, Function, GateMode, GenerateOptions, Generated,
     Generating, Grammar, Grid, Guidance, Guided, HostMedia, HostTableCtx, HostTableGatherFn,
     HostTableSpec, HostTensor, InPlaceCursor, Index, Interval, Kv, KvCache, KvCacheConfig,
-    KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvRows, KvScaleGranularity, KvStorageDType,
+    KvCacheNeeds, KvCacheStats, KvLayerInfo, KvResidencyPolicy, KvRows, KvScaleGranularity, KvStorageDType,
     KvTier, KvView, LeaderPrep,
     LlmRuntimeStats, Lm, LmOut, LocalComputeHost, Media,
     MediaAttention, MediaFn, MediaInfo, MediaKind, MediaLayout, MediaLayoutFn, MediaModel,

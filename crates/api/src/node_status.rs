@@ -33,6 +33,8 @@ pub mod node_cap {
     pub const PACKAGE_V1: &str = "package_v1";
     /// Fetches and checks a build of the open RC itself, asked for by its version (`engine` of an update).
     pub const RC_BUILDS_V1: &str = "rc_builds_v1";
+    /// Knows `Priority`, `batch` too, and takes a word it doesn't know for `normal`.
+    pub const PRIORITIES_V1: &str = "priorities_v1";
 }
 
 /// Lifecycle phase of a node.
@@ -79,7 +81,7 @@ pub enum PeerTier {
     /// Compute-only peer: may execute runs, never sync encrypted project vaults.
     #[default]
     Compute,
-    /// Trusted personal peer: may execute runs and sync encrypted project vaults.
+    /// Trusted personal peer: may execute runs, sync encrypted project vaults, and ask for `Priority::Interactive`.
     VaultPeer,
     /// A peer tier this reader does not know.
     #[serde(other)]
