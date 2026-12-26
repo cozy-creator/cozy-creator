@@ -1423,15 +1423,14 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
 
-    use strassen::author::facade::{HandleRecord, LaneState, RequestHost, SessionRequestHost, with_request};
-    use strassen::author::{AuthorSession, CancelToken, MemoryWeightResolver, OperationId, RequestSpec, WeightResolver};
+    use strassen::author::facade::{SessionRequestHost, UlyssesTransport, with_request};
+    use strassen::author::{AuthorSession, MemoryWeightResolver, OperationId, RequestSpec};
     use strassen::exec::ulysses::UlyssesRankConfig;
-    use strassen::exec::{ExecError, HardwareBudget, OpGraph};
+    use strassen::exec::{ExecError, HardwareBudget};
 
     use super::*;
 
@@ -1522,42 +1521,14 @@ mod tests {
         }
     }
 
-    struct TestGangHost<'a> {
-        inner: SessionRequestHost<'a>,
+    struct TestGangTransport {
         rank_cfg: UlyssesRankConfig,
         bus: Arc<TestGangBus>,
         bcast_seq: usize,
         gather_seq: usize,
-        reliefs: Arc<AtomicUsize>,
-        inspects: Arc<AtomicUsize>,
     }
 
-    impl RequestHost for TestGangHost<'_> {
-        fn request_id(&self) -> u64 { self.inner.request_id() }
-        fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
-        fn cancel_token(&self) -> CancelToken { self.inner.cancel_token() }
-        fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
-        fn weight_resolver(&self) -> &dyn WeightResolver { self.inner.weight_resolver() }
-        fn run_graph_handles(&mut self, g: &OpGraph, ins: &[u64]) -> AuthorResult<Vec<HandleRecord>> { self.inner.run_graph_handles(g, ins) }
-        fn swap_lane(&mut self, lane: &mut LaneState) { self.inner.swap_lane(lane); }
-        fn import_host_tensor(&mut self, t: HostTensor) -> AuthorResult<HandleRecord> { self.inner.import_host_tensor(t) }
-        fn readback_handle(&mut self, id: u64) -> AuthorResult<HostTensor> { self.inner.readback_handle(id) }
-        fn release_handle(&mut self, id: u64) { self.inner.release_handle(id); }
-        fn create_noise(&mut self, spec: &NoiseSpec) -> AuthorResult<HandleRecord> { self.inner.create_noise(spec) }
-        fn create_scalar_f32(&mut self, v: f32) -> AuthorResult<HandleRecord> { self.inner.create_scalar_f32(v) }
-        fn create_state(&mut self, id: u64) -> AuthorResult<(u64, u64, TensorDesc)> { self.inner.create_state(id) }
-        fn state_handle(&self, sid: u64, ver: u64) -> AuthorResult<u64> { self.inner.state_handle(sid, ver) }
-        fn commit_state(&mut self, sid: u64, ver: u64, next: u64) -> AuthorResult<u64> { self.inner.commit_state(sid, ver, next) }
-        fn abort_state(&mut self, sid: u64, hs: &[u64]) { self.inner.abort_state(sid, hs); }
-        fn work_dir(&self) -> Option<PathBuf> { self.inner.work_dir() }
-        fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot {
-            match phase {
-                MemoryPhase::Inspect => { self.inspects.fetch_add(1, Ordering::SeqCst); }
-                MemoryPhase::PreDecode { aggressive: true, .. } => { self.reliefs.fetch_add(1, Ordering::SeqCst); }
-                _ => {}
-            }
-            self.inner.memory_phase(phase)
-        }
+    impl UlyssesTransport for TestGangTransport {
         fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
         fn ulysses_broadcast_bytes(&mut self, p: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
             let s = self.bcast_seq;
@@ -1590,11 +1561,17 @@ mod tests {
                         usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
                     });
                     let mut session = AuthorSession::new(strassen::Engine::cpu(strassen::SmArch::Sm89), spec);
-                    let mut host = TestGangHost {
-                        inner: SessionRequestHost::new(&mut session).with_resolver(&resolver),
-                        rank_cfg: UlyssesRankConfig { rank, world_size },
-                        bus, bcast_seq: 0, gather_seq: 0, reliefs: relief, inspects: inspect,
-                    };
+                    let mut host = SessionRequestHost::new(&mut session)
+                        .with_resolver(&resolver)
+                        .with_ulysses_transport(TestGangTransport {
+                            rank_cfg: UlyssesRankConfig { rank, world_size },
+                            bus, bcast_seq: 0, gather_seq: 0,
+                        })
+                        .with_memory_phase_observer(move |phase| match phase {
+                            MemoryPhase::Inspect => { inspect.fetch_add(1, Ordering::SeqCst); }
+                            MemoryPhase::PreDecode { aggressive: true, .. } => { relief.fetch_add(1, Ordering::SeqCst); }
+                            _ => {}
+                        });
                     with_request(&mut host, |req| f(rank, req))
                 })
             }).collect();

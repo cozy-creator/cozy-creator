@@ -440,11 +440,11 @@ fn ask_together(
         while chats.iter().any(|(.., answer)| answer.is_none()) {
             for (lane, turn, answer) in &mut chats {
                 if answer.is_none() {
-                    pool.with_host_mut(|h| h.swap_lane(lane));
+                    pool.swap_lane(lane);
                     if let Poll::Ready(done) = turn.as_mut().poll(&mut cx) {
                         *answer = Some(done.unwrap());
                     }
-                    pool.with_host_mut(|h| h.swap_lane(lane));
+                    pool.swap_lane(lane);
                 }
             }
         }

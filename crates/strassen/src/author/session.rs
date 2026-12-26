@@ -3058,7 +3058,7 @@ mod tests {
 
     #[test]
     fn check_yield_at_step_guards_last_step_cancel_precedence_atomic_checkpoint_and_lockstep_broadcast() {
-        use crate::author::facade::{RequestHost, SampleOutcome, YieldCheck};
+        use crate::author::facade::{SampleOutcome, UlyssesTransport, YieldCheck};
         use crate::exec::ulysses::UlyssesRankConfig;
         use crate::yield_gate::StepYieldGate;
 
@@ -3126,54 +3126,12 @@ mod tests {
 
         // 3. Multi-rank lockstep broadcast (`world_size == 2`): rank 0's 1-byte decision governs
         //    every rank regardless of follower's local `clean_yield_requested` flag.
-        struct MockDistributedHost<'a> {
-            inner: SessionRequestHost<'a>,
+        struct MockDistributedTransport {
             rank_cfg: UlyssesRankConfig,
             broadcast_wire: Arc<std::sync::Mutex<Vec<u8>>>,
         }
-        impl RequestHost for MockDistributedHost<'_> {
-            fn request_id(&self) -> u64 { self.inner.request_id() }
-            fn is_cancelled(&self) -> bool { self.inner.is_cancelled() }
-            fn cancel_token(&self) -> crate::author::CancelToken { self.inner.cancel_token() }
-            fn next_child_id(&mut self) -> u64 { self.inner.next_child_id() }
-            fn weight_resolver(&self) -> &dyn crate::author::WeightResolver { self.inner.weight_resolver() }
-            fn run_graph_handles(
-                &mut self,
-                graph: &crate::exec::graph::OpGraph,
-                input_handles: &[u64],
-            ) -> AuthorResult<Vec<crate::author::facade::HandleRecord>> {
-                self.inner.run_graph_handles(graph, input_handles)
-            }
-            fn swap_lane(&mut self, lane: &mut crate::author::facade::LaneState) {
-                self.inner.swap_lane(lane)
-            }
-            fn import_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<crate::author::facade::HandleRecord> {
-                self.inner.import_host_tensor(tensor)
-            }
-            fn readback_handle(&mut self, handle_id: u64) -> AuthorResult<HostTensor> {
-                self.inner.readback_handle(handle_id)
-            }
-            fn release_handle(&mut self, handle_id: u64) { self.inner.release_handle(handle_id) }
-            fn create_noise(&mut self, spec: &crate::author::NoiseSpec) -> AuthorResult<crate::author::facade::HandleRecord> {
-                self.inner.create_noise(spec)
-            }
-            fn create_scalar_f32(&mut self, value: f32) -> AuthorResult<crate::author::facade::HandleRecord> {
-                self.inner.create_scalar_f32(value)
-            }
-            fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, crate::exec::graph::TensorDesc)> {
-                self.inner.create_state(initial_handle)
-            }
-            fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64> {
-                self.inner.state_handle(state_id, expected_version)
-            }
-            fn commit_state(&mut self, state_id: u64, expected_version: u64, next_handle: u64) -> AuthorResult<u64> {
-                self.inner.commit_state(state_id, expected_version, next_handle)
-            }
-            fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
-                self.inner.abort_state(state_id, tentative_handles)
-            }
+        impl UlyssesTransport for MockDistributedTransport {
             fn ulysses_rank(&self) -> UlyssesRankConfig { self.rank_cfg }
-            fn yield_gate(&self) -> Option<Arc<StepYieldGate>> { self.inner.yield_gate() }
             fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
                 let mut wire = self.broadcast_wire.lock().unwrap();
                 if self.rank_cfg.rank == 0 {
@@ -3198,19 +3156,21 @@ mod tests {
         sr0.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         sr1.rebind_weights(Arc::new(CheckpointWeightStore::new()));
         let dec0 = {
-            let mut h0 = MockDistributedHost {
-                inner: SessionRequestHost::new(&mut sr0).with_yield_gate(Arc::clone(&g_r0)),
-                rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
-                broadcast_wire: Arc::clone(&wire),
-            };
+            let mut h0 = SessionRequestHost::new(&mut sr0)
+                .with_yield_gate(Arc::clone(&g_r0))
+                .with_ulysses_transport(MockDistributedTransport {
+                    rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
+                    broadcast_wire: Arc::clone(&wire),
+                });
             with_request(&mut h0, |r| r.check_yield_at_step(1, 4).unwrap())
         };
         let dec1 = {
-            let mut h1 = MockDistributedHost {
-                inner: SessionRequestHost::new(&mut sr1).with_yield_gate(Arc::clone(&g_r1)),
-                rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
-                broadcast_wire: Arc::clone(&wire),
-            };
+            let mut h1 = SessionRequestHost::new(&mut sr1)
+                .with_yield_gate(Arc::clone(&g_r1))
+                .with_ulysses_transport(MockDistributedTransport {
+                    rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
+                    broadcast_wire: Arc::clone(&wire),
+                });
             with_request(&mut h1, |r| r.check_yield_at_step(1, 4).unwrap())
         };
         assert_eq!((dec0, dec1), (YieldCheck::YieldNow, YieldCheck::YieldNow));
@@ -3219,19 +3179,21 @@ mod tests {
         g_r0.reset();
         g_r1.request_clean_yield();
         let dec0_b = {
-            let mut h0 = MockDistributedHost {
-                inner: SessionRequestHost::new(&mut sr0).with_yield_gate(Arc::clone(&g_r0)),
-                rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
-                broadcast_wire: Arc::clone(&wire),
-            };
+            let mut h0 = SessionRequestHost::new(&mut sr0)
+                .with_yield_gate(Arc::clone(&g_r0))
+                .with_ulysses_transport(MockDistributedTransport {
+                    rank_cfg: UlyssesRankConfig { rank: 0, world_size: 2 },
+                    broadcast_wire: Arc::clone(&wire),
+                });
             with_request(&mut h0, |r| r.check_yield_at_step(1, 4).unwrap())
         };
         let dec1_b = {
-            let mut h1 = MockDistributedHost {
-                inner: SessionRequestHost::new(&mut sr1).with_yield_gate(Arc::clone(&g_r1)),
-                rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
-                broadcast_wire: Arc::clone(&wire),
-            };
+            let mut h1 = SessionRequestHost::new(&mut sr1)
+                .with_yield_gate(Arc::clone(&g_r1))
+                .with_ulysses_transport(MockDistributedTransport {
+                    rank_cfg: UlyssesRankConfig { rank: 1, world_size: 2 },
+                    broadcast_wire: Arc::clone(&wire),
+                });
             with_request(&mut h1, |r| r.check_yield_at_step(1, 4).unwrap())
         };
         assert_eq!((dec0_b, dec1_b), (YieldCheck::Continue, YieldCheck::Continue));

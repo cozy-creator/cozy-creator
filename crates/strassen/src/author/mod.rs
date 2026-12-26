@@ -65,14 +65,14 @@ pub use kv_cache::{
     KvStorageDType, KvTier,
 };
 pub use llm::{
-    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, DetokenizeOpts, Draft,
+    Cache, CallFormFn, Chat, ChatDialectSpec, ChatRenderFn, DeltaNet, Draft,
     DraftFn, DraftMode, DraftPolicy, ForwardFn, GenerateOptions, Generated, Generating,
     GeneratingFuture, Grammar, HostTableCtx, HostTableGatherFn, HostTableSpec, InPlaceCursor, Kv,
     KvRows, KvView, LlmRuntimeStats, Lm, LmOut, Media, MediaAttention, MediaFn, MediaInfo,
     MediaKind, MediaLayout, MediaLayoutFn, MediaModel, MediaPiece, MediaPositions,
     MediaPositionsFn, MediaRows, MediaSpan, MediaTransform, Part, PatchGrid, Patches, Penalties,
     Pos, PromptBuilder, Reasoning, Room, RoundCostFn, Sampling, Session, SlotFacts, SourceRange, StopReason, Stream,
-    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart, configured_max_context_len,
+    TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
     AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,

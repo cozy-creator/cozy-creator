@@ -7,7 +7,7 @@
 //!   `MediaTransform`, `MediaPositions`, `PatchGrid`, `Patches`, `MediaRows`, `SlotFacts`) with
 //!   ZERO request capability.
 //! - Caller & runtime service vocabulary (`Tokens`, `Media`, `MediaSpan`, `Part`, `UserPart`,
-//!   `Turn`, `Chat`, `Reasoning`, `DetokenizeOpts`, `Sampling`, `Penalties`, `Grammar`,
+//!   `Turn`, `Chat`, `Reasoning`, `Sampling`, `Penalties`, `Grammar`,
 //!   `DraftPolicy`, `Stream`, `GenerateOptions`, `StopReason`, `Usage`, `Generated`, `TextDelta`,
 //!   `Session`, `KvView`, `Generating`).
 //! - Shared runtime execution engines running headless `Request::encode_text` and lockstep
@@ -42,6 +42,7 @@ use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Index, Value};
 use crate::author::ops::{Approx, Attn, Causal, Ops, SegKind, Seq, SeqLayout};
 use crate::author::pending::Pending;
+use crate::author::pipeline::{decode_f32_slice, encode_f32_slice};
 use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Tap, Template, TextEncode, TextMeta, TokenKind,
@@ -53,9 +54,7 @@ use crate::exec::graph::{
     TensorDesc, WeightEncoding,
 };
 use crate::exec::tensor_store::DeviceTensorId;
-use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::tokenizer::Tokenizer;
-use crate::adapter::{f16_bits_to_f32, f32_to_f16_bits};
 
 /// Mixed host/device/direct-VA graph input passed to `RequestHost::run_lm_graph`.
 #[allow(dead_code)]
@@ -2187,20 +2186,6 @@ pub struct Chat<'a> {
     pub tools: Option<&'a Tools>,
 }
 
-/// Options for `req.detokenize(role, ids, opts)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct DetokenizeOpts {
-    pub skip_special_tokens: bool,
-}
-
-impl Default for DetokenizeOpts {
-    fn default() -> Self {
-        Self {
-            skip_special_tokens: true,
-        }
-    }
-}
-
 /// Token selection rule for [`GenerateOptions`].
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -3074,76 +3059,6 @@ fn bytes_of<'a>(entries: impl IntoIterator<Item = &'a CachedPrefixEntry>) -> u64
     let values = entries.into_iter().flat_map(|entry| entry.state.values());
     values.map(|value| (value.id(), value.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
 }
-
-#[test]
-fn a_shorter_prefix_with_the_head_is_not_worth_reading_a_picture_again() {
-    use DraftPolicy::{Auto, Force, Off};
-    let mut store = crate::exec::DeviceTensorStore::new();
-    let mut tensor = || store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
-    // The head has read four tokens, the model ten.
-    for (picture, drafts, best) in
-        [(3, Auto, 4), (4, Auto, 10), (9, Auto, 10), (10, Auto, 4), (4, Force(2), 4), (3, Off, 10)]
-    {
-        let spans = |n: usize| {
-            let span = PrefixMediaSpan { start: picture, len: 1, digest: [7; 32], layout: None };
-            Vec::from_iter(Some(span).filter(|span| span.start < n))
-        };
-        let mut cache = LlmPrefixCache::new(4);
-        for (n, has_head) in [(4, true), (10, false)] {
-            let kept = BTreeMap::from([((0, "gdn"), (Keep::Latest, tensor()))]);
-            let head = has_head.then(|| Head { state: State { cap: 0, kept: BTreeMap::new() }, carry: tensor() });
-            let entry = CachedPrefixEntry {
-                consumed: n,
-                tokens: vec![2; n],
-                positions: (0..n as i32).collect(),
-                kinds: vec![TokenKind::Text; n],
-                media_spans: spans(n),
-                state: ModelState { target: State { cap: 0, kept }, head },
-                ..Default::default()
-            };
-            assert!(cache.insert(entry, 1 << 20).is_empty());
-        }
-        let query = LlmPrefixQuery {
-            authority_scope: None,
-            role: String::new(),
-            model_ptr: 0,
-            config_digest: [0; 32],
-            weights_revision: 0,
-            adapter_digest: 0,
-            template_id: None,
-            tokens: vec![2; 12],
-            positions: (0..12).collect(),
-            mrope_positions: None,
-            kinds: vec![TokenKind::Text; 12],
-            media_spans: spans(12),
-            drafts,
-        };
-        let found = cache.lookup_best(&query).map(|(n, _)| n);
-        assert_eq!(found, Some(best), "a picture at {picture}, {drafts:?}");
-    }
-}
-
-#[test]
-fn oversized_prefix_does_not_displace_a_smaller_cached_turn() {
-    let mut store = crate::exec::DeviceTensorStore::new();
-    let mut cache = LlmPrefixCache::new(2);
-    let mut make = |n| {
-        let dev = store.insert_cpu_resident(TensorDesc::contiguous([n], DType::F32), vec![0; n * 4]).unwrap();
-        let kept = BTreeMap::from([((0, "gdn"), (Keep::Latest, dev))]);
-        let state = ModelState { target: State { cap: 0, kept }, head: None };
-        CachedPrefixEntry { state, ..Default::default() }
-    };
-    let small = make(4);
-    let large = make(5);
-    let id = large.state.values().next().unwrap().id();
-    assert!(cache.insert(small, 16).is_empty());
-    let released = cache.insert(large, 16);
-    assert_eq!(released.len(), 1);
-    assert_eq!(released[0].id(), id);
-    assert_eq!(cache.entries.len(), 1);
-    assert_eq!(cache.entries[0].bytes(), 16);
-}
-
 impl LlmPrefixCache {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
@@ -4845,81 +4760,6 @@ fn resolve_tap_value<'g>(
     })
 }
 
-fn f32_to_dtype_bytes(vals: &[f32], dtype: DType) -> AuthorResult<Vec<u8>> {
-    match dtype {
-        DType::F32 => {
-            let mut out = Vec::with_capacity(vals.len() * 4);
-            for &v in vals {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            Ok(out)
-        }
-        DType::Bf16 => {
-            let mut out = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Ok(out)
-        }
-        DType::Fp16 => {
-            let mut out = Vec::with_capacity(vals.len() * 2);
-            for &v in vals {
-                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-            }
-            Ok(out)
-        }
-        other => Err(AuthorError::Unsupported {
-            op: "llm::f32_to_dtype_bytes".into(),
-            detail: format!("unsupported float activation dtype {other}"),
-        }),
-    }
-}
-
-fn dtype_bytes_to_f32(bytes: &[u8], dtype: DType) -> AuthorResult<Vec<f32>> {
-    match dtype {
-        DType::F32 => {
-            if !bytes.len().is_multiple_of(4) {
-                return Err(AuthorError::InvalidShape {
-                    op: "llm::dtype_bytes_to_f32".into(),
-                    detail: format!("F32 byte len {} not divisible by 4", bytes.len()),
-                });
-            }
-            Ok(bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect())
-        }
-        DType::Bf16 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(AuthorError::InvalidShape {
-                    op: "llm::dtype_bytes_to_f32".into(),
-                    detail: format!("BF16 byte len {} not divisible by 2", bytes.len()),
-                });
-            }
-            Ok(bytes
-                .chunks_exact(2)
-                .map(|c| bf16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
-                .collect())
-        }
-        DType::Fp16 => {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(AuthorError::InvalidShape {
-                    op: "llm::dtype_bytes_to_f32".into(),
-                    detail: format!("FP16 byte len {} not divisible by 2", bytes.len()),
-                });
-            }
-            Ok(bytes
-                .chunks_exact(2)
-                .map(|c| f16_bits_to_f32(u16::from_le_bytes(c.try_into().unwrap())))
-                .collect())
-        }
-        other => Err(AuthorError::Unsupported {
-            op: "llm::dtype_bytes_to_f32".into(),
-            detail: format!("unsupported logits dtype {other}"),
-        }),
-    }
-}
-
 fn probe_slot_activation_dtype(host: &dyn RequestHost, role: &str) -> DType {
     let resolver = host.weight_resolver();
     for key in [
@@ -5361,7 +5201,7 @@ fn encode_media_spans_on_device(
                     (vec![2, 3, out_h, out_w], pair_frames)
                 }
             };
-            let frame_bytes = match f32_to_dtype_bytes(&frame_f32, act_dtype) {
+            let frame_bytes = match encode_f32_slice(&frame_f32, act_dtype) {
                 Ok(b) => b,
                 Err(e) => {
                     host.release_handle(pos_rec.0);
@@ -5479,7 +5319,7 @@ fn encode_media_spans_on_device(
             text_mask_f32.push(1.0_f32);
         }
     }
-    let text_mask_bytes = f32_to_dtype_bytes(&text_mask_f32, act_dtype)?;
+    let text_mask_bytes = encode_f32_slice(&text_mask_f32, act_dtype)?;
 
     Ok(Some(EncodedMediaDevice {
         primary_handle,
@@ -6607,9 +6447,8 @@ fn ready_kept<'r>(
 
 /// The graph of a step that reads `rows` tokens of a prompt with room for `room` tokens, as a card runs it.
 #[cfg(any(test, feature = "test-hooks"))]
-#[allow(private_interfaces)]
 pub fn recorded_step(
-    host: &mut (dyn RequestHost + '_),
+    host: &mut crate::author::facade::SessionRequestHost<'_>,
     role: &str,
     model: &'static Lm,
     rows: usize,
@@ -7241,7 +7080,7 @@ fn keep_step<'r>(
     if step.logits && step.argmax && direct {
         argmax = Some(decode_fast_argmax_vec(&bytes, rows, recorded.vocab)?);
     } else if step.logits {
-        let said = dtype_bytes_to_f32(&bytes, recorded.logits_dtype)?;
+        let said = decode_f32_slice(&bytes, recorded.logits_dtype)?;
         if said.len() != rows * recorded.vocab {
             return Err(AuthorError::InvalidShape {
                 op: "Request::generate".into(),
@@ -7742,7 +7581,7 @@ enum DecodeModeState {
 }
 
 /// Extract declared maximum sequence/context length from a slot config JSON (`cr-445`).
-pub fn configured_max_context_len(cfg_json: &serde_json::Value) -> Option<usize> {
+fn configured_max_context_len(cfg_json: &serde_json::Value) -> Option<usize> {
     let lookup = |obj: &serde_json::Map<String, serde_json::Value>| -> Option<usize> {
         for key in ["max_position_embeddings", "context_length", "max_seq_len"] {
             if let Some(v) = obj.get(key).and_then(serde_json::Value::as_u64)
@@ -11096,5 +10935,110 @@ mod template_dialect_tests {
                 acc.parts
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_shorter_prefix_with_the_head_is_not_worth_reading_a_picture_again() {
+        use DraftPolicy::{Auto, Force, Off};
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut tensor = || {
+            store
+                .insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4])
+                .unwrap()
+        };
+        // The head has read four tokens, the model ten.
+        for (picture, drafts, best) in [
+            (3, Auto, 4),
+            (4, Auto, 10),
+            (9, Auto, 10),
+            (10, Auto, 4),
+            (4, Force(2), 4),
+            (3, Off, 10),
+        ] {
+            let spans = |n: usize| {
+                let span = PrefixMediaSpan {
+                    start: picture,
+                    len: 1,
+                    digest: [7; 32],
+                    layout: None,
+                };
+                Vec::from_iter(Some(span).filter(|span| span.start < n))
+            };
+            let mut cache = LlmPrefixCache::new(4);
+            for (n, has_head) in [(4, true), (10, false)] {
+                let kept = BTreeMap::from([((0, "gdn"), (Keep::Latest, tensor()))]);
+                let head = has_head.then(|| Head {
+                    state: State {
+                        cap: 0,
+                        kept: BTreeMap::new(),
+                    },
+                    carry: tensor(),
+                });
+                let entry = CachedPrefixEntry {
+                    consumed: n,
+                    tokens: vec![2; n],
+                    positions: (0..n as i32).collect(),
+                    kinds: vec![TokenKind::Text; n],
+                    media_spans: spans(n),
+                    state: ModelState {
+                        target: State { cap: 0, kept },
+                        head,
+                    },
+                    ..Default::default()
+                };
+                assert!(cache.insert(entry, 1 << 20).is_empty());
+            }
+            let query = LlmPrefixQuery {
+                authority_scope: None,
+                role: String::new(),
+                model_ptr: 0,
+                config_digest: [0; 32],
+                weights_revision: 0,
+                adapter_digest: 0,
+                template_id: None,
+                tokens: vec![2; 12],
+                positions: (0..12).collect(),
+                mrope_positions: None,
+                kinds: vec![TokenKind::Text; 12],
+                media_spans: spans(12),
+                drafts,
+            };
+            let found = cache.lookup_best(&query).map(|(n, _)| n);
+            assert_eq!(found, Some(best), "a picture at {picture}, {drafts:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_prefix_does_not_displace_a_smaller_cached_turn() {
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut cache = LlmPrefixCache::new(2);
+        let mut make = |n| {
+            let dev = store
+                .insert_cpu_resident(TensorDesc::contiguous([n], DType::F32), vec![0; n * 4])
+                .unwrap();
+            let kept = BTreeMap::from([((0, "gdn"), (Keep::Latest, dev))]);
+            let state = ModelState {
+                target: State { cap: 0, kept },
+                head: None,
+            };
+            CachedPrefixEntry {
+                state,
+                ..Default::default()
+            }
+        };
+        let small = make(4);
+        let large = make(5);
+        let id = large.state.values().next().unwrap().id();
+        assert!(cache.insert(small, 16).is_empty());
+        let released = cache.insert(large, 16);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].id(), id);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].bytes(), 16);
     }
 }
