@@ -54,6 +54,8 @@ pub(crate) struct EnhancedResult {
     pub checkpoint: String,
     pub reused: bool,
     pub timing_ms: u64,
+    /// No rewrite could be used: `prompt` is the person's own, with the settings that were read from it.
+    pub as_written: bool,
     /// The settings it chose of those nobody had set.
     pub chosen: BTreeMap<String, Chosen>,
     /// The settings that were set by hand, so it wasn't asked about them.
@@ -61,6 +63,14 @@ pub(crate) struct EnhancedResult {
 }
 
 impl EnhancedResult {
+    /// What a run says of it.
+    pub(crate) fn said(&self) -> String {
+        if self.as_written {
+            return format!("{} gave no usable rewrite, so your prompt goes as you wrote it.", self.rewriter_label);
+        }
+        format!("Prompt enhanced by {} ({}).", self.rewriter_label, self.rewriter)
+    }
+
     /// Converts this enhancement result into the existing project CRDT [`EnhancedPrompt`] schema.
     pub(crate) fn to_crdt_entry(&self, basis: Option<String>) -> EnhancedPrompt {
         EnhancedPrompt {
@@ -442,6 +452,7 @@ impl EnhancerService {
                 })
                 .collect();
             let done = EnhancedResult {
+                as_written: prompt == asked.written.prompt.trim(),
                 prompt,
                 rewriter,
                 rewriter_label,
@@ -1913,6 +1924,12 @@ mod tests {
         );
         // A longer video that nobody asked for, a setting it wasn't asked about, and a sound that nobody turned off.
         assert_eq!(chosen(json!({"duration_s": {"said": "a long shot", "value": 15}, "turbo": {"said": "", "value": false}, "generate_audio": {"said": "", "value": false}})).await, json!({}));
+
+        // Without a usable rewrite the package sends the person's own prompt back, with what was read from it, and the run says so.
+        let own = Asked { written: Written { prompt: written.into(), edits: false }, ..Default::default() };
+        let reply = EnhancerPackageReply::from_result_value(&json!({"prompt": written})).unwrap();
+        let outcome = EnhancerService::default().enhance_with_params(String::new(), &EnhancerMode::Qwen4, "Qwen-4".into(), own, false, false, || async { Ok(reply) }).await;
+        assert!(matches!(outcome, Ok(EnhanceOutcome::Enhanced(kept)) if kept.as_written && kept.said().contains("as you wrote it")));
 
         // On a direct run, what its person set stays, though the rewrite came for something else.
         let read = BTreeMap::from([("duration_s".to_owned(), Chosen { value: json!(15), said: "15 second".into() })]);

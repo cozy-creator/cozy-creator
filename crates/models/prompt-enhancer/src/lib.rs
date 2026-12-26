@@ -680,7 +680,11 @@ pub mod ops {
                     Err(why) => unusable = Some(why),
                 }
             }
-            Err(unusable.expect("asked twice"))
+            // The settings were read by themselves, so they hold without a rewrite: they go out with the person's own prompt.
+            if params.is_empty() {
+                return Err(unusable.expect("asked twice"));
+            }
+            Ok(EnhanceOutput { prompt: canonical.prompt, rewriter: "qwen4".to_owned(), checkpoint, rewriter_label: Some("Qwen-4".to_owned()), params })
         }
     }
 }
@@ -1070,6 +1074,13 @@ mod tests {
         assert!(system.contains("Never choose a length by yourself") && system.contains("- duration_s (float, range 5..=15, default=5.0)"), "{system}");
         assert_eq!(settings["schema"]["required"], json!(["aspect_ratio", "duration_s", "generate_audio"]));
         assert_eq!(settings["schema"]["properties"]["duration_s"]["anyOf"][1]["properties"]["value"], json!({"type": "number", "minimum": 5.0, "maximum": 15.0}));
+
+        // A rewrite that can't be used, twice, leaves the settings that were read, with the person's own prompt.
+        let request = json!({"prompt": "A silent 15 second shot of a lighthouse", "target_model": "minimax-h3/generate", "inferable_params": inferable});
+        let notes = json!({"texts": ["**Refining:** A lighthouse."], "finish_reason": "stop", "settings": said(read)});
+        let (kept, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), notes);
+        let kept: EnhanceOutput = serde_json::from_value(kept.unwrap()).unwrap();
+        assert_eq!((kept.prompt.as_str(), &kept.params, calls.len()), ("A silent 15 second shot of a lighthouse", &answer.params, 3));
 
         // Settings that can't be read, or were cut off, fail the rewrite.
         for unread in [said("{\"duration_s\": {\"said\": \"15"), said("fifteen seconds"), json!({"texts": [read], "finish_reason": "length"})] {

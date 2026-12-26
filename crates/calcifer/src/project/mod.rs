@@ -7339,6 +7339,7 @@ impl Walk {
                                         ep.clone(),
                                     );
                                     active_enhanced = Some(ep);
+                                    enhance_note = res.as_written.then(|| res.said());
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);

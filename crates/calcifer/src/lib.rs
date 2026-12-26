@@ -2773,7 +2773,7 @@ impl Calcifer {
         };
         let (payload, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let (mut said, mut level) = (format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter), "info");
+                let (mut said, mut level) = (made.said(), if made.as_written { "note" } else { "info" });
                 let payload = unwritten.payload(run, &made.prompt, &made.chosen).map(|(payload, typed, applied)| {
                     if !applied.is_empty() {
                         // What a run is about to cost can hang on it, so `cozy run` prints it, where it keeps an `info` to its log.

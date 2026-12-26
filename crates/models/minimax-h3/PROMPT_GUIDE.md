@@ -59,7 +59,7 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
 ## Settings
 - `duration_s`: how long the user wants the video to be, in seconds ("8 seconds", "a 10s clip", "a quarter of a minute"). Longer than its range ("two minutes"): the longest. A time within the story ("an hour later", "after a week") is no length. Otherwise `null`. Never choose a length by yourself.
 - `hear_source_audio` and `generate_audio`: only from what the user says about sound. Set both of them, from the same words, or neither.
-  - No sound ("a silent video", "no audio", "muted"): both `false`. How a scene is or looks says nothing about the sound track ("a silent street", "muted colours").
+  - No sound ("a silent video", "no audio", "muted"): both `false`. A word for how the scene is or looks isn't about the sound ("a silent street", "muted colours"); one that stands by itself is ("ten seconds, mute").
   - The source's sound stays ("keep the original audio", "to this song"): hear `true`, generate `false`.
   - New sound that follows the source's ("adapt the soundtrack", "re-sync it"): both `true`.
   - New sound instead of the source's ("with new sound effects", "other music"): hear `false`, generate `true`.
