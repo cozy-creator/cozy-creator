@@ -2170,6 +2170,7 @@ struct H3DecodedMuxResult {
     video: Mp4Probe,
     num_frames: u32,
     seams: Vec<u32>,
+    sound_warning: Option<String>,
     video_ncthw_f32: Vec<f32>,
     f_lat: usize,
     h_lat: usize,
@@ -3304,28 +3305,12 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
-    let prepared_mp4_path = if eff_req.preserves_source_audio()
-        && let Some(src_audio_path) = eff_req.original_audio_source()
-    {
-        let with_audio_path = work_dir.join("minimax-h3-original-audio.mp4");
-        let dur_s = f64::from(delivered_video_frames) / f64::from(H3_FPS);
-        let attached = mux_video_with_source_audio(
-            &raw_mp4_path,
-            src_audio_path,
-            &with_audio_path,
-            0.0,
-            dur_s,
-            post_meta.splice.is_some(),
-            &mp4_cfg.metadata,
-        )
-        .map_err(|e| invalid_op("mux_video_with_source_audio", e))?;
-        if attached {
-            with_audio_path
-        } else {
-            raw_mp4_path
+    let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
+        Some(source) if eff_req.preserves_source_audio() => {
+            let seconds = f64::from(delivered_video_frames) / f64::from(H3_FPS);
+            with_source_sound(raw_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
         }
-    } else {
-        raw_mp4_path
+        _ => (raw_mp4_path, None),
     };
 
     let (mp4_path, video, seams) = match post_meta.splice {
@@ -3351,11 +3336,34 @@ async fn decode_and_mux_h3_video_audio(
         num_frames: video.frame_count.map_or(delivered_video_frames, |frames| frames as u32),
         video,
         seams,
+        sound_warning,
         video_ncthw_f32,
         f_lat,
         h_lat,
         w_lat,
     })
+}
+
+/// The finished video with the first `seconds` of the source's sound, or as it is, with a warning, if that can't be added.
+fn with_source_sound(
+    video: PathBuf,
+    source: &Path,
+    seconds: f64,
+    lossless: bool,
+    metadata: &BTreeMap<String, String>,
+) -> (PathBuf, Option<String>) {
+    let out = video.with_file_name("minimax-h3-original-audio.mp4");
+    match mux_video_with_source_audio(&video, source, &out, 0.0, seconds, lossless, metadata) {
+        Ok(true) => (out, None),
+        Ok(false) => (video, None),
+        Err(err) => {
+            // A log line names no file of a project.
+            let files = [(source, "the source"), (video.as_path(), "the video"), (out.as_path(), "the new file")];
+            let said = files.iter().fold(err.to_string(), |said, (path, name)| said.replace(&*path.to_string_lossy(), name));
+            tracing::warn!("the source's sound couldn't be added: {said}");
+            (video, Some("the source's sound couldn't be added, so it's missing here".into()))
+        }
+    }
 }
 
 /// Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar + provenance metadata. It is the end of
@@ -3704,6 +3712,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
 
                 let mut out_warnings = local.h3_req.warnings.clone();
                 out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                out_warnings.extend(decoded.sound_warning);
 
                 Ok(MinimaxH3ExecOutput {
                     mp4_bytes: decoded.mp4_bytes,
@@ -4577,6 +4586,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let (video, source) = (dir.path().join("video.mp4"), dir.path().join("source.mkv"));
+        let picture = ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=1"];
+        let sound = ["-f", "lavfi", "-i", "sine=d=1", "-c:a", "aac"];
+        for (args, out) in [(&picture[..], &video), (&[&picture[..], &sound].concat(), &source)] {
+            assert!(std::process::Command::new("ffmpeg").args(args).arg(out).status().unwrap().success());
+        }
+        let (with_sound, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+        assert_eq!(warning, None);
+        assert!(Mp4Reader::probe(&with_sound).unwrap().has_audio);
+
+        let mut unknown_codec = fs::read(&source).unwrap();
+        let at = unknown_codec.windows(5).position(|name| name == b"A_AAC").unwrap();
+        unknown_codec[at..at + 5].copy_from_slice(b"A_XYZ");
+        let log = dir.path().join("log");
+        let to_log = tracing_subscriber::fmt().with_writer(Arc::new(fs::File::create(&log).unwrap())).finish();
+        tracing::subscriber::with_default(to_log, || {
+            for broken in [&unknown_codec[..], b"no video"] {
+                fs::write(&source, broken).unwrap();
+                let (kept, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+                assert_eq!(kept, video);
+                assert_eq!(Mp4Reader::probe(&kept).unwrap().frame_count, Some(24));
+                assert_eq!(warning.as_deref(), Some("the source's sound couldn't be added, so it's missing here"));
+            }
+        });
+        let said = fs::read_to_string(&log).unwrap();
+        assert_eq!(said.matches("the source's sound couldn't be added: ").count(), 2, "{said}");
+        assert!(said.contains("ffprobe failed on the source"), "{said}");
+        assert!(!said.contains(dir.path().to_str().unwrap()), "{said}");
     }
 
     #[test]
