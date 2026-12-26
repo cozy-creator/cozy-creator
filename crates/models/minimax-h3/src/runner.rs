@@ -1675,13 +1675,6 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
             .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
-    let low_vram_cap =
-        effective_vram > 0 && effective_vram <= 8 * (1u64 << 30) + 512 * (1u64 << 20);
-    let ff_stripes = if low_vram_cap {
-        ff_stripes.max(8)
-    } else {
-        ff_stripes
-    };
     let run_steps = step_hi - step_lo;
     let mut adaln_rows = Vec::with_capacity(run_steps);
     let mut norm_rows = Vec::with_capacity(run_steps);
