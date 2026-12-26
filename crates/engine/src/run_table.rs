@@ -831,9 +831,8 @@ impl RunTable {
             .iter()
             .filter_map(|child_id| {
                 let ck = RunKey::new(parent_key.scope.clone(), child_id);
-                inner.runs.get(&ck).map(|c| c.record.clone())
+                inner.runs.get(&ck).filter(|c| !c.record.state.terminal()).map(|c| c.record.clone())
             })
-            .filter(|rec| !rec.state.terminal())
             .collect()
     }
 

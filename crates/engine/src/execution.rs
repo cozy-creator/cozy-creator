@@ -275,8 +275,8 @@ pub(crate) struct Engine {
     preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
-    /// Held while what a run's calls do is put on its box (`calls_moved`).
-    calls_moving: Mutex<()>,
+    /// The runs that are paused now (`observe_pause`). Held while what a run's calls do is put on its box (`calls_moved`).
+    paused: Mutex<HashSet<RunKey>>,
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
@@ -554,7 +554,7 @@ impl Engine {
             preparations: Mutex::new(HashMap::new()),
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
-            calls_moving: Mutex::new(()),
+            paused: Mutex::new(HashSet::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
@@ -3908,8 +3908,13 @@ impl Engine {
     /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
     /// So does the box of the run it was called for, once nothing of that goes on.
     pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
+        let key = self.run_key(id);
+        let root = self.root_of(&key);
+        let mut all = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if paused { all.insert(key) } else { all.remove(&key) };
+        drop(all);
         self.say_paused(id, |held| Paused { itself: paused, ..held })?;
-        self.calls_moved(self.root_of(&self.run_key(id)))
+        self.calls_moved(root)
     }
 
     fn say_paused(&self, id: &str, change: impl FnOnce(Paused) -> Paused) -> io::Result<()> {
@@ -3930,18 +3935,22 @@ impl Engine {
     fn calls_moved(&self, root: Option<RunKey>) -> io::Result<()> {
         let Some(root) = root else { return Ok(()) };
         // One after the other, each after what moved: the last sees all of it.
-        let _turn = self.calls_moving.lock().unwrap_or_else(|e| e.into_inner());
-        let its_calls = self.calls_of(&root).is_some_and(|(paused, goes_on)| paused && !goes_on);
+        let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let says = || self.progress.shown().get(&root).and_then(|held| held.waits.as_ref()).is_some_and(|(waits, _)| waits.paused.its_calls);
+        if paused.is_empty() && !says() {
+            return Ok(());
+        }
+        let its_calls = self.calls_of(&root, &paused).is_some_and(|(paused, goes_on)| paused && !goes_on);
         self.say_paused(&root.id, |held| Paused { its_calls, ..held })
     }
 
     /// Of the calls of `run` that aren't over, whether one is paused and whether one goes on. One that waits for calls of its own is as
     /// they are, and one in line is neither. None: it has none.
-    fn calls_of(&self, run: &RunKey) -> Option<(bool, bool)> {
+    fn calls_of(&self, run: &RunKey, paused: &HashSet<RunKey>) -> Option<(bool, bool)> {
         self.run_table.children_of(run).into_iter().map(|call| {
             let key = RunKey::new(run.scope.clone(), &call.id);
-            self.calls_of(&key).unwrap_or_else(|| {
-                let paused = self.progress.shown().get(&key).and_then(|held| held.waits.as_ref()).is_some_and(|(waits, _)| waits.paused.itself);
+            self.calls_of(&key, paused).unwrap_or_else(|| {
+                let paused = paused.contains(&key);
                 (paused, !paused && matches!(call.state, State::Starting | State::Running))
             })
         }).reduce(|one, other| (one.0 || other.0, one.1 || other.1))
