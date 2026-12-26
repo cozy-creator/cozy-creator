@@ -50,6 +50,11 @@ impl Sign {
     }
 }
 
+/// What an FFmpeg may use a second and still count as waiting, 5 % of a core. From 7 on it wakes up by itself now and then, and Linux counts
+/// in steps of 10 ms, so with less than that a waiting one would seem to work every minute or so. One that works uses a whole core or more.
+#[cfg(feature = "ffmpeg")]
+const DOZING_CPU_NS_PER_SEC: u64 = 50_000_000;
+
 /// Watches a process until it is dropped.
 #[cfg(feature = "ffmpeg")]
 #[must_use]
@@ -61,7 +66,8 @@ pub fn watch(child: &Child) -> Watch {
     let Some((sign, birth)) = Sign::of_this_run().zip(Birth::of(child.id()).ok()) else { return Watch(None) };
     let (over, ends) = mpsc::channel();
     std::thread::spawn(move || {
-        let (mut sampler, mut tracker) = (ProcessSampler::new(birth), Tracker::new(Instant::now()));
+        let mut sampler = ProcessSampler::new(birth);
+        let mut tracker = Tracker::new(Instant::now()).with_idle_cpu_ns_per_sec(DOZING_CPU_NS_PER_SEC);
         let mut look = || tracker.observe(&sampler.sample(0), Instant::now()).state;
         look();
         while ends.recv_timeout(SAMPLE_INTERVAL) == Err(RecvTimeoutError::Timeout) {

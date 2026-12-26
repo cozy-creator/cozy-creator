@@ -2806,7 +2806,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let encoder = |name: &str, does: &str| {
             let path = dir.path().join(name);
-            fs::write(&path, format!("#!/bin/sh\n{does}\n")).unwrap();
+            fs::write(&path, format!("#!/bin/bash\n{does}\n")).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             path
         };
@@ -2814,6 +2814,8 @@ mod tests {
             encoder("busy", "read -r t _ < /proc/uptime; end=$((${t%.*} + 6)); while read -r t _ < /proc/uptime; [ ${t%.*} -lt $end ]; do :; done; cat > /dev/null"),
             encoder("slow", "for n in $(seq 12); do head -c 196608 > /dev/null; sleep 0.4; done"),
             encoder("still", "exec sleep 6"),
+            // About 10 ms of work each second.
+            encoder("dozing", "exec 9<> <(:); while [ $SECONDS -lt 6 ]; do read -t 0.9 -u 9; for ((i = 0; i < 3000; i++)); do :; done; done"),
         ];
         let ended_for = |encoder: PathBuf| {
             let mut config = Mp4StreamWriterConfig::new(encoder.with_extension("mp4"), 256, 256);
@@ -2844,7 +2846,7 @@ mod tests {
             })
         };
         let ended = thread::scope(|scope| encoders.map(|encoder| scope.spawn(|| ended_for(encoder))).map(|run| run.join().unwrap()));
-        assert_eq!(ended, [None, None, Some(Evidence::BusyWithoutProgress)]);
+        assert_eq!(ended, [None, None, Some(Evidence::BusyWithoutProgress), Some(Evidence::BusyWithoutProgress)]);
     }
 
     /// A real one: signs while it makes 3 s of video at the pace it plays, and none while it waits for the next frame.
