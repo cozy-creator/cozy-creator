@@ -433,10 +433,13 @@ async fn run_klein_entrypoint<'r>(
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
         let interior_preserve = !layout.upscale
             && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+        let (arm, fill, _) = strassen_media::edit_frame::trial(layout.seed as u64);
+        let mut policy = klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve);
+        policy.outpaint_fill = fill;
         let prep_refs = prepare_staged_image_references(
             req,
             layout,
-            klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
+            policy,
             |_, canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
@@ -457,6 +460,21 @@ async fn run_klein_entrypoint<'r>(
             .first()
             .zip(ref_grids.first())
             .map(|(t, &(rr, rc))| (t.clone(), rr, rc));
+        if arm == 1 && interior_preserve {
+            let clean = prepare_staged_image_references(
+                req,
+                layout,
+                klein_ref_prep_policy(patch_px, vae_cfg.in_channels, false),
+                |_, canvas_dims| Ok(canvas_dims),
+                |rgba, dims, _| klein_standard_ref_rgba(rgba, dims, total_cond_refs, patch_px),
+            )
+            .await?;
+            ref_tensors.clear();
+            for ht in clean.vae_inputs {
+                ref_tensors.push(encode_flux2_rgb_adaptive(req, ht, VAE_SLOT, &vae_cfg).await?);
+            }
+            ref_grids = clean.grids;
+        }
 
         let mut start_latent: Option<Tensor<'r>> = None;
         if let Some(ref init_id) = layout.init_artifact_id
@@ -502,7 +520,7 @@ async fn run_klein_entrypoint<'r>(
         let init_f32 = match start_latent.as_ref() {
             Some(start) => {
                 let noise_bf16 = req.noise(&flux3_klein_latent_noise_spec(
-                    layout.seed,
+                    layout.seed % 1_000_000,
                     img_tokens,
                     cfg.in_channels,
                     DType::Bf16,
@@ -517,7 +535,7 @@ async fn run_klein_entrypoint<'r>(
                 .await?
             }
             None => req.noise(&flux3_klein_latent_noise_spec(
-                layout.seed,
+                layout.seed % 1_000_000,
                 img_tokens,
                 cfg.in_channels,
                 DType::F32,
@@ -526,6 +544,7 @@ async fn run_klein_entrypoint<'r>(
         };
 
         let (sampler, latent_blend) = if interior_preserve
+            && arm < 5
             && FLUX3_KLEIN_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && let Some(rect) = prep_refs.overlap_tok_rect
             && let Some((ref ref0_t, rr, rc)) = primary_ref_latent

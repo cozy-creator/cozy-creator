@@ -352,18 +352,26 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
         let picture1_dims = ref_decoded.first().map(|&(w, h, _)| (w, h));
+        let (arm, fill, trial_seed) = strassen_media::edit_frame::trial(effective_seed);
+        let source = (arm == 1 && interior_preserve).then(|| ref_decoded.first().cloned()).flatten();
         let (pre_resolved_edit_canvas, outpaint_mask, outpaint_overlap_tok_rect) = if norm.edit_frame.is_some() {
             let (tw, th) = resolve_minimax_h3_image_target_canvas(norm, picture1_dims, vae_grid)?;
             let (mask, overlap) = apply_h3_edit_frame(
                 norm.edit_frame, &mut ref_decoded, tw, th, vae_grid,
-                H3_IMAGE_OUTPAINT_STRATEGY.fill_or(OutpaintFill::EdgeSmear),
+                fill,
                 interior_preserve,
             )?;
             (Some((tw, th)), mask, overlap)
         } else {
             (None, None, None)
         };
+        let mut padded = None;
+        if let (Some((w, h, rgb)), Some(frame)) = (source, norm.edit_frame) {
+            let (crop, cw, ch) = strassen_media::edit_frame::crop_edit_frame_overlap_rgb8(&rgb, w, h, &frame).map_err(|e| invalid_op("trial", e))?;
+            padded = Some(std::mem::replace(&mut ref_decoded[0], (cw, ch, crop)));
+        }
         let paste_allowed = interior_preserve
+            && arm < 5
             && match (norm.edit_frame, picture1_dims, pre_resolved_edit_canvas) {
                 (Some(frame), Some((w, h)), Some((tw, th))) => {
                     outpaint_paste_allowed(outpaint_mask.as_deref(), &frame, w, h, tw, th)
@@ -394,9 +402,9 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         let can_latent_blend = interior_preserve
             && H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::LatentEarly
             && outpaint_overlap_tok_rect.is_some()
-            && ref_vae_resized
-                .first()
-                .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
+            && arm < 5
+            && (padded.is_some()
+                || ref_vae_resized.first().is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height));
         let raw_edit_source = build_edit_preserve_source(
             paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
             &ref_decoded,
@@ -435,7 +443,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         // 3. Deterministic RNG draws & reference VAE encoding via `H3VaeEncoder`.
         req.check_cancelled()?;
-        let mut rng = DeterministicNormalRng::new(effective_seed);
+        let mut rng = DeterministicNormalRng::new(trial_seed);
         let draws = draw_h3_image_rng(&mut rng, &ref_raw_grids, target_lat_h, target_lat_w)
             .map_err(|e| invalid_op("draw_h3_image_rng", e))?;
 
@@ -458,6 +466,19 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             }
         }
 
+        let mut placed = None;
+        if let Some((w, h, rgb)) = &padded {
+            let grid = reference_latent_grid(*w, *h).map_err(|e| invalid_op("reference_latent_grid", e))?;
+            let draws = draw_h3_image_rng(&mut DeterministicNormalRng::new(trial_seed + 1), &[grid], target_lat_h, target_lat_w)
+                .map_err(|e| invalid_op("draw_h3_image_rng", e))?;
+            let enc_dt = meta.vae_encoder_dtype.ok_or_else(|| AuthorError::MissingWeight { slot: VAE_ENCODER_SLOT.into(), key: "vae_encoder".into() })?;
+            let (vals, lh, lw) = encode_h3_image_reference_rgb8(
+                req, VAE_ENCODER_SLOT, &cfg.vae_encoder, rgb, *w as usize, *h as usize, &draws.posterior_noise[0].2, enc_dt, true,
+            )
+            .await
+            .map_err(|e| e.into_author_error("h3_image_ref_encode"))?;
+            placed = Some((lh, lw, vals));
+        }
         let ref_slices: Vec<_> = ref_latents_owned.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let ref_noise_slices: Vec<_> = draws.reference_noise.iter().map(|(h, w, v)| (*h, *w, v.as_slice())).collect();
         let (cond_rows_f32, target_rows_f32, ref_row_count) = pack_h3_image_condition_and_target_latents(
@@ -467,7 +488,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
 
         let latent_outpaint = if can_latent_blend
             && let Some((ox, oy, ow, oh)) = outpaint_overlap_tok_rect
-            && let Some((lh, lw, vals)) = ref_latents_owned.first()
+            && let Some((lh, lw, vals)) = placed.as_ref().or(ref_latents_owned.first())
             && (*lh, *lw) == (target_lat_h, target_lat_w)
         {
             let z0_rows = patchify_video_latents(

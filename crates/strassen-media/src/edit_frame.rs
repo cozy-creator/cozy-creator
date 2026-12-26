@@ -454,6 +454,16 @@ pub enum OutpaintFill {
     White,
     /// Solid neutral mid-gray (`#808080`, alpha `255`).
     NeutralGray,
+    /// Trial (cr-629): solid green, as ComfyUI's template for Klein marks it.
+    Green,
+}
+
+/// Trial (cr-629): the seed's millions say what fills the added sides and whether the lock is on, the rest is the seed.
+/// 0 today's stretched edge; 1 the source alone as the reference; 2 white; 3 grey; 4 green; 5 green and 6 grey without the lock.
+pub fn trial(seed: u64) -> (u64, OutpaintFill, u64) {
+    let arm = seed / 1_000_000 % 10;
+    let fill = match arm { 2 => OutpaintFill::White, 3 | 6 => OutpaintFill::NeutralGray, 4 | 5 => OutpaintFill::Green, _ => OutpaintFill::EdgeSmear };
+    (arm, fill, seed % 1_000_000)
 }
 
 /// Conditioning layout strategy for outpainting (`cl-1463`).
@@ -826,11 +836,12 @@ pub fn prepare_edit_frame_with_options(
                 RoundingMode::HalfAwayFromZero,
             )
             .map_err(|e| e.to_string())?;
-            let bg_byte = match fill {
-                OutpaintFill::White => 255u8,
-                OutpaintFill::NeutralGray | OutpaintFill::EdgeSmear => 128u8,
+            let bg = match fill {
+                OutpaintFill::White => [255u8; 3],
+                OutpaintFill::Green => [0, 255, 0],
+                OutpaintFill::NeutralGray | OutpaintFill::EdgeSmear => [128u8; 3],
             };
-            let mut out_rgb = vec![bg_byte; out_bytes];
+            let mut out_rgb: Vec<u8> = bg.iter().copied().cycle().take(out_bytes).collect();
             let dst_stride = (target_w as usize) * 3;
             let ov_stride = (dst_w as usize) * 3;
             let x_off = (dst_x as usize) * 3;
@@ -948,6 +959,11 @@ pub fn prepare_edit_frame_rgba8_with_fill(
                 OutpaintFill::NeutralGray => {
                     for px in out_rgba.chunks_exact_mut(4) {
                         px.copy_from_slice(&[128, 128, 128, 255]);
+                    }
+                }
+                OutpaintFill::Green => {
+                    for px in out_rgba.chunks_exact_mut(4) {
+                        px.copy_from_slice(&[0, 255, 0, 255]);
                     }
                 }
                 OutpaintFill::EdgeSmear => {}
