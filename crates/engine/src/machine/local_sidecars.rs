@@ -77,8 +77,8 @@ const MAX_DOWNLOAD_BYTES: u64 = 2 << 30;
 pub(crate) use ::api::sidecars::{CompletenessReport, GpuBackend, SidecarDirs};
 use ::api::sidecars::{
     ProvisionOptions, ProvisionOutcome, ProvisionStatus, classify_gpu_capabilities,
-    has_versioned_so_major, kernel_pin_targets_for_backend, missing_cudnn_part, parse_schema_hash_hex,
-    resolve_pin_download_url, sidecar_asset_and_local_name, system_cuda_lib_dirs,
+    kernel_pin_targets_for_backend, missing_cuda_runtime, parse_schema_hash_hex, resolve_pin_download_url,
+    sidecar_asset_and_local_name,
 };
 #[cfg(test)]
 use ::api::sidecars::parse_sm_arch;
@@ -405,7 +405,7 @@ pub(crate) fn detect_gpu_backend(gpus: &[Gpu], target_os: &str) -> Option<GpuBac
 /// Checks whether all required native sidecars for `(target, backend)` are already installed.
 ///
 /// Splits cleanly into two orthogonal checks:
-/// - **CUDA Runtime (`missing_runtime_items`):** CUDA/cuDNN redistrib libs (bundled or system).
+/// - **CUDA Runtime (`missing_runtime_items`):** Cozy's package of NVIDIA's CUDA and cuDNN libraries.
 /// - **Kernel Sidecars (`missing_sm_arches`):** per-SM CUDA sidecars (`sm*`) and macOS
 ///   `strassen_kernels_apple.metallib` (`apple`), verified against compiled-in `KERNEL_PINS`
 ///   SHA-256 (when pinned and `!manual_strassen_override`) + ABI/header probes.
@@ -477,49 +477,7 @@ where
     M: Fn(&Path) -> Result<(), String>,
 {
     let lib_dirs = dirs.all_lib_dirs();
-    let sys_cuda_dirs = if cfg!(test) {
-        Vec::new()
-    } else {
-        system_cuda_lib_dirs(target)
-    };
-    let mut cuda_lib_dirs = lib_dirs.clone();
-    for dir in &sys_cuda_dirs {
-        let p = dir.as_path();
-        if !cuda_lib_dirs.contains(&p) {
-            cuda_lib_dirs.push(p);
-        }
-    }
-    let mut missing_runtime = Vec::new();
     let mut missing_sm = Vec::new();
-
-    // CUDA/cuDNN redistrib libs. Never tracks `libstrassen_kernels_sm*` or
-    // `strassen_kernels_apple.metallib`; Apple Silicon needs none.
-    match target {
-        "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
-            for soname in [
-                "libcudart.so.13",
-                "libcublas.so.13",
-                "libcublasLt.so.13",
-                "libcudnn.so.9",
-            ] {
-                if !has_versioned_so_major(&cuda_lib_dirs, soname) {
-                    missing_runtime.push(soname.to_owned());
-                }
-            }
-        }
-        "x86_64-pc-windows-msvc" => {
-            for dll in ["cublasLt64_13.dll", "cublas64_13.dll", "cudart64_13.dll"] {
-                if !has_any_file(&lib_dirs, &[dll]) {
-                    missing_runtime.push(dll.to_owned());
-                }
-            }
-            if !has_any_file(&cuda_lib_dirs, &["cudnn64_9.dll"]) {
-                missing_runtime.push("cudnn64_9.dll".to_owned());
-            }
-        }
-        _ => {}
-    }
-    missing_runtime.extend(missing_cudnn_part(&lib_dirs, target).map(str::to_owned));
 
     // Kernel Sidecars Track (CUDA `.so`/`.dll` + macOS `.metallib`), driven by `KERNEL_PINS`.
     let expected_schema_hash = parse_schema_hash_hex(&pins.schema_hash);
@@ -585,14 +543,14 @@ where
     }
 
     CompletenessReport {
-        missing_runtime_items: missing_runtime,
+        missing_runtime_items: missing_cuda_runtime(&lib_dirs, target),
         missing_sm_arches: missing_sm,
     }
 }
 
 /// Whether the installed CUDA runtime is an earlier bundle of ours. One with all its parts works, so it counts as complete and no job
 /// waits for its successor's 0.8 GB: [`provision_local`] replaces it, and the start of a machine without jobs. One that lacks a part
-/// ([`missing_cudnn_part`]) counts as missing.
+/// ([`missing_cuda_runtime`]) counts as missing.
 fn is_earlier_cuda_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport) -> bool {
     let installed = fs::read_to_string(dirs.lib_dir.join(CUDA_RUNTIME_STAMP));
     matches!((cuda_runtime_pin(pins, target), installed), (Some(pin), Ok(installed)) if !installed.trim().eq_ignore_ascii_case(&pin.sha256))
@@ -611,17 +569,6 @@ fn find_existing_file(dirs: &[&Path], name: &str) -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn has_any_file(dirs: &[&Path], names: &[&str]) -> bool {
-    for dir in dirs {
-        for name in names {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// **Track 1 — Kernel Sidecars (`cr-404`, 100% `KERNEL_PINS`-driven):**
@@ -1074,7 +1021,7 @@ where
         }
         return Err(ProvisionError::new(
             "unpinned_kernel_missing",
-            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`), or CUDA 13 runtime, cuBLAS, NVRTC and cuDNN 9 on the loader path",
+            "unpinned local build, which downloads none: install a build of GitHub's (`cozy update --rc`)",
         ));
     }
     let stamp = dirs.lib_dir.join(CUDA_RUNTIME_STAMP);
@@ -1348,7 +1295,12 @@ fn why_runtime(missing: &[String]) -> String {
 /// would download didn't arrive. A build without pins has nothing to download, so it goes on with what is here.
 fn refused_runtime(dirs: &SidecarDirs, target: &str, pins: &KernelPinsReport, failed: Option<&ProvisionError>) -> Option<String> {
     cuda_runtime_pin(pins, target)?;
-    let part = missing_cudnn_part(&dirs.all_lib_dirs(), target)?;
+    // Without a cuDNN here the kernels look for the computer's own.
+    let missing = missing_cuda_runtime(&dirs.all_lib_dirs(), target);
+    let [part] = missing.as_slice() else { return None };
+    if !part.contains("cudnn_engines_tensor_ir") {
+        return None;
+    }
     let failed = failed.map(|err| format!(", and downloading them failed ({err})")).unwrap_or_default();
     Some(format!("NVIDIA's libraries on this machine are incomplete: {part} is missing{failed}. Run `cozy doctor --install-gpu`."))
 }
@@ -2269,17 +2221,16 @@ mod tests {
         assert_eq!(r0.missing_sm_arches, vec!["sm89".to_owned()]);
 
         // Populate CUDA runtime EXCEPT libcudnn.so.9, plus sm89 sidecar.
-        fs::write(lib_dir.join("libcudart.so.13"), b"lib").unwrap();
-        fs::write(lib_dir.join("libcublas.so.13"), b"lib").unwrap();
-        fs::write(lib_dir.join("libcublasLt.so.13"), b"lib").unwrap();
+        for lib in ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13", "libcudnn_engines_tensor_ir.so.9"] {
+            fs::write(lib_dir.join(lib), b"lib").unwrap();
+        }
         fs::write(lib_dir.join("libstrassen_kernels_sm89.so"), b"sm89").unwrap();
         let r1 = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &backend);
         assert!(!r1.is_complete());
         assert_eq!(r1.missing_runtime_items, vec!["libcudnn.so.9".to_owned()]);
         assert!(r1.missing_sm_arches.is_empty());
 
-        // Add patch-versioned libcudnn.so.9.1.0 -> complete!
-        fs::write(lib_dir.join("libcudnn.so.9.1.0"), b"lib").unwrap();
+        fs::write(lib_dir.join("libcudnn.so.9"), b"lib").unwrap();
         let r2 = check_completeness_with(&dirs, "x86_64-unknown-linux-gnu", &backend);
         assert!(r2.is_complete(), "expected complete, got {r2:?}");
 
@@ -2585,6 +2536,10 @@ mod tests {
         fs::write(system.join("libcudnn.so.9"), b"system").unwrap();
         fs::write(system.join(part), b"system").unwrap();
         assert_eq!(missing(), [part]);
+        // Nor does another cuDNN with its part: Cozy's own package is whole or missing.
+        fs::remove_file(own.join("libcudnn.so.9")).unwrap();
+        assert_eq!(missing(), ["libcudnn.so.9", part]);
+        fs::write(own.join("libcudnn.so.9"), b"earlier").unwrap();
 
         let bundle = make_zip(&[
             ("libcudart.so.13", b"new"),
@@ -2607,8 +2562,6 @@ mod tests {
         assert!(missing().is_empty());
         assert_eq!(refused_runtime(&dirs, target, &pins, None), None);
         assert_eq!(fs::read(own.join("libcudnn.so.9")).unwrap(), b"new");
-        // With none in Cozy's own folders the system's counts, as before.
-        assert_eq!(missing_cudnn_part(&[tmp.path()], target), None);
     }
 
     /// A test's build has no pins, like one compiled on a developer's computer: the start goes on with the earlier package. What a
