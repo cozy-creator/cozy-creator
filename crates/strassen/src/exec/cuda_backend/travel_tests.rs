@@ -215,6 +215,19 @@ fn blocks_take_their_own_along_where_all_of_it_fits_only_by_the_count() {
     assert!(card.backend_mut().refused_beside.is_some(), "the next picture would try it again");
 }
 
+/// What no block has for itself. Fails if a run ends because the smallest plan has no room beside it, though it has with a copy
+/// for as long as that is read.
+#[test]
+fn what_has_no_room_beside_the_smallest_plan_is_copied_in() {
+    let [plain, graph] = graphs("model");
+    let (mut large, inputs) = session(64, 26 << 20, 0);
+    let want = step(&mut large, &graph, &inputs).unwrap().0;
+    let held = plain.with_in_place(graph.in_place).with_all_beside();
+    assert_eq!((held.travels.len(), held.beside), (0, (BLOCKS as u64) << 21));
+    let (mut small, inputs) = session(8, 8 << 20, BLOCKS);
+    assert_eq!(step(&mut small, &held, &inputs).unwrap().0, want);
+}
+
 /// The count is on the safe side. Fails if one byte too few by it sends a step's inputs to RAM.
 #[test]
 fn all_of_it_is_tried_on_the_card_where_the_count_lacks_little() {

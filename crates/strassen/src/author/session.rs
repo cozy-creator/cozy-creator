@@ -603,12 +603,15 @@ impl Default for DraftHead {
     }
 }
 
-/// How a graph in which something travels ([`OpGraph::travels`]) runs until the request ends.
+/// How a graph runs that reads or makes something large where it lies ([`OpGraph::beside`], [`OpGraph::travels`]), until the
+/// request ends.
 #[derive(Clone)]
 struct Ways {
     /// The graph with all of that on the card for the whole run, and whether it runs so.
     on_card: Arc<OpGraph>,
     stays: bool,
+    /// As it runs otherwise.
+    with_less: Arc<OpGraph>,
     /// The tensors beside its plan then, or 0 if some were in RAM and nobody counted.
     kept: u64,
 }
@@ -631,7 +634,7 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     /// How each graph's last run fitted.
     fits: HashMap<ExecutableKey, Fit>,
-    /// This request's graphs in which something travels ([`OpGraph::travels`]).
+    /// This request's graphs that have [`Ways`].
     ways: HashMap<GraphFingerprint, Ways>,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
@@ -2165,8 +2168,9 @@ impl AuthorSession {
         })
     }
 
-    /// Runs `graph`. What only one block of it reads or makes ([`OpGraph::travels`]) is all on the card if it can be there,
-    /// and goes with its block otherwise. Where memory lacks for the one way, the other is tried.
+    /// Runs `graph`. What it reads or makes where it lies is on the card for the whole run only if the smallest plan has room
+    /// beside all of it. Otherwise what only one block of it reads or makes ([`OpGraph::travels`]) goes with its block, or if
+    /// there's no such thing, inputs are copied in like any other. Where memory lacks for the one way, the other is tried.
     fn plan_and_execute(
         &mut self,
         graph: &OpGraph,
@@ -2176,7 +2180,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        if graph.travels.is_empty() {
+        if graph.travels.is_empty() && (graph.beside == 0 || graph.in_place.is_empty()) {
             return self.execute_planned(graph, inputs, output_bindings, allow_graph_capture, drafted, parent);
         }
         let mut ways = match self.ways.get(&graph.fingerprint) {
@@ -2186,13 +2190,18 @@ impl AuthorSession {
                 let on_card = Arc::new(graph.clone().with_all_beside());
                 let (stays, kept) = self.can_stay(graph, &on_card, inputs, output_bindings)?;
                 let asked_us = began.elapsed().as_micros() as u64;
-                tracing::info!(stays, asked_us, "whether all that blocks of a step read or make alone stays on the card");
-                Ways { on_card, stays, kept }
+                tracing::info!(stays, asked_us, "whether all that a step reads or makes where it lies stays on the card");
+                Ways { on_card, stays, with_less: Arc::new(graph.clone().with_less_beside()), kept }
             }
         };
-        let on_card = Arc::clone(&ways.on_card);
+        let (on_card, with_less) = (Arc::clone(&ways.on_card), Arc::clone(&ways.with_less));
+        let copied = inputs.iter().map(|(&val, input)| match input {
+            ExecInput::DeviceDirect(tensor) if !with_less.in_place.contains(&val) => (val, ExecInput::Device(tensor.clone())),
+            input => (val, input.clone()),
+        });
+        let copied: BTreeMap<_, _> = copied.collect();
         let mut run = |session: &mut Self, stays: bool| {
-            let way = if stays { &*on_card } else { graph };
+            let (way, inputs) = if stays { (&*on_card, inputs) } else { (&*with_less, &copied) };
             let parent = parent.as_deref_mut();
             session.execute_planned(way, inputs, output_bindings, allow_graph_capture, drafted, parent)
         };
@@ -2200,7 +2209,7 @@ impl AuthorSession {
         // On the card all of it takes more room there, and no RAM.
         let other = done.as_ref().is_err_and(|err| if ways.stays { err.lacks_room_on_card() } else { err.lacks_ram() });
         if other && let Err(err) = &done {
-            tracing::info!(ways.stays, "what blocks of a step read or make alone had no room: {err}");
+            tracing::info!(ways.stays, "what a step reads or makes where it lies had no room: {err}");
             if ways.stays && ways.kept > 0 {
                 self.backend.refuse(ways.kept);
             }
@@ -2217,9 +2226,10 @@ impl AuthorSession {
         done
     }
 
-    /// Whether all that travels in `graph` can be on the card for the whole run, as it is in `on_card`, and the tensors
-    /// beside its plan then: if none of it is in RAM, as bringing it back costs a step more than it gains, and all of it has
-    /// room beside the smallest plan. Where less than a block lacks by the count, only a try tells whether it does.
+    /// Whether all that `graph` reads or makes where it lies can be on the card for the whole run, as it is in `on_card`, and
+    /// the tensors beside its plan then: if nothing that travels is in RAM, as bringing it back costs a step more than it
+    /// gains, and all of it has room beside the smallest plan. Where less than a block lacks by the count, only a try tells
+    /// whether it does.
     fn can_stay(
         &mut self,
         graph: &OpGraph,

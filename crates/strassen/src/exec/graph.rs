@@ -3691,6 +3691,12 @@ impl OpGraph {
         self.with_the_rest_beside()
     }
 
+    /// This graph where the card has no room for all of that during the whole run: what belongs to a block goes with it. If
+    /// nothing does, the inputs are copied in when they're read, and can be in RAM.
+    pub(crate) fn with_less_beside(self) -> Self {
+        if self.travels.is_empty() { self.with_in_place(BTreeSet::new()).with_room_beside() } else { self }
+    }
+
     fn with_the_rest_beside(mut self) -> Self {
         let held = self.in_place.union(&self.leaving).filter(|val| !self.travels.contains_key(*val));
         let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
