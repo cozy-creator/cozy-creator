@@ -18,7 +18,7 @@ db.execute("INSERT OR REPLACE INTO lock_files (sha256, record) VALUES (?, ?)", (
 db.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?, 1, 0, ?)", ("seen", json.dumps(dict(id="project-" + "a1" * 16, number=1, inputs="", files=dict(text=f"sha256:{sha}"), tool="qwen3/caption", fields=dict(prompt="<pic>"))))); db.commit(); db.close(); print("opened again", h.cozy("open", "--port", "18818", "--json").returncode)
 OWN = r"""() => { const send = window.fetch; window.fetch = async (what, how) => { const answer = await send(what, how); if (!window.__own || !answer.ok || !/\/v1\/tools(\?|$)/.test(String(what.url ?? what))) return answer
   const said = await answer.clone().json(), like = said.tools.find((tool) => tool.id === 'qwen3/caption')
-  for (const name of ['Haiku', 'Rhyme'].slice(0, window.__own)) said.tools.push({ ...like, id: `mine/${name.toLowerCase()}`, package: 'mine', function: name.toLowerCase(), label: name, package_title: `My ${name}`, local: true, category: window.__cat, hidden_in_palette: false })
+  for (const name of ['Haiku', 'Rhyme'].slice(0, window.__own)) said.tools.push({ ...like, id: `mine/${name.toLowerCase()}`, package: 'mine', function: name.toLowerCase(), label: name, package_title: 'My VLM', local: true, category: window.__cat, hidden_in_palette: false })
   return new Response(JSON.stringify(said), { status: 200, headers: { 'content-type': 'application/json' } }) } }"""
 with sync_playwright() as pw:
     g = Page(pw, h); g.p.add_init_script(f"({OWN})(); window.__own = Number(sessionStorage.own ?? 0); window.__cat = {json.dumps('llm' if base else 'text_tool')}")
@@ -58,8 +58,8 @@ with sync_playwright() as pw:
     for own in (1, 2):
         g.js("(n) => { sessionStorage.own = String(n) }", own); g.p.reload(); g.ready(); g.wait(3000); rows = palette(); print("PALETTE with", own, "of one's own", json.dumps(rows)); g.shot(f"palette-own-{own}")
         if own == 1:
-            check("one tool of one's own stands there by its name", any("My Haiku" in k for k in rows)); row = g.p.locator("[data-tool='mine/haiku']").first; before = set(g.js("() => window.__i().names()")); box = row.bounding_box(); at = g.spot(); g.p.mouse.move(box["x"] + 30, box["y"] + 8); g.p.mouse.down(); g.p.mouse.move(at["x"], at["y"], steps=12); g.p.mouse.up(); g.wait(2500); new = set(g.js("() => window.__i().names()")) - before; print("dragged out it makes", new); check("and makes a box", base or bool(new))
-        else: check("two stand under Text Tools", any(k.endswith("Text Tools") and len(v) == 2 for k, v in rows.items()), rows)
+            check("one tool of one's own stands there by its name", any("My VLM · Haiku" in k for k in rows)); row = g.p.locator("[data-tool='mine/haiku']").first; before = set(g.js("() => window.__i().names()")); box = row.bounding_box(); at = g.spot(); g.p.mouse.move(box["x"] + 30, box["y"] + 8); g.p.mouse.down(); g.p.mouse.move(at["x"], at["y"], steps=12); g.p.mouse.up(); g.wait(2500); new = set(g.js("() => window.__i().names()")) - before; print("dragged out it makes", new); check("and makes a box", base or bool(new))
+        else: check("two stand under Text Tools", any(k.endswith("Text Tools") and v == ["My VLM · Haiku", "My VLM · Rhyme"] for k, v in rows.items()), rows)
     g.close()
 for name in ("seen", "fresh", "uses"): o = h.cozy("get", name, "--json", cwd=proj); print(name, o.returncode, o.stdout[:500].replace("\n", " "))
 o = h.cozy("run", "qwen3/caption", "--describe"); print("the CLI:", o.returncode, o.stdout[:300].replace("\n", " ")); check("the CLI still has caption", o.returncode == 0)
