@@ -20,8 +20,8 @@ pub(crate) struct Rent {
     /// Number of GPUs.
     #[arg(long, requires = "sku", value_parser = clap::value_parser!(u32).range(1..))]
     gpus: Option<u32>,
-    /// Minimum disk space in GB. Defaults to 300 (a host that offers less gives its largest), and without a GPU to the
-    /// smallest machine's: name more for a larger machine.
+    /// Minimum disk space in GB. Defaults to 300 (a host that offers less gives its largest). A machine with no GPU comes in
+    /// sizes: the more disk, the more processors and memory.
     #[arg(long, requires = "sku", value_parser = clap::value_parser!(u32).range(1..))]
     disk_gb: Option<u32>,
     /// SSH public key file. Omit the path to use your default key.

@@ -3611,7 +3611,7 @@ async fn render_quotes(
     }
     let hub = &plan.ask.target.hub;
     api.machines.hubs.client(hub).map_err(Refusal)?;
-    Ok(Json(Some(api.machines.rental_quote(hub, sku, gpus).await.map_err(Refusal)?)))
+    Ok(Json(Some(api.machines.rental_quote(hub, sku, gpus, crate::disk::unsized_gb(sku)).await.map_err(Refusal)?)))
 }
 
 /// `asked` of project `id`: what `POST /v1/projects/{id}/runs` and a retry of a box's run (`retry`, cl-1085) add to its walk. On

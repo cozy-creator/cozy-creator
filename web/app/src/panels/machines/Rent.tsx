@@ -46,7 +46,11 @@ function saveKey(key: string) {
   }
 }
 
-/** Its price is what we charge for its GPUs an hour. Nothing about its disk or traffic is a renter's. */
+/** What a machine with no GPU is: it comes in sizes. */
+const size = (vcpus?: number | null, memory?: number | null, disk?: number) =>
+  `${vcpus ?? "?"} vCPU, ${memory ?? "?"}GB of memory, ${disk ?? "?"}GB of disk, no GPU`
+
+/** Its price is what we charge for its GPUs an hour. Nothing about a GPU's disk or traffic is a renter's. */
 function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onPick: (sku: RentalSku, gpus: number) => void }) {
   const [gpus, setGpus] = useState(sku.widths[0]?.accelerator_count ?? 1)
   const width = sku.widths.find((candidate) => candidate.accelerator_count === gpus) ?? sku.widths[0]
@@ -56,7 +60,7 @@ function Sku({ sku, disabled, onPick }: { sku: RentalSku; disabled: boolean; onP
     <li className="sku">
       <b>{sku.name}</b>
       <small>
-        {cpu ? `${width.vcpu_count ?? "?"} vCPU, no GPU` : `${sku.accelerator_model} · ${sku.vram_gb}GB`}
+        {cpu ? size(width.vcpu_count, width.memory_gb, width.container_disk_gb) : `${sku.accelerator_model} · ${sku.vram_gb}GB`}
       </small>
       <span className="sp" />
       <GpuCount sku={sku} gpus={gpus} onChange={setGpus} />
@@ -102,6 +106,7 @@ function Order() {
               {warning}
             </p>
           ))}
+          {!!now.quote.vcpu_count && <p>It has {size(now.quote.vcpu_count, now.quote.memory_gb, now.quote.disk_gb)}.</p>}
           <p>You pay for it until you end it. It also ends by itself after 15 minutes idle.</p>
           {!now.quote.agreed && <p className="warn">Cozy didn't confirm this price, so you can't rent it from here.</p>}
           <div className="row">

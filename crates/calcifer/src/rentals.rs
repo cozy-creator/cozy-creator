@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::{
+    disk::unsized_gb,
     machines::{Machines, internal, lock, not_found, pin_of, write_key},
     store::{Ask, AskKind, AskState, Endpoint, MachineRow, RunJournal, RunRow, State},
 };
@@ -430,7 +431,7 @@ impl Machines {
     pub(crate) async fn rent_for_render(self: &Arc<Self>, key: &str, hub: &str, order: &RenderOrder, over: Over) -> Result<String, Error> {
         lock(&self.renders).insert(key.to_owned(), over);
         let rented: Result<String, Error> = async {
-            let shape = Shape { gpus: order.gpus, agreed: Some(order.agreed), ..Shape::default() };
+            let shape = Shape { gpus: order.gpus, disk_gb: unsized_gb(&order.sku), agreed: Some(order.agreed), ..Shape::default() };
             let (mut ask, _) = self.ask_rent(key, hub, &order.sku, shape, None, false).await?;
             while ask.state == AskState::Pending {
                 let (answer, answered) = tokio::sync::oneshot::channel();
@@ -1038,7 +1039,8 @@ impl Machines {
                     Some(n) if n > 1 => format!("renting {n}× {card}"),
                     _ => format!("renting {card}"),
                 });
-                let shape = Shape { gpus, agreed: run.agreed, ..Shape::default() };
+                let disk_gb = me.disk_gb(hub, &sku, &run.spec, run.inputs.iter().map(|(_, length)| length).sum()).await;
+                let shape = Shape { gpus, disk_gb, agreed: run.agreed, ..Shape::default() };
                 let asked = me.ask_rent(&key, hub, &sku, shape, Some(run.id.clone()), false);
                 Ok(asked.await?.0)
             };
@@ -1122,15 +1124,16 @@ impl Machines {
             return Err(Error::new(Kind::Usage, "quote_needs_new", "Only a run on a new rental has a price."));
         };
         ::api::calcifer::machine_set(std::slice::from_ref(&submit.on))?;
-        self.rental_quote(&submit.hub, sku, Some(submit.spec.gpus).filter(|gpus| *gpus > 0)).await
+        let disk_gb = self.disk_gb(&submit.hub, sku, &submit.spec, submit.inputs.iter().map(|input| input.length).sum()).await;
+        self.rental_quote(&submit.hub, sku, Some(submit.spec.gpus).filter(|gpus| *gpus > 0), disk_gb).await
     }
 
-    /// What a rental of `gpus` (none: one) of `sku` at `hub` costs, for a run or for all a render sends (cl-1066), as `rent_for` and
+    /// What a rental of `gpus` (none: one) of `sku` with `disk_gb` at `hub` costs, for a run or for all a render sends (cl-1066), as `rent_for` and
     /// `render_order` would ask it. The product is honoured or refused, as `cozy machine rent` names it. Nothing is rented.
-    pub(crate) async fn rental_quote(&self, hub: &str, sku: &str, gpus: Option<u32>) -> Result<RunQuote, Error> {
+    pub(crate) async fn rental_quote(&self, hub: &str, sku: &str, gpus: Option<u32>, disk_gb: Option<u32>) -> Result<RunQuote, Error> {
         let sku = self.spelled_sku(hub, sku).await;
         self.admit_sku(hub, &sku, gpus.unwrap_or(1)).await?;
-        let quote = self.quote(hub, &sku, Shape { gpus, ..Shape::default() }).await?;
+        let quote = self.quote(hub, &sku, Shape { gpus, disk_gb, ..Shape::default() }).await?;
         Ok(RunQuote { sku, gpus, quote, note: None })
     }
 

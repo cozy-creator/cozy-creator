@@ -492,6 +492,8 @@ A machine is this computer's (`local`, started when used), a rental, or another 
 - `POST /v1/rental-quotes` (`NewMachine` rent): `Quote`, the Hub's one price for exactly that order: `usd_micros_per_hour`, the
   machine with its disk and traffic, what a person is shown, and `agreed {usd_micros_per_hour}`, the cap an order sends back. So does `RunQuote.quote`. Nothing is
   rented.
+  - `vcpu_count`, `memory_gb` and `disk_gb` say what a machine with no GPU is: it comes in sizes, and the disk asked for picks one.
+  - A run on such a machine of its own (`new:cpu`) asks for the disk it needs: a model job for what it reads and writes, where the sizes are known beforehand, and any other for the largest.
   - First it admits the product at that GPU count, never widening it to another: `400 sku_unknown`, or
     `507 sku_out_of_stock`, `sku_cooldown` or `sku_retry_in_progress`.
   - `POST /v1/run-quotes` admits a product the run names the same way.
