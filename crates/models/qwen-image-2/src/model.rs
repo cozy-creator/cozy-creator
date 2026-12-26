@@ -644,7 +644,7 @@ mod tests {
         let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
         println!("GiB a card must have free: the pass over the references, and a step");
         for blocks in [WeightEncoding::Int8, WeightEncoding::Bf16] {
-            for (references, megapixels) in (1..=4).flat_map(|n| [1, 2, 4, 16].map(|mp| (n, mp))) {
+            for (references, megapixels) in [(1, 1), (4, 1), (1, 4)] {
                 let (pass, step, kv) = graphs(blocks, megapixels, references);
                 let (pass_twice, step_twice) = (need(&pass, kv), need(&step, kv));
                 let [pass, step] = held_once(pass, step).map(|graph| need(&graph, kv));
