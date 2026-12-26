@@ -3391,7 +3391,7 @@ impl Pool {
             let (holds, held_back) = (self.holding(member), *member.held_back.lock().unwrap());
             match (holds < member.level, holds, held_back) {
                 (false, ..) => (holds, ""),
-                (true, _, "") => (holds, "a request took its room; it returns when room does"),
+                (true, _, "") => (holds, "it isn't loaded now; its next run loads it"),
                 (true, ..) => (holds, held_back),
             }
         };
