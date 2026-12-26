@@ -47,7 +47,6 @@ crates/calcifer/src/prefetch.rs | Lists::send | elapsed_cmp | PINNED | n | prefe
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait | a | restore SQLite busy_timeout after guard exits
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
-crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
 crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
 crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
@@ -135,6 +134,7 @@ crates/cozy-eval/src/runner.rs | run_command_with_timeout#2 | recv_timeout | 2s 
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#3 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#4 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-journeys/src/harness.rs | http_client | timeout | 15s | a | per-request HTTP timeout when verifying live Calcifer project page responds HTTP 200
+crates/cozy-journeys/src/journeys/j8_rental_disk.rs | until | instant_deadline | 90s | e | how long the journey waits for a state it needs before it fails
 crates/cozy-runtime/src/child_dispatch.rs | IpcChildDispatcher::submit_wire | recv_timeout | 50ms | n | wake backstop to observe external raw AtomicBool cancel flag while awaiting multiplexed child completion
 crates/cozy-runtime/src/model_need.rs | InFlight::wait | wait_timeout | 15ms | n | condvar wake slice to observe cancellation while awaiting model fetch
 crates/cozy-runtime/src/model_need.rs | IpcObjectFetcher::run_rpc | recv_timeout | 15ms | n | channel wake slice to observe cancellation while awaiting engine object RPC

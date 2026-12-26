@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::gc::Collected;
 use super::retention::list;
+use platform::durable::FileId;
 use super::{fail, invalid, normalize_digest, platform, Error, Partial, Result, Store, StorePin};
 use crate::format::{is_digest, is_header, Header, ObjectRef, Tree};
 
@@ -372,11 +373,12 @@ impl StoreWriter {
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(platform("resolve", &root))?;
         loop {
+            let folder = FileId::at(&real).map_err(platform("look at", &real))?;
             // Held across checking in-process ownership, taking `owner.lock`, and registering,
             // so `Store::shared` here finds this store and we never open a competing `flock(2)`
             // file description on a path this process already owns.
             let mut open = super::open_stores();
-            if let Some(entry) = open.get(&real) {
+            if let Some(entry) = open.get(&real).filter(|entry| entry.folder == folder) {
                 if entry.shared.is_live() {
                     if let Some(h) = options.take_over_holder.as_deref() {
                         tracing::warn!(
@@ -406,6 +408,7 @@ impl StoreWriter {
                 real,
                 super::OpenStore {
                     id: owner_lock.id(),
+                    folder,
                     shared: super::Shared::of(&store),
                     released: owner_lock.release_signal(),
                 },

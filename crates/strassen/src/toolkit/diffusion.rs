@@ -10,7 +10,9 @@ mod schedules;
 mod solvers;
 pub mod spatial_prune;
 
-pub use pcrg::{PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens};
+pub use pcrg::{
+    PcrgPruneConfig, PcrgPruneResult, prune_static_video_tokens, prune_static_video_tokens_2d,
+};
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
     compress_spatial_ref_tokens, validate_compressed_ref_coords,

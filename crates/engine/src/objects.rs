@@ -1647,7 +1647,7 @@ impl From<Refused> for api::error::Error {
 mod pin_regression_tests {
     use super::*;
     use std::collections::BTreeSet;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tensorfs::store::StoreWriter;
 
     fn test_objects() -> (tempfile::TempDir, StoreWriter, Arc<storage::Store>, Arc<Engine>, Objects) {
@@ -1763,19 +1763,20 @@ mod pin_regression_tests {
         let (_dir, _writer, store, engine, objects) = test_objects();
         let actor = "actor-upload-storm";
         let stop = Arc::new(AtomicBool::new(false));
-        let gc_runs = Arc::new(AtomicUsize::new(0));
         let mut uploaded = Vec::new();
 
         std::thread::scope(|s| {
             let _stop_guard = StopOnDrop(Arc::clone(&stop));
-            let (st, stop_bg, gc_runs_bg) = (Arc::clone(&store), Arc::clone(&stop), Arc::clone(&gc_runs));
+            let (st, stop_bg) = (Arc::clone(&store), Arc::clone(&stop));
+            let (collects, collected) = std::sync::mpsc::channel();
             s.spawn(move || {
                 while !stop_bg.load(Ordering::Acquire) {
                     let _ = st.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
-                    gc_runs_bg.fetch_add(1, Ordering::Relaxed);
+                    let _ = collects.send(());
                     std::thread::sleep(Duration::from_micros(500));
                 }
             });
+            collected.recv().unwrap();
 
             for i in 0..12u32 {
                 let payload = format!("upload-payload-{i}-{}", "u".repeat(4096)).into_bytes();
@@ -1787,7 +1788,6 @@ mod pin_regression_tests {
             }
         });
 
-        assert!(gc_runs.load(Ordering::Relaxed) > 0);
         let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
         for (_, digest, payload) in &uploaded {
             assert_eq!(objects.read(actor, digest).unwrap().as_deref(), Some(payload.as_slice()));
