@@ -332,6 +332,9 @@ pub struct Question {
     pub cut: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What of its text was pasted (`Runs::pasted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// What the calls of the answer it goes on from returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
@@ -344,7 +347,7 @@ pub struct Called {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// One of Cozy's functions, which the box lists by name (cl-1486).
+    /// One of Cozy's functions (cl-1486).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// What it did, in a few words, once it has: `Changed shot_2`.
@@ -355,8 +358,8 @@ pub struct Called {
     pub failed: bool,
 }
 
-/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
-/// name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
+/// can call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Function {
@@ -471,6 +474,9 @@ pub struct MessageNow {
     /// The take that will answer it. A cancel of that take takes it back.
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -492,6 +498,9 @@ pub struct MessageSay {
     /// The id its asker makes for the take that will answer it (`Runs::takes`).
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -508,6 +517,9 @@ pub struct MessageSay {
 pub struct MessageChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What of `text` was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send: Option<MessageSend>,
 }
@@ -1544,6 +1556,10 @@ pub struct Runs {
     /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// What of `question` was pasted, each part as `[from, to)`: its model is told that it's no word of the person's. Counted in characters,
+    /// a `<…>` as one, so that it still holds once a box it mentions is renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
@@ -2046,6 +2062,9 @@ pub struct HistoryEntry {
 pub struct Undone {
     pub at_ms: i64,
     pub by: By,
+    /// The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.

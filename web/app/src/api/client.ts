@@ -92,7 +92,6 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
-  Function as CozyFunction,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -686,7 +685,7 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned">,
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
@@ -695,11 +694,6 @@ export class Client {
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
   renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
-  }
-
-  /** Cozy's functions, as a model is told of them (cl-1486). */
-  functions(id: string): Promise<CozyFunction[]> {
-    return this.json(`${project(id)}/functions`)
   }
 
   /** Has chat `name` go on working on the project, answered with what it's doing then (cl-1486). */

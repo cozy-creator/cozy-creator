@@ -1,6 +1,7 @@
 import type { ChatUi } from "../chat"
+import type { Pasted } from "../pasted"
 import { same } from "../words"
-import type { Agreed, Asset, Card, JsonValue, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
+import type { Agreed, Asset, Card, NoMachine, NoRoom, Pickup, Returned, Run, Standing } from "../../api/calcifer"
 import type { Entity } from "../../types"
 
 /** Stable per-store canonical node identity, invariant across renames and name reuse. */
@@ -38,6 +39,8 @@ export interface Also {
   readonly agreed?: Agreed
   /** What a chat is asked: its prompt field is only the composer. */
   readonly question?: string
+  /** What of it was pasted. */
+  readonly pasted?: Pasted
   /** What the calls of the answer in `pickup` returned. */
   readonly returned?: Returned[]
 }
@@ -205,8 +208,6 @@ export interface NodeUiState {
   readonly saying?: string
   /** What a chat asks again after a yes, by its call: it would come to something else by now, and nothing was done. */
   readonly asksAgain?: string
-  /** A chat's `tools` as they were when it was last kept from working on the project (cl-1486). */
-  readonly hadTools?: { readonly [setting: string]: JsonValue }
   readonly continuing?: Pickup
   readonly continuingFps?: number
   readonly waiting?: Also

@@ -6,42 +6,10 @@ import { useConnection } from "../app/Connection"
 import { usdAnHour } from "../panels/format"
 import { called } from "../panels/machines/words"
 import { useSignal } from "../ui/signal"
-import { ownFunctions } from "./chat"
 import { useCanvasStore } from "./context"
 import { type Card, NewRental } from "./RenderOnNew"
-import { valueIn } from "./shown"
-import type { NodeRecord } from "./state"
 
-// A chat with functions of Cozy's (cl-1486): Calcifer does what its answers call for, and this says what that was.
-
-/** `names` as a person says them. */
-const listing = (names: readonly string[]) => (names.length < 2 ? names.join() : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`)
-
-/** Whether a chat's model can call functions at all. */
-export const canWork = (fields: readonly { field: string }[] | undefined) => Boolean(fields?.some((field) => field.field === "tools"))
-
-/** Gives chat `name` all of Cozy's functions, or those it had, or none. A file can give it some. */
-export function LetsWork({ name, view }: { name: string; view: NodeRecord }) {
-  const store = useCanvasStore()
-  const { client } = useConnection()
-  const project = store.projectId!
-  const { data: all } = useQuery({ queryKey: ["functions", project], queryFn: () => client.functions(project), staleTime: Infinity })
-  const has = ownFunctions(valueIn(view, "tools"))
-  const some = all && has.length > 0 && has.length < all.length
-  return (
-    <div className="chat-lets">
-      <label className="slide toggle-row">
-        <span className="ctl-name">Let it work on this project</span>
-        <input className="toggle-switch canvas-control" type="checkbox" role="switch" checked={has.length > 0} disabled={!all} onChange={(event) => store.giveFunctions(name, event.target.checked ? all!.map((one) => one.name) : [])} />
-      </label>
-      <p className="muted">
-        {some
-          ? `It has only these of Cozy's functions: ${listing(has)}.`
-          : "It can look at your boxes, change them, and make new ones. Undo takes back anything it does. It asks you before it renders."}
-      </p>
-    </div>
-  )
-}
+// Every chat has Cozy's functions (cl-1486): Calcifer does what its answers call for, and this says what that was.
 
 /** What an answer's calls of Cozy's own functions did, as each is done. */
 export function Did({ calls, working }: { calls: readonly Called[]; working: boolean }) {
@@ -50,6 +18,25 @@ export function Did({ calls, working }: { calls: readonly Called[]; working: boo
       {calls.filter((call) => call.did).map((call) => <li key={call.id} data-failed={call.failed || undefined}>{call.did}</li>)}
       {working && <li data-working>Working…</li>}
     </ul>
+  )
+}
+
+/** All that a chat changed on the canvas for the message that answer `question` was the first to, with one Undo for it. */
+export function Changed({ question }: { question: string }) {
+  const store = useCanvasStore()
+  const { history } = store
+  useSignal(history.moved)
+  useSignal(history.entries)
+  const edit = `chat:${question}`
+  const made = history.entryOf(edit)
+  if (!made) return null
+  const { words, undone, except } = made
+  const said = !undone ? words : except.length ? `Undone, except ${new Intl.ListFormat("en").format(except)}, which changed since` : `Undone: ${words}`
+  return (
+    <p className="chat-note">
+      {said}
+      <button type="button" className="tb canvas-control" onClick={() => (undone ? store.redo({ edit }) : store.undo({ edit }))}>{undone ? "Redo" : "Undo"}</button>
+    </p>
   )
 }
 

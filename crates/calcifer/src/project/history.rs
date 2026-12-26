@@ -8,6 +8,8 @@
 //! with nothing left to take back is passed over. One asked for by its id is refused then, or while a later edit of the same thing stands. A
 //! render is never undone, and nothing here rents or ends a machine.
 //!
+//! All a chat did for one message is one entry. Undone by its id, it goes back but for what was changed since, which stays an entry of its own.
+//!
 //! An entry is named by its `uid`, the same on every computer. Its `number` only puts the entries in order: two computers that edit apart
 //! count on from the same one, so a merged history has numbers twice.
 use std::{
@@ -43,6 +45,8 @@ use crate::api::{Api, Refusal, parse};
 
 /// The metadata key that turns a video.
 const ORBIT: &str = "orbit";
+/// `By::via` of a chat's edits.
+const CHAT: &str = "chat";
 /// How many entries a project keeps.
 const KEPT: usize = 200;
 /// How many `GET` lists with no `limit`.
@@ -176,6 +180,10 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    fn is_chats(&self) -> bool {
+        self.by.via == CHAT
+    }
+
     fn listed(&self) -> HistoryEntry {
         let mut names: Vec<String> = vec![];
         for change in &self.changes {
@@ -296,13 +304,16 @@ pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
 fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change>, lock: Option<&Lock>) -> (Vec<db::OpRow>, Vec<(String, u64)>) {
     let joins = entries.iter_mut().rev().find(|entry| entry.undone.is_none() && entry.edits.iter().any(|edit| edits.contains(edit)));
     if let Some(entry) = joins {
-        changes.into_iter().for_each(|change| push(&mut entry.changes, change));
+        for change in changes {
+            // Written over what somebody else wrote since: Undo goes back to that, not past it.
+            if entry.is_chats() && between(&entry.changes, &change) { entry.changes.push(change) } else { push(&mut entry.changes, change) }
+        }
         for edit in edits {
             if !entry.edits.contains(&edit) {
                 entry.edits.push(edit);
             }
         }
-        entry.words = words(&entry.changes, lock);
+        entry.words = said_of(&entry.by, &entry.changes, lock);
         let (number, uid, empty) = (entry.number, entry.uid.clone(), entry.changes.is_empty());
         if empty {
             entries.retain(|entry| entry.uid != uid);
@@ -316,7 +327,7 @@ fn add(entries: &mut Vec<Entry>, by: By, edits: Vec<String>, changes: Vec<Change
         return (vec![], vec![]);
     }
     let number = entries.last().map_or(0, |entry| entry.number) + 1;
-    let words = words(&composed, lock);
+    let words = said_of(&by, &composed, lock);
     let entry = Entry { uid: super::new_key(), number, at_ms: now_ms(), by, words, edits, changes: composed, undone: None };
     let row = entry.row();
     entries.push(entry);
@@ -347,13 +358,20 @@ impl<'a> Now<'a> {
 
     /// `entry` with what a step `way` can take of it now, each change as the step finds it and as it leaves it, and why the rest stays.
     fn left(&self, entry: &Entry, way: Way) -> (Entry, Vec<String>) {
+        let (left, _, why) = self.parted(entry, way);
+        (left, why)
+    }
+
+    /// The same, and between them the changes that stay, as `entry` has them.
+    fn parted(&self, entry: &Entry, way: Way) -> (Entry, Vec<Change>, Vec<String>) {
         let brought = brought(entry, way);
-        let (mut left, mut why) = (entry.clone(), vec![]);
-        let mut stays = |what: String| {
-            why.push(what);
-            false
-        };
-        left.changes.retain_mut(|change| {
+        // What a field holds once the changes before are put back: a chat's entry can have two of one field, with somebody else's between.
+        let mut held: BTreeMap<(String, String), Value> = BTreeMap::new();
+        let mut goes = |change: &mut Change, why: &mut Vec<String>| {
+            let mut stays = |what: String| {
+                why.push(what);
+                false
+            };
             let name = change.name().to_owned();
             let (at, gone) = (self.written.find(&name), format!("{name} is gone"));
             if matches!(change, Change::Fields { .. } | Change::Take { .. } | Change::Metadata { .. }) {
@@ -371,7 +389,8 @@ impl<'a> Now<'a> {
                     let id = at.filter(|_| way == Way::Back).map(|at| &self.written.boxes[at].id);
                     let mut stayed = vec![];
                     fields.retain(|field, (before, after)| {
-                        let now = at.and_then(|at| self.written.boxes[at].get(field)).cloned().unwrap_or_default();
+                        let of = (name_key(&name), field.clone());
+                        let now = held.get(&of).or_else(|| at.and_then(|at| self.written.boxes[at].get(field))).cloned().unwrap_or_default();
                         let (found, wanted) = way.ends(before, after);
                         if now != *found {
                             let is = super::crdt::taken_back(&prose, field, found, wanted, &now);
@@ -386,6 +405,7 @@ impl<'a> Now<'a> {
                                 *wanted = super::crdt::with_lost(found, wanted, lost);
                             }
                         }
+                        held.insert(of, wanted.clone());
                         true
                     });
                     if !stayed.is_empty() {
@@ -405,6 +425,9 @@ impl<'a> Now<'a> {
                     let now = &self.written.boxes[at];
                     if wanted.is_some() {
                         return same_fields(was, now) || stays(format!("{name} changed since"));
+                    }
+                    if entry.is_chats() && !same_fields(was, now) {
+                        return stays(format!("{name} changed since"));
                     }
                     // Going the other way it comes back as it is now.
                     if !same_fields(was, now) {
@@ -433,8 +456,29 @@ impl<'a> Now<'a> {
                     (self.written.get(called).is_some() && !taken) || stays(if taken { format!("{free} is taken") } else { format!("{called} is gone") })
                 }
             }
+        };
+        let (mut left, mut rest, mut why) = (entry.clone(), vec![], vec![]);
+        // In the order they're put back in, as `taken`.
+        let turned = |changes: &mut Vec<Change>| if way == Way::Back { changes.reverse() };
+        turned(&mut left.changes);
+        left.changes.retain_mut(|change| {
+            let (was, told) = (change.clone(), why.len());
+            let taken = goes(change, &mut why);
+            match (was, &*change) {
+                (Change::Fields { name, mut fields }, Change::Fields { fields: gone, .. }) if taken => {
+                    fields.retain(|field, _| !gone.contains_key(field));
+                    if !fields.is_empty() {
+                        rest.push(Change::Fields { name, fields });
+                    }
+                }
+                (was, _) if !taken && why.len() > told => rest.push(was),
+                _ => {}
+            }
+            taken
         });
-        (left, why)
+        turned(&mut left.changes);
+        turned(&mut rest);
+        (left, rest, why)
     }
 
     /// The boxes `entry` brings back going `way`, as the document has them: a deleted box stays in it, with what another computer wrote in it
@@ -489,6 +533,17 @@ fn brought(entry: &Entry, way: Way) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Whether a field that `next` changes isn't as the last of `changes` left it.
+fn between(changes: &[Change], next: &Change) -> bool {
+    let Change::Fields { name, fields: next } = next else { return false };
+    let last = changes.iter().rfind(|change| matches!(change, Change::Fields { .. } | Change::Asset { .. }) && name_key(change.name()) == name_key(name));
+    next.iter().any(|(field, (before, _))| match last {
+        Some(Change::Fields { fields, .. }) => fields.get(field).is_some_and(|(_, left)| left != before),
+        Some(Change::Asset { after: Some(left), .. }) => left.get(field).unwrap_or(&Value::Null) != before,
+        _ => false,
+    })
 }
 
 /// `next` after `changes`: onto the last change of the same thing, if it can go on it, else one more.
@@ -603,6 +658,21 @@ pub(super) fn listing(names: &[&str]) -> String {
     }
 }
 
+/// `changes` by `by` in words. A chat's step is all it did for one message, and nothing in it stands for something else.
+fn said_of(by: &By, changes: &[Change], lock: Option<&Lock>) -> String {
+    let of = |wanted: fn(&Change) -> bool| -> Vec<&str> { changes.iter().filter(|change| wanted(change)).map(Change::name).collect() };
+    let added = of(|change| matches!(change, Change::Asset { before: None, .. }));
+    let mut changed = of(|change| matches!(change, Change::Fields { .. } | Change::Asset { before: Some(_), after: Some(_), .. }));
+    changed.retain(|name| !added.contains(name));
+    let done = [("deleted", of(|change| matches!(change, Change::Asset { after: None, .. }))), ("made", added), ("changed", changed)];
+    let done: Vec<String> = done.iter().filter(|(_, names)| !names.is_empty()).map(|(did, names)| format!("{did} {}", listing(names))).collect();
+    if by.via != CHAT || done.len() < 2 {
+        return words(changes, lock);
+    }
+    let said = done.join(", ");
+    said[..1].to_uppercase() + &said[1..]
+}
+
 /// A tool as its asset's line says it, by its function: `qwen-image-2/generate_turbo@1.0` is `generate_turbo`.
 fn tool_word(tool: &Value) -> String {
     let tool = tool.as_str().unwrap_or_default();
@@ -662,13 +732,8 @@ fn words(changes: &[Change], lock: Option<&Lock>) -> String {
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::format::STARRED)?))) {
         return format!("{} {name}", if after.as_bool() == Some(true) { "Starred" } else { "Unstarred" });
     }
-    if let Some((name, (before, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get(super::functions::FIELD)?))) {
-        let none = |tools: &Value| super::functions::chosen(tools).is_ok_and(|chosen| chosen.is_empty());
-        return match (none(before), none(after)) {
-            (true, false) => format!("Let {name} work on this project"),
-            (false, true) => format!("No longer let {name} work on this project"),
-            _ => format!("Changed which functions {name} has"),
-        };
+    if let Some((name, _)) = fields.iter().find(|(_, fields)| fields.contains_key(super::functions::FIELD)) {
+        return format!("Changed which functions {name} has");
     }
     if let Some((name, (_, after))) = fields.iter().find_map(|(name, fields)| Some((*name, fields.get("approved")?))) {
         let Some(prefix) = after.as_str() else { return format!("Unapproved {name}") };
@@ -733,7 +798,7 @@ struct Editing {
 
 /// `edit` done as chat `name`'s, not a request's: its entry says so, and `tag` names it.
 pub(super) async fn as_chat<R>(name: &str, tag: String, edit: impl Future<Output = R>) -> R {
-    let by = By { via: "chat".to_owned(), client: Some(name.to_owned()) };
+    let by = By { via: CHAT.to_owned(), client: Some(name.to_owned()) };
     EDITING.scope(RefCell::new(Editing { by, edits: vec![tag], quiet: false }), edit).await
 }
 
@@ -980,9 +1045,10 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         // As it is now: a merge since may have renamed its box.
         let now = Now::of(&project.folder, book.entries())?;
         let entry = now.entries.iter().find(|held| held.uid == chosen.uid).unwrap_or(&chosen);
-        let (mut left, passed) = now.left(entry, way);
-        // One that is named goes back whole, or is refused with the reason: only the one whose turn it is goes back in part.
-        let early = way == Way::Back && left.changes != entry.changes && now.undo_head().is_none_or(|head| head.uid != entry.uid);
+        let (mut left, rest, passed) = now.parted(entry, way);
+        // One that is named goes back whole, or is refused with the reason: only the one whose turn it is goes back in part, and a chat's,
+        // where a person can't name less.
+        let early = way == Way::Back && !entry.is_chats() && left.changes != entry.changes && now.undo_head().is_none_or(|head| head.uid != entry.uid);
         if named && (left.changes.is_empty() || early) {
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
@@ -1004,28 +1070,40 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             }
         }
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
-        // What it passed over isn't the entry's any more, so a step the other way doesn't look for it.
+        // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
+        // of its own: it can go back once what came after it did.
         let mut marked = left;
+        let mut stands = None;
+        let mut except: Vec<String> = vec![];
+        if entry.is_chats() && !rest.is_empty() {
+            for change in &rest {
+                if now.written.find(change.name()).is_some() && !except.iter().any(|name| name == change.name()) {
+                    except.push(change.name().to_owned());
+                }
+            }
+            stands = Some(Entry { uid: super::new_key(), words: said_of(&entry.by, &rest, None), edits: vec![], changes: rest, undone: entry.undone.clone(), ..entry.clone() });
+        }
+        if entry.is_chats() && way == Way::Forth {
+            marked.words = said_of(&marked.by, &marked.changes, None);
+        }
         // A box back without its files is what the entry holds from now: a step the other way finds it as it is.
         for held in &bare {
             marked.holds(way, &held.back);
         }
-        marked.undone = (way == Way::Back).then(|| Undone { at_ms: now_ms(), by: by.clone() });
-        project.folder.write_ops(vec![marked.row()], vec![])?;
+        marked.undone = (way == Way::Back).then(|| Undone { at_ms: now_ms(), by: by.clone(), except });
+        project.folder.write_ops(stands.iter().chain([&marked]).map(Entry::row).collect(), vec![])?;
         let mut entries = Vec::clone(&now.entries);
-        if let Some(held) = entries.iter_mut().find(|held| held.uid == marked.uid) {
-            *held = marked.clone();
-        }
+        put_in(&mut entries, stands.as_ref(), &marked);
         let History { undo, redo, .. } = Now::of(&project.folder, Arc::new(entries))?.told();
         let lost = bare.into_iter().map(|held| held.said).chain(passed).collect();
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some(marked), answer))
+        Ok((Some((stands, marked)), answer))
     });
     let (marked, answer) = stepped.map_err(Refusal)?;
-    if let Some(marked) = marked {
-        book.change(|entries| entries.iter_mut().filter(|held| held.uid == marked.uid).for_each(|held| *held = marked.clone()));
+    if let Some((stands, marked)) = marked {
+        book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
     }
     drop(walking);
@@ -1035,6 +1113,13 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
     super::draft_takes::boxes_moved(&project);
     project.asked.notify_one();
     Ok(Json(answer))
+}
+
+/// `marked` in place of the entry it was, and what `stands` of that before it.
+fn put_in(entries: &mut Vec<Entry>, stands: Option<&Entry>, marked: &Entry) {
+    let Some(at) = entries.iter().position(|held| held.uid == marked.uid) else { return };
+    entries[at] = marked.clone();
+    entries.splice(at..at, stands.cloned());
 }
 
 /// The entry a step takes; `None` when the one it names is so already.
