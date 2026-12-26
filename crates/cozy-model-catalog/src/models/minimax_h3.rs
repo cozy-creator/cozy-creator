@@ -3,7 +3,7 @@
 pub mod subjects;
 
 use cozy_plugin_spec::{
-    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, InputFieldSchema, MediaKind, ModelChoice,
+    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, GoesOnSpec, InputFieldSchema, MediaKind, ModelChoice,
     ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
     StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
@@ -978,6 +978,9 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_step_yieldable(true)
         .with_tool_reserved("Shot", "shot", H3_RESERVED_TAGS)
+        .with_goes_on(GoesOnSpec {
+            length: "duration_s", pickup: "pickup", fps: 24, every: 17, offset: 5, least: 124, most: 362, carries: 22,
+        })
         .with_router_priority(100)
         .with_result_json(H3_VIDEO_RESULT_JSON)
         .with_calls(GENERATE_CALLS)

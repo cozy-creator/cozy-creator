@@ -205,7 +205,7 @@ async fn a_folder_that_isnt_the_projects_own_answers_no_reference_after_a_start(
 }
 
 /// Waits for what a background pass does.
-pub(super) async fn until(what: &str, done: impl Fn() -> bool) {
+pub(in crate::project) async fn until(what: &str, done: impl Fn() -> bool) {
     for _ in 0..500 {
         if done() { return; }
         tokio::time::sleep(Duration::from_millis(20)).await;

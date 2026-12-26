@@ -149,7 +149,7 @@ impl Working {
     }
 
     /// Whether it's done here, with nothing said since that it should look at.
-    fn over(&mut self) -> bool {
+    pub(super) fn over(&mut self) -> bool {
         let mut working = self.project.working.lock().expect("working lock");
         if let Some(again) = working.get_mut(&self.answer).filter(|again| **again) {
             *again = false;
@@ -189,6 +189,8 @@ async fn drive(api: Arc<Api>, mut working: Working) {
             Err(error) => warn!("a chat's work on its project: {}", error.code),
         }
         if working.over() {
+            // What waits in line for it looks whether it's done.
+            super::chat_line::go_on(&api, &project);
             return;
         }
     }
@@ -522,11 +524,12 @@ pub(super) fn stopped_after(lock: &mut Lock, name: &str, answer: &str) {
     }
 }
 
-/// `takes`, and what goes on from any of them by now: a chat stopped at an answer it has just gone on from stops there too.
+/// `takes`, and what the chat went on to by itself from any of them by now: stopped at an answer it has just gone on from, it stops there
+/// too. What its person asked after that answer isn't stopped with it.
 pub(super) fn with_next(lock: &Lock, takes: &[String]) -> Vec<String> {
     let after = |id: Option<&String>| id.is_some_and(|id| takes.contains(id));
-    let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| after(take.chat.as_ref().and_then(|next| next.after.as_ref()))).map(|take| take.key.clone());
-    let sent = lock.pending.iter().filter(|(_, pending)| after(pending.version.turn.as_ref().and_then(|turn| turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key).to_owned());
+    let asked = lock.walk.asks.iter().flat_map(|ask| &ask.takes).filter(|take| take.chat.as_ref().is_some_and(|next| !next.asks && after(next.after.as_ref()))).map(|take| take.key.clone());
+    let sent = lock.pending.iter().filter(|(_, pending)| pending.version.turn.as_ref().is_some_and(|turn| !turn.asks() && after(turn.after.as_ref()))).map(|(key, pending)| pending.job_of(key).to_owned());
     takes.iter().cloned().chain(asked).chain(sent).collect()
 }
 

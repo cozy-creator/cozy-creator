@@ -39,7 +39,7 @@ use crate::exec::kernels::{
 };
 use crate::exec::schedule_opt::{
     ScheduleAnalysis, ScheduleOptPlan, SegmentOptEntry, full_resident_decode_scratch, late_reads, plan_analyzed_range,
-    required_quant_act_scratch_bytes,
+    leave_to_quant_act_scratch, only_in_quant_act_scratch, required_quant_act_scratch_bytes,
 };
 use crate::exec::signs::SignPlan;
 use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
@@ -98,10 +98,11 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
-    /// Where the slices of a graph's `in_place` inputs start: past any arena, each with bytes of its own.
+    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `by_segment` values: past
+    /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
 
-    /// Whether this isn't in the arena, but where the owner of an `in_place` input holds it.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody a `by_segment` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
     }
@@ -153,11 +154,83 @@ enum AllocItemKind {
     Workspace(NodeId),
 }
 
+#[derive(Clone, Copy)]
 struct AllocItem {
     kind: AllocItemKind,
     len: u64,
     first_def: usize,
     last_use: usize,
+}
+
+/// A place for each of `items`, in their order: the smallest gap that is free as long as it lives, or the end.
+fn place(items: &[AllocItem], base_va: u64, align_bytes: u64) -> Result<Vec<ArenaSlice>, PlanError> {
+    let mut placed: Vec<ArenaSlice> = Vec::with_capacity(items.len());
+    for item in items {
+        let probe = ArenaSlice {
+            offset: 0,
+            len: item.len,
+            align: align_bytes,
+            first_def: item.first_def,
+            last_use: item.last_use,
+        };
+
+        let mut active: Vec<(u64, u64)> = Vec::new();
+        for existing in &placed {
+            if existing.len > 0 && existing.overlaps_lifetime(&probe) {
+                active.push((existing.offset, existing.end()?));
+            }
+        }
+        active.sort_unstable_by_key(|&(start, end)| (start, end));
+
+        let offset = if item.len == 0 {
+            aligned_offset_from_base(base_va, 0, align_bytes)?
+        } else {
+            let mut cursor: u64 = 0;
+            let mut best_fit: Option<(u64 /* slack */, u64 /* offset */)> = None;
+
+            for (busy_start, busy_end) in active {
+                let candidate = aligned_offset_from_base(base_va, cursor, align_bytes)?;
+                let candidate_end =
+                    candidate
+                        .checked_add(item.len)
+                        .ok_or_else(|| PlanError::ArithmeticOverflow {
+                            context: "arena slice end during gap scan".to_owned(),
+                        })?;
+                if candidate_end <= busy_start {
+                    let slack = busy_start - candidate_end;
+                    let take = match best_fit {
+                        None => true,
+                        Some((best_slack, best_off)) => (slack, candidate) < (best_slack, best_off),
+                    };
+                    if take {
+                        best_fit = Some((slack, candidate));
+                    }
+                }
+                if busy_end > cursor {
+                    cursor = busy_end;
+                }
+            }
+
+            match best_fit {
+                Some((_, off)) => off,
+                None => aligned_offset_from_base(base_va, cursor, align_bytes)?,
+            }
+        };
+
+        let slice = ArenaSlice {
+            offset,
+            len: item.len,
+            align: align_bytes,
+            first_def: item.first_def,
+            last_use: item.last_use,
+        };
+        placed.push(slice);
+    }
+    Ok(placed)
+}
+
+fn highest_end(slices: &[ArenaSlice]) -> Result<u64, PlanError> {
+    slices.iter().try_fold(0, |highest: u64, slice| Ok(highest.max(slice.end()?)))
 }
 
 /// The largest value kept for its views: a copy of so little costs its launch, not its bytes.
@@ -197,14 +270,14 @@ pub fn allocate_arena_with_base(
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
     let lens = value_byte_lens(graph)?;
-    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes)
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes, false)
 }
 
 /// The arena as it would be if every value were done with when the graph is done with it: what
 /// tests of merged steps compare with.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES)
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES, false)
 }
 
 fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
@@ -222,6 +295,7 @@ fn allocate_arena_from_byte_lens(
     late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
+    pack_again: bool,
 ) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -410,7 +484,7 @@ fn allocate_arena_from_byte_lens(
     let mut peak_workspace_bytes: u64 = 0;
 
     for val in &graph.values {
-        if alias_of.contains_key(&val.id) || graph.in_place.contains(&val.id) {
+        if alias_of.contains_key(&val.id) || graph.has_no_room(val.id, target) {
             continue;
         }
         let len = value_byte_lens.get(&val.id).copied().ok_or_else(|| {
@@ -455,77 +529,24 @@ fn allocate_arena_from_byte_lens(
     });
 
     // 3. Best-fit interval coloring in 1D checked byte space.
-    let mut placed: Vec<ArenaSlice> = Vec::with_capacity(items.len());
+    let mut slices = place(&items, base_va, align_bytes)?;
+    if pack_again {
+        // Among values of about the same size, those that live longest first: short ones between them leave holes.
+        let mut others = items.clone();
+        others.sort_by_key(|item| (std::cmp::Reverse((item.len.max(1).ilog2(), item.last_use - item.first_def, item.len)), item.first_def));
+        let packed = place(&others, base_va, align_bytes)?;
+        if highest_end(&packed)? < highest_end(&slices)? {
+            (items, slices) = (others, packed);
+        }
+    }
     let mut value_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
     let mut workspace_slices: BTreeMap<NodeId, ArenaSlice> = BTreeMap::new();
     let mut peak_activation_bytes: u64 = 0;
     let mut total_arena_bytes: u64 = 0;
 
-    for item in items {
-        let probe = ArenaSlice {
-            offset: 0,
-            len: item.len,
-            align: align_bytes,
-            first_def: item.first_def,
-            last_use: item.last_use,
-        };
-
-        let mut active: Vec<(u64, u64)> = Vec::new();
-        for existing in &placed {
-            if existing.len > 0 && existing.overlaps_lifetime(&probe) {
-                active.push((existing.offset, existing.end()?));
-            }
-        }
-        active.sort_unstable_by_key(|&(start, end)| (start, end));
-
-        let offset = if item.len == 0 {
-            aligned_offset_from_base(base_va, 0, align_bytes)?
-        } else {
-            let mut cursor: u64 = 0;
-            let mut best_fit: Option<(u64 /* slack */, u64 /* offset */)> = None;
-
-            for (busy_start, busy_end) in active {
-                let candidate = aligned_offset_from_base(base_va, cursor, align_bytes)?;
-                let candidate_end =
-                    candidate
-                        .checked_add(item.len)
-                        .ok_or_else(|| PlanError::ArithmeticOverflow {
-                            context: "arena slice end during gap scan".to_owned(),
-                        })?;
-                if candidate_end <= busy_start {
-                    let slack = busy_start - candidate_end;
-                    let take = match best_fit {
-                        None => true,
-                        Some((best_slack, best_off)) => (slack, candidate) < (best_slack, best_off),
-                    };
-                    if take {
-                        best_fit = Some((slack, candidate));
-                    }
-                }
-                if busy_end > cursor {
-                    cursor = busy_end;
-                }
-            }
-
-            match best_fit {
-                Some((_, off)) => off,
-                None => aligned_offset_from_base(base_va, cursor, align_bytes)?,
-            }
-        };
-
-        let slice = ArenaSlice {
-            offset,
-            len: item.len,
-            align: align_bytes,
-            first_def: item.first_def,
-            last_use: item.last_use,
-        };
+    for (item, slice) in items.iter().zip(slices) {
         let end = slice.end()?;
-        if end > total_arena_bytes {
-            total_arena_bytes = end;
-        }
-        placed.push(slice);
-
+        total_arena_bytes = total_arena_bytes.max(end);
         match item.kind {
             AllocItemKind::Value(val_id) => {
                 if end > peak_activation_bytes {
@@ -569,7 +590,7 @@ fn allocate_arena_from_byte_lens(
     }
 
     let mut outside = ArenaSlice::OUTSIDE;
-    for &val in &graph.in_place {
+    for val in graph.values.iter().map(|val| val.id).filter(|&val| graph.has_no_room(val, target)) {
         let len = value_byte_lens.get(&val).copied().ok_or_else(|| {
             PlanError::InvalidGraph(format!("missing byte length for value {val}"))
         })?;
@@ -933,6 +954,15 @@ pub struct PlanLadder {
 }
 
 impl PlanLadder {
+    /// What its smallest plan takes with the room for quantized activations, without which it would round another way.
+    pub fn least_bytes(&self) -> Result<u64, PlanError> {
+        if only_in_quant_act_scratch(&self.graph, &self.arena.kernel_choices) {
+            return Ok(self.min_floor_bytes);
+        }
+        let quantized = round_vmm_window(required_quant_act_scratch_bytes(&self.graph, &self.arena))?;
+        Ok(self.min_floor_bytes.saturating_add(quantized))
+    }
+
     /// The plan that moves the least.
     pub fn primary(&self) -> Result<&CompiledPlan, PlanError> {
         self.plan(0)
@@ -1172,6 +1202,7 @@ fn allocate_tiled_arena(
         &late_reads(graph),
         untiled_arena.base_va,
         untiled_arena.align_bytes,
+        false,
     )?;
     Ok(Some((tiled_arena, tiles)))
 }
@@ -1494,7 +1525,11 @@ pub fn compile_plan_ladder_prepared_with_policy(
 ) -> Result<PlanLadder, PlanError> {
     let mut choices = select_kernels_for_graph(graph, target)?;
     resolve_workspaces(graph, &mut choices, query)?;
-    let arena = allocate_arena(graph, &choices)?;
+    if policy.tight {
+        leave_to_quant_act_scratch(graph, &mut choices);
+    }
+    let lens = value_byte_lens(graph)?;
+    let arena = allocate_arena_from_byte_lens(graph, &choices, &lens, &late_reads(graph), 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight)?;
     plan_residency_ladder_with_policy(graph, &arena, hw_budget, policy)
 }
 
@@ -1528,6 +1563,10 @@ pub struct PlanSearchPolicy {
     pub allow_double_buffered: bool,
     pub allow_single_slot: bool,
     pub allow_activation_striped: bool,
+    /// For a step that has to fit in less than it would like: its quantized inputs lie in `QuantActScratch` alone, which
+    /// every plan then has, and the arena is packed in a second order as well and the smaller one taken. Any other step
+    /// keeps its plans, and saves the time.
+    pub tight: bool,
 }
 
 impl Default for PlanSearchPolicy {
@@ -1539,6 +1578,7 @@ impl Default for PlanSearchPolicy {
             allow_double_buffered: true,
             allow_single_slot: true,
             allow_activation_striped: true,
+            tight: false,
         }
     }
 }
@@ -1659,6 +1699,9 @@ pub fn plan_residency_ladder_with_policy(
         ulysses_comm_vmm,
         "min_activations + ulysses comm scratch",
     )?;
+    let untiled_quant_scratch = required_quant_act_scratch_bytes(graph, arena);
+    let untiled_quant_scratch_vmm = round_vmm_window(untiled_quant_scratch)?;
+    let scratch_is_needed = only_in_quant_act_scratch(graph, &arena.kernel_choices);
     let min_floor_bytes = checked_add_u64(
         checked_add_u64(
             checked_add_u64(
@@ -1671,6 +1714,12 @@ pub fn plan_residency_ladder_with_policy(
         )?,
         explicit_slots_total_vmm,
         "min_floor + explicit_slots",
+    )?;
+
+    let min_floor_bytes = checked_add_u64(
+        min_floor_bytes,
+        if scratch_is_needed { untiled_quant_scratch_vmm } else { 0 },
+        "min_floor + quant_act_scratch",
     )?;
 
     if min_floor_bytes > cap {
@@ -1694,8 +1743,6 @@ pub fn plan_residency_ladder_with_policy(
         "arena + pinned + explicit_slots + ulysses_comm",
     )?;
 
-    let untiled_quant_scratch = required_quant_act_scratch_bytes(graph, arena);
-    let untiled_quant_scratch_vmm = round_vmm_window(untiled_quant_scratch)?;
     let mut tiers: Vec<Rung> = Vec::new();
     let mut candidates_evaluated: usize = 0;
 
@@ -1755,6 +1802,9 @@ pub fn plan_residency_ladder_with_policy(
             } else {
                 (0, 0, base_peak)
             };
+        if scratch_is_needed && tier_quant_scratch_bytes == 0 {
+            return Ok(false);
+        }
         let mut rounding = rounding[..resident].iter().sum::<u64>() + pinned_non_block_vmm - graph.pinned_weight_bytes;
         // Paid for by the plan: from leftovers, a merged step could find its room gone and round otherwise.
         // Without that room the plan merges none of them, and as the second one it leaves it out.

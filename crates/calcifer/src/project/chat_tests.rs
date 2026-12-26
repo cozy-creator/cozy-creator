@@ -443,7 +443,7 @@ async fn response_in_its_project() {
     };
     // A plain project closes a moment after its last request, no page having it open.
     api.projects.close_lingering(std::time::Instant::now() + super::LINGER * 2);
-    assert!(api.projects.open_now(&mine).is_none());
+    super::vault::start_tests::until("closed", || api.projects.open_now(&mine).is_none()).await;
     let ask = async |project: &str| {
         let body = json!({"model": TOOL, "input": "And at night?", "previous_response_id": response, "stream": true});
         let reply = crate::responses::create(State(api.clone()), Path(project.to_owned()), Ok(Bytes::from(body.to_string()))).await.into_response();

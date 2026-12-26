@@ -83,6 +83,8 @@ fn main() {
     v.visit::<project::Runs>();
     v.visit::<project::Function>();
     v.visit::<project::WorkSay>();
+    v.visit::<project::MessageSay>();
+    v.visit::<project::MessageChange>();
     v.visit::<project::Fit>();
     v.visit::<project::AssetVersions>();
     v.visit::<project::ReadAssets>();

@@ -242,6 +242,8 @@ struct Live {
     /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500). `unwritten`: its
     /// journal couldn't be written once, as Calcifer's log says.
     words: Words,
+    /// Its machine said that there are no more.
+    words_ended: bool,
     kept: BTreeMap<Speaker, usize>,
     unwritten: bool,
     attempt: u32,
@@ -333,12 +335,13 @@ fn spoken(live: &Live) -> Vec<Event> {
 }
 
 /// A run's text outputs so far, as its record shows them.
-fn texts(words: &Words) -> Vec<OutputText> {
-    (words.iter().filter(|((_, _, thinking), _)| !thinking))
+fn texts(live: &Live) -> Vec<OutputText> {
+    (live.words.iter().filter(|((_, _, thinking), _)| !thinking))
         .map(|((output, index, _), text)| OutputText {
             output: output.clone(),
             index: *index,
             text: text.clone(),
+            ended: live.words_ended,
         })
         .collect()
 }
@@ -1776,7 +1779,7 @@ impl Calcifer {
             run.waiting.clone_from(&live.waiting);
             place = live.place;
             run.progress.clone_from(&live.progress);
-            run.text = texts(&live.words);
+            run.text = texts(live);
             let said: Vec<Warning> = (live.warned.iter())
                 .filter(|text| !run.warnings.iter().any(|warning| warning.message == **text))
                 .map(|text| Warning { code: "log".into(), message: text.clone() })
@@ -2200,7 +2203,7 @@ impl Calcifer {
     fn publish(&self, id: &RunId, events: Vec<Event>) {
         let (waiting, progress, text) = lock(&self.live)
             .get(id)
-            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(&live.words)));
+            .map_or((None, None, vec![]), |live| (live.waiting.clone(), live.progress.clone(), texts(live)));
         for mut event in events {
             // An update settling frees the runs held behind it; one its machine took tells them it runs there (cl-1236).
             if let Event::InProgress { run, .. } | Event::Completed { run, .. } | Event::Failed { run, .. } | Event::Canceled { run, .. } = &event
@@ -2231,6 +2234,17 @@ impl Calcifer {
             }
             let _ = self.events.send((id.clone(), event));
         }
+    }
+
+    /// `speaker` of run `id` says no more, which its followers hear before anything of it is kept.
+    fn words_ended(&self, id: &RunId, speaker: &Speaker) {
+        let said = {
+            let mut live = lock(&self.live);
+            let Some(live) = live.get_mut(id).filter(|live| !live.words_ended) else { return };
+            live.words_ended = true;
+            heard_as(speaker, live.attempt, live.words.get(speaker).map_or(0, String::len), String::new(), live.text_seq)
+        };
+        let _ = self.events.send((id.clone(), said));
     }
 
     /// What run `id`'s outputs say now, as a stream of `attempt` from its machine heard them whole (`heard`), `speaker`'s words the
@@ -2276,6 +2290,7 @@ impl Calcifer {
                 vec![news]
             } else {
                 live.words.clone_from(heard);
+                live.words_ended = false;
                 live.kept.clear();
                 live.attempt = attempt;
                 spoken(live)
@@ -3647,6 +3662,10 @@ impl Calcifer {
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+        // Each stream says anew that its words are over.
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            live.words_ended = false;
+        }
         let (mut batch, mut frames) = (Batch::default(), 0u64);
         let (mut batch_frames, mut batch_started): (usize, Option<Instant>) = (0, None);
         // Each text output's words as this stream heard them: one attached again hears them whole first (xs-209).
@@ -3864,6 +3883,9 @@ impl Calcifer {
                             words.push_str(&delta.delta[..take]);
                             self.words(id, attempt, &heard, &key);
                         }
+                    }
+                    if delta.ended && !thinking {
+                        self.words_ended(id, &key);
                     }
                     continue;
                 }

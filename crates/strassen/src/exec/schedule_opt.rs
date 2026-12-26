@@ -16,7 +16,7 @@ use crate::exec::graph::{
     CanonicalF32, DType, ElementwiseOp, GateMode, NormKind, OpGraph, OpKind, OpNode,
     QUANT_PART_ALIGN, ValId, WeightEncoding,
 };
-use crate::exec::kernels::ExecTarget;
+use crate::exec::kernels::{ExecTarget, KernelChoice};
 use crate::exec::planner::{ArenaLayout, ArenaSlice, ResidencyMode, ScheduleOp, view_offset};
 
 mod decode;
@@ -74,12 +74,27 @@ pub(super) fn overwrites_unread(out: ArenaSlice, input: ArenaSlice, elementwise:
 /// Single-consumer non-prologue `Linear`s (e.g. `to_out.0` `[S, 7168]`) already carry their own
 /// per-op `workspace_slice` in `plan.arena` and never reuse `QuantActScratch`.
 pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) -> u64 {
-    if arena.target == ExecTarget::CpuRef {
-        return 0;
+    in_quant_act_scratch(graph, &arena.kernel_choices).into_iter().map(|(_, need)| need).max().unwrap_or(0)
+}
+
+/// Takes the workspace of their own from the `Linear`s that `QuantActScratch` serves. Their plans then always need that
+/// ([`only_in_quant_act_scratch`]).
+pub(super) fn leave_to_quant_act_scratch(graph: &OpGraph, choices: &mut [KernelChoice]) {
+    for (at, _) in in_quant_act_scratch(graph, choices) {
+        choices[at].workspace_bytes = Some(0);
     }
+}
+
+/// Whether some `Linear` of `graph` has no workspace of its own for its quantized input.
+pub(super) fn only_in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> bool {
+    in_quant_act_scratch(graph, choices).into_iter().any(|(at, _)| choices[at].workspace_bytes == Some(0))
+}
+
+/// The nodes that [`required_quant_act_scratch_bytes`] is about, each with its bytes.
+fn in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> Vec<(usize, u64)> {
     let mut quant_input_uses: BTreeMap<ValId, usize> = BTreeMap::new();
     let mut prologue_vals: BTreeSet<ValId> = BTreeSet::new();
-    for (node, choice) in graph.nodes.iter().zip(arena.kernel_choices.iter()) {
+    for (node, choice) in graph.nodes.iter().zip(choices) {
         match &node.op {
             OpKind::Modulate { .. } | OpKind::SiluMul => {
                 if let Some(&out_v) = node.outputs.first() {
@@ -103,8 +118,8 @@ pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) ->
             _ => {}
         }
     }
-    let mut max_need: u64 = 0;
-    for (node, choice) in graph.nodes.iter().zip(arena.kernel_choices.iter()) {
+    let mut served = Vec::new();
+    for (at, (node, choice)) in graph.nodes.iter().zip(choices).enumerate() {
         if !matches!(choice.kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma") {
             continue;
         }
@@ -127,10 +142,10 @@ pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) ->
             && numel.is_multiple_of(*in_features)
             && let Some((_, need)) = act_quant_layout(numel / *in_features, *in_features)
         {
-            max_need = max_need.max(need);
+            served.push((at, need));
         }
     }
-    max_need
+    served
 }
 
 /// Kind of deferred activation prologue fused directly into immediately following quantized
@@ -1033,7 +1048,7 @@ pub(super) fn plan_analyzed_range(
         let Some((node, _, ins, outs, _)) = get_compute(idx) else {
             continue;
         };
-        if node.outputs.len() != 1 || outs.len() != 1 {
+        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.by_segment.contains(input)) {
             continue;
         }
         let out_val = node.outputs[0];

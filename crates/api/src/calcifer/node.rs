@@ -426,6 +426,9 @@ pub fn field_schema(field: &ToolField) -> Value {
     if field.label.to_lowercase() != field.field.replace('_', " ") {
         said["title"] = json!(field.label);
     }
+    if let Some(description) = &field.description {
+        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
+    }
     if let Some(default) = &field.default {
         said["default"] = default.clone();
     }
@@ -542,6 +545,7 @@ pub fn explain_tool(tool: &Tool, path: &[&str]) -> Result<Vec<String>, String> {
         field = member;
     }
     let mut lines = vec![format!("{at}: {}", words(field))];
+    lines.extend(field.description.clone());
     let mut rows = vec![];
     if field.ty == FieldType::Prompt {
         let kind_hint = match &field.takes {
@@ -628,6 +632,7 @@ fn no_field(at: &str, field: &str, near: Option<&str>) -> String {
 fn fields(fields: &[ToolField], depth: usize, rows: &mut Vec<(usize, String, String)>) {
     for field in fields {
         rows.push((depth, field.field.clone(), words(field)));
+        rows.extend(field.description.clone().map(|said| (depth, String::new(), said)));
         fields_of_group(field, depth, rows);
     }
 }
@@ -715,6 +720,24 @@ fn or_list(words: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::calcifer::tool::{auto_tool_unified, edit};
+
+    /// cl-1712: what a package says of a setting reaches `cozy explain`, its schema and, with that, Qwen4.
+    #[test]
+    fn a_setting_says_what_it_is_for() {
+        let tool = crate::builtins::tool_of("minimax-h3/edit").unwrap();
+        let field = tool.fields.iter().find(|field| field.field == "hear_source_audio").unwrap();
+        let said = field.description.clone().expect("the package describes it");
+        let lines = explain_tool(&tool, &[]).unwrap();
+        let at = lines.iter().position(|line| line.starts_with("hear_source_audio ")).unwrap();
+        assert_eq!((lines[at].ends_with("true or false, default true"), lines[at + 1].trim_start()), (true, said.as_str()), "{lines:#?}");
+        assert_eq!(explain_tool(&tool, &["hear_source_audio"]).unwrap()[1..], [said.clone()]);
+        let schema = block_schema(&tool);
+        assert_eq!(schema["properties"]["hear_source_audio"]["description"], json!(said));
+        assert!(schema["properties"]["turbo"].get("description").is_none());
+        assert_eq!(explain_tool(&tool, &["turbo"]).unwrap().len(), 1);
+        let seed = ToolField { ty: FieldType::Seed, description: Some("Which noise it starts from.".into()), ..ToolField::default() };
+        assert_eq!(field_schema(&seed)["description"], "Which noise it starts from. Null draws a new one each render.");
+    }
 
     #[test]
     fn schema_with_unified_auto_has_no_duplicate_defs_or_dependent_schemas() {

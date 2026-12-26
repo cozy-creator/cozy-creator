@@ -498,7 +498,7 @@ impl FieldBuilder {
             obj.insert("default".into(), default);
         }
         if let Some(desc) = self.description {
-            obj.insert("extra".into(), json!({ "doc": desc }));
+            obj.insert("extra".into(), json!({ "description": desc }));
         }
         Value::Object(obj)
     }

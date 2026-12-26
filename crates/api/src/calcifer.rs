@@ -652,6 +652,9 @@ pub struct OutputText {
     pub output: String,
     pub index: u32,
     pub text: String,
+    /// All of it is said: what's left is to keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// A video's verified segment plan and the completed prefix, in absolute shot frames.

@@ -67,6 +67,7 @@ use crate::author::tile::{
     Region, TilePlan, tile_inv_weight_sum_nd_f32, tile_window_nd_f32,
 };
 use crate::exec::TapSink;
+use crate::exec::executor::ExecError;
 use crate::exec::graph::{DType, Layout, OpGraph, OpKind, TensorDesc, ValId};
 use crate::exec::kv_cache::{
     KvCacheConfig, KvCacheStats, KvExecContext, KvLayerInfo, KvTier, TieredKvStore,
@@ -75,6 +76,7 @@ use crate::exec::tensor_store::{
     BoundOutputValue, DeviceTensorId, ExecInput, ExecOutputBinding, SliceUndoRegion, StateSlotId,
 };
 use crate::exec::ulysses::UlyssesRankConfig;
+use crate::Memory;
 use crate::tokenizer::{EncodeOptions, Tokenizer};
 use crate::yield_gate::StepYieldGate;
 
@@ -6169,6 +6171,8 @@ pub struct SessionRequestHost<'a> {
     child_dispatcher: Option<Arc<dyn ChildDispatcher>>,
     wait_permit: Option<Arc<dyn ChildWaitPermit>>,
     yield_gate: Option<Arc<StepYieldGate>>,
+    /// Weights copied to the card in all, as of the last step of a sampler.
+    weights_copied: u64,
     resume_checkpoint: Option<Arc<[u8]>>,
     text_roles: BTreeMap<String, TextRoleSlot<'a>>,
     slot_configs: BTreeMap<String, serde_json::Value>,
@@ -6248,6 +6252,7 @@ impl<'a> SessionRequestHost<'a> {
             .backend()
             .process_group()
             .map(|pg| pg.enter_invoke());
+        let weights_copied = session.backend().stats().weights_copied();
         Self {
             session,
             encoder_parent: None,
@@ -6258,6 +6263,7 @@ impl<'a> SessionRequestHost<'a> {
             child_dispatcher: None,
             wait_permit: None,
             yield_gate: None,
+            weights_copied,
             resume_checkpoint: None,
             text_roles: BTreeMap::new(),
             slot_configs: BTreeMap::new(),
@@ -7021,6 +7027,38 @@ impl<'a> SessionRequestHost<'a> {
         id
     }
 
+    /// What `run` does with a cache. As long as the card has no room for it, others leave: idle scratch, then weights, those
+    /// needed last first.
+    fn with_kv_cache<T>(
+        &mut self,
+        cache_id: u64,
+        op: &str,
+        mut run: impl FnMut(&mut TieredKvStore, &mut KvExecContext<'_>) -> Result<T, ExecError>,
+    ) -> AuthorResult<T> {
+        loop {
+            let headroom = self.speculative_vram_headroom_bytes();
+            let cache = self.kv_caches.get_mut(&cache_id).ok_or_else(|| AuthorError::InvalidOp {
+                op: op.into(),
+                detail: format!("unknown kv cache {cache_id}"),
+            })?;
+            let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
+            let done = run(cache, &mut KvExecContext::from_engine(store, engine, headroom));
+            let lacking = match &done {
+                Err(ExecError::OutOfMemory { requested_bytes, short, .. }) if short.memory == Memory::Gpu => *requested_bytes as usize,
+                _ => return done.map_err(AuthorError::Exec),
+            };
+            let backend = self.session.backend_mut();
+            let (weights, scratch) = (backend.resident_pinned_bytes(), backend.idle_scratch_bytes());
+            backend.reclaim_idle_storage(lacking);
+            let left = weights - backend.resident_pinned_bytes();
+            if left > 0 {
+                tracing::info!("{left} B of weights left the card, as {lacking} B for {op} had no room");
+            } else if backend.idle_scratch_bytes() == scratch {
+                return done.map_err(AuthorError::Exec);
+            }
+        }
+    }
+
     fn register_device_handle(&mut self, dev_id: DeviceTensorId) -> HandleRecord {
         let handle_id = self.alloc_id();
         let backing_id = dev_id.id();
@@ -7266,21 +7304,14 @@ impl RequestHost for SessionRequestHost<'_> {
     ) -> AuthorResult<(HandleRecord, HandleRecord)> {
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
-        let headroom = self.speculative_vram_headroom_bytes();
-        let (k_dev, v_dev) = {
-            let cache = self
-                .kv_caches
-                .get_mut(&cache_id)
-                .ok_or_else(|| AuthorError::InvalidOp {
-                    op: "kv_cache_read_layer".into(),
-                    detail: format!("unknown kv cache {cache_id}"),
-                })?;
-            let (store, engine) = self.session.backend_mut().tensor_store_and_engine_mut();
-            let mut ctx = KvExecContext::from_engine(store, engine, headroom);
-            cache
-                .read_layer(&mut ctx, layer)
-                .map_err(AuthorError::Exec)?
+        let name = "kv_cache_read_layer";
+        let read = match self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_on_card(ctx, layer)) {
+            Err(AuthorError::Exec(ExecError::OutOfMemory { .. })) => {
+                self.with_kv_cache(cache_id, name, |cache, ctx| cache.read_layer(ctx, layer))
+            }
+            read => read,
         };
+        let (k_dev, v_dev) = read?;
         let k_rec = self.register_device_handle(k_dev);
         let v_rec = self.register_device_handle(v_dev);
         Ok((k_rec, v_rec))
@@ -8492,6 +8523,11 @@ impl RequestHost for SessionRequestHost<'_> {
     }
 
     fn on_step(&mut self, step: usize, total: usize, message: &str) {
+        let copied = self.session.backend().stats().weights_copied();
+        let weights_mib = copied.saturating_sub(std::mem::replace(&mut self.weights_copied, copied)) >> 20;
+        if weights_mib > 0 {
+            tracing::info!(step, total, weights_mib, "weights were copied to the card since the last step");
+        }
         if let Some(cb) = self.step_cb.as_mut().or(self.progress_cb.as_mut()) {
             cb(step, total, message);
         }

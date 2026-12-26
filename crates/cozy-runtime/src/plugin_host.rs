@@ -51,7 +51,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_committed_text_delta, send_progress_frame,
-    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta,
+    send_sign_frame, send_stage_frame, send_stage_frame_with_phase, send_text_delta, send_text_end,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -1130,6 +1130,14 @@ impl<'a> IpcRunProgressSink<'a> {
         }
     }
 
+    /// Its last word is out.
+    fn on_text_end(&mut self, output: &str) {
+        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        self.io_error = send_text_end(&mut self.writer, &self.request_id, output).err();
+    }
+
     pub fn take_io_error(&mut self) -> Option<std::io::Error> {
         self.io_error.take()
     }
@@ -2116,6 +2124,9 @@ impl PluginHost {
                         chunk,
                     );
                 });
+                if stream_res.is_ok() {
+                    progress_sink.on_text_end(&text_output_field);
+                }
                 let io_err = progress_sink.take_io_error();
                 if let Some(io_err) = io_err {
                     return Err(Error::Io(io_err));
