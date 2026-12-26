@@ -212,7 +212,7 @@ pub(super) fn theirs(tools: &mut Value) -> Vec<Value> {
 /// app has another of by that name. When no person asked (`asked`), it never has to call something, or it would never end.
 pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool) -> BTreeSet<String> {
     let calls = accepts.contains(FIELD);
-    if accepts.contains(SYSTEM) {
+    if accepts.contains("no introduction, for the 25 tasks") {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
         let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
