@@ -98,11 +98,11 @@ pub struct ArenaSlice {
 }
 
 impl ArenaSlice {
-    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `by_segment` values: past
+    /// Where the slices of what an arena has no room for start, a graph's `in_place` inputs and its `unwritten` values: past
     /// any arena, each with bytes of its own.
     const OUTSIDE: u64 = 1 << 60;
 
-    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody a `by_segment` value.
+    /// Whether this isn't in the arena: the owner of an `in_place` input holds it, and nobody an `unwritten` value.
     pub const fn is_outside(&self) -> bool {
         self.offset >= Self::OUTSIDE
     }
@@ -1250,7 +1250,7 @@ pub fn plan_persistent_tensor_host_ram_tier(
     }
 }
 
-/// Recommend FFN row-stripe count (`1`, `2`, or `4`) from a resolved [`HardwareBudget`] and
+/// Recommend FFN row-stripe count (`1`, `2`, `4`, or `8`) from a resolved [`HardwareBudget`] and
 /// unstriped FFN activation working set (`rows * 5 * ffn_dim`) so model runners never hard-code
 /// VRAM thresholds locally.
 pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: usize) -> usize {
@@ -1261,7 +1261,10 @@ pub fn recommend_ffn_row_stripes(budget: &HardwareBudget, rows: usize, ffn_dim: 
     if cap == 0 || ffn_ws_bytes == 0 {
         return 1;
     }
-    if ffn_ws_bytes.saturating_mul(5) > cap {
+    // In 4 parts it takes over half of this, and then more than attention by groups of heads (`exec::heads`).
+    if ffn_ws_bytes > cap {
+        8
+    } else if ffn_ws_bytes.saturating_mul(5) > cap {
         4
     } else if ffn_ws_bytes.saturating_mul(7) > cap {
         2

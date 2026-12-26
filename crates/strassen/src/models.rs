@@ -34,6 +34,16 @@ pub struct DenoiseGeometry {
     pub beside_steps_bytes: u64,
 }
 
+/// What a step of a model that states its tokens needs at least on one GPU beside its weights, the run's own tensors
+/// included. It's MiniMax H3's step in 8 groups of heads: 22 bytes for each token and third of its width. With Sol come tables
+/// for the 7 heads of a group, 2 bytes and a bit for each pair of blocks of 64 tokens. They lie there at another moment than
+/// the most of the rest, so a tenth of the width is free for them. H3's `a_step_fits_wherever_admission_lets_it_in` compares it
+/// with the planner.
+pub const fn least_step_bytes(tokens: u64, width: u64, sol: bool) -> u64 {
+    let tables = if sol { (tokens.saturating_mul(tokens) / 4096 * 119 / 8).saturating_sub(tokens.saturating_mul(width) / 10) } else { 0 };
+    (tokens.saturating_mul(width).saturating_mul(22) / 3).saturating_add(tables)
+}
+
 impl DenoiseGeometry {
     /// Construct an explicit denoising geometry.
     pub const fn new(

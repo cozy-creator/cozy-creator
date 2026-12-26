@@ -16,6 +16,10 @@ use super::graph::{
 /// in another order.
 const FEWEST_ROWS: usize = 8192;
 
+/// A group's Q, K and V are made from so many parts of the rows, one after the other, as each part's norm lies beside them in
+/// 8 bits. More of them save next to nothing.
+const PARTS_BY_ROWS: usize = 4;
+
 /// How a node that leads to Q, K or V gives a group of heads.
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
@@ -34,8 +38,17 @@ struct Cut {
     parts: BTreeMap<usize, Part>,
     /// Norms among them that something else reads as well, such as an MLP beside the attention: those stay for it.
     stay: BTreeSet<usize>,
+    /// The projections that go by rows, and what is made with them alone.
+    chains: Vec<Chain>,
+    by_rows: BTreeSet<usize>,
     /// Where its result goes on by rows: a reshape and the projection behind it, which then goes by rows as well.
     behind: Option<(usize, usize)>,
+}
+
+/// Projections that read one norm: the nodes that make the norm and then those, in the order they run.
+struct Chain {
+    nodes: Vec<usize>,
+    rows: usize,
 }
 
 /// `graph` with every attention that can be taken apart in `groups` groups of heads, or `None` if it has none. Its inputs,
@@ -44,8 +57,20 @@ pub fn in_groups(graph: &OpGraph, groups: usize) -> Option<OpGraph> {
     longer_in_groups(graph, groups, FEWEST_ROWS)
 }
 
+/// Whether [`in_groups`] can take anything of `graph` apart.
+pub fn has_groups(graph: &OpGraph) -> bool {
+    goes_in_groups(graph) && {
+        let old = Old::new(graph, FEWEST_ROWS);
+        (0..graph.nodes.len()).any(|at| old.cut(at).is_some())
+    }
+}
+
+fn goes_in_groups(graph: &OpGraph) -> bool {
+    graph.states.is_empty() && graph.growing.is_empty() && graph.ulysses_rank.world_size <= 1
+}
+
 fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Option<OpGraph> {
-    if groups < 2 || !graph.states.is_empty() || !graph.growing.is_empty() || graph.ulysses_rank.world_size > 1 {
+    if groups < 2 || !goes_in_groups(graph) {
         return None;
     }
     let old = Old::new(graph, fewest_rows);
@@ -55,7 +80,16 @@ fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Optio
         return None;
     }
     let gone = cuts.values().flat_map(|cut| cut.parts.keys().filter(|led| !cut.stay.contains(led)).copied().chain(cut.behind.map(|(reshape, _)| reshape)));
-    let gone: BTreeSet<usize> = gone.collect();
+    let mut gone: BTreeSet<usize> = gone.collect();
+    // Norms made of parts of the rows repeat shift and scale for those rows alone, and nothing may need them for all.
+    let mut repeats: BTreeSet<usize> = cuts.values().flat_map(|cut| cut.by_rows.difference(&cut.stay).copied()).collect();
+    for at in (0..graph.nodes.len()).rev() {
+        let mut readers = old.readers_of(at).peekable();
+        if readers.peek().is_some() && readers.all(|reader| repeats.contains(&reader)) && old.segments(graph.nodes[at].outputs[0]).is_some() {
+            repeats.insert(at);
+            gone.insert(at);
+        }
+    }
     let mut free: Vec<ValId> = gone.iter().flat_map(|&at| graph.nodes[at].outputs.iter().copied()).collect();
     free.extend(cuts.iter().filter(|(_, cut)| cut.behind.is_some()).flat_map(|(&at, _)| graph.nodes[at].outputs.iter().copied()));
     let mut new = New { values: graph.values.clone(), free, nodes: Vec::with_capacity(graph.nodes.len() * 2) };
@@ -95,14 +129,15 @@ fn longer_in_groups(graph: &OpGraph, groups: usize, fewest_rows: usize) -> Optio
         block.exit_node = NodeId(moved_to[now_at[block.exit_node.index()]] as u32);
         block.is_stripeable = cut.nodes[block.enter_node.index()..=block.exit_node.index()].iter().all(|node| node.op.is_stripeable());
     }
-    cut.by_segment = by_segment(&cut);
-    cut.is_stripeable = cut.by_segment.is_empty() && cut.nodes.iter().all(|node| node.op.is_stripeable());
+    cut.unwritten = by_segment(&cut);
+    cut.unwritten.extend(merged_norms(&cut));
+    cut.is_stripeable = cut.unwritten.is_empty() && cut.nodes.iter().all(|node| node.op.is_stripeable());
     cut.fingerprint = cut.compute_fingerprint();
     Some(cut)
 }
 
-/// Makes all slices of a long value where the first of them is, if nothing but slices reads it: then it's gone, and what is
-/// done with a slice stands beside the other slices only. Gives the nodes and where each has gone.
+/// Makes all slices of a long value where the first of them is, if nothing but slices reads it, and no part of it twice: then
+/// it's gone, and what is done with a slice stands beside the other slices only. Gives the nodes and where each has gone.
 fn slices_at_once(nodes: Vec<OpNode>, values: &[ValueInfo], graph: &OpGraph, fewest_rows: usize) -> (Vec<OpNode>, Vec<usize>) {
     let mut slices = BTreeMap::<ValId, Vec<usize>>::new();
     let mut whole: BTreeSet<ValId> = graph.inputs.iter().chain(&graph.outputs).copied().collect();
@@ -116,7 +151,11 @@ fn slices_at_once(nodes: Vec<OpNode>, values: &[ValueInfo], graph: &OpGraph, few
         }
     }
     let mut first_at: Vec<usize> = (0..nodes.len()).collect();
-    for readers in slices.iter().filter(|(value, _)| !whole.contains(value)).map(|(_, readers)| readers) {
+    for (value, readers) in slices.iter().filter(|(value, _)| !whole.contains(value)) {
+        let sliced: usize = readers.iter().map(|&at| values[nodes[at].outputs[0].index()].desc.numel().unwrap_or(usize::MAX)).fold(0, usize::saturating_add);
+        if values[value.index()].desc.numel().is_ok_and(|all| sliced > all) {
+            continue;
+        }
         for &reader in readers {
             first_at[reader] = readers[0];
         }
@@ -192,6 +231,45 @@ fn by_segment(graph: &OpGraph) -> BTreeSet<ValId> {
     parts.chain(joined.iter().copied()).collect()
 }
 
+/// The modulated norms that go straight to 8 bits for the projections that read them (`schedule_opt`'s Pass B), and what
+/// reshapes them in between.
+fn merged_norms(graph: &OpGraph) -> BTreeSet<ValId> {
+    let mut readers = BTreeMap::<ValId, Vec<usize>>::new();
+    for (at, node) in graph.nodes.iter().enumerate() {
+        for &input in &node.inputs {
+            readers.entry(input).or_default().push(at);
+        }
+    }
+    let desc = |value: ValId| &graph.values[value.index()].desc;
+    let in_8_bits = |at: usize| matches!(&graph.nodes[at].op, OpKind::Linear { weight, .. } | OpKind::SwiGluLinear { weight, .. } if weight.encoding.quant_layout(&[1, 1]).is_some());
+    let mut merged = BTreeSet::new();
+    for (at, node) in graph.nodes.iter().enumerate() {
+        let OpKind::Modulate { zero_centered: false, weight: None, bias: None, .. } = node.op else { continue };
+        let width = desc(node.outputs[0]).shape.last().copied().unwrap_or(0);
+        if width == 0 || !width.is_multiple_of(256) || width > 32_768 || node.inputs.iter().any(|&input| desc(input).dtype != DType::Bf16) {
+            continue;
+        }
+        let mut values = vec![node.outputs[0]];
+        if let Some(&[reshape]) = readers.get(&node.outputs[0]).map(Vec::as_slice) && matches!(graph.nodes[reshape].op, OpKind::Reshape { .. }) {
+            values.push(graph.nodes[reshape].outputs[0]);
+        }
+        let read = values[values.len() - 1];
+        let Some(&last) = readers.get(&read).and_then(|readers| readers.last()) else { continue };
+        let between = &graph.nodes[at + 1..=last];
+        let goes_to_8_bits = readers[&read].iter().all(|&reader| {
+            in_8_bits(reader) && matches!(&graph.nodes[reader].op, OpKind::Linear { in_features, weight, .. } if *in_features == width && weight.encoding == WeightEncoding::Int8)
+        });
+        if goes_to_8_bits
+            && !values.iter().any(|value| graph.outputs.contains(value))
+            && (at + 1..=last).all(|between| !in_8_bits(between) || readers[&read].contains(&between))
+            && !between.iter().any(|node| matches!(node.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_) | OpKind::WeightH2D { .. }))
+        {
+            merged.extend(values);
+        }
+    }
+    merged
+}
+
 /// The graph as it was recorded.
 struct Old<'g> {
     graph: &'g OpGraph,
@@ -261,7 +339,58 @@ impl<'g> Old<'g> {
                 stay.insert(led);
             }
         }
-        parts.values().any(|&part| part == Part::Outputs).then(|| Cut { behind: self.behind(at, heads * head_dim), parts, stay })
+        let chains = self.chains(&parts);
+        let chained: BTreeSet<usize> = chains.iter().flat_map(|chain| chain.nodes.iter().copied()).collect();
+        let by_rows = chained.iter().copied().filter(|&led| self.readers_of(led).all(|reader| !parts.contains_key(&reader) || chained.contains(&reader) || parts[&led] == Part::Outputs)).collect();
+        parts.values().any(|&part| part == Part::Outputs).then(|| Cut { behind: self.behind(at, heads * head_dim), parts, stay, chains, by_rows })
+    }
+
+    /// The projections among `parts` that go by rows, with their norm.
+    fn chains(&self, parts: &BTreeMap<usize, Part>) -> Vec<Chain> {
+        let norm_of = |at: usize| self.makers.get(&self.graph.nodes[at].inputs[0]).copied().filter(|made| parts.get(made) == Some(&Part::Again));
+        let mut chains = BTreeMap::<usize, Vec<usize>>::new();
+        for (&at, _) in parts.iter().filter(|(_, part)| **part == Part::Outputs) {
+            if let Some(norm) = norm_of(at) {
+                chains.entry(norm).or_default().push(at);
+            }
+        }
+        let chains = chains.into_iter().filter_map(|(last, projections)| {
+            let mut norm = vec![last];
+            while let Some(before) = norm_of(norm[norm.len() - 1]) {
+                norm.push(before);
+            }
+            norm.reverse();
+            let rows = rows_of(self.desc(self.graph.nodes[last].outputs[0]));
+            let nodes = [norm, projections].concat();
+            (rows >= self.fewest_rows && nodes.iter().all(|&at| self.goes_by_rows(at, rows))).then_some(Chain { nodes, rows })
+        });
+        chains.collect()
+    }
+
+    /// Whether the norm or projection `at` can be made for a part of the `rows`: of a part of its input, with a shift and scale
+    /// of one row each, or of rows that are repeated.
+    fn goes_by_rows(&self, at: usize, rows: usize) -> bool {
+        let node = &self.graph.nodes[at];
+        let by_rows = |value: ValId| matches!(self.desc(value).shape.as_slice(), [ones @ .., all, _] if *all == rows && ones.iter().all(|&one| one == 1));
+        by_rows(node.outputs[0])
+            && by_rows(node.inputs[0])
+            && node.inputs[1..].iter().all(|&input| {
+                let desc = self.desc(input);
+                desc.shape.last() == desc.numel().ok().as_ref()
+                    || self.segments(input).is_some_and(|segments| segments.iter().map(|(_, times)| times).sum::<usize>() == rows)
+            })
+    }
+
+    /// The single rows that `value` repeats one after the other, and how often each.
+    fn segments(&self, value: ValId) -> Option<Vec<(ValId, usize)>> {
+        let node = &self.graph.nodes[*self.makers.get(&value)?];
+        match &node.op {
+            OpKind::Expand { target_shape } if target_shape.len() == 2 && self.desc(node.inputs[0]).shape == [1, target_shape[1]] => Some(vec![(node.inputs[0], target_shape[0])]),
+            OpKind::Concat { axis: 0, update_in0_tail: false, has_snap_out: false } => {
+                Some(node.inputs.iter().map(|&input| self.segments(input)).collect::<Option<Vec<_>>>()?.concat())
+            }
+            _ => None,
+        }
     }
 
     /// Whether the norm `led` comes out the same made again. A modulated one is merged with the projections in 8 bits that
@@ -369,8 +498,11 @@ impl<'g> Old<'g> {
         let Some(params) = Self::params(node) else { return Vec::new() };
         let (heads, width) = (params.heads, params.head_dim);
         ranges(heads, heads.div_ceil(groups)).map(|group| {
-            let mut made = BTreeMap::new();
+            let mut made: BTreeMap<ValId, ValId> = cut.chains.iter().flat_map(|chain| self.project_by_parts(new, chain, &group, (heads, width))).collect();
             for (&at, &part) in &cut.parts {
+                if cut.by_rows.contains(&at) {
+                    continue;
+                }
                 let led = &self.graph.nodes[at];
                 let with_heads = if let Part::EachHead(inputs) = part { inputs } else { 0 };
                 let inputs = led.inputs.iter().enumerate().map(|(nth, &input)| match made.get(&input) {
@@ -381,12 +513,7 @@ impl<'g> Old<'g> {
                 let inputs: Vec<_> = inputs.collect();
                 let mut op = led.op.clone();
                 match &mut op {
-                    OpKind::Linear { out_features, weight, bias, .. } if part == Part::Outputs => {
-                        *out_features = group.len() * width;
-                        for weight in [Some(weight), bias.as_mut()].into_iter().flatten() {
-                            weight.rows = Some(WeightRows { start: group.start * width, of: heads * width });
-                        }
-                    }
+                    OpKind::Linear { .. } => outputs_of(&mut op, &group, (heads, width)),
                     OpKind::QkNormRope { heads, kv_heads, .. } => (*heads, *kv_heads) = (group.len(), group.len()),
                     OpKind::Reshape { target_shape } if part == Part::Split => target_shape[2] = group.len(),
                     _ => {}
@@ -411,6 +538,47 @@ impl<'g> Old<'g> {
         .collect()
     }
 
+    /// What the projections of `chain` make for a group of heads, from a part of the rows at a time.
+    fn project_by_parts(&self, new: &mut New, chain: &Chain, group: &Range<usize>, (heads, width): (usize, usize)) -> Vec<(ValId, ValId)> {
+        let mut pieces = BTreeMap::<usize, Vec<ValId>>::new();
+        for rows in ranges(chain.rows, chain.rows.div_ceil(PARTS_BY_ROWS).next_multiple_of(128)) {
+            let mut made = BTreeMap::<ValId, ValId>::new();
+            for &at in &chain.nodes {
+                let led = &self.graph.nodes[at];
+                let inputs = led.inputs.iter().enumerate().map(|(nth, input)| match made.get(input) {
+                    Some(&part) => part,
+                    None if nth == 0 => new.slice(led, *input, self.desc(*input).shape.len() - 2, &rows),
+                    None => self.segments(*input).map_or(*input, |segments| new.repeat(led, &segments, &rows)),
+                });
+                let (inputs, mut op) = (inputs.collect(), led.op.clone());
+                let mut desc = self.desc(led.outputs[0]).clone();
+                let by_rows = desc.shape.len() - 2;
+                desc.shape[by_rows] = rows.len();
+                match &mut op {
+                    OpKind::Reshape { target_shape } => target_shape[by_rows] = rows.len(),
+                    OpKind::Linear { .. } => {
+                        outputs_of(&mut op, group, (heads, width));
+                        desc.shape[by_rows + 1] = group.len() * width;
+                    }
+                    _ => {}
+                }
+                let value = new.push(led, op, inputs, vec![desc])[0];
+                made.insert(led.outputs[0], value);
+                if matches!(led.op, OpKind::Linear { .. }) {
+                    pieces.entry(at).or_default().push(value);
+                }
+            }
+        }
+        let joined = pieces.into_iter().map(|(at, pieces)| {
+            let (led, whole) = (&self.graph.nodes[at], self.desc(self.graph.nodes[at].outputs[0]));
+            let axis = whole.shape.len() - 1;
+            let value = new.value(led, with_axis(whole, axis, group.len() * width));
+            new.join(led, pieces, axis - 1, value);
+            (led.outputs[0], value)
+        });
+        joined.collect()
+    }
+
     /// The projection behind an attention, by rows: the groups are joined for a few rows at a time.
     fn project_by_rows(&self, new: &mut New, node: &OpNode, groups: Vec<(ValId, usize)>, parts: usize) {
         let OpKind::Linear { in_features, .. } = node.op else { return };
@@ -431,6 +599,19 @@ impl<'g> Old<'g> {
         let made = made.collect();
         new.join(node, made, by_rows, node.outputs[0]);
     }
+}
+
+/// Leaves of a projection only what makes the heads of `group`.
+fn outputs_of(projection: &mut OpKind, group: &Range<usize>, (heads, width): (usize, usize)) {
+    let OpKind::Linear { out_features, weight, bias, .. } = projection else { return };
+    *out_features = group.len() * width;
+    for weight in [Some(weight), bias.as_mut()].into_iter().flatten() {
+        weight.rows = Some(WeightRows { start: group.start * width, of: heads * width });
+    }
+}
+
+fn rows_of(desc: &TensorDesc) -> usize {
+    desc.shape.iter().rev().nth(1).copied().unwrap_or(1)
 }
 
 fn ranges(all: usize, each: usize) -> impl Iterator<Item = Range<usize>> {
@@ -463,7 +644,7 @@ impl New {
     }
 
     fn node(&mut self, like: &OpNode, op: OpKind, inputs: Vec<ValId>, outputs: Vec<ValId>) {
-        let copies = matches!(op, OpKind::Slice { .. } | OpKind::Concat { .. } | OpKind::Reshape { .. });
+        let copies = matches!(op, OpKind::Slice { .. } | OpKind::Expand { .. } | OpKind::Concat { .. } | OpKind::Reshape { .. });
         let precision = if copies { PrecisionReq::exact_dense() } else { like.precision };
         self.nodes.push(OpNode { op, inputs, outputs, precision, ..like.clone() });
     }
@@ -477,6 +658,24 @@ impl New {
     fn slice(&mut self, like: &OpNode, value: ValId, axis: usize, part: &Range<usize>) -> ValId {
         let desc = with_axis(&self.values[value.index()].desc, axis, part.len());
         self.push(like, OpKind::Slice { axis, start: part.start, len: part.len() }, vec![value], vec![desc])[0]
+    }
+
+    /// The rows `part` of what repeats `segments` one after the other. A single one is joined as well, as merged norms read only
+    /// what is.
+    fn repeat(&mut self, like: &OpNode, segments: &[(ValId, usize)], part: &Range<usize>) -> ValId {
+        let (mut start, mut parts) = (0, Vec::new());
+        let whole = with_axis(&self.values[segments[0].0.index()].desc, 0, part.len());
+        for &(row, times) in segments {
+            let here = part.end.min(start + times).saturating_sub(part.start.max(start));
+            start += times;
+            if here > 0 {
+                let desc = with_axis(&whole, 0, here);
+                parts.extend(self.push(like, OpKind::Expand { target_shape: desc.shape.clone() }, vec![row], vec![desc]));
+            }
+        }
+        let into = self.value(like, whole);
+        self.join(like, parts, 0, into);
+        into
     }
 
     fn join(&mut self, like: &OpNode, parts: Vec<ValId>, axis: usize, into: ValId) {
@@ -672,13 +871,13 @@ mod tests {
     /// A value without room is read by nobody but the merged steps, or the plan is refused.
     #[test]
     fn a_plan_is_refused_that_reads_or_writes_what_has_no_room() {
-        let refused = |graph: &OpGraph, plan: &CompiledPlan| matches!(verify_schedule(graph, plan), Err(CheckError::InvalidScheduleOpt { context, .. }) if context.starts_with("by_segment"));
+        let refused = |graph: &OpGraph, plan: &CompiledPlan| matches!(verify_schedule(graph, plan), Err(CheckError::InvalidScheduleOpt { context, .. }) if context.starts_with("unwritten"));
         let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
         let plan = |graph: &OpGraph| compile_plan_ladder_prepared(graph, ExecTarget::Sm89, &budget, |_, _| Ok(1 << 20)).unwrap().primary().unwrap().clone();
         let mut cut = in_groups(&h3_like::graph(AttentionMask::Dense, false, &h3_like::store(WeightEncoding::Int8)), 2).unwrap();
         let good = plan(&cut);
         verify_schedule(&cut, &good).unwrap();
-        assert!(cut.by_segment.iter().all(|value| good.arena.value_slices[value].is_outside()));
+        assert!(cut.unwritten.iter().all(|value| good.arena.value_slices[value].is_outside()));
 
         let mut tried = 0;
         for at in 0..good.segment_opts.len() {
@@ -686,6 +885,14 @@ mod tests {
                 let mut reads = good.clone();
                 reads.segment_opts[at].plan.segmented_broadcast.remove(value);
                 assert!(refused(&cut, &reads), "a step reads {value} whole");
+                tried += 1;
+            }
+            for &op in good.segment_opts[at].plan.fused_mod_quant.keys() {
+                let (mut writes, mut other) = (good.clone(), good.clone());
+                writes.segment_opts[at].plan.fused_mod_quant.remove(&op);
+                assert!(refused(&cut, &writes), "op {op} writes a norm that has no room");
+                other.segment_opts[at].plan.fused_mod_quant.insert(op, cut.inputs[0]);
+                assert!(refused(&cut, &other), "a projection reads the norm of op {op}, which is nowhere");
                 tried += 1;
             }
             for &op in &good.segment_opts[at].plan.skip_ops {
@@ -698,16 +905,18 @@ mod tests {
                 }
             }
         }
-        assert_eq!(tried, 2 * 3 + 2 * 3 * 3);
+        // For each block the gate of two segments, and for each of its groups 4 norms by rows with a shift and scale of their own,
+        // the first of two segments.
+        assert_eq!(tried, 2 * ((1 + 3) + 2 * (4 + 2 * ((1 + 3) + 3 * (1 + 2)))));
 
         // Named by mistake: the hidden rows, which every step reads whole.
-        cut.by_segment.insert(cut.nodes[0].outputs[0]);
+        cut.unwritten.insert(cut.nodes[0].outputs[0]);
         cut.fingerprint = cut.compute_fingerprint();
         assert!(refused(&cut, &plan(&cut)));
     }
 
-    /// Each norm is merged with the projections that read it, in 8 bits from its F32: once for each group, and once more for
-    /// an MLP beside the attention. Else it would be rounded to BF16 between them, which the whole step doesn't do.
+    /// Each norm is merged with the projections that read it, in 8 bits from its F32: 4 times by rows for each group, and
+    /// once more for an MLP beside the attention. Else it would be rounded to BF16 between them, which the whole step doesn't do.
     #[test]
     fn every_norm_of_a_cut_step_is_merged_as_in_the_whole() {
         let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
@@ -719,7 +928,7 @@ mod tests {
             let whole = h3_like::graph(AttentionMask::Dense, parallel, &h3_like::store(WeightEncoding::Int8));
             assert_eq!(merged(&whole), 2);
             for groups in [2, 8] {
-                assert_eq!(merged(&in_groups(&whole, groups).unwrap()), 2 * (groups + usize::from(parallel)));
+                assert_eq!(merged(&in_groups(&whole, groups).unwrap()), 2 * (4 * groups + usize::from(parallel)));
             }
         }
     }
@@ -749,7 +958,7 @@ mod tests {
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
                 // As the session plans it.
-                let policy = PlanSearchPolicy { tight: !graph.by_segment.is_empty(), ..PlanSearchPolicy::default() };
+                let policy = PlanSearchPolicy { tight: !graph.unwritten.is_empty(), ..PlanSearchPolicy::default() };
                 let ladder = compile_plan_for_with_policy(graph, &backend, &budget, policy).unwrap();
                 let values = graph.inputs.iter().map(|&input| {
                     let desc = graph.value_desc(input).unwrap();
@@ -768,7 +977,10 @@ mod tests {
             let (whole, most) = run(&graph, false);
             for (groups, capture) in [(2, false), (4, false), (8, false), (8, true)] {
                 let cut = in_groups(&graph, groups).unwrap();
-                assert_eq!(cut.by_segment.len(), 2 * 3 * 3);
+                // For each block the gate, for each group the norms of its 4 parts by rows with their shift and scale, and what
+                // the MLP's own norm needs.
+                let norms = if weights == WeightEncoding::Int8 { 4 * groups + usize::from(parallel) } else { 0 };
+                assert_eq!(cut.unwritten.len(), 2 * (3 + 2 * (3 + 3 * 2) * groups + 2 * 3 * usize::from(parallel) + norms));
                 let (made, least) = run(&cut, capture);
                 if weights == WeightEncoding::Bf16 {
                     // cuBLASLt takes other tiles for fewer outputs and rows, which add up in another order.

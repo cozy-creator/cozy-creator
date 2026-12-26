@@ -833,6 +833,11 @@ pub fn forward_h3_project_static_rows<'g>(
     }
 }
 
+/// In how many parts by rows the feed-forward goes: as many as the runtime recommends, and at least 8 with a small budget.
+pub(crate) fn feed_forward_parts(recommended: usize, budget_bytes: u64) -> usize {
+    if budget_bytes > 0 && budget_bytes <= 8 * (1u64 << 30) + 512 * (1u64 << 20) { recommended.max(8) } else { recommended }
+}
+
 /// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_velocities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3PackRun {
@@ -1675,13 +1680,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
         build_phase_local_segments(plan, step_lo, step_hi, r_start, r_end, stage.pad_len)
             .map_err(|e| invalid_op("build_phase_local_segments", e))?;
 
-    let low_vram_cap =
-        effective_vram > 0 && effective_vram <= 8 * (1u64 << 30) + 512 * (1u64 << 20);
-    let ff_stripes = if low_vram_cap {
-        ff_stripes.max(8)
-    } else {
-        ff_stripes
-    };
+    let ff_stripes = feed_forward_parts(ff_stripes, effective_vram);
     let run_steps = step_hi - step_lo;
     let mut adaln_rows = Vec::with_capacity(run_steps);
     let mut norm_rows = Vec::with_capacity(run_steps);
