@@ -187,7 +187,7 @@ pub struct CanonicalMedia {
 }
 
 /// Project-agnostic canonical prompt payload passed into Layer 2 enhancement.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanonicalPrompt {
     /// Prompt text with Cozy mentions compiled into the target model's native reference labels.
     pub prompt: String,
@@ -203,6 +203,15 @@ pub struct CanonicalPrompt {
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
+    /// Optional target clip duration in seconds (e.g. `5.0`, `10.0`, `15.0`) for video models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Optional target audio-synthesis flag (`true` = synthesize new audio, `false` = no synthesized audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
+    /// Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hear_source_audio: Option<bool>,
 }
 
 impl CanonicalPrompt {
@@ -370,6 +379,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -466,6 +478,34 @@ mod tests {
         assert_ne!(
             k0,
             base.cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, &guide_b)
+        );
+
+        // Video duration and audio flags invalidate the cache key cleanly (`cr-675`).
+        let mut dur_5 = base.clone();
+        dur_5.duration_s = Some(5.0);
+        let k_dur_5 = dur_5.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a);
+
+        let mut dur_15 = dur_5.clone();
+        dur_15.duration_s = Some(15.0);
+        let k_dur_15 = dur_15.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a);
+        assert_ne!(k_dur_5, k_dur_15);
+
+        let mut gen_audio_on = dur_15.clone();
+        gen_audio_on.generate_audio = Some(true);
+        let mut gen_audio_off = dur_15.clone();
+        gen_audio_off.generate_audio = Some(false);
+        assert_ne!(
+            gen_audio_on.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a),
+            gen_audio_off.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, &guide_a)
+        );
+
+        let mut hear_on = gen_audio_off.clone();
+        hear_on.hear_source_audio = Some(true);
+        let mut hear_off = gen_audio_off.clone();
+        hear_off.hear_source_audio = Some(false);
+        assert_ne!(
+            hear_on.cache_key("minimax-h3/edit", &EnhancerMode::Qwen4, &guide_a),
+            hear_off.cache_key("minimax-h3/edit", &EnhancerMode::Qwen4, &guide_a)
         );
     }
 

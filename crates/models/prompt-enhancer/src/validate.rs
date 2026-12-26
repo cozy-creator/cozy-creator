@@ -16,6 +16,7 @@ pub enum ValidationError {
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
+    UnrequestedDialogue(&'static str),
 }
 
 impl fmt::Display for ValidationError {
@@ -31,6 +32,12 @@ impl fmt::Display for ValidationError {
             }
             Self::MissingMediaLabel(label) => {
                 write!(f, "enhancer dropped required media reference label {label:?}")
+            }
+            Self::UnrequestedDialogue(marker) => {
+                write!(
+                    f,
+                    "enhancer hallucinated unrequested dialogue or speaker tag ({marker:?})"
+                )
             }
         }
     }
@@ -198,6 +205,19 @@ pub fn validate_enhanced_output(
         }
     }
 
+    // Hard anti-talking guard (`cr-675`): reject enhancer-invented `<d>` / `</d>` or `(S1)`
+    // speaker tags when the user did not ask for speech/dialogue/singing, or when the target
+    // clip is explicitly silent (`generate_audio == Some(false)` without source audio).
+    if let Some(marker) = find_dialogue_or_speaker_tag(cleaned) {
+        let explicitly_silent = canonical.generate_audio == Some(false)
+            && canonical.hear_source_audio != Some(true);
+        let user_explicit_markup = find_dialogue_or_speaker_tag(&canonical.prompt).is_some();
+        if (explicitly_silent && !user_explicit_markup) || !prompt_requests_speech(&canonical.prompt)
+        {
+            return Err(ValidationError::UnrequestedDialogue(marker));
+        }
+    }
+
     Ok(cleaned.to_owned())
 }
 
@@ -209,6 +229,306 @@ pub fn holds_notes(text: &str) -> bool {
         let Some((label, after)) = line.split_once("**").filter(|(before, _)| before.chars().all(list)).and_then(|(_, rest)| rest.split_once("**")) else { return false };
         label.trim_end().ends_with([':', '：']) || after.trim_start().starts_with([':', '：', '—', '–', '|', '·'])
     })
+}
+
+/// Whole-word ASCII cues indicating the user asked for speech, dialogue, voiceover, or singing.
+const SPEECH_REQUEST_WORDS: &[&str] = &[
+    "say",
+    "says",
+    "saying",
+    "said",
+    "speak",
+    "speaks",
+    "speaking",
+    "spoke",
+    "spoken",
+    "speech",
+    "speaker",
+    "speakers",
+    "talk",
+    "talks",
+    "talking",
+    "talked",
+    "ask",
+    "asks",
+    "asking",
+    "asked",
+    "reply",
+    "replies",
+    "replying",
+    "replied",
+    "answer",
+    "answers",
+    "answering",
+    "answered",
+    "sing",
+    "sings",
+    "singing",
+    "sang",
+    "sung",
+    "song",
+    "songs",
+    "lyric",
+    "lyrics",
+    "rap",
+    "raps",
+    "rapping",
+    "chant",
+    "chants",
+    "chanting",
+    "hum",
+    "hums",
+    "humming",
+    "lullaby",
+    "aria",
+    "duet",
+    "choir",
+    "chorus",
+    "vocal",
+    "vocals",
+    "whisper",
+    "whispers",
+    "whispering",
+    "whispered",
+    "shout",
+    "shouts",
+    "shouting",
+    "shouted",
+    "yell",
+    "yells",
+    "yelling",
+    "yelled",
+    "scream",
+    "screams",
+    "screaming",
+    "screamed",
+    "exclaim",
+    "exclaims",
+    "exclaiming",
+    "exclaimed",
+    "narrate",
+    "narrates",
+    "narrating",
+    "narrated",
+    "narration",
+    "narrator",
+    "dialogue",
+    "dialog",
+    "monologue",
+    "monolog",
+    "conversation",
+    "converse",
+    "conversing",
+    "chat",
+    "chats",
+    "chatting",
+    "banter",
+    "interview",
+    "interviews",
+    "interviewing",
+    "voiceover",
+    "voice-over",
+    "tell",
+    "tells",
+    "telling",
+    "told",
+    "announce",
+    "announces",
+    "announcing",
+    "announced",
+    "announcement",
+    "greet",
+    "greets",
+    "greeting",
+    "greeted",
+    "introduce",
+    "introduces",
+    "introducing",
+    "introduced",
+    "recite",
+    "recites",
+    "reciting",
+    "recited",
+    "mutter",
+    "mutters",
+    "muttering",
+    "muttered",
+    "murmur",
+    "murmurs",
+    "murmuring",
+    "murmured",
+    "mumble",
+    "mumbles",
+    "mumbling",
+    "mumbled",
+    "argue",
+    "argues",
+    "arguing",
+    "debate",
+    "debates",
+    "debating",
+    "lecture",
+    "lectures",
+    "lecturing",
+    "explain",
+    "explains",
+    "explaining",
+    "confess",
+    "confesses",
+    "confessing",
+    "declare",
+    "declares",
+    "declaring",
+    "plead",
+    "pleads",
+    "pleading",
+    "pray",
+    "prays",
+    "praying",
+    "prayer",
+    "lip-sync",
+    "lipsync",
+    "dub",
+    "dubbed",
+    "dubbing",
+];
+
+const SPEECH_REQUEST_PHRASES: &[&str] = &[
+    "voice over",
+    "lip sync",
+    "read aloud",
+    "reads aloud",
+    "reading aloud",
+    "call out",
+    "calls out",
+    "calling out",
+];
+
+const SPEECH_REQUEST_CJK: &[&str] = &[
+    "说",
+    "对话",
+    "台词",
+    "旁白",
+    "唱",
+    "歌",
+    "話す",
+    "言う",
+    "セリフ",
+    "台詞",
+    "歌う",
+    "ナレーション",
+    "말하",
+    "대사",
+    "노래",
+    "내레이션",
+];
+
+/// Returns the first MiniMax-H3 dialogue tag (`<d>`, `</d>`) or speaker ID (`(S1)`, `(S1,S2)`)
+/// present in `text`, if any.
+pub fn find_dialogue_or_speaker_tag(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<d>") {
+        return Some("<d>");
+    }
+    if lower.contains("</d>") {
+        return Some("</d>");
+    }
+    if contains_speaker_tag(text) {
+        return Some("(Sx)");
+    }
+    None
+}
+
+/// Matches MiniMax-H3 speaker IDs such as `(S1)`, `(S2)`, `(S10)`, `(S1,S2)`, or `(S1, S2)`.
+fn contains_speaker_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        if bytes[i] == b'(' && bytes[i + 1] == b'S' && bytes[i + 2].is_ascii_digit() {
+            let mut j = i + 2;
+            loop {
+                let d0 = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j == d0 {
+                    break;
+                }
+                if j < bytes.len() && bytes[j] == b')' {
+                    return true;
+                }
+                if j < bytes.len() && bytes[j] == b',' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'S' {
+                        j += 1;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_ascii_word_ci(haystack: &str, needle: &str) -> bool {
+    let hay = haystack.as_bytes();
+    let ndl = needle.as_bytes();
+    if ndl.is_empty() || ndl.len() > hay.len() {
+        return false;
+    }
+    for start in 0..=hay.len() - ndl.len() {
+        let end = start + ndl.len();
+        if !hay[start..end].eq_ignore_ascii_case(ndl) {
+            continue;
+        }
+        let left_ok = start == 0 || !hay[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == hay.len() || !hay[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_quoted_speech(prompt: &str) -> bool {
+    for (open, close) in [('"', '"'), ('\u{201c}', '\u{201d}'), ('\u{300c}', '\u{300d}'), ('\u{300e}', '\u{300f}')] {
+        let mut rest = prompt;
+        while let Some(idx) = rest.find(open) {
+            let after_open = &rest[idx + open.len_utf8()..];
+            let Some(end) = after_open.find(close) else {
+                break;
+            };
+            if after_open[..end].chars().any(char::is_alphanumeric) {
+                return true;
+            }
+            rest = &after_open[end + close.len_utf8()..];
+        }
+    }
+    false
+}
+
+fn prompt_requests_speech(prompt: &str) -> bool {
+    if find_dialogue_or_speaker_tag(prompt).is_some() || has_quoted_speech(prompt) {
+        return true;
+    }
+    if SPEECH_REQUEST_WORDS
+        .iter()
+        .any(|w| contains_ascii_word_ci(prompt, w))
+    {
+        return true;
+    }
+    if SPEECH_REQUEST_PHRASES
+        .iter()
+        .any(|p| contains_ascii_word_ci(prompt, p))
+    {
+        return true;
+    }
+    SPEECH_REQUEST_CJK.iter().any(|cjk| prompt.contains(cjk))
 }
 
 fn normalize_paragraph_key(s: &str) -> String {
@@ -388,6 +708,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -405,6 +728,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -493,6 +819,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
         assert_eq!(
             validate_enhanced_output(&canonical, "Keep image 10 steady using image 2."),
@@ -522,6 +851,9 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: Some("1:1".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
 
         let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";
@@ -558,5 +890,89 @@ mod tests {
             validate_enhanced_output(&edit, &format!("{para}\n{para}")).unwrap(),
             para
         );
+    }
+
+    #[test]
+    fn validator_rejects_unrequested_dialogue_and_speaker_tags_while_allowing_requested_speech() {
+        let non_speech = CanonicalPrompt {
+            prompt: "A woman in a dark wool coat walks across a quiet rainy courtyard with a stalk of lavender and an essay notebook.".into(),
+            media: Vec::new(),
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: Some("16:9".into()),
+            duration_s: Some(15.0),
+            generate_audio: Some(true),
+            hear_source_audio: Some(false),
+        };
+
+        // Hallucinated `<d>` or `(S1)` must be rejected when user did not ask for speech
+        // (even with words like `stalk` / `essay` containing `talk` / `say` substrings).
+        assert_eq!(
+            validate_enhanced_output(
+                &non_speech,
+                "integrated_multimodal_description: [Shot 1] The woman says: <d>[English] What a quiet rain.</d>\noverall_soundscape: Rain.\nnon_diegetic_music: N/A"
+            ),
+            Err(ValidationError::UnrequestedDialogue("<d>"))
+        );
+        assert_eq!(
+            validate_enhanced_output(
+                &non_speech,
+                "integrated_multimodal_description: [Shot 1] The woman (S1) looks up calmly.\noverall_soundscape: Rain.\nnon_diegetic_music: N/A"
+            ),
+            Err(ValidationError::UnrequestedDialogue("(Sx)"))
+        );
+        assert_eq!(
+            validate_enhanced_output(
+                &non_speech,
+                "integrated_multimodal_description: [Shot 1] Two hikers (S1, S2) pause by the arch.\noverall_soundscape: Rain.\nnon_diegetic_music: N/A"
+            ),
+            Err(ValidationError::UnrequestedDialogue("(Sx)"))
+        );
+
+        // Clean silent rewrite passes.
+        assert!(
+            validate_enhanced_output(
+                &non_speech,
+                "integrated_multimodal_description: [Shot 1] One continuous unbroken single take with zero camera cuts. The woman remains silent with lips closed as she crosses the courtyard.\noverall_soundscape: No dialogue, speech, or human vocalizations; only steady rain and soft footsteps.\nnon_diegetic_music: N/A"
+            )
+            .is_ok()
+        );
+
+        // Explicitly muted (`generate_audio: false, hear_source_audio: false`) rejects `<d>` and `(S1)`
+        // even if the user mentioned talking visually (unless they supplied raw `<d>` markup).
+        let muted = CanonicalPrompt {
+            prompt: "Two friends talking silently across a snowy street.".into(),
+            generate_audio: Some(false),
+            hear_source_audio: Some(false),
+            ..non_speech.clone()
+        };
+        assert_eq!(
+            validate_enhanced_output(
+                &muted,
+                "integrated_multimodal_description: [Shot 1] Friend one (S1) says <d>[English] Hi.</d>"
+            ),
+            Err(ValidationError::UnrequestedDialogue("<d>"))
+        );
+
+        // Requested dialogue via speech verb, quoted line, or singing passes cleanly.
+        for prompt in [
+            "The baker says welcome to the morning crowd.",
+            "The woman turns to the camera: \"We leave at dawn.\"",
+            "The sailor sings a quiet shanty in the rain.",
+            "Off-screen voiceover describing the harbor.",
+        ] {
+            let speech = CanonicalPrompt {
+                prompt: prompt.into(),
+                ..non_speech.clone()
+            };
+            assert!(
+                validate_enhanced_output(
+                    &speech,
+                    "integrated_multimodal_description: [Shot 1] The speaker (S1) delivers <d>[English] We leave at dawn.</d> Their lips close calmly.\noverall_soundscape: Soft wind.\nnon_diegetic_music: N/A"
+                )
+                .is_ok(),
+                "expected speech prompt {prompt:?} to allow <d>/(S1)"
+            );
+        }
     }
 }

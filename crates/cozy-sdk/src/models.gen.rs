@@ -875,6 +875,15 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional video-plate edit mode when editing a video plate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_mode: Option<String>,
+    /// Optional target clip duration in seconds (e.g. `5.0`, `10.0`, `15.0`) so video rewriters pace actions and dialogue cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
+    /// Optional target audio-synthesis flag (`true` = synthesize synchronized audio, `false` = do not synthesize audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generate_audio: Option<bool>,
+    /// Optional source-audio conditioning flag (`true` = condition on source video or `<Audio N>` audio, `false` = ignore source audio).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hear_source_audio: Option<bool>,
     /// Optional model checkpoint override for the underlying rewriter (`mode == "qwen4"` or `"official"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint: Option<String>,

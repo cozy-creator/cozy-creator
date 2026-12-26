@@ -45,6 +45,9 @@ pub enum PromptReferenceKind {
     Character,
     Prop,
     Background,
+    /// Untyped image reference (`asset_type` omitted or generic); uses neutral `"subject"`
+    /// wording instead of falsely labeling a set/environment or prop photo as `"character"`.
+    Subject,
     Audio,
     Video,
     /// Aligned edit plate (`qwen_sees_plate == false`); packed last and never named `<Video N>`.
@@ -80,6 +83,7 @@ impl PromptReferenceKind {
             Self::Character => "character",
             Self::Prop => "prop",
             Self::Background => "background",
+            Self::Subject => "subject",
             Self::Audio => "audio",
             Self::Video => "video",
             Self::AnchorVideo => "anchor_video",
@@ -93,10 +97,12 @@ impl PromptReferenceKind {
             return Self::WorldState;
         }
         match asset_type.trim().to_ascii_lowercase().as_str() {
-            "" | "character" | "person" => Self::Character,
+            "character" | "person" => Self::Character,
             "prop" | "object" => Self::Prop,
             "environment" | "background" | "scene" | "location" | "set" => Self::Background,
-            _ => Self::WorldState,
+            "world_state" | "world-state" | "layout" => Self::WorldState,
+            "" | "subject" | "reference" | "image" => Self::Subject,
+            _ => Self::Subject,
         }
     }
 }
@@ -269,8 +275,9 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
 /// Deterministically enforce silent audio sections (`overall_soundscape: N/A` and
 /// `non_diegetic_music: N/A`) when MiniMax-H3 is not generating target audio and has no active
 /// locked source audio (`generate_audio == false` without active locked audio), stripping dangling
-/// soundtrack-copy / `<Audio N>` directives so the joint A/V DiT does not hallucinate speech,
-/// lip-sync, or background music (`cr-609`, `cr-611`).
+/// soundtrack-copy / `<Audio N>` directives AND any stray `<d>...</d>` dialogue blocks or `(S1)`
+/// speaker tags so the joint A/V DiT cannot hallucinate speech, lip-sync, or background music
+/// (`cr-609`, `cr-611`, `cr-675`).
 pub fn enforce_silent_audio_sections(is_fl2va: bool, prompt: &str) -> String {
     if is_fl2va {
         let mut kept: Vec<String> = Vec::new();
@@ -287,7 +294,7 @@ pub fn enforce_silent_audio_sections(is_fl2va: bool, prompt: &str) -> String {
                 kept.push(line.to_owned());
             }
         }
-        let body = kept.join("\n");
+        let body = strip_dialogue_and_speaker_tags(&kept.join("\n"));
         let trimmed = body.trim_end();
         return if trimmed.is_empty() {
             "overall_soundscape: N/A\n\nnon_diegetic_music: N/A".to_owned()
@@ -358,7 +365,158 @@ pub fn enforce_silent_audio_sections(is_fl2va: bool, prompt: &str) -> String {
     for (start, end, rep) in edits {
         out.replace_range(start..end, &rep);
     }
-    fill_sections(&out, &[("overall_soundscape", "N/A"), ("non_diegetic_music", "N/A")])
+    let scrubbed = strip_dialogue_and_speaker_tags(&out);
+    fill_sections(&scrubbed, &[("overall_soundscape", "N/A"), ("non_diegetic_music", "N/A")])
+}
+
+/// Strip MiniMax-H3 `<d>...</d>` dialogue blocks (plus stray unclosed `<d>` or orphan `</d>`)
+/// and `(S1)` / `(S1,S2)` speaker tags without altering untouched lines or line breaks (`cr-675`).
+fn strip_dialogue_and_speaker_tags(text: &str) -> String {
+    if !text.contains("<d")
+        && !text.contains("<D")
+        && !text.contains("</d")
+        && !text.contains("</D")
+        && !text.contains("(S")
+    {
+        return text.to_owned();
+    }
+
+    // Pass 1: remove `<d>...</d>` spans (case-insensitive), unclosed `<d>...` to EOL, or orphan `</d>`.
+    let mut after_d = String::with_capacity(text.len());
+    let mut changed_lines: BTreeSet<usize> = BTreeSet::new();
+    let mut line_idx = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 3 <= bytes.len() && bytes[i..i + 3].eq_ignore_ascii_case(b"<d>") {
+            changed_lines.insert(line_idx);
+            let mut j = i + 3;
+            let mut close_at = None;
+            while j + 4 <= bytes.len() {
+                if bytes[j..j + 4].eq_ignore_ascii_case(b"</d>") {
+                    close_at = Some(j + 4);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = close_at {
+                // Keep newlines spanned by a multi-line `<d>...</d>` only as line-index accounting
+                // (do not emit dialogue lines).
+                i = end;
+            } else {
+                // Unclosed `<d>`: drop to end of current line (preserve `\n` and following lines).
+                let mut eol = i + 3;
+                while eol < bytes.len() && bytes[eol] != b'\n' {
+                    eol += 1;
+                }
+                i = eol;
+            }
+            continue;
+        }
+        if i + 4 <= bytes.len() && bytes[i..i + 4].eq_ignore_ascii_case(b"</d>") {
+            changed_lines.insert(line_idx);
+            i += 4;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        if ch == '\n' {
+            line_idx += 1;
+        }
+        after_d.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Pass 2: remove `(S1)`, `(S2)`, `(S1,S2)`, `(S1, S2)` speaker tags.
+    let mut after_spk = String::with_capacity(after_d.len());
+    let mut cur_line = 0usize;
+    let b2 = after_d.as_bytes();
+    let mut k = 0usize;
+    while k < b2.len() {
+        if let Some(end) = speaker_tag_end(b2, k) {
+            changed_lines.insert(cur_line);
+            k = end;
+            continue;
+        }
+        let ch = after_d[k..].chars().next().unwrap();
+        if ch == '\n' {
+            cur_line += 1;
+        }
+        after_spk.push(ch);
+        k += ch.len_utf8();
+    }
+
+    if changed_lines.is_empty() {
+        return text.to_owned();
+    }
+
+    // Pass 3: clean up horizontal double spaces / space-before-punctuation ONLY on modified lines.
+    let mut out = String::with_capacity(after_spk.len());
+    for (idx, raw) in after_spk.split_inclusive('\n').enumerate() {
+        let (line, nl) = raw.strip_suffix('\n').map_or((raw, false), |s| (s, true));
+        if changed_lines.contains(&idx) {
+            out.push_str(&clean_stripped_line(line));
+        } else {
+            out.push_str(line);
+        }
+        if nl {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn speaker_tag_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start + 3 >= bytes.len()
+        || bytes[start] != b'('
+        || bytes[start + 1] != b'S'
+        || !bytes[start + 2].is_ascii_digit()
+    {
+        return None;
+    }
+    let mut j = start + 2;
+    loop {
+        let d0 = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == d0 {
+            return None;
+        }
+        if j < bytes.len() && bytes[j] == b')' {
+            return Some(j + 1);
+        }
+        if j < bytes.len() && bytes[j] == b',' {
+            j += 1;
+            while j < bytes.len() && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'S' {
+                j += 1;
+                continue;
+            }
+        }
+        return None;
+    }
+}
+
+fn clean_stripped_line(line: &str) -> String {
+    let mut collapsed = String::with_capacity(line.len());
+    let mut prev_space = false;
+    for ch in line.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if prev_space && matches!(ch, ',' | '.' | ';' | ':' | '!' | '?') {
+                collapsed.pop();
+            }
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    collapsed.trim().to_owned()
 }
 
 fn is_standalone_audio_copy_line(line: &str) -> bool {
@@ -851,6 +1009,22 @@ fn apply_author_subject_def_edits(
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let sd_start = sections.get("subject_definitions").map_or(0, |s| s.body_start);
     if let Some(sd) = sections.get("subject_definitions") {
+        let slot_for_idx: BTreeMap<usize, (&'static str, usize)> = index
+            .by_slot
+            .iter()
+            .map(|(&(kind, num), &idx)| (idx, (kind, num)))
+            .collect();
+        let mut outside_named: BTreeSet<usize> = BTreeSet::new();
+        for outside in [&work[..sd.header_start], &work[sd.body_end..]] {
+            for (_, _, inner) in find_mentions(outside) {
+                if parse_media_label(&name_key(inner)).is_none()
+                    && let Some(idx) = index.lookup(inner)
+                {
+                    outside_named.insert(idx);
+                }
+            }
+        }
+
         let mut cursor = sd.body_start;
         for raw_line in work[sd.body_start..sd.body_end].split('\n') {
             let line_start = cursor;
@@ -858,24 +1032,72 @@ fn apply_author_subject_def_edits(
             let line_end = line_start + line.len();
             cursor += raw_line.len() + 1;
             let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
-            let Some((first, _)) = leading_mention(trimmed) else { continue };
+            if trimmed.is_empty() {
+                continue;
+            }
             // Native subjects need not have the same names as the supplied files.
-            // One definition can consume multiple views and a picture can be shared.
-            for (_, _, inner) in find_mentions(line) {
-                if let Some(label) = parse_media_label(inner)
+            // One definition can consume multiple views and a picture can be shared,
+            // whether the line starts with `<Subject 1>`, a list number (`1.`), or prose
+            // (`The person in <Picture 1> and <Picture 2> is <Subject 1>.`).
+            let mentions = find_mentions(line);
+            let mut slot_bound_on_line: BTreeSet<usize> = BTreeSet::new();
+            for &(_, _, inner) in &mentions {
+                if let Some(label) = parse_media_label(&name_key(inner))
                     && let Some(&idx) = index.by_slot.get(&label)
                     && used_names.contains(&index.pool[idx].name)
                 {
                     own.entry((index.pool[idx].name.clone(), label.0)).or_insert(line_end);
+                    slot_bound_on_line.insert(idx);
                 }
             }
-            let Some(ref_idx) = index.lookup(first) else { continue };
-            let r = &index.pool[ref_idx];
-            if r.kind == PromptReferenceKind::AnchorVideo || !used_names.contains(&r.name) {
-                continue;
+            let mut named_image_mentions: Vec<(usize, usize, usize)> = Vec::new();
+            let mut distinct_named_images: BTreeSet<usize> = BTreeSet::new();
+            for &(m_start, m_end, inner) in &mentions {
+                if parse_media_label(&name_key(inner)).is_none()
+                    && let Some(idx) = index.lookup(inner)
+                {
+                    let r = &index.pool[idx];
+                    if r.kind != PromptReferenceKind::AnchorVideo
+                        && r.kind.ref_kind() == RefKind::Image
+                        && used_names.contains(&r.name)
+                        && !slot_bound_on_line.contains(&idx)
+                    {
+                        named_image_mentions.push((m_start, m_end, idx));
+                        distinct_named_images.insert(idx);
+                    }
+                }
             }
-            if r.kind.ref_kind() != RefKind::Image {
-                own.entry(index.part(first, ref_idx)).or_insert(line_end);
+            // When a single grouped `<Subject N>` definition binds 2+ named image views
+            // (e.g. `<Subject 1> is the person in <front> and <profile>.`) and none of those
+            // names are used outside `subject_definitions:`, inline-resolve each `<name>` to its
+            // `<Picture N>` slot so `segment_call` does not append duplicate definition/retention lines.
+            if distinct_named_images.len() >= 2
+                && distinct_named_images
+                    .iter()
+                    .all(|idx| !outside_named.contains(idx))
+            {
+                for (m_start, m_end, idx) in named_image_mentions {
+                    if let Some(&(slot_kind, slot_num)) = slot_for_idx.get(&idx) {
+                        edits.push((
+                            line_start + m_start,
+                            line_start + m_end,
+                            format_media_tag(slot_kind, slot_num),
+                        ));
+                        own.entry((index.pool[idx].name.clone(), slot_kind))
+                            .or_insert(line_end);
+                    }
+                }
+            }
+            if let Some((first, _)) = leading_mention(trimmed)
+                && let Some(ref_idx) = index.lookup(first)
+            {
+                let r = &index.pool[ref_idx];
+                if r.kind != PromptReferenceKind::AnchorVideo
+                    && used_names.contains(&r.name)
+                    && r.kind.ref_kind() != RefKind::Image
+                {
+                    own.entry(index.part(first, ref_idx)).or_insert(line_end);
+                }
             }
         }
     }
@@ -1377,5 +1599,211 @@ detailed_description:
             "expected unmatched voice_owner warning, got: {:?}",
             missing_call.warnings
         );
+    }
+
+    #[test]
+    fn grouped_multiview_subject_definitions_never_duplicate_picture_lines() {
+        let refs = vec![
+            PromptReference::new("front", PromptReferenceKind::Character),
+            PromptReference::new("profile", PromptReferenceKind::Character),
+        ];
+        let opts = SegmentCallOptions::default();
+
+        // 1. Standard `<Subject 1>` grouped definition with `<Picture 1>` and `<Picture 2>`.
+        let standard = "\
+subject_definitions:
+<Subject 1> is the person in <Picture 1> and <Picture 2>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain the same person as seen in both views.
+
+detailed_description:
+[Shot 1] The camera tracks <Subject 1>.
+
+overall_soundscape:
+Footsteps.
+
+non_diegetic_music:
+N/A";
+        let c1 = segment_call(standard, &refs, &opts);
+        assert!(c1.warnings.is_empty(), "warnings: {:?}", c1.warnings);
+        assert!(!c1.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c1.prompt);
+        assert!(!c1.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c1.prompt);
+        assert_eq!(c1.prompt.matches("<Picture 1>").count(), 1);
+        assert_eq!(c1.prompt.matches("<Picture 2>").count(), 1);
+
+        // 2. Prose-led and numbered-list grouped definitions (`The person in <Picture 1> and <Picture 2>...`, `1. <Subject 1>...`).
+        for prose_def in [
+            "The person in <Picture 1> and <Picture 2> is <Subject 1>.",
+            "1. <Subject 1> is the person in <Picture 1> and <Picture 2>.",
+            "<Subject 1>:\nThe person shown in <Picture 1> and <Picture 2>.",
+        ] {
+            let text = format!(
+                "subject_definitions:\n{prose_def}\n\nsummary:\n[reference generation] <Subject 1> enters.\n\nretention_analysis:\n<Subject 1>: fully_preserved - retain both views.\n\ndetailed_description:\n[Shot 1] <Subject 1> enters."
+            );
+            let c = segment_call(&text, &refs, &opts);
+            assert!(c.warnings.is_empty(), "warnings: {:?}", c.warnings);
+            assert!(!c.prompt.contains("<front>"), "duplicated <front> for {prose_def:?}:\n{}", c.prompt);
+            assert!(!c.prompt.contains("<profile>"), "duplicated <profile> for {prose_def:?}:\n{}", c.prompt);
+        }
+
+        // 3. Multi-view grouped definition referencing named views (`<front>` and `<profile>`)
+        //    inline-resolves to `<Picture 1>` and `<Picture 2>` (even after unused-ref renumbering).
+        let refs_with_unused = vec![
+            PromptReference::new("unused", PromptReferenceKind::Subject),
+            PromptReference::new("front", PromptReferenceKind::Character),
+            PromptReference::new("profile", PromptReferenceKind::Character),
+        ];
+        let named_grouped = "\
+subject_definitions:
+<Subject 1> is the person in <front> and <profile>.
+
+summary:
+[reference generation] <Subject 1> enters.
+
+retention_analysis:
+<Subject 1>: fully_preserved - retain the same person across both views.
+
+detailed_description:
+[Shot 1] <Subject 1> enters calmly.";
+        let c3 = segment_call(named_grouped, &refs_with_unused, &opts);
+        assert!(c3.warnings.is_empty(), "warnings: {:?}", c3.warnings);
+        assert!(
+            c3.prompt
+                .contains("<Subject 1> is the person in <Picture 1> and <Picture 2>."),
+            "expected inline-resolved slots, got:\n{}",
+            c3.prompt
+        );
+        assert!(!c3.prompt.contains("<front>"), "must not duplicate <front>:\n{}", c3.prompt);
+        assert!(!c3.prompt.contains("<profile>"), "must not duplicate <profile>:\n{}", c3.prompt);
+    }
+
+    #[test]
+    fn untyped_image_references_default_to_neutral_subject_not_character() {
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("", false),
+            PromptReferenceKind::Subject
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("character", false),
+            PromptReferenceKind::Character
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("environment", false),
+            PromptReferenceKind::Background
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("prop", false),
+            PromptReferenceKind::Prop
+        );
+        assert_eq!(
+            PromptReferenceKind::from_image_asset_type("", true),
+            PromptReferenceKind::WorldState
+        );
+
+        let refs = vec![
+            PromptReference::new("Coast", PromptReferenceKind::from_image_asset_type("", false)),
+            PromptReference::new(
+                "Eve",
+                PromptReferenceKind::from_image_asset_type("character", false),
+            ),
+            PromptReference::new(
+                "Studio",
+                PromptReferenceKind::from_image_asset_type("environment", false),
+            ),
+        ];
+        let call = segment_call(
+            "<Eve> stands by <Coast> and <Studio>.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(call.prompt.contains("<Coast> is the subject shown in <Picture 1>."));
+        assert!(!call.prompt.contains("<Coast> is the character"));
+        assert!(call.prompt.contains("<Eve> is the character shown in <Picture 2>."));
+        assert!(call.prompt.contains("<Studio> is the background shown in <Picture 3>."));
+    }
+
+    #[test]
+    fn enforce_silent_audio_sections_strips_stray_dialogue_and_speaker_tags() {
+        let base_with_dialogue = "\
+integrated_multimodal_description: [Shot 1] The woman (S1) smiles and says: <d>[English] Hello everyone!</d> She looks away.
+
+overall_soundscape: Friendly speech.
+
+non_diegetic_music: Piano.";
+        let clean_base = enforce_silent_audio_sections(true, base_with_dialogue);
+        assert!(!clean_base.contains("<d>"), "stray <d> survived:\n{clean_base}");
+        assert!(!clean_base.contains("</d>"), "stray </d> survived:\n{clean_base}");
+        assert!(!clean_base.contains("Hello everyone"), "spoken text survived:\n{clean_base}");
+        assert!(!clean_base.contains("(S1)"), "stray (S1) survived:\n{clean_base}");
+        assert!(clean_base.contains("The woman smiles and says: She looks away."));
+        assert!(clean_base.contains("overall_soundscape: N/A"));
+        assert!(clean_base.contains("non_diegetic_music: N/A"));
+
+        let ref2va_with_dialogue = "\
+body_swap:
+
+subject_definitions:
+<Subject 1> (S1) is the person in <Picture 1>.
+
+summary:
+[video editing + reference generation] Swap the performer.
+
+retention_analysis:
+<Subject 1>: fully_preserved - keep her look.
+
+detailed_description:
+[Shot 1] <Subject 1> (S1), in a dark coat, turns and says <d>[English] Watch closely.</d> Nearby, <Subject 2> (S1, S2) nods.
+
+overall_soundscape:
+Room speech.
+
+non_diegetic_music:
+Synth beat.";
+        let clean_ref = enforce_silent_audio_sections(false, ref2va_with_dialogue);
+        assert!(!clean_ref.contains("<d>"), "stray <d> survived:\n{clean_ref}");
+        assert!(!clean_ref.contains("</d>"), "stray </d> survived:\n{clean_ref}");
+        assert!(!clean_ref.contains("Watch closely"), "spoken text survived:\n{clean_ref}");
+        assert!(!clean_ref.contains("(S1)"), "stray (S1) survived:\n{clean_ref}");
+        assert!(!clean_ref.contains("(S1, S2)"), "stray (S1, S2) survived:\n{clean_ref}");
+        assert!(clean_ref.contains("<Subject 1> is the person in <Picture 1>."));
+        assert!(clean_ref.contains("<Subject 1>, in a dark coat, turns and says Nearby, <Subject 2> nods."));
+        assert!(clean_ref.contains("overall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A"));
+
+        // Unclosed `<d>` scrubs only to end of line without eating following lines/sections.
+        let unclosed = "integrated_multimodal_description: [Shot 1] She whispers <d>[English] cut off\nNext visual beat.";
+        let clean_unclosed = enforce_silent_audio_sections(true, unclosed);
+        assert!(!clean_unclosed.contains("<d>"));
+        assert!(!clean_unclosed.contains("cut off"));
+        assert!(clean_unclosed.contains("Next visual beat."));
+    }
+
+    #[test]
+    fn prompt_guide_enforces_square_bracket_language_tags_anti_cut_and_anti_talking() {
+        let guide = include_str!("../PROMPT_GUIDE.md");
+        // Fix 1: upstream square-bracket language tags inside `<d>`, never angle-bracket `<japanese>`.
+        assert!(guide.contains("<d>[English]"));
+        assert!(guide.contains("<d>[Japanese]"));
+        assert!(!guide.contains("<d><japanese>"));
+        assert!(!guide.contains("<d><english>"));
+        assert!(guide.contains("character references"));
+        assert!(guide.contains("reference pictures"));
+
+        // Fix 2 & 4: duration/audio fields, single-take anti-cut lock, silent/dialogue guards,
+        // white-backdrop discard, and video-edit color-grade anchoring.
+        assert!(guide.contains("duration_s"));
+        assert!(guide.contains("generate_audio"));
+        assert!(guide.contains("hear_source_audio"));
+        assert!(guide.contains("One continuous unbroken single take with zero camera cuts or scene transitions."));
+        assert!(guide.contains("remains silent with lips closed"));
+        assert!(guide.contains("No dialogue, speech, or human vocalizations; only"));
+        assert!(guide.contains("8–14 words"));
+        assert!(guide.contains("20–30 words"));
+        assert!(guide.contains("34–48 words"));
+        assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
+        assert!(guide.contains("Preserve the original video's exact lighting exposure"));
     }
 }

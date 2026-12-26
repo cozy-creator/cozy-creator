@@ -655,6 +655,18 @@ pub(crate) fn build_enhancer_input(
     {
         input.insert("edit_mode".into(), Value::String(edit_mode.to_owned()));
     }
+    if let Some(duration_s) = canonical
+        .duration_s
+        .filter(|d| d.is_finite() && *d > 0.0)
+    {
+        input.insert("duration_s".into(), json!(duration_s));
+    }
+    if let Some(generate_audio) = canonical.generate_audio {
+        input.insert("generate_audio".into(), Value::Bool(generate_audio));
+    }
+    if let Some(hear_source_audio) = canonical.hear_source_audio {
+        input.insert("hear_source_audio".into(), Value::Bool(hear_source_audio));
+    }
     if let Some(ckpt) = checkpoint_override.filter(|s| !s.trim().is_empty()) {
         input.insert("checkpoint".into(), Value::String(ckpt));
     }
@@ -738,6 +750,52 @@ fn is_blank_single_image_outpaint(
         && media.len() == 1
         && media[0].kind.eq_ignore_ascii_case("image")
         && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
+}
+
+fn resolve_canonical_duration_s(
+    callable: &Callable,
+    primary: &Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+) -> Option<f64> {
+    let extract = |map: &Map<String, Value>| {
+        map.get("duration_s")
+            .or_else(|| map.get("duration"))
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && *d > 0.0)
+    };
+    extract(primary)
+        .or_else(|| fallback.and_then(extract))
+        .or_else(|| {
+            callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == "duration_s" || f.name == "duration")
+                .and_then(|f| f.default.as_ref())
+                .and_then(Value::as_f64)
+                .filter(|d| d.is_finite() && *d > 0.0)
+        })
+}
+
+fn resolve_canonical_bool(
+    callable: &Callable,
+    name: &str,
+    primary: &Map<String, Value>,
+    fallback: Option<&Map<String, Value>>,
+) -> Option<bool> {
+    primary
+        .get(name)
+        .and_then(Value::as_bool)
+        .or_else(|| fallback.and_then(|m| m.get(name)).and_then(Value::as_bool))
+        .or_else(|| {
+            callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.default.as_ref())
+                .and_then(Value::as_bool)
+        })
 }
 
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
@@ -932,12 +990,26 @@ pub(crate) fn compile_project_prompt(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let duration_s =
+        resolve_canonical_duration_s(call.callable, &bound.payload, Some(call.fields));
+    let generate_audio =
+        resolve_canonical_bool(call.callable, "generate_audio", &bound.payload, Some(call.fields));
+    let hear_source_audio = resolve_canonical_bool(
+        call.callable,
+        "hear_source_audio",
+        &bound.payload,
+        Some(call.fields),
+    );
+
     Ok(Some(CanonicalPrompt {
         prompt: prompt_text,
         media,
         edit_mode,
         negative_prompt,
         aspect_ratio,
+        duration_s,
+        generate_audio,
+        hear_source_audio,
     }))
 }
 
@@ -1148,12 +1220,19 @@ pub(crate) fn compile_bound_prompt(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
+    let duration_s = resolve_canonical_duration_s(callable, payload, None);
+    let generate_audio = resolve_canonical_bool(callable, "generate_audio", payload, None);
+    let hear_source_audio = resolve_canonical_bool(callable, "hear_source_audio", payload, None);
+
     Some(CanonicalPrompt {
         prompt: prompt_text,
         media,
         edit_mode,
         negative_prompt,
         aspect_ratio,
+        duration_s,
+        generate_audio,
+        hear_source_audio,
     })
 }
 
@@ -1277,6 +1356,9 @@ mod tests {
             negative_prompt: None,
             edit_mode: None,
             aspect_ratio: Some("16:9".into()),
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         }
     }
 
@@ -1885,6 +1967,9 @@ mod tests {
             edit_mode: None,
             negative_prompt: None,
             aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
         };
 
         // 1. Unset aspect_ratio sends `inferable_params: [aspect_ratio]`; locked aspect_ratio omits it
@@ -1976,5 +2061,87 @@ mod tests {
         payload.clear();
         assert_eq!(apply_inferred_params_to_payload(&mut payload, &inferred, allowed, &BTreeSet::new()), inferred);
         assert_eq!(payload["aspect_ratio"], json!("16:9"));
+    }
+
+    #[test]
+    fn video_duration_and_audio_flags_plumb_into_canonical_prompt_wire_input_and_cache_key() {
+        let h3 = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_iface = h3.interface();
+        let gen_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .unwrap();
+        let edit_call = h3_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+
+        // 1. Default `minimax-h3/generate` resolves schema defaults (5.0s, generate_audio=true, hear_source_audio=false).
+        let gen_default_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." }
+        }))
+        .unwrap();
+        let gen_default = compile_bound_prompt(gen_call, &gen_default_payload).unwrap();
+        assert_eq!(gen_default.duration_s, Some(5.0));
+        assert_eq!(gen_default.generate_audio, Some(true));
+        assert_eq!(gen_default.hear_source_audio, Some(false));
+
+        // 2. Explicit overrides (15s, muted) plumb through `build_enhancer_input` and produce a distinct cache key.
+        let gen_15_muted_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": { "text": "A sailboat crossing calm turquoise water." },
+            "duration_s": 15.0,
+            "generate_audio": false,
+            "hear_source_audio": false
+        }))
+        .unwrap();
+        let gen_15_muted = compile_bound_prompt(gen_call, &gen_15_muted_payload).unwrap();
+        assert_eq!(gen_15_muted.duration_s, Some(15.0));
+        assert_eq!(gen_15_muted.generate_audio, Some(false));
+        assert_eq!(gen_15_muted.hear_source_audio, Some(false));
+
+        let wire = build_enhancer_input(
+            &gen_15_muted,
+            "qwen4",
+            "minimax-h3/generate",
+            None,
+            None,
+            Vec::new(),
+            &[],
+        );
+        assert_eq!(wire.get("duration_s"), Some(&json!(15.0)));
+        assert_eq!(wire.get("generate_audio"), Some(&json!(false)));
+        assert_eq!(wire.get("hear_source_audio"), Some(&json!(false)));
+        assert_ne!(
+            gen_default.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g"),
+            gen_15_muted.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g")
+        );
+
+        // 3. `minimax-h3/edit` defaults to hear_source_audio=true, generate_audio=false, duration_s=None unless specified.
+        let edit_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:cccc",
+            "prompt": { "text": "Replace the jacket with a dark wool coat." }
+        }))
+        .unwrap();
+        let edit_canonical = compile_bound_prompt(edit_call, &edit_payload).unwrap();
+        assert_eq!(edit_canonical.duration_s, None);
+        assert_eq!(edit_canonical.generate_audio, Some(false));
+        assert_eq!(edit_canonical.hear_source_audio, Some(true));
+
+        // 4. Image models leave all three video/audio fields omitted (`None`).
+        let klein = ::api::builtins::find("flux.3-klein").expect("flux.3-klein");
+        let klein_iface = klein.interface();
+        let klein_call = klein_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "image")
+            .unwrap();
+        let img_payload: Map<String, Value> =
+            serde_json::from_value(json!({ "prompt": "A red fox in snow." })).unwrap();
+        let img_canonical = compile_bound_prompt(klein_call, &img_payload).unwrap();
+        assert_eq!(img_canonical.duration_s, None);
+        assert_eq!(img_canonical.generate_audio, None);
+        assert_eq!(img_canonical.hear_source_audio, None);
     }
 }

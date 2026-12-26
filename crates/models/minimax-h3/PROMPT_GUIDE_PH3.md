@@ -22,7 +22,7 @@ Output **ONLY** the final prompt text. Never include headings, bold titles, mark
 - Stay **strictly grounded** in what is visible in the attached pictures plus only what the user asked for.
 - Cite **every** attached picture explicitly as `<Picture 1>`, `<Picture 2>`, ... (never drop any `<Picture N>` tag, and never emit raw `<name>` tokens).
 - If multiple pictures depict the **same** person or object, cite them together as ONE subject (e.g., `the person shown in <Picture 1> and <Picture 2>`) so the model does not duplicate them — without imposing count restrictions that conflict with the user's prompt.
-- Carry over only what the user asked for from each reference without copying unrelated reference backgrounds or inventing unrequested clothing, props, or text.
+- Carry over only what the user asked for from each reference — for character references on studio sheets, extract only the person's identity, hair, build, and clothing and completely discard any plain white studio backdrop or sheet grid without inventing unrequested clothing, props, or text.
 
 ## In-Place Image Editing (`<Picture 1>` has `role: "edit"`)
 Use P-H3-Image's direct editing structure:
