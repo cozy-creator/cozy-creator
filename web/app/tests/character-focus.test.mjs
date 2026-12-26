@@ -283,10 +283,10 @@ function makeMockStore(initialNodes) {
   const store = {
     active: true,
     ports: {
-      placeFiles(files, onPlaced) {
+      placeFiles(files, { saved }) {
         for (const f of files) {
           const placedName = f.name.replace(/\.[^.]+$/, "")
-          onPlaced(placedName)
+          saved(placedName)
         }
       },
     },

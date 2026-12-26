@@ -43,6 +43,7 @@ export function withAssets(
   heads?: Record<string, string[]>,
   cursor?: import("./calcifer").ProjectEventCursor | null,
   beganOf?: Record<string, number>,
+  coveredOf?: Project["coveredOf"],
 ): Project {
   const fresh = new Map(rows.map((row) => [row.name, row]))
   const left = new Set(gone)
@@ -64,6 +65,7 @@ export function withAssets(
     headsOf: { ...state.headsOf, ...heads },
     wholeBegan: state.wholeBegan,
     beganOf: { ...state.beganOf, ...beganOf },
+    coveredOf: { ...state.coveredOf, ...coveredOf },
   }
 }
 

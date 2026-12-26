@@ -17,7 +17,7 @@ import { type Ask, asked, giveUp } from "../app/making"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
 import { AssetMenu } from "./AssetMenu"
-import { CARD_WIDTH, CanvasStore, placingOf, type ElementNode } from "./CanvasStore"
+import { CARD_WIDTH, CanvasStore, type ElementNode } from "./CanvasStore"
 import { CanvasStoreProvider, useCanvasStore, useElement } from "./context"
 import { TEXT_TOOL } from "./controls"
 import { focusedAssetPath } from "./focusedRename"
@@ -380,15 +380,17 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
         leaveHere: camera.leaveHere,
         hereRenamed: camera.hereRenamed,
         duplicate: (names) => selectOnly(placer.duplicate(names)),
-        placeFiles: (files, then, near) => {
+        placeFiles: (files, dropper, near) => {
           const by = near ? store.position(near) : null
-          placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), then)
+          placer.add(files, by ? { x: by.x + (by.w ?? CARD_WIDTH) + CARD_WIDTH, y: by.y } : visibleCentre(), dropper)
         },
       }),
     [store, camera.enterFocus, camera.openHere, camera.leaveHere, camera.hereRenamed, selectOnly, placer, visibleCentre],
   )
 
   const drops = useProjectDropHandler({ active, store, flow, placer, stage, visibleCentre, selectOnly })
+  const { onDragEnter, onDragOver, onDragLeave, onDrop } = drops
+  const dropping = { onDragEnter, onDragOver, onDragLeave, onDrop }
   useCanvasShortcuts({
     active, comparing, store, client, flow, placer, pointer, visibleCentre, chosen, selectOnly,
     isHoming: camera.isHoming,
@@ -411,7 +413,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
   const focusNode = useCallback(
     (name: string, options?: { immediate?: boolean }) => {
       const view = store.get(name)
-      if (!store.projectId || !view?.asset || placingOf(view) || view.ui.draftName !== undefined) return
+      if (!store.projectId || !view?.asset || view.ui.draftName !== undefined) return
       if (store.focusedName.get() === name) return
       flow.replaceNodes(flow.getNodes().map((held) => (held.selected ? { ...held, selected: false } : held)))
       camera.writeHere(name, options)
@@ -478,10 +480,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
         onPointerLeave={() => {
           pointer.current = null
         }}
-        onDragEnter={drops.onDragEnter}
-        onDragOver={drops.onDragOver}
-        onDragLeave={drops.onDragLeave}
-        onDrop={drops.onDrop}
+        {...dropping}
       >
         <Sheet />
         <Dots />
@@ -514,7 +513,7 @@ const Canvas = memo(function Canvas({ projectId, active, history, onAdopt }: Can
       </div>
       {active && focusedName && (
         <Suspense fallback={null}>
-          <FocusedViewport name={focusedName} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
+          <FocusedViewport name={focusedName} dropping={dropping} veil={drops.veil} onClose={camera.leaveHere} onCopyVersion={(file, x, y) => {
             camera.leaveHere()
             cancelAnimationFrame(copyVersionRaf.current)
             copyVersionRaf.current = requestAnimationFrame(() => {

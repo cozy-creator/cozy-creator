@@ -144,16 +144,22 @@ export function useProjectDropHandler({
   const onDrop = useCallback(
     (event: DragEvent) => {
       if (!hasFiles(event)) return
-      event.preventDefault()
       setVeil(false)
+      // Taken already, by the timeline they were let go on.
+      if (event.defaultPrevented) return
+      event.preventDefault()
       const point = flow.screenToWorld({ x: event.clientX, y: event.clientY })
-      const under = boxAt(store, event.clientX, event.clientY)
+      const open = store.focusedName.get()
+      const under = open ?? boxAt(store, event.clientX, event.clientY)
       const files = [...event.dataTransfer.files]
       if (!files.length) return
       const target = under ? store.get(under) : undefined
       if (target?.asset?.fields?.character) importRaws(store, target, files)
       else if (under && store.joins(under)) placer.join(files, under)
-      else if (under && store.get(under)?.asset?.tool) placer.add(files, point, (other) => store.takeInto(under, [other]))
+      else if (open) {
+        const placed = (names: string[]) => (target?.asset?.tool ? store.takeInto(open, names) : say(`Put ${names.join(", ")} beside ${open}`))
+        store.ports.placeFiles(files, { placed }, open)
+      } else if (under && store.get(under)?.asset?.tool) placer.add(files, point, { placed: (names) => store.takeInto(under, names) })
       else placer.add(files, point)
     },
     [placer, flow, store],

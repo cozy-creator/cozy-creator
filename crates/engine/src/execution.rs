@@ -235,6 +235,7 @@ pub(crate) struct Engine {
     away: Mutex<HashMap<String, bool>>,
     /// Hears of a project whose folder is gone, and of its runs that hadn't ended, once their records are erased.
     erased: OnceLock<Erased>,
+    pub(crate) lists: crate::ahead::Lists,
     /// Projects currently draining async ops for retirement (`close_private_storage` / `erase_project`),
     /// preventing concurrent async journal ops from slipping past `flush_journal()` (`cl-1495`).
     retiring_projects: Mutex<HashSet<String>>,
@@ -520,6 +521,7 @@ impl Engine {
             gone: Mutex::default(),
             away: Mutex::default(),
             erased: OnceLock::new(),
+            lists: crate::ahead::Lists::default(),
             retiring_projects: Mutex::default(),
             custody: Default::default(),
             active: Mutex::new(HashMap::new()),

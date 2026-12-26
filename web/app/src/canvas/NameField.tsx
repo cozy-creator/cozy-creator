@@ -1,10 +1,12 @@
 import { type ChangeEvent, type KeyboardEvent, useEffect, useLayoutEffect, useRef } from "react"
-import { useCanvasStore } from "./context"
+import { useCanvasStore, useElement } from "./context"
 import { typingName } from "./names"
 
 /** The name as it will be, as it's typed. Enter or clicking away accepts; Esc cancels an import, or a rename. */
-export function NameField({ name, draft, onCancel }: { name: string; draft: string; onCancel: () => void }) {
+export function NameField({ name, draft: drawn, onCancel }: { name: string; draft: string; onCancel: () => void }) {
   const store = useCanvasStore()
+  // The canvas draws the field a frame late: a letter typed within that frame would be lost.
+  const draft = useElement(name)?.ui.draftName ?? drawn
   const input = useRef<HTMLInputElement>(null)
   const caret = useRef<number | null>(null)
   const cancelled = useRef(false)

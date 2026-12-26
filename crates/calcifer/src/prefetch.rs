@@ -123,12 +123,33 @@ pub(crate) struct Placed {
     pub others: HashMap<String, (Option<i64>, Option<i64>)>,
 }
 
+/// A list as a machine was last sent it.
+#[derive(Clone, Default, PartialEq)]
+struct List {
+    items: Vec<v1::Predicted>,
+    /// The machine may not hold it: the list as it is then goes at the next change or at its next Status, an empty one too.
+    owed: bool,
+}
+
+impl From<Vec<v1::Predicted>> for List {
+    fn from(items: Vec<v1::Predicted>) -> Self {
+        Self { items, owed: false }
+    }
+}
+
+/// What a machine was last sent. One that isn't in `Lists::sent` was sent nothing, was emptied, or has ended.
 #[derive(Clone, Default, PartialEq)]
 struct Sent {
     /// The machine's run it went to (`started`).
     boot: String,
-    upcoming: Vec<v1::Predicted>,
-    prepare: Vec<v1::Predicted>,
+    upcoming: List,
+    prepare: List,
+}
+
+impl Sent {
+    fn owed(&self) -> bool {
+        self.upcoming.owed || self.prepare.owed
+    }
 }
 
 /// A machine's run: its boot, and its service's start in it. A service that started again (an update, a restart) holds no list.
@@ -145,6 +166,8 @@ pub(crate) struct Lists {
     guessed: Mutex<HashMap<String, Vec<Guess>>>,
     /// By machine: what it was last sent, on which boot of it.
     sent: Mutex<HashMap<String, Sent>>,
+    /// By machine: held while its lists go, so none overtakes another.
+    going: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// By machine and what an item makes ready (`identity`): the key it has while it stays on that machine's prepare list. Listed
     /// there again later, it takes another, and its machine starts it anew.
     keys: Mutex<HashMap<(String, String), String>>,
@@ -185,11 +208,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// A prepare item's identity: the request it predicts, the same however many boxes or jobs ask it, its access and priority aside. A draft edited is
-/// another item (cl-1123), so its machine ends what only the old one wanted.
+/// another item (cl-1123), so its machine ends what only the old one wanted. The same within one start of Calcifer.
 fn identity(item: &v1::Predicted) -> String {
+    static STARTED: LazyLock<[u8; 32]> = LazyLock::new(|| {
+        let mut bytes = [0; 32];
+        getrandom::fill(&mut bytes).expect("the OS provides randomness");
+        bytes
+    });
     let spec = v1::RunSpec { hub: None, tensorfs: None, providers: None, priority: v1::Priority::default(), ..item.spec.clone() };
     let shape = serde_json::to_value(&spec).unwrap_or_default();
-    let digest = Sha256::digest(shape.to_string().as_bytes());
+    let digest = Sha256::new_with_prefix(*STARTED).chain_update(shape.to_string().as_bytes()).finalize();
     digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -269,7 +297,40 @@ impl Lists {
         lock(&self.pinned).retain(|(m, _), _| m != machine);
         lock(&self.keys).retain(|(m, _), _| m != machine);
         lock(&self.tries).retain(|(m, _), _| m != machine);
-        lock(&self.sent).remove(machine);
+        if let Some(sent) = lock(&self.sent).get_mut(machine) {
+            let emptied = List { items: vec![], owed: true };
+            (sent.upcoming, sent.prepare) = (emptied.clone(), emptied);
+        }
+    }
+
+    /// `clear_machine`, and both lists emptied there too. If that fails, they stay owed.
+    pub(crate) async fn empty_machine(&self, machine: &str, link: &crate::link::Link) {
+        self.clear_machine(machine);
+        let turn = self.turn(machine);
+        let _turn = turn.lock().await;
+        let (upcoming, prepare) = (link.upcoming(&v1::Upcoming::default()).await, link.prepare(&v1::Prepare::default()).await);
+        if upcoming.is_ok() && prepare.is_ok() {
+            lock(&self.sent).remove(machine);
+        }
+    }
+
+    /// How many items `machine`'s prepare list has here, and whether it's owed. None: it was sent none, or has ended.
+    #[cfg(test)]
+    pub(crate) fn sent_to(&self, machine: &str) -> Option<(usize, bool)> {
+        lock(&self.sent).get(machine).map(|sent| (sent.prepare.items.len(), sent.prepare.owed))
+    }
+
+    /// Held while lists go to `machine`.
+    fn turn(&self, machine: &str) -> Arc<tokio::sync::Mutex<()>> {
+        lock(&self.going).entry(machine.to_owned()).or_default().clone()
+    }
+
+    /// `machine` may not hold the lists it was sent. One that was sent none is owed none.
+    fn owe(&self, machine: &str, upcoming: bool, prepare: bool) {
+        if let Some(sent) = lock(&self.sent).get_mut(machine) {
+            sent.upcoming.owed |= upcoming;
+            sent.prepare.owed |= prepare;
+        }
     }
 
     /// Whether speculative prewarm/prefetch is currently paused on `machine`.
@@ -287,7 +348,7 @@ impl Lists {
     /// latest status frame (`cozy machine evict <NAME> --resume`, `ev-025`).
     pub(crate) fn resume_prewarm(&self, machines: &Arc<Machines>, machine: &str) {
         lock(&self.prewarm_paused).remove(machine);
-        lock(&self.sent).remove(machine);
+        self.owe(machine, true, true);
         self.seen(machines, machine);
     }
 
@@ -330,9 +391,9 @@ impl Lists {
             let sent = lock(&self.sent);
             let predicted = sent.get(machine).and_then(|s| {
                 if let Some(key) = id.strip_prefix(PREPARE) {
-                    s.prepare.iter().find(|item| item.key == key)
+                    s.prepare.items.iter().find(|item| item.key == key)
                 } else if let Some(key) = id.strip_prefix(UPCOMING) {
-                    s.upcoming.iter().find(|item| item.key == key)
+                    s.upcoming.items.iter().find(|item| item.key == key)
                 } else {
                     None
                 }
@@ -406,7 +467,7 @@ impl Lists {
         if planned.is_some() {
             return planned;
         }
-        let sent = identity(&v1::Predicted { key: String::new(), spec: v1::RunSpec { predicted: None, ..spec.clone() }, interface: None });
+        let sent = identity(&v1::Predicted { spec: v1::RunSpec { predicted: None, ..spec.clone() }, ..Default::default() });
         let held = lock(&self.pinned).iter().find(|((on, _), pinned)| on == machine && pinned.asset == asset && identity(&pinned.item) == sent).map(|((_, key), _)| key.clone());
         if let Some(key) = held {
             say(project, || format!("{asset}'s render names {key} on {machine}, the request it made ready"));
@@ -464,8 +525,26 @@ impl Lists {
         rows
     }
 
+    /// `machine`'s Status isn't followed any more: it may have dropped what it keeps only while it is (`v1::Predicted::connected`), so
+    /// that goes again, guesses under new keys, once it's followed again (`seen`).
+    pub(crate) fn unfollowed(&self, machine: &str) {
+        let mut sent = lock(&self.sent);
+        let Some(lists) = sent.get_mut(machine) else { return };
+        lists.upcoming.owed |= lists.upcoming.items.iter().any(|item| item.connected);
+        let dropped: HashSet<String> = lists.prepare.items.iter().filter(|item| item.connected).map(|item| item.key.clone()).collect();
+        if dropped.is_empty() {
+            return;
+        }
+        lists.prepare.owed = true;
+        drop(sent);
+        lock(&self.keys).retain(|(on, _), key| on != machine || !dropped.contains(key));
+        for (folder, project) in self.guessing(machine) {
+            project.jobs.guesses_kept(&self.rows(&folder).into_iter().map(|(id, ..)| id).collect());
+        }
+    }
+
     /// `machine` said its Status: what its lists concern it with goes now unless this boot of it was sent it (it came up since the
-    /// lists were set, or started again and holds none).
+    /// lists were set, or started again and holds none), and what it's owed.
     pub(crate) fn seen(&self, machines: &Arc<Machines>, machine: &str) {
         if self.rekeyed.swap(false, Ordering::AcqRel) {
             self.send(machines);
@@ -483,21 +562,19 @@ impl Lists {
                 rentals.remove(machine)
             }
         };
-        if paused {
-            return;
-        }
         let concerned = qwen4_eligible || {
             let planned = lock(&self.planned);
             planned.contains_key(machine)
                 || planned.values().flat_map(|lists| lists.values().flatten()).any(|listed| listed.fits.iter().any(|fits| fits == machine))
                 || lock(&self.guessed).values().flatten().any(|guess| guess.machine == machine)
         };
-        let sent = lock(&self.sent).get(machine).map(|sent| sent.boot.clone());
-        if !qwen4_changed && (sent == Some(started(&frame)) || (sent.is_none() && !concerned)) {
-            return;
+        let (owed, holds) = match lock(&self.sent).get(machine) {
+            Some(sent) => (sent.owed(), sent.boot == started(&frame)),
+            None => (false, !concerned),
+        };
+        if owed || (!paused && (qwen4_changed || !holds)) {
+            self.send(machines);
         }
-        lock(&self.sent).remove(machine);
-        self.send(machines);
     }
 
     /// Each machine's lists as they stand, each sent where it differs from what that machine was last sent.
@@ -562,7 +639,9 @@ impl Lists {
             withheld(&folder, &asset, &machine, &why);
         }
         for name in names {
-            if self.is_prewarm_paused(&name) {
+            // A paused one gets only what it's owed, empty.
+            let paused = self.is_prewarm_paused(&name);
+            if paused && !lock(&self.sent).get(&name).is_some_and(Sent::owed) {
                 continue;
             }
             let Some(frame) = frames.get(&name) else { continue };
@@ -594,28 +673,39 @@ impl Lists {
                     prepare.push((made, hub, item));
                 }
             }
+            if paused {
+                upcoming.clear();
+                prepare.clear();
+            }
             let listed: HashSet<&str> = prepare.iter().map(|(made, ..)| made.as_str()).collect();
             lock(&self.keys).retain(|(machine, made), _| *machine != name || listed.contains(made.as_str()));
             lock(&self.tries).retain(|(machine, made), _| *machine != name || listed.contains(made.as_str()));
             let prepare: Vec<(String, v1::Predicted)> = prepare.into_iter().map(|(_, hub, item)| (hub, v1::Predicted { key: self.key(&name, &item), ..item })).collect();
-            let now = Sent {
+            let mut now = Sent {
                 boot: started(frame),
-                upcoming: upcoming.iter().map(|listed| listed.item.clone()).collect(),
-                prepare: prepare.iter().map(|(_, item)| item.clone()).collect(),
+                upcoming: upcoming.iter().map(|listed| listed.item.clone()).collect::<Vec<_>>().into(),
+                prepare: prepare.iter().map(|(_, item)| item.clone()).collect::<Vec<_>>().into(),
             };
             let was = lock(&self.sent).get(&name).cloned();
             if was.as_ref() == Some(&now) {
                 continue;
             }
-            // A machine that isn't up is sent nothing, started or kept for nothing: its lists go once it says its Status (`seen`).
-            if machines.live_frame(&name).is_none() {
+            if machines.ended_here(&name) {
                 lock(&self.sent).remove(&name);
+                lock(&self.going).remove(&name);
                 continue;
             }
             // Only a list that changed goes, each a round trip on an edit's way to its machine (cl-1123); both to one started since.
             let started_since = |was: &Sent| was.boot != now.boot;
             let upcoming_goes = was.as_ref().is_none_or(|was| started_since(was) || was.upcoming != now.upcoming);
             let prepare_goes = was.as_ref().is_none_or(|was| started_since(was) || was.prepare != now.prepare);
+            // A machine that isn't up is sent nothing, started or kept for nothing: once it says its Status, it gets its lists as they are
+            // then (`seen`).
+            if machines.live_frame(&name).is_none() {
+                (now.upcoming.owed, now.prepare.owed) = (upcoming_goes, prepare_goes);
+                if let Some(sent) = lock(&self.sent).get_mut(&name) { *sent = now; }
+                continue;
+            }
             lock(&self.sent).insert(name.clone(), now);
             let said = |goes: bool| if goes { "" } else { " (unchanged)" };
             tracing::info!(target: TARGET, "lists to {name}: {} upcoming{}, {} to prepare{}", upcoming.len(), said(upcoming_goes), prepare.len(), said(prepare_goes));
@@ -626,8 +716,7 @@ impl Lists {
             machines.clone().spawn(async move {
                 if let Err(why) = put(&machines, &name, hubs, upcoming, prepare).await {
                     warn!(machine = name, "its upcoming jobs: {why}");
-                    // Sent again at the next change.
-                    lock(&machines.lists.sent).remove(&name);
+                    machines.lists.owe(&name, upcoming_goes, prepare_goes);
                 }
             });
         }
@@ -688,12 +777,7 @@ impl Lists {
                 }
             }
         }
-        let guessing: Vec<(String, Arc<Project>)> = {
-            let guessed = lock(&self.guessed);
-            let on = |guesses: &&Vec<Guess>| guesses.iter().any(|guess| guess.machine == machine);
-            guessed.iter().filter(|(_, guesses)| on(guesses)).filter_map(|(folder, guesses)| Some((folder.clone(), guesses.first()?.project.upgrade()?))).collect()
-        };
-        for (folder, project) in guessing {
+        for (folder, project) in self.guessing(machine) {
             let mut lost = false;
             for (id, _, function, names) in self.rows(&folder).into_iter().filter(|(_, on, ..)| on == machine) {
                 let mut row = row_of(&id, &function, names);
@@ -759,6 +843,13 @@ impl Lists {
             },
         };
         tried.said.clone()
+    }
+
+    /// The open projects guessed on `machine`, by their folders.
+    fn guessing(&self, machine: &str) -> Vec<(String, Arc<Project>)> {
+        let guessed = lock(&self.guessed);
+        let on = |guesses: &&Vec<Guess>| guesses.iter().any(|guess| guess.machine == machine);
+        guessed.iter().filter(|(_, guesses)| on(guesses)).filter_map(|(folder, guesses)| Some((folder.clone(), guesses.first()?.project.upgrade()?))).collect()
     }
 
     /// The prepare item `machine`'s list names `id` takes a new key at its next listing. Whether it had that one.
@@ -1009,7 +1100,7 @@ pub(crate) fn default_qwen4_prepare_item() -> Option<v1::Predicted> {
             }],
             ..Default::default()
         },
-        interface: None,
+        ..Default::default()
     })
 }
 
@@ -1280,7 +1371,7 @@ fn withheld(folder: &str, asset: &str, machine: &str, why: &str) {
 
 /// Sends `machine` its lists, each item under the access its Hub gives that machine.
 /// None: that list is as it was last sent.
-async fn put(
+pub(crate) async fn put(
     machines: &Arc<Machines>,
     machine: &str,
     hubs: Vec<String>,
@@ -1306,11 +1397,17 @@ async fn put(
         v1::Predicted { spec: v1::RunSpec { hub, ..item.spec }, ..item }
     };
     let accessed = began.elapsed().as_millis();
+    // One that changed while it waited stays here: the later one goes by itself.
+    let turn = machines.lists.turn(machine);
+    let _turn = turn.lock().await;
+    let stands = |list: &[(String, v1::Predicted)], of: fn(&Sent) -> &List| {
+        lock(&machines.lists.sent).get(machine).is_some_and(|sent| of(sent).items.iter().eq(list.iter().map(|(_, item)| item)))
+    };
     // Each is taken at once and admitted behind the answer: one refused says so in its readiness (cl-1123).
-    if let Some(upcoming) = upcoming {
+    if let Some(upcoming) = upcoming.filter(|list| stands(list, |sent| &sent.upcoming)) {
         link.upcoming(&v1::Upcoming { jobs: upcoming.into_iter().map(with).collect() }).await.map_err(|e| e.to_string())?;
     }
-    if let Some(prepare) = prepare {
+    if let Some(prepare) = prepare.filter(|list| stands(list, |sent| &sent.prepare)) {
         link.prepare(&v1::Prepare { items: prepare.into_iter().map(with).collect() }).await.map_err(|e| e.to_string())?;
     }
     tracing::info!(target: TARGET, "lists put on {machine} in {} ms ({accessed} ms for their access)", began.elapsed().as_millis());
@@ -1360,7 +1457,7 @@ mod demand_tests {
                 entrypoint: entrypoint.into(),
                 ..Default::default()
             },
-            interface: None,
+            ..Default::default()
         }
     }
 
@@ -1590,8 +1687,8 @@ mod demand_tests {
             "tonton".to_owned(),
             Sent {
                 boot: "boot@1".to_owned(),
-                upcoming: vec![],
-                prepare: vec![],
+                upcoming: List::default(),
+                prepare: vec![release_item("author/package", "draw")].into(),
             },
         );
         assert!(!lists.is_prewarm_paused("tonton"));
@@ -1599,10 +1696,34 @@ mod demand_tests {
         lists.clear_machine("tonton");
         assert!(lists.is_prewarm_paused("tonton"));
         assert!(!lock(&lists.rental_qwen4).contains("tonton"));
-        assert!(!lock(&lists.sent).contains_key("tonton"));
+        let emptied = lock(&lists.sent)["tonton"].clone();
+        assert!(emptied.prepare.items.is_empty() && emptied.prepare.owed && emptied.upcoming.owed);
 
         lists.unpause_prewarm("tonton");
         assert!(!lists.is_prewarm_paused("tonton"));
+    }
+
+    /// The list with what a machine keeps only while it's followed goes to it again, a guess under a new key. Any other stands as it was sent.
+    #[test]
+    fn a_machine_followed_again_is_sent_what_it_dropped() {
+        let lists = Lists::default();
+        let item = |entrypoint: &str, connected: bool| {
+            let item = v1::Predicted { connected, ..release_item("author/package", entrypoint) };
+            v1::Predicted { key: lists.key("pod-a", &item), ..item }
+        };
+        let sent = |prepare: Vec<v1::Predicted>| lock(&lists.sent).insert("pod-a".to_owned(), Sent { boot: "boot@1".to_owned(), upcoming: List::default(), prepare: prepare.into() });
+        let owed = || lock(&lists.sent).get("pod-a").map(|sent| (sent.upcoming.owed, sent.prepare.owed));
+        let (dropped, stays) = (item("draw", true), item("paint", false));
+        sent(vec![stays.clone()]);
+        lists.unfollowed("pod-a");
+        assert_eq!(owed(), Some((false, false)));
+        sent(vec![dropped.clone(), stays.clone()]);
+        lists.unfollowed("pod-b");
+        assert_eq!(owed(), Some((false, false)));
+        lists.unfollowed("pod-a");
+        assert_eq!(owed(), Some((false, true)));
+        assert_ne!(lists.key("pod-a", &dropped), dropped.key);
+        assert_eq!(lists.key("pod-a", &stays), stays.key);
     }
 
     #[test]
@@ -1654,8 +1775,8 @@ mod demand_tests {
             "pod-a".to_owned(),
             Sent {
                 boot: "boot@1".to_owned(),
-                upcoming: vec![],
-                prepare: vec![qwen],
+                upcoming: List::default(),
+                prepare: vec![qwen].into(),
             },
         );
         let (label, model) = lists.describe("pod-a", "cozy:prepare:qwen-key", &[], None);

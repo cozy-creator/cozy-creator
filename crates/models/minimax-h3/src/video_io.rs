@@ -238,24 +238,16 @@ pub fn load_safetensors_5d_latents_f32(
 // Streaming Video Decode, MP4 OOM Recovery & Batched Host Tile Stitching
 // ============================================================================
 
-/// Verify an [`Mp4WriteSummary`] wrote the exact expected frame count and audio track presence.
+/// Verify an [`Mp4WriteSummary`] wrote the exact expected frame count.
 pub fn verify_mp4_mux_summary(
     summary: &Mp4WriteSummary,
     expected_frames: usize,
-    expect_audio: bool,
     op: &str,
 ) -> AuthorResult<()> {
-    if expected_frames == 0
-        || summary.frames_written != expected_frames
-        || summary.has_audio != expect_audio
-        || (expect_audio && summary.audio_samples_written == 0)
-    {
+    if expected_frames == 0 || summary.frames_written != expected_frames {
         return Err(AuthorError::InvalidOp {
             op: op.to_owned(),
-            detail: format!(
-                "incomplete MP4 mux: wrote {}/{} frames and {} audio samples (audio expected: {expect_audio})",
-                summary.frames_written, expected_frames, summary.audio_samples_written
-            ),
+            detail: format!("incomplete MP4 mux: wrote {}/{expected_frames} frames", summary.frames_written),
         });
     }
     Ok(())

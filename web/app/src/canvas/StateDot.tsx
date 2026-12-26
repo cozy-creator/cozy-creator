@@ -1,5 +1,5 @@
 import type { Asset } from "../api/calcifer"
-import { isRenderAsked, placingOf, type NodeRecord } from "./CanvasStore"
+import { isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { faceOf } from "./shown"
 
 /** What a node is doing, as its dot says it (Paul, 11-12): grey queued, blue running, green made and not looked at, red failed. */
@@ -21,7 +21,6 @@ export function nodeState(asset: Asset | undefined, { waiting = false, failureSh
  *  box looked at shows nothing wrong. */
 export function viewState(view: NodeRecord): NodeState | null {
   const asset = view.asset
-  if (placingOf(view)) return null
   const run = view.run
   // One rendered here (an Edit's cut) has no machine to wait for.
   const notStarted = asset?.standing === "making" && asset.rendering == null && (!run?.machine || run.queue_position != null || run.machine_state === "queued")

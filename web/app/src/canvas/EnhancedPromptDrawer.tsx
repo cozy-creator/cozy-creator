@@ -126,7 +126,7 @@ export function EnhancedPromptDrawer({
       setUnread(null)
       if (opts.force) setNote(null)
       try {
-        await store.save(name)
+        await store.ready(name)
         if (controller.signal.aborted || readsUnmade(store.get(name)?.asset)) return
         const res = await client.enhanceAsset(
           projectId,

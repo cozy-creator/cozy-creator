@@ -648,6 +648,15 @@ pub(crate) fn without_gpus(asked: Level) -> (Level, &'static str) {
     (Level::Installed, if asked > Level::Installed { UNBOUND } else { "" })
 }
 
+/// A caller's warm set.
+struct WarmSet {
+    /// The vault scope it is of: a locked project's goes (`Pool::forget_warm_sets`).
+    scope: Option<String>,
+    /// Sent since the machine started, not restored (`Pool::restore_members`).
+    sent: bool,
+    members: Vec<Arc<Member>>,
+}
+
 /// One member of a caller's warm set, as the pool keeps it.
 pub(crate) struct Member {
     pub held: HeldGeneration,
@@ -1323,7 +1332,7 @@ pub(crate) struct Pool {
     /// Every live GPU executor process, with exact exit ownership.
     tenants: memory::Tenants,
     /// Each caller's warm set, in the order it sent it.
-    members: Mutex<BTreeMap<String, Vec<Arc<Member>>>>,
+    members: Mutex<BTreeMap<String, WarmSet>>,
     /// One pass over the warm sets at a time.
     keeping: Mutex<()>,
     /// Each construction a live GPU worker holds, by [`ConstructionLaneKey`].
@@ -2999,16 +3008,28 @@ impl Pool {
         let mut sets = self.members.lock().unwrap();
         match members.is_empty() {
             true => drop(sets.remove(actor)),
-            false => drop(sets.insert(actor.into(), members)),
+            false => drop(sets.insert(actor.into(), WarmSet { scope: crate::sealed_vault::current_scope(), sent: true, members })),
         }
+    }
+    /// `actor`'s warm set as the current scope kept it. Another scope's stays if it was sent since the start or is a project's. Whether
+    /// this one is in place.
+    pub(crate) fn restore_members(&self, actor: &str, members: Vec<Arc<Member>>) -> bool {
+        let scope = crate::sealed_vault::current_scope();
+        let mut sets = self.members.lock().unwrap();
+        let stays = |set: &WarmSet| set.scope != scope && (set.sent || set.scope.as_deref().is_some_and(crate::sealed_vault::is_project));
+        if members.is_empty() || sets.get(actor).is_some_and(stays) {
+            return members.is_empty();
+        }
+        sets.insert(actor.into(), WarmSet { scope, sent: false, members });
+        true
     }
     /// `actor`'s warm set without the members of removed `generations`.
     pub(crate) fn drop_members(&self, actor: &str, generations: &std::collections::BTreeSet<String>) {
-        let mut kept = self.warm_set(actor);
-        let before = kept.len();
-        kept.retain(|member| !generations.contains(&member.held.record.identity));
-        if kept.len() != before {
-            self.set_members(actor, kept);
+        let mut sets = self.members.lock().unwrap();
+        let Some(WarmSet { members, .. }) = sets.get_mut(actor) else { return };
+        members.retain(|member| !generations.contains(&member.held.record.identity));
+        if members.is_empty() {
+            sets.remove(actor);
         }
     }
     /// A removed generation leaves memory now: each idle executor of it ends while its lane's
@@ -3024,7 +3045,7 @@ impl Pool {
             .lock()
             .unwrap()
             .values()
-            .flatten()
+            .flat_map(|set| &set.members)
             .filter(|member| member.level >= Level::Host)
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
@@ -3036,7 +3057,7 @@ impl Pool {
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.
     pub(crate) fn keeps_warm(&self) -> bool {
-        self.members.lock().unwrap().values().flatten().any(|member| member.level >= Level::Imported && member.plan.is_some())
+        self.members.lock().unwrap().values().flat_map(|set| &set.members).any(|member| member.level >= Level::Imported && member.plan.is_some())
     }
     /// The limit of each GPU of `lane` that drove a display at the pool's start, in its order:
     /// its total less what the display keeps free ([`DISPLAY_MARGIN`]); empty when none does (a
@@ -3258,6 +3279,10 @@ impl Pool {
     fn keep_with(self: &Arc<Self>, engine: &Arc<Engine>, actor: &str, preparation: Option<&Stoppable>) {
         let _pass = self.keeping.lock().unwrap();
         for member in self.warm_set(actor) {
+            // The set is another one now, or its project is locked.
+            if !self.warm_set(actor).iter().any(|now| Arc::ptr_eq(now, &member)) {
+                continue;
+            }
             if preparation.is_some_and(|preparation| preparation.stop.is_cancelled()) {
                 if member.payload.is_some() { *member.prepared.lock().unwrap() = Some(false); }
                 *member.held_back.lock().unwrap() = "its warm preparation was canceled";
@@ -3402,7 +3427,7 @@ impl Pool {
     }
     fn warm_set(&self, actor: &str) -> Vec<Arc<Member>> {
         let sets = self.members.lock().unwrap();
-        sets.get(actor).cloned().unwrap_or_default()
+        sets.get(actor).map(|set| set.members.clone()).unwrap_or_default()
     }
     fn holding(&self, member: &Member) -> Level {
         let executor = member.plan.as_ref().and_then(|plan| self.level(&plan.construction));
@@ -7044,6 +7069,14 @@ impl Pool {
         scope: &api::machine::LocalPrivateStorage,
     ) -> io::Result<()> {
         self.close_project_namespace(&scope.project_id)
+    }
+
+    /// Project `id` is locked: a warm set of it goes; whether there was one. Its models stay loaded until their memory is needed.
+    pub(crate) fn forget_warm_sets(&self, id: &str) -> bool {
+        let mut sets = self.members.lock().unwrap();
+        let before = sets.len();
+        sets.retain(|_, set| set.scope.as_deref() != Some(id));
+        sets.len() < before
     }
 
     /// Sends `Command::ForgetProject` to every live permanent worker and retires deviceless
@@ -11517,6 +11550,105 @@ mod option_b_pool_tests {
         locks(&machine, &runs);
         opens(&machine, &runs);
         assert_eq!(levels(&machine), [Level::Installed]);
+    }
+
+    /// A lock drops the project's warm set, and no other caller's. The next opening brings it back. A run that's going keeps the lock away.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_projects_warm_set_goes_and_comes_back() {
+        let machine = OneGpu::rental(&[("most", 0)]);
+        let service = &machine.service;
+        let (engine, pool) = (&service.engine, service.pool().unwrap());
+        let vault = engine.sealed_vault().unwrap().clone();
+        let origin = crate::origin::Machine::new(crate::storage::open(&machine.dir.path().join("models")).unwrap(), None).unwrap();
+        let runs = Arc::new(crate::runs::Runs {
+            objects: Arc::new(crate::objects::Objects::new(engine.clone())), publisher: crate::published::Publisher::new(origin), service: service.clone(),
+            own_hub: None, contexts: Default::default(), projection: Default::default(), wasm_memo: Default::default(), need_fetches: Default::default(),
+        });
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(machine.dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        let payload = api::machine::Json::parse(r#"{"prompt":"a field"}"#.to_owned()).unwrap();
+        let item = api::machine::WarmItem { entrypoint: "most".into(), level: api::machine::WarmLevel::Gpu, payload: Some(payload.clone()), ..Default::default() };
+        let kept = KeptMember {
+            installation: "demo".into(), level: Level::Gpu.name().into(), preparation: String::new(),
+            item: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, serde_json::to_vec(&item).unwrap()),
+        };
+        machine.in_project(|| {
+            engine.bind_installation(crate::journal::Installation {
+                actor: "u".into(), alias: "demo".into(), generation: OneGpu::GENERATION.into(), package: "_/demo".into(), release: "0.30.0".into(),
+                interface: b"{}".to_vec(), hub: String::new(), manifest: String::new(),
+            }).unwrap();
+            engine.with_journal(|journal| journal.replace_warm_set("u", &[serde_json::to_string(&kept).unwrap()])).unwrap();
+            assert!(vault.take_warm_set(OneGpu::PROJECT));
+            runs.restore_warm_sets().unwrap();
+        });
+        pool.set_members("v", vec![Member::new(service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)]);
+        let sets = || (pool.warm_set("u"), pool.warm_set("v").len());
+        let (of_project, others) = sets();
+        assert_eq!((of_project.len(), others), (1, 1));
+        assert_eq!(of_project[0].payload, Some(payload.clone()));
+        let in_memory = Arc::downgrade(&of_project[0]);
+        drop(of_project);
+
+        let answers = machine.answers.lock().unwrap();
+        let run = machine.in_project(|| machine.takes("run", "most", 1, None));
+        machine.in_project(|| machine.comes_to(&run, State::Running));
+        vault.let_go(|_, _| true);
+        assert!(runs.lock_unused(&lifecycle), "a run is going");
+        assert!(!runs.lock_if_unused(OneGpu::PROJECT, &lifecycle).unwrap(), "a run is going");
+        assert_eq!((sets().0.len(), vault.is_scope_locked(OneGpu::PROJECT)), (1, false));
+        drop(answers);
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        while !vault.is_scope_locked(OneGpu::PROJECT) || in_memory.strong_count() > 0 {
+            assert!(Instant::now() < until, "locked: {}, held {} times", vault.is_scope_locked(OneGpu::PROJECT), in_memory.strong_count());
+            runs.lock_unused(&lifecycle);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (of_project, others) = sets();
+        assert_eq!((of_project.len(), others), (0, 1));
+
+        // An opening that a lock overtakes leaves it to the next one.
+        runs.take_up_warm_set(&vault, OneGpu::PROJECT);
+        assert_eq!(sets().0.len(), 0);
+        let opens = |scope: &str| drop(runs.open_scope(&vault, scope, [0x77; 32], "u").unwrap());
+        opens(OneGpu::PROJECT);
+        assert_eq!(sets().0[0].payload, Some(payload));
+
+        // The same caller's set of another project, or one sent since, stays as it's opened again. Its own comes back once that's gone.
+        let locks = |scope: &str| {
+            vault.let_go(|of, _| of == scope);
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !vault.is_scope_locked(scope) {
+                assert!(Instant::now() < until, "{scope} isn't locked");
+                runs.lock_unused(&lifecycle);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let of = || pool.members.lock().unwrap().get("u").and_then(|set| set.scope.clone());
+        let another = || vec![Member::new(service.catalog.resolve(OneGpu::GENERATION).unwrap(), None, Level::Installed, None, None)];
+        let (project, ordinary) = ("project:beta", "scratch:55555555555555555555555555555555");
+        for (other, sent) in [(project, true), (project, false), (ordinary, true)] {
+            locks(OneGpu::PROJECT);
+            opens(other);
+            crate::sealed_vault::within_scope(other.into(), || match sent {
+                true => pool.set_members("u", another()),
+                false => assert!(pool.restore_members("u", another())),
+            });
+            opens(OneGpu::PROJECT);
+            assert_eq!(of().as_deref(), Some(other), "sent: {sent}");
+            match other == project {
+                true => locks(other),
+                false => pool.set_members("u", vec![]),
+            }
+            assert_eq!(of(), None);
+            locks(OneGpu::PROJECT);
+            opens(OneGpu::PROJECT);
+            assert_eq!(of().as_deref(), Some(OneGpu::PROJECT));
+        }
+        // An ordinary one that was itself restored makes way.
+        locks(OneGpu::PROJECT);
+        assert!(crate::sealed_vault::within_scope(ordinary.into(), || pool.restore_members("u", another())));
+        opens(OneGpu::PROJECT);
+        assert_eq!(of().as_deref(), Some(OneGpu::PROJECT));
     }
 
     /// cl-1564: a run's end waits for what the run was told before it, also when there's room for the end alone.

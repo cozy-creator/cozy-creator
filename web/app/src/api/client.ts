@@ -94,6 +94,7 @@ import type {
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
+import type { InTurn } from "./outbox"
 import type { Transport } from "./transport"
 
 export type { VaultAsk, VaultStatus, VaultChanged } from "./calcifer"
@@ -249,6 +250,9 @@ export interface Options {
 
 /** One try of a write, the edit it's of, and its action. */
 export type Write = Pick<Options, "once" | "edit" | "action" | "keepalive">
+
+/** A write in its turn behind every file dropped before it (`Action.uses`). What starts a run of the project takes only this. */
+export type WriteInTurn = Write & { readonly once: InTurn }
 
 /** The `Idempotency-Key` of a write: the one it names, else one per action and ask, so each try of the same ask is the same key and a try
  * that asks something else (a batch grown since) is another. FNV-1a: tries of one action are all it tells apart. */
@@ -680,8 +684,8 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned"> = {},
-    once?: AbortSignal,
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned">,
+    { once }: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, { once })
   }
@@ -696,8 +700,13 @@ export class Client {
     return this.json(`${project(id)}/functions`)
   }
 
-  /** What a person says to chat `name` as it works on the project, answered with what it's doing then (cl-1486). */
-  chatWork(id: string, name: string, said: WorkSay): Promise<WorkNow[]> {
+  /** Has chat `name` go on working on the project, answered with what it's doing then (cl-1486). */
+  chatWork(id: string, name: string, said: Exclude<WorkSay, { say: "refuse" }>, write: WriteInTurn): Promise<WorkNow[]> {
+    return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/work`, said, undefined, write)
+  }
+
+  /** A person's no to what chat `name` asks. */
+  refuseWork(id: string, name: string, said: Extract<WorkSay, { say: "refuse" }>): Promise<WorkNow[]> {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/work`, said)
   }
 

@@ -94,6 +94,7 @@ const page = (calcifer) => {
   hear()
   const go = () => {
     if (going || !queue.length) return
+    held = undefined
     const action = queue.shift()
     going = { action, said: action.send(undefined, { action: "k" }) }
     going.said.catch(() => {})
@@ -101,6 +102,7 @@ const page = (calcifer) => {
   const take = () => {
     if (!going || going.taken) return
     going.taken = true
+    if (!held) return // nothing of it had changed, so nothing was sent
     try { held.yes(calcifer.patch(held.body, own)) } catch (error) { if (!(error instanceof ApiError)) throw error; held.no(error) }
   }
   const answer = async () => {
@@ -246,6 +248,16 @@ it("puts what's typed where it was typed when another window's words are held ba
   await a.settle()
   while (a.news.length) a.hear()
   assert.deepEqual([calcifer.now.prompt, a.prompt()], ["From B: p one!", "From B: p one!"])
+})
+
+it("keeps what was saved when news of another box comes that was told before", async () => {
+  const calcifer = serving(), { store, type, settle, prompt } = page(calcifer)
+  const before = calcifer.said()
+  type("prompt", "p, and more")
+  await settle()
+  const began = nextProjectOrder(), other = { ...before.asset, name: "other", etag: "o1" }
+  store.applyState({ id: "p", name: "p", assets: [before.asset, other], queue: [], entities: [], heads: before.heads, began, wholeBegan: 1, beganOf: { other: began } })
+  assert.equal(prompt(), "p, and more")
 })
 
 it("keeps what's typed when the box can't be read after a refusal", async () => {

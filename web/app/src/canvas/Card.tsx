@@ -30,7 +30,7 @@ import { buildApplyEditFramePatch, collectFocusReferences } from "./referenceCol
 import { SlowNotice } from "./RenderTime"
 import { LeadIn, VideoTransport } from "./Segments"
 import { bodyWidth, shownOf, valuesOf, widthFor } from "./shown"
-import { type NodeRecord, placingOf } from "./state"
+import type { NodeRecord } from "./state"
 import { useNodeTake } from "./TakeDetails"
 import { canHaveTakeDetails } from "./takeDetailsData"
 import { VideoEditor } from "./timeline/VideoEditor"
@@ -130,12 +130,6 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
       settings={mode.showSettings && <AssetEdit name={ctx.name} view={ctx.view} editing />}
     />
   ),
-  placing: (_mode, ctx) =>
-    renderMediaInFrame(ctx, {
-      fitted: ctx.vm.fitted,
-      showLeadIn: ctx.vm.showLeadIn,
-      savedFramePill: ctx.vm.savedFramePill,
-    }),
   failed_take: (mode, ctx) => (
     <FocusFrame aspect={ctx.vm.frameAspect} pixels={undefined} fitted={false} zooms={false} full={false} cropping={false}>
       <FailedTakePanel
@@ -277,7 +271,7 @@ const CardBody = memo(function CardBody({
   const unseen = view?.asset?.unseen
   const editTargetImg = view && canResolveEditTarget(view) ? store.editTargetImage(name) : null
   const canCropNow = Boolean(view && (canCropOwnImage(view) || editTargetImg))
-  const inspectedVersion = resolveInspectedVersion(view, cropping)
+  const inspectedVersion = resolveInspectedVersion(view, cropping, store.files)
   const inspectedTakeEligible = canHaveTakeDetails(view?.asset, inspectedVersion)
   const inspectedTake = useNodeTake(
     store.projectId,
@@ -317,7 +311,7 @@ const CardBody = memo(function CardBody({
             }
       : undefined
   const focusRefs =
-    view.ui.here && view.asset && !placingOf(view) && !view.asset.timeline
+    view.ui.here && view.asset && !view.asset.timeline
       ? collectFocusReferences(store, name, view, tools, takeRefsOverride)
       : []
 
@@ -364,7 +358,7 @@ const CardBody = memo(function CardBody({
     void store.setField(name, "edit_frame", null)
   }
   const toggleCrop = () => {
-    if (!vm.canCrop || vm.savingCrop) return
+    if (!vm.canCrop || vm.saving) return
     if (!vm.isCropping) store.ports.focusFit?.()
     setCropping((was) => !was)
   }
@@ -393,7 +387,7 @@ const CardBody = memo(function CardBody({
     "--focus-footer-room": `${vm.footerRoom || (standaloneStatus ? 220 : 0)}px`,
   }
 
-  const chat = view.ui.here && view.asset && !placingOf(view) ? store.chatOf(name) : undefined
+  const chat = view.ui.here && view.asset ? store.chatOf(name) : undefined
   if (chat) {
     return (
       <div className="card focus-card chat-card here" data-asset={view.localName} data-kind={vm.kind} onClick={buttonsOnly}>
@@ -417,7 +411,7 @@ const CardBody = memo(function CardBody({
           view={view}
           name={name}
           canCrop={vm.canCrop}
-          savingCrop={vm.savingCrop}
+          saving={vm.saving}
           cropping={vm.isCropping}
           editMode={vm.editMode}
           onToggleCrop={toggleCrop}

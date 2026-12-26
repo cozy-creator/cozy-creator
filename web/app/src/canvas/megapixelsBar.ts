@@ -2,7 +2,7 @@ import type { ToolField } from "../api/calcifer"
 import { heldBeyond, optionWord } from "./controls"
 import { isFieldRelevant, sortChoiceOptions } from "./fieldOptions"
 
-import { placingOf, type NodeOverlay, type NodeUiState } from "./state"
+import type { NodeOverlay, NodeUiState } from "./state"
 
 export type FocusPromotionView = {
   ui: Pick<NodeUiState, "here" | "hereWords">
@@ -64,7 +64,7 @@ export function megapixelsFieldOf(fields: readonly ToolField[]): ToolField | nul
 /** Whether `field` is promoted into the Focus model bar for the given view state.
  *  Shared by `MegapixelsBarControl` and `AssetEdit` so `megapixels` never duplicates or vanishes. */
 export function shouldPromoteMegapixels(view: FocusPromotionView, field: ToolField): boolean {
-  return Boolean(view.ui.here && view.ui.hereWords && !placingOf(view as never) && isPromotedMegapixelsField(field))
+  return Boolean(view.ui.here && view.ui.hereWords && isPromotedMegapixelsField(field))
 }
 
 function escapeRegExp(text: string): string {
