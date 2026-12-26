@@ -237,10 +237,10 @@ impl CacheInner {
         self.lru.values().find(unborrowed).cloned()
     }
 
-    /// Drops the oldest entries until the machine `allows` `len` more. What is borrowed stays: dropping it would free
+    /// Drops the oldest entries until the machine has `enough` RAM. What is borrowed stays: dropping it would free
     /// nothing, and a plan that holds its copies counts on them.
-    fn make_room_in_ram(&mut self, len: usize, allows: impl Fn(usize) -> bool) -> bool {
-        while !allows(len) {
+    fn make_room_in_ram(&mut self, enough: impl Fn() -> bool) -> bool {
+        while !enough() {
             let Some(victim) = self.oldest_unborrowed() else {
                 return false;
             };
@@ -280,10 +280,8 @@ impl CacheInner {
         // Under multi-process / container cgroup memory pressure (e.g. 2-GPU Ulysses upscale with
         // a 5.8 GiB rank-576 LoRA on a 62 GB cgroup host), re-check live OS/cgroup headroom before
         // retaining additional baked host copies, or skip host caching (the caller still holds
-        // `Arc<Vec<u8>>` for immediate H2D upload).
-        if self.dynamic_host_ceiling.is_some()
-            && !self.make_room_in_ram(len, varena::live_host_admission_allows)
-        {
+        // `Arc<Vec<u8>>` for immediate H2D upload). This copy is in RAM already, so it counts.
+        if self.dynamic_host_ceiling.is_some() && !self.make_room_in_ram(varena::live_host_ram_suffices) {
             return Ok(());
         }
         let seq = self.next_seq();
@@ -1728,7 +1726,7 @@ mod tests {
         let held = Arc::new(vec![0; 8]);
         cache.insert(key(1), Arc::clone(&held)).unwrap();
         cache.insert(key(2), Arc::new(vec![0; 8])).unwrap();
-        assert!(!cache.make_room_in_ram(8, |_| false));
+        assert!(!cache.make_room_in_ram(|| false));
         assert!(cache.entries.keys().eq([&key(1)]));
         assert_eq!((cache.stats.current_bytes, cache.stats.evictions), (8, 1));
     }
