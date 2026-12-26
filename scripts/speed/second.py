@@ -100,11 +100,13 @@ with sync_playwright() as pw:
         """A LoRA picked and its card closed before its model's card has come: its word comes all the same."""
         me = f"early_{tag}"; h.cozy("apply", "-f", "-", cwd=small, stdin=json.dumps({me: {"kind": "image", "flux.3-klein/image": {"prompt": "a quiet harbour"}}})); g.p.reload(); g.ready(); g.wait(2500); g.casting(); g.p.keyboard.press("f"); g.wait(2000)
         dbl(me); g.wait(2500); g.p.locator("button[aria-label^='Models and LoRAs']").first.click(timeout=8000); g.wait(2500); g.p.locator(".model-picker button", has_text="Full model").first.click(timeout=8000); g.wait(1500); g.p.locator(".model-picker-tabs button", has_text="LoRAs").first.click(timeout=8000); g.wait(6000)
+        # The first in the list has no word to bring; the next has one.
+        g.p.locator(".model-picker-lora-option").first.click(timeout=8000); g.wait(4000)
         late = []; url = lambda u: "/models/" in u; g.p.route(url, late.append); g.p.locator(".model-picker-lora-option").first.click(timeout=8000); g.wait(400); esc(); closed = not g.js("() => !!document.querySelector('.focus-viewport')")
         print("    held back", len(late)); g.p.unroute(url)
         for one in late:
             try: one.continue_()
-            except Exception as e: print("    gone already", type(e).__name__)
+            except Exception as e: print("    gone already", str(e)[:120])
         g.wait(6000); got = h.cozy("get", me, "--json", cwd=small).stdout; check("a LoRA picked and its card closed at once: it's on, and its word comes", closed and bool(late) and '"ref"' in got and "a quiet harbour" in got and '"a quiet harbour"' not in got, closed, len(late), [l for l in got.splitlines() if "harbour" in l][:2])
     def restarted():
         """Calcifer starts anew while another project is on the screen: the pictures of this one are asked for again, as it may have been locked."""
