@@ -464,6 +464,7 @@ impl DenseAttention {
                     self.0.outlier_layers.push(layer);
                 }
             }
+            self.0.outlier_layers.sort_unstable();
         }
         self
     }
@@ -473,7 +474,6 @@ impl DenseAttention {
     pub fn is_outlier_layer(&self, layer: usize) -> bool {
         self.0.outlier_layers.contains(&layer)
     }
-
     fn resolve_params<'g>(
         &self,
         ops: &Ops<'g>,
@@ -1325,6 +1325,7 @@ impl<'g> Ops<'g> {
         select_blocks: Option<Value<'g>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
+        right_pad_queries: bool,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'g>> {
         self.net.kv_attention(
@@ -1348,6 +1349,7 @@ impl<'g> Ops<'g> {
             select_blocks,
             select_block_size,
             mask_dense_up_to,
+            right_pad_queries,
             precision_override,
         )
     }

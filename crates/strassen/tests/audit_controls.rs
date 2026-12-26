@@ -2134,3 +2134,129 @@ fn reusable_snapshot_cancel_mid_readback_releases_budget_without_inserting() {
         assert_eq!(session.tensor_store().live_tensor_count(), 0);
     }
 }
+
+fn right_pad_attn_lm_forward<'g>(
+    o: &Ops<'g>,
+    t: &Toks<'g>,
+    p: &Pos<'g>,
+    kv: &mut Kv<'g>,
+) -> Result<LmOut<'g>> {
+    // [S, 4] embeddings -> RoPE with `pos.ids()` -> causal KvAttention -> Tap::BlockOut(0).
+    let emb = t.embed(o, "token_embd", 1.0)?;
+    let seq = o.shape(emb)?[0];
+    let qkv = o.reshape(emb, [1, seq, 1, 4])?;
+    let q = o.rope_pos(qkv, p.ids(), 4, false, 10_000.0)?;
+    let k = o.rope_pos(qkv, p.ids(), 4, false, 10_000.0)?;
+    let v = qkv;
+    let attended = kv.attend(
+        o,
+        0,
+        Cache::Full,
+        q,
+        Some((k, v)),
+        &Attn {
+            causal: Causal::BottomRight,
+            ..Attn::new(1, 1, 4)
+        },
+    )?;
+    let out = o.reshape(attended, [1, seq, 4])?;
+    let _ = o.tap_layer("l_out", Some(0), out);
+    Ok(LmOut {
+        logits: None,
+        hidden: None,
+    })
+}
+
+const RIGHT_PAD_ATTN_LM: Lm = Lm {
+    forward: right_pad_attn_lm_forward,
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
+#[test]
+fn right_padded_encode_text_uses_endoftext_pos1_masked_keys_and_nonzero_rows() {
+    // Vocab: 0="<unk>", 1="cat", 2="sat", 3="<|endoftext|>", 4="<|im_end|>".
+    // Put a huge decoy vector on `<|endoftext|>` (row 3) so if ANY query (real OR pad) attended
+    // to a padded key/value, the output would blow up past 100.0!
+    let emb_rows: [f32; 20] = [
+        0.0, 0.0, 0.0, 0.0,       // 0: <unk>
+        1.0, 0.0, 0.0, 0.5,       // 1: cat
+        0.0, 2.0, 1.0, 0.0,       // 2: sat
+        50.0, -50.0, 50.0, 0.0,   // 3: <|endoftext|> (pad token!)
+        -9.0, -9.0, -9.0, -9.0,   // 4: <|im_end|> (must NOT be chosen over <|endoftext|>)
+    ];
+    let store = Arc::new(CheckpointWeightStore::new());
+    store
+        .insert_f32("text_encoder", "token_embd.weight", [5, 4], &emb_rows)
+        .unwrap();
+    let mut session = cpu_session();
+    session.rebind_weights(store);
+
+    let tok = Tokenizer::from_whitespace_vocab(&[
+        "<unk>",
+        "cat",
+        "sat",
+        "<|endoftext|>",
+        "<|im_end|>",
+    ]);
+
+    let run = |session: &mut AuthorSession, pad_to: Option<u32>| -> (Vec<f32>, Vec<u8>, Vec<TokenKind>) {
+        let mut host =
+            SessionRequestHost::new(session).with_tokenizer("text_encoder", tok.clone());
+        with_request(&mut host, |req| {
+            let mut spec = TextEncode::raw(&RIGHT_PAD_ATTN_LM, "cat sat")
+                .with_taps(Taps::single(Tap::BlockOut(0)));
+            if let Some(p) = pad_to {
+                spec = spec.with_pad_to(p);
+            }
+            let enc = ready(req.encode_text("text_encoder", &spec)).unwrap();
+            let hidden = ready(req.readback(&enc.hidden)).unwrap().to_f32().unwrap();
+            let mask = ready(req.readback(enc.mask.as_ref().unwrap()))
+                .unwrap()
+                .bytes()
+                .to_vec();
+            (hidden, mask, enc.meta.kinds)
+        })
+    };
+
+    let (unpadded, unpad_mask, _) = run(&mut session, None);
+    let (padded, pad_mask, pad_kinds) = run(&mut session, Some(5));
+
+    assert_eq!(unpadded.len(), 2 * 4);
+    assert_eq!(padded.len(), 5 * 4);
+    assert_eq!(unpad_mask, vec![1, 1]);
+    assert_eq!(pad_mask, vec![1, 1, 0, 0, 0]);
+    assert_eq!(
+        &pad_kinds[2..5],
+        &[TokenKind::Pad, TokenKind::Pad, TokenKind::Pad]
+    );
+
+    // 1. Real token rows [0..2] MUST match unpadded output bit-for-bit!
+    assert_eq!(&padded[..8], &unpadded[..8]);
+
+    // 2. Padded rows [2..5] MUST be strictly non-zero (NOT zeroed out!).
+    let pad_row_2 = &padded[8..12];
+    let pad_row_3 = &padded[12..16];
+    let pad_row_4 = &padded[16..20];
+    let l2_norm: f32 = pad_row_2.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!(
+        l2_norm > 0.1,
+        "right-padded rows must keep contextualized non-zero hidden states, got {pad_row_2:?}"
+    );
+
+    // 3. All right-padded rows share `<|endoftext|>` AND `pos_ids = 1` AND identical real key set
+    //    `0..2`, so rows 2, 3, 4 MUST be identical to each other! (If `pos_ids` incremented 2, 3, 4,
+    //    RoPE would rotate each pad row's query differently.)
+    assert_eq!(pad_row_2, pad_row_3, "pad rows must share pos_ids=1 and <|endoftext|>");
+    assert_eq!(pad_row_2, pad_row_4, "pad rows must share pos_ids=1 and <|endoftext|>");
+
+    // 4. Pad queries attend ONLY to real keys `0..2` (never to pad value `500.0`): every element
+    //    is a convex combination of real V rows `{[1,0,0,0.5], [0,2,1,0]}`, so all entries lie in [0, 2]!
+    for &v in pad_row_2 {
+        assert!(
+            (-1e-4..=2.0 + 1e-4).contains(&v),
+            "pad row leaked pad value (expected convex combo of real V in [0, 2]): {pad_row_2:?}"
+        );
+    }
+}

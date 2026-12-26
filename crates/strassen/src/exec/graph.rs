@@ -1987,6 +1987,12 @@ pub enum OpKind {
         /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
         #[serde(default)]
         mask_dense_up_to: usize,
+        /// When `true` (right-padded stateless encoding with `!has_prefix && has_new_kv`),
+        /// padded queries `valid_sq..seq_q` attend densely over valid keys `0..valid_sq`
+        /// instead of being zeroed, matching HF `transformers` causal + padding attention mask
+        /// (`kv <= q && kv < valid_len`).
+        #[serde(default)]
+        right_pad_queries: bool,
     },
     /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows, (state_snap?)]`,
     /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
@@ -3349,6 +3355,7 @@ impl CanonicalHasher {
                 has_scatter_pos,
                 select_block_size,
                 mask_dense_up_to,
+                right_pad_queries,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -3405,6 +3412,9 @@ impl CanonicalHasher {
                     self.write_u8(3);
                     self.write_usize(*select_block_size);
                     self.write_usize(*mask_dense_up_to);
+                }
+                if *right_pad_queries {
+                    self.write_u8(4);
                 }
             }
             OpKind::DeltaNet {

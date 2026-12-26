@@ -67,12 +67,12 @@ __global__ void rope_4d_kernel(
     }
 }
 
-template <int kWarpsPerBlock>
+template <int kWarpsPerBlock, typename WeightT>
 __global__ void qk_norm_rope_kernel(
     __nv_bfloat16* q,
     __nv_bfloat16* k,
-    const __nv_bfloat16* __restrict__ q_weight,
-    const __nv_bfloat16* __restrict__ k_weight,
+    const WeightT* __restrict__ q_weight,
+    const WeightT* __restrict__ k_weight,
     const float* __restrict__ cos_table,
     const float* __restrict__ sin_table,
     int batch,
@@ -101,7 +101,7 @@ __global__ void qk_norm_rope_kernel(
     __nv_bfloat16* row =
         (is_k ? k : q) + tok * (is_k ? k_seq_stride : q_seq_stride)
         + static_cast<int64_t>(h) * head_dim;
-    const __nv_bfloat16* weight = is_k ? k_weight : q_weight;
+    const WeightT* weight = is_k ? k_weight : q_weight;
     const int half_rot = rotary_dim >> 1;
     const float* cos_s = cos_table + static_cast<int64_t>(s) * half_rot;
     const float* sin_s = sin_table + static_cast<int64_t>(s) * half_rot;
@@ -125,8 +125,8 @@ __global__ void qk_norm_rope_kernel(
 
         idx = 0;
         for (int p = lane; p < half_dim; p += kWarpSize, ++idx) {
-            const float w0 = weight != nullptr ? bf16_to_f32(weight[2 * p]) : 1.0f;
-            const float w1 = weight != nullptr ? bf16_to_f32(weight[2 * p + 1]) : 1.0f;
+            const float w0 = weight != nullptr ? to_f32(weight[2 * p]) : 1.0f;
+            const float w1 = weight != nullptr ? to_f32(weight[2 * p + 1]) : 1.0f;
             const float x0 = e0[idx] * inv_rms * w0;
             const float x1 = e1[idx] * inv_rms * w1;
             if (p < half_rot) {
@@ -164,8 +164,8 @@ __global__ void qk_norm_rope_kernel(
 
         r_idx = 0;
         for (int p = lane; p < half_rot; p += kWarpSize, ++r_idx) {
-            const float w0 = weight != nullptr ? bf16_to_f32(weight[p]) : 1.0f;
-            const float w1 = weight != nullptr ? bf16_to_f32(weight[p + half_rot]) : 1.0f;
+            const float w0 = weight != nullptr ? to_f32(weight[p]) : 1.0f;
+            const float w1 = weight != nullptr ? to_f32(weight[p + half_rot]) : 1.0f;
             const float x0 = r0[r_idx] * inv_rms * w0;
             const float x1 = r1[r_idx] * inv_rms * w1;
             const float c = cos_s[p];
@@ -175,7 +175,7 @@ __global__ void qk_norm_rope_kernel(
         }
         t_idx = 0;
         for (int c = rotary_dim + lane; c < head_dim; c += kWarpSize, ++t_idx) {
-            const float wt = weight != nullptr ? bf16_to_f32(weight[c]) : 1.0f;
+            const float wt = weight != nullptr ? to_f32(weight[c]) : 1.0f;
             row[c] = f32_to_bf16(tail[t_idx] * inv_rms * wt);
         }
     }
@@ -414,11 +414,66 @@ STRASSEN_EXPORT int qk_norm_rope_bf16(
         static_cast<unsigned int>((total_heads + kWarps - 1) / kWarps),
         k != nullptr ? 2u : 1u,
         1u);
-    qk_norm_rope_kernel<kWarps><<<grid, kWarps * 32, 0, stream>>>(
+    qk_norm_rope_kernel<kWarps, __nv_bfloat16><<<grid, kWarps * 32, 0, stream>>>(
         static_cast<__nv_bfloat16*>(q),
         static_cast<__nv_bfloat16*>(k),
         static_cast<const __nv_bfloat16*>(q_weight),
         static_cast<const __nv_bfloat16*>(k_weight),
+        cos_table,
+        sin_table,
+        batch,
+        seq,
+        heads,
+        head_dim,
+        eff_rot,
+        eff_q,
+        eff_k,
+        interleaved,
+        eps);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int qk_norm_rope_bf16_w_f32(
+    void* q,
+    void* k,
+    const float* q_weight,
+    const float* k_weight,
+    const float* cos_table,
+    const float* sin_table,
+    int batch,
+    int seq,
+    int heads,
+    int head_dim,
+    int rotary_dim,
+    int64_t q_seq_stride,
+    int64_t k_seq_stride,
+    int interleaved,
+    float eps,
+    cudaStream_t stream) {
+    if (batch <= 0 || seq <= 0 || heads <= 0 || head_dim <= 0 || (head_dim & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (head_dim > 256) {
+        return static_cast<int>(cudaErrorNotSupported);
+    }
+    const int eff_rot = (rotary_dim <= 0 || rotary_dim > head_dim) ? head_dim : rotary_dim;
+    if ((eff_rot & 1) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int64_t default_stride = static_cast<int64_t>(heads) * head_dim;
+    const int64_t eff_q = q_seq_stride > 0 ? q_seq_stride : default_stride;
+    const int64_t eff_k = k_seq_stride > 0 ? k_seq_stride : default_stride;
+    const int64_t total_heads = static_cast<int64_t>(batch) * seq * heads;
+    constexpr int kWarps = 4;
+    const dim3 grid(
+        static_cast<unsigned int>((total_heads + kWarps - 1) / kWarps),
+        k != nullptr ? 2u : 1u,
+        1u);
+    qk_norm_rope_kernel<kWarps, float><<<grid, kWarps * 32, 0, stream>>>(
+        static_cast<__nv_bfloat16*>(q),
+        static_cast<__nv_bfloat16*>(k),
+        q_weight,
+        k_weight,
         cos_table,
         sin_table,
         batch,

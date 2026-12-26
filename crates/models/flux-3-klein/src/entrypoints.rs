@@ -30,11 +30,11 @@ use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compress_staged_ref_latents,
+    blend_flow_outpaint_velocity, bytes_to_vae_f32_nchw, compress_staged_ref_latents,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, encode_image_dit_prompt,
     finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
     outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
+    prepare_staged_image_references_with_dtype, reference_conditioned_torch_cpu_noise,
 };
 use strassen_model::staged_media::order_edit_reference;
 use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
@@ -62,7 +62,7 @@ use crate::layout::{
 };
 pub use crate::layout::prepared_reference_dims;
 use crate::model::{
-    flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
+    detect_flux3_outlier_blocks, flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
     flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_head,
     flux3_klein_project_text, flux3_klein_single_block_capture, flux3_klein_single_block_reuse,
     flux3_klein_step_image_prologue, flux3_rope_tables_with_compressed_refs,
@@ -1267,13 +1267,35 @@ fn decode_klein_resume_checkpoint(
     Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source })
 }
 
+/// Build the deterministic FLUX.3 Klein flow-matching sampler (`FLUX3_ALPHA = 16.0`).
+///
+/// When `has_start_latent` is `true` (`upscale` / img2img with `denoise < 1.0`), uses
+/// [`Truncation::DiffusersFloor`] on the shifted grid so `denoise = 0.35` at `steps = 16` runs
+/// its intended 5 on-manifold denoising steps (`t = 5/16 -> 0`) rather than truncating to a
+/// single off-grid `[0.35, 0.0]` step (`cr-668`).
+pub fn build_klein_sampler(steps: usize, denoise: f64, has_start_latent: bool) -> Result<Sampler> {
+    let mut sampler = Sampler::new(
+        SamplerKind::Euler,
+        Grid::flow_match_shifted(steps.max(1), FLUX3_ALPHA)?,
+        PredictionKind::Velocity,
+    )?;
+    if has_start_latent {
+        sampler = sampler.truncated(Truncation::DiffusersFloor(denoise as f32))?;
+    }
+    Ok(sampler)
+}
+
 async fn run_klein_entrypoint<'r>(
     req: &mut Request<'r>,
     layout: &KleinResolvedLayout,
 ) -> Result<Image> {
     let cfg: Flux3KleinConfig = req.config(DIT_SLOT)?;
     let vae_cfg: AutoencoderKlConfig = req.config(VAE_SLOT)?;
-    let attention = req.dense_attention();
+    let outlier_layers = detect_flux3_outlier_blocks(
+        |key| req.read_weight_f32(Some(DIT_SLOT), key).ok(),
+        &cfg,
+    );
+    let attention = req.dense_attention().with_outlier_layers(outlier_layers);
     let patch_px = vae_cfg.patch_px();
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
@@ -1284,14 +1306,7 @@ async fn run_klein_entrypoint<'r>(
     let policy = KleinPrefixOptPolicy::for_profile(req.inference_profile());
 
     // Precompute deterministic flow schedule & sinusoidal timestep tables (shared by fresh + resume).
-    let mut sampler = Sampler::new(
-        SamplerKind::Euler,
-        Grid::flow_match_shifted(layout.steps.max(1), FLUX3_ALPHA)?,
-        PredictionKind::Velocity,
-    )?;
-    if has_start_latent {
-        sampler = sampler.truncated(Truncation::InsertSigma(layout.denoise as f32))?;
-    }
+    let mut sampler = build_klein_sampler(layout.steps, layout.denoise, has_start_latent)?;
     let steps_vec: Vec<StepInfo> = sampler.steps().collect();
     let t_sins: Vec<_> = steps_vec
         .iter()
@@ -1386,10 +1401,11 @@ async fn run_klein_entrypoint<'r>(
         // 2. Unified `AutoencoderKLFlux2` encoding for references & optional upscale/img2img start.
         let interior_preserve = !layout.upscale
             && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
-        let prep_refs = prepare_staged_image_references(
+        let prep_refs = prepare_staged_image_references_with_dtype(
             req,
             layout,
             klein_ref_prep_policy(patch_px, vae_cfg.in_channels, interior_preserve),
+            DType::F32,
             |_, canvas_dims| {
                 if patch_px == FLUX3_PATCH_PX {
                     Ok(prepared_reference_dims(canvas_dims.0, canvas_dims.1, total_cond_refs)?)
@@ -1430,7 +1446,7 @@ async fn run_klein_entrypoint<'r>(
                 op: "flux3_klein::resize_canvas".into(),
                 detail: e.to_string(),
             })?;
-            let ht = bytes_to_vae_bf16_nchw(
+            let ht = bytes_to_vae_f32_nchw(
                 &canvas_rgba,
                 4,
                 vae_cfg.in_channels,
@@ -1498,8 +1514,13 @@ async fn run_klein_entrypoint<'r>(
                     &ref_digests,
                 ))?;
                 req.compute(&(&noise_bf16, start), |ops, (n, s)| {
+                    let s_f32 = if ops.dtype(s)? == DType::F32 {
+                        s
+                    } else {
+                        ops.cast(s, DType::F32)?
+                    };
                     ops.add(
-                        ops.scale(ops.cast(s, DType::F32)?, 1.0 - s0)?,
+                        ops.scale(s_f32, 1.0 - s0)?,
                         ops.scale(ops.cast(n, DType::F32)?, s0)?,
                     )
                 })
@@ -2031,7 +2052,9 @@ mod tests {
     use cozy_plugin_spec::{MediaKind, SchemaError, StagedInputs};
     use serde_json::json;
     use strassen_media::edit_frame::EditFrame;
-    use strassen_model::diffusion::{PreparedImageRefRgba, prepare_image_reference_rgba};
+    use strassen_model::diffusion::{
+        PreparedImageRefRgba, bytes_to_vae_bf16_nchw, prepare_image_reference_rgba,
+    };
 
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
     use crate::layout::resolve_flux3_klein_size;
@@ -3797,5 +3820,35 @@ mod tests {
         assert!(prep_crop.primary_ref_rope_offset.is_none());
         let mid = (((prep_crop.height / 2) * prep_crop.width + prep_crop.width / 2) * 4) as usize;
         assert!(prep_crop.rgba[mid + 1] > 200 && prep_crop.rgba[mid] < 40, "cropped interior must stay green");
+    }
+
+    #[test]
+    fn upscale_sampler_runs_multistep_on_manifold_tail_not_single_step() {
+        // Catalog `UpscaleInput.denoise` default (0.35) at steps=16 on FLUX3_ALPHA=16.0 shifted grid.
+        // Previously `Truncation::InsertSigma(0.35)` collapsed this to 1 off-grid step `[0.35, 0.0]`.
+        let s16_35 = build_klein_sampler(16, 0.35, true).unwrap();
+        assert_eq!(s16_35.num_steps(), 5, "upscale 16 steps @ denoise=0.35 must run 5 steps");
+        let expected_sigmas = [
+            80.0_f32 / 91.0, // t = 5/16
+            16.0_f32 / 19.0, // t = 4/16
+            48.0_f32 / 61.0, // t = 3/16
+            32.0_f32 / 46.0, // t = 2/16
+            16.0_f32 / 31.0, // t = 1/16
+            0.0_f32,
+        ];
+        assert_eq!(s16_35.sigmas().len(), expected_sigmas.len());
+        for (got, exp) in s16_35.sigmas().iter().zip(expected_sigmas.iter()) {
+            assert!((got - exp).abs() < 1e-5, "got sigma {got}, expected {exp}");
+        }
+
+        // Higher denoise (`FLUX3_UPSCALE_DEFAULT_DENOISE = 0.60`) & base step counts scale proportionally.
+        assert_eq!(
+            build_klein_sampler(16, FLUX3_UPSCALE_DEFAULT_DENOISE, true)
+                .unwrap()
+                .num_steps(),
+            9
+        );
+        assert_eq!(build_klein_sampler(50, 0.35, true).unwrap().num_steps(), 17);
+        assert_eq!(build_klein_sampler(16, 1.0, false).unwrap().num_steps(), 16);
     }
 }
