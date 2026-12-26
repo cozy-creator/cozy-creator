@@ -132,6 +132,7 @@ impl H3CondOptConfig {
                     rgb_spatial_flat_floor: 0.04,
                     rgb_detail_weight_cap: 2.5,
                     tile_score_quantile: 0.85,
+                    require_rgb_guide: false,
                 }),
                 kv_refresh_step: refresh,
                 ..Self::default()
@@ -154,13 +155,15 @@ impl H3CondOptConfig {
                     rgb_spatial_flat_floor: 0.05,
                     rgb_detail_weight_cap: 2.0,
                     tile_score_quantile: 0.75,
+                    require_rgb_guide: false,
                 }),
                 kv_refresh_step: None,
                 ..Self::default()
             },
             // `InferenceProfile::Fast` (`quality=standard`, Int8Mma + Sol 4+4) and any future
-            // non-exhaustive profiles: quality-first RGB-guided `8×8` tile PCRG + FP8 KvCache
-            // with 1 mid-loop refresh at `sol_dense_steps`.
+            // non-exhaustive profiles: quality-first RGB-guided `8×8` tile PCRG (strictly gated on
+            // `require_rgb_guide = true` so missing RGB guides never fall back to noisy latent
+            // pruning under Sol) + FP8 KvCache with 1 mid-loop refresh at `sol_dense_steps`.
             _ => Self {
                 pcrg: Some(PcrgPruneConfig {
                     anchor_every_frames: 8,
@@ -179,6 +182,7 @@ impl H3CondOptConfig {
                     rgb_spatial_flat_floor: 0.04,
                     rgb_detail_weight_cap: 2.5,
                     tile_score_quantile: 0.80,
+                    require_rgb_guide: true,
                 }),
                 kv_refresh_step: refresh,
                 ..Self::default()
@@ -1669,6 +1673,7 @@ impl Ref2VaPackedPlan {
 
         let old_total = self.total_tokens();
         let mut summary = H3PcrgSummary::default();
+        let mut rgb_guided_videos = 0usize;
         let mut weighted_spatial_energy_sum = 0.0_f64;
         let mut weighted_spatial_p30_sum = 0.0_f64;
         let mut weighted_temporal_p15_sum = 0.0_f64;
@@ -1680,6 +1685,9 @@ impl Ref2VaPackedPlan {
         let mut span_replacements: Vec<(usize, usize, Vec<usize>)> =
             Vec::with_capacity(targets.len());
         for t in targets {
+            if cfg.require_rgb_guide && t.rgb_guide.is_none() {
+                continue;
+            }
             let clean_packed =
                 patchify_video_latents(t.clean_data, t.channels, t.frames, t.height, t.width)?;
             let res = prune_static_video_tokens_2d_with_rgb_guide(
@@ -1697,7 +1705,9 @@ impl Ref2VaPackedPlan {
             summary.total_video_tokens += res.total_tokens;
             summary.kept_video_tokens += res.kept_tokens;
             summary.pruned_video_tokens += res.pruned_tokens;
-            summary.rgb_guided |= res.rgb_guided;
+            if res.rgb_guided {
+                rgb_guided_videos += 1;
+            }
             weighted_spatial_energy_sum += f64::from(res.mean_spatial_energy) * w_tok;
             weighted_spatial_p30_sum += f64::from(res.spatial_floor_p30) * w_tok;
             weighted_temporal_p15_sum += f64::from(res.temporal_noise_p15) * w_tok;
@@ -1724,7 +1734,10 @@ impl Ref2VaPackedPlan {
                 .collect();
             span_replacements.push((span_start, res.total_tokens, ordered_packed));
         }
-        if summary.total_video_tokens > 0 {
+        let homogeneous_units =
+            rgb_guided_videos == 0 || rgb_guided_videos == summary.videos_pruned;
+        summary.rgb_guided = summary.videos_pruned > 0 && rgb_guided_videos == summary.videos_pruned;
+        if summary.total_video_tokens > 0 && homogeneous_units {
             let denom = summary.total_video_tokens as f64;
             summary.mean_spatial_energy = (weighted_spatial_energy_sum / denom) as f32;
             summary.spatial_floor_p30 = (weighted_spatial_p30_sum / denom) as f32;
@@ -2616,6 +2629,7 @@ mod tests {
         assert_eq!(q_pcrg.max_keep_ratio, 1.0);
         assert!(q_pcrg.preserve_first_frame && q_pcrg.preserve_last_frame);
         assert_eq!(q_pcrg.tile_size, 8);
+        assert!(!q_pcrg.require_rgb_guide);
         assert!(quality.kv_cache_enabled);
         assert_eq!(quality.kv_refresh_step, Some(4));
 
@@ -2633,6 +2647,7 @@ mod tests {
         assert_eq!(f_pcrg.max_keep_ratio, 1.0);
         assert!(f_pcrg.preserve_first_frame && f_pcrg.preserve_last_frame);
         assert_eq!(f_pcrg.tile_size, 8);
+        assert!(f_pcrg.require_rgb_guide, "Fast must never fall back to noisy latent PCRG");
         assert!(fast.kv_cache_enabled);
         assert_eq!(fast.kv_policy, KvResidencyPolicy::Auto);
         assert_eq!(fast.kv_min_vram_bytes, H3_DEFAULT_KV_MIN_VRAM_BYTES);
@@ -2653,6 +2668,7 @@ mod tests {
         assert!((a_pcrg.min_keep_ratio - 0.20).abs() < 1e-6);
         assert!((a_pcrg.max_keep_ratio - 0.65).abs() < 1e-6);
         assert_eq!(a_pcrg.tile_size, 8);
+        assert!(!a_pcrg.require_rgb_guide);
         assert!(a_pcrg.preserve_first_frame && !a_pcrg.preserve_last_frame);
         assert!(aggressive.kv_cache_enabled);
         assert_eq!(aggressive.kv_refresh_step, None);
@@ -2943,5 +2959,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(sum_v, sum_g);
+
+        // --- Arm C: `Fast` (`require_rgb_guide = true`) skips pruning & reordering when RGB guide is absent ---
+        let mut unguided_plan =
+            Ref2VaPackedPlan::build(&text_tags, &vid_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
+        let static_clip = vec![1.0_f32; v_ch * frames * lh * lw];
+        let vis_static = [
+            VisualConditionLatent {
+                shape: [1, v_ch, 1, 4, 4],
+                data: &img_data,
+            },
+            VisualConditionLatent {
+                shape: [1, v_ch, frames, lh, lw],
+                data: &static_clip,
+            },
+        ];
+        let mut rng_u = DeterministicNormalRng::new(9);
+        pack_ref2va_noised_latents(&mut unguided_plan, &mut rng_u, &vis_static, &[], None, &[], v_ch)
+            .unwrap();
+        unguided_plan.unprotect_reference_videos(&vid_refs, 0).unwrap();
+        let snapshot = unguided_plan.clone();
+        let sum_noop = unguided_plan
+            .apply_pcrg_pruning(None, &vid_refs, &vis_static, 0, 0, &fast_pcrg)
+            .unwrap();
+        assert_eq!(sum_noop, H3PcrgSummary::default());
+        assert_eq!(unguided_plan, snapshot, "Fast require_rgb_guide=true must leave plan completely untouched without RGB guide");
+
+        // --- Arm D: Mixed RGB + latent videos never falsely claim `rgb_guided == true` or blend incompatible units ---
+        let mixed_refs = vec![
+            RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0),
+            RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0),
+        ];
+        let mut mixed_plan =
+            Ref2VaPackedPlan::build(&text_tags, &mixed_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
+        let vis_mixed = [
+            VisualConditionLatent {
+                shape: [1, v_ch, frames, lh, lw],
+                data: &noisy_clip,
+            },
+            VisualConditionLatent {
+                shape: [1, v_ch, frames, lh, lw],
+                data: &static_clip,
+            },
+        ];
+        let mut rng_m = DeterministicNormalRng::new(9);
+        pack_ref2va_noised_latents(&mut mixed_plan, &mut rng_m, &vis_mixed, &[], None, &[], v_ch)
+            .unwrap();
+        mixed_plan.unprotect_reference_videos(&mixed_refs, 0).unwrap();
+        let quality_pcrg = H3CondOptConfig::for_profile(InferenceProfile::Quality, 4)
+            .pcrg
+            .expect("Quality has PCRG");
+        let sum_mixed = mixed_plan
+            .apply_pcrg_pruning_with_rgb_guides(
+                None,
+                None,
+                &mixed_refs,
+                &vis_mixed,
+                &[Some(&rgb_guide), None],
+                0,
+                0,
+                &quality_pcrg,
+            )
+            .unwrap();
+        assert_eq!(sum_mixed.videos_pruned, 2);
+        assert!(!sum_mixed.rgb_guided, "mixed RGB+latent run must not falsely report rgb_guided=true");
+        assert_eq!(sum_mixed.effective_threshold, 0.0);
+        assert_eq!(sum_mixed.delta_p50, 0.0);
     }
 }

@@ -116,6 +116,11 @@ pub struct PcrgPruneConfig {
     /// `p85` behavior; RGB profiles typically use `0.75..=0.85`).
     #[serde(default = "default_tile_score_quantile")]
     pub tile_score_quantile: f32,
+    /// When `true`, refuse to fall back to noisy latent-space scoring if no [`PcrgRgbVideoGuide`]
+    /// is supplied: [`prune_static_video_tokens_2d_with_rgb_guide`] (and 1D/2D wrappers) return a
+    /// 100%-kept unpruned no-op result instead of pruning in latent space (`cr-623`).
+    #[serde(default)]
+    pub require_rgb_guide: bool,
 }
 
 const fn default_true() -> bool {
@@ -169,6 +174,7 @@ impl Default for PcrgPruneConfig {
             rgb_spatial_flat_floor: default_rgb_spatial_flat_floor(),
             rgb_detail_weight_cap: default_rgb_detail_weight_cap(),
             tile_score_quantile: default_tile_score_quantile(),
+            require_rgb_guide: false,
         }
     }
 }
@@ -199,6 +205,7 @@ impl PcrgPruneConfig {
             rgb_spatial_flat_floor: default_rgb_spatial_flat_floor(),
             rgb_detail_weight_cap: default_rgb_detail_weight_cap(),
             tile_score_quantile: default_tile_score_quantile(),
+            require_rgb_guide: false,
         }
     }
 }
@@ -271,27 +278,72 @@ fn latent_frame_pixel_range(
 
 impl PcrgRgbVideoGuide {
     /// Extract a compact per-latent-patch RGB spatiotemporal guide directly from contiguous RGB8
-    /// video frames `[num_pixel_frames, img_h, img_w, 3]` before Video VAE encoding (`cr-623`).
+    /// video frames `[num_pixel_frames, img_h, img_w, 3]` before Video VAE encoding (`cr-623`),
+    /// using the general VAE-agnostic linear temporal mapping (exact on `4n+1`).
+    ///
+    /// VAEs with non-uniform multi-clip temporal schedules (such as MiniMax-H3's `[1, 4, 4, 4, 4]`
+    /// per-17-frame clip encoder) should call [`Self::from_rgb8_with_frame_ranges`] with exact
+    /// per-latent `[f0, f1)` pixel frame windows.
     #[allow(clippy::too_many_arguments)]
     pub fn from_rgb8(
         rgb_frames: &[u8],
         num_pixel_frames: usize,
-        img_w: usize,
         img_h: usize,
+        img_w: usize,
         num_latent_frames: usize,
         frame_h: usize,
         frame_w: usize,
     ) -> Result<Self> {
+        if num_pixel_frames == 0 || num_latent_frames == 0 {
+            return Err(Error::Config(format!(
+                "PcrgRgbVideoGuide::from_rgb8 requires positive frame counts, got pixels={num_pixel_frames}, latents={num_latent_frames}"
+            )));
+        }
+        let latent_pixel_ranges: Vec<(usize, usize)> = (0..num_latent_frames)
+            .map(|t| latent_frame_pixel_range(t, num_latent_frames, num_pixel_frames))
+            .collect();
+        Self::from_rgb8_with_frame_ranges(
+            rgb_frames,
+            num_pixel_frames,
+            img_h,
+            img_w,
+            frame_h,
+            frame_w,
+            &latent_pixel_ranges,
+        )
+    }
+
+    /// Extract a compact per-latent-patch RGB spatiotemporal guide from contiguous RGB8 video
+    /// frames `[num_pixel_frames, img_h, img_w, 3]` using caller-supplied exact per-latent pixel
+    /// frame windows `latent_pixel_ranges` (`[f0, f1)` for each latent frame `t`; `cr-623`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_rgb8_with_frame_ranges(
+        rgb_frames: &[u8],
+        num_pixel_frames: usize,
+        img_h: usize,
+        img_w: usize,
+        frame_h: usize,
+        frame_w: usize,
+        latent_pixel_ranges: &[(usize, usize)],
+    ) -> Result<Self> {
+        let num_latent_frames = latent_pixel_ranges.len();
         if num_pixel_frames == 0
-            || img_w == 0
             || img_h == 0
+            || img_w == 0
             || num_latent_frames == 0
             || frame_h == 0
             || frame_w == 0
         {
             return Err(Error::Config(format!(
-                "PcrgRgbVideoGuide::from_rgb8 requires positive dims, got pixels=({num_pixel_frames}, {img_h}x{img_w}), latents=({num_latent_frames}, {frame_h}x{frame_w})"
+                "PcrgRgbVideoGuide::from_rgb8_with_frame_ranges requires positive dims, got pixels=({num_pixel_frames}, {img_h}x{img_w}), latents=({num_latent_frames}, {frame_h}x{frame_w})"
             )));
+        }
+        for (t, &(f0, f1)) in latent_pixel_ranges.iter().enumerate() {
+            if f0 >= f1 || f1 > num_pixel_frames {
+                return Err(Error::Config(format!(
+                    "PcrgRgbVideoGuide::from_rgb8_with_frame_ranges invalid range [{f0}, {f1}) at latent frame {t} for num_pixel_frames={num_pixel_frames}"
+                )));
+            }
         }
         let row_stride = img_w
             .checked_mul(3)
@@ -353,6 +405,7 @@ impl PcrgRgbVideoGuide {
         // Reusable per-latent-frame scratch buffers so pixel reads stream linearly per frame.
         let mut sum_q = vec![[[0.0_f64; 3]; 4]; patches_per_frame];
         let mut first_q = vec![[[0.0_f32; 3]; 4]; patches_per_frame];
+        let mut prev_q = vec![[[0.0_f32; 3]; 4]; patches_per_frame];
         let mut intra_max = vec![0.0_f32; patches_per_frame];
         let mut rms_sum = vec![0.0_f64; patches_per_frame];
         let mut patch_mean = vec![[0.0_f32; 3]; patches_per_frame];
@@ -361,8 +414,7 @@ impl PcrgRgbVideoGuide {
         const INV_255: f64 = 1.0 / 255.0;
         const INV_255_SQ: f64 = 1.0 / (255.0 * 255.0);
 
-        for t in 0..num_latent_frames {
-            let (f0, f1) = latent_frame_pixel_range(t, num_latent_frames, num_pixel_frames);
+        for (t, &(f0, f1)) in latent_pixel_ranges.iter().enumerate() {
             let group_len = f1 - f0;
             sum_q.fill([[0.0_f64; 3]; 4]);
             intra_max.fill(0.0_f32);
@@ -420,15 +472,19 @@ impl PcrgRgbVideoGuide {
                         rms_sum[p] += frame_rms;
                         if fi_off == 0 {
                             first_q[p] = cur_q;
+                            prev_q[p] = cur_q;
                         } else {
                             let mut max_d = f64::from(intra_max[p]);
                             for q in 0..4 {
-                                let d = rgb_dist_f64(cur_q[q], first_q[p][q]);
+                                let d_first = rgb_dist_f64(cur_q[q], first_q[p][q]);
+                                let d_prev = rgb_dist_f64(cur_q[q], prev_q[p][q]);
+                                let d = d_first.max(d_prev);
                                 if d > max_d {
                                     max_d = d;
                                 }
                             }
                             intra_max[p] = max_d as f32;
+                            prev_q[p] = cur_q;
                         }
                     }
                 }
@@ -1148,6 +1204,23 @@ fn prune_static_video_tokens_inner(
     }
 
     let rgb_guided = rgb_guide.is_some();
+    if cfg.require_rgb_guide && !rgb_guided {
+        return Ok(PcrgPruneResult {
+            keep_mask: vec![true; total_tokens],
+            kept_order: (0..total_tokens).collect(),
+            total_tokens,
+            kept_tokens: total_tokens,
+            pruned_tokens: 0,
+            kept_ratio: 1.0,
+            mean_spatial_energy: 0.0,
+            spatial_floor_p30: 0.0,
+            temporal_noise_p15: 0.0,
+            effective_threshold: cfg.rgb_delta_threshold,
+            delta_p50: 0.0,
+            delta_p75: 0.0,
+            rgb_guided: false,
+        });
+    }
     if total_tokens == 0 {
         return Ok(PcrgPruneResult {
             keep_mask: Vec::new(),
@@ -1260,9 +1333,10 @@ fn prune_static_video_tokens_inner(
         && cfg.tile_size > 1
     {
         // Sol-block-coherent 2D whole-tile pruning (`cr-623`): evaluate and keep/drop whole
-        // `tile_size × tile_size` tiles (zero fragmented tiles!), using upper-tail `p85`
-        // detail-weighted motion inside each tile so any small face/hand/wardrobe corner retains
-        // all patches in its tile while static background tiles drop cleanly.
+        // `tile_size × tile_size` tiles (zero fragmented tiles!), using upper-tail
+        // `cfg.tile_score_quantile` detail-weighted motion inside each tile so any small
+        // face/hand/wardrobe corner retains all patches in its tile while static background tiles
+        // drop cleanly.
         struct TileRecord {
             tile_id: usize,
             frame: usize,
@@ -2263,6 +2337,7 @@ mod tests {
         assert!((decoded.rgb_spatial_flat_floor - 0.04).abs() < 1e-6);
         assert!((decoded.rgb_detail_weight_cap - 2.5).abs() < 1e-6);
         assert!((decoded.tile_score_quantile - 0.85).abs() < 1e-6);
+        assert!(!decoded.require_rgb_guide);
         for bad_auto in [
             PcrgPruneConfig {
                 auto_noise_floor_multiplier: -0.5,
@@ -2643,8 +2718,8 @@ mod tests {
         let guide = PcrgRgbVideoGuide::from_rgb8(
             &rgb,
             num_pixel_frames,
-            img_w,
             img_h,
+            img_w,
             num_latent_frames,
             frame_h,
             frame_w,
@@ -2769,7 +2844,7 @@ mod tests {
                 rgb[off3..off3 + 3].fill(0);
             }
         }
-        let guide = PcrgRgbVideoGuide::from_rgb8(&rgb, pix_n, img_w, img_h, lat_n, fh, fw).unwrap();
+        let guide = PcrgRgbVideoGuide::from_rgb8(&rgb, pix_n, img_h, img_w, lat_n, fh, fw).unwrap();
         // Latent frame 0 (single pixel frame 0) has zero intra motion.
         assert_eq!(guide.intra_temporal_motion[0], 0.0);
         // Latent frame 1, patch (0,0) (idx = 4): group mean equals `[100/255; 3]` (inter_delta == 0!),
@@ -2781,6 +2856,37 @@ mod tests {
             guide.intra_temporal_motion[flash_idx]
         );
         assert_eq!(guide.intra_temporal_motion[flash_idx + 1], 0.0);
+
+        // 3. Rapid f1 -> f2 reversal `[100, 109, 91, 100]` (`+9/255` then `-18/255`!):
+        //    Each frame differs from `first_q` by only `9/255 = 0.0353 < 0.045`, but `prev_q`
+        //    catches the full `18/255 = 0.0706 > 0.045` peak-to-peak swing!
+        let mut rev_rgb = vec![100u8; 5 * img_h * img_w * 3];
+        for y in 0..4 {
+            for x in 0..4 {
+                rev_rgb[(2 * img_h * img_w + y * img_w + x) * 3..][..3].fill(109);
+                rev_rgb[(3 * img_h * img_w + y * img_w + x) * 3..][..3].fill(91);
+            }
+        }
+        let rev_guide =
+            PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(&rev_rgb, 5, img_h, img_w, fh, fw, &[(0, 1), (1, 5)])
+                .unwrap();
+        let rev_motion = rev_guide.intra_temporal_motion[fh * fw];
+        assert!(
+            rev_motion > 0.065,
+            "prev_q tracking must catch [100, 109, 91, 100] reversal at full 18/255 amplitude (~0.0706), got {rev_motion}"
+        );
+        assert!(
+            PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(&rev_rgb, 5, img_h, img_w, fh, fw, &[])
+                .is_err()
+        );
+        assert!(
+            PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(&rev_rgb, 5, img_h, img_w, fh, fw, &[(2, 2)])
+                .is_err()
+        );
+        assert!(
+            PcrgRgbVideoGuide::from_rgb8_with_frame_ranges(&rev_rgb, 5, img_h, img_w, fh, fw, &[(0, 6)])
+                .is_err()
+        );
 
         let lat = vec![1.0_f32; lat_n * fh * fw * 2];
         let cfg = PcrgPruneConfig {
@@ -2994,5 +3100,37 @@ mod tests {
             )
             .is_err()
         );
+
+        // 4. `require_rgb_guide = true` with `rgb_guide = None` returns an exact 100%-kept no-op
+        //    even on a completely static clip (never falling back to latent-space pruning).
+        let static_lat = vec![1.0_f32; 6 * 8 * 8 * 2];
+        for tile_size in [0usize, 8usize] {
+            let req_cfg = PcrgPruneConfig {
+                anchor_every_frames: 0,
+                min_keep_ratio: 0.0,
+                max_keep_ratio: 0.5,
+                tile_size,
+                require_rgb_guide: true,
+                ..PcrgPruneConfig::adaptive()
+            };
+            let noop = prune_static_video_tokens_2d_with_rgb_guide(
+                &static_lat,
+                6,
+                8,
+                8,
+                2,
+                None,
+                None,
+                &req_cfg,
+            )
+            .unwrap();
+            assert_eq!(noop.total_tokens, 6 * 64);
+            assert_eq!(noop.kept_tokens, 6 * 64);
+            assert_eq!(noop.pruned_tokens, 0);
+            assert!((noop.kept_ratio - 1.0).abs() < 1e-6);
+            assert!(!noop.rgb_guided);
+            assert_eq!(noop.keep_mask, vec![true; 6 * 64]);
+            assert_eq!(noop.kept_order, (0..(6 * 64)).collect::<Vec<_>>());
+        }
     }
 }
