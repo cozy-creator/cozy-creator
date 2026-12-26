@@ -479,7 +479,7 @@ pub mod ops {
         }
         match last {
             Some(Ok(divided)) => {
-                req.warn("prompt", "something the prompt has in quotation marks isn't in the segments".into());
+                req.warn("prompt", "something the prompt has in quotation marks isn't in the segments");
                 Ok(divided)
             }
             Some(Err(why)) => Err(refused(&why)),
@@ -723,7 +723,7 @@ pub use ops::{DIVIDE, DIVIDE_REGISTRATION, ENHANCE, ENHANCE_REGISTRATION};
 pub fn package() -> TypedEntrypointPackage {
     TypedEntrypointPackage::new(&prompt_enhancer::SPEC)
         .with_entrypoint(&ENHANCE_REGISTRATION, prepare_enhance)
-        .with_entrypoint(&DIVIDE_REGISTRATION, |_, _| Ok(EntrypointPrepareHints::typed("divide")))
+        .with_entrypoint(&DIVIDE_REGISTRATION, |_: &prompt_enhancer::DivideInput, _| Ok(EntrypointPrepareHints::typed("divide")))
 }
 
 #[cfg(test)]
