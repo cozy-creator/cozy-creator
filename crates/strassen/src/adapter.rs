@@ -149,11 +149,12 @@ pub enum InferenceProfile {
     /// Fast profile: per-`ArchClass` dense (`Int8Mma` on `MmaSync`, `Cudnn` on datacenter
     /// `Wgmma` / `Tcgen05` until a native 8-bit dense kernel beats cuDNN) and H3 Sol `4+4` (Turbo)
     /// / `10+20` (Regular) / `1+rest` (Regenerate-2K) at `tau = 1.0`, with exact 16-bit outlier
-    /// layers and consumer INT8 H3 Video VAE.
+    /// layers and consumer INT8 H3 Video VAE. Image models thin what is flat in several references: a plain wall's colour and small
+    /// writing may change.
     Fast,
     /// Opt-in aggressive profile: tighter H3 Sol window (`2+6` Turbo / `6+24` Regular / `0+all`
     /// `tau = 1.75` Regenerate-2K) and per-`ArchClass` 8-bit dense on image DiTs — strictly zero
-    /// 4-bit attention defaults.
+    /// 4-bit attention defaults. References are thinned more than in `Fast`.
     Aggressive,
 }
 

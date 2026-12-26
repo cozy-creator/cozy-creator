@@ -266,10 +266,9 @@ impl Qwen2PrefixOptPolicy {
     /// Derive the default prefix KV-cache + spatial reference compression policy for an
     /// [`InferenceProfile`]:
     /// - `Exact`: lossless BF16 3-tier `KvCache` (`Auto`), zero spatial reference compression.
-    /// - `Quality` (production default): FP8 E4M3FN only where BF16 has no room on the card +
-    ///   multi-ref `SpatialRefPruneConfig::conservative()` (`0.025`/`0.035` RGB thresholds,
-    ///   `max_keep_ratio = 1.0`, `min_refs = 2`, protecting `<image1>` on edit/outpaint/upscale).
-    /// - `Fast`: FP8 E4M3FN 3-tier `KvCache` + multi-ref `SpatialRefPruneConfig::default()`.
+    /// - `Quality` (production default): FP8 E4M3FN only where BF16 has no room on the card, zero spatial reference compression.
+    /// - `Fast`: FP8 E4M3FN 3-tier `KvCache` + multi-ref `SpatialRefPruneConfig::default()` (`min_refs = 2`, protecting `<image1>`
+    ///   on edit/outpaint/upscale).
     /// - `Aggressive`: FP8 E4M3FN 3-tier `KvCache` + multi-ref
     ///   `SpatialRefPruneConfig::aggressive()`.
     pub fn for_profile(profile: InferenceProfile) -> Self {
@@ -2698,13 +2697,11 @@ mod tests {
                         None
                     );
                     let quality_policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality);
-                    assert_eq!(
-                        quality_policy.spatial_prune,
-                        Some(SpatialRefPruneConfig::conservative())
-                    );
+                    assert_eq!(quality_policy.spatial_prune, None);
+                    let quality_policy = Qwen2PrefixOptPolicy { spatial_prune: Some(SpatialRefPruneConfig::conservative()), ..quality_policy };
 
                     // Exercise RGB-guided wiring (`Some(&rgb_guides)`) with noisy unit-variance
-                    // latents (where `None` drops 0 tokens) under `Quality` profile.
+                    // latents (where `None` drops 0 tokens).
                     let noisy_r1_vals: Vec<f32> = (0..4 * in_c)
                         .map(|i| (((i * 37 + 11) % 23) as f32 / 11.5) - 1.0)
                         .collect();
@@ -2745,6 +2742,17 @@ mod tests {
                     )
                     .await?;
                     assert_eq!(noisy_none_stats.refs_compressed, 0, "noisy latents without RGB guide must drop 0");
+                    let (_, lone_coords, _) = maybe_compress_qwen2_ref_latents(
+                        req,
+                        vec![noisy_r2_t.clone()],
+                        &ref_grids[1..],
+                        Some(&rgb_guides[1..]),
+                        in_c,
+                        false,
+                        &quality_policy,
+                    )
+                    .await?;
+                    assert!(lone_coords.is_none(), "a lone reference stays whole");
                     let (_, rgb_comp_coords, rgb_stats) = maybe_compress_qwen2_ref_latents(
                         req,
                         vec![noisy_r1_t, noisy_r2_t],
@@ -2757,7 +2765,7 @@ mod tests {
                     .await?;
                     assert_eq!(rgb_stats.refs_compressed, 1);
                     assert_eq!(rgb_stats.tokens_before, 40);
-                    assert!(rgb_stats.tokens_after < 28, "expected RGB-guided ref2 compression under Quality, got {}", rgb_stats.tokens_after);
+                    assert!(rgb_stats.tokens_after < 28, "expected RGB-guided ref2 compression, got {}", rgb_stats.tokens_after);
                     let rgb_comp = rgb_comp_coords.as_ref().expect("RGB-guided ref2 must be compressed");
                     assert!(rgb_comp[0].is_none(), "protected <image1> must stay uncompressed");
                     assert!(rgb_comp[1].is_some(), "RGB-guided <image2> must be spatially compressed");
