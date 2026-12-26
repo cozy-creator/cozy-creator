@@ -1098,18 +1098,6 @@ impl Doc {
         if let Some(ef) = written.get("edit_frame").filter(|v| !v.is_null()) {
             payload.insert("edit_frame".to_owned(), ef.clone());
         }
-        if let Some(dur) = written.get("duration_s").filter(|v| !v.is_null()) {
-            payload.insert("duration_s".to_owned(), dur.clone());
-        }
-        if let Some(dur) = written.get("duration").filter(|v| !v.is_null()) {
-            payload.insert("duration".to_owned(), dur.clone());
-        }
-        if let Some(hear) = written.get("hear_source_audio").filter(|v| !v.is_null()) {
-            payload.insert("hear_source_audio".to_owned(), hear.clone());
-        }
-        if let Some(gen_audio) = written.get("generate_audio").filter(|v| !v.is_null()) {
-            payload.insert("generate_audio".to_owned(), gen_audio.clone());
-        }
         if let Some(tool) = asset.tool.as_deref().filter(|s| !s.trim().is_empty()) {
             payload.insert("tool".to_owned(), json!(tool));
         }
@@ -2483,6 +2471,21 @@ mod tests {
         assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+    }
+
+    /// Else a box whose rewrite an earlier build saved gets another one, and with it another video for the same seed (xs-291).
+    #[test]
+    fn a_saved_rewrite_stands_whatever_length_and_sound_are_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let basis = |more: Vec<(&str, Value)>| {
+            let fields = [("node_kind", json!("video")), ("tool", json!("minimax-h3/generate")), ("prompt", json!("she runs over the bridge"))];
+            let fields = fields.into_iter().chain(more).map(|(field, value)| (field.to_owned(), value)).collect();
+            let written = Written { head: vec![], boxes: vec![Boxed { id: "s".into(), name: "shot".into(), fields, at: None }] };
+            let lock = Lock::default();
+            Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap().stand(&lock)[0].basis.clone().unwrap()
+        };
+        assert_eq!(basis(vec![("duration_s", json!(8)), ("hear_source_audio", json!(true)), ("generate_audio", json!(false))]), basis(vec![]));
+        assert_ne!(basis(vec![("aspect_ratio", json!("1:1"))]), basis(vec![]));
     }
 
     #[test]

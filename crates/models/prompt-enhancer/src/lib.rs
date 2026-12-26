@@ -24,8 +24,7 @@ use std::path::PathBuf;
 
 use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
 use api::param_inference::{
-    InferableParamSpec, extract_json_object_lenient, extract_last_json_object_with_any_key,
-    sanitize_param_value, strip_markdown_fence,
+    InferableParamSpec, sanitize_param_value, strip_markdown_fence,
 };
 use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
 use cozy_plugin_spec::StagedInputs;
@@ -401,82 +400,29 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
     out
 }
 
-/// Returns `true` when `cleaned` / `unfenced` clearly attempted a structured JSON envelope
-/// (e.g. truncated/broken JSON or ```` ```json ```` block) so we fail validation cleanly and fall
-/// back to the user's original prompt rather than leaking malformed JSON as visual prose.
-fn looks_like_broken_json_envelope(cleaned: &str, unfenced: &str) -> bool {
-    let trimmed = cleaned.trim();
-    if trimmed
-        .as_bytes()
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"```json"))
-    {
-        return true;
-    }
-    unfenced.starts_with('{')
-        && (unfenced.contains("\"prompt\"")
-            || unfenced.contains("\"rewritten_prompt\"")
-            || unfenced.contains("\"params\""))
+/// Whether `text` holds the asked-for object or a part of it, however it's quoted.
+fn holds_envelope(text: &str) -> bool {
+    let after = |key: &str| text.match_indices(key).any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'));
+    text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
 }
 
-/// Parse a Qwen-4 structured `{"prompt": "...", "params": {...}}` envelope leniently, sanitizing
-/// `params` against `specs` (including 1-level nested objects such as
-/// `{"edit_frame": {"preserve_interior": true}}` -> `"edit_frame.preserve_interior"`).
-///
-/// - Falls back cleanly to plain text with empty `params` when Qwen-4 responds in plain prose
-///   (even if the prose contains incidental braces such as `{x}`).
-/// - Returns empty prompt `""` (triggering clean `ValidationError::Empty` -> raw prompt fallback)
-///   when the reply was clearly a malformed/prompt-less JSON envelope.
-fn parse_qwen4_structured_reply(
-    raw: &str,
-    specs: &[InferableParamSpec],
-) -> (String, BTreeMap<String, Value>) {
+/// The prompt and the sanitized `params` of a structured reply. Plain text without any such object is the prompt as it
+/// stands. Anything else gives `""`, a failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
+fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Value>) {
     let cleaned = api::think::strip_think_blocks(raw);
-    let unfenced = strip_markdown_fence(&cleaned);
-    let parsed = extract_json_object_lenient(raw)
-        .filter(|m| m.contains_key("prompt") || m.contains_key("rewritten_prompt"))
-        .or_else(|| {
-            extract_last_json_object_with_any_key(unfenced, &["prompt", "rewritten_prompt"])
-        });
-    let Some(map) = parsed else {
-        let direct_json_obj =
-            serde_json::from_str::<Value>(unfenced).is_ok_and(|v| v.is_object());
-        if direct_json_obj || looks_like_broken_json_envelope(&cleaned, unfenced) {
-            return (String::new(), BTreeMap::new());
-        }
-        return (raw.to_owned(), BTreeMap::new());
+    let text = strip_markdown_fence(&cleaned);
+    let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) else {
+        let prompt = if holds_envelope(text) { String::new() } else { raw.to_owned() };
+        return (prompt, BTreeMap::new());
     };
-    let prompt_str = map
-        .get("prompt")
-        .or_else(|| map.get("rewritten_prompt"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let mut sanitized = BTreeMap::new();
-    if let Some(Value::Object(raw_params)) = map.get("params") {
-        // First handle 1-level nested objects (e.g. `{"edit_frame": {"preserve_interior": true}}`),
-        // then apply flat keys so explicit dotted keys take precedence if both appear.
-        for (key, val) in raw_params {
-            if let Value::Object(nested) = val {
-                for (sub_key, sub_val) in nested {
-                    let dotted = format!("{key}.{sub_key}");
-                    if let Some(spec) = specs.iter().find(|s| s.name == dotted)
-                        && let Some(clean) = sanitize_param_value(sub_val, spec)
-                    {
-                        sanitized.entry(dotted).or_insert(clean);
-                    }
-                }
-            }
-        }
-        for (key, val) in raw_params {
-            if let Some(spec) = specs.iter().find(|s| s.name == *key)
-                && let Some(clean) = sanitize_param_value(val, spec)
-            {
-                sanitized.insert(key.clone(), clean);
-            }
-        }
-    }
-    (prompt_str, sanitized)
+    let prompt = reply.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let params = (reply.get("params").and_then(Value::as_object).into_iter().flatten())
+        .filter_map(|(key, value)| {
+            let spec = specs.iter().find(|spec| spec.name == *key)?;
+            Some((key.clone(), sanitize_param_value(value, spec)?))
+        })
+        .collect();
+    (prompt, params)
 }
 
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
@@ -1060,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn enhance_qwen4_structured_params_parses_leniently_sanitizes_and_falls_back_to_plain_text() {
+    fn enhance_qwen4_structured_reply_is_the_object_or_plain_text_or_a_failed_rewrite() {
         let dir = tempfile::tempdir().expect("tempdir");
         let inferable = json!([
             {
@@ -1083,7 +1029,7 @@ mod tests {
             "inferable_params": inferable,
         });
 
-        // 1. Lenient fenced JSON envelope + drops unknown/out-of-range keys cleanly.
+        // 1. The object, thought about and fenced, and it drops unknown/out-of-range keys cleanly.
         let (ok, calls) = run_enhance_with_mock(
             req.clone(),
             StagedInputs::new(),
@@ -1146,65 +1092,28 @@ mod tests {
             assert!(utf8_out.params.is_empty());
         }
 
-        // 3. Valid JSON envelope followed by trailing commentary containing `{}` still extracts prompt + params.
-        let (trailing_ok, _) = run_enhance_with_mock(
-            req.clone(),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["{\"prompt\":\"A wide alpine sunset at dusk.\",\"params\":{\"aspect_ratio\":\"16:9\"}} Note: {chose wide framing}"],
-                "finish_reason": "stop"
-            }),
-        );
-        let trailing_out: EnhanceOutput =
-            serde_json::from_value(trailing_ok.expect("trailing-brace JSON parses")).unwrap();
-        assert_eq!(trailing_out.prompt, "A wide alpine sunset at dusk.");
-        assert_eq!(trailing_out.params.get("aspect_ratio"), Some(&json!("16:9")));
-
-        // 4. Broken/truncated JSON envelope or JSON object missing `"prompt"` fails validation cleanly
-        //    rather than leaking malformed JSON as a visual prompt.
-        for bad_json in [
-            "{\"prompt\":\"A wide sunset.\",\"params\":{\"aspect_ratio\":\"16:9\"",
-            "{\"params\":{\"aspect_ratio\":\"16:9\"}}",
+        // 3. Anything else that holds the object or a part of it is a failed rewrite, never a prompt.
+        for bad in [
+            r#"{"prompt":"A wide sunset.","params":{"aspect_ratio":"16:9""#,
+            r#"{"params":{"aspect_ratio":"16:9"}}"#,
             "```json\n{\"prompt\": broken}\n```",
+            r#"{"prompt":{"summary":"A wide sunset."},"params":{}}"#,
+            r#"{"prompt":"A wide sunset.","params":{}} Note: {chose wide framing}"#,
+            r#"Enhanced result: {"prompt":"A wide sunset.","params":{"duration_s":10"#,
+            r#"Enhanced result: {"pro"#,
+            "{'prompt': 'A wide sunset.', 'params': {'duration_s': 10}}",
+            r#""prompt": "A wide sunset.", "params": {"duration_s": 10}"#,
+            "{\"prompt\":\"summary:\nA wide sunset.\",\"params\":{}}",
+            r#"A terminal shows the line {"prompt": "login"} in green letters, rain on the window."#,
         ] {
-            let (err, _) = run_enhance_with_mock(
+            let (answer, _) = run_enhance_with_mock(
                 req.clone(),
                 StagedInputs::new(),
                 dir.path().to_path_buf(),
-                json!({ "texts": [bad_json], "finish_reason": "stop" }),
+                json!({ "texts": [bad], "finish_reason": "stop" }),
             );
-            assert!(
-                err.is_err(),
-                "malformed JSON envelope must fail validation instead of leaking as prose: {bad_json}"
-            );
+            assert!(answer.is_err(), "{bad} became {answer:?}");
         }
-
-        // 5. Flattens 1-level nested objects in `params` onto dotted inferable specs.
-        let nested_req = json!({
-            "prompt": "Extend the sky around the cabin",
-            "target_model": "qwen-image-2/image",
-            "inferable_params": [{
-                "name": "edit_frame.preserve_interior",
-                "type": "bool",
-                "default": false
-            }]
-        });
-        let (nested_ok, _) = run_enhance_with_mock(
-            nested_req,
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["{\"prompt\":\"Extend the twilight sky around the cabin naturally.\",\"params\":{\"edit_frame\":{\"preserve_interior\":true}}}"],
-                "finish_reason": "stop"
-            }),
-        );
-        let nested_out: EnhanceOutput =
-            serde_json::from_value(nested_ok.expect("nested param flattening succeeds")).unwrap();
-        assert_eq!(
-            nested_out.params.get("edit_frame.preserve_interior"),
-            Some(&json!(true))
-        );
     }
 
     #[test]
