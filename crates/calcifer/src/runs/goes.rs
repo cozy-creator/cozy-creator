@@ -11,22 +11,23 @@ pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
     Grid::new(on.fps, FrameGrid::new(on.every, on.offset, on.least, on.most), on.carries)
 }
 
-/// The most seconds `field` of a call of `callable` takes where it's the length of what's made in several goes.
-pub(crate) fn most_seconds(callable: &Callable, field: &str) -> Option<f64> {
-    let on = callable.goes_on.as_ref().filter(|on| on.length == field)?;
+/// The field of a call of `callable` with `payload` that is the length of what's made in several goes, and the most seconds it takes.
+pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
+    let on = callable.goes_on.as_ref()?;
+    // One that goes on from a take of its own already says how its first go begins, and is one go.
+    if payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null()) {
+        return None;
+    }
     grid(on)?;
     let adds = on.most.saturating_sub(on.carries) / on.every * on.every;
-    Some((f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor())
+    Some((&on.length, (f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor()))
 }
 
 /// The frame each go of a call of `callable` with `payload` ends at; None if one is enough, or it makes only one.
 fn ends(callable: &Callable, payload: &Map<String, Value>) -> Option<Vec<u32>> {
-    let on = callable.goes_on.as_ref()?;
-    let seconds = payload.get(&on.length)?.as_f64()?.min(most_seconds(callable, &on.length)?);
-    let frames = (seconds * f64::from(on.fps)).round() as u32;
-    // One that goes on from a take of its own already says how its first go begins.
-    let goes_on = payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null());
-    grid(on).filter(|_| frames > on.most && !goes_on).map(|grid| grid.ends(frames, false))
+    let (on, (length, most)) = (callable.goes_on.as_ref()?, longest(callable, payload)?);
+    let frames = (payload.get(length)?.as_f64()?.min(most) * f64::from(on.fps)).round() as u32;
+    grid(on).filter(|_| frames > on.most).map(|grid| grid.ends(frames, false))
 }
 
 /// How many goes a call of `callable` with `payload` has.
@@ -78,6 +79,9 @@ mod tests {
     fn a_minute_is_made_in_five_goes_each_from_the_end_of_the_last() {
         assert!(asked(json!({"duration_s": 15.0, "prompt": "a fox"}), true).is_none());
         assert!(asked(json!({"duration_s": 60.0, "prompt": "a fox", "pickup": {"take": "x", "out_frame": 24}}), true).is_none());
+        let generate = api::builtins::find("minimax-h3").unwrap().interface().callables.into_iter().find(|callable| callable.name == "generate").unwrap();
+        let most = |payload: Value| longest(&generate, payload.as_object().unwrap()).map(|(field, most)| (field.to_owned(), most));
+        assert_eq!((most(json!({})), most(json!({"pickup": {"out_frame": 24}}))), (Some(("duration_s".to_owned(), 907.0)), None));
         let prompt = json!({"text": "<Amy> walks.", "references": [{"key": "Amy", "type": "image", "file": "sha256:aa"}]});
         let mut goes = asked(json!({"duration_s": 60.0, "prompt": prompt, "first_frame": "sha256:aa", "last_frame": "sha256:aa", "seed": 7}), true).unwrap();
         assert_eq!((goes.count(), goes.said().as_str(), goes.divide), (5, "segment 1 of 5", true));

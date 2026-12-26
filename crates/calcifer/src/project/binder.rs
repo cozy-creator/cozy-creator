@@ -2047,6 +2047,8 @@ impl<'a> Binder<'a> {
                 self.warn(format!("{of}'s {key} applies {}, so Cozy ignored {} and used the default.", declared.said(&when), shown(&given)));
             }
         }
+        // The length of what's made in as many goes as it takes.
+        let longest = crate::runs::goes::longest(self.call.callable, fields).filter(|_| self.call.pickup.is_none());
         for field in &declared.fields {
             let key = field.name.as_str();
             let Some(value) = fields.get_mut(key) else {
@@ -2062,8 +2064,7 @@ impl<'a> Binder<'a> {
             match field.ty.plain() {
                 Type::Int | Type::Float if value.is_number() => {
                     let (low, high) = limits(field);
-                    // The length of what's made in as many goes as it takes.
-                    let high = crate::runs::goes::most_seconds(self.call.callable, key).or(high);
+                    let high = longest.filter(|(length, _)| *length == key).map(|(_, most)| most).or(high);
                     let at = value.as_f64().unwrap_or_default();
                     let held = at.clamp(low.unwrap_or(f64::NEG_INFINITY), high.unwrap_or(f64::INFINITY));
                     if held != at {
