@@ -74,6 +74,9 @@ export function toolMatches(actual: string | null | undefined, expected: string)
   return Boolean(a && e) && (a === e || a.endsWith(`/${e}`))
 }
 
+/** After a box's file: its prompt is sent as it's written, so nothing is rewritten while it's typed. */
+export const AS_WRITTEN = '  rewriter: "off"\n'
+
 /** A box for one shot of 5 seconds with sound, the shortest that `minimax-h3/generate` makes. */
 export function buildVideoShotYaml(nodeName: string, videoTool: string, prompt: string, seed: number): VideoShotPlan {
   return {
