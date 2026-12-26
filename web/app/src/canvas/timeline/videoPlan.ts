@@ -9,6 +9,25 @@ export interface GenerationSpan {
   end: number
   cut: boolean
   prompt: string
+  /** Qwen4's division of a shot that's longer than its model makes in one go (cl-1580): what holds in all of it, and what happens in each
+   *  part. A line between two parts is no cut. Absent until it's divided. */
+  same?: Same
+  segments?: Part[]
+}
+
+export interface Same {
+  people: string[]
+  place: string
+  light: string
+  camera: string
+  sound: string
+}
+
+/** Frames of the timeline, the end not included, as a span's. */
+export interface Part {
+  start: number
+  end: number
+  prompt: string
 }
 
 export interface VideoPlan {
