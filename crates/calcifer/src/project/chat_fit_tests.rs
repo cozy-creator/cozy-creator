@@ -222,7 +222,8 @@ impl Chat {
         };
         tokio::time::timeout(Duration::from_secs(120), waits).await.unwrap_or_else(|_| {
             let heard: Vec<_> = self.model.heard().iter().map(|heard| (heard.summary, heard.refused, heard.messages().len())).collect();
-            panic!("{what} didn't come\nasks: {:#?}\nended: {:?}\nheard: {heard:?}", self.project.folder.walk_now().unwrap().walk.asks, self.project.jobs.board().ended)
+            let walk = self.project.folder.walk_now().unwrap();
+            panic!("{what} didn't come\nasks: {:#?}\nin line: {:#?}\npending: {:?}\nended: {:?}\nheard: {heard:?}", walk.walk.asks, walk.walk.messages, walk.pending.keys(), self.project.jobs.board().ended)
         });
     }
 
@@ -327,9 +328,11 @@ impl Chat {
         store.journal_read(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM runs WHERE idempotency_key LIKE ?1 || '%'", [prefix], |row| row.get(0))?)).unwrap()
     }
 
+    /// As its process ends: nothing of it goes on, or it would send and cancel runs beside the one that starts after it.
     pub(super) async fn down(self) -> (tempfile::TempDir, Arc<Model>) {
         self.answering.abort();
         self.api.down().await.unwrap();
+        let _ = tokio::task::block_in_place(|| super::stop(&self.api, &self.project));
         (self.root, self.model)
     }
 }
