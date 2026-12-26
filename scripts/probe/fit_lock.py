@@ -8,9 +8,10 @@ def locked(p, when):
     check(f"{when}: it locks within 5 s", o.code == 0 and state == "locked" and all_of_it < 5, (o, state, all_of_it)); return took
 def opened(g, p):
     o = p.unlock(); check("it's unlocked", o.code == 0, o); g.open(); g.page.wait_for_timeout(2500)
+of = {case: Project(h, f"encrypted-{case}") for case in ("summing", "waiting")}; installed(of["summing"]); [chatted(p) for p in of.values()]
 with sync_playwright() as pw:
     for case in ("summing", "waiting"):
-        p = Project(h, f"encrypted-{case}"); installed(p) if case == "summing" else None; chatted(p); g = Page(pw, p)
+        p = of[case]; g = Page(pw, p)
         try:
             if case == "summing": locked(p, "with nothing going on"); opened(g, p)
             tight(g, SLOW); g.till("how far it is", lambda: "so far" in g.says(), 20)
