@@ -16,7 +16,7 @@ export interface Hit { name: string; part: Part }
 /** Every colour comes from the page's tokens (tokens.css), read once per theme. */
 export interface Palette {
   card: number; well: number; line: number; ink: number; mute: number; select: number
-  queued: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
+  queued: number; paused: number; running: number; unseen: number; failed: number; ember: number; ember2: number; slot: number; check: string; check2: string
   box: number; edge: number; edgeAlpha: number; shade: number; shadeAlpha: number
   line2: number; mark: number; markAlpha: number; mark2: number; mark2Alpha: number
   noteBg: number; noteEdge: number; noteEdgeAlpha: number; noteLatch: number; noteLatchAlpha: number
@@ -813,7 +813,7 @@ export class CardView {
         anim.load.visible = false
       }
       if (rendering) {
-        const color = show.state === "queued" ? env.palette.queued : env.palette.running
+        const color = show.state === "queued" || show.state === "paused" ? env.palette.queued : env.palette.running
         const zoomBand = Math.round(Math.max(0.05, env.zoom) * 16)
         const ringKey = `${body.w}:${body.h}:${color}:${still ? 1 : 0}:${zoomBand}`
         if (anim.ringKey !== ringKey) {

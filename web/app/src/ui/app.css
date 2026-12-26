@@ -1157,7 +1157,8 @@ code {
   height: 10px;
   border-radius: 50%;
 }
-.state-dot.queued {
+.state-dot.queued,
+.state-dot.paused {
   background: var(--state-queued);
 }
 .state-dot.running {
