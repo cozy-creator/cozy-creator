@@ -2458,14 +2458,6 @@ pub struct Agreed {
     pub usd_micros_per_hour: i64,
 }
 
-/// An hourly price as it's told: `$1.44`, or `$1.441` where the Hub's has a tenth of a cent. Never less than it is, so that whoever types
-/// it as their limit gets a machine at that price.
-pub fn usd_an_hour(micros: i64) -> String {
-    let mills = micros.saturating_add(999) / 1000;
-    let places = if mills % 10 == 0 { 2 } else { 3 };
-    format!("${:.places$}", mills as f64 / 1e3)
-}
-
 /// `DELETE /v1/machines/{name}[?force=true]`: `changed` is false when it had ended already. While
 /// its runs' outputs have not landed it is refused `outputs_exporting`, unless `force`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

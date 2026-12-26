@@ -88,7 +88,7 @@ Useful flags:
 - `--input request.yaml` with inline `key=value` overrides.
 - `--model SLOT=REF` (repeatable) and `--lora ...` to override model/adapter slots.
 - `--file key=./path` to pass local media by content (Calcifer never reads arbitrary directories on remote machines).
-- `--on <machine>`, or `--on new:<card>` to rent a Linux GPU at a price you agree to first (`cozy machine rent` lists the cards and prices; with `--max-price 1.10` it costs at most $1.10 an hour, or nothing is rented); omit `--on` to let Cozy route to the fastest available machine.
+- `--on <machine>`, or `--on new:<card>` to rent a Linux GPU at a price you agree to first (`cozy machine rent` lists the cards and prices); omit `--on` to let Cozy route to the fastest available machine.
 - `-o <dir>` downloads outputs; `--json` emits machine-readable JSON/NDJSON; Ctrl-C stops following without canceling the run (`cozy run watch <N>` reattaches).
 - Local `.wasm` / `cozy.package/1` packages run as `./dir/function`.
 

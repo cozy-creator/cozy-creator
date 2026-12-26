@@ -67,9 +67,6 @@ struct Cli {
     /// Confirm actions without prompting.
     #[arg(long, short = 'y', global = true)]
     yes: bool,
-    /// The most you'd pay an hour for a machine this rents, in US dollars. If none costs that little, nothing is rented.
-    #[arg(long, global = true, value_name = "USD", value_parser = machine::usd_micros)]
-    max_price: Option<i64>,
     /// None: show the available commands.
     #[command(subcommand)]
     command: Option<Command>,
@@ -206,8 +203,7 @@ fn run_verb(notices: Option<&'static str>) -> ExitCode {
         return output::refuse(cli.json, &error);
     }
     let warnings = loaded.warnings.clone();
-    let mut ctx = Context::new(cli.json, cli.full, cli.yes, loaded, output::Term::detect());
-    ctx.max_price = cli.max_price;
+    let ctx = Context::new(cli.json, cli.full, cli.yes, loaded, output::Term::detect());
     for warning in &warnings {
         output::warn(warning);
     }
