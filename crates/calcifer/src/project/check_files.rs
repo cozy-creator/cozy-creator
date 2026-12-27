@@ -79,12 +79,6 @@ pub(crate) fn unless_sound(name: &str, path: &FsPath, sha256: &Digest) -> Option
     (folder::hash(path).ok()? != sha256.to_string()).then(|| damaged(name, path, sha256))
 }
 
-/// The hash that the file at `path` of a project is named by. None: it isn't named by one.
-pub(super) fn named_for(path: &FsPath) -> Option<Digest> {
-    path.parent().filter(|dir| dir.ends_with(folder::FILES))?;
-    format!("sha256:{}", path.file_stem()?.to_str()?).parse().ok()
-}
-
 /// The file at `path`, saved as `sha256`, is damaged, so `name` of a run can't be read: which file of its project it is, of what, and what helps.
 pub(super) fn damaged(name: &str, path: &FsPath, sha256: &Digest) -> Error {
     let sha256 = sha256.to_string();

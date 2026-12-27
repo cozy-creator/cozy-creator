@@ -1055,7 +1055,7 @@ impl Holding {
     pub(crate) async fn sound_file(&self, field: &str, written: &str, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
         let Some(path) = self.file(written).await? else { return Ok(None) };
         let digest = api::digests::of(memo, &path)?;
-        match check_files::named_for(&path).filter(|saved| *saved != digest) {
+        match api::digests::named_for(&path).filter(|saved| *saved != digest) {
             Some(saved) => Err(check_files::damaged(field, &path, &saved)),
             None => Ok(Some((path, digest))),
         }
