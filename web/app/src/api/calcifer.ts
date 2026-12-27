@@ -2033,6 +2033,19 @@ on: Array<On>, };
 export type MessageSend = { after?: string | null, on: Array<On>, };
 
 /**
+ * A rental that ended before it ever came up, though nobody ended it (cl-1799).
+ */
+export type MissedRental = {
+/**
+ * `The new RTX A4000 didn't come up and cost nothing: no rtx-a4000 x1 is on sale from any provider.`
+ */
+line: string,
+/**
+ * The card it was ordered with, and how many: what another try orders. None: not known, or as many as its order's default.
+ */
+sku?: string | null, gpus?: number | null, };
+
+/**
  * A model repository the machine holds.
  */
 export type Model = { repository: string, total_bytes: number, unique_bytes: number, checkpoints: Array<Checkpoint>, };
@@ -2323,7 +2336,11 @@ models?: Array<Removable>,
  * The model that rewrites its prompt, where the render can go sooner without it
  * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
  */
-rewriter?: string | null, };
+rewriter?: string | null,
+/**
+ * The machine that was rented for it and never came up, until it's sent again.
+ */
+missed?: MissedRental | null, };
 
 /**
  * Lifecycle phase of a node.

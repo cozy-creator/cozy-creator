@@ -356,6 +356,7 @@ struct CalciferRunGuard {
 
 impl Drop for CalciferRunGuard {
     fn drop(&mut self) {
+        crate::machines::lock(&self.api.calcifer.awaited).remove(&self.id);
         if !self.ended
             && let Err(err) = self.api.calcifer.cancel(&self.id)
         {
@@ -400,6 +401,16 @@ impl Asked {
         }
         self.guard.ended = true;
         if self.run.status != Status::Completed {
+            let missed = self.guard.api.machines.never_came(&self.run);
+            // Lost with a machine that takes nothing any more, it's asked again elsewhere. On one that stays it failed: its engine starts anew each
+            // time, and would again.
+            let gone = || self.run.machine.as_deref().is_some_and(|machine| self.guard.api.machines.gone(machine).is_some());
+            if self.run.reason.as_ref().is_some_and(|reason| reason.code == crate::project::UNSENT || reason.code == ::api::calcifer::MACHINE_LOST && gone()) {
+                let said = missed.as_ref().map(|missed| missed.line.clone()).or(self.run.reason.map(|reason| reason.message));
+                let mut unsent = Error::new(Kind::Unavailable, crate::project::UNSENT, said.unwrap_or_default());
+                unsent.metadata = missed.and_then(|missed| serde_json::to_value(missed).ok());
+                return Err(unsent);
+            }
             let said = self.run.reason.map(|reason| reason.message);
             return Err(Error::new(
                 Kind::Unavailable,
@@ -888,6 +899,7 @@ async fn submit_internal_run(
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
+            if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default()); }
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };

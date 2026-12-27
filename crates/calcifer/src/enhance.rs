@@ -161,8 +161,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    /// `no_room`: none of its machines has the disk space for its rewriter.
-    Skipped { note: String, no_room: bool },
+    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended.
+    Skipped { note: String, no_room: bool, unsent: Option<Error> },
     Off,
 }
 
@@ -438,7 +438,11 @@ impl EnhancerService {
                 Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
                 // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
                 Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, no_room: fail.error.code == "machine_disk_full" }),
+                Err(fail) => Ok(EnhanceOutcome::Skipped {
+                    note: fail.note,
+                    no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
+                    unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
+                }),
             };
         }
     }

@@ -3090,6 +3090,24 @@ pub(crate) mod tests {
         });
     }
 
+    /// A box's long shot goes back to its box while nothing of it is made (cl-1799). Once a segment is, it waits in the queue and goes on
+    /// from there, or it would end short.
+    #[test]
+    fn a_long_shot_with_a_segment_made_is_not_taken_back() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, true).await;
+            // As it's in the queue again once its machine ended.
+            let back = || crate::project::taken_back(&shot.api, &crate::store::RunRow { started_at_ms: None, ..shot.row() });
+            let first = shot.sent(1, 1).await;
+            assert!(back());
+            shot.makes(1, &first, &[]);
+            shot.sent(2, 2).await;
+            assert!(!back());
+            shot.api.down().await.unwrap();
+        });
+    }
+
     /// The machine is lost, or the disk refuses the new film's flush, at each step of its landing: the run's film is always there as a file,
     /// and once the run has ended, its project holds no other. For a box's shot, too, whose films the project lists elsewhere until its take is here.
     #[test]

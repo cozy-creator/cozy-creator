@@ -265,6 +265,22 @@ pub struct NoRoom {
     /// (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter: Option<String>,
+    /// The machine that was rented for it and never came up, until it's sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<MissedRental>,
+}
+
+/// A rental that ended before it ever came up, though nobody ended it (cl-1799).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct MissedRental {
+    /// `The new RTX A4000 didn't come up and cost nothing: no rtx-a4000 x1 is on sale from any provider.`
+    pub line: String,
+    /// The card it was ordered with, and how many: what another try orders. None: not known, or as many as its order's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sku: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
 }
 
 /// A model a person can remove to make room: what goes with it, and when a run last read it (Unix ms; 0: not known).
