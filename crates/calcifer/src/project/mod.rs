@@ -1054,8 +1054,10 @@ pub(crate) fn inner(said: &str) -> &str {
 pub(crate) fn keep_given(project: &FsPath, given: &[(PathBuf, String)], uploads: &FsPath) -> Result<Vec<String>, Error> {
     let physical = vault::resolve_path(project)?;
     let folder = Folder::at(&physical);
-    let unkept = given.iter().filter_map(|(path, sha256)| {
-        let why = folder.keep_given(path, sha256, path.starts_with(uploads)).err()?;
+    // All stored first, then flushed: the first flush takes much of the others along.
+    let stored: Vec<_> = given.iter().map(|(path, sha256)| (path, folder.keep_given(path, sha256, path.starts_with(uploads)))).collect();
+    let unkept = stored.into_iter().filter_map(|(path, kept)| {
+        let why = kept.and_then(|kept| folder.sure(&kept)).err()?;
         Some(format!("Cozy couldn't keep a copy of {} in the project ({}), so to run this again you'll need to give the file again.", path.display(), inner(&why.message)))
     });
     Ok(unkept.collect())
@@ -1299,6 +1301,11 @@ pub(crate) fn only_film(project: &FsPath, run: &RunId, film: Option<&str>, earli
 pub(crate) fn drop_replaced(project: &FsPath, replaced: &[String]) -> Result<(), Error> {
     if replaced.is_empty() { return Ok(()) }
     Folder::at(&vault::resolve_path(project)?).drop_unused(replaced)
+}
+
+/// The file that landed at `at` in `project` is on the disk for good.
+pub(crate) fn flushed(project: &FsPath, at: &FsPath) {
+    if let Ok(physical) = vault::resolve_path(project) { Folder::at(&physical).flushed(at); }
 }
 
 /// An output its machine keeps, in its project's lock.
@@ -4615,7 +4622,12 @@ async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusa
         None => folder.import(source).await.map_err(|why| import_failed(source, why))?,
         Some(digest) => match crate::runs::files::held_for(&folder.dir, &digest) {
             Some(at) => tokio::task::block_in_place(|| folder.take_held(&at, &digest.to_string())).map_err(|why| import_failed(source, why))?,
-            None => folder.own(&digest.to_string()).ok_or_else(|| not_held(source))?,
+            None => {
+                let kept = folder.own(&digest.to_string()).ok_or_else(|| not_held(source))?;
+                // Another request may have stored it just now.
+                folder.sure(&kept.file.path).map_err(Refusal)?;
+                kept
+            }
         },
     };
     // A picture's size from its header now, so its box is drawn at its shape from the first read (`Folder::keep_shapes`).
@@ -4842,7 +4854,10 @@ async fn approve(
     let wanted = asked.version.parse::<u32>().ok().filter(|_| asked.version.len() <= 6);
     let chosen = match wanted {
         None => match lock.matching(&asked.version.to_ascii_lowercase()).as_slice() {
-            [file] => file.sha256.clone(),
+            [file] => {
+                folder.sure(&file.path).map_err(Refusal)?;
+                file.sha256.clone()
+            }
             [] => {
                 let said = format!("No file in this project starts with {}.", asked.version);
                 return Err(Refusal(Error::new(Kind::Usage, "version_unknown", said).next("cozy status")));
