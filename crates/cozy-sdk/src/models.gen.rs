@@ -901,6 +901,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
+    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {
