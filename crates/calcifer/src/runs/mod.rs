@@ -2768,6 +2768,18 @@ pub(crate) mod tests {
                 let model = read(&sent(tool, &by_box, true).await);
                 assert_eq!(read(&sent(tool, &by_run, true).await), model, "{tool}, itself");
                 assert_eq!(model.0, words);
+                // As an SDK's types spell it, and as a map.
+                if tool.contains("klein") {
+                    let [(_, _, mara), (_, _, stage)] = pictures();
+                    for references in [
+                        json!([{"name": "Mara", "media": mara, "role": null}, {"name": "Stage", "media": stage}]),
+                        json!({"Mara": {"media": mara}, "Stage": {"file": stage}}),
+                    ] {
+                        let by_sdk = json!({"text": WORDS, "references": references});
+                        assert_eq!(sent(tool, &by_sdk, false).await, rewriter, "{by_sdk}, its rewriter");
+                        assert_eq!(read(&sent(tool, &by_sdk, true).await).0, words, "{by_sdk}");
+                    }
+                }
             }
         });
     }

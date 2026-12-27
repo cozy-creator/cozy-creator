@@ -946,7 +946,11 @@ impl<'a> Binder<'a> {
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
             (Type::Prompt(spec), Value::String(text)) => self.prompt(at, ptr, spec, text),
-            (Type::Prompt(spec), Value::Object(_)) => self.whole_prompt(spec, value),
+            (Type::Prompt(spec), Value::Object(_)) => {
+                let mut whole = value.clone();
+                respell(ty, &mut whole);
+                self.whole_prompt(spec, &whole)
+            }
             (Type::Asset(kind), _) if is_file(kind) => match self.slot(at, kind, value, false)?.into_iter().next() {
                 Some(named) => {
                     self.record_cut_slot(ptr, &named.file);
@@ -2472,6 +2476,41 @@ pub(crate) fn canonical_media_key(key: &str) -> String {
     match super::graph::mention(key) {
         Some(m) => m.spelled(&name_key(m.name)).to_ascii_lowercase(),
         None => name_key(key),
+    }
+}
+
+/// Spells the references of each prompt in `value` as a box's: `key`, `file` and `type`. An SDK says `name` and `media`, and a machine
+/// reads the other words too, the first of these that's there.
+pub(crate) fn respell(ty: &Type, value: &mut Value) {
+    let one = |reference: &mut Value| {
+        let Some(reference) = reference.as_object_mut() else { return };
+        for (at, others) in [
+            ("key", &["name", "key", "id", "label"][..]),
+            ("file", &["media", "file", "asset", "ref", "image"][..]),
+            ("type", &["type", "kind"][..]),
+        ] {
+            if !others.iter().any(|other| *other != at && reference.contains_key(*other)) {
+                continue;
+            }
+            let said: Vec<Value> = others.iter().filter_map(|other| reference.remove(*other)).filter(|said| !said.is_null()).collect();
+            if let Some(said) = said.into_iter().next() {
+                reference.insert(at.to_owned(), said);
+            }
+        }
+    };
+    match (ty.plain(), value) {
+        (Type::Prompt(_), Value::Object(prompt)) => match prompt.get_mut("references") {
+            Some(Value::Array(references)) => references.iter_mut().for_each(one),
+            Some(Value::Object(references)) => references.values_mut().for_each(one),
+            _ => {}
+        },
+        (Type::List(item), Value::Array(rows)) => rows.iter_mut().for_each(|row| respell(item, row)),
+        (Type::Struct(members), Value::Object(written)) => for field in &members.fields {
+            if let Some(value) = written.get_mut(&field.name) {
+                respell(&field.ty, value);
+            }
+        },
+        _ => {}
     }
 }
 
