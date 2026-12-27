@@ -1207,9 +1207,9 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 }
 
 /// An output its machine keeps, in its project's lock.
-pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
+pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
-    Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
+    Folder::at(&physical).stays(sha256, machine, length, name).map_err(|e| e.into_message())
 }
 
 /// Whether the file `sha256` is here in `project`.
@@ -8393,7 +8393,7 @@ impl Walk {
             // What stays on its machine is listed with who holds it, and no file.
             if output.stays && output.path.as_ref().is_none_or(|path| !path.is_file()) {
                 if let (Some(sha256), Some(machine)) = (&output.sha256, &run.machine) {
-                    away.push((sha256.to_string(), machine.clone(), output.length, None));
+                    away.push((sha256.to_string(), machine.clone(), output.length, crate::outputs::file_name(run.number, &output.name, output.index, &output.media_type), false));
                     stayed.insert(file, sha256.to_string());
                 }
                 continue;
@@ -8405,7 +8405,7 @@ impl Walk {
                 None if !output.is_checkpoint() && !output.stays && output.export_error.is_none() && output.media_type != api::tree::MEDIA => {
                     let (Some(sha256), Some(machine)) = (&output.sha256, &run.machine) else { continue };
                     let name = crate::outputs::file_name(run.number, &output.name, output.index, &output.media_type);
-                    away.push((sha256.to_string(), machine.clone(), output.length, Some(name)));
+                    away.push((sha256.to_string(), machine.clone(), output.length, name, true));
                     coming = true;
                     sha256.to_string()
                 }
@@ -8471,7 +8471,7 @@ impl Walk {
             if let Some(sum) = chat_fit::Sum::due(lock, &pending, listed, run) {
                 lock.walk.sums.insert(id.clone(), sum);
             }
-            away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
+            away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming));
             if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
                 *row = Some(coming);
             }

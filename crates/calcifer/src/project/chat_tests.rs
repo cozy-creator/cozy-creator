@@ -387,7 +387,7 @@ async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
     let video = project.folder.keep(&film).unwrap();
     let left = format!("sha256:{}", "c".repeat(64));
     project.folder.update_lock(|lock| {
-        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        lock.away(&left, "ended-rental", 9, "latents.safetensors", true);
         let (number, _) = lock.joined_import("shot", "video", [("video".into(), video.clone()), ("latents".into(), left.clone())].into());
         let made = lock.assets.values_mut().flat_map(|asset| &mut asset.versions).find(|version| version.number == number).unwrap();
         made.tool = Some("minimax-h3/generate@0.30.0".into());
