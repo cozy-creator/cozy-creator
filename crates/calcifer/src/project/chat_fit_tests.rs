@@ -9,8 +9,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use tokio::task::JoinHandle;
 
-use super::{Project, Read, assets, chat_tests::{deep, make}, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::rental, state, takes_now};
-use super::vault::locking_tests::{VAULT_TEST_SERIAL, open_test_vault};
+use super::{Project, Read, assets, chat_line::Goes, chat_tests::{deep, make}, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::rental, state, takes_now};
+use super::vault::locking_tests::{VAULT_TEST_SERIAL, locked_and_opened, open_test_vault};
 use crate::{api::{Api, follow_tests}, store::{RunJournal as _, RunRow, State as Sent}};
 
 pub(super) const SMALL: &str = "qwen3/write";
@@ -956,6 +956,47 @@ fn an_encrypted_chats_summary_stays_in_it() {
             assert_eq!(holds(&base, told.as_bytes(), &open), None, "{told}");
         }
         chat.down().await;
+    });
+}
+
+/// A summary that a lock ended is none that failed: nothing is said of it once the project is open again, and one made ahead of time is asked
+/// for again by itself. A question that waited for one is kept, and nothing is sent by itself.
+#[test]
+fn a_summary_that_a_lock_ended_is_asked_for_again() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        for ahead in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let api = build_test_api(root.path());
+            let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
+            let project = api.projects.open(&api, &vault.root).unwrap();
+            let mut chat = Chat::with(root, api, project, SMALL, 8_192).await;
+            chat.talks(if ahead { 5 } else { 4 }).await;
+            chat.model.sums(Sums::Later);
+            let last = chat.newest("chat");
+            let question = if ahead { filler("Point 6.") } else { format!("RECALL {}", "word ".repeat(2_900).trim_end()) };
+            chat.sends("chat", &question, Some(last), 1).await;
+            chat.till("its summary's run", |chat| chat.keyed_now("compact-") == 1).await;
+
+            locked_and_opened(&chat.api, &vault);
+            chat.answering.abort();
+            let id = chat.project.id.clone();
+            drop(chat.api.projects.store(&chat.api, &id).await.unwrap());
+            chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+            chat.model.sums(Sums::Well);
+            chat.answering = answering(chat.api.clone(), id, chat.model.clone());
+            chat.till("its summary", |chat| chat.idle() && chat.model.summaries() == usize::from(ahead)).await;
+            assert_eq!(chat.row("chat").await.prefixes.into_iter().filter_map(|version| version.unsummed).collect::<Vec<_>>(), Vec::<String>::new());
+
+            // Asked without a summary before it, or kept in line for its person to send.
+            let kept: Vec<_> = chat.project.folder.walk_now().unwrap().walk.messages.into_iter().map(|message| (message.text, message.goes)).collect();
+            assert_eq!((chat.newest("chat"), kept), if ahead { (last + 1, vec![]) } else { (last, vec![(question, Goes::Held)]) });
+
+            chat.asks_after(Some(if ahead { last + 1 } else { last }), &long("RECALL")).await;
+            let (_, _, answer, summary, failure) = chat.shown("chat").await.pop().unwrap();
+            assert_eq!((answer.as_str(), summary.is_some(), failure), (FACTS, ahead, None));
+            chat.down().await;
+        }
     });
 }
 

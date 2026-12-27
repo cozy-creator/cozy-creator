@@ -376,6 +376,13 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
     })
 }
 
+/// Whether question `turn` of box `name` is in line, as `locked` kept it.
+pub(super) fn is_kept(project: &Project, name: &str, turn: &chat::Turn) -> Result<bool, Error> {
+    let of = project.folder.reading_boxes(|written| written.get(name).map(unseen::id_of))?;
+    let walk = project.folder.walk_now()?;
+    Ok(walk.walk.messages.iter().any(|message| message.goes == Goes::Held && Some(&message.of) == of.as_ref() && message.after == turn.after && turn.prompt.as_str() == Some(&message.text)))
+}
+
 /// `messages` in a copy of their project, or in one another Calcifer had: they stay, for a person to send.
 pub(super) fn elsewhere(mut messages: Vec<Message>) -> Vec<Message> {
     hold(&mut messages, |_| true);
