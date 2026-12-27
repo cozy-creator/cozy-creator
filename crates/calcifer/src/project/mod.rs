@@ -1789,7 +1789,7 @@ fn sync_jobs(project: &Project, run: impl Fn(u64) -> Option<Run>) -> Result<(), 
     let sent: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
     let now = now_ms();
     let coming = (graph.open_jobs().into_iter())
-        .filter(|&id| !sent.contains(graph.jobs[id].key.as_str()))
+        .filter(|&id| !graph.jobs[id].canceled && !sent.contains(graph.jobs[id].key.as_str()))
         .map(|id| {
             let job = &graph.jobs[id];
             let waits = graph.waits_for(id);
@@ -4342,7 +4342,9 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
-    graph.open_jobs().into_iter().map(row).collect()
+    // A stopped one is over, though its sender may be a moment behind. Its run, if it has one, goes until its machine ends it.
+    let over = |id: &usize| graph.jobs[*id].canceled && runs.get(graph.jobs[*id].key.as_str()).is_none_or(|run| *run == 0);
+    graph.open_jobs().into_iter().filter(|id| !over(id)).map(row).collect()
 }
 
 /// How many names a queued job says are ahead of it.
