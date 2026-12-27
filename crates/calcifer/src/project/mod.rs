@@ -491,6 +491,11 @@ impl Projects {
         }
     }
 
+    /// The models that what waits in the open projects reads (`Walker::reads`).
+    pub(crate) fn waited_for(&self) -> Vec<String> {
+        self.now_open().iter().flat_map(|project| project.walker.lock().expect("walker lock").waited_for()).collect()
+    }
+
     /// Each project open now, held for as long as the caller holds it.
     fn now_open(&self) -> Vec<Arc<Project>> {
         self.open.lock().expect("projects lock").values().filter_map(Weak::upgrade).collect()
@@ -2024,6 +2029,8 @@ struct Walker {
     foreseeing: HashSet<String>,
     /// Each job's planned start (none: unknown) and the machines that can run it, by its key, as the last plan said.
     starts: HashMap<String, (Option<i64>, Vec<String>)>,
+    /// The models that each planned job reads, its prompt's rewriter's too, by its key: until it's over none of them goes for another (cl-1762).
+    reads: HashMap<String, Vec<String>>,
     /// What each machine is told to have ready for each job, by machine and job key: its Hub, item and function; none: nothing.
     items: HashMap<(String, String), Option<(String, v1::Predicted, String)>>,
     /// Items being made.
@@ -2061,6 +2068,12 @@ impl HeldBack {
 }
 
 impl Walker {
+    /// The models that what isn't over yet reads (`reads`).
+    fn waited_for(&self) -> Vec<String> {
+        let open = |key: &String| self.graph.id(key).is_some_and(|id| !matches!(self.graph.jobs[id].state, walker::State::Ended(_)));
+        self.reads.iter().filter(|(key, _)| open(key)).flat_map(|(_, reads)| reads.clone()).collect()
+    }
+
     /// What holds back take `key`: it, or what it waits for, if none of its machines can run that, and why (cl-1676).
     fn held_back(&self, key: &str) -> Vec<(&walker::Job, String)> {
         let (jobs, open) = (&self.graph.jobs, |id: &usize| !matches!(self.graph.jobs[*id].state, walker::State::Ended(_)));
@@ -6548,6 +6561,9 @@ impl Walk {
         let mut walker = self.project.walker.lock().expect("walker lock");
         for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
+            let rewriters = crate::enhance::rewriters(&unsent.rewriter, &unsent.with);
+            let reads = job.models.iter().map(|model| model.model.clone()).chain(rewriters.iter().cloned()).collect();
+            walker.reads.insert(unsent.key.clone(), reads);
             // It may go elsewhere now: what held it back is no longer so (cl-1676).
             if walker.unable.get(&unsent.key).is_some_and(|held| held.on != job.on) {
                 walker.unable.remove(&unsent.key);
@@ -6574,7 +6590,7 @@ impl Walk {
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
                 let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
-                    .map(|offer| placement::keeping(offer, &if job.goes > 1 { vec![] } else { crate::enhance::rewriters(&unsent.rewriter, &unsent.with) }));
+                    .map(|offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters }));
                 if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
@@ -6660,6 +6676,9 @@ impl Walk {
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
+        // A machine holds what a run reads only once it has prepared it: until its job is over, none of it goes (`waited_for`).
+        let Walker { reads, graph, .. } = &mut *walker;
+        reads.retain(|key, _| graph.id(key).is_some_and(|id| !matches!(graph.jobs[id].state, walker::State::Ended(_))));
         walker.items.retain(|(_, key), _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseeing.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
         walker.unquoted.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
