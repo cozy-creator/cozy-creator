@@ -82,6 +82,8 @@ mod soon_tests;
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
+#[cfg(test)]
+mod newer_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -91,6 +93,7 @@ mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
+mod unknown;
 mod unseen;
 mod draft_takes;
 mod edits;
@@ -3284,13 +3287,13 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
     let mut counted = BTreeSet::new();
     let now = now_ms();
     (lock.assets.iter())
-        .filter(|(key, held)| doc.find(key).is_none() && held.files().next().is_some() && !held.lapsed(now))
+        .filter(|(key, held)| doc.find(key).is_none() && held.holds() && !held.lapsed(now))
         .map(|(key, held)| {
             let freed: Vec<&String> = held.files().filter(|sha256| !kept.contains(*sha256) && counted.insert((*sha256).clone())).collect();
             Orphan {
                 name: if held.name.is_empty() { key.clone() } else { held.name.clone() },
                 kind: held.kind.clone(),
-                versions: held.on_record().count() as u32,
+                versions: (held.on_record().count() + held.unread.len()) as u32,
                 bytes: freed.iter().map(|sha256| folder.size(lock, sha256)).sum(),
                 renamed_to: match empty(&held.kind).as_slice() {
                     [only] => Some((*only).to_owned()),
@@ -3311,6 +3314,8 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     for (key, numbers) in doc.versions_named() {
         let read = lock.rows_of(&key).flat_map(|(_, held)| held.on_record()).filter(|version| numbers.contains(&version.number));
         kept.extend(read.flat_map(folder::Version::kept).cloned());
+        let unread = lock.rows_of(&key).flat_map(|(_, held)| &held.unread).filter(|version| numbers.contains(&version.number));
+        kept.extend(unread.flat_map(|version| &version.hashes).cloned());
     }
     kept
 }
@@ -3645,7 +3650,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         };
         let mut back = lock.clone();
         back.untombstone(&asked.from);
-        let old = back.asset(&asked.from).filter(|held| held.on_record().next().is_some());
+        let old = back.asset(&asked.from).filter(|held| held.has_versions());
         if old.is_none() && !free && doc.find(&asked.from).is_some() {
             return Err(refuse(Kind::Conflict, "rename_taken", format!("There's already a box called {} in this project.", asked.to)));
         }
@@ -3654,7 +3659,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             return Err(Error::new(Kind::NotFound, "asset_unknown", said).next("cozy status"));
         }
         let to = doc.assets[i].name.clone();
-        if old.is_some() && !same && lock.asset(&to).is_some_and(|held| held.on_record().next().is_some()) {
+        if old.is_some() && !same && lock.asset(&to).is_some_and(|held| held.has_versions()) {
             return Err(refuse(Kind::Conflict, "rename_taken", format!("{to} already has versions of its own.")));
         }
         let (from, versions) = (asked.from.clone(), old.map_or(0, |old| old.versions.len() as u32));
@@ -7368,7 +7373,7 @@ impl Walk {
             self.folder().update_lock(|lock| {
                 for (from, to) in std::mem::take(&mut lock.walk.renames) {
                     // Still under its old name: a rename an older Calcifer left for this moment.
-                    if lock.assets.contains_key(&name_key(&from)) && lock.asset(&to).is_none_or(|held| held.on_record().next().is_none()) {
+                    if lock.assets.contains_key(&name_key(&from)) && lock.asset(&to).is_none_or(|held| !held.has_versions()) {
                         renamed(lock, &from, &to);
                         if lock.asset(&to).is_some_and(|held| held.versions.iter().any(|version| !version.clips.is_empty())) {
                             film_renamed(self.folder(), &from, &to);
