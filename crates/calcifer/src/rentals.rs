@@ -2823,7 +2823,7 @@ pub(crate) mod tests {
             match headers.get("authorization").and_then(|value| value.to_str().ok()) {
                 Some(bearer) if bearer.eq_ignore_ascii_case("bearer test") => {
                     let paused = serde_json::json!({"error": {"code": "rental.paused", "message": "Rentals are unavailable for the moment."}});
-                    (StatusCode::SERVICE_UNAVAILABLE, Json(paused))
+                    (StatusCode::CONFLICT, Json(paused))
                 }
                 _ => (StatusCode::OK, Json(serde_json::json!([]))),
             }
@@ -2841,7 +2841,9 @@ pub(crate) mod tests {
         let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
         for refused in [machines.rental_skus(hub.as_str()).await.err(), machines.admit_sku(hub.as_str(), "rtx-4090", 1).await.err()] {
             let refused = refused.expect("rentals are paused");
-            assert!(refused.message.contains("Rentals are unavailable for the moment"), "{refused:?}");
+            assert!(refused.message.ends_with("Rentals are unavailable for the moment."), "{refused:?}");
+            // Final: an order answered so isn't asked again until the Hub takes it.
+            assert_ne!(refused.kind, Kind::Unavailable, "{refused:?}");
         }
         hub_gone.abort();
         machines.close();
