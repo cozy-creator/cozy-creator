@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(state.requests.load(Ordering::SeqCst), 3);
 
         // Sibling Hub client shares the synced offset and lands on the first try too.
-        hub.release()
+        hub.release(None)
             .await
             .expect("release via sibling Hub client succeeds on first try");
         assert_eq!(state.requests.load(Ordering::SeqCst), 4);
