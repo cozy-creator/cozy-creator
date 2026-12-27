@@ -611,29 +611,42 @@ impl Projects {
     /// The project in `dir` (canonical), opened if it isn't, given its id and name and recorded in the index; its walk goes on when
     /// one is owed. It stays open while the answer is held.
     fn open(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Arc<Project>, Error> {
+        let loaded = self.load(api, dir)?;
+        self.take(api, loaded)
+    }
+
+    fn load(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Loaded, Error> {
         let root = vault::logical(&vault::real(dir));
         vault::recover_opening(&root)?;
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
         self.let_go_replaced(api, dir)?;
-        let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
+        let place = Place::of(dir);
+        let (folder, identified) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
             folder.knows(&api.packages);
-            let file = db_file(dir);
-            let identified = identify_loaded(api, dir, folder)?;
-            // Moved in the moment since then: what's open where it is now goes on.
-            if db_file(dir) != file { return Err(not_opened(crate::store::StoreError::ProjectMoved)); }
+            let identified = identify_loaded(api, folder, &place)?;
             let id = &identified.id;
             // Open somewhere else: its folder was moved here, since a copy has an id of its own by now.
-            let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)
-                .filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
+            let moved = {
+                let open = self.open.lock().expect("projects lock");
+                // Asked with the turn held that an open where it is now needs: that one goes on, and stops this one.
+                place.or_moved()?;
+                open.get(id).and_then(Weak::upgrade)
+            }.filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
             if let Some(open) = moved && let Err(error) = stop(api, &open) { warn!("a project: its work where it was before its folder moved hasn't stopped: {}", error.code); }
             Ok(identified)
         }))?;
+        Ok(Loaded { place, mount_id, folder, identified })
+    }
+
+    fn take(&self, api: &Arc<Api>, loaded: Loaded) -> Result<Arc<Project>, Error> {
+        let Loaded { place, mount_id, folder, identified: Identified { id, name, code, key } } = loaded;
+        let (dir, root) = (place.dir.as_path(), place.root.clone());
         IDENTITIES.lock().expect("identities lock").insert(dir.to_owned(), (id.clone(), name));
         crate::events::project_opened(dir);
-        crate::runs::files::leave(&id, Some(dir));
         let mut open = self.open.lock().expect("projects lock");
+        place.or_moved()?;
         let file = db_file(dir);
         let project = match open.get(&id).and_then(Weak::upgrade)
             .filter(|project| project.root == root && project.mount_id == mount_id && project.folder.dir == dir && project.db_file == file) {
@@ -690,6 +703,7 @@ impl Projects {
             }
         };
         drop(open);
+        crate::runs::files::leave(&project.id, Some(dir));
         // Calcifer finds its journal while anything holds it open.
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
@@ -767,6 +781,32 @@ impl Located {
         }
     }
 }
+
+/// A project's folder as an open comes to it, taken before its database is opened. Moved while that goes on, the project may be open where it
+/// is now before this open ends: then this one writes nothing of it, and takes nothing's place.
+struct Place { dir: PathBuf, root: PathBuf, sealed: bool, file: Option<(u64, u64)> }
+
+impl Place {
+    fn of(dir: &FsPath) -> Self {
+        let root = vault::logical(dir);
+        Self { dir: dir.to_owned(), sealed: vault::has_keybag(&root), root, file: db_file(dir) }
+    }
+
+    /// Whether what was there then still is.
+    fn still(&self) -> bool {
+        let sealed = vault::has_keybag(&self.root);
+        let same = || Folder::is_project(&self.dir) && db_file(&self.dir) == self.file;
+        // A view stays for a while though its folder is gone.
+        if self.dir != self.root { sealed && same() } else { sealed == self.sealed && (sealed || same()) }
+    }
+
+    fn or_moved(&self) -> Result<(), Error> {
+        if self.still() { Ok(()) } else { Err(not_opened(crate::store::StoreError::ProjectMoved)) }
+    }
+}
+
+/// A project read and known by its id, before it's open to others.
+struct Loaded { place: Place, mount_id: Option<vault::MountIdentity>, folder: Folder, identified: Identified }
 
 /// Which file `dir`'s project.db is: its device and inode. Elsewhere none: Windows can't delete a database a process has open.
 fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
@@ -1396,35 +1436,34 @@ fn identify(api: &Api, dir: &FsPath) -> Result<Identified, Error> {
     if !path.is_file() {
         return Err(Folder::not_a_project(dir));
     }
+    let place = Place::of(dir);
     let mut conn = db::open(&path)?;
     let _turn = copy_turn(api, dir, db::identity(&conn))?;
     let kept = db::identity(&conn);
     let code = db::meta(&conn, "code");
     let keys = db::keys(&conn);
     let review = db::key_review(&conn);
-    identify_with(api, dir, kept, code, keys, review, |keep| match keep {
+    identify_with(api, dir, kept, code, keys, review, &|| place.still(), |keep| match keep {
         Keep::Identity { id, name, code } => db::set_identity(&mut conn, &path, id, name, Some(code)),
         Keep::Key { key, fresh } => db::set_key_now(&conn, &path, key, fresh).map(drop),
     })
 }
 
-fn identify_loaded(api: &Api, dir: &FsPath, folder: &Folder) -> Result<Identified, Error> {
+fn identify_loaded(api: &Api, folder: &Folder, place: &Place) -> Result<Identified, Error> {
+    let dir = place.dir.as_path();
     let _turn = copy_turn(api, dir, folder.canonical_identity()?)?;
-    identify_with(api, dir, folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?, |keep| match keep {
+    identify_with(api, dir, folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?, &|| place.still(), |keep| match keep {
         Keep::Identity { id, name, code } => folder.set_identity(id, name, code),
         Keep::Key { key, fresh } => folder.set_key_now(key, fresh).map(drop),
     })
 }
 
-fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
+fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, still: &dyn Fn() -> bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
     let store = api.calcifer.store();
     // Not a view whose project is locked: it would pass for a copy of it, and be given another id.
     let logical = vault::of_a_project(dir)?;
     refuse_own_folder(&logical)?;
     let encrypted = vault::encrypted(&logical);
-    // Whether it's still what is read here: moved while this goes on, it may be open where it is now before this ends.
-    let file = db_file(dir);
-    let still = || vault::encrypted(&logical) == encrypted && Folder::is_project(dir) && db_file(dir) == file;
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
     if encrypted {
@@ -1447,7 +1486,7 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     };
     // Moved here by hand: its row says so in one write, before what's on its way to it hears that it left, and asks where it is.
     let known = store.known_project(&id).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    if !encrypted && let Some(was) = known.filter(|was| was.path != logical && !vault::keeps_index(&was.path)) && store.project_moved(&was.path, &logical).is_ok() {
+    if !encrypted && still() && let Some(was) = known.filter(|was| was.path != logical && !vault::keeps_index(&was.path)) && store.project_moved(&was.path, &logical).is_ok() {
         went(api, std::slice::from_ref(&id));
     }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
@@ -1470,7 +1509,7 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         }),
         None => kept_code.clone(),
     };
-    let code = store.project_opened_while(&id, &logical, None, wanted.as_deref(), &still).map_err(not_opened)?;
+    let code = store.project_opened_while(&id, &logical, None, wanted.as_deref(), still).map_err(not_opened)?;
     if encrypted { vault::keep_code(&logical, &code)?; }
     if kept.as_ref() != Some(&(id.clone(), name.clone())) || kept_code.as_deref() != Some(&code) {
         keep(Keep::Identity { id: &id, name: &name, code: &code })?;
@@ -2255,6 +2294,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         let name = folder_name(&path);
         tokio::task::block_in_place(|| create_new(&api, &path, &name, open.starter, open.passphrase.take(), engine.as_ref())).map_err(Refusal)?
     };
+    let place = Place::of(&dir);
     // A project nothing reads is only identified: the call that reads it opens it. One open, maybe where it was before it moved, is
     // opened here.
     let unread = match dir.join(db::DB).is_file() {
@@ -2274,7 +2314,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         }
     };
     let opened = opened(id, code, key, &dir);
-    api.calcifer.store().project_opened(&opened.id, &opened.name, &dir, Some(now_ms()), Some(&opened.code))?;
+    api.calcifer.store().project_opened_while(&opened.id, &dir, Some(now_ms()), Some(&opened.code), &|| place.still()).map_err(|error| Refusal(not_opened(error)))?;
     used_now(&api, &opened.id);
     let next = vec!["cozy open".into()];
     let response = Json(Opened { next, said, recovery_secret, ..opened }).into_response();
@@ -2341,7 +2381,8 @@ pub(crate) fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Re
     // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
     let _changing = vault::Converting::begin(&canonical);
     new_database_with(&canonical, written, |conn, part| {
-        identify_with(api, &canonical, Some((id, name)), None, vec![], false, |keep| match keep {
+        // Its database has its name only once it's whole.
+        identify_with(api, &canonical, Some((id, name)), None, vec![], false, &|| true, |keep| match keep {
             Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
             Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
         }).map(drop)

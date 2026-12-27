@@ -1373,13 +1373,14 @@ async fn a_late_open_doesnt_bring_a_moved_projects_old_folder_back() {
     let (was, now) = (project(&temp.path().join("film"), "opened-late"), temp.path().join("moved"));
     let api = computer(temp.path());
     let late = api.projects.open(&api, &was).unwrap();
+    let place = Place::of(&was);
     std::fs::rename(&was, &now).unwrap();
     drop(api.projects.store(&api, now.to_str().unwrap()).await.unwrap());
     let store = api.calcifer.store();
     // How each of the two that write the index ends.
     let ended = store.project_opened_while(&late.id, &was, None, Some(&late.code), &|| late.in_place());
     assert!(matches!(ended, Err(crate::store::StoreError::ProjectMoved)), "{ended:?}");
-    assert_eq!(identify_loaded(&api, &was, &late.folder).err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
+    assert_eq!(identify_loaded(&api, &late.folder, &place).err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
     drop(late);
     assert_eq!(store.known_project("opened-late").unwrap().map(|entry| entry.path), Some(now));
     assert_eq!(api.projects.store(&api, "opened-late").await.unwrap().project_id(), "opened-late");
@@ -1398,6 +1399,7 @@ async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
         let going = asked(&api, &was).await;
         until(|| api.projects.now_open().is_empty()).await;
         // As `Projects::open` goes, stopped before it asks which project it has.
+        let place = Place::of(&was);
         let late = tokio::task::block_in_place(|| Folder::open_with(&was, api.machines.hubs.home(), |folder| {
             // As a load that brings something up to date leaves it.
             folder.update_lock(|_| ())?;
@@ -1406,7 +1408,7 @@ async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
                 false => std::fs::rename(&was, &now).unwrap(),
             }
             assert_eq!(api.projects.open(&api, &now)?.id, id);
-            identify_loaded(&api, &was, folder).map(drop)
+            identify_loaded(&api, folder, &place).map(drop)
         }));
         let opened = api.projects.open(&api, &now).unwrap().id.clone();
         // What a machine has of a project that's nowhere goes as the machine starts.
@@ -1416,6 +1418,34 @@ async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
         assert_eq!(api.projects.store(&api, &id).await.unwrap().project_id(), id);
         off(&api).await;
     }
+}
+
+/// One that had all but ended, too: it doesn't take the place of the project that's open where it was moved, whose run goes on, and every
+/// request still finds both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_open_takes_nothing_from_the_open_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let (was, now) = (project(&temp.path().join("film"), "open-elsewhere"), temp.path().join("moved"));
+    let api = computer(temp.path());
+    let going = asked(&api, &was).await;
+    until(|| api.projects.now_open().is_empty()).await;
+    let late = api.projects.load(&api, &was).unwrap();
+    std::fs::rename(&was, &now).unwrap();
+    let open = api.projects.open(&api, &now).unwrap();
+    drop(api.projects.store(&api, "open-elsewhere").await.unwrap());
+    // Its run holds the project, as a driver does.
+    let held = RunOwner::of(&open, &api.calcifer);
+    crate::lock(&api.calcifer.run_owners).insert(going.to_string(), Some(held.clone()));
+
+    let ended = tokio::task::block_in_place(|| api.projects.take(&api, late));
+    assert_eq!(ended.err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
+    for _ in 0..3 {
+        let store = api.projects.store(&api, "open-elsewhere").await.unwrap();
+        assert!(Arc::ptr_eq(&api.projects.open_now("open-elsewhere").unwrap(), &open));
+        assert!(store.run(going.as_str()).unwrap().is_some());
+    }
+    drop(held);
+    off(&api).await;
 }
 
 /// The same with looks and opens by its id that go on all the while, from other threads.
@@ -1433,6 +1463,7 @@ async fn a_project_moved_again_and_again_stays_known() {
         let (api, over) = (api.clone(), over.clone());
         std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { let _ = private_upload_root(&api, "moved-often"); })
     })).collect();
+    let going = asked_of(&api, &at, None);
     let mut lost = vec![];
     for round in 0..40 {
         let next = temp.path().join(format!("moved_{round}"));
@@ -1440,7 +1471,9 @@ async fn a_project_moved_again_and_again_stays_known() {
         at = next;
         drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
         for _ in 0..20 {
-            if api.projects.store(&api, "moved-often").await.is_err() { lost.push(round); break; }
+            // By its id, with the run that waits in it.
+            let there = api.projects.store(&api, "moved-often").await.map(|store| store.run(going.as_str()).unwrap().map(|run| run.state));
+            if !matches!(there, Ok(Some(state)) if state != crate::store::State::Settled) { lost.push((round, format!("{there:?}"))); break; }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }

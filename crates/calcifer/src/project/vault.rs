@@ -964,6 +964,9 @@ pub(crate) fn encrypted(root: &FsPath) -> bool {
 }
 pub(crate) fn unlocked(root: &FsPath) -> bool { held(root).is_some() }
 
+/// Whether an encrypted project's folder is at `root` now, whatever is still open of one that was.
+pub(super) fn has_keybag(root: &FsPath) -> bool { root.join(KEYBAG_FILE).is_file() }
+
 /// An encrypted project with no open view: Calcifer keeps only its folder.
 pub(crate) fn locked_now(root: &FsPath) -> bool { encrypted(root) && held(root).is_none() }
 
