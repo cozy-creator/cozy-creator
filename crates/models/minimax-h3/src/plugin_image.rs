@@ -349,20 +349,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             },
         )?;
         let refined_text = req.import(ckpt.refined_text).await?;
-        let outpaint_paste = interior_preserve
-            && match (norm.edit_frame, layout.references.first()) {
-                (Some(frame), Some(r)) if r.src_width > 0 && r.src_height > 0 => {
-                    outpaint_paste_allowed(
-                        ckpt.outpaint_mask.as_deref(),
-                        &frame,
-                        r.src_width,
-                        r.src_height,
-                        ckpt.meta.target_width,
-                        ckpt.meta.target_height,
-                    )
-                }
-                _ => true,
-            };
+        let outpaint_paste = interior_preserve && ckpt.meta.outpaint_paste;
         (
             ckpt.meta.target_width,
             ckpt.meta.target_height,
@@ -690,6 +677,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 ref_grids: ref_even_grids,
                 ref_compressed_coords,
                 primary_ref_rope_offset,
+                outpaint_paste,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),

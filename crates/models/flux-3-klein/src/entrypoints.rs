@@ -1271,22 +1271,29 @@ fn decode_klein_resume_checkpoint(
 
 /// Build the deterministic FLUX.3 Klein flow-matching sampler (`FLUX3_ALPHA = 16.0`).
 ///
-/// When `has_start_latent` is `true` (`upscale` / img2img with `denoise < 1.0`), builds a compact
-/// shifted sub-schedule of `ceil(denoise * steps).clamp(2, 4)` steps from `sigma = denoise` down
-/// to `0.0` along the `FLUX3_ALPHA = 16.0` shifted flow curve so low-denoise upscales
-/// (`denoise <= 0.5161`, including default `0.35`) run multi-step denoising rather than collapsing
-/// to a single `[denoise, 0.0]` Euler step, while avoiding the 5-step latency regression reverted
-/// in `#6125` (`cr-709`).
+/// When `has_start_latent` is `true` (`upscale` / img2img with `denoise < 1.0`), starts from the
+/// canonical `Truncation::InsertSigma(denoise)` schedule and returns it verbatim whenever it
+/// already provides `>= 4` steps (preserving high-`denoise` Turbo runs `0.85..0.99` and 50-step
+/// Base schedules cleanly). Only when truncation collapses below 4 steps (low/medium `denoise`,
+/// including `0.10..=0.75` and default `0.35`) does it build a compact shifted sub-schedule of
+/// `ceil(denoise * steps).clamp(2, 4)` steps from `sigma = denoise` down to `0.0` along the
+/// `FLUX3_ALPHA = 16.0` shifted flow curve (`cr-709`, avoiding `#6112`'s 5-step latency
+/// regression reverted in `#6125`).
 pub fn build_klein_sampler(steps: usize, denoise: f64, has_start_latent: bool) -> Result<Sampler> {
     let base_steps = steps.max(1);
+    let full = Sampler::new(
+        SamplerKind::Euler,
+        Grid::flow_match_shifted(base_steps, FLUX3_ALPHA)?,
+        PredictionKind::Velocity,
+    )?;
     if !has_start_latent || !denoise.is_finite() || denoise >= 1.0 {
-        return Sampler::new(
-            SamplerKind::Euler,
-            Grid::flow_match_shifted(base_steps, FLUX3_ALPHA)?,
-            PredictionKind::Velocity,
-        );
+        return Ok(full);
     }
     let s_max = denoise.clamp(1e-4, 1.0 - 1e-6);
+    let truncated = full.truncated(Truncation::InsertSigma(s_max as f32))?;
+    if truncated.num_steps() >= 4 {
+        return Ok(truncated);
+    }
     let sub_steps = ((s_max * (base_steps as f64)).ceil() as usize).clamp(2, 4);
     let alpha = FLUX3_ALPHA;
     let t_start = s_max / (alpha - (alpha - 1.0) * s_max);
@@ -3875,7 +3882,8 @@ mod tests {
         let parsed = UpscaleInput::from_wire_value(json!({"image": "img0"})).unwrap();
         assert_eq!(parsed.denoise, FLUX3_UPSCALE_DEFAULT_DENOISE);
 
-        // 2. Compact shifted sub-schedule runs `ceil(denoise * steps).clamp(2, 4)` steps from
+        // 2. Low/medium denoise (`0.10..=0.75`) where `InsertSigma` collapses to `< 4` steps runs
+        //    the compact shifted sub-schedule of `ceil(denoise * steps).clamp(2, 4)` steps from
         //    `denoise` down to `0.0` (never collapsing to 1 step for `denoise <= 0.5161` and
         //    never exceeding 4 steps like #6112's 5-step latency regression).
         for (denoise, expected_steps) in [
@@ -3884,6 +3892,7 @@ mod tests {
             (0.35, 4usize),
             (0.50, 4usize),
             (0.60, 4usize),
+            (0.75, 4usize),
         ] {
             let sampler = build_klein_sampler(16, denoise, true).unwrap();
             assert_eq!(
@@ -3905,7 +3914,27 @@ mod tests {
             );
         }
 
-        // 3. Full schedule (no start latent / `denoise == 1.0`) stays the canonical 16-step
+        // 3. High denoise (`0.85..0.99`) on 16-step Turbo and 50-step Base (`denoise = 0.80`)
+        //    preserve the full canonical `InsertSigma` step counts (never collapsed to 4!).
+        for (steps, denoise, expected_steps) in [
+            (16usize, 0.85, 5usize),
+            (16usize, 0.95, 9usize),
+            (16usize, 0.99, 14usize),
+            (50usize, 0.80, 10usize),
+        ] {
+            let sampler = build_klein_sampler(steps, denoise, true).unwrap();
+            assert_eq!(
+                sampler.num_steps(),
+                expected_steps,
+                "steps={steps} denoise={denoise} must keep canonical truncated step count {expected_steps}"
+            );
+            let sigmas = sampler.sigmas();
+            assert!((sigmas[0] - denoise as f32).abs() < 1e-6);
+            assert_eq!(sigmas[expected_steps], 0.0_f32);
+            assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
+        }
+
+        // 4. Full schedule (no start latent / `denoise == 1.0`) stays the canonical 16-step
         //    `FLUX3_ALPHA = 16.0` shifted schedule verbatim.
         let full = build_klein_sampler(16, 1.0, false).unwrap();
         assert_eq!(full.num_steps(), 16);

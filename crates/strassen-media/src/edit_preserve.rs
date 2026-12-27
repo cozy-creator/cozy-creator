@@ -1653,7 +1653,8 @@ fn warp_chw(
 }
 
 /// Separable Gaussian blur over `[C, H, W]` with edge replication (`keep.py::_blur`,
-/// delegated per channel to [`crate::mask::gaussian_blur_mask_separable_f32`]).
+/// delegated per channel to unclamped [`crate::mask::gaussian_blur_plane_unclamped_f32`] so
+/// signed residuals in `[-1.0, 1.0]` are preserved without `[0.0, 1.0]` clamping).
 pub(crate) fn gaussian_blur_chw(
     x: &[f32],
     channels: usize,
@@ -1665,7 +1666,7 @@ pub(crate) fn gaussian_blur_chw(
     let mut out = Vec::with_capacity(channels * hw);
     for c in 0..channels {
         let blurred =
-            crate::mask::gaussian_blur_mask_separable_f32(&x[c * hw..(c + 1) * hw], w, h, sigma)?;
+            crate::mask::gaussian_blur_plane_unclamped_f32(&x[c * hw..(c + 1) * hw], w, h, sigma)?;
         out.extend_from_slice(&blurred);
     }
     Ok(out)
@@ -1673,7 +1674,7 @@ pub(crate) fn gaussian_blur_chw(
 
 /// Normalized-convolution Gaussian blur scoped strictly to `valid == true` pixels so synthetic
 /// outpaint margins (`valid == false`) contribute exact `0.0` weight and never bleed across the
-/// interior boundary (`cr-709`).
+/// interior boundary (`cr-709`), while keeping signed signal channels unclamped.
 fn gaussian_blur_chw_masked(
     x: &[f32],
     channels: usize,
@@ -1707,7 +1708,7 @@ fn gaussian_blur_chw_masked(
         for i in 0..hw {
             masked_plane[i] = if valid[i] { x[base + i] } else { 0.0_f32 };
         }
-        let blurred = crate::mask::gaussian_blur_mask_separable_f32(&masked_plane, w, h, sigma)?;
+        let blurred = crate::mask::gaussian_blur_plane_unclamped_f32(&masked_plane, w, h, sigma)?;
         for i in 0..hw {
             if valid[i] {
                 out[base + i] = blurred[i] / w_blur[i].max(1e-6);
@@ -4106,11 +4107,11 @@ mod tests {
         let pic = SourceImage::rgb8(w, h, vec![128u8; w * h * 3]).unwrap();
 
         // 1. Localized bright neutral subject (r <= 12) surrounded by a colored blue glow halo
-        //    (12 < r <= 26, `[124, 126, 139]` vs `[128, 128, 128]` ≈ 7.6 ΔE ->
-        //    `still_delta_e <= de < changed_delta_e`), covering the ENTIRE outer shade-match ring
-        //    (`total_reach = 0.03 * 128 = 3.84 px`) so `< 16` genuinely still ring pixels exist.
-        //    Previously `accumulate_ring(false)` fell back to averaging the blue halo and inverted
-        //    the neutral subject into yellow!
+        //    (12 < r <= 26, `[122, 125, 141]` vs `[128, 128, 128]` -> `de_corr ≈ 7.3 ΔE` strictly
+        //    between `still_delta_e = 6.0` and `changed_delta_e = 10.0`), covering the ENTIRE
+        //    outer shade-match ring (`total_reach = 0.03 * 128 = 3.84 px`) so `< 16` genuinely
+        //    still ring pixels exist. Previously `accumulate_ring(false)` fell back to averaging
+        //    the blue halo and inverted the neutral subject into yellow!
         let mut halo_out = vec![128u8; w * h * 3];
         for y in 0..h {
             for x in 0..w {
@@ -4121,10 +4122,10 @@ mod tests {
                     halo_out[off + 1] = 210;
                     halo_out[off + 2] = 210;
                 } else if d <= 26.0 {
-                    // Blue halo (~7.6 ΔE from [128,128,128]: above still=6.0, below changed=10.0).
-                    halo_out[off] = 124;
-                    halo_out[off + 1] = 126;
-                    halo_out[off + 2] = 139;
+                    // Blue halo (~7.3 ΔE after drift fit: well above still=6.0, below changed=10.0).
+                    halo_out[off] = 122;
+                    halo_out[off + 1] = 125;
+                    halo_out[off + 2] = 141;
                 }
             }
         }
@@ -4177,6 +4178,89 @@ mod tests {
         assert!(
             dl > 5.0 && dl <= KEEP_STILL_DELTA_E + 0.5,
             "shade-match L* shift must apply and clamp to <= {KEEP_STILL_DELTA_E}, got dl={dl:.2}"
+        );
+    }
+
+    #[test]
+    fn two_band_snapback_preserves_negative_darkening_shadow_residuals() {
+        // 1. Direct unclamped signed-residual check for both unmasked and masked Gaussian blur.
+        let (bw, bh) = (32usize, 32usize);
+        let neg = vec![-0.25_f32; 3 * bw * bh];
+        let blurred_unmasked = gaussian_blur_chw(&neg, 3, bh, bw, 1.5).unwrap();
+        assert!(
+            blurred_unmasked.iter().all(|&v| (v - (-0.25)).abs() < 1e-5),
+            "unmasked gaussian_blur_chw must preserve negative signed residuals"
+        );
+        let valid: Vec<bool> = (0..bh)
+            .flat_map(|y| (0..bw).map(move |x| (6..26).contains(&x) && (6..26).contains(&y)))
+            .collect();
+        let blurred_masked =
+            gaussian_blur_chw_masked(&neg, 3, bh, bw, 1.5, Some(&valid)).unwrap();
+        for (i, &is_v) in valid.iter().enumerate() {
+            let v = blurred_masked[i];
+            if is_v {
+                assert!(
+                    (v - (-0.25)).abs() < 1e-5,
+                    "masked gaussian_blur_chw_masked must preserve negative signed residual at {i}, got {v}"
+                );
+            } else {
+                assert_eq!(v, 0.0);
+            }
+        }
+
+        // 2. End-to-end 2-band snapback with a darkening cast shadow (-18 u8) in the outer feather
+        //    ring (`m_high == 0.0, m_low > 0.0`): negative `low_diff_small` MUST survive blurring
+        //    and smoothly darken the outer feather ring while keeping fine source micro-texture!
+        let (w, h) = (256usize, 256usize);
+        let mut src_pixels = Vec::with_capacity(w * h * 3);
+        let mut dit_pixels = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let pore = if ((x / 2) + (y / 2)) % 2 == 0 { 10i32 } else { -10i32 };
+                let s = (200 + pore) as u8;
+                src_pixels.extend_from_slice(&[s, s, s]);
+                let d = (x as f32 - 128.0).hypot(y as f32 - 128.0);
+                if d <= 24.0 {
+                    // Localized dark edited subject (`core`).
+                    dit_pixels.extend_from_slice(&[30, 30, 30]);
+                } else if d <= 36.0 {
+                    // Soft darkening cast shadow (-18 u8, ~6.6 ΔE < changed=10.0) across the
+                    // outer feather ring (`d in 29..=31` has `m_high == 0, m_low > 0`).
+                    let o = (182 + pore / 2) as u8;
+                    dit_pixels.extend_from_slice(&[o, o, o]);
+                } else {
+                    dit_pixels.extend_from_slice(&[s, s, s]);
+                }
+            }
+        }
+        let pic = SourceImage::rgb8(w, h, src_pixels.clone()).unwrap();
+        let cfg = KeepUnchangedConfig {
+            measure_side: 256,
+            blur_sigma: 0.0,
+            ..KeepUnchangedConfig::snapback()
+        };
+        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &dit_pixels, w, h, &cfg).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+
+        // Measure mean luminance delta (`snapped - source`) in the pure outer low-band ring
+        // (`28.5 <= d <= 31.0`, strictly outside `high_reach ≈ 24 + 3.94` and inside
+        // `total_reach ≈ 24 + 7.68`): must be strictly negative (darkened by cast shadow)!
+        let mut sum_delta = 0.0_f64;
+        let mut cnt = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let d = (x as f32 - 128.0).hypot(y as f32 - 128.0);
+                if (28.5..=31.0).contains(&d) {
+                    let off = (y * w + x) * 3;
+                    sum_delta += f64::from(snapped[off]) - f64::from(src_pixels[off]);
+                    cnt += 1;
+                }
+            }
+        }
+        let mean_delta = sum_delta / cnt.max(1) as f64;
+        assert!(
+            mean_delta < -2.0,
+            "outer 2-band feather ring must darken smoothly under negative cast-shadow residual, got mean_delta={mean_delta:.2}"
         );
     }
 }

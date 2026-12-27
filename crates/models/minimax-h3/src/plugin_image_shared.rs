@@ -259,6 +259,10 @@ impl H3ImageCheckpointKind {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct H3ImageResumeMeta {
     pub(crate) first_step: usize,
@@ -274,6 +278,8 @@ pub(crate) struct H3ImageResumeMeta {
     pub(crate) ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) primary_ref_rope_offset: Option<(u32, u32)>,
+    #[serde(default = "default_true")]
+    pub(crate) outpaint_paste: bool,
 }
 
 pub(crate) struct H3ImageResumeState {
@@ -1986,6 +1992,7 @@ mod tests {
             ref_grids: vec![(2, 4)],
             ref_compressed_coords: None,
             primary_ref_rope_offset: None,
+            outpaint_paste: false,
         };
         let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
             op: "test::resume",
@@ -2033,6 +2040,7 @@ mod tests {
         .unwrap();
         assert_eq!((lat_h, lat_w), (2, 4));
         assert_eq!((dec_h3.next_step, dec_h3.meta.first_step), (2, 0));
+        assert!(!dec_h3.meta.outpaint_paste, "outpaint_paste=false must round-trip through checkpoint");
         assert_eq!(dec_h3.meta.token_tags, vec![1, 0]);
         assert_eq!(dec_h3.state, state);
         assert!(dec_h3.audio_state.is_none());
@@ -2067,6 +2075,7 @@ mod tests {
             ref_grids: vec![],
             ref_compressed_coords: None,
             primary_ref_rope_offset: None,
+            outpaint_paste: true,
         };
         let ph3_expect = H3ImageResumeExpect {
             expected_first_step: 2,
@@ -2473,6 +2482,7 @@ mod tests {
                                 ref_grids: vec![(2, 2)],
                                 ref_compressed_coords: None,
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,
@@ -2634,6 +2644,7 @@ mod tests {
                                 ref_grids: vec![],
                                 ref_compressed_coords: None,
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,
@@ -3487,6 +3498,7 @@ mod tests {
                                 ref_grids: vec![(4, 4)],
                                 ref_compressed_coords: Some(coords_c),
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,

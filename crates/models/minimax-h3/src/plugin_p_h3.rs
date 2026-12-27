@@ -731,6 +731,7 @@ async fn run_ph3_entrypoint<'r>(
                 ref_grids,
                 ref_compressed_coords,
                 primary_ref_rope_offset,
+                outpaint_paste: true,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),
