@@ -145,6 +145,13 @@ export class PageHistory<S> {
     return target.edit ? [target.edit] : (this.entries.get().find((entry) => entry.id === target.entry)?.edits ?? [])
   }
 
+  /** What `edit` changed as the history says it, whether that's undone now, and the boxes it left as they were changed since. None: it's no
+   *  entry, or an old one. */
+  entryOf(edit: string): { words: string; undone: boolean; except: string[] } | undefined {
+    const entry = this.entries.get().find((held) => held.edits?.includes(edit))
+    return entry && { words: entry.words, undone: this.undone(entry), except: entry.undone?.except ?? [] }
+  }
+
   stepOf(target: Target): Step<S> | undefined {
     const edits = target.edit ? [target.edit] : (this.entries.get().find((entry) => entry.id === target.entry)?.edits ?? [])
     return this.steps.find((step) => edits.includes(step.edit))
