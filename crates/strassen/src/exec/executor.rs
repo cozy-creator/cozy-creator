@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::LazyCell;
+use std::cell::{Cell, LazyCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -564,6 +564,12 @@ pub trait ExecBackend {
     /// shared immutable weights). Defaults to [`Self::drain_and_release_ephemeral`].
     fn drain_ephemeral_keep_pinned(&mut self) {
         self.drain_and_release_ephemeral();
+    }
+
+    /// [`Self::drain_ephemeral_keep_pinned`] before another try, as the last one lacked memory on the GPU. The RAM that weights
+    /// are copied through stays, as none was lacking.
+    fn drain_for_another_try(&mut self) {
+        self.drain_ephemeral_keep_pinned();
     }
 
     /// What the model may hold just now, with its weights and all tensors. `None`: no limit.
@@ -1556,6 +1562,7 @@ impl OomStepDownRunner {
         let mut fit = Fit { rung: first, ram_rung: self.ram_rung(ladder), lacked_bytes, room_bytes: room };
         let mut rung = first.max(fit.ram_rung);
         let mut attempts = Vec::new();
+        let ram_stays = Cell::new(false);
 
         loop {
             let plan = ladder.plan(rung)?;
@@ -1580,11 +1587,21 @@ impl OomStepDownRunner {
                 let peak = plan.peak_total_vram_bytes.saturating_add(surviving);
                 let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, stays);
                 if freed > 0 {
-                    backend.drain_ephemeral_keep_pinned();
+                    backend.drain_for_another_try();
+                    ram_stays.set(true);
                 }
                 freed
             };
-            let mut outcome = attempt_releasing(backend, attempt, release);
+            let try_plan = |backend: &mut B| {
+                let mut outcome = attempt_releasing(backend, attempt, release);
+                // What stayed for the copies goes back before anything is refused for want of RAM.
+                while ram_stays.take() && outcome.as_ref().is_err_and(ExecError::lacks_ram) {
+                    backend.drain_ephemeral_keep_pinned();
+                    outcome = attempt_releasing(backend, attempt, release);
+                }
+                outcome
+            };
+            let mut outcome = try_plan(backend);
             // Each smaller plan sends more of what travels to RAM.
             let no_ram_to_travel = matches!(&outcome, Err(ExecError::OutOfMemory { location, .. }) if location == TRAVELLING);
             // A smaller plan begins with the weights that are there: most of them are its own too. All of them
@@ -1592,7 +1609,7 @@ impl OomStepDownRunner {
             if last_try && !no_ram_to_travel && let Err(err @ ExecError::OutOfMemory { .. }) = &outcome {
                 let lacked = err.to_string();
                 backend.drain_and_release_ephemeral();
-                outcome = attempt_releasing(backend, attempt, release);
+                outcome = try_plan(backend);
                 if outcome.is_ok() {
                     tracing::info!("a step finished only at the second try of the smallest plan: {lacked}");
                 }
@@ -1661,6 +1678,9 @@ impl OomStepDownRunner {
             let short = backend.measured(short);
             if ends && !keeps_weights {
                 backend.drain_and_release_ephemeral();
+            } else if of_gpu {
+                backend.drain_for_another_try();
+                ram_stays.set(true);
             } else {
                 backend.drain_ephemeral_keep_pinned();
             }
@@ -4837,100 +4857,146 @@ mod tests {
         assert!(idle.is_empty());
     }
 
+    #[derive(Default)]
+    struct CaptureProbeBackend {
+        inner: CpuRefBackend,
+        captures: usize,
+        eager_runs: usize,
+        /// Its first try lacks memory on the GPU, and each one while RAM stays for the copies lacks RAM.
+        lacks: bool,
+        ram_stays: bool,
+    }
+
+    impl ExecBackend for CaptureProbeBackend {
+        fn target(&self) -> ExecTarget {
+            self.inner.target()
+        }
+        fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+            self.inner.prepare(graph, plan)
+        }
+        fn allocations_since_ready(&self) -> u64 {
+            self.inner.allocations_since_ready()
+        }
+        fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+            self.inner.write_input(slice, bytes)
+        }
+        fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+            self.inner.read_output(slice)
+        }
+        fn weight_h2d(
+            &mut self,
+            slot: SlotRef,
+            weights: &[WeightRef],
+            inputs: &[(ValId, u64)],
+            bytes: u64,
+        ) -> Result<(), ExecError> {
+            self.inner.weight_h2d(slot, weights, inputs, bytes)
+        }
+        fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.signal_copy_ready(event, slot)
+        }
+        fn wait_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.wait_copy_ready(event, slot)
+        }
+        fn execute_node(
+            &mut self,
+            node: &OpNode,
+            kernel_id: &str,
+            input_descs: &[&TensorDesc],
+            input_slices: &[(ValId, ArenaSlice)],
+            output_descs: &[&TensorDesc],
+            output_slices: &[(ValId, ArenaSlice)],
+            workspace_slice: Option<&ArenaSlice>,
+            weight_slot: Option<SlotRef>,
+        ) -> Result<(), ExecError> {
+            self.inner.execute_node(
+                node,
+                kernel_id,
+                input_descs,
+                input_slices,
+                output_descs,
+                output_slices,
+                workspace_slice,
+                weight_slot,
+            )
+        }
+        fn signal_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.signal_copy_free(event, slot)
+        }
+        fn wait_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
+            self.inner.wait_copy_free(event, slot)
+        }
+        fn terminal_join(&mut self, drain_events: &[EventId]) -> Result<(), ExecError> {
+            self.inner.terminal_join(drain_events)
+        }
+        fn drain_and_release_ephemeral(&mut self) {
+            self.ram_stays = false;
+            self.inner.drain_and_release_ephemeral();
+        }
+        fn drain_for_another_try(&mut self) {
+            self.drain_and_release_ephemeral();
+            self.ram_stays = true;
+        }
+        fn release_idle(
+            &mut self,
+            _: &OpGraph,
+            _: &CompiledPlan,
+            _: u64,
+            _: (u64, u64),
+            _: &BTreeSet<u64>,
+            _: Stays,
+        ) -> u64 {
+            1
+        }
+        fn execute_bound_plan(
+            &mut self,
+            graph: &OpGraph,
+            plan: &CompiledPlan,
+            inputs: &BTreeMap<ValId, ExecInput<'_>>,
+            output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+            build_ordered: bool,
+            allow_graph_capture: bool,
+        ) -> Result<BoundExecOutput, ExecError> {
+            if allow_graph_capture {
+                self.captures += 1;
+            } else {
+                self.eager_runs += 1;
+            }
+            let memory = if self.ram_stays { Memory::Ram } else { Memory::Gpu };
+            if self.lacks && (self.ram_stays || self.eager_runs == 1) {
+                let short = Shortage::of(memory, ShortAt::Step);
+                return Err(ExecError::OutOfMemory { location: TRAVELLING.into(), requested_bytes: 2, available_bytes: 1, short });
+            }
+            execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
+        }
+    }
+
+    #[test]
+    fn ram_that_stayed_for_the_copies_goes_back_before_a_step_is_refused_for_want_of_it() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let y = gb.rms_norm("norm", x, 1e-6, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let mut probe = CaptureProbeBackend { lacks: true, ..Default::default() };
+        let inputs = BTreeMap::from([(x, f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]))]);
+        let (_, receipt) = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+        assert_eq!((probe.eager_runs, receipt.step_downs), (3, 0));
+    }
+
     #[test]
     fn oom_step_down_runner_defaults_to_eager_and_requires_explicit_capture_opt_in() {
         // L1 regression test: legacy `OomStepDownRunner::run` MUST default to eager
         // (`allow_graph_capture == false`, `captures == 0`), while `run_with_graph_capture(..., true)`
         // and `run_with_bindings(...)` opt into capture explicitly.
-        struct CaptureProbeBackend {
-            inner: CpuRefBackend,
-            captures: usize,
-            eager_runs: usize,
-        }
-
-        impl ExecBackend for CaptureProbeBackend {
-            fn target(&self) -> ExecTarget {
-                self.inner.target()
-            }
-            fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
-                self.inner.prepare(graph, plan)
-            }
-            fn allocations_since_ready(&self) -> u64 {
-                self.inner.allocations_since_ready()
-            }
-            fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
-                self.inner.write_input(slice, bytes)
-            }
-            fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
-                self.inner.read_output(slice)
-            }
-            fn weight_h2d(
-                &mut self,
-                slot: SlotRef,
-                weights: &[WeightRef],
-                inputs: &[(ValId, u64)],
-                bytes: u64,
-            ) -> Result<(), ExecError> {
-                self.inner.weight_h2d(slot, weights, inputs, bytes)
-            }
-            fn signal_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
-                self.inner.signal_copy_ready(event, slot)
-            }
-            fn wait_copy_ready(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
-                self.inner.wait_copy_ready(event, slot)
-            }
-            fn execute_node(
-                &mut self,
-                node: &OpNode,
-                kernel_id: &str,
-                input_descs: &[&TensorDesc],
-                input_slices: &[(ValId, ArenaSlice)],
-                output_descs: &[&TensorDesc],
-                output_slices: &[(ValId, ArenaSlice)],
-                workspace_slice: Option<&ArenaSlice>,
-                weight_slot: Option<SlotRef>,
-            ) -> Result<(), ExecError> {
-                self.inner.execute_node(
-                    node,
-                    kernel_id,
-                    input_descs,
-                    input_slices,
-                    output_descs,
-                    output_slices,
-                    workspace_slice,
-                    weight_slot,
-                )
-            }
-            fn signal_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
-                self.inner.signal_copy_free(event, slot)
-            }
-            fn wait_copy_free(&mut self, event: EventId, slot: SlotRef) -> Result<(), ExecError> {
-                self.inner.wait_copy_free(event, slot)
-            }
-            fn terminal_join(&mut self, drain_events: &[EventId]) -> Result<(), ExecError> {
-                self.inner.terminal_join(drain_events)
-            }
-            fn drain_and_release_ephemeral(&mut self) {
-                self.inner.drain_and_release_ephemeral();
-            }
-            fn execute_bound_plan(
-                &mut self,
-                graph: &OpGraph,
-                plan: &CompiledPlan,
-                inputs: &BTreeMap<ValId, ExecInput<'_>>,
-                output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
-                build_ordered: bool,
-                allow_graph_capture: bool,
-            ) -> Result<BoundExecOutput, ExecError> {
-                if allow_graph_capture {
-                    self.captures += 1;
-                } else {
-                    self.eager_runs += 1;
-                }
-                execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
-            }
-        }
-
         let mut gb = GraphBuilder::new();
         let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
         let y = gb.rms_norm("norm", x, 1e-6, None, PrecisionReq::strict_f32());
@@ -4947,11 +5013,7 @@ mod tests {
         let host_in = f32_to_bytes(&[1.0, 2.0, 3.0, 4.0]);
         let inputs = BTreeMap::from([(x, host_in.clone())]);
 
-        let mut probe = CaptureProbeBackend {
-            inner: CpuRefBackend::new(),
-            captures: 0,
-            eager_runs: 0,
-        };
+        let mut probe = CaptureProbeBackend::default();
         assert!(!OomStepDownRunner::default().allow_graph_capture);
         OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
         assert_eq!(probe.captures, 0, "OomStepDownRunner::run must default to eager");

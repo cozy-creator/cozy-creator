@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
+use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet};
+use strassen::adapter::{AttentionPolicy, InferenceProfile};
 use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind};
 use strassen::exec::ExecError;
 use strassen::prelude::*;
@@ -15,31 +17,27 @@ use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{ModelError, WeightSlots};
 
-use super::adapters::{
-    BoundH3Plate, H3RequestAdapterBundle, is_orbit_bridge_kept_adapter,
-    orbit_bridge_loras_without_orb360, resolve_h3_request_adapters,
-};
+use super::adapters::{BoundH3Plate, H3RequestAdapterBundle, resolve_h3_request_adapters};
 use super::audio::{
     H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
 };
 use super::av_context::export_h3_av_context_sidecar;
+use super::composite::over_its_source;
 use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, H3InputPreparation, H3ResumePolicy, VideoFor,
-    decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
-    prepare_or_resume_h3_inputs, resolve_video_source_grid, ticks_before,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor, decode_all_reference_media,
+    first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op, resolve_video_source_grid,
+    ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
 use crate::continuation::{
     AUDIO_TICKS, AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, Carry, Rational,
 };
-use crate::orbit::{orbit_mp4_config, plan_bridged_loop, splice_bridged_rgb8_frames};
 use crate::plates::{H3AdapterStack, PlateMode};
 use crate::plugin_video_req::{
-    H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request, PickupRequest,
-    h3_upscale_sparse_schedule,
+    H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, PickupRequest, h3_upscale_sparse_schedule,
 };
 use crate::ref2va::{
     H3_QWEN_VIDEO_SAMPLE_FPS, RefKind, clip_canvas_size, slice_trailing_stereo_audio_latent_ticks,
@@ -163,7 +161,7 @@ fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
     })).unwrap();
     let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
     let mut decoded = H3DecodedMuxResult {
-        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_report: None,
+        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_warning: None, composite_report: None,
         video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
     };
     let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
@@ -206,6 +204,54 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     assert_eq!(said.matches("the source's sound couldn't be added: ").count(), 2, "{said}");
     assert!(said.contains("ffprobe failed on the source"), "{said}");
     assert!(!said.contains(dir.path().to_str().unwrap()), "{said}");
+}
+
+/// The edit is kept if it can't be laid over its source, and its take says why it isn't, or that most of the picture is the source again.
+#[test]
+fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = |name: &str, size: &str, filter: &str| {
+        let out = dir.path().join(name);
+        let picture = format!("testsrc2=s={size}:r=24:d=1,lutrgb=r=60+val*0.35:g=60+val*0.35:b=60+val*0.35,{filter}");
+        assert!(std::process::Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", &picture]).arg(&out).status().unwrap().success());
+        out
+    };
+    let source = made("source.mp4", "320x192", "null");
+    let writer = Mp4StreamWriterConfig::new(dir.path().join("any.mp4"), 320, 192).with_fps(24).with_preset("ultrafast");
+    let over = |edit: &Path, source: &Path, mode| over_its_source(edit.to_path_buf(), source, mode, &writer, None);
+
+    let darker = made("darker.mp4", "320x192", "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8");
+    let (path, report, said) = over(&darker, &source, VideoCompositeMode::Auto);
+    assert!(path != darker && !report.bypassed && report.mean_edited_fraction < 0.5, "{report:?}");
+    let again = format!("about {:.0}% of the picture is the source video again. ", (1.0 - report.mean_edited_fraction) * 100.0);
+    assert!(said.as_deref().is_some_and(|said| said.starts_with(&again)), "{said:?}, not {again:?}");
+
+    let other_shape = made("tall.mp4", "192x320", "null");
+    let (path, report, said) = over(&other_shape, &source, VideoCompositeMode::Auto);
+    assert_eq!((path, report.bypassed), (other_shape.clone(), true));
+    assert_eq!(said.as_deref(), Some("the edit isn't laid over the source video, as the two have different shapes"));
+
+    let broken = dir.path().join("broken.mp4");
+    fs::write(&broken, b"no video").unwrap();
+    let log = dir.path().join("log");
+    let to_log = tracing_subscriber::fmt().with_writer(Arc::new(fs::File::create(&log).unwrap())).finish();
+    let (path, report, said) = tracing::subscriber::with_default(to_log, || {
+        over(&darker, &source, VideoCompositeMode::On);
+        over(&other_shape, &source, VideoCompositeMode::Auto);
+        over(&darker, &broken, VideoCompositeMode::On)
+    });
+    assert_eq!(path, darker);
+    assert_eq!(Mp4Reader::probe(&path).unwrap().frame_count, Some(24));
+    assert_eq!(said.as_deref(), Some("the edit couldn't be laid over the source video, so it's here as H3 made it"));
+    let (why, folder) = (report.bypass_reason.unwrap(), dir.path().to_str().unwrap());
+    assert!(why.contains("the source") && !why.contains(folder), "{why}");
+    // Its log lines name no file, and no number of a video.
+    let lines = fs::read_to_string(&log).unwrap();
+    let said: Vec<_> = lines.lines().filter_map(|line| line.split_once("minimax_h3::plugin_video_exec::composite: ")).map(|(_, said)| said).collect();
+    assert_eq!(said, [
+        "an edit is laid over its source", "an edit isn't laid over its source, as it doesn't suit it",
+        "an edit couldn't be laid over its source (media runtime error)",
+    ], "{lines}");
 }
 
 #[test]
@@ -804,415 +850,6 @@ fn a_multi_window_upscale_runs_sol_from_the_step_that_one_window_does() {
         let sp = make_spec(upscale_window_step_attention_policy(&qual_base, step_idx, 3));
         assert_eq!(sp.block_attention_approx(10), Approx::Exact);
     }
-}
-
-#[test]
-fn orbit_bridged_splice_drops_duplicate_endpoint_strips_orb360_lora_and_uses_standard_mp4_preset() {
-    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
-
-    // 1. Bridged splice geometry: synthetic 362-frame turn where frame 356 best matches frame 0,
-    //    plus a 121-frame 5 s bridge starting at frame[326] and ending at frame[0].
-    let (w, h) = (16usize, 16usize);
-    let fb = w * h * 3;
-    let turn_frames = 362usize;
-    let mut turn_rgb = vec![0u8; turn_frames * fb];
-    for i in 0..turn_frames {
-        let val = if i == 0 || i == 356 {
-            200u8
-        } else {
-            ((i * 7) % 180) as u8
-        };
-        turn_rgb[i * fb..(i + 1) * fb].fill(val);
-    }
-    let slices: Vec<&[u8]> = (0..turn_frames)
-        .map(|i| &turn_rgb[i * fb..(i + 1) * fb])
-        .collect();
-    let plan = plan_bridged_loop(&slices, w, h).expect("plan bridged loop");
-    assert_eq!(plan.turn_frame, 356);
-    // round(356 / 12) = 30 -> start = 326, span = 30, arc = round(360 * 30 / 356) = 30
-    assert_eq!(plan.bridge_start_frame, 326);
-    assert_eq!(plan.bridge_span_frames, 30);
-    assert_eq!(plan.arc_degrees, 30);
-
-    let bridge_frames = 121usize;
-    let mut bridge_rgb = vec![0u8; bridge_frames * fb];
-    for j in 0..bridge_frames {
-        let val = if j == bridge_frames - 1 {
-            200u8 // matches frame 0!
-        } else {
-            (10 + j) as u8
-        };
-        bridge_rgb[j * fb..(j + 1) * fb].fill(val);
-    }
-
-    let (spliced, out_count, seam_psnr_db) = splice_bridged_rgb8_frames(
-        &turn_rgb,
-        turn_frames,
-        &bridge_rgb,
-        bridge_frames,
-        w,
-        h,
-        &plan,
-    )
-    .expect("splice bridged RGB8 frames");
-    assert_eq!(out_count, plan.turn_frame, "output frame count must equal turn_frame (start + span)");
-    assert_eq!(spliced.len(), out_count * fb);
-    // Prefix 0..bridge_start_frame comes verbatim from turn_rgb.
-    assert_eq!(
-        &spliced[..plan.bridge_start_frame * fb],
-        &turn_rgb[..plan.bridge_start_frame * fb]
-    );
-    // Bridge tail picks 0..span match `bridged_frame_picks` and drop duplicate endpoint frame 120.
-    let picks = crate::orbit::bridged_frame_picks(plan.bridge_span_frames, bridge_frames).unwrap();
-    assert!(
-        *picks.last().unwrap() < bridge_frames - 1,
-        "bridge splice must drop duplicate closing frame {} (last pick = {})",
-        bridge_frames - 1,
-        picks.last().unwrap()
-    );
-    for (offset, &pick) in picks.iter().enumerate() {
-        let dst_idx = plan.bridge_start_frame + offset;
-        assert_eq!(
-            &spliced[dst_idx * fb..(dst_idx + 1) * fb],
-            &bridge_rgb[pick * fb..(pick + 1) * fb]
-        );
-    }
-    assert_eq!(seam_psnr_db, 99.0, "exact closing frame match with frame 0 yields 99 dB PSNR");
-
-    // 2. ORB360 LoRA stripping for bridge shot: preserves PDD-8 Turbo AND caller LoRAs, removes orb360:*.
-    let mk_adapter = |name: &str| {
-        LoraAdapter::from_layers(
-            name,
-            LoraFormat::DiffusersLora,
-            1.0,
-            vec![LoraLayerDelta::new(
-                "transformer_blocks.0.attn.to_q",
-                4,
-                4,
-                1,
-                1.0,
-                vec![0.1; 4],
-                vec![0.1; 4],
-                None,
-                LoraFormat::DiffusersLora,
-            )
-            .unwrap()],
-        )
-    };
-    let turn_loras = LoraSet::empty()
-        .with_adapter(mk_adapter("minimax-h3-pdd8-ref2va:abc123"))
-        .with_adapter(mk_adapter("orb360:deadbeef"))
-        .with_adapter(mk_adapter("caller:cafebabe:style"));
-    let bridge_loras = orbit_bridge_loras_without_orb360(&turn_loras);
-    let bridge_names: Vec<&str> = bridge_loras.adapters().iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(
-        bridge_names,
-        vec!["minimax-h3-pdd8-ref2va:abc123", "caller:cafebabe:style"]
-    );
-
-    // 3. Single-pass Orbit MP4 config uses standard `"medium"` preset (NOT `"ultrafast"`),
-    //    GOP=1 all-intra, and exact Orbit metadata JSON.
-    let cfg = orbit_mp4_config("/tmp/orbit_single_pass.mp4", 768, 768);
-    assert_eq!(cfg.preset, "medium");
-    assert_eq!(cfg.keyframe_interval, Some(1));
-    assert_eq!(
-        cfg.metadata.get("comment").map(String::as_str),
-        Some(r#"{"orbit":{"degrees":360,"direction":"cw","loops":true}}"#)
-    );
-}
-
-#[test]
-fn orbit_bridged_keeps_unshared_lora_set_preserves_caller_loras_and_skips_resume_on_pass2() {
-    use cozy_model_catalog::models::orbit::OrbitInput;
-    use cozy_plugin_spec::ModelInputs as _;
-    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
-    use strassen_model::{EntrypointPrepareHints, HostAuthorSession, InvokeMeta, LocalRunHarness};
-    use tensorfs::format::{
-        Body, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_DIT, ClassRef, Component, ComponentV2, Config,
-        Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata, Tensor,
-    };
-    use tensorfs::store::Store;
-
-    use crate::plugin_video_req::prepare_orbit_request;
-
-    // 1. `resolve_h3_request_adapters` for Orbit MUST return an unshared `Arc<LoraSet>`
-    //    (strong_count == 1) so `cozy-runtime::lora_slots::append_caller_loras` (`Arc::get_mut`)
-    //    succeeds when a caller passes custom LoRAs.
-    let dir = tempfile::tempdir().unwrap();
-    let tfs_store = Store::shared(dir.path().join("store")).unwrap();
-    let make_ck = |name: &str, arch: &str, config: Value, tensors: &[(&str, &[u64])]| {
-        let config: Config = serde_json::from_value(config).unwrap();
-        let mut sorted: Vec<(&str, &[u64])> = tensors.to_vec();
-        sorted.sort_by(|a, b| a.0.cmp(b.0));
-        let (mut bytes, mut listed) = (Vec::new(), Vec::new());
-        for (key, shape) in sorted {
-            let length = 4 * shape.iter().product::<u64>();
-            let at = Location { chunk: 0, offset: bytes.len() as u64, length };
-            bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
-            listed.push(Tensor {
-                key: key.into(),
-                dtype: Dtype::F32,
-                shape: shape.to_vec(),
-                body: Body::Data(at),
-            });
-        }
-        let n_tensors = listed.len();
-        let comp = Component {
-            name: name.into(),
-            class: ClassRef::new("test", "1", name),
-            config,
-            tensors: listed,
-            ..Default::default()
-        };
-        let chunk = tfs_store.put_bytes(&bytes).unwrap();
-        let groups = BTreeMap::from([(
-            GROUP_PINNED_SHARED,
-            GroupMeta {
-                kind: GroupKind::PinnedShared,
-                aligned_bytes: chunk.length,
-            },
-        )]);
-        let hdr = Header::new_v2(
-            vec![chunk],
-            None,
-            vec![ComponentV2 {
-                component: comp,
-                arch: arch.into(),
-                groups,
-                tensor_groups: vec![GROUP_PINNED_SHARED; n_tensors],
-            }],
-            Metadata::new(),
-        )
-        .unwrap();
-        let id = tfs_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-        Arc::new(tfs_store.checkpoint_by_digest(&id.sha256).unwrap())
-    };
-    let cfg_val = serde_json::to_value(MinimaxH3Config {
-        num_layers: 1,
-        hidden_size: 4,
-        attention_head_dim: 8,
-        num_attention_heads: 1,
-        rope_freq_dim: 1,
-        ..MinimaxH3Config::ref2va()
-    })
-    .unwrap();
-    let ref_trunk = make_ck(
-        "transformer_ref",
-        COZY_ARCH_MINIMAX_H3_DIT,
-        cfg_val,
-        &[("transformer_blocks.0.attn.to_q.weight", &[8, 4])],
-    );
-    let ref_turbo = make_ck(
-        "ref2va_turbo",
-        COZY_ARCH_LORA,
-        json!({}),
-        &[
-            ("proj_out.weight", &[8, 2, 4]),
-            ("proj_out.bias", &[8, 2]),
-            ("audio_proj_out.weight", &[8, 2, 4]),
-            ("audio_proj_out.bias", &[8, 2]),
-            ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
-            ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
-        ],
-    );
-    let orb_lora = make_ck(
-        "lora",
-        COZY_ARCH_LORA,
-        json!({}),
-        &[
-            ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
-            ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
-        ],
-    );
-    let mut wslots = WeightSlots::new();
-    wslots.insert_checkpoint("primary", ref_trunk, None);
-    wslots.insert_checkpoint("pdd8", ref_turbo, None);
-    wslots.insert_checkpoint("invoke_source.lora", orb_lora, None);
-    let orbit_in = OrbitInput::from_wire_value(json!({
-        "prompt": {
-            "text": "<hero>",
-            "references": [{ "key": "hero", "type": "image", "file": "sha256:hero" }]
-        },
-        "loop_mode": "bridged"
-    }))
-    .unwrap();
-    let prep = prepare_orbit_request(&orbit_in, (None, None)).unwrap();
-    let hints = EntrypointPrepareHints::typed("orbit").with_prepared_state(prep);
-    let mut resolved = resolve_h3_request_adapters(&hints, &wslots, None)
-        .expect("resolve orbit adapters")
-        .expect("fresh resolution");
-    assert_eq!(
-        Arc::strong_count(&resolved.loras),
-        1,
-        "ResolvedRequestAdapters.loras must have strong_count == 1 for append_caller_loras Arc::get_mut"
-    );
-    assert!(
-        Arc::get_mut(&mut resolved.loras).is_some(),
-        "Arc::get_mut on Orbit resolved LoraSet must succeed"
-    );
-
-    // 2. Live `Request::with_filtered_loras` / `swap_request_loras` strips ONLY `orb360:*`,
-    //    preserves both PDD-8 Turbo AND caller LoRAs during Pass 2, and unconditionally
-    //    restores the original 3-adapter stack on both `Ok` and `Err`.
-    let weight_store = Arc::new(CheckpointWeightStore::new());
-    weight_store
-        .insert_f32("model", "transformer_blocks.0.attn.to_q.weight", [4, 4], &[0.0f32; 16])
-        .unwrap();
-    let mk_ad = |name: &str| {
-        LoraAdapter::from_layers(
-            name,
-            LoraFormat::DiffusersLora,
-            1.0,
-            vec![LoraLayerDelta::new(
-                "transformer_blocks.0.attn.to_q",
-                4,
-                4,
-                1,
-                1.0,
-                vec![0.1; 4],
-                vec![0.1; 4],
-                None,
-                LoraFormat::DiffusersLora,
-            )
-            .unwrap()],
-        )
-    };
-    let initial_set = Arc::new(
-        LoraSet::empty()
-            .with_adapter(mk_ad("minimax-h3-pdd8-ref2va:abc123"))
-            .with_adapter(mk_ad("orb360:deadbeef"))
-            .with_adapter(mk_ad("caller:cafebabe:style")),
-    );
-    let mut harness = LocalRunHarness::new();
-    let mut host = HostAuthorSession::open_cpu(
-        Arc::clone(&harness.engine),
-        Arc::clone(&weight_store),
-    )
-    .unwrap();
-    let mut env = harness
-        .env()
-        .with_loras(initial_set)
-        .with_invoke_meta(InvokeMeta {
-            resume_checkpoint: Some(Arc::from(vec![0xDE, 0xAD, 0xBE, 0xEF])),
-            ..Default::default()
-        });
-
-    let active_names = |store: &CheckpointWeightStore| -> Vec<String> {
-        store
-            .adapter_stack()
-            .into_iter()
-            .flat_map(|(_, ov)| {
-                ov.loras
-                    .adapters()
-                    .iter()
-                    .map(|a| a.name.clone())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    };
-    let full_expected = vec![
-        "minimax-h3-pdd8-ref2va:abc123".to_owned(),
-        "orb360:deadbeef".to_owned(),
-        "caller:cafebabe:style".to_owned(),
-    ];
-    let bridge_expected = vec![
-        "minimax-h3-pdd8-ref2va:abc123".to_owned(),
-        "caller:cafebabe:style".to_owned(),
-    ];
-
-    let store_ref = Arc::clone(&weight_store);
-    let full_expected_inner = full_expected.clone();
-    let bridge_expected_inner = bridge_expected.clone();
-    let test_cfg = MinimaxH3Config {
-        text_dim: 4,
-        ..MinimaxH3Config::fl2va()
-    };
-    host.run_request(&mut env, 1, move |req| {
-        Box::pin(async move {
-            assert_eq!(active_names(&store_ref), full_expected_inner);
-
-            // 2a. Ok path: strips orb360, keeps PDD-8 + caller LoRA, then restores full stack.
-            let seen_ok = req
-                .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
-                    Ok(active_names(&store_ref))
-                })
-                .await
-                .expect("with_filtered_loras Ok");
-            assert_eq!(seen_ok, bridge_expected_inner);
-            assert_eq!(active_names(&store_ref), full_expected_inner);
-
-            // 2b. Err path: restores full stack unconditionally even when bridge fails.
-            let mut seen_err_inner = Vec::new();
-            let err = req
-                .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
-                    seen_err_inner = active_names(&store_ref);
-                    Err::<(), _>(invalid_op("synthetic_bridge_failure", "boom"))
-                })
-                .await
-                .unwrap_err();
-            assert!(err.to_string().contains("boom"));
-            assert_eq!(seen_err_inner, bridge_expected_inner);
-            assert_eq!(active_names(&store_ref), full_expected_inner);
-
-            // 3. `H3ResumePolicy::NON_RESUMABLE` (`allow_resume = false, allow_yield = false`):
-            //    Pass 1 (`allow_resume = true`) attempts to unpack `req.resume_checkpoint()`,
-            //    while Pass 2 (`allow_resume = false`) ignores Pass 1's checkpoint and decodes fresh!
-            assert!(!H3ResumePolicy::NON_RESUMABLE.allow_resume);
-            assert!(!H3ResumePolicy::NON_RESUMABLE.allow_yield);
-            assert!(H3ResumePolicy::RESUMABLE.allow_resume);
-            assert!(H3ResumePolicy::RESUMABLE.allow_yield);
-
-            let bridge_req = MinimaxH3Request::for_orbit_bridge(
-                &crate::orbit::build_orbit_bridge_prompt(30),
-                vec![10u8; 64 * 64 * 3],
-                vec![200u8; 64 * 64 * 3],
-                64,
-                64,
-                5,
-                99,
-                true,
-                InferenceProfile::Fast,
-            )
-            .unwrap();
-            let pass1_resume_err = prepare_or_resume_h3_inputs(
-                req,
-                &test_cfg,
-                &bridge_req,
-                InferenceProfile::Fast,
-                H3ResumePolicy::RESUMABLE.allow_resume,
-            )
-            .err()
-            .expect("allow_resume=true must read invalid resume_checkpoint bytes");
-            assert!(
-                matches!(
-                    pass1_resume_err,
-                    AuthorError::InvalidOp { ref op, .. } if op.contains("unpack_step_checkpoint")
-                ),
-                "unexpected error: {pass1_resume_err}"
-            );
-            let pass2_prep = prepare_or_resume_h3_inputs(
-                req,
-                &test_cfg,
-                &bridge_req,
-                InferenceProfile::Fast,
-                H3ResumePolicy::NON_RESUMABLE.allow_resume,
-            )
-            .expect("allow_resume=false must ignore Pass 1 resume_checkpoint and prepare fresh");
-            match pass2_prep {
-                H3InputPreparation::Fresh(fresh) => {
-                    assert!(fresh.decoded_first.is_some());
-                    assert!(fresh.decoded_last.is_some());
-                    assert!(fresh.decoded_refs.is_empty());
-                }
-                H3InputPreparation::Resumed(_) => {
-                    panic!("Pass 2 with allow_resume=false must never enter Resumed state");
-                }
-            }
-            Ok(())
-        })
-    })
-    .expect("HostAuthorSession run_request must succeed");
-    assert_eq!(active_names(&weight_store), full_expected);
 }
 
 #[test]

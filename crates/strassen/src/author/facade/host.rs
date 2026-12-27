@@ -451,11 +451,6 @@ pub(crate) trait RequestHost {
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()>;
     fn dense_attention(&self) -> DenseAttention;
     fn inference_profile(&self) -> crate::adapter::InferenceProfile;
-    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
-    fn swap_request_loras(
-        &mut self,
-        stack: Vec<(String, crate::author::AdapterOverlay)>,
-    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value);
     fn push_warning(&mut self, warning: serde_json::Value);
     fn record_encoded_video_meta(

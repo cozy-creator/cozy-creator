@@ -50,9 +50,6 @@ pub struct EnhanceInput {
     pub target_model: Option<String>,
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
     pub aspect_ratio: Option<String>,
-    /// Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`.
-    #[cozy(max_length = 1024)]
-    pub canvas_expansion: Option<String>,
     /// Optional negative prompt authored by the caller.
     #[cozy(max_length = 65536)]
     pub negative_prompt: Option<String>,
@@ -73,8 +70,6 @@ pub struct EnhanceInput {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
-    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
-    pub seed: Option<u64>,
 }
 
 /// The times one shot's segments cover, in seconds of the whole shot.

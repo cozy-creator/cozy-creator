@@ -391,7 +391,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         }
     }
 
@@ -412,16 +411,15 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         }
     }
 
     #[test]
     fn validator_strips_think_and_accepts_clean_enhanced_prompt() {
         let canonical = sample_edit_prompt();
-        let raw = "<think>Keep Picture 1 as base edit scene.</think>\n\n\
-            <Picture 1> shows the base scene being edited. The woman in <Picture 2> is <Subject 1>. \
-            The man in <Picture 3> is <Subject 2>.";
+        let raw = "<think>Bind Picture 1 as base edit scene.</think>\n\n\
+            The photo in <Picture 1> is <Subject 1>. The woman in <Picture 2> is <Subject 2>. \
+            The man in <Picture 3> is <Subject 3>.";
         let out = validate_enhanced_output(&canonical, raw).expect("valid enhanced prompt");
         assert!(!out.contains("<think>"));
         assert!(out.contains("<Picture 1>"));
@@ -504,7 +502,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         };
         assert_eq!(
             validate_enhanced_output(&canonical, "Keep image 10 steady using image 2."),
@@ -537,7 +534,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         };
 
         let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";

@@ -1082,21 +1082,6 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
-    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
-        Ok(self.session.adapter_stack())
-    }
-
-    fn swap_request_loras(
-        &mut self,
-        stack: Vec<(String, crate::author::AdapterOverlay)>,
-    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
-        let prev = self.session.adapter_stack();
-        if self.session.weights().is_some() {
-            self.session.set_adapter_stack(stack)?;
-        }
-        Ok(prev)
-    }
-
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
         Arc::clone(&self.drop_queue)
     }

@@ -2475,22 +2475,25 @@ fn check_operands(
             let [b, s, hk, d] = bshd(ins[0], "q")?;
             same(ins[0], ins[1], "k vs q")?;
             let [vb, vs, hv, vd] = bshd(ins[2], "v")?;
+            let ok_dt = |dt: DType| dt == ins[2].dtype || dt == DType::F32;
             ensure(
                 (b, hk, d) == (1, *num_k_heads, *head_dim)
                     && (vb, vs, hv, vd) == (b, s, *num_v_heads, *head_dim)
+                    && matches!(ins[2].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
                     && *num_k_heads > 0
                     && *num_v_heads > 0
                     && num_v_heads.is_multiple_of(*num_k_heads)
                     && matches!(*head_dim, 16 | 32 | 64 | 128)
-                    && ins[2].dtype == ins[0].dtype
+                    && ok_dt(ins[0].dtype)
                     && ins[3].shape == [b, s, hv]
                     && ins[4].shape == [b, s, hv]
-                    && ins[3].dtype == ins[0].dtype
-                    && ins[4].dtype == ins[0].dtype,
+                    && ok_dt(ins[3].dtype)
+                    && ok_dt(ins[4].dtype),
                 || {
                     format!(
-                        "delta_net invalid inputs q={:?} v={:?} gate={:?} beta={:?}",
-                        ins[0].shape, ins[2].shape, ins[3].shape, ins[4].shape
+                        "delta_net invalid inputs q={:?}({}) v={:?}({}) gate={:?}({}) beta={:?}({})",
+                        ins[0].shape, ins[0].dtype, ins[2].shape, ins[2].dtype,
+                        ins[3].shape, ins[3].dtype, ins[4].shape, ins[4].dtype
                     )
                 },
             )?;
@@ -2538,7 +2541,16 @@ fn check_operands(
             dt_bias,
         } => {
             arity(ins, outs, 1, 1)?;
-            same(ins[0], outs[0], "gdn_decay_gate output")?;
+            ensure(
+                outs[0].shape == ins[0].shape
+                    && (outs[0].dtype == ins[0].dtype || outs[0].dtype == DType::F32),
+                || {
+                    format!(
+                        "gdn_decay_gate output {:?} {} incompatible with input {:?} {}",
+                        outs[0].shape, outs[0].dtype, ins[0].shape, ins[0].dtype
+                    )
+                },
+            )?;
             ensure(ins[0].shape.last().copied() == Some(*num_v_heads), || {
                 format!(
                     "gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}",
@@ -3843,67 +3855,6 @@ mod tests {
                 vals.iter().all(|&v| (v - 0.75).abs() < 1e-5),
                 "constant image must be preserved under bicubic(align={align})"
             );
-        }
-    }
-
-    #[test]
-    fn kv_attention_right_pad_queries_binds_on_sm89_and_sm120_non_capture_safe() {
-        let r = MemoryWeightResolver::new();
-        let (batch, seq_q, heads, kv_heads, hd) = (1usize, 80usize, 32usize, 8usize, 128usize);
-        let g = Net::record(
-            &[
-                ("q", TensorDesc::new(vec![batch, seq_q, heads, hd], DType::Bf16, Layout::Bshd)),
-                ("k", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
-                ("v", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
-                ("vlen", TensorDesc::contiguous(Vec::new(), DType::I64)),
-            ],
-            &r,
-            |net, xs| {
-                net.kv_attention(
-                    "qwen3_vl_right_pad_attn",
-                    xs[0],
-                    Some(xs[1]),
-                    Some(xs[2]),
-                    None,
-                    None,
-                    None,
-                    xs[3],
-                    None,
-                    None,
-                    false,
-                    heads,
-                    kv_heads,
-                    hd,
-                    AttentionMask::Causal,
-                    None,
-                    None,
-                    None,
-                    0,
-                    0,
-                    true,
-                    None,
-                )
-            },
-        )
-        .unwrap();
-
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let plan = ladder_on(&g, target)
-                .unwrap_or_else(|e| panic!("right-pad KvAttention failed to plan on {target:?}: {e}"))
-                .primary()
-                .expect("tier 0")
-                .clone();
-            assert_eq!(plan.arena.kernel_choices.len(), 1);
-            assert_eq!(
-                plan.arena.kernel_choices[0].kernel_id,
-                "cuda_backend::kv_attention_causal"
-            );
-            assert!(
-                !plan.arena.kernel_choices[0].capture_safe,
-                "stateless right-pad KvAttention uses host valid_q_len readback and must be non-capture_safe on {target:?}"
-            );
-            bind_cuda_plan(&g, &plan)
-                .unwrap_or_else(|e| panic!("right-pad KvAttention failed to bind on {target:?}: {e}"));
         }
     }
 }

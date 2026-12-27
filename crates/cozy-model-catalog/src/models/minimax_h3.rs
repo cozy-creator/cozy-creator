@@ -603,6 +603,7 @@ pub struct EditInput {
     #[cozy(
         choice,
         default,
+        hidden,
         extra_json = "{\"label\":\"Composite\",\"description\":\"Non-destructive layered VFX compositing against the untouched native-resolution source plate (`off`, `auto`, or `on`)\"}"
     )]
     pub composite: VideoCompositeMode,

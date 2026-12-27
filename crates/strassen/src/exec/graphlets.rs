@@ -570,6 +570,12 @@ impl GraphletCache {
         evicted
     }
 
+    /// Takes out one captured graph for destruction: the one used longest ago of another step than `running`, else of this one.
+    pub(crate) fn take_one(&mut self, running: GraphFingerprint) -> Option<GraphSlotLease> {
+        let &key = self.entries.iter().min_by_key(|((of, _), entry)| (*of == running, entry.tick))?.0;
+        self.entries.remove(&key).map(|entry| entry.captured.lease)
+    }
+
     /// Drain all cached entries and return their leases for destruction.
     pub(crate) fn invalidate_all(&mut self) -> Vec<GraphSlotLease> {
         std::mem::take(&mut self.entries)
@@ -758,6 +764,11 @@ mod tests {
         );
         assert_eq!(lru.insert(g2), vec![g1.lease]);
         assert!(lru.resolve_live(&g1.key, |l| t4.is_lease_live(l)).is_none());
+        // For the driver's room the graphs of other steps go first.
+        let mut two = GraphletCache::new(4);
+        let of_another = CapturedGraphlet { key: GraphletKey { fingerprint: fp_b, ..g1.key }, lease: g1.lease };
+        assert!(two.insert(g0).is_empty() && two.insert(of_another).is_empty());
+        assert_eq!([two.take_one(fp), two.take_one(fp), two.take_one(fp)], [Some(g1.lease), Some(g0.lease), None]);
         let drained = lru.invalidate_all();
         assert_eq!(drained.len(), 2);
         assert!(drained.contains(&g0.lease) && drained.contains(&g2.lease) && lru.len() == 0);

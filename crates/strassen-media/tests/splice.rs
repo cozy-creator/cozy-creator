@@ -314,12 +314,15 @@ fn what_is_there_already_is_not_encoded_again() {
     // Different in every frame, so that a frame that's lost, doubled or encoded again shows.
     let picture: Vec<u8> = (0..24usize).flat_map(|f| (0..384usize).flat_map(move |y| (0..672usize).flat_map(move |x| [(x + 7 * f) as u8, (y * 3 + 5 * f) as u8, ((x * y) >> 6) as u8]))).collect();
     let heard: Vec<f32> = (0..32_000).map(|i| sound_at(f64::from(i) / 32_000.0) as f32).collect();
-    let mut writer = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&first, 672, 384).for_keeping(), Some((&heard, &heard))).unwrap();
-    writer.push_rgb8_chunk(&picture, 24).unwrap();
-    writer.finish().unwrap();
+    let earlier = dir.path().join("earlier.mp4");
+    for config in [Mp4StreamWriterConfig::new(&first, 672, 384).for_keeping(), Mp4StreamWriterConfig::new(&earlier, 672, 384).with_preset("ultrafast")] {
+        let mut writer = Mp4StreamWriter::start(config, Some((&heard, &heard))).unwrap();
+        writer.push_rgb8_chunk(&picture, 24).unwrap();
+        writer.finish().unwrap();
+    }
     let (made, other) = (clip(dir.path(), "made.mp4", &Clip { rate: "24", size: "672x384", seconds: 1.0, ..HD }), dir.path().join("other.mp4"));
     ffmpeg(&["-i", made.to_str().unwrap(), "-c:v", "libx264", "-preset", "medium", "-c:a", "copy"], &other);
-    for (source, once) in [(&first, 0), (&other, 1)] {
+    for (source, once) in [(&first, 0), (&earlier, 0), (&other, 1)] {
         let read = |path: &Path| Mp4Reader::read_video_frames_rgb8(path, 0, None).unwrap();
         let mut film = source.clone();
         let (mut kept, mut kept_sound) = (read(source), sound_packets(source));

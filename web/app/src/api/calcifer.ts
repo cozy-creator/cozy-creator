@@ -2314,7 +2314,12 @@ machine: string,
  * The models a person can remove from it for this one (`POST /v1/machines/{name}/models/remove`), least recently used first: none it
  * reads itself, and none that's only there (cl-1762). Empty on a disk too small for it even when empty.
  */
-models?: Array<Removable>, };
+models?: Array<Removable>,
+/**
+ * The model that rewrites its prompt, where the render can go sooner without it
+ * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
+ */
+rewriter?: string | null, };
 
 /**
  * Lifecycle phase of a node.

@@ -529,12 +529,6 @@ pub mod ops {
             duration_s: input.duration_s.filter(|d| d.is_finite() && *d > 0.0),
             generate_audio: input.generate_audio,
             hear_source_audio: input.hear_source_audio,
-            canvas_expansion: input
-                .canvas_expansion
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
         };
 
         // 1. Cap every attached reference image at 1024 px long edge on CPU (0 GPU lease!).
@@ -635,17 +629,9 @@ pub mod ops {
             payload.insert("max_edge".into(), json!(ENHANCE_IMAGE_MAX_EDGE));
             payload.insert("thinking".into(), Value::Bool(plan.thinking));
             payload.insert("max_tokens".into(), json!(plan.max_tokens));
-            // When a non-zero seed is supplied (e.g. Refresh) on a greedy (`temperature == 0`)
-            // official upsampler, lift to modest sampling so distinct seeds vary the rewrite.
-            let (temperature, top_p) =
-                if input.seed.is_some_and(|s| s != 0) && plan.temperature <= 0.0 {
-                    (0.35, Some(0.9))
-                } else {
-                    (f64::from(plan.temperature), plan.top_p.map(f64::from))
-                };
-            payload.insert("temperature".into(), json!(temperature));
-            if let Some(top_p) = top_p {
-                payload.insert("top_p".into(), json!(top_p));
+            payload.insert("temperature".into(), json!(f64::from(plan.temperature)));
+            if let Some(top_p) = plan.top_p {
+                payload.insert("top_p".into(), json!(f64::from(top_p)));
             }
             if let Some(top_k) = plan.top_k {
                 payload.insert("top_k".into(), json!(top_k));
@@ -655,9 +641,6 @@ pub mod ops {
             }
             if !plan.stop.is_empty() {
                 payload.insert("stop".into(), json!(plan.stop));
-            }
-            if let Some(seed) = input.seed {
-                payload.insert("seed".into(), json!(seed));
             }
             api::builtins::plain_sampling(plan.target, &mut payload);
 
@@ -759,9 +742,6 @@ pub mod ops {
             payload.insert("temperature".into(), json!(0.35));
             payload.insert("top_p".into(), json!(0.9));
             payload.insert("top_k".into(), json!(40));
-            if let Some(seed) = input.seed {
-                payload.insert("seed".into(), json!(seed));
-            }
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
             // A rewrite that can't be used is asked for once more, and told what counts. Another seed alone gave the same notes again.
@@ -1500,151 +1480,5 @@ N/A";
             let out: EnhanceOutput = serde_json::from_value(answer.expect(prompt)).unwrap();
             assert_eq!(out.prompt, rewrite);
         }
-    }
-
-    #[test]
-    fn enhance_seed_override_replaces_plain_sampling_zero_on_qwen4_and_official_branches() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        // 1. Qwen-4 default (no seed) keeps plain_sampling's `seed: 0`.
-        let (_, qwen_default_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a red fox in snow",
-                "target_model": "minimax-h3-image/generate"
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({ "texts": ["A red fox standing alert in crisp winter snow."], "finish_reason": "stop" }),
-        );
-        assert_eq!(qwen_default_calls[0].payload["payload"]["seed"], json!(0));
-
-        // 2. Qwen-4 with explicit `seed: 123` overrides `seed: 0` cleanly.
-        let (_, qwen_seeded_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a red fox in snow",
-                "target_model": "minimax-h3-image/generate",
-                "seed": 123
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({ "texts": ["A red fox walking softly through fresh winter snow."], "finish_reason": "stop" }),
-        );
-        assert_eq!(qwen_seeded_calls[0].payload["payload"]["seed"], json!(123));
-        assert_eq!(qwen_seeded_calls[0].payload["payload"]["temperature"], json!(0.35));
-
-        // 3. Official branch (`qwen-image-2/image`, temperature 0.4): `seed: None` keeps `0`,
-        //    `seed: 123` forwards `123` and keeps `temperature: 0.4`.
-        let official_reply = json!({
-            "texts": ["{\"rewritten_prompt\":\"A glowing neon market alley at night.\"}"],
-            "finish_reason": "stop"
-        });
-        let (_, off_default_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a neon market at night",
-                "mode": "official",
-                "target_model": "qwen-image-2/image"
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            official_reply.clone(),
-        );
-        assert_eq!(off_default_calls[0].payload["payload"]["seed"], json!(0));
-
-        let (_, off_seeded_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a neon market at night",
-                "mode": "official",
-                "target_model": "qwen-image-2/image",
-                "seed": 123
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            official_reply,
-        );
-        assert_eq!(off_seeded_calls[0].payload["payload"]["seed"], json!(123));
-        assert!((off_seeded_calls[0].payload["payload"]["temperature"].as_f64().unwrap() - 0.4).abs() < 1e-6);
-
-        // 4. Greedy official branch (`p-h3-image/generate`, temperature 0.0): `seed: None` and
-        //    explicit `seed: 0` both stay greedy (`0.0`, `seed: 0`); non-zero `seed: 123` lifts
-        //    temperature to `0.35`, `top_p: 0.9` so Refresh produces distinct completions.
-        let ph3_reply = json!({
-            "texts": ["A candid photograph of a red fox in winter snow."],
-            "finish_reason": "stop"
-        });
-        let (_, ph3_default_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a red fox in snow",
-                "mode": "official",
-                "target_model": "p-h3-image/generate"
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            ph3_reply.clone(),
-        );
-        assert_eq!(ph3_default_calls[0].payload["payload"]["seed"], json!(0));
-        assert_eq!(ph3_default_calls[0].payload["payload"]["temperature"], json!(0.0));
-
-        let (_, ph3_zero_seed_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a red fox in snow",
-                "mode": "official",
-                "target_model": "p-h3-image/generate",
-                "seed": 0
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            ph3_reply.clone(),
-        );
-        assert_eq!(ph3_zero_seed_calls[0].payload["payload"]["seed"], json!(0));
-        assert_eq!(ph3_zero_seed_calls[0].payload["payload"]["temperature"], json!(0.0));
-
-        let (_, ph3_seeded_calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "a red fox in snow",
-                "mode": "official",
-                "target_model": "p-h3-image/generate",
-                "seed": 123
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            ph3_reply,
-        );
-        assert_eq!(ph3_seeded_calls[0].payload["payload"]["seed"], json!(123));
-        assert_eq!(ph3_seeded_calls[0].payload["payload"]["temperature"], json!(0.35));
-        assert_eq!(ph3_seeded_calls[0].payload["payload"]["top_p"], json!(0.9));
-    }
-
-    #[test]
-    fn enhance_forwards_canvas_expansion_into_canonical_prompt_sent_to_qwen4() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let expansion = "expanded outward (left +25%, right +25%; interior freely editable)";
-        let (ok, calls) = run_enhance_with_mock(
-            json!({
-                "prompt": "Edit <image1> to place the subject in a moonlit forest.",
-                "media": [{
-                    "slot": 1,
-                    "role": "edit",
-                    "kind": "image",
-                    "label": "<image1>",
-                    "asset": "sha256:1111"
-                }],
-                "target_model": "qwen-image-2/image",
-                "canvas_expansion": expansion
-            }),
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({
-                "texts": ["Edit <image1> to place the subject in a moonlit forest, extending the woodland seamlessly into the added left and right borders."],
-                "finish_reason": "stop"
-            }),
-        );
-        ok.expect("enhance with canvas_expansion succeeds");
-        let sent_user: Value = serde_json::from_str(
-            calls[0].payload["payload"]["prompt"]
-                .as_str()
-                .expect("user prompt json"),
-        )
-        .expect("parse canonical prompt json");
-        assert_eq!(sent_user["canvas_expansion"], json!(expansion));
     }
 }

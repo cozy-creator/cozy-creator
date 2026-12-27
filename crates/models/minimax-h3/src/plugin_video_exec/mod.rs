@@ -17,6 +17,7 @@
 mod adapters;
 mod audio;
 mod av_context;
+mod composite;
 mod pause_packet;
 mod step_rows;
 mod upscale;
@@ -38,9 +39,7 @@ use strassen_media::fit::{FrameFit, cover_within_aspect};
 use strassen_media::mux::{Mp4Probe, Mp4Reader, Mp4StreamWriterConfig, Mp4WriteSummary, mux_rgb8_mp4_bytes};
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::slice_stereo_audio_for_frame_range;
-use strassen_media::video_composite::{
-    VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
-};
+use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::{
     DistributedMp4Sink, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
     decode_tiled_distributed_to_mp4,
@@ -60,6 +59,7 @@ use self::av_context::{
     H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
     finish_context_video_on_request, read_media_raw_bytes,
 };
+use self::composite::{left_out, over_its_source};
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
@@ -74,10 +74,7 @@ use crate::continuation::{
     AUDIO_TICKS, AVContext, CONTEXT_FRAMES, Carry, RETAKE_SUFFIX_FRAMES, RetakePlan,
     align_context_rows, unprotect_carried,
 };
-use crate::orbit::{
-    OrbitBridgedLoopPlan, OrbitLoopMode, orbit_metadata_json, orbit_mp4_config, plan_bridged_loop,
-    plan_pinned_loop, splice_bridged_rgb8_frames,
-};
+use crate::orbit::{compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config};
 use crate::pdd::AdalnPrunedHostTables;
 use crate::plates::PlateMode;
 use crate::plugin::{
@@ -85,8 +82,8 @@ use crate::plugin::{
 };
 use crate::plugin_video_req::{
     H3GuideWindow, H3ReferenceInput, MediaSource, MinimaxH3Request, OrbitRequest,
-    build_orbit_bridge_h3_request, build_orbit_h3_request, h3_regular_sparse_schedule,
-    h3_turbo_sparse_schedule, prepare_orbit_plan,
+    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
+    prepare_orbit_plan,
 };
 use crate::ref2va::{
     AnchorLatentInput, DeterministicNormalRng, GuideLatentInput, H3_MAX_CANVAS_RATIO,
@@ -119,8 +116,7 @@ pub use self::adapters::{
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
 pub(crate) use self::adapters::{
-    H3RequestAdapterBundle, H3VideoSessionMeta, is_orbit_bridge_kept_adapter, mount_h3_video_slots,
-    resolve_h3_request_adapters,
+    H3RequestAdapterBundle, H3VideoSessionMeta, mount_h3_video_slots, resolve_h3_request_adapters,
 };
 pub use self::upscale::{execute_minimax_h3_upscale_on_request, resolve_upscale_draft_hw};
 pub use crate::ref2va::{slice_trailing_stereo_audio_latent_ticks, trim_stereo_audio_latent_ticks};
@@ -808,8 +804,8 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
     .await
 }
 
-/// Rank-0 raw RGB8 tiled Video VAE decode (no MP4 sink; used by Orbit single-pass/bridged raw
-/// frame collection) delegating to [`decode_tiled_distributed`], wire-compatible with follower
+/// Rank-0 raw RGB8 tiled Video VAE decode (no MP4 sink; used by Orbit's raw frame
+/// collection) delegating to [`decode_tiled_distributed`], wire-compatible with follower
 /// [`decode_h3_video_tiled_to_mp4(..., None, ...)`].
 async fn decode_h3_video_tiled_raw<'r, S>(
     req: &mut Request<'r>,
@@ -869,8 +865,7 @@ async fn decode_h3_video_tiled_raw<'r, S>(
 enum H3VideoOutputMode {
     /// Standard path: stream-decode directly into a BT.709 H.264(+AAC) MP4 container.
     MuxMp4,
-    /// Raw RGB8 path (used by Orbit): skip intermediate MP4 encode/decode and AudioVAE decode,
-    /// returning raw decoded RGB8 frames for lossless trimming/splicing and one single final encode.
+    /// Orbit's: the decoded frames as they are, to be trimmed and encoded once, and no sound.
     RawRgb8,
 }
 
@@ -1006,29 +1001,12 @@ pub(super) struct H3DecodedMuxResult {
     pub(super) num_frames: u32,
     pub(super) seams: Vec<u32>,
     pub(super) sound_warning: Option<String>,
+    pub(super) composite_warning: Option<String>,
     pub(super) composite_report: Option<VideoCompositeReport>,
     pub(super) video_ncthw_f32: Vec<f32>,
     pub(super) f_lat: usize,
     pub(super) h_lat: usize,
     pub(super) w_lat: usize,
-}
-
-/// Step-boundary resume & yield policy for [`execute_minimax_h3_with_request`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct H3ResumePolicy {
-    pub(crate) allow_resume: bool,
-    pub(crate) allow_yield: bool,
-}
-
-impl H3ResumePolicy {
-    pub(crate) const RESUMABLE: Self = Self {
-        allow_resume: true,
-        allow_yield: true,
-    };
-    pub(crate) const NON_RESUMABLE: Self = Self {
-        allow_resume: false,
-        allow_yield: false,
-    };
 }
 
 /// Stage 1: Either restore a `COZYSC01` `cr-497` step-boundary resume checkpoint (skipping Stages 2–4
@@ -1039,11 +1017,8 @@ fn prepare_or_resume_h3_inputs<'r>(
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
     profile: InferenceProfile,
-    allow_resume: bool,
 ) -> AuthorResult<H3InputPreparation<'r>> {
-    if allow_resume
-        && let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec())
-    {
+    if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let ckpt = unpack_h3_step_checkpoint(&resume_bytes, cfg, eff_req)?;
         let post_meta = ckpt.post_meta.unwrap_or_else(|| H3PostDenoiseMeta {
             effective_num_frames: ckpt.plan.num_frames,
@@ -2134,74 +2109,24 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
-    // Phase 1 layered VFX compositing (xs-293): runs strictly on rank 0 after multi-GPU
-    // tiled decode completes and before source-audio muxing, preserving exact audio & timestamps.
-    let (composited_or_raw_mp4_path, composite_report) = if eff_req.composite
-        != VideoCompositeMode::Off
-        && post_meta.splice.is_none()
-        && deliver_start_frame == 0
-        && let Some(MediaSource::Staged(ref source_plate_path)) = eff_req.guide_video
-    {
-        req.progress(1, 1, "decoding");
-        req.stage("compositing");
-        let comp_out_path = work_dir.join("minimax-h3-composited.mp4");
-        let mut comp_cfg = match eff_req.composite {
-            VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
-            VideoCompositeMode::On => VideoCompositeConfig::forced(),
-            VideoCompositeMode::Off => unreachable!(),
-        };
-        comp_cfg.source_alignment = VideoSourceAlignment::CoverCrop;
-        let report = composite_video_files(
-            source_plate_path,
-            &raw_mp4_path,
-            &comp_out_path,
-            &comp_cfg,
-            Some(&mp4_cfg),
-            audio_slice,
-        )
-        .map_err(|e| invalid_op("composite_video_files", e))?;
-        if report.bypassed {
-            tracing::info!(
-                mode = eff_req.composite.as_wire_str(),
-                reason = report.bypass_reason.as_deref().unwrap_or("bypassed"),
-                frames = report.frames_processed,
-                median_changed_pct = format_args!("{:.1}", report.median_changed_fraction * 100.0),
-                median_global_de = format_args!("{:.1}", report.median_global_lab_shift),
-                median_edge_corr = format_args!("{:.2}", report.median_edge_corr),
-                elapsed_ms = report.elapsed_ms,
-                "MiniMax-H3 video VFX composite auto-bypassed; delivering generated video untouched"
-            );
-            (raw_mp4_path, Some(report))
-        } else {
-            tracing::info!(
-                mode = eff_req.composite.as_wire_str(),
-                src_w = report.input_src_dims.0,
-                src_h = report.input_src_dims.1,
-                gen_w = report.input_gen_dims.0,
-                gen_h = report.input_gen_dims.1,
-                out_w = report.output_dims.0,
-                out_h = report.output_dims.1,
-                frames = report.frames_processed,
-                mean_edited_pct = format_args!("{:.1}", report.mean_edited_fraction * 100.0),
-                ring_dl = format_args!("{:.2}", report.mean_ring_lab_shift[0]),
-                ring_da = format_args!("{:.2}", report.mean_ring_lab_shift[1]),
-                ring_db = format_args!("{:.2}", report.mean_ring_lab_shift[2]),
-                peak_chunk_mib = format_args!("{:.1}", report.peak_frame_chunk_bytes as f64 / (1024.0 * 1024.0)),
-                elapsed_ms = report.elapsed_ms,
-                "MiniMax-H3 video VFX composite completed at native source resolution"
-            );
-            (comp_out_path, Some(report))
+    // On rank 0, once all cards have decoded and before the source's sound is added (xs-293).
+    let (edited_mp4_path, composite_report, composite_warning) = match (eff_req.composite, &eff_req.guide_video) {
+        (VideoCompositeMode::Off, _) => (raw_mp4_path, None, None),
+        (mode, Some(MediaSource::Staged(source))) if post_meta.splice.is_none() && deliver_start_frame == 0 => {
+            req.progress(1, 1, "decoding");
+            req.stage("compositing");
+            let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
+            (path, Some(report), warning)
         }
-    } else {
-        (raw_mp4_path, None)
+        _ => (raw_mp4_path, None, Some(left_out("only a part of it was made"))),
     };
 
     let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
         Some(source) if eff_req.preserves_source_audio() => {
             let seconds = f64::from(delivered_video_frames) / f64::from(H3_FPS);
-            with_source_sound(composited_or_raw_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
+            with_source_sound(edited_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
         }
-        _ => (composited_or_raw_mp4_path, None),
+        _ => (edited_mp4_path, None),
     };
 
     let (mp4_path, video, seams) = match post_meta.splice {
@@ -2236,6 +2161,7 @@ async fn decode_and_mux_h3_video_audio(
         video,
         seams,
         sound_warning,
+        composite_warning,
         composite_report,
         video_ncthw_f32,
         f_lat,
@@ -2359,7 +2285,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
     turbo: bool,
     attention_backend: Option<AttentionBackend>,
     output_mode: H3VideoOutputMode,
-    resume_policy: H3ResumePolicy,
     prepare_req: impl FnOnce() -> AuthorResult<Cow<'a, MinimaxH3Request>>,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
     req.check_cancelled()?;
@@ -2396,7 +2321,6 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     cfg,
                     &h3_req,
                     attn_policy.profile,
-                    resume_policy.allow_resume,
                 )? {
                     H3InputPreparation::Resumed(state) => state,
                     H3InputPreparation::Fresh(fresh) => {
@@ -2511,7 +2435,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     meta.block_norm_weights.as_deref(),
                     is_leader,
                     start_step,
-                    resume_policy.allow_yield,
+                    true,
                 )
                 .await?
                 {
@@ -2654,6 +2578,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
 
                         let mut out_warnings = local.h3_req.warnings.clone();
                         out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        out_warnings.extend(decoded.composite_warning);
                         out_warnings.extend(decoded.sound_warning);
 
                         Ok(MinimaxH3ExecOutput {
@@ -2707,7 +2632,6 @@ pub async fn execute_minimax_h3_on_request(
         h3_req.turbo,
         h3_req.attention_backend,
         H3VideoOutputMode::MuxMp4,
-        H3ResumePolicy::RESUMABLE,
         || Ok(Cow::Borrowed(h3_req)),
     )
     .await
@@ -2808,13 +2732,8 @@ pub fn emit_minimax_h3_video_on_request(
 // Orbit (`orb360`) 360-Degree Clockwise Turntable Live Execution
 // ============================================================================
 
-/// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`].
-///
-/// Decodes raw RGB8 frames directly (zero AudioVAE decode, zero intermediate MP4 round-trip),
-/// closes the 360° loop via either [`OrbitLoopMode::Pinned`] or [`OrbitLoopMode::Bridged`]
-/// (running the 5 s silent Ref2VA `[keyframe completion]` bridge shot without ORB360 LoRA and
-/// splicing cleanly onto `0..bridge_start_frame`), and performs ONE single all-intra H.264 encode
-/// (standard preset).
+/// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`]: one H3 turn that begins and ends on its
+/// picture. Its frames are encoded once, each a keyframe, and its sound is never decoded.
 pub async fn execute_orbit_on_request(
     req: &mut Request<'_>,
     orbit_req: &OrbitRequest,
@@ -2825,194 +2744,53 @@ pub async fn execute_orbit_on_request(
         .ok_or_else(|| {
             invalid_op("execute_orbit", "missing mounted H3VideoSessionMeta host resource")
         })?;
-    let effective_profile = req.inference_profile();
     let mut orbit_plan = None;
     let h3_out = execute_minimax_h3_with_request(
         req,
         orbit_req.turbo,
         None,
         H3VideoOutputMode::RawRgb8,
-        H3ResumePolicy::RESUMABLE,
         || {
             let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
-            let h3_req = build_orbit_h3_request(
-                orbit_req,
-                &plan,
-                &srgb,
-                sw,
-                sh,
-                Some(effective_profile),
-            )?;
+            let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh)?;
             orbit_plan = Some(plan);
             Ok(Cow::Owned(h3_req))
         },
     )
     .await?;
-
-    let (width, height, loop_rgb8, loop_frame_count, seam_psnr_db, mut merged_warnings) =
-        match orbit_req.loop_mode {
-            OrbitLoopMode::Pinned => {
-                if h3_out.follower_completed {
-                    return Ok(Video::follower_noop());
-                }
-                let raw_rgb8 = h3_out.raw_rgb8_frames.ok_or_else(|| {
-                    invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
-                })?;
-                let (w, h) = (h3_out.width, h3_out.height);
-                let frame_bytes = (w as usize) * (h as usize) * 3;
-                let total_frames = (h3_out.num_frames as usize).min(raw_rgb8.len() / frame_bytes.max(1));
-                if total_frames < 2 {
-                    return Err(invalid_op(
-                        "orbit",
-                        format!("orbit expected >= 2 generated frames, got {total_frames}"),
-                    ));
-                }
-                let first_frame = &raw_rgb8[..frame_bytes];
-                let last_frame =
-                    &raw_rgb8[(total_frames - 1) * frame_bytes..total_frames * frame_bytes];
-                let pinned =
-                    plan_pinned_loop(total_frames, first_frame, last_frame, w as usize, h as usize)
-                        .map_err(|e| invalid_op("plan_pinned_loop", e))?;
-                let mut trimmed = raw_rgb8;
-                trimmed.truncate(pinned.keep_frames * frame_bytes);
-                (
-                    w,
-                    h,
-                    trimmed,
-                    pinned.keep_frames,
-                    pinned.seam_psnr_db,
-                    h3_out.warnings,
-                )
-            }
-            OrbitLoopMode::Bridged => {
-                struct BridgeLeaderState {
-                    width: u32,
-                    height: u32,
-                    turn_raw: Vec<u8>,
-                    turn_frames: usize,
-                    bridge_plan: OrbitBridgedLoopPlan,
-                    turn_warnings: Vec<String>,
-                }
-                // Defer ALL fallible rank-0 turn-frame checks & `plan_bridged_loop` into Pass 2's
-                // `prepare_req` closure (inside `leader_prepare_then_run`) so multi-GPU (`W > 1`)
-                // followers receive `LeaderPrepWire::LeaderFailed` instead of deadlocking!
-                let pass1_follower = h3_out.follower_completed;
-                let mut pass1_for_leader = (!pass1_follower).then_some(h3_out);
-
-                let (bridge_out, leader_bridge) = req
-                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async move |req| {
-                        let mut leader_bridge: Option<BridgeLeaderState> = None;
-                        let bridge_out = execute_minimax_h3_with_request(
-                            req,
-                            orbit_req.turbo,
-                            None,
-                            H3VideoOutputMode::RawRgb8,
-                            // Pass 2 must NOT re-consume Pass 1's resume checkpoint or yield
-                            // mid-bridge and discard Pass 1's already-decoded turn RGB8 frames.
-                            H3ResumePolicy::NON_RESUMABLE,
-                            || {
-                                let turn_out = pass1_for_leader.take().ok_or_else(|| {
-                                    invalid_op("execute_orbit_bridge", "missing rank-0 turn output")
-                                })?;
-                                let turn_raw = turn_out.raw_rgb8_frames.ok_or_else(|| {
-                                    invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
-                                })?;
-                                let (w, h) = (turn_out.width, turn_out.height);
-                                let frame_bytes = (w as usize) * (h as usize) * 3;
-                                let turn_frames = (turn_out.num_frames as usize)
-                                    .min(turn_raw.len() / frame_bytes.max(1));
-                                if turn_frames < 2 {
-                                    return Err(invalid_op(
-                                        "orbit",
-                                        format!(
-                                            "orbit expected >= 2 generated frames, got {turn_frames}"
-                                        ),
-                                    ));
-                                }
-                                let frame_slices: Vec<&[u8]> = (0..turn_frames)
-                                    .map(|i| &turn_raw[i * frame_bytes..(i + 1) * frame_bytes])
-                                    .collect();
-                                let bridge_plan =
-                                    plan_bridged_loop(&frame_slices, w as usize, h as usize)
-                                        .map_err(|e| invalid_op("plan_bridged_loop", e))?;
-                                let s = bridge_plan.bridge_start_frame;
-                                let start_frame_rgb =
-                                    turn_raw[s * frame_bytes..(s + 1) * frame_bytes].to_vec();
-                                let first_frame_rgb = turn_raw[..frame_bytes].to_vec();
-                                tracing::info!(
-                                    turn_frame = bridge_plan.turn_frame,
-                                    bridge_start_frame = bridge_plan.bridge_start_frame,
-                                    bridge_span_frames = bridge_plan.bridge_span_frames,
-                                    arc_degrees = bridge_plan.arc_degrees,
-                                    tail_psnr_db = format_args!("{:.2}", bridge_plan.tail_psnr_db),
-                                    "orbit bridged loop running 5s Ref2VA bridge shot without ORB360 LoRA"
-                                );
-                                let bridge_req = build_orbit_bridge_h3_request(
-                                    orbit_req,
-                                    &bridge_plan,
-                                    start_frame_rgb,
-                                    first_frame_rgb,
-                                    w,
-                                    h,
-                                    Some(effective_profile),
-                                )?;
-                                leader_bridge = Some(BridgeLeaderState {
-                                    width: w,
-                                    height: h,
-                                    turn_raw,
-                                    turn_frames,
-                                    bridge_plan,
-                                    turn_warnings: turn_out.warnings,
-                                });
-                                Ok(Cow::Owned(bridge_req))
-                            },
-                        )
-                        .await?;
-                        Ok((bridge_out, leader_bridge))
-                    })
-                    .await?;
-
-                if pass1_follower || bridge_out.follower_completed {
-                    return Ok(Video::follower_noop());
-                }
-                let st = leader_bridge.ok_or_else(|| {
-                    invalid_op("execute_orbit_bridge", "missing rank-0 bridge state after run")
-                })?;
-                let bridge_raw = bridge_out.raw_rgb8_frames.ok_or_else(|| {
-                    invalid_op("execute_orbit_bridge", "missing raw RGB8 frames from bridge shot")
-                })?;
-                let frame_bytes = (st.width as usize) * (st.height as usize) * 3;
-                let bridge_frames =
-                    (bridge_out.num_frames as usize).min(bridge_raw.len() / frame_bytes.max(1));
-                let (spliced, out_frames, seam_db) = splice_bridged_rgb8_frames(
-                    &st.turn_raw[..st.turn_frames * frame_bytes],
-                    st.turn_frames,
-                    &bridge_raw[..bridge_frames * frame_bytes],
-                    bridge_frames,
-                    st.width as usize,
-                    st.height as usize,
-                    &st.bridge_plan,
-                )
-                .map_err(|e| invalid_op("splice_bridged_rgb8_frames", e))?;
-                let mut warnings = st.turn_warnings;
-                warnings.extend(bridge_out.warnings);
-                (st.width, st.height, spliced, out_frames, seam_db, warnings)
-            }
-        };
-
-    // Deduplicate warnings while preserving insertion order (matching `list(dict.fromkeys(...))`).
-    let mut seen_warnings = std::collections::BTreeSet::new();
-    merged_warnings.retain(|w| seen_warnings.insert(w.clone()));
+    if h3_out.follower_completed {
+        return Ok(Video::follower_noop());
+    }
+    let (width, height) = (h3_out.width, h3_out.height);
+    let mut frames = h3_out
+        .raw_rgb8_frames
+        .ok_or_else(|| invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn"))?;
+    let frame_bytes = (width as usize) * (height as usize) * 3;
+    let total_frames = (h3_out.num_frames as usize).min(frames.len() / frame_bytes.max(1));
+    if total_frames < 2 {
+        return Err(invalid_op(
+            "orbit",
+            format!("orbit expected >= 2 generated frames, got {total_frames}"),
+        ));
+    }
+    // The last frame is the first one again, so it isn't kept.
+    let loop_frame_count = total_frames - 1;
+    let seam_psnr_db = compute_seam_psnr_db(
+        &frames[loop_frame_count * frame_bytes..total_frames * frame_bytes],
+        &frames[..frame_bytes],
+        width as usize,
+        height as usize,
+    )
+    .map_err(|e| invalid_op("compute_seam_psnr_db", e))?;
+    frames.truncate(loop_frame_count * frame_bytes);
 
     let plan =
         orbit_plan.ok_or_else(|| invalid_op("execute_orbit", "missing rank-0 orbit plan"))?;
     let work_dir = strassen_model::resolve_work_dir(req)?;
 
     req.stage("muxing");
-    // ONE single clean all-intra H.264 encode (standard preset `"medium"`, NOT `"ultrafast"`,
-    // preserving GOP=1 / `-bf 0` and exact Orbit metadata JSON).
     let orbit_cfg = orbit_mp4_config(&work_dir.join("orbit_loop.mp4"), width, height);
-    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, &loop_rgb8, loop_frame_count, None, true)
+    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, &frames, loop_frame_count, None, true)
         .map_err(|e| invalid_op("mux_rgb8_mp4_bytes", e))?;
     req.progress(1, 1, "muxing");
 
@@ -3030,7 +2808,7 @@ pub async fn execute_orbit_on_request(
             num_frames: loop_frame_count as u32,
             fps: (24, 1),
             seed: orbit_req.seed,
-            warnings: merged_warnings,
+            warnings: h3_out.warnings,
             override_video_meta: Some(BTreeMap::from([
                 ("keyframe_interval".into(), json!(1)),
                 ("metadata".into(), orbit_meta.clone()),
@@ -3038,13 +2816,6 @@ pub async fn execute_orbit_on_request(
             override_output_meta: Some(BTreeMap::from([
                 ("orbit".into(), orbit_meta["orbit"].clone()),
                 ("backdrop".into(), json!(plan.backdrop.as_str())),
-                (
-                    "loop_mode".into(),
-                    json!(match orbit_req.loop_mode {
-                        OrbitLoopMode::Pinned => "pinned",
-                        OrbitLoopMode::Bridged => "bridged",
-                    }),
-                ),
                 ("seam_psnr_db".into(), json!(seam_psnr_db)),
                 ("caption".into(), json!(plan.caption)),
             ])),

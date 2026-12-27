@@ -152,7 +152,6 @@ pub fn flux3_klein_text_encode_request(
     let mut req = TextEncodeRequest::new(format_klein_chat_prompt(prompt), FLUX3_MAX_TEXT_TOKENS)
         .with_layer_indices(FLUX3_TEXT_LAYERS.iter().map(|&l| l as i32).collect())
         .with_pad_multiple(FLUX3_PAD_MULTIPLE)
-        .with_pad_position_id(1)
         .with_max_layer(FLUX3_TEXT_MAX_LAYER)
         .with_hf_hidden_state_index(true)
         .with_concat_layers(true)
@@ -222,8 +221,7 @@ async fn encode_klein_prompt<'r>(
         .with_special(false, true)
         .with_max_tokens(FLUX3_MAX_TEXT_TOKENS as u32)
         .with_overflow(Overflow::Truncate)
-        .with_pad_to(pad_to)
-        .with_pad_position_id(1);
+        .with_pad_to(pad_to);
     let (encoded, seq) = encode_image_dit_prompt(
         req, TE_SLOT, &te_spec, expected_dim, Some(FLUX3_MAX_TEXT_TOKENS), enter_stage, "flux3_klein::encode_prompt",
     )

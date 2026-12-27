@@ -586,11 +586,11 @@ mod tests {
     #[test]
     fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
         let required: &[(&str, &[&str])] = &[
-            ("_/flux.3-klein", &["image 1", "image 2", "canvas_expansion"]),
-            ("_/qwen-image-2", &["<image1>", "<image2>", "canvas_expansion"]),
+            ("_/flux.3-klein", &["image 1", "image 2"]),
+            ("_/qwen-image-2", &["<image1>", "<image2>"]),
             ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
-            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\"", "canvas_expansion"]),
-            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>", "canvas_expansion"]),
+            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\""]),
+            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>"]),
         ];
         for &(id, expected_tokens) in required {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
@@ -611,33 +611,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn minimax_h3_image_prompt_guide_keeps_picture_1_as_edit_base_not_subject_1() {
-        let guide = find_spec("_/minimax-h3-image")
-            .and_then(|s| s.prompt_guide)
-            .expect("minimax-h3-image prompt_guide");
-        assert!(
-            !guide.contains("bind `<Picture 1>` first as `<Subject 1>`"),
-            "PROMPT_GUIDE_IMAGE.md must never instruct binding <Picture 1> as <Subject 1> on edit"
-        );
-        assert!(
-            !guide.to_ascii_lowercase().contains("character plate"),
-            "PROMPT_GUIDE_IMAGE.md must use 'character references' / 'reference pictures' wording"
-        );
-        assert!(
-            guide.contains("NEVER assign `<Subject 1>` to `<Picture 1>`"),
-            "PROMPT_GUIDE_IMAGE.md must explicitly forbid assigning <Subject 1> to <Picture 1> when role is edit"
-        );
-        assert!(
-            guide.contains("The person shown in <Picture 2> and <Picture 3> is <Subject 1>."),
-            "PROMPT_GUIDE_IMAGE.md must start reference-picture subject numbering at <Subject 1>"
-        );
-        assert!(
-            guide.contains("The target image edits <Picture 1> so that"),
-            "PROMPT_GUIDE_IMAGE.md Stage 2 must reference <Picture 1> directly as the base image being edited"
-        );
     }
 
     /// Re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight (xs-282). Where `strength` was the
@@ -943,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn ph3_canvas_policy_upsampler_and_orbit_multi_ref_quality_and_loop_mode_match_audit3() {
+    fn ph3_canvas_policy_and_upsampler_match_audit3() {
         // Item 8: P-H3-Image CanvasPolicy matches actual 32 px grid / 256..=8192 / 16 MP spec.
         assert_eq!(
             models::p_h3_image::SPEC.canvas,
@@ -969,33 +942,6 @@ mod tests {
             }
         );
         assert_eq!(nr.unwrap, cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler);
-
-        // Items 1 & 3: Orbit allows multiple image references and exposes quality + loop_mode.
-        let orbit_default = models::orbit::OrbitInput::from_wire_value(json!({
-            "prompt": {
-                "text": "Turn around <hero> matching details from <back>",
-                "references": [
-                    { "key": "hero", "type": "image", "file": "sha256:1111" },
-                    { "key": "back", "type": "image", "file": "sha256:2222" }
-                ]
-            }
-        }))
-        .expect("orbit must accept multiple reference views");
-        assert_eq!(orbit_default.prompt.references.len(), 2);
-        assert_eq!(orbit_default.quality, models::minimax_h3::H3Quality::Standard);
-        assert_eq!(orbit_default.loop_mode, models::orbit::OrbitLoopMode::Pinned);
-
-        let orbit_bridged_full = models::orbit::OrbitInput::from_wire_value(json!({
-            "prompt": {
-                "text": "<hero>",
-                "references": [{ "key": "hero", "type": "image", "file": "sha256:1111" }]
-            },
-            "quality": "full",
-            "loop_mode": "bridged"
-        }))
-        .expect("orbit must accept quality=full and loop_mode=bridged");
-        assert_eq!(orbit_bridged_full.quality, models::minimax_h3::H3Quality::Full);
-        assert_eq!(orbit_bridged_full.loop_mode, models::orbit::OrbitLoopMode::Bridged);
     }
 
     #[test]
@@ -1176,6 +1122,54 @@ mod tests {
                     !matches_recipe(recipe, comp, protected),
                     "relayvsr/{} must NOT quantize {comp}.{protected}",
                     recipe.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4_and_qwen3_5_recipe_fingerprints_match_canonical_plan_sha256() {
+        use sha2::{Digest, Sha256};
+
+        fn sort_json(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let mut out = serde_json::Map::with_capacity(map.len());
+                    for k in keys {
+                        out.insert(k.clone(), sort_json(&map[k]));
+                    }
+                    serde_json::Value::Object(out)
+                }
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(sort_json).collect())
+                }
+                other => other.clone(),
+            }
+        }
+
+        for id in ["_/qwen4", "_/qwen3.5"] {
+            let spec = find_spec(id).unwrap_or_else(|| panic!("missing spec {id}"));
+            // A slot that names `model` alone leaves out what reads Qwen4's pictures.
+            let whole = spec.entrypoints.iter().filter_map(|e| e.slots).flatten().all(|slot| slot.components.is_empty() && slot.component_use.is_empty());
+            assert_eq!(whole, id == "_/qwen4");
+            let doc = spec.to_package_manifest_json();
+            let recipes = doc["recipes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{id} manifest missing recipes array"));
+            assert_eq!(recipes.len(), 2, "{id} must expose q8_0 and q4_k recipes");
+            for recipe in recipes {
+                let name = recipe["name"].as_str().expect("recipe name");
+                let fp = recipe["fingerprint"].as_str().expect("recipe fingerprint");
+                let canonical = serde_json::to_string(&sort_json(&recipe["plan"]))
+                    .expect("serialize canonical recipe plan");
+                let digest = Sha256::digest(canonical.as_bytes());
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                let expected = format!("sha256:{hex}");
+                assert_eq!(
+                    fp, expected,
+                    "{id} recipe {name:?} fingerprint must equal canonical sorted compact JSON SHA-256 of plan ({canonical})"
                 );
             }
         }

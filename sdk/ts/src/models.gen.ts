@@ -924,7 +924,6 @@ export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   quality?: "fast" | "standard" | "full";
-  loop_mode?: "pinned" | "bridged";
   seed?: number | null;
 }
 
@@ -981,8 +980,6 @@ export interface PromptEnhancerEnhanceRequest {
   target_model?: string | null;
   /** Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`). */
   aspect_ratio?: string | null;
-  /** Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`. */
-  canvas_expansion?: string | null;
   /** Optional negative prompt authored by the caller. */
   negative_prompt?: string | null;
   /** Optional video-plate edit mode when editing a video plate. */
@@ -999,8 +996,6 @@ export interface PromptEnhancerEnhanceRequest {
   loras?: string[];
   /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
   inferable_params?: JsonValue[];
-  /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
-  seed?: number | null;
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */

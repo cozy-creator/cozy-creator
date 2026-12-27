@@ -1499,6 +1499,9 @@ pub struct LiveExecBackend {
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
     declined_captures: DeclinedCaptureCache,
+    /// varena's room when the driver lacked some and nothing could go for it.
+    #[cfg(feature = "cuda")]
+    nothing_to_give: Option<u64>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
     cost_tracker: RunCostTracker,
@@ -1655,6 +1658,8 @@ impl LiveExecBackend {
             #[cfg(feature = "cuda")]
             cuda_state,
             declined_captures: DeclinedCaptureCache::default(),
+            #[cfg(feature = "cuda")]
+            nothing_to_give: None,
             tensor_store: DeviceTensorStore::with_device_ordinal(device_ordinal),
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
@@ -3764,6 +3769,7 @@ impl LiveExecBackend {
         // capture that the very next block would immediately retire and destroy (`cr-612`).
         let effective_capture = capture_enabled && !evicted_during_prepare;
         if !effective_capture {
+            self.leave_driver_room(graph.fingerprint);
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self
@@ -3820,6 +3826,9 @@ impl LiveExecBackend {
                 }
             }
 
+            if replay_slot.is_none() {
+                self.leave_driver_room(graph.fingerprint);
+            }
             if let Some(slot_idx) = replay_slot {
                 super::cancel::check()?;
                 let cuda = self
@@ -3890,7 +3899,7 @@ impl LiveExecBackend {
                             .engine
                             .cuda_inner()
                             .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                        match cuda.begin_capture_segment(slot_lease.slot_idx) {
+                        match cuda.begin_capture_segment(slot_lease.slot_idx, true) {
                             Ok(guard) => Ok((slot_lease, guard)),
                             Err(err) => {
                                 self.engine.destroy_graph_slots(&[slot_lease]);
@@ -4244,6 +4253,32 @@ impl LiveExecBackend {
         })
     }
 
+    /// Before kernels are launched other than by a captured graph: leaves the driver what it needs for a first launch, also where
+    /// another program has taken it. Below half of that, graphs go one after the other, those of other steps first, and then idle
+    /// weights, until all of it is free. Where nothing came, it isn't tried again before varena's room changes.
+    #[cfg(feature = "cuda")]
+    fn leave_driver_room(&mut self, running: GraphFingerprint) {
+        let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) else { return };
+        let lacks = || varena::DRIVER_ROOM_BYTES.saturating_sub(pool.driver_room_bytes());
+        let missing = lacks();
+        if missing <= varena::DRIVER_ROOM_BYTES / 2 || self.nothing_to_give == Some(pool.room_epoch()) {
+            return;
+        }
+        let mut graphs = 0;
+        while lacks() > 0
+            && let Some(lease) = self.cuda_state.as_mut().and_then(|state| state.graphlets.take_one(running))
+        {
+            self.engine.destroy_graph_slots(&[lease]);
+            graphs += 1;
+        }
+        if lacks() > 0 {
+            let _ = pool.reclaim(lacks());
+        }
+        let still = lacks();
+        self.nothing_to_give = (still > 0).then(|| pool.room_epoch());
+        tracing::info!(missing_mib = missing >> 20, graphs, still_missing_mib = still >> 20, "made room for what the driver needs");
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn run_or_capture_graphlet(
@@ -4297,6 +4332,7 @@ impl LiveExecBackend {
             return Ok(());
         }
 
+        self.leave_driver_room(plan.graph_fingerprint);
         // L1: Remember declined graphlet captures per `(plan_layout_digest, seg_idx)` so a segment
         // that declined once is executed eagerly on subsequent steps without re-recording!
         if self.is_capture_declined(plan_layout_digest, Some(seg_idx)) {
@@ -4335,7 +4371,7 @@ impl LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("cuda_graphlet_begin", 0, e))?
-                .begin_capture_segment(lease.slot_idx)
+                .begin_capture_segment(lease.slot_idx, false)
             {
                 Ok(guard) => Ok((lease, guard)),
                 Err(err) => {
@@ -7457,7 +7493,7 @@ impl LiveExecBackend {
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         let (g_dst, cast_g_back) = if let Some(p) = g_f32_opt {
             (p, false)
-        } else if plan.act_dtype == DType::F32 {
+        } else if plan.out_dtype == DType::F32 {
             (g_out_arena, false)
         } else {
             let p = cursor;
@@ -7485,7 +7521,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
             if let Some(p) = beta_f32_opt {
                 (Some(b_in), Some(p), None)
-            } else if plan.act_dtype == DType::F32 {
+            } else if plan.out_dtype == DType::F32 {
                 (Some(b_in), Some(bo_arena), None)
             } else {
                 let p = cursor;
@@ -7510,13 +7546,13 @@ impl LiveExecBackend {
             )
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         if cast_g_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(g_dst, g_out_arena, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         }
         if let Some((src_p, dst_p)) = cast_beta_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(src_p, dst_p, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -10320,6 +10356,18 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
+    fn drain_for_another_try(&mut self) {
+        #[cfg(feature = "cuda")]
+        let ring = self.cuda_state.as_mut().and_then(|state| state.dma_ring.take());
+        #[cfg(feature = "cuda")]
+        let ring = ring.and_then(|mut ring| ring.drain().is_ok().then_some(ring));
+        self.drain_ephemeral_keep_pinned();
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.dma_ring = ring;
+        }
+    }
+
     fn room(&self) -> Option<u64> {
         self.room_for_model()
     }
@@ -12168,7 +12216,6 @@ impl LiveExecBackend {
                     scatter_into_prefix,
                     has_scatter_pos,
                     select_block_size,
-                    right_pad_queries,
                     ..
                 },
             ) => {
@@ -12300,68 +12347,55 @@ impl LiveExecBackend {
                 } else {
                     (seq_q, max_sk)
                 };
-                let query_sdpa_ws = |is_causal: bool| -> Result<u64, PlanError> {
-                    if heads != kv_heads {
-                        let b_i = as_i32(batch)?;
-                        let sq_i = as_i32(plan_sq)?;
-                        let sk_i = as_i32(plan_sk)?;
-                        let h_q = as_i32(*heads)?;
-                        let h_kv = as_i32(*kv_heads)?;
-                        let hd = as_i32(*head_dim)?;
-                        let q_seq = i64::from(as_i32(heads * head_dim)?);
-                        let kv_seq = i64::from(as_i32(kv_heads * head_dim)?);
-                        let q_batch = i64::from(sq_i) * q_seq;
-                        let kv_batch = i64::from(sk_i) * kv_seq;
-                        let strides = [
-                            q_batch, q_seq, kv_batch, kv_seq, kv_batch, kv_seq, q_batch, q_seq,
-                        ];
-                        Ok(cuda
-                            .ops()
-                            .sdpa_workspace_bytes(
-                                b_i,
-                                h_q,
-                                h_kv,
-                                sq_i,
-                                sk_i,
-                                hd,
-                                strides,
-                                is_causal,
-                                None,
-                                is_f16,
-                            )
-                            .ok()
-                            .flatten()
-                            .unwrap_or(0))
-                    } else {
-                        let q_stride = i64::from(as_i32(heads * head_dim)?);
-                        let kv_stride = i64::from(as_i32(kv_heads * head_dim)?);
-                        Ok(cuda
-                            .ops()
-                            .cudnn_sdpa_plan_workspace_bytes(
-                                is_f16,
-                                as_i32(batch)?,
-                                as_i32(*heads)?,
-                                as_i32(plan_sq)?,
-                                as_i32(plan_sk)?,
-                                as_i32(*head_dim)?,
-                                q_stride,
-                                kv_stride,
-                                kv_stride,
-                                q_stride,
-                                is_causal,
-                            )
-                            .unwrap_or(0))
-                    }
+                let sdpa_ws = if heads != kv_heads {
+                    let b_i = as_i32(batch)?;
+                    let sq_i = as_i32(plan_sq)?;
+                    let sk_i = as_i32(plan_sk)?;
+                    let h_q = as_i32(*heads)?;
+                    let h_kv = as_i32(*kv_heads)?;
+                    let hd = as_i32(*head_dim)?;
+                    let q_seq = i64::from(as_i32(heads * head_dim)?);
+                    let kv_seq = i64::from(as_i32(kv_heads * head_dim)?);
+                    let q_batch = i64::from(sq_i) * q_seq;
+                    let kv_batch = i64::from(sk_i) * kv_seq;
+                    let strides = [
+                        q_batch, q_seq, kv_batch, kv_seq, kv_batch, kv_seq, q_batch, q_seq,
+                    ];
+                    cuda.ops()
+                        .sdpa_workspace_bytes(
+                            b_i,
+                            h_q,
+                            h_kv,
+                            sq_i,
+                            sk_i,
+                            hd,
+                            strides,
+                            *mask == AttentionMask::Causal,
+                            None,
+                            is_f16,
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0)
+                } else {
+                    let q_stride = i64::from(as_i32(heads * head_dim)?);
+                    let kv_stride = i64::from(as_i32(kv_heads * head_dim)?);
+                    cuda.ops()
+                        .cudnn_sdpa_plan_workspace_bytes(
+                            is_f16,
+                            as_i32(batch)?,
+                            as_i32(*heads)?,
+                            as_i32(plan_sq)?,
+                            as_i32(plan_sk)?,
+                            as_i32(*head_dim)?,
+                            q_stride,
+                            kv_stride,
+                            kv_stride,
+                            q_stride,
+                            *mask == AttentionMask::Causal,
+                        )
+                        .unwrap_or(0)
                 };
-                let mut sdpa_ws = query_sdpa_ws(*mask == AttentionMask::Causal)?;
-                if *right_pad_queries
-                    && !*has_prefix
-                    && *has_new_kv
-                    && *select_block_size == 0
-                    && *mask == AttentionMask::Causal
-                {
-                    sdpa_ws = sdpa_ws.max(query_sdpa_ws(false)?);
-                }
                 let qsa_sparse_ws = if *select_block_size > 0 {
                     let sel_idx =
                         base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
@@ -12483,6 +12517,10 @@ impl LiveExecBackend {
                 },
             ) => {
                 let q = input(0, 4)?;
+                let k = input(1, 4)?;
+                let v = input(2, 4)?;
+                let g = input(3, 3)?;
+                let b = input(4, 3)?;
                 let seq = q.shape[1];
                 let qk_b = (seq * (*num_k_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
                 let v_b = (seq * (*num_v_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
@@ -12492,28 +12530,38 @@ impl LiveExecBackend {
                 } else {
                     ((*num_v_heads) * (*head_dim) * (*head_dim) * 4).next_multiple_of(256) as u64
                 };
-                let cast_b = if q.dtype == DType::F32 {
-                    0
-                } else {
-                    qk_b.saturating_mul(2)
-                        .saturating_add(v_b.saturating_mul(2))
-                        .saturating_add(gb_b.saturating_mul(2))
-                };
+                let mut cast_b = 0u64;
+                if q.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if k.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if v.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(v_b.saturating_mul(2));
+                }
+                if g.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
+                if b.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
                 Ok(cast_b.saturating_add(zero_state_b))
             }
             ("gdn_decay_gate_workspace_bytes", OpKind::GdnDecayGate { .. }) => {
                 let alpha = graph
                     .value_desc(node.inputs[0])
                     .ok_or_else(|| refuse("missing gdn_decay_gate alpha input".to_owned()))?;
-                if alpha.dtype == DType::F32 {
-                    Ok(0)
-                } else {
-                    let n = alpha
-                        .numel()
-                        .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
-                    let buf = (n * 4).next_multiple_of(256) as u64;
-                    Ok(buf.saturating_mul(2))
-                }
+                let out = graph
+                    .value_desc(node.outputs[0])
+                    .ok_or_else(|| refuse("missing gdn_decay_gate output".to_owned()))?;
+                let n = alpha
+                    .numel()
+                    .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
+                let buf = (n * 4).next_multiple_of(256) as u64;
+                let need = u64::from(alpha.dtype != DType::F32)
+                    + u64::from(out.dtype != DType::F32);
+                Ok(buf.saturating_mul(need))
             }
             ("argmax_workspace_bytes", OpKind::Argmax) => {
                 let x = input(0, 1)?;
@@ -19845,7 +19893,6 @@ impl LiveExecBackend {
                 has_scatter_pos,
                 select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
             } => {
                 if sliding_window.is_some() {
                     return Err(ExecError::Backend {
@@ -20545,11 +20592,7 @@ impl LiveExecBackend {
                         let qs = (*heads * *head_dim) as i64;
                         let kvs = (*kv_heads * *head_dim) as i64;
                         let q_batch_stride = (seq_q as i64) * qs;
-                        let kv_batch_stride = if batch > 1 {
-                            (kv_phys_cap as i64) * kvs
-                        } else {
-                            (sk_final as i64) * kvs
-                        };
+                        let kv_batch_stride = (sk_final as i64) * kvs;
                         let res = match q_desc.dtype {
                             DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
                                 cuda.device(),
@@ -20620,101 +20663,14 @@ impl LiveExecBackend {
                     }
                 }
                 if valid_sq < seq_q {
-                    if *right_pad_queries
-                        && !*has_prefix
-                        && *has_new_kv
-                        && *select_block_size == 0
-                        && valid_sq > 0
-                        && sk_final > 0
-                    {
-                        // Right-padded queries `valid_sq..seq_q` attend densely over valid keys
-                        // `0..sk_final` (never to pad keys), matching HF `transformers` Qwen3/Qwen3-VL
-                        // causal + padding SDPA mask (`kv <= q && kv < valid_len`).
-                        let pad_sq = seq_q - valid_sq;
-                        let qs = (*heads * *head_dim) as i64;
-                        let kvs = (*kv_heads * *head_dim) as i64;
-                        let q_batch_stride = (seq_q as i64) * qs;
-                        let kv_batch_stride = (kv_phys_cap as i64) * kvs;
-                        let pad_off = (valid_sq * (*heads) * (*head_dim) * eb) as u64;
-                        let q_pad_ptr = q_ptr + pad_off;
-                        let out_pad_ptr = out_ptr + pad_off;
-                        let res = match q_desc.dtype {
-                            DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
-                                cuda.device(),
-                                q_pad_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_pad_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                pad_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                false,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
-                                cuda.device(),
-                                q_pad_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_pad_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                pad_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                false,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
-                        };
-                        match res {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "cuDNN KvAttention right-pad declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={pad_sq}, Sk={sk_final}, D={head_dim})"
-                                    ),
-                                });
-                            }
-                            Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
-                        }
-                    } else {
-                        let row_bytes = (*heads) * (*head_dim) * eb;
-                        for bi in 0..batch {
-                            let base = out_ptr + (bi * seq_q * row_bytes) as u64;
-                            let pad_off = (valid_sq * row_bytes) as u64;
-                            let pad_bytes = (seq_q - valid_sq) * row_bytes;
-                            cuda.driver_arc()
-                                .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
-                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        }
+                    let row_bytes = (*heads) * (*head_dim) * eb;
+                    for bi in 0..batch {
+                        let base = out_ptr + (bi * seq_q * row_bytes) as u64;
+                        let pad_off = (valid_sq * row_bytes) as u64;
+                        let pad_bytes = (seq_q - valid_sq) * row_bytes;
+                        cuda.driver_arc()
+                            .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     }
                 }
                 Ok(())
@@ -20805,78 +20761,43 @@ impl LiveExecBackend {
                 let v_f32_in = state.f32_val_ptrs.get(&input_slices[2].0).copied();
                 let g_f32_in = state.f32_val_ptrs.get(&input_slices[3].0).copied();
                 let b_f32_in = state.f32_val_ptrs.get(&input_slices[4].0).copied();
-                let (q_f32, k_f32, v_f32, g_f32, b_f32, dst_f32) = if q_desc.dtype == DType::F32 {
-                    (
-                        q_f32_in.map_or_else(|| in_ptr(0), Ok)?,
-                        k_f32_in.map_or_else(|| in_ptr(1), Ok)?,
-                        v_f32_in.map_or_else(|| in_ptr(2), Ok)?,
-                        g_f32_in.map_or_else(|| in_ptr(3), Ok)?,
-                        b_f32_in.map_or_else(|| in_ptr(4), Ok)?,
-                        y_out_ptr,
-                    )
+                let out_desc = output_descs[0];
+                let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
+                let v_b = (v_numel * 4).next_multiple_of(256) as u64;
+                let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
+                let mut ensure_f32 = |idx: usize,
+                                      f32_opt: Option<CuDevicePtr>,
+                                      numel: usize,
+                                      bytes: u64|
+                 -> Result<CuDevicePtr, ExecError> {
+                    if let Some(p) = f32_opt {
+                        return Ok(p);
+                    }
+                    let dt = input_descs[idx].dtype;
+                    if dt == DType::F32 {
+                        return in_ptr(idx);
+                    }
+                    let src_code = dtype_to_cast_code(dt)?;
+                    let p = ws_cursor;
+                    ws_cursor += bytes;
+                    cuda.ops()
+                        .cast_dtype(in_ptr(idx)?, p, numel as i64, src_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    Ok(p)
+                };
+                let q_f32 = ensure_f32(0, q_f32_in, qk_numel, qk_b)?;
+                let k_f32 = ensure_f32(1, k_f32_in, qk_numel, qk_b)?;
+                let v_f32 = ensure_f32(2, v_f32_in, v_numel, v_b)?;
+                let g_f32 = ensure_f32(3, g_f32_in, gb_numel, gb_b)?;
+                let b_f32 = ensure_f32(4, b_f32_in, gb_numel, gb_b)?;
+                let dst_f32 = if let Some(p) = y_f32_out {
+                    p
+                } else if out_desc.dtype == DType::F32 {
+                    y_out_ptr
                 } else {
-                    let src_code = dtype_to_cast_code(q_desc.dtype)?;
-                    let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
-                    let v_b = (v_numel * 4).next_multiple_of(256) as u64;
-                    let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
-                    let qp = if let Some(p) = q_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(0)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let kp = if let Some(p) = k_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(1)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let vp = if let Some(p) = v_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(2)?, p, v_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let gp = if let Some(p) = g_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(3)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let bp = if let Some(p) = b_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(4)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let dp = if let Some(p) = y_f32_out {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        p
-                    };
-                    (qp, kp, vp, gp, bp, dp)
+                    let p = ws_cursor;
+                    ws_cursor += v_b;
+                    p
                 };
                 let row = |i: usize, heads: usize| {
                     let stride = state.f32_val_strides.get(&input_slices[i].0).copied();
@@ -20963,8 +20884,8 @@ impl LiveExecBackend {
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     }
                 }
-                if q_desc.dtype != DType::F32 && y_f32_out.is_none() {
-                    let dst_code = dtype_to_cast_code(q_desc.dtype)?;
+                if out_desc.dtype != DType::F32 && y_f32_out.is_none() {
+                    let dst_code = dtype_to_cast_code(out_desc.dtype)?;
                     cuda.ops()
                         .cast_dtype(dst_f32, y_out_ptr, v_numel as i64, 0, dst_code, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -20973,7 +20894,7 @@ impl LiveExecBackend {
                     let eb = if y_f32_out.is_some() {
                         4
                     } else {
-                        q_desc.dtype.byte_size()
+                        out_desc.dtype.byte_size()
                     };
                     let row_bytes = (*num_v_heads) * (*head_dim) * eb;
                     let pad_off = (valid_rows * row_bytes) as u64;
@@ -20990,6 +20911,7 @@ impl LiveExecBackend {
                 dt_bias,
             } => {
                 let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
@@ -21013,7 +20935,7 @@ impl LiveExecBackend {
                 };
                 let a_log_code = enc_code(a_log.encoding)?;
                 let dt_bias_code = enc_code(dt_bias.encoding)?;
-                if in_desc.dtype == DType::F32 {
+                if in_desc.dtype == DType::F32 && out_desc.dtype == DType::F32 {
                     cuda.ops()
                         .gdn_decay_gate(
                             a_ptr,
@@ -21032,17 +20954,27 @@ impl LiveExecBackend {
                 } else {
                     let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha"
+                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha/out"
                             .to_owned(),
                     })?;
-                    let ws_base = ptr_of(ws)?;
+                    let mut ws_cursor = ptr_of(ws)?;
                     let buf_b = (numel * 4).next_multiple_of(256) as u64;
-                    let a_f32 = ws_base;
-                    let g_f32 = ws_base + buf_b;
-                    let code = dtype_to_cast_code(in_desc.dtype)?;
-                    cuda.ops()
-                        .cast_dtype(a_ptr, a_f32, numel as i64, code, 0, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    let a_f32 = if in_desc.dtype == DType::F32 {
+                        a_ptr
+                    } else {
+                        let p = ws_cursor;
+                        ws_cursor += buf_b;
+                        let code = dtype_to_cast_code(in_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(a_ptr, p, numel as i64, code, 0, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        p
+                    };
+                    let g_f32 = if out_desc.dtype == DType::F32 {
+                        out_ptr
+                    } else {
+                        ws_cursor
+                    };
                     cuda.ops()
                         .gdn_decay_gate(
                             a_f32,
@@ -21058,9 +20990,13 @@ impl LiveExecBackend {
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    cuda.ops()
-                        .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    if out_desc.dtype != DType::F32 {
+                        let code = dtype_to_cast_code(out_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    }
+                    Ok(())
                 }
             }
             OpKind::GatedStreamSum { scale } => {
@@ -28439,7 +28375,6 @@ impl LiveExecBackend {
                 has_kv_len,
                 has_scatter_pos,
                 select_block_size,
-                right_pad_queries,
                 ..
             } => {
                 let q_desc = input_descs[0];
@@ -28576,14 +28511,9 @@ impl LiveExecBackend {
                 for b in 0..batch {
                     for h in 0..*heads {
                         let kvh = h / heads_per_kv;
-                        let allow_right_pad_q = *right_pad_queries
-                            && !*has_prefix
-                            && *has_new_kv
-                            && *select_block_size == 0
-                            && total_sk > 0;
                         for qi in 0..seq_q {
                             let q_base = ((b * seq_q + qi) * (*heads) + h) * (*head_dim);
-                            if total_sk == 0 || (qi >= valid_sq && !allow_right_pad_q) {
+                            if qi >= valid_sq || total_sk == 0 {
                                 for d in 0..*head_dim {
                                     write_elem_f32(
                                         &mut self.cpu_arena,
@@ -28730,9 +28660,7 @@ impl LiveExecBackend {
                                 continue;
                             }
                             let max_allowed_ki = match *mask {
-                                AttentionMask::Causal => {
-                                    ((qi as isize) + causal_offset).min((total_sk as isize) - 1)
-                                }
+                                AttentionMask::Causal => (qi as isize) + causal_offset,
                                 AttentionMask::Dense
                                 | AttentionMask::BlockSparse { .. }
                                 | AttentionMask::SolBlockSparse { .. }
@@ -34185,7 +34113,6 @@ mod cr444_runtime_safety_tests {
                         Some(blocks),
                         KPOOL,
                         (TOP_K + 1) * KPOOL - 1,
-                        false,
                         None,
                     )
                 },
@@ -34748,7 +34675,6 @@ mod qwen4_primitives_tests {
                     Some(xs[4]),
                     kpool,
                     0,
-                    false,
                     None,
                 )
             },
@@ -34862,232 +34788,136 @@ mod qwen4_primitives_tests {
     }
 
     #[test]
-    fn kv_attention_right_pad_queries_cpu_ref_and_fingerprint() {
+    fn delta_net_and_gdn_decay_gate_mixed_f32_prefill_binds_sm89_sm120_and_matches_cpu() {
+        // cr-672 [P1-5]: Verify DeltaNet accepts F32 (q, k, gate, beta) with Bf16 (v, y) and
+        // GdnDecayGate accepts F32/Bf16 alpha -> F32 gate without BF16 round-trip on both CPU ref
+        // and CUDA Sm89 / Sm120 plan binding.
         let store = Arc::new(CheckpointWeightStore::new());
-        let (batch, seq_q, heads, kv_heads, hd) = (2usize, 5usize, 2usize, 1usize, 4usize);
-        let valid_len = 2usize;
+        let (seq, hk, hv, d) = (12usize, 2usize, 4usize, 16usize);
+        store
+            .insert_f32("model", "ssm_a_log", [hv], &[-1.25, -0.5, 0.35, 1.1])
+            .unwrap();
+        store
+            .insert_f32("model", "ssm_dt.bias", [hv], &[0.1234, -0.5678, 0.9123, -0.2345])
+            .unwrap();
 
-        let record_graph = |right_pad_queries: bool| {
-            Net::record(
-                &[
-                    ("q", TensorDesc::new(vec![batch, seq_q, heads, hd], DType::F32, Layout::Bshd)),
-                    ("k", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
-                    ("v", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
-                    ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
-                ],
-                store.as_ref(),
-                |net, xs| {
-                    net.kv_attention(
-                        "kv_attn_rp",
-                        xs[0],
-                        Some(xs[1]),
-                        Some(xs[2]),
-                        None,
-                        None,
-                        None,
-                        xs[3],
-                        None,
-                        None,
-                        false,
-                        heads,
-                        kv_heads,
-                        hd,
-                        AttentionMask::Causal,
-                        None,
-                        None,
-                        None,
-                        0,
-                        0,
-                        right_pad_queries,
-                        None,
-                    )
-                },
-            )
-            .unwrap()
-        };
-
-        let g_pad = record_graph(true);
-        let g_zero = record_graph(false);
-        assert_ne!(
-            g_pad.fingerprint,
-            g_zero.fingerprint,
-            "right_pad_queries must be hashed into GraphFingerprint"
-        );
+        let g = Net::record_multi(
+            &[
+                ("q", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("k", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("v", TensorDesc::contiguous(vec![1, seq, hv, d], DType::Bf16)),
+                ("alpha", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("beta_raw", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("state", TensorDesc::contiguous(vec![1, hv, d, d], DType::F32)),
+                ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+            ],
+            store.as_ref(),
+            |net, xs| {
+                let alpha_f32 = net.cast(xs[3], DType::F32)?;
+                let gate = net.gdn_decay_gate(alpha_f32, "ssm_a_log", "ssm_dt.bias")?;
+                let beta = net.sigmoid(net.cast(xs[4], DType::F32)?)?;
+                let (y, st_out) = net.delta_net_op(
+                    "gdn",
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    gate,
+                    beta,
+                    Some(xs[5]),
+                    xs[6],
+                    false,
+                    None,
+                )?;
+                Ok(vec![y, st_out, gate])
+            },
+        )
+        .unwrap();
 
         let budget = HardwareBudget {
-            usable_vram_bytes: 128 << 20,
+            usable_vram_bytes: 32 << 20,
             vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0,
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let plan_pad = compile_plan_ladder(&g_pad, ExecTarget::CpuRef, &budget)
-            .unwrap()
-            .primary()
-            .unwrap()
-            .clone();
-        let plan_zero = compile_plan_ladder(&g_zero, ExecTarget::CpuRef, &budget)
-            .unwrap()
-            .primary()
-            .unwrap()
-            .clone();
-        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
-        be.bind_weight_source(store);
-
-        // Build distinct Q/K/V per batch item; put huge decoy vectors on padded keys/values [2..5]
-        // so ANY attention leak onto pad keys immediately blows up the output.
-        let mut q = vec![0.0_f32; batch * seq_q * heads * hd];
-        let mut k = vec![0.0_f32; batch * seq_q * kv_heads * hd];
-        let mut v = vec![0.0_f32; batch * seq_q * kv_heads * hd];
-        for b in 0..batch {
-            let s = (b + 1) as f32;
-            let k_rows = [
-                [1.0 * s, 0.0, 0.5, 0.0],
-                [0.0, 1.5 * s, 0.0, 0.5],
-                [50.0, 50.0, 50.0, 50.0],
-                [50.0, 50.0, 50.0, 50.0],
-                [50.0, 50.0, 50.0, 50.0],
-            ];
-            let v_rows = [
-                [1.0 * s, 0.0, 0.25 * s, 0.5],
-                [0.0, 2.0 * s, 1.0, -0.5 * s],
-                [1000.0, -1000.0, 1000.0, -1000.0],
-                [1000.0, -1000.0, 1000.0, -1000.0],
-                [1000.0, -1000.0, 1000.0, -1000.0],
-            ];
-            for t in 0..seq_q {
-                let k_off = (b * seq_q + t) * kv_heads * hd;
-                k[k_off..k_off + hd].copy_from_slice(&k_rows[t]);
-                v[k_off..k_off + hd].copy_from_slice(&v_rows[t]);
-                for h in 0..heads {
-                    let q_off = ((b * seq_q + t) * heads + h) * hd;
-                    let q_row = match t {
-                        0 => [0.5 + h as f32, 0.2, 0.1, 0.0],
-                        1 => [0.3, 1.2 + h as f32, 0.4, 0.1],
-                        // All right-pad queries share distinct query vector (like <|endoftext|> @ pos 1).
-                        _ => [0.8 * s, 0.4 + 0.5 * h as f32, -0.2, 0.3],
-                    };
-                    q[q_off..q_off + hd].copy_from_slice(&q_row);
-                }
-            }
-        }
-
-        let to_bytes = |xs: &[f32]| {
-            let mut out = Vec::with_capacity(xs.len() * 4);
-            for &x in xs {
-                out.extend_from_slice(&x.to_le_bytes());
-            }
-            out
-        };
-        let run = |g: &OpGraph,
-                   plan: &CompiledPlan,
-                   be: &mut LiveExecBackend,
-                   vlen: usize|
-         -> Vec<f32> {
-            let res = execute_plan(
-                g,
-                plan,
-                be,
-                &BTreeMap::from([
-                    (g.inputs[0], to_bytes(&q)),
-                    (g.inputs[1], to_bytes(&k)),
-                    (g.inputs[2], to_bytes(&v)),
-                    (g.inputs[3], (vlen as i64).to_le_bytes().to_vec()),
-                ]),
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = crate::exec::planner::compile_plan_ladder_prepared(
+                &g,
+                target,
+                &budget,
+                |_, _| Ok(1 << 20),
             )
             .unwrap();
-            res.outputs[&g.outputs[0]]
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            let plan = ladder.primary().unwrap();
+            crate::exec::cuda_bind::bind_cuda_plan(&g, plan)
+                .unwrap_or_else(|e| panic!("mixed F32 DeltaNet bind_cuda_plan({target:?}) failed: {e}"));
+        }
+
+        // Verify CPU execution preserves strict F32 precision in `gate` (strictly finer than BF16).
+        let ladder_cpu = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let plan_cpu = ladder_cpu.primary().unwrap();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let f32_bytes = |n: usize, s: f32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| (((i % 13) as f32 - 6.0) * s).to_le_bytes())
                 .collect()
         };
-
-        let y_pad = run(&g_pad, &plan_pad, &mut be, valid_len);
-        let y_zero = run(&g_zero, &plan_zero, &mut be, valid_len);
-
-        let scale = 1.0_f32 / (hd as f32).sqrt();
-        for b in 0..batch {
-            for h in 0..heads {
-                // Real queries 0..valid_len must match bit-for-bit between true & false.
-                for qi in 0..valid_len {
-                    let off = ((b * seq_q + qi) * heads + h) * hd;
-                    assert_eq!(&y_pad[off..off + hd], &y_zero[off..off + hd]);
-                }
-                // Query 0 attends strictly causally to key 0 -> exact V[b, 0].
-                let off0 = ((b * seq_q) * heads + h) * hd;
-                let v0_off = (b * seq_q) * kv_heads * hd;
-                for d in 0..hd {
-                    assert!(
-                        (y_pad[off0 + d] - v[v0_off + d]).abs() < 1e-5,
-                        "query 0 must match V[0] causally"
-                    );
-                }
-                // Pad queries valid_len..seq_q:
-                // - zeroed under right_pad_queries=false;
-                // - dense softmax over ONLY valid keys 0..valid_len under right_pad_queries=true!
-                for qi in valid_len..seq_q {
-                    let off = ((b * seq_q + qi) * heads + h) * hd;
-                    assert!(
-                        y_zero[off..off + hd].iter().all(|&x| x == 0.0),
-                        "right_pad_queries=false must zero pad row {qi}"
-                    );
-                    let mut logits = [0.0_f32; 2];
-                    for ki in 0..valid_len {
-                        let k_off = (b * seq_q + ki) * kv_heads * hd;
-                        let dot: f32 = (0..hd).map(|d| q[off + d] * k[k_off + d]).sum();
-                        logits[ki] = dot * scale;
-                    }
-                    let m = logits[0].max(logits[1]);
-                    let e0 = (logits[0] - m).exp();
-                    let e1 = (logits[1] - m).exp();
-                    let w0 = e0 / (e0 + e1);
-                    let w1 = e1 / (e0 + e1);
-                    let v1_off = (b * seq_q + 1) * kv_heads * hd;
-                    for d in 0..hd {
-                        let expected = w0 * v[v0_off + d] + w1 * v[v1_off + d];
-                        assert!(
-                            (y_pad[off + d] - expected).abs() < 1e-5,
-                            "b={b} h={h} qi={qi} d={d}: got {} expected {expected}",
-                            y_pad[off + d]
-                        );
-                    }
-                }
-            }
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            ((bits.wrapping_add(0x7fff).wrapping_add((bits >> 16) & 1)) >> 16) as u16
+        };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits(u32::from(u) << 16) };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+                .collect()
+        };
+        let alpha_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.17 - 2.0).sin())
+            .collect();
+        let beta_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.23 - 1.0).cos())
+            .collect();
+        let v_vals: Vec<f32> = (0..seq * hv * d)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let out = execute_plan(
+            &g,
+            plan_cpu,
+            &mut be,
+            &BTreeMap::from([
+                (g.inputs[0], f32_bytes(seq * hk * d, 0.05)),
+                (g.inputs[1], f32_bytes(seq * hk * d, 0.04)),
+                (g.inputs[2], bf16_bytes(&v_vals)),
+                (g.inputs[3], bf16_bytes(&alpha_vals)),
+                (g.inputs[4], bf16_bytes(&beta_vals)),
+                (g.inputs[5], vec![0u8; hv * d * d * 4]),
+                (g.inputs[6], (seq as i64).to_le_bytes().to_vec()),
+            ]),
+        )
+        .unwrap();
+        let got_g: Vec<f32> = out.outputs[&g.outputs[2]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let a_log = [-1.25_f32, -0.5, 0.35, 1.1];
+        let dt_bias = [0.1234_f32, -0.5678, 0.9123, -0.2345];
+        let mut max_f32_err = 0.0_f32;
+        let mut max_vs_bf16_roundtrip = 0.0_f32;
+        for (i, &g_val) in got_g.iter().enumerate() {
+            let h = i % hv;
+            let a_in = bf16_to_f32(f32_to_bf16(alpha_vals[i]));
+            let exp_g = -a_log[h].exp() * stable_softplus_f32(a_in + dt_bias[h]);
+            max_f32_err = max_f32_err.max((g_val - exp_g).abs());
+            let bf16_rt = bf16_to_f32(f32_to_bf16(exp_g));
+            max_vs_bf16_roundtrip = max_vs_bf16_roundtrip.max((g_val - bf16_rt).abs());
         }
-
-        // Edge case 1: valid_len == 0 zeroes all rows cleanly under both modes.
-        let y_pad_0 = run(&g_pad, &plan_pad, &mut be, 0);
-        let y_zero_0 = run(&g_zero, &plan_zero, &mut be, 0);
-        assert!(y_pad_0.iter().all(|&x| x == 0.0), "valid_len=0 must zero all rows");
-        assert_eq!(y_pad_0, y_zero_0);
-
-        // Edge case 2: valid_len == 1 -> every row (real 0 AND pad 1..5) attends strictly to key 0!
-        let y_pad_1 = run(&g_pad, &plan_pad, &mut be, 1);
-        let y_zero_1 = run(&g_zero, &plan_zero, &mut be, 1);
-        for b in 0..batch {
-            let v0_off = (b * seq_q) * kv_heads * hd;
-            for h in 0..heads {
-                for qi in 0..seq_q {
-                    let off = ((b * seq_q + qi) * heads + h) * hd;
-                    for d in 0..hd {
-                        assert!(
-                            (y_pad_1[off + d] - v[v0_off + d]).abs() < 1e-5,
-                            "valid_len=1 b={b} h={h} qi={qi} d={d}: got {} expected {}",
-                            y_pad_1[off + d],
-                            v[v0_off + d]
-                        );
-                    }
-                    if qi >= 1 {
-                        assert!(y_zero_1[off..off + hd].iter().all(|&x| x == 0.0));
-                    }
-                }
-            }
-        }
-
-        // Edge case 3: valid_len == seq_q (no-pad fast path) -> bit-identical across both modes.
-        let y_pad_full = run(&g_pad, &plan_pad, &mut be, seq_q);
-        let y_zero_full = run(&g_zero, &plan_zero, &mut be, seq_q);
-        assert_eq!(y_pad_full, y_zero_full);
+        assert!(max_f32_err < 1e-6, "gate must match exact F32 decay (max_err={max_f32_err})");
+        assert!(
+            max_vs_bf16_roundtrip > 1e-4,
+            "gate must retain sub-BF16 F32 precision (diff from bf16 roundtrip={max_vs_bf16_roundtrip})"
+        );
     }
 }
 

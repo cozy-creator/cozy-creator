@@ -5177,7 +5177,6 @@ impl<'p> Net<'p> {
         select_blocks: Option<Value<'p>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
-        right_pad_queries: bool,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -5320,7 +5319,6 @@ impl<'p> Net<'p> {
                 has_scatter_pos,
                 select_block_size: eff_select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
@@ -5368,21 +5366,28 @@ impl<'p> Net<'p> {
             q_desc.shape[3],
         ];
         let num_v_heads = v_desc.shape[2];
+        let ok_dt = |dt: DType| dt == v_desc.dtype || dt == DType::F32;
         if batch != 1
             || v_desc.shape[0] != batch
             || v_desc.shape[1] != seq
             || v_desc.shape[3] != head_dim
+            || !matches!(v_desc.dtype, DType::F32 | DType::Bf16 | DType::Fp16)
             || num_k_heads == 0
             || num_v_heads == 0
             || !num_v_heads.is_multiple_of(num_k_heads)
+            || q_desc.dtype != k_desc.dtype
+            || !ok_dt(q_desc.dtype)
+            || !ok_dt(g_desc.dtype)
+            || !ok_dt(b_desc.dtype)
             || g_desc.shape != [batch, seq, num_v_heads]
             || b_desc.shape != [batch, seq, num_v_heads]
         {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
                 detail: format!(
-                    "delta_net incompatible shapes q={:?} v={:?} gate={:?} beta={:?}",
-                    q_desc.shape, v_desc.shape, g_desc.shape, b_desc.shape
+                    "delta_net incompatible shapes/dtypes q={:?}({}) k={:?}({}) v={:?}({}) gate={:?}({}) beta={:?}({})",
+                    q_desc.shape, q_desc.dtype, k_desc.shape, k_desc.dtype, v_desc.shape, v_desc.dtype,
+                    g_desc.shape, g_desc.dtype, b_desc.shape, b_desc.dtype
                 ),
             });
         }

@@ -45,7 +45,7 @@ impl RoundingMode {
 }
 
 /// Axis-aligned pixel bounding box for crop/restore operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CropRegion {
     pub x: usize,
     pub y: usize,

@@ -1968,7 +1968,12 @@ video.preview.on {
 .status.no-room p.muted {
   font-size: var(--small);
 }
-.status.no-room p + .tb,
+.status.no-room .ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.status.no-room p + .ways,
 .status.no-room p + .on-new {
   margin: 4px 0;
 }
