@@ -9,8 +9,10 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::AttentionPolicy;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::fit::{FrameFit, fit_resampled_rgb8_frames};
-use strassen_media::mux::{Mp4StreamWriterConfig, mux_rgb8_mp4_bytes};
+use strassen_media::mux::{
+    Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriterConfig, VideoColorRange,
+};
+use strassen_media::resize::cover_crop_region;
 use strassen_media::video::center_crop_rgb8_frames;
 use strassen_model::load_safetensors_5d_latents_f32;
 use strassen_model::tiled_vae::DistributedMp4Sink;
@@ -20,9 +22,8 @@ use super::audio::encode_audio_condition_on_request;
 use super::av_context::read_media_raw_bytes;
 use super::{
     H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
-    MinimaxH3ExecOutput, decode_h3_video_tiled_to_mp4, encode_h3_qwen3vl_on_request,
-    encode_visual_condition_on_request, invalid_op, log_step_tokens,
-    resolve_adaln_source_on_request,
+    MinimaxH3ExecOutput, VAE_ENCODER_SLOT, decode_h3_video_tiled_to_mp4,
+    encode_h3_qwen3vl_on_request, invalid_op, log_step_tokens, resolve_adaln_source_on_request,
 };
 use crate::continuation::AVContext;
 use crate::plugin_video_req::{MediaSource, MinimaxH3UpscaleRequest, h3_upscale_sparse_schedule};
@@ -34,8 +35,12 @@ use crate::upscale::{
     blend_temporal_windows, forward_latent_resizer_3d,
 };
 use crate::video_vae::decoder::Rgb8FrameChunk;
+use crate::video_vae::encoder::{
+    encode_h3_vae_clip_f32, finish_h3_vae_condition_from_clip_moments,
+};
 use crate::video_vae::tiling::{
-    H3_VIDEO_LATENTS_MEAN, h3_video_latent_stats, normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, H3_VIDEO_LATENTS_MEAN, TemporalEncodePlan, h3_video_latent_stats,
+    normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,
@@ -106,42 +111,68 @@ fn pixel_frames_for_latent_frames(latent_frames: usize) -> u32 {
 }
 
 struct UpscaleSourceVideo {
+    path: PathBuf,
     orig_width: u32,
     orig_height: u32,
     orig_frames: usize,
     fps: (u32, u32),
-    rgb_frames: Vec<u8>,
+    color_range: Option<String>,
     audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
-    raw_mp4_bytes: Option<Vec<u8>>,
 }
 
-fn decode_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
+/// Probe source video metadata and optional stereo audio without decoding RGB frames into RAM
+/// (avoids ~27–32 GiB RAM allocations on 30–60 s clips, `cr-710`).
+fn probe_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
     match src {
         MediaSource::Ref { field, value } => Err(Error::Config(format!(
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
         MediaSource::Staged(path) => {
-            let decoded = strassen_media::video::decode_video_file_packed_rgb8_with_audio(
-                path,
-                Some(H3_AUDIO_SAMPLING_RATE),
-            )
-            .map_err(|e| {
+            let (probe, times) = Mp4Reader::probe_frame_times(path).map_err(|e| {
                 Error::Config(format!(
-                    "minimax-h3/upscale video decode {} failed: {e}",
+                    "minimax-h3/upscale video probe {} failed: {e}",
                     path.display()
                 ))
             })?;
-            let fps = decoded
-                .fps_rational
-                .unwrap_or((decoded.fps.round().clamp(1.0, 240.0) as u32, 1));
+            let orig_frames = if !times.is_empty() {
+                times.len()
+            } else {
+                probe.frame_count.unwrap_or(0) as usize
+            };
+            if orig_frames == 0 || probe.width == 0 || probe.height == 0 {
+                return Err(Error::Config(format!(
+                    "minimax-h3/upscale video {} has no readable frames ({}x{}, frames={orig_frames})",
+                    path.display(),
+                    probe.width,
+                    probe.height
+                )));
+            }
+            let fps = if probe.fps_num > 0 && probe.fps_den > 0 {
+                (probe.fps_num, probe.fps_den)
+            } else {
+                (H3_FPS, 1)
+            };
+            let audio_stereo = if probe.has_audio {
+                let aud =
+                    Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
+                        .map_err(|e| {
+                            Error::Config(format!(
+                                "minimax-h3/upscale audio decode {} failed: {e}",
+                                path.display()
+                            ))
+                        })?;
+                (!aud.left.is_empty() && !aud.right.is_empty()).then_some((aud.left, aud.right))
+            } else {
+                None
+            };
             Ok(UpscaleSourceVideo {
-                orig_width: decoded.width,
-                orig_height: decoded.height,
-                orig_frames: decoded.frame_count,
+                path: path.clone(),
+                orig_width: probe.width,
+                orig_height: probe.height,
+                orig_frames,
                 fps,
-                rgb_frames: decoded.data,
-                audio_stereo: decoded.audio.map(|a| (a.left, a.right)),
-                raw_mp4_bytes: fs::read(path).ok(),
+                color_range: probe.color_range,
+                audio_stereo,
             })
         }
         _ => Err(Error::Config(
@@ -218,6 +249,8 @@ async fn run_latent_resizer_pass_on_request(
     Ok((out_shape, out_vals))
 }
 
+/// Stream source video in bounded 17-frame clips via [`Mp4FrameStreamReader`] directly into the
+/// H3 Video VAE encoder so peak host RAM stays O(17 frames) regardless of clip duration (`cr-710`).
 async fn encode_upscale_draft_video_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -227,36 +260,100 @@ async fn encode_upscale_draft_video_on_request(
     let (draft_h, draft_w) = draft_hw;
     let aligned_frames = align_num_frames(src.orig_frames.max(1) as u32)
         .map_err(|e| invalid_op("align_num_frames", e))? as usize;
-    let indices: Vec<usize> = (0..aligned_frames)
-        .map(|f| f.min(src.orig_frames.saturating_sub(1)))
-        .collect();
-    let draft_rgb = fit_resampled_rgb8_frames(
-        &src.rgb_frames,
-        src.orig_frames,
-        &indices,
-        (src.orig_width, src.orig_height),
-        (draft_w, draft_h),
-        FrameFit::Cover,
-    )
-    .map_err(|e| invalid_op("fit_resampled_rgb8_frames", e))?;
-    let ncthw = normalize_rgb8_frames_to_ncthw(
-        &draft_rgb,
+    let plan = TemporalEncodePlan::build(
         aligned_frames,
-        draft_h as usize,
+        meta.video_enc_cfg.clip_length,
+        meta.video_enc_cfg.token_drop,
+    )
+    .map_err(|e| invalid_op("TemporalEncodePlan::build", e))?;
+    let crop = cover_crop_region(
+        src.orig_width as usize,
+        src.orig_height as usize,
         draft_w as usize,
+        draft_h as usize,
     )
-    .map_err(|e| invalid_op("normalize_rgb8_frames_to_ncthw", e))?;
-    encode_visual_condition_on_request(
-        req,
+    .map_err(|e| invalid_op("cover_crop_region", e))?;
+    let mut reader = Mp4FrameStreamReader::open(
+        &src.path,
+        Some(crop),
+        Some((draft_w, draft_h)),
+        Some("lanczos+accurate_rnd+full_chroma_int"),
+    )
+    .map_err(|e| invalid_op("Mp4FrameStreamReader::open", e))?;
+
+    let frame_bytes = (draft_w as usize) * (draft_h as usize) * 3;
+    let clip_len = if plan.single_frame { 1 } else { plan.clip_length };
+    let mut clip_rgb = Vec::with_capacity(clip_len * frame_bytes);
+    let mut frame_buf = Vec::with_capacity(frame_bytes);
+    let mut last_frame = Vec::new();
+    let mut eof = false;
+    let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(plan.num_clips);
+
+    req.stage("encoding_draft");
+    for c in 0..plan.num_clips {
+        req.check_cancelled()?;
+        clip_rgb.clear();
+        for _ in 0..clip_len {
+            if !eof {
+                if reader
+                    .read_next_frame_into(&mut frame_buf)
+                    .map_err(|e| invalid_op("Mp4FrameStreamReader::read_next_frame_into", e))?
+                {
+                    if frame_buf.len() != frame_bytes {
+                        return Err(invalid_op(
+                            "encode_upscale_draft_video",
+                            format!(
+                                "streamed draft frame len {} != expected {frame_bytes} ({draft_w}x{draft_h}x3)",
+                                frame_buf.len()
+                            ),
+                        ));
+                    }
+                    last_frame.clear();
+                    last_frame.extend_from_slice(&frame_buf);
+                    clip_rgb.extend_from_slice(&frame_buf);
+                    continue;
+                }
+                eof = true;
+            }
+            if last_frame.is_empty() {
+                return Err(invalid_op(
+                    "encode_upscale_draft_video",
+                    "source video decoded 0 frames",
+                ));
+            }
+            clip_rgb.extend_from_slice(&last_frame);
+        }
+        let ncthw = normalize_rgb8_frames_to_ncthw(
+            &clip_rgb,
+            clip_len,
+            draft_h as usize,
+            draft_w as usize,
+        )
+        .map_err(|e| invalid_op("normalize_rgb8_frames_to_ncthw", e))?;
+        let (m, msh) = encode_h3_vae_clip_f32(
+            req,
+            VAE_ENCODER_SLOT,
+            &meta.video_enc_cfg,
+            &ncthw,
+            [1, 3, clip_len, draft_h as usize, draft_w as usize],
+            meta.video_enc_dtype,
+            true,
+        )
+        .await
+        .map_err(|e| e.into_author_error("h3_vae_encode_draft_clip"))?;
+        clip_moments.push((m, msh.to_vec()));
+        req.progress(c + 1, plan.num_clips, "encoding_draft");
+    }
+    drop(reader);
+    let token_drop = if plan.single_frame { 0 } else { plan.token_drop };
+    let (z, z_shape) = finish_h3_vae_condition_from_clip_moments(
         &meta.video_enc_cfg,
-        meta.video_enc_dtype,
-        &ncthw,
-        aligned_frames,
-        draft_h,
-        draft_w,
-        "encoding_draft",
+        clip_moments,
+        token_drop,
+        Some(CONDITION_POSTERIOR_SEED),
     )
-    .await
+    .map_err(|e| e.into_author_error("h3_vae_finish_draft"))?;
+    Ok((z_shape, z))
 }
 
 struct H3UpscaleLeaderLocal<'r> {
@@ -278,7 +375,7 @@ async fn prepare_h3_upscale_on_request<'r>(
     let a_channels = cfg.audio_in_channels as usize;
     let seed = up_req.effective_seed();
     let mut warnings = up_req.warnings.clone();
-    let src = decode_upscale_source_video(&up_req.video)?;
+    let src = probe_upscale_source_video(&up_req.video)?;
     let work_dir = strassen_model::resolve_work_dir(req)?;
 
     let target_short = target_short_edge_for_resolution(up_req.resolution);
@@ -287,23 +384,8 @@ async fn prepare_h3_upscale_on_request<'r>(
             "this video is {}x{}, already {:?}: it comes back as it is",
             src.orig_width, src.orig_height, up_req.resolution
         ));
-        let mp4_bytes = if let Some(raw) = src.raw_mp4_bytes {
-            raw
-        } else {
-            let passthrough_path = work_dir.join("upscale-passthrough.mp4");
-            let mp4_cfg =
-                Mp4StreamWriterConfig::new(&passthrough_path, src.orig_width, src.orig_height)
-                    .for_keeping()
-                    .with_fps_rational(src.fps.0, src.fps.1);
-            mux_rgb8_mp4_bytes(
-                mp4_cfg,
-                &src.rgb_frames,
-                src.orig_frames,
-                src.audio_stereo.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
-                true,
-            )
-            .map_err(|e| invalid_op("mux_rgb8_mp4_bytes", e))?
-        };
+        let mp4_bytes = fs::read(&src.path)
+            .map_err(|e| invalid_op("read_upscale_passthrough_mp4", e))?;
         return Ok(LeaderPrep::ShortCircuit(MinimaxH3ExecOutput {
             mp4_bytes,
             has_audio: src.audio_stereo.is_some(),
@@ -562,9 +644,14 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
 
     req.stage("decoding");
     let out_mp4_path = local.work_dir.join("minimax-h3-upscale.mp4");
+    let color_range = match local.src.color_range.as_deref() {
+        Some("pc") => VideoColorRange::Full,
+        _ => VideoColorRange::Limited,
+    };
     let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
         .for_keeping()
+        .with_color_range(color_range)
         .with_fps_rational(local.src.fps.0, local.src.fps.1);
     let target_frames = local.src.orig_frames.max(1);
     let sink = DistributedMp4Sink::new(mp4_cfg)

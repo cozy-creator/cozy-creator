@@ -10,6 +10,7 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck};
 
 use super::invalid_op;
+use crate::continuation::Rational;
 use crate::plugin_video_req::MinimaxH3Request;
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
@@ -32,6 +33,10 @@ pub(super) struct H3PostDenoiseMeta {
     pub(super) carried_frames: u32,
     #[serde(default)]
     pub(super) carried_audio: bool,
+    /// Exact rational entry offset (`context.audio_offset ∈ [-1/3, +1/3]` ticks) carried in from
+    /// the predecessor `AVContext`, persisted across step-boundary pause/resume (`cr-710`).
+    #[serde(default)]
+    pub(super) entry_audio_offset: Rational,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) splice: Option<SpliceAt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -504,22 +509,33 @@ pub(super) fn unpack_h3_step_checkpoint(
                 ),
             });
         }
-        if let Some(ref pm) = meta.post_meta
-            && (pm.effective_num_frames == 0
+        if let Some(ref pm) = meta.post_meta {
+            let third = Rational::from_ratio_const(1, 3);
+            if !pm.entry_audio_offset.is_on_bounded_grid(3, third) {
+                return Err(invalid_op(
+                    op,
+                    format!(
+                        "checkpoint post_meta entry_audio_offset ({}) is off the frame/tick grid",
+                        pm.entry_audio_offset
+                    ),
+                ));
+            }
+            if pm.effective_num_frames == 0
                 || pm.effective_num_frames != plan.num_frames
                 || pm.deliver_start_frame >= pm.deliver_end_frame
-                || pm.deliver_end_frame > pm.effective_num_frames as usize)
-        {
-            return Err(AuthorError::InvalidShape {
-                op: op.into(),
-                detail: format!(
-                    "checkpoint post_meta frame range [{}..{}) invalid for effective_num_frames={} (plan.num_frames={})",
-                    pm.deliver_start_frame,
-                    pm.deliver_end_frame,
-                    pm.effective_num_frames,
-                    plan.num_frames
-                ),
-            });
+                || pm.deliver_end_frame > pm.effective_num_frames as usize
+            {
+                return Err(AuthorError::InvalidShape {
+                    op: op.into(),
+                    detail: format!(
+                        "checkpoint post_meta frame range [{}..{}) invalid for effective_num_frames={} (plan.num_frames={})",
+                        pm.deliver_start_frame,
+                        pm.deliver_end_frame,
+                        pm.effective_num_frames,
+                        plan.num_frames
+                    ),
+                });
+            }
         }
     }
 
@@ -685,6 +701,7 @@ mod tests {
             deliver_end_frame: 20,
             carried_frames: 4,
             carried_audio: true,
+            entry_audio_offset: Rational::from_ratio_const(-1, 3),
             splice: Some(SpliceAt {
                 start_s: 1.0,
                 end_s: Some(5.0 + 1.0 / 6.0),
@@ -1021,6 +1038,13 @@ mod tests {
             H3PostDenoiseMeta { effective_num_frames: 22, deliver_start_frame: 12, deliver_end_frame: 10, ..Default::default() },
             H3PostDenoiseMeta { effective_num_frames: 22, deliver_start_frame: 0, deliver_end_frame: 23, ..Default::default() },
             H3PostDenoiseMeta { effective_num_frames: 124, deliver_start_frame: 0, deliver_end_frame: 124, ..Default::default() },
+            H3PostDenoiseMeta {
+                effective_num_frames: 22,
+                deliver_start_frame: 0,
+                deliver_end_frame: 22,
+                entry_audio_offset: Rational::from_ratio_const(2, 3),
+                ..Default::default()
+            },
         ] {
             let raw = pack_h3_step_checkpoint(
                 &plan,

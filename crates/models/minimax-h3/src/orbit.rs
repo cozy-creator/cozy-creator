@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use strassen_media::mux::Mp4StreamWriterConfig;
+use strassen_media::mux::{Mp4StreamWriterConfig, VideoColorRange};
 use crate::plates::{
     H3_ORB360_ALIGNED_FRAMES, H3_ORB360_DEFAULT_REF, H3_ORB360_DURATION_S, H3_ORB360_TRIGGER,
     Orb360Spec,
@@ -346,6 +346,7 @@ pub fn orbit_mp4_config(
 ) -> Mp4StreamWriterConfig {
     let json_str = orbit_metadata_json().to_string();
     Mp4StreamWriterConfig::all_intra(output_path, width, height)
+        .with_color_range(VideoColorRange::Limited)
         .with_metadata_tag("comment", json_str)
 }
 
