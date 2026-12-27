@@ -150,15 +150,24 @@ impl Projects {
     }
 
     pub(crate) async fn store(&self, api: &Arc<Api>, named: &str) -> Result<ProjectStore, Error> {
+        match self.store_now(api, named).await {
+            // As `Projects::found`: it's asked for where it is now.
+            Err(error) if error.code == crate::private_io::MOVED_AWAY => self.store_now(api, named).await,
+            store => store,
+        }
+    }
+
+    async fn store_now(&self, api: &Arc<Api>, named: &str) -> Result<ProjectStore, Error> {
         let view = vault::admit_project(api, named).await?;
         let project = self.get(api, named).map_err(|error| error.0)?;
         project.require_view()?;
         let store = ProjectStore { project, controller: Arc::downgrade(&api.calcifer), _view: view, access:Access::Viewing };
-        super::unseen::refresh(&store.project)?;
+        let why = |error: Error| if store.project.in_place() { error } else { super::not_opened(StoreError::ProjectMoved) };
+        super::unseen::refresh(&store.project).map_err(why)?;
         // A lock revokes the view without the gate: one that lands while this reads says so (409), not that the journal is gone.
         let fresh=api.calcifer.attach_project(&store).map_err(|error| match error {
             StoreError::Locked(code) => Error::new(api::error::Kind::Conflict, code, "the project was locked, or its view changed, while it was read"),
-            _ => Error::new(api::error::Kind::Unavailable, "project_journal", "the project journal is unavailable"),
+            _ => why(Error::new(api::error::Kind::Unavailable, "project_journal", "the project journal is unavailable")),
         })?;
         if fresh {
             tokio::spawn(crate::hub::jobs::resume_project(api.clone(),store.project_id().into()));

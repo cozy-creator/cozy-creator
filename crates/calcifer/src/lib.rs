@@ -884,7 +884,12 @@ impl Calcifer {
             Ok(stmt.query_map([store.project_id()],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut routes=lock(&self.run_owners);
-        if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner),None=>true})) { return Err(StoreError::Protected("active_run_owner_ambiguous".into())); }
+        // One that was moved meanwhile and is open where it is now keeps its place, and one whose folder has gone is in nobody's way.
+        // Asked in this order: no folder is, unless it has another owner, as everybody waits for this lock and a drive may never answer.
+        if self.open_elsewhere(&owner) && !owner.in_place() { return Err(StoreError::ProjectMoved); }
+        if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner)&&prior.in_place(),None=>true})) {
+            return Err(StoreError::Protected("active_run_owner_ambiguous".into()));
+        }
         let fresh={
             let mut owners=lock(&self.project_owners);
             let fresh=!owners.get(owner.project_id()).is_some_and(|open|open.attached&&open.is(&owner));
@@ -925,6 +930,11 @@ impl Calcifer {
         lock(&self.project_owners).get(id).and_then(project::OpenProject::owner)
     }
 
+    /// Whether `owner`'s project is open in another folder now, and there: it was moved from `owner`'s.
+    pub(crate) fn open_elsewhere(&self, owner: &project::RunOwner) -> bool {
+        self.owner_of(owner.project_id()).is_some_and(|now| !now.same_view(owner) && now.in_place())
+    }
+
     /// The projects open now.
     fn live_owners(&self) -> Vec<project::RunOwner> {
         lock(&self.project_owners).values().filter_map(project::OpenProject::owner).collect()
@@ -934,6 +944,7 @@ impl Calcifer {
     fn owners(&self) -> Vec<project::RunOwner> {
         let (live, gone): (Vec<_>, Vec<_>) = self.live_owners().into_iter().partition(project::RunOwner::in_place);
         for owner in gone {
+            if self.open_elsewhere(&owner) { continue; }
             match self.api.get().and_then(Weak::upgrade) {
                 Some(api) => project::left(&api, owner.project_id()),
                 None => self.retire_project(owner.project_id()),
@@ -1331,6 +1342,8 @@ impl Calcifer {
     fn waits_for_folder(&self, id: &RunId) -> bool {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
         let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
+        // Open where it is now already: nothing is taken from there.
+        if self.open_elsewhere(&owner) { return true; }
         let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
         project::left(&api, owner.project_id());
         true
