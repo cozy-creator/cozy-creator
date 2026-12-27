@@ -34,7 +34,7 @@ pub use pipeline::{
     upscale_rgb_frames_streaming,
 };
 pub use wan_vsr::{
-    WanKvRing, WanKvRingStorageMode, WanStaticPromptState, build_wan_rope,
-    select_wan_kv_ring_storage_mode, wan_keyframe_forward, wan_keyframe_gpu_ring_bytes,
-    wan_keyframe_kv_slot_bytes, wan_precompute_static_prompt,
+    DEFAULT_HOST_KV_RAM_BUDGET_BYTES, WanKvRing, WanKvRingStorageMode, WanStaticPromptState,
+    build_wan_rope, select_wan_kv_ring_storage_mode, wan_keyframe_forward,
+    wan_keyframe_gpu_ring_bytes, wan_keyframe_kv_slot_bytes, wan_precompute_static_prompt,
 };

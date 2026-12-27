@@ -770,6 +770,8 @@ pub struct MinimaxH3UpscaleRequest {
     pub to: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub denoise: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 impl ModelRequest for MinimaxH3UpscaleRequest {
