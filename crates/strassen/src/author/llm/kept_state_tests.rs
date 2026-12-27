@@ -18,7 +18,7 @@ use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
-use crate::exec::HardwareBudget;
+use crate::exec::{ExecBackend, HardwareBudget};
 use crate::exec::cuda_backend::attention::ASKED;
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
 use crate::exec::graph::NodeId;
@@ -1069,6 +1069,12 @@ fn a_question_pushes_nothing_out_that_its_answer_reads() {
             assert!(with_picture <= copied, "{blocks:?} blocks copied with a picture and without");
         }
         let (said, _, copied) = answer(&mut session, limit, &long);
+        if engine.is_cuda() {
+            let page_locked = || varena::global_pinned_host_budget().used_bytes();
+            let before = page_locked();
+            session.backend_mut().drain_for_another_try();
+            assert!(before > 0 && page_locked() == before, "{before} bytes to copy through, then {}", page_locked());
+        }
         let first = answer(&mut session_with(engine, &store), limit, &long);
         assert_eq!(said, first.0);
         assert!(copied <= first.2, "{} blocks copied, {} at first", copied / LAYER_BYTES, first.2 / LAYER_BYTES);

@@ -10320,6 +10320,18 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
+    fn drain_for_another_try(&mut self) {
+        #[cfg(feature = "cuda")]
+        let ring = self.cuda_state.as_mut().and_then(|state| state.dma_ring.take());
+        #[cfg(feature = "cuda")]
+        let ring = ring.and_then(|mut ring| ring.drain().is_ok().then_some(ring));
+        self.drain_ephemeral_keep_pinned();
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.dma_ring = ring;
+        }
+    }
+
     fn room(&self) -> Option<u64> {
         self.room_for_model()
     }
