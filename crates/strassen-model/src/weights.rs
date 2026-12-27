@@ -960,6 +960,42 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
     }
 }
 
+/// Inspect `{prefix}.{i}.attn.{norm}.weight` via [`strassen::author::CheckpointWeightStore::read_f32`]
+/// and [`strassen::adapter::has_outlier_key_gain`] across `0..num_layers`, returning sorted layer
+/// indices whose Q/K RMSNorm gain carries an outlier channel.
+///
+/// When `always_include_zero` is `true` and `num_layers > 0`, layer `0` is always included
+/// without reading its norm weights.
+pub fn detect_outlier_qk_norm_layers(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    prefix: &str,
+    num_layers: usize,
+    norm_names: &[&str],
+    always_include_zero: bool,
+) -> Vec<usize> {
+    let mut layers = Vec::new();
+    let start = if always_include_zero && num_layers > 0 {
+        layers.push(0);
+        1
+    } else {
+        0
+    };
+    for i in start..num_layers {
+        let is_outlier = norm_names.iter().any(|norm| {
+            let key = format!("{prefix}.{i}.attn.{norm}.weight");
+            store
+                .read_f32(slot, &key)
+                .ok()
+                .is_some_and(|vals| strassen::adapter::has_outlier_key_gain(&vals))
+        });
+        if is_outlier {
+            layers.push(i);
+        }
+    }
+    layers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1231,6 +1267,32 @@ mod tests {
             repo_files: Default::default(),
         };
         prefetch_checkpoint_needs(&ck, &needs).unwrap();
+    }
+
+    #[test]
+    fn detect_outlier_qk_norm_layers_flags_q_and_k_crests_and_optional_layer_zero() {
+        let store = CheckpointWeightStore::new();
+        for layer in 0..4 {
+            let mut nq = vec![1.0_f32; 32];
+            let mut nk = vec![1.0_f32; 32];
+            if layer == 1 {
+                nq[3] = 5.0;
+            }
+            if layer == 3 {
+                nk[7] = 5.0;
+            }
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_q.weight"), [32], &nq).unwrap();
+            store.insert_bf16("model", format!("blocks.{layer}.attn.norm_k.weight"), [32], &nk).unwrap();
+        }
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_q", "norm_k"], true),
+            vec![0, 1, 3]
+        );
+        assert_eq!(
+            detect_outlier_qk_norm_layers(&store, "model", "blocks", 4, &["norm_k"], false),
+            vec![3]
+        );
+        assert!(detect_outlier_qk_norm_layers(&store, "model", "blocks", 0, &["norm_k"], true).is_empty());
     }
 
     #[test]

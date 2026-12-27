@@ -2537,7 +2537,6 @@ dependencies = [
  "serde",
  "serde_json",
  "strassen",
- "strassen-components",
  "strassen-media",
  "strassen-model",
  "tempfile",

@@ -82,6 +82,8 @@ mod soon_tests;
 mod chat_work_tests;
 #[cfg(test)]
 mod copied_tests;
+#[cfg(test)]
+mod newer_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -91,6 +93,7 @@ mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
+mod unknown;
 mod unseen;
 mod draft_takes;
 mod edits;
@@ -486,6 +489,11 @@ impl Projects {
                 crate::events::project_settled(&folder.dir);
             }
         }
+    }
+
+    /// The models that what waits in the open projects reads (`Walker::reads`).
+    pub(crate) fn waited_for(&self) -> Vec<String> {
+        self.now_open().iter().flat_map(|project| project.walker.lock().expect("walker lock").waited_for()).collect()
     }
 
     /// Each project open now, held for as long as the caller holds it.
@@ -2021,6 +2029,8 @@ struct Walker {
     foreseeing: HashSet<String>,
     /// Each job's planned start (none: unknown) and the machines that can run it, by its key, as the last plan said.
     starts: HashMap<String, (Option<i64>, Vec<String>)>,
+    /// The models that each planned job reads, its prompt's rewriter's too, by its key: until it's over none of them goes for another (cl-1762).
+    reads: HashMap<String, Vec<String>>,
     /// What each machine is told to have ready for each job, by machine and job key: its Hub, item and function; none: nothing.
     items: HashMap<(String, String), Option<(String, v1::Predicted, String)>>,
     /// Items being made.
@@ -2058,6 +2068,12 @@ impl HeldBack {
 }
 
 impl Walker {
+    /// The models that what isn't over yet reads (`reads`).
+    fn waited_for(&self) -> Vec<String> {
+        let open = |key: &String| self.graph.id(key).is_some_and(|id| !matches!(self.graph.jobs[id].state, walker::State::Ended(_)));
+        self.reads.iter().filter(|(key, _)| open(key)).flat_map(|(_, reads)| reads.clone()).collect()
+    }
+
     /// What holds back take `key`: it, or what it waits for, if none of its machines can run that, and why (cl-1676).
     fn held_back(&self, key: &str) -> Vec<(&walker::Job, String)> {
         let (jobs, open) = (&self.graph.jobs, |id: &usize| !matches!(self.graph.jobs[*id].state, walker::State::Ended(_)));
@@ -3284,13 +3300,13 @@ fn orphans(doc: &Doc, folder: &Folder, lock: &Lock) -> Vec<Orphan> {
     let mut counted = BTreeSet::new();
     let now = now_ms();
     (lock.assets.iter())
-        .filter(|(key, held)| doc.find(key).is_none() && held.files().next().is_some() && !held.lapsed(now))
+        .filter(|(key, held)| doc.find(key).is_none() && held.holds() && !held.lapsed(now))
         .map(|(key, held)| {
             let freed: Vec<&String> = held.files().filter(|sha256| !kept.contains(*sha256) && counted.insert((*sha256).clone())).collect();
             Orphan {
                 name: if held.name.is_empty() { key.clone() } else { held.name.clone() },
                 kind: held.kind.clone(),
-                versions: held.on_record().count() as u32,
+                versions: (held.on_record().count() + held.unread.len()) as u32,
                 bytes: freed.iter().map(|sha256| folder.size(lock, sha256)).sum(),
                 renamed_to: match empty(&held.kind).as_slice() {
                     [only] => Some((*only).to_owned()),
@@ -3311,6 +3327,8 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     for (key, numbers) in doc.versions_named() {
         let read = lock.rows_of(&key).flat_map(|(_, held)| held.on_record()).filter(|version| numbers.contains(&version.number));
         kept.extend(read.flat_map(folder::Version::kept).cloned());
+        let unread = lock.rows_of(&key).flat_map(|(_, held)| &held.unread).filter(|version| numbers.contains(&version.number));
+        kept.extend(unread.flat_map(|version| &version.hashes).cloned());
     }
     kept
 }
@@ -3645,7 +3663,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
         };
         let mut back = lock.clone();
         back.untombstone(&asked.from);
-        let old = back.asset(&asked.from).filter(|held| held.on_record().next().is_some());
+        let old = back.asset(&asked.from).filter(|held| held.has_versions());
         if old.is_none() && !free && doc.find(&asked.from).is_some() {
             return Err(refuse(Kind::Conflict, "rename_taken", format!("There's already a box called {} in this project.", asked.to)));
         }
@@ -3654,7 +3672,7 @@ fn renamed_under(project: &Arc<Project>, id: &str, asked: Rename, follows: bool)
             return Err(Error::new(Kind::NotFound, "asset_unknown", said).next("cozy status"));
         }
         let to = doc.assets[i].name.clone();
-        if old.is_some() && !same && lock.asset(&to).is_some_and(|held| held.on_record().next().is_some()) {
+        if old.is_some() && !same && lock.asset(&to).is_some_and(|held| held.has_versions()) {
             return Err(refuse(Kind::Conflict, "rename_taken", format!("{to} already has versions of its own.")));
         }
         let (from, versions) = (asked.from.clone(), old.map_or(0, |old| old.versions.len() as u32));
@@ -6543,6 +6561,9 @@ impl Walk {
         let mut walker = self.project.walker.lock().expect("walker lock");
         for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
+            let rewriters = crate::enhance::rewriters(&unsent.rewriter, &unsent.with);
+            let reads = job.models.iter().map(|model| model.model.clone()).chain(rewriters.iter().cloned()).collect();
+            walker.reads.insert(unsent.key.clone(), reads);
             // It may go elsewhere now: what held it back is no longer so (cl-1676).
             if walker.unable.get(&unsent.key).is_some_and(|held| held.on != job.on) {
                 walker.unable.remove(&unsent.key);
@@ -6569,7 +6590,7 @@ impl Walk {
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
                 let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
-                    .map(|offer| placement::keeping(offer, &if job.goes > 1 { vec![] } else { crate::enhance::rewriters(&unsent.rewriter, &unsent.with) }));
+                    .map(|offer| placement::keeping(offer, if job.goes > 1 { &[] } else { &rewriters }));
                 if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
@@ -6655,6 +6676,9 @@ impl Walk {
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
+        // A machine holds what a run reads only once it has prepared it: until its job is over, none of it goes (`waited_for`).
+        let Walker { reads, graph, .. } = &mut *walker;
+        reads.retain(|key, _| graph.id(key).is_some_and(|id| !matches!(graph.jobs[id].state, walker::State::Ended(_))));
         walker.items.retain(|(_, key), _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseeing.retain(|key| unsent.iter().any(|unsent| unsent.key == *key));
         walker.unquoted.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
@@ -7368,7 +7392,7 @@ impl Walk {
             self.folder().update_lock(|lock| {
                 for (from, to) in std::mem::take(&mut lock.walk.renames) {
                     // Still under its old name: a rename an older Calcifer left for this moment.
-                    if lock.assets.contains_key(&name_key(&from)) && lock.asset(&to).is_none_or(|held| held.on_record().next().is_none()) {
+                    if lock.assets.contains_key(&name_key(&from)) && lock.asset(&to).is_none_or(|held| !held.has_versions()) {
                         renamed(lock, &from, &to);
                         if lock.asset(&to).is_some_and(|held| held.versions.iter().any(|version| !version.clips.is_empty())) {
                             film_renamed(self.folder(), &from, &to);
@@ -8341,7 +8365,12 @@ impl Walk {
         let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
-        if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+        let mut called = package.callable(&renderer.function).zip(whole);
+        if let Some((callable, whole)) = called.as_mut().filter(|(callable, whole)| crate::runs::goes::picks_up(callable, whole)) {
+            crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
+            submit.spec.payload = Some(crate::runs::bind::json_object(whole));
+        }
+        if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);

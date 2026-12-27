@@ -488,6 +488,37 @@ pub(crate) struct Asset {
     /// Media held for Undo by a composite box, independent of the source boxes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub held_media: BTreeSet<String>,
+    /// Its versions that this Cozy can't read, as a newer one wrote them (cl-1692): on no list, and with their box as the others are.
+    #[serde(skip)]
+    pub unread: Vec<Unread>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unread {
+    pub id: String,
+    pub number: u32,
+    pub discarded: bool,
+    /// As it's stored.
+    pub record: String,
+    /// Every hash in it. Some may name no file of the project's, but one that does is in use.
+    pub hashes: Vec<String>,
+}
+
+/// Its row and its record in the document are written differently.
+impl PartialEq for Unread {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.id, self.number, self.discarded, &self.hashes) == (&other.id, other.number, other.discarded, &other.hashes)
+    }
+}
+
+impl Unread {
+    pub(super) fn of(id: String, number: u32, discarded: bool, record: String) -> Self {
+        const HASH: &str = "sha256:";
+        let mut hashes: Vec<String> = record.match_indices(HASH).filter_map(|(at, _)| record.get(at..at + HASH.len() + 64)).filter(|hash| valid_sha256(hash)).map(str::to_owned).collect();
+        hashes.sort();
+        hashes.dedup();
+        Self { id, number, discarded, record, hashes }
+    }
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -531,7 +562,7 @@ impl Asset {
 
     /// The highest number it gave, whether that take landed or not, or holds from another computer.
     pub(crate) fn last_number(&self) -> u32 {
-        self.on_record().map(|version| version.number).fold(self.numbered, u32::max)
+        self.on_record().map(|version| version.number).chain(self.unread.iter().map(|unread| unread.number)).fold(self.numbered, u32::max)
     }
 
     /// The answer a function gives the same `inputs` and `seed` every time, made already. `own` is the seed `inputs` themselves name, which a
@@ -539,6 +570,16 @@ impl Asset {
     pub(crate) fn made_of(&self, inputs: &str, seed: Option<u64>, own: Option<u64>) -> Option<&Version> {
         let same = |version: &&Version| version.inputs == inputs && version.seed.or(own) == seed;
         self.succeeded_versions().rev().filter(same).find(|version| !version.goes_on() && !version.stopped())
+    }
+
+    /// Whether it has versions, of those this Cozy can't read too.
+    pub(crate) fn has_versions(&self) -> bool {
+        self.on_record().next().is_some() || !self.unread.is_empty()
+    }
+
+    /// Whether there's anything of it to bring back, or to purge.
+    pub(crate) fn holds(&self) -> bool {
+        self.files().next().is_some() || !self.unread.is_empty()
     }
 
     /// Its versions and those discarded.
@@ -599,7 +640,9 @@ impl Asset {
     /// What's discarded gone for good but `read`, which a text names: what comes after it keeps its words.
     pub(crate) fn clear_discarded(&mut self, read: Option<&BTreeSet<u32>>) {
         let texts = self.texts();
-        self.discarded.retain(|version| read.is_some_and(|read| read.contains(&version.number)));
+        let named = |number: &u32| read.is_some_and(|read| read.contains(number));
+        self.discarded.retain(|version| named(&version.number));
+        self.unread.retain(|version| !version.discarded || named(&version.number));
         self.keep_texts(texts);
     }
 
@@ -608,6 +651,7 @@ impl Asset {
         let texts = self.texts();
         self.versions.retain(|version| read.contains(&version.number));
         self.discarded.retain(|version| read.contains(&version.number));
+        self.unread.retain(|version| read.contains(&version.number));
         self.keep_texts(texts);
     }
 
@@ -735,6 +779,9 @@ pub(crate) struct WalkFile {
     /// What of it couldn't be read, as it was saved (`db::WALK_UNREAD`): its runs go on, and what they land is kept.
     #[serde(skip)]
     pub unread: Vec<Value>,
+    /// The walk saved is another's, and nothing of it stays, what this Cozy doesn't know neither.
+    #[serde(skip)]
+    pub anew: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -795,12 +842,16 @@ impl WalkFile {
     pub(super) fn read(text: String) -> Self {
         serde_json::from_str(&text).unwrap_or_else(|error| {
             warn!("a project's saved walk couldn't all be read, so what couldn't is kept aside: {}", super::unparsed(&error));
-            Self::pieces(&text).unwrap_or_else(|| Self { unread: vec![text.into()], ..Self::default() })
+            Self::pieces(&text).map_or_else(|| Self { unread: vec![text.into()], ..Self::default() }, |(_, walk)| walk)
         })
     }
 
-    fn pieces(text: &str) -> Option<Self> {
+    /// The walk `text` holds, and `text` without the pieces of it that can't be read, which are in `unread`.
+    pub(super) fn pieces(text: &str) -> Option<(Value, Self)> {
         let mut saved: Value = serde_json::from_str(text).ok()?;
+        if let Ok(whole) = serde_json::from_str(text) {
+            return Some((saved, whole));
+        }
         let mut unread = vec![];
         apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
         // One on its way is followed into its box by what of it can be read.
@@ -811,8 +862,9 @@ impl WalkFile {
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<BTreeMap<String, super::chat_fit::Sum>, super::chat_fit::Sum>(&mut saved, "/walk/sums", &mut unread);
         apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
-        let mut walk: Self = serde_json::from_value(saved).ok()?;
+        let mut walk = Self::deserialize(&saved).ok()?;
         walk.pending.extend(going);
         // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
         for was in unread.iter().filter(|piece| piece["at"] == "/walk/asks").map(|piece| &piece["was"]) {
@@ -821,12 +873,13 @@ impl WalkFile {
             }
         }
         walk.unread = unread;
-        Some(walk)
+        Some((saved, walk))
     }
 
     /// Of `here` while there's any of it.
     fn bind(&mut self, here: Option<Bound>) {
         self.bound = here.filter(|_| !self.is_empty() || !self.unread.is_empty());
+        self.anew = false;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1058,7 +1111,10 @@ impl Lock {
     /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
     /// one meanwhile.
     pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
-        let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
+        let taken = self.asset(name).is_some_and(|held| {
+            let mut others = held.on_record().map(|other| (other.number, &other.id)).chain(held.unread.iter().map(|other| (other.number, &other.id)));
+            others.any(|(number, id)| number == version.number && *id != version.id)
+        });
         if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
     }
 
@@ -1120,7 +1176,7 @@ impl Lock {
     pub(crate) fn has_stale_claim(&self, name: &str) -> bool {
         let key = name_key(name);
         self.walk.renames.iter().any(|(was, _)| name_key(was) == key)
-            || self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none())
+            || self.assets.get(&key).is_some_and(|held| !held.has_versions())
     }
 
     /// A new box takes `name`: drop any stale rename alias from `name` and any non-versioned remnant
@@ -1128,7 +1184,7 @@ impl Lock {
     pub(crate) fn claim(&mut self, name: &str) {
         let key = name_key(name);
         self.walk.renames.retain(|(was, _)| name_key(was) != key);
-        if self.assets.get(&key).is_some_and(|held| held.on_record().next().is_none()) {
+        if self.assets.get(&key).is_some_and(|held| !held.has_versions()) {
             self.assets.remove(&key);
         }
     }
@@ -1188,7 +1244,7 @@ impl Lock {
 
     /// Each file's `row` as this lock is written: what project.db keeps once it commits (`db::commit`).
     pub(crate) fn mark_rows(&mut self) {
-        let recorded = self.recorded();
+        let recorded = self.listed();
         for (sha256, file) in &mut self.files {
             file.row = Self::keeps_row(sha256, file, &recorded);
         }
@@ -1210,7 +1266,7 @@ impl Lock {
     /// The row under `key` set aside, deleted now: what it holds stays, for Undo, until its window ends (`purge`), and that name starts with none.
     /// Whether it held a file, set aside so: its project's purge is due once the window ends.
     pub(crate) fn bury(&mut self, key: &str) -> bool {
-        let Some(mut held) = self.assets.remove(key).filter(|held| held.files().next().is_some()) else { return false };
+        let Some(mut held) = self.assets.remove(key).filter(Asset::holds) else { return false };
         if held.name.is_empty() {
             held.name = key.to_owned();
         }
@@ -1222,9 +1278,16 @@ impl Lock {
 
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
+        let unread = self.assets.values().flat_map(|row| &row.unread).flat_map(|unread| &unread.hashes);
+        self.listed().into_iter().chain(unread.cloned()).collect()
+    }
+
+    /// Those of them that are files of the project's for sure: what a version that can't be read here names may be none.
+    fn listed(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
-        self.named(|_| true).into_iter().chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
+        let versions = self.assets.values().flat_map(|held| &held.versions).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
+        versions.chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
     /// The latest row `tombstone` set aside of `name` that Undo can still bring back, back under its name, if nothing holds that. Whether one came back.
@@ -1240,12 +1303,12 @@ impl Lock {
             return false;
         }
         let now = super::now_ms();
-        let at = self.buried(name, id, |held| !held.lapsed(now) && held.files().next().is_some()).cloned();
+        let at = self.buried(name, id, |held| !held.lapsed(now) && held.holds()).cloned();
         let Some(mut held) = at.and_then(|at| self.assets.remove(&at)) else { return false };
         (held.deleted_ms, held.held) = (None, None);
         held.held_media.clear();
         held.name = name.to_owned();
-        if held.on_record().next().is_some() {
+        if held.has_versions() {
             self.assets.insert(key, held);
         }
         true
@@ -1295,7 +1358,7 @@ impl Lock {
 
     /// Whether `name` is a box deleted from the project that Undo can still bring back.
     pub(crate) fn was_deleted(&self, name: &str, now: i64) -> bool {
-        self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.files().next().is_some())
+        self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.holds())
     }
 
     /// `sha256` is on `machine`, and not here: for good, or `coming`. `name` is the file it lands as: what reads it goes by that name, and has
@@ -1316,9 +1379,10 @@ impl Lock {
 
     /// Every sha256 a version or pending run of a kept asset names; `keep` says which assets are kept, by key.
     pub(crate) fn named(&self, keep: impl Fn(&str) -> bool) -> BTreeSet<&str> {
-        let versions = (self.assets.iter().filter(|(key, _)| keep(key))).flat_map(|(_, asset)| &asset.versions);
+        let kept = || self.assets.iter().filter(|(key, _)| keep(key)).map(|(_, asset)| asset);
         let pending = self.pending.values().map(|pending| &pending.version);
-        versions.chain(pending).flat_map(Version::kept).map(String::as_str).collect()
+        let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.hashes);
+        kept().flat_map(|asset| &asset.versions).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
     }
 }
 
@@ -3034,6 +3098,7 @@ impl Folder {
                 let messages = super::chat_line::elsewhere(std::mem::take(&mut walk.walk.messages));
                 *walk = WalkFile { walk: Owed { messages, ..Owed::default() }, ..WalkFile::default() };
                 walk.bind(Some(here));
+                walk.anew = true;
                 Ok(())
             })?;
             self.drop_snapshots();
@@ -3095,7 +3160,7 @@ impl Folder {
     /// run while `files/` holds what nothing names. `reclaim --yes` deletes none of them.
     pub(crate) fn history_lost(&self, lock: &Lock, named: &BTreeSet<String>) -> Option<String> {
         let unnamed = lock.files.values().filter(|file| !named.contains(&file.sha256) && self.file_exists(&file.path)).count();
-        if unnamed == 0 || !lock.runs.is_empty() || lock.assets.values().any(|held| held.on_record().next().is_some()) {
+        if unnamed == 0 || !lock.runs.is_empty() || lock.assets.values().any(Asset::has_versions) {
             return None;
         }
         Some(format!("The project lists no versions, so the {unnamed} unlisted files in {FILES}/ may be all that's left of its takes."))
@@ -3110,7 +3175,7 @@ impl Folder {
             file.path = format!("{FILES}/{}{}", hex_of(sha256), file.ext);
             file.here = false;
         }
-        for sha256 in lock.recorded() {
+        for sha256 in lock.listed() {
             if !valid_sha256(&sha256) {
                 continue;
             }
@@ -4288,20 +4353,19 @@ mod audit_tests {
     }
 
     #[test]
-    fn db_read_rejects_traversal_sha256_and_ext_in_lock_files() {
+    fn db_read_takes_no_traversal_sha256_or_ext_from_lock_files() {
         let dir = tempfile::tempdir().unwrap();
         let _folder = init_project(dir.path());
         let db_path = dir.path().join(db::DB);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-        // Inject a crafted traversal sha256 into lock_files.
+        // A crafted traversal sha256 in lock_files names no file here.
         conn.execute(
             "INSERT INTO lock_files (sha256, record) VALUES (?1, ?2)",
             rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert!(db::read(&conn, &db_path).unwrap().1.lock.files.is_empty());
 
         // Replace with a valid sha256 but crafted traversal ext.
         conn.execute("DELETE FROM lock_files", []).unwrap();
@@ -4311,8 +4375,7 @@ mod audit_tests {
             rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert_eq!(db::read(&conn, &db_path).unwrap().1.lock.files[&valid_sha].ext, "");
     }
 
     #[cfg(unix)]

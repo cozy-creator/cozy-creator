@@ -20,7 +20,8 @@ use std::convert::Infallible;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use strassen::prelude::{
-    AuthorError, AuthorResult, DType, HostTensor, Layout, Request, Tensor, TensorDesc,
+    AuthorError, AuthorResult, CompressedRefCoords, DType, HostTensor, Layout, Request, Tensor,
+    TensorDesc, validate_compressed_ref_coords,
 };
 use strassen_media::edit_preserve::SourceImage;
 
@@ -125,6 +126,56 @@ pub fn validate_ref_grids_tokens(
             .ok_or_else(|| invalid_shape(op, "checkpoint total reference tokens overflow usize"))?;
     }
     Ok(total)
+}
+
+/// Validate checkpoint reference grids, optional compressed reference coordinates, and optional
+/// primary-reference shifted-RoPE offset bounds (`cr-665`) in one fail-closed pass.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_compressed_ref_grids_and_offset(
+    ref_grids: &[(u32, u32)],
+    expected_count: usize,
+    max_count: usize,
+    cell_divisor: u32,
+    token_multiple: usize,
+    compressed_coords: Option<&[CompressedRefCoords]>,
+    primary_ref_rope_offset: Option<(u32, u32)>,
+    target_patch_grid: (u32, u32),
+    op: &str,
+) -> AuthorResult<usize> {
+    let raw_tokens = validate_ref_grids_tokens(
+        ref_grids,
+        expected_count,
+        max_count,
+        cell_divisor,
+        token_multiple,
+        op,
+    )?;
+    let total_tokens = match compressed_coords {
+        Some(compressed) => validate_compressed_ref_coords(ref_grids, compressed, cell_divisor)
+            .map_err(|e| invalid_shape(op, e))?,
+        None => raw_tokens,
+    };
+    if let Some((ro, co)) = primary_ref_rope_offset {
+        let Some(&(rh, rw)) = ref_grids.first() else {
+            return Err(invalid_shape(
+                op,
+                "checkpoint primary_ref_rope_offset present with empty ref_grids",
+            ));
+        };
+        let (pr, pc) = (rh / cell_divisor, rw / cell_divisor);
+        let (target_rows, target_cols) = target_patch_grid;
+        if ro.checked_add(pr).is_none_or(|end| end > target_rows)
+            || co.checked_add(pc).is_none_or(|end| end > target_cols)
+        {
+            return Err(invalid_shape(
+                op,
+                format!(
+                    "checkpoint primary_ref_rope_offset ({ro}, {co}) + patch grid ({pr}x{pc}) exceeds target ({target_rows}x{target_cols})"
+                ),
+            ));
+        }
+    }
+    Ok(total_tokens)
 }
 
 /// Validate a [`HostTensor`] matches `expected_shape` and `dtype` constraint.
@@ -757,6 +808,16 @@ mod tests {
         assert!(validate_ref_grids_tokens(&[(3, 3)], 1, 16, 1, 4, "test").is_err());
         assert!(validate_ref_grids_tokens(&[(0, 4)], 1, 16, 1, 1, "test").is_err());
         assert_eq!(validate_ref_grids_tokens(&[(4, 6), (2, 2)], 2, 16, 2, 1, "test").unwrap(), 7);
+
+        // `validate_compressed_ref_grids_and_offset`: compressed counts + offset bounds/overflow.
+        let comp = vec![Some(vec![(0.0_f32, 0.0_f32), (0.5, 1.5)]), None];
+        assert_eq!(
+            validate_compressed_ref_grids_and_offset(&[(4, 6), (2, 2)], 2, 16, 2, 1, Some(&comp), Some((1, 2)), (4, 5), "test").unwrap(),
+            3
+        );
+        assert!(validate_compressed_ref_grids_and_offset(&[], 0, 16, 1, 1, None, Some((0, 0)), (4, 4), "test").is_err());
+        assert!(validate_compressed_ref_grids_and_offset(&[(4, 6)], 1, 16, 2, 1, None, Some((2, 2)), (4, 4), "test").is_err());
+        assert!(validate_compressed_ref_grids_and_offset(&[(4, 6)], 1, 16, 2, 1, None, Some((u32::MAX, 0)), (4, 4), "test").is_err());
     }
 
     #[test]

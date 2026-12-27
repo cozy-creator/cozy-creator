@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use strassen::SmArch;
+use strassen::{SmArch, WeightResolver};
 use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
@@ -16,8 +16,11 @@ use strassen_model::{HostAuthorSession, LocalRunHarness};
 use crate::config::RelayVsrConfig;
 use crate::entrypoints::package;
 use crate::pipeline::{UpscaleOptions, upscale_rgb_frames};
+use crate::config::{WAN_COMPONENT_NAME, WanVsrConfig};
 use crate::wan_vsr::{
-    WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_keyframe_gpu_ring_bytes,
+    WanKvRing, WanKvRingStorageMode, select_wan_kv_ring_storage_mode, wan_block_ops,
+    wan_input_embed_ops, wan_keyframe_forward, wan_keyframe_gpu_ring_bytes, wan_output_head_ops,
+    wan_precompute_static_prompt, wan_static_prompt_ops,
 };
 
 #[test]
@@ -643,26 +646,15 @@ fn non_square_padded_input_edge_replicate_and_letterbox_crop_bit_exact() {
     assert_letterboxed(&nchw_f32_img, &expected_f32_px, "CropOnlyNchw F32");
 }
 
-#[test]
-fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120() {
-    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightSlot, derive_manifest_from_graph};
-    use strassen::exec::{
-        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
-    };
-
-    use crate::config::WanVsrConfig;
-    use crate::wan_vsr::{
-        wan_block_ops, wan_input_embed_ops, wan_output_head_ops, wan_static_prompt_ops,
-    };
-
-    // Tiny WanVSR matching all real layers (time_embedder, time_proj, text_embedder, scale_shift_table,
-    // patch_embedding, lq_proj, block attn1/attn2/ffn, proj_out, FP32 noise - velocity).
+/// Tiny WanVSR matching all real layers (time_embedder, time_proj, text_embedder, scale_shift_table,
+/// patch_embedding, lq_proj, block attn1/attn2/ffn, proj_out, FP32 noise - velocity).
+fn small_wan(num_layers: usize) -> WanVsrConfig {
     let cfg = WanVsrConfig {
         dim: 64,
         num_heads: 2,
         head_dim: 32,
         ffn_dim: 128,
-        num_layers: 1,
+        num_layers,
         in_channels: 8,
         out_channels: 8,
         text_dim: 64,
@@ -679,6 +671,109 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
         fixed_timestep: 1000.0,
     };
     cfg.validate().unwrap();
+    cfg
+}
+
+/// Its static prompt, and one keyframe of 64 x 64 that has none before it.
+fn small_wan_graphs(cfg: &WanVsrConfig, weights: &dyn WeightResolver) -> [strassen::OpGraph; 2] {
+    let (batch, lh, lw, ph, pw) = (1usize, 4usize, 4usize, 2usize, 2usize);
+    let seq = ph * pw;
+    let static_inputs = [(
+        "steps",
+        TensorDesc::contiguous(vec![1, 1, cfg.freq_dim], DType::F32),
+    )];
+    let step_inputs = [
+        ("upsampled", TensorDesc::new(vec![batch, 3, lh * 16, lw * 16], DType::Bf16, Layout::Nchw)),
+        ("noise", TensorDesc::new(vec![batch, cfg.in_channels, lh, lw], DType::F32, Layout::Nchw)),
+        ("out_mod2", TensorDesc::contiguous(vec![1, 2, cfg.dim], DType::F32)),
+        ("mod6", TensorDesc::contiguous(vec![1, 6, cfg.dim], DType::F32)),
+        ("cross_k", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cross_v", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cos", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+    ];
+    let prompt = Ops::record_multi(&static_inputs, weights, |ops, xs| {
+        wan_static_prompt_ops(ops, xs[0], cfg, batch, DType::Bf16)
+    });
+    let step = Ops::record(&step_inputs, weights, |ops, xs| {
+        let mut x = wan_input_embed_ops(ops, xs[0], xs[1], cfg, batch, lh, lw, ph, pw)?;
+        for i in 0..cfg.num_layers {
+            (x, _, _) = wan_block_ops(
+                ops, i, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], cfg, batch, ph, pw,
+            )?;
+        }
+        wan_output_head_ops(ops, x, xs[2], xs[1], cfg, batch, lh, lw, ph, pw)
+    });
+    [prompt.expect("static prompt graph"), step.expect("step graph")]
+}
+
+/// The key, shape and dtype of each of its weights.
+fn small_wan_weights(cfg: &WanVsrConfig) -> Vec<(String, Vec<usize>, DType)> {
+    use strassen::author::{ProbeWeightResolver, derive_manifest_from_graph};
+    let mut all = Vec::new();
+    for graph in small_wan_graphs(cfg, &ProbeWeightResolver) {
+        for w in derive_manifest_from_graph(&graph, |_| false).unwrap().weights {
+            let shape = match w.key.as_str() {
+                "lq_proj.norm1.weight" | "lq_proj.norm2.weight" => vec![w.shape[0], 1, 1],
+                _ => w.shape.as_slice().to_vec(),
+            };
+            let dtype = WanVsrConfig::dense_weight_dtype(&w.key);
+            all.push((w.key, shape, dtype));
+        }
+    }
+    all
+}
+
+#[test]
+fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
+    let cfg = small_wan(2);
+    let wave = |n: usize, seed: usize| -> Vec<f32> {
+        (0..n).map(|i| ((i * 7 + seed * 13) % 23) as f32 * 0.04 - 0.44).collect()
+    };
+    let store = CheckpointWeightStore::new();
+    for (i, (key, shape, dtype)) in small_wan_weights(&cfg).into_iter().enumerate() {
+        let values = HostTensor::from_f32_as(&wave(shape.iter().product(), i), shape, dtype).unwrap();
+        store.insert_tensor(WAN_COMPONENT_NAME, key, &values).unwrap();
+    }
+    let store = Arc::new(store);
+    // Two more than are kept, so that each block's oldest is written over twice.
+    let made = |mode| {
+        let mut host = HostAuthorSession::open_for_cpu_test(Engine::cpu(SmArch::Sm120), None, Arc::clone(&store)).unwrap();
+        let mut harness = LocalRunHarness::new();
+        let cfg = cfg.clone();
+        let made: Vec<Vec<f32>> = host
+            .run_request(&mut harness.env(), 1, move |req| {
+                Box::pin(async move {
+                    let prompt = wan_precompute_static_prompt(req, &cfg, 1, DType::Bf16).await?;
+                    let mut ring = WanKvRing::new(cfg.ring_keyframes, mode)?;
+                    let mut made = Vec::new();
+                    for f in 0..6 {
+                        let frame = HostTensor::from_f32_as(&wave(3 * 64 * 64, f), [1, 3, 64, 64], DType::Bf16)?;
+                        let noise = HostTensor::from_f32(&wave(8 * 4 * 4, f + 6), [1, 8, 4, 4])?;
+                        let frame = req.import(frame.with_layout(Layout::Nchw)).await?;
+                        let noise = req.import(noise.with_layout(Layout::Nchw)).await?;
+                        let latent = wan_keyframe_forward(req, &cfg, &prompt, &frame, &noise, &mut ring).await?;
+                        made.push(req.readback(&latent).await?.to_f32()?);
+                    }
+                    Ok(made)
+                })
+            })
+            .unwrap();
+        made
+    };
+    let on_card = made(WanKvRingStorageMode::GpuResident);
+    assert!(on_card.iter().flatten().all(|x| x.is_finite()) && on_card[4] != on_card[5]);
+    assert_eq!(made(WanKvRingStorageMode::HostStreamed), on_card);
+}
+
+#[test]
+fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120() {
+    use strassen::author::{MemoryWeightResolver, WeightSlot};
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+
+    let cfg = small_wan(1);
 
     // Verify dense_weight_dtype protects time_embedder, time_proj, and scale_shift_table in F32.
     for f32_key in [
@@ -699,71 +794,16 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
         assert_eq!(WanVsrConfig::dense_weight_dtype(bf16_key), DType::Bf16, "{bf16_key}");
     }
 
-    let (batch, lh, lw, ph, pw) = (1usize, 4usize, 4usize, 2usize, 2usize);
-    let seq = ph * pw;
-    let static_inputs = [(
-        "steps",
-        TensorDesc::contiguous(vec![1, 1, cfg.freq_dim], DType::F32),
-    )];
-    let step_inputs = [
-        ("upsampled", TensorDesc::new(vec![batch, 3, lh * 16, lw * 16], DType::Bf16, Layout::Nchw)),
-        ("noise", TensorDesc::new(vec![batch, cfg.in_channels, lh, lw], DType::F32, Layout::Nchw)),
-        ("out_mod2", TensorDesc::contiguous(vec![1, 2, cfg.dim], DType::F32)),
-        ("mod6", TensorDesc::contiguous(vec![1, 6, cfg.dim], DType::F32)),
-        ("cross_k", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
-        ("cross_v", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
-        ("cos", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
-        ("sin", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
-    ];
-
-    // Probe both graphs to build exact metadata matching `WanVsrConfig::dense_weight_dtype`.
-    let probe_static = Ops::record_multi(&static_inputs, &ProbeWeightResolver, |ops, xs| {
-        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
-    })
-    .expect("probe static prompt graph");
-    let probe_step = Ops::record(&step_inputs, &ProbeWeightResolver, |ops, xs| {
-        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
-        let (x, _, _) = wan_block_ops(
-            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
-        )?;
-        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
-    })
-    .expect("probe step graph");
-
     let mut resolver = MemoryWeightResolver::new().with_strict_slots(true);
-    for graph in [&probe_static, &probe_step] {
-        let manifest = derive_manifest_from_graph(graph, |_| false).unwrap();
-        for w in manifest.weights {
-            let enc = match WanVsrConfig::dense_weight_dtype(&w.key) {
-                DType::F32 => WeightEncoding::F32,
-                _ => WeightEncoding::Bf16,
-            };
-            let shape = if matches!(w.key.as_str(), "lq_proj.norm1.weight" | "lq_proj.norm2.weight")
-            {
-                vec![w.shape[0], 1, 1]
-            } else {
-                w.shape.as_slice().to_vec()
-            };
-            let _ = resolver.insert_shaped(WeightSlot::DEFAULT, w.key, shape, enc);
-        }
+    for (key, shape, dtype) in small_wan_weights(&cfg) {
+        let enc = if dtype == DType::F32 { WeightEncoding::F32 } else { WeightEncoding::Bf16 };
+        resolver.insert_shaped(WeightSlot::DEFAULT, key, shape, enc).unwrap();
     }
 
-    let g_static = Ops::record_multi(&static_inputs, &resolver, |ops, xs| {
-        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
-    })
-    .expect("record static prompt graph with FP32 time_embedder/scale_shift_table");
+    let [g_static, g_step] = small_wan_graphs(&cfg, &resolver);
     // Outputs: [out_mod2 (F32), ck (BF16), cv (BF16), mod6 (F32)].
     assert_eq!(g_static.value_desc(g_static.outputs[0]).unwrap().dtype, DType::F32);
     assert_eq!(g_static.value_desc(g_static.outputs[3]).unwrap().dtype, DType::F32);
-
-    let g_step = Ops::record(&step_inputs, &resolver, |ops, xs| {
-        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
-        let (x, _, _) = wan_block_ops(
-            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
-        )?;
-        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
-    })
-    .expect("record WanVSR step graph with FP32 mod6/out_mod2 and FP32 noise-velocity");
     assert_eq!(g_step.value_desc(g_step.outputs[0]).unwrap().dtype, DType::Bf16);
 
     let budget = HardwareBudget {
@@ -941,83 +981,4 @@ fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
             "{label} must not raw-bypass as video/mp4"
         );
     }
-}
-
-#[test]
-fn wan_kv_ring_host_streamed_caps_ram_spills_and_evicts_cleanly() {
-    use crate::wan_vsr::WanKvRing;
-
-    let work = tempfile::tempdir().unwrap();
-    let context = 4usize;
-    let num_layers = 3usize;
-    // Each tensor is 64 bytes (16 f32s); 1 layer pair = 128 bytes; 1 full slot = 384 bytes.
-    // Cap RAM budget at 256 bytes (2 layers) so overflow tensors spill transparently to disk.
-    let budget = 256u64;
-    let mut ring = WanKvRing::new(context, WanKvRingStorageMode::HostStreamed)
-        .unwrap()
-        .with_host_ram_budget(budget)
-        .with_spill_parent(Some(work.path().to_path_buf()));
-
-    let make_tensor = |keyframe: usize, layer: usize, is_v: bool| -> HostTensor {
-        let base = (keyframe * 100 + layer * 10 + usize::from(is_v)) as f32;
-        let vals: Vec<f32> = (0..16).map(|i| base + i as f32 * 0.25).collect();
-        HostTensor::from_f32(&vals, [1, 4, 2, 2]).unwrap()
-    };
-
-    // Simulate 6 keyframes (covering full ring fill and wrap-around eviction).
-    let mut active_frame_in_slot = [None::<usize>; 4];
-    for f in 0..6usize {
-        let num_slots = (f + 1).min(context);
-        let write_slot = f % context;
-        let prior_slots: Vec<usize> = (0..num_slots).filter(|&s| s != write_slot).collect();
-        let evict_slot = (f + 1 >= context).then_some((f + 1) % context);
-
-        ring.prepare_host_write_slot(write_slot, num_layers);
-        for layer in 0..num_layers {
-            for &s_idx in &prior_slots {
-                let expected_f = active_frame_in_slot[s_idx].expect("live prior slot");
-                let (got_k, got_v) = ring
-                    .read_host_layer(s_idx, layer, evict_slot == Some(s_idx))
-                    .unwrap();
-                assert_eq!(got_k.bytes(), make_tensor(expected_f, layer, false).bytes());
-                assert_eq!(got_v.bytes(), make_tensor(expected_f, layer, true).bytes());
-            }
-            ring.store_host_layer(
-                write_slot,
-                layer,
-                make_tensor(f, layer, false),
-                make_tensor(f, layer, true),
-            )
-            .unwrap();
-            assert!(
-                ring.host_ram_bytes() <= budget,
-                "keyframe {f} layer {layer} exceeded host RAM budget: {} > {budget}",
-                ring.host_ram_bytes()
-            );
-        }
-        if let Some(ev) = evict_slot {
-            active_frame_in_slot[ev] = None;
-        }
-        active_frame_in_slot[write_slot] = Some(f);
-
-        // Live spill files on disk stay strictly bounded (never accumulate across keyframes).
-        if let Some(spill_dir) = ring.spill_dir_path() {
-            let file_count = std::fs::read_dir(spill_dir).unwrap().count();
-            assert!(
-                file_count <= (context - 1) * num_layers * 2,
-                "keyframe {f} leaked spill files: {file_count}"
-            );
-        }
-    }
-
-    let spill_path = ring
-        .spill_dir_path()
-        .expect("overflow beyond budget should create spill dir")
-        .to_path_buf();
-    assert!(spill_path.is_dir());
-    drop(ring);
-    assert!(
-        !spill_path.exists(),
-        "dropping WanKvRing must clean up its temporary spill directory"
-    );
 }

@@ -1,10 +1,7 @@
 //! Which runs are made in several goes (`api::calcifer::goes`, `cl-1580`).
-use api::{calcifer::goes::Goes, interface::{Callable, GoesOn}, machine as v1};
+use api::{calcifer::goes::{BEGAN, Goes, heard}, interface::{Callable, GoesOn}, machine as v1};
 use serde_json::{Map, Value};
 use strassen_media::{FrameGrid, timeline::Goes as Grid};
-
-/// The most goes a run has.
-const MOST: u32 = 64;
 
 /// How a function that says `on` makes a longer one; None: its numbers don't work.
 pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
@@ -26,12 +23,11 @@ pub(crate) fn within(callable: &Callable, seconds: f64) -> f64 {
 pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) -> Option<(&'a str, f64)> {
     let on = callable.goes_on.as_ref()?;
     // One that goes on from a take of its own already says how its first go begins, and is one go.
-    if payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null()) {
+    if picks_up(callable, payload) {
         return None;
     }
     grid(on)?;
-    let adds = on.most.saturating_sub(on.carries) / on.every * on.every;
-    Some((&on.length, (f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor()))
+    Some((&on.length, on.longest()?))
 }
 
 /// The frame each go of a call of `callable` with `payload` ends at; None if one is enough, or it makes only one.
@@ -53,6 +49,48 @@ pub(crate) fn of(callable: &Callable, payload: &Map<String, Value>, files: &[v1:
     let on = callable.goes_on.clone()?;
     let takes = takes(callable, &on.length);
     Some(Goes::new(on, field, payload, files, ends(callable, payload)?, takes, divide))
+}
+
+/// Whether a call of `callable` with `payload` goes on from a film.
+pub(crate) fn picks_up(callable: &Callable, payload: &Map<String, Value>) -> bool {
+    callable.goes_on.as_ref().is_some_and(|on| payload.get(&on.pickup).is_some_and(|pickup| !pickup.is_null()))
+}
+
+/// Says in `payload`, a call of `callable` that picks up a film, of each sound the film was made with where in it that began: it's heard on
+/// from there. Any other begins with the new part. `made`: what the run that made a file was asked, and its result.
+pub(crate) fn heard_on(callable: &Callable, payload: &mut Map<String, Value>, made: impl FnOnce(&str) -> Option<(Map<String, Value>, Value)>) {
+    let (Some(on), Some(field)) = (&callable.goes_on, crate::project::binder::primary_prompt_field(callable)) else { return };
+    let film = payload.get(&on.pickup).and_then(|pickup| pickup.get("take")).and_then(|take| take.get("file").unwrap_or(take).as_str());
+    let Some((asked, result)) = film.and_then(made) else { return };
+    let sounds = |payload: &Map<String, Value>| payload.get(field).and_then(|prompt| prompt.get("references")?.as_array().cloned()).unwrap_or_default();
+    // Picked up itself, its new sounds began with its last part.
+    let part = picks_up(callable, &asked);
+    let join = result.get("seams").and_then(|seams| seams.as_array()?.last()?.as_f64());
+    let fps = result.get("fps").and_then(Value::as_f64).unwrap_or(f64::from(on.fps));
+    let had: Vec<(Value, f64)> = sounds(&asked).into_iter().filter(heard).filter_map(|sound| {
+        let began = sound.get(BEGAN).and_then(Value::as_f64).or(if part { join.map(|frame| frame / fps) } else { Some(0.0) })?;
+        Some((sound.get("file")?.clone(), began))
+    }).collect();
+    let references = payload.get_mut(field).and_then(|prompt| prompt.get_mut("references")?.as_array_mut());
+    for sound in references.into_iter().flatten().filter(|reference| heard(reference)).filter_map(Value::as_object_mut) {
+        let Some((_, began)) = had.iter().find(|(file, _)| sound.get("file") == Some(file)) else { continue };
+        sound.entry(BEGAN).or_insert(began.to_owned().into());
+    }
+}
+
+/// `heard_on` for a run of `project` that is about to be sent with `payload`.
+pub(crate) fn heard_on_in(calcifer: &crate::Calcifer, project: Option<&str>, callable: &Callable, payload: &mut Map<String, Value>) {
+    use crate::store::RunJournal as _;
+    heard_on(callable, payload, |film| {
+        let found = match project {
+            Some(project) => calcifer.project_store(project).ok()?.find_output_by_digest(film),
+            None => calcifer.maintenance_store().find_output_by_digest(film),
+        };
+        let (run, _) = found.ok()??;
+        let asked = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+        let result = run.outcome.as_ref()?.result.as_ref().and_then(|result| serde_json::from_str(result.get()).ok()).unwrap_or_default();
+        Some((asked, result))
+    });
 }
 
 #[cfg(test)]
@@ -205,6 +243,44 @@ mod tests {
             assert_eq!(told, there, "go {n}: {words}");
             goes.done(&outcome("film", 300 * (n + 1)), n + 1).unwrap();
         }
+    }
+
+    /// A song under a shot of a minute goes on from go to go. Of a person's own pickup, a sound that the film was made with goes on from where
+    /// it began in it, be that its start or an earlier part; a new one says nothing, so it begins with the part.
+    #[test]
+    fn a_sound_the_film_has_already_says_where_it_began() {
+        let interface = api::builtins::find("minimax-h3").unwrap().interface();
+        let generate = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let sound = |file: &str| json!({"key": file, "type": "audio", "file": file});
+        let asked = |seconds: f64, sounds: &[&str], film: Option<&str>| {
+            let references: Vec<_> = sounds.iter().map(|file| sound(file)).chain([json!({"key": "Amy", "type": "image", "file": "amy"})]).collect();
+            let mut payload = json!({"duration_s": seconds, "prompt": {"text": "<Amy> sings.", "references": references}});
+            if let Some(film) = film { payload["pickup"] = json!({"take": {"type": "video", "file": film}, "out_frame": 120}); }
+            payload.as_object().unwrap().clone()
+        };
+        let began = |payload: &Map<String, Value>| payload["prompt"]["references"].as_array().unwrap().iter().map(|reference| reference.get(BEGAN).cloned()).collect::<Vec<_>>();
+
+        let mut goes = of(generate, &asked(28.0, &["song"], None), &[], false).unwrap();
+        assert_eq!(began(&goes.go(true).0), [None, None]);
+        goes.done(&outcome("film", 328), 1).unwrap();
+        assert_eq!(began(&goes.go(true).0), [Some(json!(0.0)), None]);
+
+        let mut first = asked(5.0, &["song", "line"], Some("take"));
+        heard_on(generate, &mut first, |film| {
+            assert_eq!(film, "take");
+            Some((asked(5.0, &["song"], None), json!({"fps": 24})))
+        });
+        assert_eq!(began(&first), [Some(json!(0.0)), None, None]);
+        // The line came in with the part that began at 5 s of that film.
+        let mut second = asked(5.0, &["song", "line", "other"], Some("film"));
+        heard_on(generate, &mut second, |_| Some((first.clone(), json!({"seams": [120], "fps": 24}))));
+        assert_eq!(began(&second), [Some(json!(0.0)), Some(json!(5.0)), None, None]);
+        // A film nobody here made, and a call that picks up nothing.
+        let mut unknown = asked(5.0, &["song"], Some("film"));
+        heard_on(generate, &mut unknown, |_| None);
+        let mut fresh = asked(5.0, &["song"], None);
+        heard_on(generate, &mut fresh, |_| panic!("nothing is picked up"));
+        assert_eq!((began(&unknown), began(&fresh)), (vec![None, None], vec![None, None]));
     }
 
     #[test]

@@ -2151,9 +2151,11 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
         rental.state == "pending_acquisition" && !d.is_empty() && replaced.is_none_or(|r| r.failure_code != *d)
     });
     if let (Some(boot), Some(replaced)) = (boot, replaced) {
-        let again = match replaced.failure_code == SLOW_LINK {
-            true => format!("moving to a faster host (attempt {})", boot.attempt),
-            false => format!("finding another machine (attempt {})", boot.attempt),
+        let again = match replaced.failure_code.as_str() {
+            SLOW_LINK => format!("moving to a faster host (attempt {})", boot.attempt),
+            // The machine's own word (`Broken::code`), after which its Hub gets another (th-482).
+            "gpus_unusable" | "stuck_in_driver" => "its GPU didn't work, looking for another one".to_owned(),
+            _ => format!("finding another machine (attempt {})", boot.attempt),
         };
         return Some(match pending {
             Some(why) => format!("{again}: {why}"),
@@ -2474,6 +2476,30 @@ fn prune_orphan_rental_files(
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// th-482: the Hub replaces a machine that can't open its GPUs, and the person reads one sentence for it.
+    #[test]
+    fn a_rental_replaced_for_its_gpu_says_so() {
+        let replaced = |code: &str, detail: Option<&str>| {
+            boot_phase(&types::Rental {
+                state: "pending_acquisition".into(),
+                detail: detail.map(Into::into),
+                boot: Some(types::RentalBoot {
+                    attempt: 2,
+                    state: "replanning".into(),
+                    replanned_from: Some(types::ReplannedBoot { attempt: 1, failure_code: code.into(), ..Default::default() }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        for code in ["gpus_unusable", "stuck_in_driver"] {
+            assert_eq!(replaced(code, None), "its GPU didn't work, looking for another one");
+        }
+        assert_eq!(replaced("gpus_unusable", Some("1 taken")), "its GPU didn't work, looking for another one: 1 taken");
+        assert_eq!(replaced("provider_boot_error", None), "finding another machine (attempt 2)");
+    }
 
     #[test]
     fn rental_ssh_key_enforces_dev_mode_auto_attaches_default_pub_and_honors_explicit_override() {

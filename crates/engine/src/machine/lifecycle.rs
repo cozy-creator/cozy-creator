@@ -23,7 +23,7 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use api::error::Error;
+use api::{error::Error, machine::Broken};
 
 /// The idle window, `RentalIdleTimeoutSeconds` in the CLI.
 /// Category (d) owner ruling (2026-10-10 / Q18 default): 15-minute machine idle, 5-minute local executor idle.
@@ -171,7 +171,7 @@ pub(crate) struct Lifecycle {
     /// and when an admission or a follower lets go: the idle clock may start.
     changed: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Why nothing can run here (cl-977): new work is refused, and a rental releases itself once nothing works there.
-    broken: std::sync::OnceLock<String>,
+    broken: std::sync::OnceLock<Broken>,
 }
 
 /// How long this computer's machine stays up idle while broken (cl-977): long enough for whoever started it to hear why.
@@ -321,14 +321,14 @@ impl Lifecycle {
     }
 
     /// Nothing can run here (cl-977): it takes no new work, and a rental releases itself once nothing works there.
-    pub(crate) fn broken(&self, why: &str) {
-        let _ = self.broken.set(why.to_owned());
+    pub(crate) fn broken(&self, why: Broken) {
+        let _ = self.broken.set(why);
         self.changed();
         crate::activity::status_changed();
     }
 
     /// Returns the recorded broken reason, if any (exposed on `/v1/status` even when latched at runtime).
-    pub(crate) fn broken_reason(&self) -> Option<String> {
+    pub(crate) fn broken_reason(&self) -> Option<Broken> {
         self.broken.get().cloned()
     }
 
@@ -337,7 +337,7 @@ impl Lifecycle {
     /// runtime process stays stuck in uninterruptible kernel sleep.
     pub(crate) fn mark_driver_wedged(&self, why: &str) {
         self.driver_wedged.store(true, Ordering::Release);
-        self.broken(why);
+        self.broken(Broken { code: "gpu_driver_wedged".into(), message: why.to_owned() });
     }
 
     /// Whether the host GPU driver has been latched as permanently wedged (`cl-1435`).
@@ -425,7 +425,7 @@ impl Lifecycle {
                 "the machine is activating an update; submit again once it is back",
             ));
         }
-        if let Some(why) = self.broken.get() {
+        if let Some(Broken { message: why, .. }) = self.broken.get() {
             let then = match self.rental {
                 true => "it releases itself",
                 false => "it stops after 2 idle minutes, and its next use starts it and checks again",
@@ -866,10 +866,10 @@ pub(crate) async fn release_when_idle(
                 lifecycle.claim()
             };
             match claimed {
-                Ok(true) => match hub.release().await {
+                Ok(true) => match hub.release(lifecycle.broken.get().map(|why| why.code.as_str())).await {
                     Ok(()) => {
                         match lifecycle.broken.get() {
-                            Some(why) => tracing::info!("broken ({why}); Tensorhub accepted the release"),
+                            Some(Broken { message: why, .. }) => tracing::info!("broken ({why}); Tensorhub accepted the release"),
                             None => tracing::info!(target: crate::config::MACHINE, "15 minutes without a job; Tensorhub accepted the release"),
                         }
                         return;
@@ -1346,7 +1346,7 @@ mod tests {
         let reason = "GPU driver wedged (NVML unresponsive >120s)";
         lifecycle.mark_driver_wedged(reason);
         assert!(lifecycle.driver_wedged());
-        assert_eq!(lifecycle.broken_reason().as_deref(), Some(reason));
+        assert_eq!(lifecycle.broken_reason().unwrap().message, reason);
 
         // New work is immediately refused as `machine_broken`.
         let err = lifecycle.admit().err().expect("broken machine must refuse admission");

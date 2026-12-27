@@ -65,7 +65,7 @@ fn number(field: &ToolField, value: &Value) -> Option<(Value, Vec<String>)> {
         said.push(format!("{} is whole, so {}", shown(number), shown(number.round())));
         number = number.round();
     }
-    if let Some(max) = field.max.filter(|max| number > *max) {
+    if let Some(max) = field.longest.or(field.max).filter(|max| number > *max) {
         said.push(format!("{} is over {}{unit}, so {}", shown(number), shown(max), shown(max)));
         number = max;
     }

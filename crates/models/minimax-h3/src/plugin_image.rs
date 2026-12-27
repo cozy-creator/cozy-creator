@@ -25,11 +25,11 @@ use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_sta
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
-use strassen_model::geometry::validated_edit_frame;
+use strassen_model::geometry::{catalog_edit_frame, validated_edit_frame};
 use strassen_model::{
-    BoundaryWirePolicy, ModelError, ResolvedImageRef, Result as ModelResult, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
-    should_apply_in_place_edit_snapback, stage_image_references,
+    BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
+    TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
+    stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -43,15 +43,15 @@ use crate::image_h3::{
     pack_h3_image_condition_and_target_latents_with_pruning, reference_latent_grid,
 };
 use crate::plugin_image_shared::{
-    H3AppliedEditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImageKvPolicy,
+    H3AppliedEditFrame, H3ImageCheckpointKind, H3ImageDecodeSpec, H3ImagePreparedRun,
     H3ImageResumeExpect, H3ImageResumeMeta, H3ImageSampleInput, H3ImageSampleMode,
     H3ImageSampleOutcome, H3ImageSampleParams, VAE_DECODER_SLOT, VAE_ENCODER_SLOT,
     apply_h3_edit_frame, build_edit_preserve_source, build_h3_image_prepare_hints,
-    decode_and_finish_h3_image, decode_h3_image_resume_checkpoint, encode_qwen3_vl_prompt,
-    finish_h3_image_paused, h3_image_package_with_vae_slots, invalid_op, mount_h3_image_dit_trunk,
+    decode_and_finish_h3_image, encode_qwen3_vl_prompt, finish_h3_image_paused,
+    h3_image_package_with_vae_slots, invalid_op, log_white_margin_prune, mount_h3_image_dit_trunk,
     open_staged_references, push_text_tag_segments, resolve_adaln_source,
-    resolve_image_attn_and_seed, sample_h3_image_dit, unpatchify_h3_target_rows,
-    validate_even_latent_grid,
+    resolve_image_attn_and_seed, sample_h3_image_dit, unpack_h3_image_resume_checkpoint,
+    unpatchify_h3_target_rows, validate_even_latent_grid,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::runner::{H3AdalnSource, H3PackedSegment, forward_h3_token_refiner};
@@ -135,9 +135,7 @@ fn build_normalized_h3_image(
         aspect_ratio,
         references,
         has_edit_target: edit.is_some(),
-        edit_frame: validated_edit_frame(edit_frame_opt.map(|f| {
-            EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
-        }))?,
+        edit_frame: validated_edit_frame(edit_frame_opt.as_ref().map(catalog_edit_frame))?,
         seed: seed_opt.unwrap_or(42),
         num_images: 1,
         output_format: ImageFormat::Webp,
@@ -298,32 +296,32 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let profile = req.inference_profile();
     let prune_cfg = SpatialRefPruneConfig::for_profile(profile);
     let white_margin_cfg = WhiteMarginPruneConfig::for_profile(profile);
-    let kv_policy = H3ImageKvPolicy::for_profile(profile, H3_IMAGE_STEPS);
 
     // Resume fast path (`cr-497`): skip Qwen3-VL-32B text encoding, token_refiner, and
     // H3VaeEncoder reference encoding completely when `Invoke.resume_checkpoint` is present!
-    let (
+    let H3ImagePreparedRun {
         target_width,
         target_height,
         target_lat_h,
         target_lat_w,
-        text_tokens,
+        text_len: text_tokens,
         token_tags,
-        ref_even_grids,
+        ref_grids: ref_even_grids,
         ref_compressed_coords,
         primary_ref_rope_offset,
-        ref_row_count,
+        cond_len: ref_row_count,
         refined_text,
         outpaint_mask,
-        raw_edit_source,
-        outpaint_paste,
+        edit_source: raw_edit_source,
+        outpaint_paste: prepared_outpaint_paste,
         sample_input,
-    ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    } = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
             && !layout.references.is_empty()
             && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
             && (norm.has_edit_target || norm.edit_frame.is_some());
-        let (ckpt, lat_h, lat_w) = decode_h3_image_resume_checkpoint(
+        unpack_h3_image_resume_checkpoint(
+            req,
             &resume_bytes,
             H3ImageCheckpointKind::MinimaxH3Image,
             &H3ImageResumeExpect {
@@ -347,32 +345,8 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 allow_latent_blend: interior_preserve,
                 allow_outpaint_artifacts: norm.edit_frame.is_some() && interior_preserve,
             },
-        )?;
-        let refined_text = req.import(ckpt.refined_text).await?;
-        let outpaint_paste = interior_preserve && ckpt.meta.outpaint_paste;
-        (
-            ckpt.meta.target_width,
-            ckpt.meta.target_height,
-            lat_h,
-            lat_w,
-            ckpt.meta.text_len,
-            ckpt.meta.token_tags,
-            ckpt.meta.ref_grids,
-            ckpt.meta.ref_compressed_coords,
-            ckpt.meta.primary_ref_rope_offset,
-            ckpt.meta.cond_len,
-            refined_text,
-            ckpt.outpaint_mask,
-            ckpt.edit_source,
-            outpaint_paste,
-            H3ImageSampleInput::Resumed {
-                start_step: ckpt.next_step,
-                state: ckpt.state,
-                audio_state: None,
-                cond_rows: ckpt.cond_rows,
-                latent_blend: ckpt.latent_blend,
-            },
         )
+        .await?
     } else {
         // 1. Open staged reference pictures & apply explicit `edit_frame`.
         let mut ref_decoded = open_staged_references(req, &layout.references).await?;
@@ -519,20 +493,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             norm.has_edit_target || norm.edit_frame.is_some() || interior_preserve,
         )
         .map_err(|e| invalid_op("pack_h3_image_condition_and_target_latents_with_pruning", e))?;
-        for log in &packed_latents.white_margin_pruned {
-            tracing::info!(
-                ref_idx = log.ref_idx,
-                kept = log.kept_tokens,
-                total = log.total_tokens,
-                dropped = log.dropped_tokens,
-                dropped_pct = format_args!("{:.1}", log.dropped_pct()),
-                "white-margin prune: ref #{} kept {}/{} tokens ({:.1}% dropped)",
-                log.ref_idx,
-                log.kept_tokens,
-                log.total_tokens,
-                log.dropped_pct()
-            );
-        }
+        log_white_margin_prune(&packed_latents.white_margin_pruned);
         log_spatial_prune_stats(
             "minimax-h3-image", prune_cfg.is_some(), &packed_latents.spatial_stats, !ref_rgb_guides.is_empty(),
         );
@@ -562,29 +523,30 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             None
         };
 
-        (
+        H3ImagePreparedRun {
             target_width,
             target_height,
             target_lat_h,
             target_lat_w,
-            text_tokens,
+            text_len: text_tokens,
             token_tags,
-            ref_even_grids,
+            ref_grids: ref_even_grids,
             ref_compressed_coords,
             primary_ref_rope_offset,
-            ref_row_count,
+            cond_len: ref_row_count,
             refined_text,
             outpaint_mask,
-            raw_edit_source,
-            paste_allowed,
-            H3ImageSampleInput::Fresh {
+            edit_source: raw_edit_source,
+            outpaint_paste: paste_allowed,
+            sample_input: H3ImageSampleInput::Fresh {
                 cond_rows_f32,
                 target_rows_f32,
                 dummy_audio_f32: None,
                 latent_outpaint,
             },
-        )
+        }
     };
+    let outpaint_paste = interior_preserve && prepared_outpaint_paste;
 
     // 4. Resolve AdaLN tables + rebuild deterministic `[text | refs | target]` packed layout.
     let ts = h3_image_timesteps();
@@ -655,7 +617,6 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             outlier_key_blocks: &meta.outlier_key_blocks,
             block_norm_weights: meta.block_norm_weights.as_deref(),
             mode: H3ImageSampleMode::PddSingle { has_dynamic_heads },
-            kv_policy,
         },
     )
     .await?;
@@ -690,20 +651,6 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     if req.tap_enabled() {
         req.tap_host_f32(TAP_H3_IMAGE_LATENT_FINAL, Some(H3_IMAGE_STEPS), latent_shape.to_vec(), &latent_4d);
     }
-    let in_place_snapback = should_apply_in_place_edit_snapback(
-        norm.has_edit_target,
-        false,
-        interior_preserve,
-        norm.edit_frame,
-        !layout.references.is_empty(),
-    )
-    .then(|| {
-        (
-            layout.references[0].artifact_id.as_str(),
-            norm.edit_frame,
-            "minimax-h3-image",
-        )
-    });
     decode_and_finish_h3_image(
         req,
         &latent_4d,
@@ -719,7 +666,14 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             output_tap_name: TAP_H3_IMAGE_OUTPUT,
             output_format: norm.output_format,
             outpaint_paste,
-            in_place_snapback,
+            snapback: InPlaceEditSnapback {
+                has_edit_target: norm.has_edit_target,
+                upscale: false,
+                interior_preserve,
+                edit_frame: norm.edit_frame,
+                primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
+                model_label: "minimax-h3-image",
+            },
         },
     )
     .await

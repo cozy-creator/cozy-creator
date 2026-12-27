@@ -36,13 +36,6 @@ pub use regime::{
 pub mod hooks;
 pub use hooks::{FnReclaimHook, HookGuard, HookPriority, ReclaimHook};
 
-/// Opt-in GPU memory sanitization configuration and scrub reporting (`var-052`).
-pub mod scrub;
-pub use scrub::{
-    ENV_ZERO_VRAM_ON_FREE, MemoryManagerConfig, ScrubStats, parse_zero_vram_on_free_env,
-    zero_vram_on_free_from_env,
-};
-
 /// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`).
 #[cfg(feature = "metal")]
 pub mod metal;

@@ -146,6 +146,37 @@ fn a_refresh_is_sent_with_a_seed() {
     });
 }
 
+/// A box's length goes as far as its model does in several goes, written by `cozy apply` or changed on the box. What's over that is held
+/// to it and said, as any other number is to its own bound (cl-1580).
+#[test]
+fn a_box_is_as_long_as_its_model_makes_in_several_goes() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let quoted = async |name: String| {
+            let asking = super::Asking::of(&api, &project.folder).unwrap();
+            // The usual 5 s aren't written.
+            let kept = asking.doc.inputs_of(asking.doc.find(&name).unwrap()).remove("duration_s").unwrap_or(json!(5));
+            let rental = vec![On::Machine("rental".into())];
+            let job = super::job_of(&super::host::Host::new(&api), &project.folder.dir, "k".into(), rental, "https://hub.test", "minimax-h3/generate", Map::new(), Some((&asking, &name))).await.unwrap();
+            (kept, job.goes)
+        };
+        for (asked, kept, goes) in [(60, 60, 5), (2000, 907, 64), (15, 15, 1), (2, 5, 1)] {
+            let name = format!("Shot{asked}");
+            let nodes = json!({"nodes": {name.clone(): {"kind": "video", "minimax-h3/generate": {"prompt": "A cat walks.", "duration_s": asked}}}});
+            let applied = super::apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+            assert!(applied.applied && applied.errors.is_empty(), "{applied:?}");
+            let said: Vec<&str> = applied.warnings.iter().filter(|said| said.path == format!("{name}.duration_s")).map(|said| said.message.as_str()).collect();
+            let held = match asked { 2000 => vec!["2000 is over 907 s, so 907"], 2 => vec!["2 is under 5 s, so 5"], _ => vec![] };
+            assert_eq!(said, held);
+            assert_eq!(quoted(name).await, (json!(kept), goes), "{asked}");
+        }
+        let patch = json!({"fields": {"duration_s": 60}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Shot15".into())), Ok(Bytes::from(patch.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        assert_eq!(quoted("Shot15".into()).await, (json!(60), 5));
+    });
+}
+
 /// A person's own rewriter that knows no seed isn't sent one by a Refresh: it would refuse the whole call (cl-1740).
 #[test]
 fn a_rewriter_is_only_sent_what_it_declares() {

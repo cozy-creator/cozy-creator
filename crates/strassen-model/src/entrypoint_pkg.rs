@@ -1,9 +1,9 @@
-//! Declarative `#[entrypoint]` package contract, `EntrypointPackage` (`Owner decision 2026-12-22`,
-//! `GEMINI-NEXT-9` §3.1, `GEMINI-NEXT-10` §4).
+//! Declarative `#[entrypoint]` package contract, [`TypedEntrypointPackage`] (`Owner decision
+//! 2026-12-22`, `cr-455`, `cr-499`).
 //!
-//! Model crates export pure `#[entrypoint]` functions + one static/constructed [`EntrypointPackage`]
-//! carrying catalog [`ModelSpec`], declarative slot mount instructions, and a pure preparation
-//! hook — ZERO store/OOM/scheduler boilerplate.
+//! Model crates export pure `#[entrypoint]` functions + one [`TypedEntrypointPackage`]
+//! carrying catalog [`ModelSpec`], declarative slot mount instructions, and pure typed preparation
+//! hooks — ZERO store/OOM/scheduler or raw request JSON boilerplate.
 
 #![forbid(unsafe_code)]
 
@@ -507,7 +507,7 @@ pub(crate) fn resolve_checkpoint_component_slot(
     Ok(Some((Arc::clone(ck), comp_name)))
 }
 
-/// Request-scoped custom adapter bundle resolved by [`EntrypointPackage::resolve_request_adapters`]
+/// Request-scoped custom adapter bundle resolved by [`TypedEntrypointPackage::resolve_request_adapters`]
 /// (e.g. MiniMax-H3 PDD-8 Turbo, Plate, ORB360, or Regenerate-2K overlays + companion tables).
 pub struct ResolvedRequestAdapters {
     /// Deterministic fingerprint of this adapter configuration (reused across warm requests so
@@ -520,7 +520,7 @@ pub struct ResolvedRequestAdapters {
     pub resources: BTreeMap<String, Arc<dyn Any + Send + Sync>>,
 }
 
-/// Optional per-request custom adapter resolver hook on [`EntrypointPackage`].
+/// Optional per-request custom adapter resolver hook on [`TypedEntrypointPackage`].
 ///
 /// Receives `prev_fingerprint`: when the requested adapter stack matches `prev_fingerprint`,
 /// returns `Ok(None)` so warm sessions skip re-parsing safetensors and reuse already-baked GPU
@@ -578,12 +578,13 @@ pub struct StagedVideoRegistration {
     pub video_end: Option<f64>,
 }
 
-/// Pure prepared hints returned by [`EntrypointPackage::prepare`] (both during `PrepareRequest`
-/// with `staged = None` and once staged files arrive on `Invoke` with `staged = Some(...)`).
+/// Pure prepared hints returned by [`TypedEntrypointPackage`] prepare callbacks (both during
+/// `PrepareRequest` with `staged = None` and once staged files arrive on `Invoke` with
+/// `staged = Some(...)`).
 #[derive(Debug, Clone)]
 pub struct EntrypointPrepareHints {
-    /// Optional target package ID when one `EntrypointPackage` serves companion specs (e.g.
-    /// `_/qwen3.5` + `_/qwen3`). Defaults to `pkg.spec().id` when `None`.
+    /// Optional target package ID when one [`TypedEntrypointPackage`] serves companion specs (e.g.
+    /// `_/minimax-h3` + `_/orbit`). Defaults to `pkg.spec().id` when `None`.
     pub target_package: Option<&'static str>,
     /// Canonical `#[entrypoint]` name to dispatch via [`OperationRegistry`].
     pub canonical_entrypoint: String,
@@ -813,109 +814,6 @@ pub struct ImageDitPrepareSummary {
     pub bound_references: Vec<BoundReferenceRecord>,
 }
 
-/// Declarative Strassen `#[entrypoint]` package descriptor registered directly with `cozy-runtime`.
-pub struct EntrypointPackage {
-    pub spec: &'static ModelSpec,
-    pub companion_specs: &'static [&'static ModelSpec],
-    pub companion_slots: &'static [CompanionSlotSpec],
-    pub entrypoints: &'static [&'static OperationRegistration],
-    pub workload: Option<ModelWorkload>,
-    pub resolve_alias:
-        Option<fn(application: &str, entrypoint: &str, payload: &Value) -> Option<&'static str>>,
-    pub wire_fields: Option<fn(entrypoint: &str) -> Option<&'static [InputFieldSpec]>>,
-    pub prepare: fn(
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints>,
-    pub mount_plan: Option<fn(&WeightSlots, &EntrypointPrepareHints) -> Result<EntrypointMountPlan>>,
-    pub validate_before_load: Option<fn(&EntrypointPrepareHints, &WeightSlots) -> Result<()>>,
-    pub is_excluded_adapter_slot: Option<fn(&str) -> bool>,
-    pub resolve_request_adapters: Option<ResolveRequestAdaptersFn>,
-}
-
-impl EntrypointPackage {
-    #[inline]
-    pub fn spec(&self) -> &'static ModelSpec {
-        self.spec
-    }
-
-    #[inline]
-    pub fn parallel_degrees(&self) -> &'static [usize] {
-        self.spec.parallel_degrees
-    }
-
-    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
-        if let Some(f) = self.wire_fields {
-            return f(entrypoint);
-        }
-        self.spec.entrypoint(entrypoint).map(|ep| ep.fields)
-    }
-
-    pub fn resolve_entrypoint_alias(
-        &self,
-        application: &str,
-        entrypoint: &str,
-        payload: &Value,
-    ) -> Option<&'static str> {
-        self.resolve_alias.and_then(|f| f(application, entrypoint, payload))
-    }
-
-    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
-        self.is_excluded_adapter_slot
-            .is_some_and(|f| f(slot_name))
-    }
-
-    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
-        self.entrypoints
-            .iter()
-            .copied()
-            .find(|reg| reg.name == entrypoint)
-    }
-
-    pub fn build_registry(&self) -> Result<OperationRegistry> {
-        let mut reg = OperationRegistry::new();
-        for &entry in self.entrypoints {
-            reg.register(entry)
-                .map_err(|e| ModelError::Execution(format!("register {}: {e}", entry.name)))?;
-        }
-        Ok(reg)
-    }
-
-    pub fn prepare_invocation(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints> {
-        (self.prepare)(entrypoint, payload, meta, staged)
-    }
-
-    pub fn build_mount_plan(
-        &self,
-        weights: &WeightSlots,
-        hints: &EntrypointPrepareHints,
-    ) -> Result<Option<EntrypointMountPlan>> {
-        match self.mount_plan {
-            Some(f) => f(weights, hints).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    pub fn validate_before_load(
-        &self,
-        hints: &EntrypointPrepareHints,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        if let Some(f) = self.validate_before_load {
-            f(hints, weights)?;
-        }
-        Ok(())
-    }
-}
-
 /// Type-erased pure-Rust prepare callback bound to one `#[entrypoint]` operation (`cr-455`).
 pub type TypedPrepareFn = Arc<
     dyn Fn(&TypedInput<'_>, &TypedPrepareCtx<'_>) -> Result<EntrypointPrepareHints> + Send + Sync,
@@ -1081,6 +979,31 @@ impl TypedEntrypointPackage {
     #[inline]
     pub fn spec(&self) -> &'static ModelSpec {
         self.spec
+    }
+
+    #[inline]
+    pub fn companion_specs(&self) -> &'static [&'static ModelSpec] {
+        self.companion_specs
+    }
+
+    #[inline]
+    pub fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        self.companion_slots
+    }
+
+    #[inline]
+    pub fn entrypoints(&self) -> &[&'static OperationRegistration] {
+        &self.entrypoints
+    }
+
+    #[inline]
+    pub fn workload(&self) -> Option<ModelWorkload> {
+        self.workload
+    }
+
+    #[inline]
+    pub fn resolve_request_adapters(&self) -> Option<ResolveRequestAdaptersFn> {
+        self.resolve_request_adapters
     }
 
     #[inline]
@@ -1277,187 +1200,6 @@ impl TypedEntrypointPackage {
             f(hints, weights)?;
         }
         Ok(())
-    }
-}
-
-/// Unified runtime registration handle bridging [`TypedEntrypointPackage`] (canonical `cr-455`
-/// zero-JSON path) and legacy raw [`EntrypointPackage`] (retained temporarily ONLY for
-/// `minimax-h3` until Track C converts it).
-pub enum RegisteredPackage {
-    Typed(TypedEntrypointPackage),
-    LegacyRaw(EntrypointPackage),
-}
-
-impl From<TypedEntrypointPackage> for RegisteredPackage {
-    fn from(pkg: TypedEntrypointPackage) -> Self {
-        Self::Typed(pkg)
-    }
-}
-
-impl From<EntrypointPackage> for RegisteredPackage {
-    fn from(pkg: EntrypointPackage) -> Self {
-        Self::LegacyRaw(pkg)
-    }
-}
-
-impl RegisteredPackage {
-    #[inline]
-    pub fn spec(&self) -> &'static ModelSpec {
-        match self {
-            Self::Typed(p) => p.spec(),
-            Self::LegacyRaw(p) => p.spec(),
-        }
-    }
-
-    #[inline]
-    pub fn companion_specs(&self) -> &'static [&'static ModelSpec] {
-        match self {
-            Self::Typed(p) => p.companion_specs,
-            Self::LegacyRaw(p) => p.companion_specs,
-        }
-    }
-
-    #[inline]
-    pub fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
-        match self {
-            Self::Typed(p) => p.companion_slots,
-            Self::LegacyRaw(p) => p.companion_slots,
-        }
-    }
-
-    #[inline]
-    pub fn entrypoints(&self) -> &[&'static OperationRegistration] {
-        match self {
-            Self::Typed(p) => &p.entrypoints,
-            Self::LegacyRaw(p) => p.entrypoints,
-        }
-    }
-
-    #[inline]
-    pub fn workload(&self) -> Option<ModelWorkload> {
-        match self {
-            Self::Typed(p) => p.workload,
-            Self::LegacyRaw(p) => p.workload,
-        }
-    }
-
-    #[inline]
-    pub fn parallel_degrees(&self) -> &'static [usize] {
-        self.spec().parallel_degrees
-    }
-
-    #[inline]
-    pub fn is_weightless(&self) -> bool {
-        match self {
-            Self::Typed(p) => p.is_weightless(),
-            Self::LegacyRaw(p) => p.mount_plan.is_none(),
-        }
-    }
-
-    pub fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
-        match self {
-            Self::Typed(p) => p.wire_fields_for_entrypoint(entrypoint),
-            Self::LegacyRaw(p) => p.wire_fields_for_entrypoint(entrypoint),
-        }
-    }
-
-    pub fn resolve_entrypoint_alias(
-        &self,
-        application: &str,
-        entrypoint: &str,
-        payload: &Value,
-    ) -> Option<&'static str> {
-        match self {
-            Self::Typed(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
-            Self::LegacyRaw(p) => p.resolve_entrypoint_alias(application, entrypoint, payload),
-        }
-    }
-
-    pub fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
-        match self {
-            Self::Typed(p) => p.is_excluded_adapter_slot(slot_name),
-            Self::LegacyRaw(p) => p.is_excluded_adapter_slot(slot_name),
-        }
-    }
-
-    pub fn find_registration(&self, entrypoint: &str) -> Option<&'static OperationRegistration> {
-        match self {
-            Self::Typed(p) => p.find_registration(entrypoint),
-            Self::LegacyRaw(p) => p.find_registration(entrypoint),
-        }
-    }
-
-    pub fn resolve_request_adapters(&self) -> Option<ResolveRequestAdaptersFn> {
-        match self {
-            Self::Typed(p) => p.resolve_request_adapters,
-            Self::LegacyRaw(p) => p.resolve_request_adapters,
-        }
-    }
-
-    pub fn begin_prepare(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-    ) -> Result<(Option<PreparedBoundaryState>, EntrypointPrepareHints)> {
-        match self {
-            Self::Typed(p) => {
-                let (state, hints) = p.begin_prepare(entrypoint, payload, meta)?;
-                Ok((Some(state), hints))
-            }
-            Self::LegacyRaw(p) => {
-                let hints = p.prepare_invocation(entrypoint, payload, meta, None)?;
-                Ok((None, hints))
-            }
-        }
-    }
-
-    pub fn resolve_staged_prepare(
-        &self,
-        state: &mut PreparedBoundaryState,
-        staged: &StagedInputs,
-    ) -> Result<EntrypointPrepareHints> {
-        match self {
-            Self::Typed(p) => p.resolve_staged_prepare(state, staged),
-            Self::LegacyRaw(_) => Err(ModelError::Execution(
-                "resolve_staged_prepare called on legacy raw package".into(),
-            )),
-        }
-    }
-
-    pub fn prepare_invocation(
-        &self,
-        entrypoint: &str,
-        payload: Value,
-        meta: &PrepareMeta,
-        staged: Option<&StagedInputs>,
-    ) -> Result<EntrypointPrepareHints> {
-        match self {
-            Self::Typed(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
-            Self::LegacyRaw(p) => p.prepare_invocation(entrypoint, payload, meta, staged),
-        }
-    }
-
-    pub fn build_mount_plan(
-        &self,
-        weights: &WeightSlots,
-        hints: &EntrypointPrepareHints,
-    ) -> Result<Option<EntrypointMountPlan>> {
-        match self {
-            Self::Typed(p) => p.build_mount_plan(weights, hints),
-            Self::LegacyRaw(p) => p.build_mount_plan(weights, hints),
-        }
-    }
-
-    pub fn validate_before_load(
-        &self,
-        hints: &EntrypointPrepareHints,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        match self {
-            Self::Typed(p) => p.validate_before_load(hints, weights),
-            Self::LegacyRaw(p) => p.validate_before_load(hints, weights),
-        }
     }
 }
 

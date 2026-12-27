@@ -459,7 +459,7 @@ impl InProcessHost {
                 ::api::machine::Broken { code: code.into(), message }
             });
             if let Some(broken) = &broken {
-                lifecycle.broken(&broken.message);
+                lifecycle.broken(broken.clone());
             }
             updates.set_sidecar_context(
                 grant.home.clone(),
@@ -1275,6 +1275,11 @@ impl InProcessMachine {
     /// doesn't say where they were.
     pub fn forget_gone(&self, gone: Arc<dyn Fn(&str) -> bool + Send + Sync>) {
         if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
+    }
+
+    /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
+    pub fn keeps(&self, waited_for: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
     }
 
     /// Notifies the local machine that project `project`'s folder is gone.

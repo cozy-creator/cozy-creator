@@ -1752,6 +1752,10 @@ runs: Array<LiveRun>, models: Array<Model>, environments: Array<Environment>, wa
  */
 activity?: Array<Operation>,
 /**
+ * What it did that took a moment and is over, newest first: a model removed for another (cl-1762).
+ */
+finished?: Array<Operation>,
+/**
  * When its GPUs are free of the runs it holds, on this computer's clock to 10 s, as placement's quotes count them
  * (`api::estimate::busy_ms`, cl-1107); none: none holds or waits for one.
  */
@@ -1825,7 +1829,7 @@ platform: string,
  */
 os_release?: string,
 /**
- * Host memory in bytes; 0 when unread.
+ * Memory the node may use in bytes: its host's, or less where a container's limit is; 0 when unread.
  */
 memory_bytes?: number, phase: NodePhase,
 /**
@@ -2407,6 +2411,10 @@ subject: string,
  */
 release?: string, components?: Array<string>,
 /**
+ * Of a model that was removed: which lane of its release went, and comes again if it's wanted back.
+ */
+lane?: string,
+/**
  * Where it is, in words.
  */
 stage?: string,
@@ -2426,6 +2434,14 @@ bytes_per_s?: number | null,
  * The seconds its bytes still take at that rate, as its machine says.
  */
 eta_s?: number | null, started_at_ms: number,
+/**
+ * When it was over (`MachineStatus::finished`).
+ */
+ended_at_ms?: number | null,
+/**
+ * When a run last read the model that was removed.
+ */
+used_ms?: number | null,
 /**
  * The runs waiting on it, by number: this computer's own runs, or those of `project`.
  */
@@ -2460,7 +2476,7 @@ display_label?: string, };
 /**
  * What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
  */
-export type OperationKind = "download" | "install" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "other";
+export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "other";
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
@@ -4129,7 +4145,11 @@ takes?: Array<string> | null,
 /**
  * A number's and a shape's ends.
  */
-min?: number | null, max?: number | null, step?: number | null,
+min?: number | null, max?: number | null,
+/**
+ * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
+ */
+longest?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */

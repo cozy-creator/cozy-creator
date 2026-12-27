@@ -14,8 +14,9 @@ import { Bar, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
 import { Checks, Spec } from "./RenderHere"
-import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working } from "./activity"
+import { activeActivity, anchorOf, byRelation, type CancelTarget, clientFraction, clientFrom, clientFunction, clientWords, type Doing, doingGpus, doingOf, fetchesWords, fractionOf, gpuLabel, type GpuSegment, isTargetCanceling, KINDS, namedOf, onlyBrings, operationCancelTargets, operationName, operationWords, runCancelTarget, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeSummary, speculativeWords, waitingWords, waits, working } from "./activity"
 import type { MachinesAsk } from "./Machines"
+import { useRemovalsTold } from "./removals"
 import { called, endsWords, gpusWords, isMachineBusy, slowWords, stableName, stateWords } from "./words"
 import "./MachineTabs.css"
 
@@ -326,7 +327,7 @@ function Activity({
     }
   }, [chip, close, isPresent])
   const activity = activeActivity(machine, readable ? projectId : null)
-  const segments = segmentByGpu(machine, doing, (item) => doingGpus(item, machine))
+  const segments = segmentByGpu(machine, doing.filter((item) => item.kind !== "run" || !onlyBrings(item.run, item.on)), (item) => doingGpus(item, machine))
   const hasGpuSegments = segments.some((segment) => segment.kind === "gpu")
   const showSegmentHead = (segment: GpuSegment<Doing>) =>
     segment.kind === "gpu" || hasGpuSegments || segment.items.some((item) => item.kind !== "boot" && item.kind !== "hold")
@@ -499,6 +500,8 @@ export function MachineTabs({ to, projectId, readable, locked }: { to: (rest?: s
       window.removeEventListener("resize", refit)
     }
   }, [])
+
+  useRemovalsTold(data?.machines)
 
   const boxes = new Map(project?.making ?? [])
   const shown = open && tabs.find((machine) => machine.name === open.name)

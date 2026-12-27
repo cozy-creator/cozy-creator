@@ -126,7 +126,7 @@ mod tests {
     fn lifted_strassen_media_f16_and_posterior_match_fixture_bit_exact() {
         for bits in 0..=u16::MAX {
             let a = strassen_media::tiling::f16_bits_to_f32(bits);
-            let b = strassen_components::fixture::f16_bits_to_f32(bits);
+            let b = strassen::diffusion::f16_bits_to_f32(bits);
             assert_eq!(a.to_bits(), b.to_bits(), "f16_bits_to_f32 mismatch at 0x{bits:04x}");
         }
         for v in [
@@ -146,7 +146,7 @@ mod tests {
             f32::NAN,
         ] {
             let a = strassen_media::tiling::f32_to_f16_bits(v);
-            let b = strassen_components::fixture::f32_to_f16_bits(v);
+            let b = strassen::diffusion::f32_to_f16_bits(v);
             assert_eq!(a, b, "f32_to_f16_bits mismatch at {v:?}");
         }
 

@@ -3,7 +3,7 @@
 //! `minimax-h3-image`, `p-h3-image`, and `orbit` / Regenerate-2K).
 
 use serde::{Deserialize, Serialize};
-pub use strassen_components::fixture::DeterministicNormalRng;
+pub use strassen::noise::DeterministicNormalRng;
 use strassen_media::tiling as media_tiling;
 pub use strassen_media::tiling::{
     AxisTilePlan, CausalTemporalEncodePlan as TemporalEncodePlan,

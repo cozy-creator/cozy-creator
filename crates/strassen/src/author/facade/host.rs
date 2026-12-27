@@ -146,7 +146,7 @@ pub enum MemoryPhase {
     PreDenoise { rows: usize, ffn_dim: usize },
     /// Release finished ephemeral activation arenas while preserving warm pinned weights.
     ReleaseEphemera,
-    /// Preparing for (or retrying after typed OOM in) tiled VAE decode, or [`Request::place_kv_cache`], with desired headroom.
+    /// Preparing for (or retrying after typed OOM in) tiled VAE decode with desired headroom.
     PreDecode {
         min_free_bytes: u64,
         aggressive: bool,
@@ -170,17 +170,6 @@ pub struct MemorySnapshot {
     pub ffn_row_stripes: usize,
 }
 
-/// The bytes there's room for beside a computation that has all its weights on the card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RoomBeside {
-    /// By the card's capacity: the same each time, and 0 if the computation alone is too large.
-    pub on_card: u64,
-    /// Of `on_card`, what is free now.
-    pub now: u64,
-    /// By the most that this machine may pin of its RAM: the same each time.
-    pub in_ram: u64,
-}
-
 pub(crate) trait RequestHost {
     fn request_id(&self) -> u64;
     fn is_cancelled(&self) -> bool;
@@ -193,9 +182,6 @@ pub(crate) trait RequestHost {
     fn default_weight_slot(&self) -> &str;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
-    /// The room there is beside `graph` with all its weights on the card. If the card could have `wanted` bytes as well, models that nobody
-    /// uses at the moment leave for them, once. Nothing runs. A host that knows no card has room for everything.
-    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
