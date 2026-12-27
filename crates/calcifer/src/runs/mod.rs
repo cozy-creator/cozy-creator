@@ -2691,6 +2691,70 @@ pub(crate) mod tests {
         });
     }
 
+    /// One request, by a box and by a run that brings its pictures in its prompt: the rewriter is asked the same, and the model too where
+    /// nothing is rewritten (cl-1804).
+    #[test]
+    fn a_box_and_a_run_send_the_same_request() {
+        use base64::Engine as _;
+        use serde_json::{Value, json};
+        const WORDS: &str = "<Mara> takes the seat of the woman in <edit:Stage>. Nobody but <mara> wears a hat.";
+        const PICTURES: [(&str, &str); 2] = [
+            ("Mara", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="),
+            ("Stage", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
+        ];
+        async fn sent(tool: &str, boxed: bool, as_written: bool) -> Value {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            let mut nodes = json!({"Shot": {"kind": "image", (tool): {"prompt": WORDS}}});
+            let mut references = vec![];
+            for (name, picture) in PICTURES {
+                let file = super::files::hold_in(&api, &id, &base64::engine::general_purpose::STANDARD.decode(picture).unwrap()).unwrap();
+                nodes[name] = json!({"kind": "image", "takes": [{"file": file}]});
+                references.push(json!({"key": name, "type": "image", "file": file}));
+            }
+            let post = |route: &str, asked: Value| {
+                reqwest::Client::new().post(format!("{base}/v1/projects/{id}/{route}")).header("idempotency-key", route).json(&asked).send()
+            };
+            let applied = post("apply", json!({"nodes": nodes})).await.unwrap().text().await.unwrap();
+            assert!(applied.contains("\"applied\":true"), "{applied}");
+            let asking = match (boxed, as_written) {
+                (true, true) => tokio::spawn(post("runs", json!({"names": ["Shot"], "on": ["rental"], "no_enhance": true}))),
+                (true, false) => tokio::spawn(post("assets/Shot/enhance", json!({"on": ["rental"]}))),
+                (false, _) => tokio::spawn(post("runs/submit", json!({
+                    "target": tool, "on": ["rental"], "no_enhance": as_written, "input": {"prompt": {"text": WORDS, "references": references}},
+                }))),
+            };
+            let run = run_that(&api, &id, "is sent", |row| match as_written {
+                true => row.target.contains(tool) && row.state == crate::store::State::Accepted,
+                false => rewrites(row),
+            }).await;
+            asking.abort();
+            let payload: Value = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+            api.down().await.unwrap();
+            if !as_written {
+                return payload;
+            }
+            let references: Vec<_> = payload["prompt"]["references"].as_array().unwrap().iter().map(|one| json!([one["file"], one["role"].as_str().unwrap_or("reference")])).collect();
+            json!([payload["prompt"]["text"], references])
+        }
+        deep(async {
+            for (tool, words) in [
+                ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
+                ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+                ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+            ] {
+                let (by_box, by_run) = (sent(tool, true, false).await, sent(tool, false, false).await);
+                assert_eq!(by_run, by_box, "{tool}, its rewriter");
+                assert_eq!(by_box["prompt"], words);
+                let (by_box, by_run) = (sent(tool, true, true).await, sent(tool, false, true).await);
+                assert_eq!(by_run, by_box, "{tool}, itself");
+                assert_eq!(by_box[0], words);
+            }
+        });
+    }
+
     /// A shot of a minute being made, asked on the machine "rental".
     struct Shooting {
         api: std::sync::Arc<crate::api::Api>,

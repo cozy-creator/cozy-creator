@@ -885,213 +885,19 @@ fn resolve_canonical_bool(
 pub(crate) fn compile_project_prompt(
     call: &binder::Call<'_>,
 ) -> Result<Option<CanonicalPrompt>, Error> {
-    let Some(primary_field) = binder::primary_prompt_field(call.callable) else {
+    if binder::primary_prompt_field(call.callable).is_none() {
         return Ok(None);
-    };
+    }
     let mut raw_call = *call;
     raw_call.enhanced = None;
     let bound = binder::bind(&raw_call)?;
-
-    let mut request_map = call.fields.clone();
-    for (k, v) in &bound.payload {
-        request_map.insert(k.clone(), v.clone());
-    }
-    let request_ctx = Value::Object(request_map);
-
-    let field_spec = call
-        .callable
-        .request
-        .fields
-        .iter()
-        .find(|f| f.name == primary_field);
-
-    let (prompt_text, mut media) = match bound.payload.get(primary_field) {
-        Some(Value::Object(obj)) => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if text.is_empty() {
-                return Ok(None);
-            }
-            let refs = obj
-                .get("references")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let prompt_spec = field_spec.and_then(|f| match f.ty.plain() {
-                Type::Prompt(spec) => Some(spec),
-                _ => None,
-            });
-            let mut items = Vec::with_capacity(refs.len());
-            for (idx, r) in refs.iter().enumerate() {
-                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-                let role = r
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reference")
-                    .to_owned();
-                let kind = r
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image")
-                    .to_owned();
-                let asset = r
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let description = r
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let label = match prompt_spec {
-                    Some(spec) => binder::render_label(
-                        spec,
-                        &call.callable.request,
-                        &request_ctx,
-                        refs,
-                        idx,
-                        key,
-                        false,
-                    ),
-                    None => format!("<{key}>"),
-                };
-                items.push(CanonicalMedia {
-                    slot: idx + 1,
-                    role,
-                    kind,
-                    label,
-                    asset,
-                    description,
-                });
-            }
-            (text, items)
-        }
-        Some(Value::String(text)) => {
-            let trimmed = text.trim().to_owned();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            (trimmed, Vec::new())
-        }
-        _ => return Ok(None),
-    };
-
-    // An edit plate is bound separately from prompt mentions. Give the rewriter
-    // its role and identity without inventing a numbered video reference or
-    // changing any image labels. Only images are attached to the vision model.
     // A trimmed plate isn't cut yet, so its clip and range say which it is.
-    let mut edit_mode = None;
-    let plate = bound
-        .payload
-        .get("plate")
-        .and_then(|plate| plate.as_str().or_else(|| plate.get("file")?.as_str()));
-    let plate = plate.and_then(|file| match file.strip_prefix(binder::CUT) {
-        Some(n) => bound
-            .cuts
-            .get(n.parse::<usize>().ok()?)
-            .map(|cut| format!("{} {}", cut.source, cut.range)),
+    let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
+        Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),
     });
-    if let Some(asset) = plate {
-        edit_mode = request_ctx
-            .get("edit")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        for m in &mut media {
-            m.slot += 1;
-        }
-        media.insert(
-            0,
-            CanonicalMedia {
-                slot: 1,
-                role: "edit".into(),
-                kind: "video".into(),
-                label: String::new(),
-                asset,
-                description: None,
-            },
-        );
-    }
-
-    // Include explicit first_frame / last_frame image slots when present (e.g. I2V/FL2V)
-    // with an empty label so the enhancer sees the conditioning frames without inventing fake tags.
-    for slot_role in ["first_frame", "last_frame"] {
-        if let Some(val) = bound.payload.get(slot_role) {
-            let asset = val
-                .as_str()
-                .or_else(|| val.get("file").and_then(Value::as_str))
-                .unwrap_or_default();
-            if asset.starts_with("sha256:")
-                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
-            {
-                let slot = media.len() + 1;
-                media.push(CanonicalMedia {
-                    slot,
-                    role: slot_role.to_owned(),
-                    kind: "image".to_owned(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                });
-            }
-        }
-    }
-
-    if is_blank_single_image_outpaint(
-        bound
-            .payload
-            .get("edit_frame")
-            .or_else(|| call.fields.get("edit_frame")),
-        &prompt_text,
-        &media,
-    ) {
-        return Ok(None);
-    }
-
-    let negative_prompt = bound
-        .payload
-        .get("negative_prompt")
-        .or_else(|| call.fields.get("negative_prompt"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let aspect_ratio = bound
-        .payload
-        .get("aspect_ratio")
-        .or_else(|| call.fields.get("aspect_ratio"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let duration_s =
-        resolve_canonical_duration_s(call.callable, &bound.payload, Some(call.fields));
-    let generate_audio =
-        resolve_canonical_bool(call.callable, "generate_audio", &bound.payload, Some(call.fields));
-    let hear_source_audio = resolve_canonical_bool(
-        call.callable,
-        "hear_source_audio",
-        &bound.payload,
-        Some(call.fields),
-    );
-
-    Ok(Some(CanonicalPrompt {
-        prompt: prompt_text,
-        media,
-        edit_mode,
-        negative_prompt,
-        aspect_ratio,
-        duration_s,
-        generate_audio,
-        hear_source_audio,
-    }))
+    let edits = plate.map(|plate| ("video", plate));
+    Ok(canonical(call.callable, &bound.payload, call.fields, edits))
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
@@ -1100,220 +906,98 @@ pub(crate) fn compile_bound_prompt(
     callable: &Callable,
     payload: &Map<String, Value>,
 ) -> Option<CanonicalPrompt> {
+    let references = payload.get(binder::primary_prompt_field(callable)?).map(binder::references_of).unwrap_or_default();
+    let given = |asset: &str, role: Option<&str>| references.iter().any(|one| {
+        one.get("file").and_then(Value::as_str) == Some(asset) && role.is_none_or(|role| one.get("role").and_then(Value::as_str) == Some(role))
+    });
+    let held = |at| file_at(payload, at).filter(|file| file.starts_with("sha256:"));
+    // The picture an upscale or an image-to-image starts from is shown to the rewriter as well, which the words may not say.
+    let edits = held("plate").filter(|plate| !given(plate, Some("edit"))).map(|plate| ("video", plate.to_owned()))
+        .or_else(|| held("image").filter(|image| !given(image, None)).map(|image| ("image", image.to_owned())));
+    let mut prompt = canonical(callable, payload, payload, edits)?;
+    prompt.edit_mode = words_at(payload, "edit");
+    Some(prompt)
+}
+
+/// The file `payload` gives at `at`, alone or with others beside it.
+fn file_at<'a>(payload: &'a Map<String, Value>, at: &str) -> Option<&'a str> {
+    let given = payload.get(at)?;
+    given.as_str().or_else(|| given.get("file")?.as_str())
+}
+
+fn words_at(fields: &Map<String, Value>, at: &str) -> Option<String> {
+    fields.get(at).and_then(Value::as_str).map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned)
+}
+
+/// What a rewriter is told of a bound call, the same for a box and for `cozy run` (cl-1804). `fields` is what was asked, for what
+/// `payload` leaves out; `edits`, the kind and file of what it works on, where that isn't in the prompt.
+fn canonical(
+    callable: &Callable,
+    payload: &Map<String, Value>,
+    fields: &Map<String, Value>,
+    edits: Option<(&str, String)>,
+) -> Option<CanonicalPrompt> {
     let primary_field = binder::primary_prompt_field(callable)?;
-    let field_spec = callable
-        .request
-        .fields
-        .iter()
-        .find(|f| f.name == primary_field);
-    let request_ctx = Value::Object(payload.clone());
-
-    let (prompt_text, mut media) = match payload.get(primary_field) {
-        Some(Value::Object(obj)) => {
-            let text = obj
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if text.is_empty() {
-                return None;
-            }
-            let normalized_refs: Vec<Value> = match obj.get("references") {
-                Some(Value::Array(items)) => items.clone(),
-                Some(Value::Object(map)) => map
-                    .iter()
-                    .filter_map(|(k, val)| match val {
-                        Value::Object(ref_obj) => {
-                            let mut cloned = ref_obj.clone();
-                            cloned
-                                .entry("key".to_owned())
-                                .or_insert_with(|| Value::String(k.clone()));
-                            Some(Value::Object(cloned))
-                        }
-                        Value::String(file) if !file.trim().is_empty() => Some(json!({
-                            "key": k,
-                            "file": file.trim(),
-                            "role": "reference",
-                            "type": "image",
-                        })),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let refs = normalized_refs.as_slice();
-            let prompt_spec = field_spec.and_then(|f| match f.ty.plain() {
-                Type::Prompt(spec) => Some(spec),
-                _ => None,
-            });
-            let mut items = Vec::with_capacity(refs.len());
-            for (idx, r) in refs.iter().enumerate() {
-                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-                let role = r
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reference")
-                    .to_owned();
-                let kind = r
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image")
-                    .to_owned();
-                let asset = r
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let description = r
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let label = match prompt_spec {
-                    Some(spec) => binder::render_label(
-                        spec,
-                        &callable.request,
-                        &request_ctx,
-                        refs,
-                        idx,
-                        key,
-                        false,
-                    ),
-                    None if !key.is_empty() => format!("<{key}>"),
-                    None => String::new(),
-                };
-                items.push(CanonicalMedia {
-                    slot: idx + 1,
-                    role,
-                    kind,
-                    label,
-                    asset,
-                    description,
-                });
-            }
-            (text, items)
-        }
-        Some(Value::String(text)) => {
-            let trimmed = text.trim().to_owned();
-            if trimmed.is_empty() {
-                return None;
-            }
-            (trimmed, Vec::new())
-        }
-        _ => return None,
-    };
-
-    // Standalone `image` input (e.g. `qwen-image-2/upscale`, `sdxl/image` img2img start image):
-    // prepend as slot 1 with empty label so the vision enhancer sees the base picture without
-    // inventing a synthetic tag that the user's prompt didn't use.
-    if let Some(val) = payload.get("image") {
-        let asset = val
-            .as_str()
-            .or_else(|| val.get("file").and_then(Value::as_str))
-            .unwrap_or_default();
-        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset) {
-            for m in &mut media {
-                m.slot += 1;
-            }
-            media.insert(
-                0,
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "image".into(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                },
-            );
-        }
-    }
-
-    // Standalone video `plate` input (e.g. `minimax-h3/edit`), matching `compile_project_prompt`.
-    if let Some(val) = payload.get("plate") {
-        let asset = val
-            .as_str()
-            .or_else(|| val.get("file").and_then(Value::as_str))
-            .unwrap_or_default();
-        if asset.starts_with("sha256:") && !media.iter().any(|m| m.asset == asset && m.role == "edit")
-        {
-            for m in &mut media {
-                m.slot += 1;
-            }
-            media.insert(
-                0,
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "video".into(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                },
-            );
-        }
-    }
-
-    for slot_role in ["first_frame", "last_frame"] {
-        if let Some(val) = payload.get(slot_role) {
-            let asset = val
-                .as_str()
-                .or_else(|| val.get("file").and_then(Value::as_str))
-                .unwrap_or_default();
-            if asset.starts_with("sha256:")
-                && !media.iter().any(|m| m.asset == asset && m.role == slot_role)
-            {
-                let slot = media.len() + 1;
-                media.push(CanonicalMedia {
-                    slot,
-                    role: slot_role.to_owned(),
-                    kind: "image".to_owned(),
-                    label: String::new(),
-                    asset: asset.to_owned(),
-                    description: None,
-                });
-            }
-        }
-    }
-
-    if is_blank_single_image_outpaint(payload.get("edit_frame"), &prompt_text, &media) {
+    let written = payload.get(primary_field)?;
+    let prompt = written.as_str().or_else(|| written.get("text")?.as_str())?.trim();
+    if prompt.is_empty() {
         return None;
     }
-
-    let negative_prompt = payload
-        .get("negative_prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let aspect_ratio = payload
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let edit_mode = payload
-        .get("edit")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-
-    let duration_s = resolve_canonical_duration_s(callable, payload, None);
-    let generate_audio = resolve_canonical_bool(callable, "generate_audio", payload, None);
-    let hear_source_audio = resolve_canonical_bool(callable, "hear_source_audio", payload, None);
-
+    let mut request = fields.clone();
+    request.extend(payload.iter().map(|(at, value)| (at.clone(), value.clone())));
+    let request = Value::Object(request);
+    let spec = callable.request.fields.iter().find(|field| field.name == primary_field).and_then(|field| match field.ty.plain() {
+        Type::Prompt(spec) => Some(spec),
+        _ => None,
+    });
+    let references = binder::references_of(written);
+    let mut media: Vec<CanonicalMedia> = references.iter().enumerate().map(|(idx, one)| {
+        let said = |at: &str| one.get(at).and_then(Value::as_str);
+        let key = said("key").unwrap_or_default();
+        let label = match spec {
+            Some(spec) => binder::render_label(spec, &callable.request, &request, &references, idx, key, false),
+            None if key.is_empty() => String::new(),
+            None => format!("<{key}>"),
+        };
+        CanonicalMedia {
+            slot: idx + 1,
+            role: said("role").unwrap_or("reference").to_owned(),
+            kind: said("type").unwrap_or("image").to_owned(),
+            label,
+            asset: said("file").unwrap_or_default().to_owned(),
+            description: said("description").map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned),
+        }
+    }).collect();
+    let unnamed = |role: &str, kind: &str, asset: String| CanonicalMedia {
+        slot: 1, role: role.to_owned(), kind: kind.to_owned(), label: String::new(), asset, description: None,
+    };
+    // What it edits is bound apart from the prompt's mentions. The rewriter hears its role and which it is, without a label its words
+    // could take for one of theirs. Only images are attached to the vision model.
+    let edit_mode = edits.as_ref().and_then(|_| request.get("edit")?.as_str().map(str::to_owned));
+    if let Some((kind, asset)) = edits {
+        media.insert(0, unnamed("edit", kind, asset));
+    }
+    // The frames it starts from or ends at, likewise.
+    for role in ["first_frame", "last_frame"] {
+        if let Some(asset) = file_at(payload, role).filter(|file| file.starts_with("sha256:"))
+            && !media.iter().any(|one| one.asset == asset && one.role == role)
+        {
+            media.push(unnamed(role, "image", asset.to_owned()));
+        }
+    }
+    media.iter_mut().enumerate().for_each(|(at, one)| one.slot = at + 1);
+    if is_blank_single_image_outpaint(payload.get("edit_frame").or_else(|| fields.get("edit_frame")), prompt, &media) {
+        return None;
+    }
     Some(CanonicalPrompt {
-        prompt: prompt_text,
-        media,
+        prompt: prompt.to_owned(),
         edit_mode,
-        negative_prompt,
-        aspect_ratio,
-        duration_s,
-        generate_audio,
-        hear_source_audio,
+        negative_prompt: words_at(payload, "negative_prompt").or_else(|| words_at(fields, "negative_prompt")),
+        aspect_ratio: words_at(payload, "aspect_ratio").or_else(|| words_at(fields, "aspect_ratio")),
+        duration_s: resolve_canonical_duration_s(callable, payload, Some(fields)),
+        generate_audio: resolve_canonical_bool(callable, "generate_audio", payload, Some(fields)),
+        hear_source_audio: resolve_canonical_bool(callable, "hear_source_audio", payload, Some(fields)),
+        media,
     })
 }
 

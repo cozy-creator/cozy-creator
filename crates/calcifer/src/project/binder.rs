@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use api::{
+    canonical_prompt::contains_media_label,
     error::{Error, Kind},
     interface::{Callable, Field, PromptSpec, Snap, Struct, Type, Wire},
     calcifer::project::{Pickup, Unused},
@@ -945,7 +946,7 @@ impl<'a> Binder<'a> {
         Ok(Some(match (ty.plain(), value) {
             (Type::Str, Value::String(text)) => json!(self.words(at, text)),
             (Type::Prompt(spec), Value::String(text)) => self.prompt(at, ptr, spec, text),
-            (Type::Prompt(_), Value::Object(_)) => value.clone(),
+            (Type::Prompt(spec), Value::Object(_)) => self.whole_prompt(spec, value),
             (Type::Asset(kind), _) if is_file(kind) => match self.slot(at, kind, value, false)?.into_iter().next() {
                 Some(named) => {
                     self.record_cut_slot(ptr, &named.file);
@@ -1519,19 +1520,8 @@ impl<'a> Binder<'a> {
             })
         };
 
-        // 1. Promote the first `<edit:...>` (`role == "edit"`) reference to index 0 BEFORE
-        //    numbering and `max` truncation so the edit target is always reference 1 (xs-253).
-        if spec.promote_edit_to_front {
-            if let Some(edit_idx) = state
-                .references
-                .iter()
-                .position(|r| r.get("role").and_then(Value::as_str) == Some("edit"))
-                && edit_idx > 0
-            {
-                let edit_ref = state.references.remove(edit_idx);
-                state.references.insert(0, edit_ref);
-            }
-        }
+        // 1. Before numbering and `max` truncation, so the edit target is always reference 1 (xs-253).
+        promote_edit(spec, &mut state.references);
 
         // 2. Enforce `spec.max` references. What's past it is left out, struck through on its box, and its mention leaves the text.
         if let Some(max_refs) = spec.max
@@ -1576,21 +1566,7 @@ impl<'a> Binder<'a> {
         }
 
         // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
-        let mut request_map = self.call.fields.clone();
-        for (k, v) in &self.bound.payload {
-            request_map.insert(k.clone(), v.clone());
-        }
-        let request_ctx = Value::Object(request_map);
-        let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(state.references.len());
-        for (idx, r) in state.references.iter().enumerate() {
-            let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-            let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
-            let rendered = render_label(
-                spec, &self.call.callable.request, &request_ctx, &state.references,
-                idx, display_name, carried.is_some(),
-            );
-            label_by_key.insert(key.to_owned(), rendered);
-        }
+        let label_by_key = self.labels(spec, &state.references, &state.names, carried.is_some());
 
         // 5. Render final prompt text from tokenized segments.
         let mut rendered_text = if state.characters.is_empty() {
@@ -1607,6 +1583,59 @@ impl<'a> Binder<'a> {
         state.said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(state.nothing);
         json!({"text": rendered_text, "references": state.references})
+    }
+
+    /// Each reference's label by its key, in the order they stand.
+    fn labels(&self, spec: &PromptSpec, references: &[Value], names: &HashMap<String, String>, enhanced: bool) -> HashMap<String, String> {
+        let mut request = self.call.fields.clone();
+        request.extend(self.bound.payload.iter().map(|(at, value)| (at.clone(), value.clone())));
+        let request = Value::Object(request);
+        let mut labels = HashMap::with_capacity(references.len());
+        for (idx, reference) in references.iter().enumerate() {
+            let key = reference.get("key").and_then(Value::as_str).unwrap_or_default();
+            let name = names.get(key).map_or(key, String::as_str);
+            labels.entry(key.to_owned()).or_insert_with(|| render_label(spec, &self.call.callable.request, &request, references, idx, name, enhanced));
+        }
+        labels
+    }
+
+    /// A prompt given with its own references (`{text, references}`), as a run may give it: where its words name one, its label goes, and
+    /// the edited one comes first, as in a box's (cl-1804). Words that hold a label already are for the order given: they stay, as names
+    /// do that a model reads itself.
+    fn whole_prompt(&self, spec: &PromptSpec, written: &Value) -> Value {
+        if spec.labels.is_empty() {
+            return written.clone();
+        }
+        let mut references = references_of(written);
+        let text = written.get("text").and_then(Value::as_str).unwrap_or_default();
+        let labels = self.labels(spec, &references, &HashMap::new(), false);
+        if labels.iter().any(|(key, label)| *label != format!("<{key}>") && contains_media_label(text, label)) {
+            return written.clone();
+        }
+        let mut named = false;
+        let tokens = tokenize_prompt_mentions(text, &mut |inner| {
+            let Some(mention) = graph::mention(inner).filter(|mention| mention.is_edit() || mention.role.is_reference()) else { return PromptAction::Keep };
+            let wanted = canonical_media_key(graph::strip_role(inner).1);
+            let is_it = |key: &str| canonical_media_key(key) == wanted;
+            let Some(one) = references.iter_mut().find(|one| one.get("key").and_then(Value::as_str).is_some_and(is_it)) else { return PromptAction::Keep };
+            if mention.is_edit() {
+                one["role"] = json!("edit");
+            }
+            named = true;
+            PromptAction::BoundRef { key: one["key"].as_str().unwrap_or_default().to_owned() }
+        });
+        if !named {
+            return written.clone();
+        }
+        promote_edit(spec, &mut references);
+        let mut text = render_tokenized_prompt(tokens, &self.labels(spec, &references, &HashMap::new(), false));
+        if spec.renders_description() {
+            text = collapse_inline_spaces(&text);
+        }
+        let mut prompt = written.clone();
+        prompt["text"] = json!(text);
+        prompt["references"] = Value::Array(references);
+        prompt
     }
 
     /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
@@ -2436,6 +2465,30 @@ pub(crate) fn canonical_media_key(key: &str) -> String {
     match super::graph::mention(key) {
         Some(m) => m.spelled(&name_key(m.name)).to_ascii_lowercase(),
         None => name_key(key),
+    }
+}
+
+/// The references of a prompt given as an object, in order. They're a list, or a map by key whose values may be just the file.
+pub(crate) fn references_of(prompt: &Value) -> Vec<Value> {
+    match prompt.get("references") {
+        Some(Value::Array(items)) => items.clone(),
+        Some(Value::Object(by_key)) => by_key.iter().filter_map(|(key, one)| match one {
+            Value::Object(one) => {
+                let mut one = one.clone();
+                one.entry("key").or_insert_with(|| json!(key));
+                Some(Value::Object(one))
+            }
+            Value::String(file) if !file.trim().is_empty() => Some(json!({"key": key, "file": file.trim(), "role": "reference", "type": "image"})),
+            _ => None,
+        }).collect(),
+        _ => vec![],
+    }
+}
+
+/// Puts the first reference that's edited in front, where the package wants it.
+fn promote_edit(spec: &PromptSpec, references: &mut [Value]) {
+    if spec.promote_edit_to_front && let Some(at) = references.iter().position(|one| one.get("role").and_then(Value::as_str) == Some("edit")) {
+        references[..=at].rotate_right(1);
     }
 }
 
