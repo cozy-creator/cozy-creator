@@ -109,7 +109,6 @@ pub use crate::geometry::{
     load_full_res_edit_snapback_source, patch_token_count,
     prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
     prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
-    preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
     should_apply_in_place_edit_snapback,
 };
 pub use crate::staged_media::{

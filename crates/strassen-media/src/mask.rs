@@ -206,15 +206,41 @@ pub fn gaussian_blur_mask_separable_f32(
     height: usize,
     sigma: f32,
 ) -> Result<Vec<f32>> {
-    let plane = validate_mask_slice(mask, width, height, "inpaint mask")?;
+    gaussian_blur_plane_separable_f32(mask, width, height, sigma, true)
+}
+
+/// Smooth an arbitrary signed `[height * width]` `f32` plane with a separable 1D Gaussian kernel
+/// (`sigma > 0`, truncated at `ceil(3 * sigma)`, edge-clamped) WITHOUT clamping values to
+/// `[0.0, 1.0]`, preserving signed residuals (e.g. negative low-frequency shadow diffs in `[-1, 1]`).
+pub(crate) fn gaussian_blur_plane_unclamped_f32(
+    values: &[f32],
+    width: usize,
+    height: usize,
+    sigma: f32,
+) -> Result<Vec<f32>> {
+    gaussian_blur_plane_separable_f32(values, width, height, sigma, false)
+}
+
+fn gaussian_blur_plane_separable_f32(
+    values: &[f32],
+    width: usize,
+    height: usize,
+    sigma: f32,
+    clamp_unit: bool,
+) -> Result<Vec<f32>> {
+    let plane = validate_mask_slice(values, width, height, "inpaint mask")?;
     if !sigma.is_finite() || sigma < 0.0 || sigma > MAX_BLUR_SIGMA {
         return Err(MediaError::Config(format!(
             "Gaussian mask blur sigma must be finite and in 0.0..={MAX_BLUR_SIGMA}, got {sigma}"
         )));
     }
-    let clamped: Vec<f32> = mask.iter().map(|&v| v.clamp(0.0, 1.0)).collect();
+    let src: Vec<f32> = if clamp_unit {
+        values.iter().map(|&v| v.clamp(0.0, 1.0)).collect()
+    } else {
+        values.to_vec()
+    };
     if sigma == 0.0 {
-        return Ok(clamped);
+        return Ok(src);
     }
 
     let sigma_f64 = f64::from(sigma);
@@ -244,9 +270,13 @@ pub fn gaussian_blur_mask_separable_f32(
             for (ki, &kw) in kernel.iter().enumerate() {
                 let dx = ki as isize - radius as isize;
                 let xi = (x as isize + dx).clamp(0, w_max) as usize;
-                acc += f64::from(clamped[row + xi]) * kw;
+                acc += f64::from(src[row + xi]) * kw;
             }
-            horiz[row + x] = acc.clamp(0.0, 1.0) as f32;
+            horiz[row + x] = if clamp_unit {
+                acc.clamp(0.0, 1.0) as f32
+            } else {
+                acc as f32
+            };
         }
     }
 
@@ -261,7 +291,11 @@ pub fn gaussian_blur_mask_separable_f32(
                 let yi = (y as isize + dy).clamp(0, h_max) as usize;
                 acc += f64::from(horiz[yi * width + x]) * kw;
             }
-            out[dst_row + x] = acc.clamp(0.0, 1.0) as f32;
+            out[dst_row + x] = if clamp_unit {
+                acc.clamp(0.0, 1.0) as f32
+            } else {
+                acc as f32
+            };
         }
     }
     Ok(out)

@@ -254,6 +254,19 @@ fn resize_identity_if_needed(rgb: &[u8], w: u32, h: u32, vw: u32, vh: u32) -> Au
         .map_err(|e| invalid_op("prepare_edit_frame", e))
 }
 
+/// Whether Workflow (1) pure outpaint on `minimax-h3-image` should capture the prepared source
+/// canvas for post-decode `paste_original_rgba8` (`cr-709`): always true whenever either pixel
+/// paste-back is allowed (`<= 1.25x` scale) or early latent clamping is active (colour-only match
+/// when enlarged `> 1.25x`), regardless of `<= 4 MP` vs `> 4 MP` (`can_latent_blend`).
+#[inline]
+pub(crate) fn should_capture_h3_outpaint_source(
+    interior_preserve: bool,
+    paste_allowed: bool,
+    can_latent_blend: bool,
+) -> bool {
+    interior_preserve && (paste_allowed || can_latent_blend)
+}
+
 // ============================================================================
 // Pure `#[entrypoint]` (`_/minimax-h3-image::generate`)
 // ============================================================================
@@ -303,6 +316,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         refined_text,
         outpaint_mask,
         raw_edit_source,
+        outpaint_paste,
         sample_input,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
@@ -335,6 +349,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             },
         )?;
         let refined_text = req.import(ckpt.refined_text).await?;
+        let outpaint_paste = interior_preserve && ckpt.meta.outpaint_paste;
         (
             ckpt.meta.target_width,
             ckpt.meta.target_height,
@@ -349,6 +364,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             refined_text,
             ckpt.outpaint_mask,
             ckpt.edit_source,
+            outpaint_paste,
             H3ImageSampleInput::Resumed {
                 start_step: ckpt.next_step,
                 state: ckpt.state,
@@ -418,7 +434,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 .first()
                 .is_some_and(|&(vw, vh, _)| vw == target_width && vh == target_height);
         let raw_edit_source = build_edit_preserve_source(
-            paste_allowed && (H3_IMAGE_OUTPAINT_BLEND == OutpaintBlendMode::PixelPaste || !can_latent_blend),
+            should_capture_h3_outpaint_source(interior_preserve, paste_allowed, can_latent_blend),
             &ref_decoded,
         )?;
         let (target_lat_h, target_lat_w) =
@@ -560,6 +576,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             refined_text,
             outpaint_mask,
             raw_edit_source,
+            paste_allowed,
             H3ImageSampleInput::Fresh {
                 cond_rows_f32,
                 target_rows_f32,
@@ -660,6 +677,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
                 ref_grids: ref_even_grids,
                 ref_compressed_coords,
                 primary_ref_rope_offset,
+                outpaint_paste,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),
@@ -700,6 +718,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             decode_op_name: "h3_image_vae_decode",
             output_tap_name: TAP_H3_IMAGE_OUTPUT,
             output_format: norm.output_format,
+            outpaint_paste,
             in_place_snapback,
         },
     )
@@ -1324,5 +1343,20 @@ mod tests {
         assert!(applied_crop.overlap_tok_rect.is_none());
         assert!(applied_crop.unpadded_placement.is_none());
         assert_eq!((crop_refs[0].0, crop_refs[0].1), (128, 128));
+    }
+
+    #[test]
+    fn pure_outpaint_captures_source_for_paste_on_both_4mp_and_above_4mp() {
+        // <= 4 MP pure outpaint (`can_latent_blend == true`, `paste_allowed == true`) MUST capture
+        // `raw_edit_source` for `paste_original_rgba8` identically to > 4 MP (`can_latent_blend == false`)!
+        assert!(should_capture_h3_outpaint_source(true, true, true));
+        assert!(should_capture_h3_outpaint_source(true, true, false));
+        // <= 4 MP enlarged > 1.25x (`paste_allowed == false`, `can_latent_blend == true`) still
+        // captures `raw_edit_source` for colour-only matching (`outpaint_paste = false`).
+        assert!(should_capture_h3_outpaint_source(true, false, true));
+        assert!(!should_capture_h3_outpaint_source(true, false, false));
+        // Workflow (2) edit + expand (`interior_preserve == false`) never captures paste source.
+        assert!(!should_capture_h3_outpaint_source(false, true, true));
+        assert!(!should_capture_h3_outpaint_source(false, true, false));
     }
 }
