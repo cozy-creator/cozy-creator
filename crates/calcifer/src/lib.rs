@@ -111,6 +111,8 @@ pub(crate) struct Calcifer {
     run_owners: Mutex<HashMap<String, Option<project::RunOwner>>>,
     /// Open projects by id, held weakly: a project closes once nothing of it is active (`release_run`).
     project_owners: Mutex<HashMap<String, project::OpenProject>>,
+    /// Projects whose last lock ended their work, which they didn't say then (`end_unrecorded`).
+    ended_by_lock: Mutex<HashMap<String, EndedByLock>>,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -574,6 +576,13 @@ impl From<StoreError> for Stop {
     }
 }
 
+/// A lock that ended its project's work, which the project couldn't take down then (`Calcifer::end_unrecorded`).
+struct EndedByLock {
+    lock: String,
+    /// The project says so, and only Calcifer's own note of it is left.
+    said: bool,
+}
+
 /// The one task that drives a run here: what wakes it, and what stops it where it stands.
 struct Driver {
     wake: Arc<Notify>,
@@ -644,6 +653,7 @@ impl Calcifer {
             store,
             run_owners: Mutex::default(),
             project_owners: Mutex::default(),
+            ended_by_lock: Mutex::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -906,6 +916,8 @@ impl Calcifer {
         drop(routes);
         // Driver/export admission is idempotent.
         // Only what is routed: a run being recorded is driven by its submitter, one not yet owned once a later attach routes it.
+        // None of it goes on before what its last lock ended is written down (`end_unrecorded`).
+        if self.ends_by_lock(owner.project_id()) { return Ok(fresh); }
         for id in store.unsettled()? { if lock(&self.run_owners).contains_key(id.as_str()) { self.drive(id); } }
         for (id, _) in store.exports_owed()? { self.export(&id); }
         // Its runs without a machine missed whatever freed one while the project wasn't open.
@@ -927,6 +939,8 @@ impl Calcifer {
 
     /// A project something holds open, registered as `Projects` opens it.
     pub(crate) fn note_open(&self, owner: project::RunOwner) {
+        // What its last lock ended is known before anything finds its journal, also under a Calcifer before this one.
+        if !lock(&self.project_owners).contains_key(owner.project_id()) { let _ = self.lock_owes(owner.project_id()); }
         let mut owners = lock(&self.project_owners);
         let known = owners.get(owner.project_id()).is_some_and(|open| open.known);
         if !owners.get(owner.project_id()).is_some_and(|open| open.is(&owner)) { owners.insert(owner.project_id().into(), owner.open(false, known)); }
@@ -1449,6 +1463,61 @@ impl Calcifer {
     /// (cl-1259).
     pub(crate) fn cancel_unanswered_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<Vec<u64>, Error> {
         cancel_unanswered!(self, store, machine)
+    }
+
+    /// A lock ends `project`'s work though its database takes nothing (cl-1733): each run is stopped at its machine, and as the project opens
+    /// next, its runs are canceled and what waits goes (`project::end_locked`). What was ordered for it buys nothing more. The runs' numbers,
+    /// and whether that's kept past this Calcifer.
+    pub(crate) async fn end_unrecorded(self: &Arc<Self>, project: &str) -> Result<(Vec<u64>, bool), Error> {
+        let id = RunId::mint(random()).to_string();
+        lock(&self.ended_by_lock).insert(project.to_owned(), EndedByLock { lock: id.clone(), said: false });
+        let kept = self.store.ended_by_lock(project, &id).inspect_err(|error| warn!("that a lock ended a project's work isn't kept: {error}")).is_ok();
+        let Some(owner) = self.owner_of(project) else { return Ok((vec![], kept)) };
+        let store = owner.store()?;
+        if let Some(machines) = self.machines() {
+            for run in store.unplaced()?.into_iter().filter(|run| run.wants != "any") { machines.call_off(&machines::Machines::project_run_order_key(&run.id)); }
+            owner.orders().iter().for_each(|order| machines.call_off(order));
+        }
+        let going: Vec<RunId> = store.unsettled()?.into_iter().chain(store.unsettled_here()?).collect();
+        futures_util::future::join_all(going.iter().map(|id| self.tell_cancel(id))).await;
+        let mut numbers = vec![];
+        for id in going { numbers.extend(store.run(id.as_str())?.map(|row| row.number)); }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Ok((numbers, kept))
+    }
+
+    /// The runs without a machine that one is chosen or rented for: none that its project's lock ended, though the project doesn't say so yet.
+    pub(crate) fn unplaced(&self) -> store::Result<Vec<RunRow>> {
+        let runs = self.each_store(|store| store.unplaced())?.into_iter().flatten();
+        Ok(runs.filter(|run| !self.ends_by_lock(&run.owner)).collect())
+    }
+
+    /// Whether `project`'s last lock ended its work and the project doesn't say so yet. Until then nothing of it goes on, and it takes nothing
+    /// new (`ProjectStore::admit_new_work`).
+    pub(crate) fn ends_by_lock(&self, project: &str) -> bool { lock(&self.ended_by_lock).get(project).is_some_and(|ended| !ended.said) }
+
+    /// Which lock that was, one under a Calcifer before this one too. One that the project says already is noted no more.
+    pub(crate) fn lock_owes(&self, project: &str) -> store::Result<Option<String>> {
+        let known = lock(&self.ended_by_lock).get(project).map(|ended| (ended.said, ended.lock.clone()));
+        match known {
+            Some((false, id)) => Ok(Some(id)),
+            Some((true, _)) => { self.lock_said(project); Ok(None) }
+            None => {
+                let owes = self.store.lock_owes(project)?;
+                if let Some(id) = &owes { lock(&self.ended_by_lock).entry(project.to_owned()).or_insert(EndedByLock { lock: id.clone(), said: false }); }
+                Ok(owes)
+            }
+        }
+    }
+
+    /// The project says so now, and its work goes on, also if Calcifer's own disk keeps the note: the project knows which lock it was.
+    pub(crate) fn lock_said(&self, project: &str) {
+        if let Some(ended) = lock(&self.ended_by_lock).get_mut(project) { ended.said = true; }
+        match self.store.lock_paid(project) {
+            Ok(()) => drop(lock(&self.ended_by_lock).remove(project)),
+            Err(error) => warn!("a project says now what its lock ended, and Calcifer can't note that: {error}"),
+        }
     }
 
     /// What Calcifer still owes, which a next Calcifer would resume: every unsettled run's id,

@@ -180,11 +180,21 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 /// and waits out, and a landing is owed.
 pub(super) fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DiskFull) => Error::new(Kind::Unavailable, super::folder::DISK_FAILED, "This project's disk is full, so Cozy couldn't save it.")
+            .cause(e.to_string()).remedy("Make room on the disk."),
+        Some(rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::ReadOnly) => Error::new(Kind::Unavailable, super::folder::DISK_FAILED, err(at, e).into_message())
+            .remedy("Make room on its disk, or copy the project's folder to another one and open it there."),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
-        Some(rusqlite::ErrorCode::DiskFull) => err(at, e).remedy("Make room on its disk, then try again."),
         _ => err(at, e),
     }
+}
+
+/// Whether the disk refused what `e` failed at, not another program or the database itself: it's full, over a quota (an I/O error to
+/// SQLite), read-only or broken, or has no room for the log beside a database.
+pub(crate) fn by_disk(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
+    matches!(e.sqlite_error_code(), Some(DiskFull | SystemIoFailure | ReadOnly | CannotOpen))
 }
 
 pub(super) const SHUT: &str = "project_shut";

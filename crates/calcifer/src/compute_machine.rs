@@ -913,11 +913,16 @@ pub(crate) mod tests {
         pub(crate) told: Arc<Told>,
     }
 
-    /// What it heard of views that are gone. While it's `away` it answers neither that nor what its status is.
+    /// What it heard: of views that are gone, and which runs it was sent and told to cancel. While it's `away` it answers neither the first nor
+    /// what its status is.
     #[derive(Default)]
     pub(crate) struct Told {
         pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
+        pub(crate) sent: std::sync::Mutex<Vec<String>>,
+        pub(crate) canceled: std::sync::Mutex<Vec<String>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
+        /// How each run ended there. None: they go on.
+        pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
         pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
         /// The bytes of what a run of it made, by the run's id here and the output's name; any other's are the same few.
@@ -1016,6 +1021,7 @@ pub(crate) mod tests {
             _placed: &'a crate::placement::Placed,
             batch: &'a v1::RunBatch,
         ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
+            self.told.sent.lock().unwrap().extend(batch.runs.iter().map(|run| run.id.clone()));
             let states = batch
                 .runs
                 .iter()
@@ -1053,7 +1059,8 @@ pub(crate) mod tests {
                         ..Default::default()
                     }),
                 };
-                Ok(Box::pin(futures_util::stream::iter(vec![Ok(first)])) as MachineStream<v1::RunEvent>)
+                let end = self.told.ended.lock().unwrap().clone().map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
+                Ok(Box::pin(futures_util::stream::iter(std::iter::once(first).chain(end).map(Ok))) as MachineStream<v1::RunEvent>)
             })
         }
 
@@ -1130,6 +1137,7 @@ pub(crate) mod tests {
         }
 
         fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+            self.told.canceled.lock().unwrap().push(id.to_owned());
             let id = id.to_owned();
             Box::pin(async move {
                 Ok(v1::RunState {

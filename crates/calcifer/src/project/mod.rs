@@ -52,7 +52,9 @@ mod jobs;
 pub(crate) mod journal;
 pub(crate) mod key;
 pub(crate) use db::BusyTimeoutGuard;
-pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
+pub(crate) use db::by_disk;
+pub(crate) use folder::DISK_FAILED;
+pub(crate) use journal::{OpenProject, ProjectStore, RunOwner, UNSAID};
 mod keyed;
 mod media_refs;
 mod character;
@@ -269,6 +271,10 @@ pub(crate) struct Project {
     walker: Mutex<Walker>,
     /// Whether its one walker is going. Admission and the terminal board share this lock.
     walking: Mutex<bool>,
+    /// Held by who has it say what its last lock ended, and whether a task goes on trying (`journal::make_up`).
+    making_up: Mutex<bool>,
+    /// Until then: why it can't, as its person reads it.
+    unsaid: Mutex<Option<String>>,
     /// What's done for its chats, by whom it's for: an answer's calls (`chat_work`) or summary (`chat_fit`), a message in line (`chat_line`).
     /// Whether to look again once done.
     working: Mutex<HashMap<String, bool>>,
@@ -680,6 +686,8 @@ impl Projects {
                     told: Mutex::default(),
                     walker: Mutex::default(),
                     walking: Mutex::new(false),
+                    making_up: Mutex::default(),
+                    unsaid: Mutex::default(),
                     working: Mutex::default(),
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
@@ -1739,6 +1747,17 @@ pub(super) fn take_up(api: &Arc<Api>, store: &journal::ProjectStore) -> Result<(
     Ok(())
 }
 
+/// `project`'s last lock ended its work, which its database couldn't take (cl-1733): its runs are canceled and what waits goes now, as at any
+/// lock, and the project keeps that it was for `lock`: once, though Calcifer can't cross off its own note. How each run ended is for its
+/// machine to say: one that had finished keeps what it made.
+pub(super) fn end_locked(api: &Arc<Api>, project: &Arc<Project>, lock: &str) -> Result<(), Error> {
+    if project.folder.last_unsaved_lock()?.as_deref() == Some(lock) { return Ok(()); }
+    api.calcifer.cancel_all(&project.id, true).map_err(|error| project.folder.said_of_journal(error))?;
+    let all = [format::ALL.to_owned()];
+    cancelled(api, project, &all, &[], &|name| format!("{name}: the project was locked")).map_err(|refused| refused.0)?;
+    project.folder.keep_unsaved_lock(lock)
+}
+
 /// What `store`'s project owes goes on if no walk of it is going: its Calcifer was started since, or its last walk stopped with an error.
 /// The new walk takes each job in afresh, as nothing follows what the last one had begun.
 fn carry_on(api: &Arc<Api>, store: &journal::ProjectStore, walking: &mut bool) -> Result<(), Error> {
@@ -2289,6 +2308,11 @@ impl Project {
 /// What render `ask` owes, as the walker's graph takes it.
 fn asked_of(ask: &Ask) -> walker::Asked {
     walker::Asked { takes: ask.takes.iter().map(|take| Named { key: take.key.clone(), asset: take.asset.clone(), approve: take.approve, reads: take.reads.clone() }).collect() }
+}
+
+/// What a project says while it can't take down that its last lock ended its renders (`journal::make_up`): they still look as if they were going.
+pub(super) fn lock_unsaid(why: &str) -> String {
+    format!("This project's last lock ended its renders, though some still look as if they were going: Cozy couldn't save that they ended.{why} Cozy keeps trying, and starts nothing new here until then.")
 }
 
 /// What a project and its render say while what landed can't go in.
@@ -4613,7 +4637,7 @@ fn stop_jobs(api: &Api, project: &Arc<Project>, wanted: &dyn Fn(&str, &str) -> b
         let Ok(Some(row)) = store.run_by_number(run) else { continue };
         if row.state != crate::store::State::Settled {
             // Inside a delete's act, `cancel` tells the machine now and keeps the request once the act lets the writer go.
-            api.calcifer.cancel(&row.id).map_err(|e| Error::new(Kind::Internal, "run_cancel", e.to_string()))?;
+            api.calcifer.cancel(&row.id).map_err(|error| project.folder.said_of_journal(error))?;
             canceled.push(run);
         }
     }
@@ -5625,6 +5649,7 @@ impl Walk {
             return Err(Error::new(Kind::Usage, "quote_unagreed", format!("{name}: a render that rents a machine needs the price you agreed to.")));
         };
         let api = self.host.api();
+        api.calcifer.project_store(&self.project.id).and_then(|store| store.admit_new_work()).map_err(|error| Refusal::from(error).0)?;
         let (project, id) = (Arc::downgrade(&self.project), ask.id.clone());
         let over: crate::rentals::Over =
             Arc::new(move || project.upgrade().is_some_and(|project| project.folder.walk_now().is_ok_and(|walk| !walk.walk.asks.iter().any(|mine| mine.id == id))));

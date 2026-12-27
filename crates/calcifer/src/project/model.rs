@@ -297,8 +297,9 @@ impl Model {
     pub(super) fn state(&self, project: &Project, assets: bool) -> ProjectState {
         let mut state = self.head.clone();
         // As it is this moment: it moves no revision, so the model worked out once per revision can't hold it (cl-837).
+        let unsaid = project.unsaid.lock().expect("unsaid lock").as_deref().map(super::lock_unsaid);
         let refused = project.folder.refusal().map(|error| format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()));
-        if let Some(why) = refused.or_else(|| project.folder.unsaved().map(|why| super::not_saved(&why))) {
+        if let Some(why) = unsaid.or(refused).or_else(|| project.folder.unsaved().map(|why| super::not_saved(&why))) {
             state.warnings.insert(0, api::calcifer::project::Warning::of_project(why));
         }
         state.busy = *project.walking.lock().expect("walking lock");

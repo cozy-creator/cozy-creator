@@ -433,6 +433,7 @@ fn locked(code: &str) -> Error {
         "project_busy" => ("project_busy", "The project's storage is busy for a moment. Try again."),
         "project_view_changed" => ("project_view_changed", "The project was locked and unlocked again while this was asked. Try again."),
         "project_inspection" => ("project_busy", "Cozy is checking the project's storage for a moment. Try again."),
+        crate::project::UNSAID => (crate::project::UNSAID, "This project takes nothing new yet: its last lock ended its renders, and Cozy couldn't save that. The project says why, and Cozy keeps trying."),
         "project_acting" => ("project_acting", "The project is busy with another change to it. Try again when that finishes."),
         "project_transition" => ("project_transition", "The project's storage is changing (it's locking, unlocking or converting). Try again when that finishes."),
         // Reached by a run alone (`/v1/runs/{id}`), a locked encrypted project and a plaintext one not open look alike here: nothing
