@@ -1369,16 +1369,17 @@ mod tests {
     use crate::fixture::convert_bytes_to_bf16;
     use crate::vae::tests::block_on_ready;
     use strassen::SmArch;
+    use strassen::author::facade::{SessionRequestHost, with_request};
     use strassen::author::{
         AuthorSession, MemoryWeightResolver, OperationId, ProbeWeightResolver, RequestSpec,
-        SessionRequestHost, derive_manifest_from_graph, with_request,
+        derive_manifest_from_graph,
     };
     use strassen::engine::Engine;
     use strassen::exec::{
         ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
     };
     use strassen::{DType, Layout};
-    use tensorfs::format::{Body, Location};
+    use tensorfs::format::{Body, Location, Tensor as CozyTensor};
 
     fn add_wb(
         r: &mut MemoryWeightResolver,

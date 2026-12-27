@@ -1536,10 +1536,10 @@ mod tests {
     use crate::vae::tests::{block_on_ready, sized_weights_with};
     use std::sync::Arc;
     use strassen::SmArch;
+    use strassen::author::facade::{SessionRequestHost, with_request};
     use strassen::author::{
         AuthorSession, CheckpointWeightStore, MemoryWeightResolver, OperationId,
-        ProbeWeightResolver, RequestSpec, SessionRequestHost, WeightResolver,
-        derive_manifest_from_graph, with_request,
+        ProbeWeightResolver, RequestSpec, WeightResolver, derive_manifest_from_graph,
     };
     use strassen::engine::Engine;
     use strassen::exec::{
