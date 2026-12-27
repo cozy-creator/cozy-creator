@@ -834,7 +834,6 @@ export interface Ideogram46GenerateRequest {
   seed?: number | null;
   steps?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
-  mask?: ModelMediaInput | null;
 }
 
 /** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
@@ -844,7 +843,6 @@ export interface Ideogram46ImageRequest {
   megapixels?: 1 | 2 | 4 | 8 | 16;
   seed?: number | null;
   edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
-  mask?: ModelMediaInput | null;
 }
 
 /** Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */

@@ -228,7 +228,7 @@ async fn drive(api: Arc<Api>, project: Arc<Project>, key: String, mut working: W
 /// Message `key` asked, if its turn has come.
 async fn step(api: &Arc<Api>, project: &Arc<Project>, key: &str) -> Result<(), Error> {
     // A locked project keeps it for when it's opened again.
-    if vault::admit_work(project).await.is_err() {
+    if vault::closes(project).await {
         return Ok(());
     }
     let lock = project.folder.lock()?;
@@ -245,7 +245,7 @@ async fn step(api: &Arc<Api>, project: &Arc<Project>, key: &str) -> Result<(), E
     match asks(api, project, &message, &name, turn).await {
         Err(error) if !matches!(error.code.as_str(), RACED | PLAN_CHANGED | GONE | "file_held" | "project_io") => {
             // Not its fault: the project was locked under it.
-            if vault::admit_work(project).await.is_err() { Ok(()) } else { holds(project, &message, Some(error)) }
+            if vault::closes(project).await { Ok(()) } else { holds(project, &message, Some(error)) }
         }
         asked => asked,
     }
@@ -374,6 +374,13 @@ pub(super) fn locked(api: &Api, project: &Project) -> Result<(), Error> {
             hold(&mut walk.walk.messages, |_| true);
         })
     })
+}
+
+/// Whether question `turn` of box `name` is in line, as `locked` kept it.
+pub(super) fn is_kept(project: &Project, name: &str, turn: &chat::Turn) -> Result<bool, Error> {
+    let of = project.folder.reading_boxes(|written| written.get(name).map(unseen::id_of))?;
+    let walk = project.folder.walk_now()?;
+    Ok(walk.walk.messages.iter().any(|message| message.goes == Goes::Held && Some(&message.of) == of.as_ref() && message.after == turn.after && turn.prompt.as_str() == Some(&message.text)))
 }
 
 /// `messages` in a copy of their project, or in one another Calcifer had: they stay, for a person to send.

@@ -498,6 +498,7 @@ mod guide_tests {
         assert_eq!(write_guide_request(false, "", &mut list_md), ExitCode::SUCCESS);
         let list_md_str = String::from_utf8(list_md).unwrap();
         assert!(list_md_str.contains("flux-3-klein"));
+        assert!(list_md_str.contains("ideogram-4-6"));
         assert!(list_md_str.contains("qwen-image-2"));
         assert!(list_md_str.contains("minimax-h3"));
         assert!(list_md_str.contains("minimax-h3-image"));
@@ -510,7 +511,7 @@ mod guide_tests {
         assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
         let guides = parsed_list["guides"].as_array().unwrap();
         assert_eq!(guides.len(), api::guides::all().len());
-        assert_eq!(guides.len(), 5);
+        assert_eq!(guides.len(), 6);
 
         // Single lineage output (Markdown and JSON) and BrokenPipe safety.
         let mut qwen_md = Vec::new();

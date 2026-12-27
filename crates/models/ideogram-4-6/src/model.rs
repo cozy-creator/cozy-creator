@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 use strassen::author::{ProbeWeightResolver, WeightResolver, derive_manifest_from_graph};
+use strassen::diffusion::quantize_bf16;
 use strassen::exec::OpGraph;
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
@@ -32,36 +33,28 @@ use crate::config::{
 /// (`ln(1e4) / (half - 1)`), with `t` scaled by `1e4` for `input_range = (0.0, 1.0)`.
 pub fn ideogram46_sinusoidal_embedding_f32(t_unit: &[f32], dim: usize) -> Vec<f32> {
     let half = dim / 2;
-    let mut freqs = vec![0.0_f64; half];
-    if half > 1 {
-        let step = (10_000.0_f64).ln() / ((half - 1) as f64);
-        for (k, slot) in freqs.iter_mut().enumerate() {
-            *slot = (-(k as f64) * step).exp();
-        }
-    } else if half == 1 {
-        freqs[0] = 1.0;
-    }
-
+    let step = (10_000.0_f64.ln() / half.saturating_sub(1).max(1) as f64) as f32;
+    let freqs: Vec<f32> = (0..half).map(|k| (k as f32 * -step).exp()).collect();
     let mut out = vec![0.0_f32; t_unit.len() * dim];
-    for (b, &t) in t_unit.iter().enumerate() {
-        let scaled = 1e4_f64 * f64::from(t);
-        let row = b * dim;
-        for (k, &f) in freqs.iter().enumerate() {
-            let angle = scaled * f;
-            out[row + k] = angle.sin() as f32;
-            out[row + half + k] = angle.cos() as f32;
+    for (row, &t) in out.chunks_exact_mut(dim.max(1)).zip(t_unit) {
+        for (k, &freq) in freqs.iter().enumerate() {
+            (row[k], row[half + k]) = (1e4 * t * freq).sin_cos();
         }
     }
     out
 }
 
 /// Build a `[1, dim]` sinusoidal timestep [`HostTensor`] in `dtype` (usually `DType::Bf16`).
+///
+/// The original gives its model `t` in the weights' type (`t = t.to(param_dtype)`, `modeling_ideogram4_6.py:358`). In BF16
+/// that moves the later times by up to 0.002, which `1e4` makes 20 radians. The sampler's own times stay exact, as there.
 pub fn ideogram46_sinusoidal_host_tensor(
     t_unit: f32,
     dim: usize,
     dtype: DType,
 ) -> Result<HostTensor> {
-    let vals = ideogram46_sinusoidal_embedding_f32(&[t_unit], dim);
+    let t = if dtype == DType::Bf16 { quantize_bf16(t_unit) } else { t_unit };
+    let vals = ideogram46_sinusoidal_embedding_f32(&[t], dim);
     HostTensor::from_f32_as(&vals, [1, dim], dtype)
 }
 
@@ -962,9 +955,22 @@ mod tests {
         let ts = v4_6_turbo_12_timesteps(
             1024, 1024, 12, IDEOGRAM46_DEFAULT_MU, IDEOGRAM46_DEFAULT_STD, IDEOGRAM46_DEFAULT_ALPHA,
         );
-        assert_eq!(ts.len(), 13);
-        assert!(ts[0] < 0.001 && ts[12] > 0.999);
-        assert!(ts.windows(2).all(|w| w[0] < w[1]));
+        // `get_schedule_for_resolution((1024, 1024), known_mean=1.25, std=2.25, alpha=0.25)` over `make_step_intervals(12)`,
+        // from the last interval to the first.
+        let original = [
+            0.000_123_394_58, 0.008_939_369_6, 0.022_460_688, 0.042_526_3, 0.071_378_15, 0.112_043_32, 0.168_461_06,
+            0.245_434_9, 0.348_091_87, 0.480_267_35, 0.641_096_1, 0.819_825_1, 0.999_447_23_f32,
+        ];
+        assert_eq!(ts.len(), original.len());
+        assert!(ts.iter().zip(original).all(|(t, original)| (t - original).abs() < 1e-6), "{ts:?}");
+
+        // The model is shown 0.2454349 as BF16 has it, 0.24511719: `_sinusoidal_embedding(1e4 * t, 4608)`.
+        let shown = ideogram46_sinusoidal_host_tensor(ts[7], 4608, DType::F32).unwrap().to_f32().unwrap();
+        let rounded = ideogram46_sinusoidal_host_tensor(ts[7], 4608, DType::Bf16).unwrap().to_f32().unwrap();
+        for (k, original) in [(0, 0.666_575), (100, -0.134_62), (1000, 0.810_411), (2304, 0.745_438), (3000, 0.738_804_f32)] {
+            assert!((rounded[k] - original).abs() < 0.005, "{k}: {}", rounded[k]);
+        }
+        assert!((shown[100] - rounded[100]).abs() > 0.1, "BF16 changes nothing here");
 
         // T2I includes assistant generation prompt; I2I omits it.
         assert!(ideogram46_format_prompt("cat", false).ends_with("<|im_start|>assistant\n"));

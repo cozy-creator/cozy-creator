@@ -64,6 +64,20 @@ pub struct Evicted {
     pub idle: Duration,
 }
 
+/// What makes a collection: which models may go for it on a disk they share (`Store::goes`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum For {
+    /// A person asked for it.
+    Person,
+    /// A model that comes.
+    Model,
+    /// Whatever else is written.
+    Files,
+}
+
+/// What each digest is called (`Store::names`).
+pub(super) type Names = HashMap<String, BTreeSet<String>>;
+
 /// One checkpoint's uses together (`lanes`): last used when any of them was, kept by all.
 pub(super) struct Lane<'a> {
     pub uses: Vec<&'a Use>,
@@ -72,6 +86,16 @@ pub(super) struct Lane<'a> {
 }
 
 impl Lane<'_> {
+    /// All that the refs call it; none: a run's files.
+    pub(super) fn names(&self, names: &Names) -> BTreeSet<String> {
+        self.uses.iter().filter_map(|u| names.get(&u.name)).flatten().cloned().collect()
+    }
+
+    /// One of them, for people.
+    pub(super) fn name(&self, names: &Names) -> String {
+        self.names(names).pop_last().unwrap_or_else(|| format!("cache entry {}", &self.uses[0].name[..12]))
+    }
+
     /// Whether a root of `digest` holds this lane: it names the lane, or an object no other lane
     /// keeps (`count`: how many lanes keep each). A reader of another checkpoint holds the objects
     /// the two share, and those stay, but not this lane: H3's renders held what it shares with
@@ -410,30 +434,26 @@ impl Store {
         Ok(objects)
     }
 
-    /// The caller holds the collection fence for the whole mark and sweep.
-    pub(super) fn collect_locked(&self, need: u64, older_than: Duration) -> Result<Collected> {
-        self.collect(need, older_than, false)
-    }
-
-    /// As `collect_locked`, of the checkpoints only a guess brought (`Store::guess`) alone, least recently used first, as far
+    /// As `collect`, of the checkpoints only a guess brought (`Store::guess`) alone, least recently used first, as far
     /// as `need` asks: they go whether or not they free it all.
-    pub(super) fn collect_guessed(&self, need: u64) -> Result<Collected> {
+    pub(super) fn collect_guessed(&self, need: u64, room_for: For) -> Result<Collected> {
         self.ensure_not_reconciling()?;
         // With none, as on any store no guess has reached, there is nothing to walk for.
         if self.guesses().is_empty() {
             return Ok(Collected::default());
         }
-        self.collect(need, Duration::ZERO, true)
+        self.collect(need, Duration::ZERO, true, room_for)
     }
 
-    fn collect(&self, need: u64, older_than: Duration, guessed_only: bool) -> Result<Collected> {
+    /// The caller holds the collection fence for the whole mark and sweep.
+    pub(super) fn collect(&self, need: u64, older_than: Duration, guessed_only: bool, room_for: For) -> Result<Collected> {
         self.ensure_not_reconciling()?;
         let mut marked = self.roots()?;
         marked.extend(self.leased_digests());
         let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
         let (dropped, lanes) =
-            self.drop_uses(&mut uses, &marked, &objects, need, older_than, guessed_only)?;
+            self.drop_uses(&mut uses, &marked, &objects, need, older_than, guessed_only, room_for)?;
         for kept in uses {
             marked.extend(kept.digests);
             marked.insert(kept.name);
@@ -474,8 +494,8 @@ impl Store {
     /// Removes the lanes `need` asks for from the store and from `uses`, each logged. Least
     /// recently used unused for `older_than` go first, and only when, with unreferenced objects,
     /// they free `need` (`u64::MAX`: every one). A lane a root holds any of stays. What only a
-    /// guess brought (`Store::guess`) goes before any a call read; `guessed_only`: those alone.
-    #[allow(clippy::type_complexity)]
+    /// guess brought (`Store::guess`) goes before any a call read; `guessed_only`: those alone. `room_for`: which may go at all (`Store::goes`).
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn drop_uses(
         &self,
         uses: &mut Vec<Use>,
@@ -484,12 +504,14 @@ impl Store {
         need: u64,
         older_than: Duration,
         guessed_only: bool,
+        room_for: For,
     ) -> Result<(BTreeSet<String>, Vec<Evicted>)> {
         let none = (BTreeSet::new(), vec![]);
         let Some(since) = SystemTime::now().checked_sub(older_than).filter(|_| need > 0) else {
             return Ok(none);
         };
         let guessed = self.guesses();
+        let names = self.names();
         let is_guess = |lane: &Lane<'_>| lane.digests.iter().any(|digest| guessed.contains(*digest));
         let mut lanes = lanes(uses);
         lanes.sort_by_key(|lane| !is_guess(lane));
@@ -507,7 +529,7 @@ impl Store {
             if free >= need {
                 break;
             }
-            if *held || lane.used > since || (guessed_only && !is_guess(lane)) {
+            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), is_guess(lane), room_for) {
                 continue;
             }
             let mut bytes = 0;
@@ -524,7 +546,6 @@ impl Store {
         if free < need && need != u64::MAX && !guessed_only {
             return Ok(none);
         }
-        let names = if plan.is_empty() { HashMap::new() } else { self.names() };
         let mut dropped_lanes = vec![];
         for (lane, bytes) in &plan {
             for u in &lane.uses {
@@ -533,8 +554,7 @@ impl Store {
             for digest in lane.digests.iter().filter(|digest| guessed.contains(**digest)) {
                 let _ = fs::remove_file(self.root.join("uses").join(super::retention::GUESSED).join(digest));
             }
-            let name = lane.uses.iter().find_map(|u| names.get(&u.name)).cloned()
-                .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12]));
+            let name = lane.name(&names);
             let idle = lane.used.elapsed().unwrap_or_default();
             let why = if need == u64::MAX { "explicit collection".into() } else { format!("the disk {} short", size(need)) };
             tracing::info!("tensorfs: evicted {name}: {}, idle {} min, {why}", size(*bytes), idle.as_secs() / 60);
@@ -546,16 +566,16 @@ impl Store {
     }
 
     /// Each model lane the refs name, `org/name@release lane`, by its commit's digest and its
-    /// header's: what a use is, for people.
-    pub(super) fn names(&self) -> HashMap<String, String> {
-        let mut names = HashMap::new();
+    /// header's: what a use is, for people. One can have several names.
+    pub(super) fn names(&self) -> Names {
+        let mut names = Names::new();
         for model in self.refs().unwrap_or_default() {
             let lanes = model.releases.iter().flat_map(|r| r.lanes.iter().map(|(lane, tree)| (format!("{}@{} {lane}", model.name, r.version), tree)));
             for (name, tree) in lanes.chain(model.checkpoints.iter().map(|tree| (model.name.clone(), tree))) {
                 if let Some(header) = self.tree(tree).ok().and_then(|t| t.header().ok().map(|(_, h)| h.sha256.clone())) {
-                    names.insert(header, name.clone());
+                    names.entry(header).or_default().insert(name.clone());
                 }
-                names.insert(tree.sha256.clone(), name);
+                names.entry(tree.sha256.clone()).or_default().insert(name);
             }
         }
         names
@@ -931,7 +951,7 @@ mod drop_uses_tests {
         // Request 32 KiB freed: lanes A and B cannot free `shared` because it is root-pinned,
         // so GC MUST NOT overcount `shared` and MUST proceed to evict lane C as well.
         let _gc = store.gc_write();
-        let collected = store.collect_locked(32 << 10, Duration::ZERO).unwrap();
+        let collected = store.collect(32 << 10, Duration::ZERO, false, For::Person).unwrap();
 
         assert!(
             collected.uses.contains(&h_c.sha256),

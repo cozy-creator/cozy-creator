@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 use strassen_media::decode_image_file_rgb;
 
 use super::cache::{BenchCache, cozy_kernel_cache_key, fal_cache_key};
+use super::words;
 use super::schema::{
     CacheRecord, KernelTelemetry, ModelBenchSpec, PromptCase, compare_semver_versions,
     find_kernel_setting, gpu_profile, normalize_gpu_id, normalize_kernel_setting_id,
@@ -424,13 +425,16 @@ impl CozyRunner {
         let cache_key = super::cache::with_edit_roles(cache_key, &roles)?;
         let cache_key = super::cache::with_gpu_memory_limit(cache_key, self.cfg.gpu_memory_limit)?;
         let expected_steps = model.default_steps;
+        let fits = |hit: &CacheRecord| {
+            hit.status == "ok"
+                && words::of(hit).is_some()
+                && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
+                // Require cached records for models with a declared step schedule to carry a
+                // matching observed receipt step count rather than trusting requested steps (#5077).
+                && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
+        };
         if !self.cfg.refresh
-            && let Some(hit) = cache.get_record("cozy", &cache_key)?
-            && hit.status == "ok"
-            && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
-            // Require cached records for models with a declared step schedule to carry a
-            // matching observed receipt step count rather than trusting requested steps (#5077).
-            && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
+            && let Some(hit) = cache.find_cozy(&cache_key, fits)?
         {
             return Ok(hit);
         }
@@ -509,6 +513,7 @@ impl CozyRunner {
         let mut warm_times_s: Vec<f64> = Vec::new();
         let mut warm_exec_times_s: Vec<f64> = Vec::new();
         let mut kept_run_id: Option<String> = None;
+        let mut kept_show: Option<Value> = None;
         let mut output_blob: Option<String> = None;
         let mut output_sha: Option<String> = None;
         let mut width = case.width;
@@ -691,6 +696,9 @@ impl CozyRunner {
                             last_precision = Some(p.to_owned());
                         }
                     }
+                    if iter == 0 {
+                        kept_show = Some(show_val.clone());
+                    }
                     last_show_val = Some(show_val);
                 }
             } else {
@@ -791,8 +799,17 @@ impl CozyRunner {
             )?;
             super::cache::with_gpu_memory_limit(super::cache::with_edit_roles(effective, &roles)?, self.cfg.gpu_memory_limit)?
         } else {
-            cache_key
+            cache_key.clone()
         };
+
+        let read = kept_show.map(|show| words::keep(&mut metadata, model.cozy_target_for_case(case), &prompt_sent, &show));
+        let final_cache_key = match read.filter(|read| *read != prompt_sent) {
+            Some(read) => super::cache::with_words(final_cache_key, &read)?,
+            None => final_cache_key,
+        };
+        if final_cache_key != cache_key {
+            metadata.insert(super::cache::ASKED.into(), json!(cache_key));
+        }
 
         if !warm_exec_times_s.is_empty() {
             metadata.insert("warm_exec_times_s".to_owned(), json!(warm_exec_times_s));
@@ -952,7 +969,7 @@ fn completion_id(stdout: &str) -> Option<String> {
     }).or_else(|| extract_run_id(stdout))
 }
 
-fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
+pub(super) fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
     let (pkg, fn_name) = target.split_once('/')?;
     let builtin = api::builtins::find(pkg)?;
     builtin
@@ -2521,6 +2538,55 @@ esac
         let failed = bench.run_case(&cache, &model, &case, "raw", None).unwrap();
         assert_eq!(failed.status, "failed");
         assert!(failed.error.as_deref().unwrap().contains("rendered anew"), "{:?}", failed.error);
+    }
+
+    /// The Calcifer that sends a run writes the labels, so one machine's rows can hold either: `cozy` here reads the words as typed until there's a
+    /// file `labels`. A row with names isn't found again, and one with labels is, each under a key of its own. The run says in which lane it ran,
+    /// which nobody asked for.
+    #[test]
+    fn a_row_keeps_what_its_model_read_and_one_with_names_isnt_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 32 * 32 * 3], 32, 32).unwrap();
+        fs::write(dir.path().join("out.png"), &png).unwrap();
+        let mut case = synthetic_test_cases().into_iter().find(|case| case.id == "edit").unwrap();
+        case.ref_paths = vec![cache.put_blob_bytes(&png, "png").unwrap().1];
+        case.cozy_prompt = Some("Edit <edit:ref1>: a red scarf".to_owned());
+        let mut model = find_model_spec("flux.3-klein").unwrap();
+        model.default_steps = None;
+        let script = format!(
+            r#"#!/bin/sh
+cd "{}" || exit 1
+case "$1 $2" in
+  "run show") read='Edit <edit:ref1>: a red scarf'; [ -e labels ] && read='Edit image 1: a red scarf'
+    echo "{{\"id\": \"$3\", \"status\": \"completed\", \"result\": {{\"prompt\": \"$read\"}}, \"measurements\": {{\"models\": [{{\"slot\": \"model\", \"lane\": \"int8\"}}]}}}}" ;;
+  "run "*)
+    echo >> runs
+    while [ $# -gt 0 ]; do
+      case "$1" in -o) cp out.png "$2/out.png" ;; esac
+      shift
+    done
+    echo '{{"type": "run.completed", "run": {{"id": "R-1"}}}}' ;;
+esac
+"#,
+            dir.path().display()
+        );
+        fs::write(dir.path().join("cozy.sh"), script).unwrap();
+        let cozy_bin = dir.path().join("cozy");
+        // `install` writes it, so no process forked here meanwhile holds it open.
+        assert!(Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy_bin).status().unwrap().success());
+        let bench = CozyRunner::new(CozyRunnerConfig { cozy_bin, warm_runs: 0, ..Default::default() });
+        let row = || bench.run_case(&cache, &model, &case, "raw", None).unwrap();
+        let runs = || fs::read_to_string(dir.path().join("runs")).unwrap().lines().count();
+
+        let typed = row();
+        assert_eq!((typed.status.as_str(), typed.metadata["prompt_read"].as_str(), words::of(&typed)), ("ok", Some("Edit <edit:ref1>: a red scarf"), None), "{:?}", typed.error);
+        fs::write(dir.path().join("labels"), "").unwrap();
+        let labelled = row();
+        assert_eq!((words::of(&labelled), labelled.lane.as_deref(), runs()), (Some("Edit image 1: a red scarf"), Some("int8"), 2));
+        assert_eq!((row().cache_key == labelled.cache_key, runs()), (true, 2), "found again");
+        assert_eq!(cache.list_records("cozy").unwrap().len(), 2, "the old row stays");
+        assert_eq!(cache.status().unwrap().apart, 1);
     }
 
     struct Asked {

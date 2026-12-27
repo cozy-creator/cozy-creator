@@ -435,8 +435,6 @@ pub struct Ideogram46GenerateRequest {
     pub steps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46GenerateEditFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mask: Option<MediaInput>,
 }
 
 impl ModelRequest for Ideogram46GenerateRequest {
@@ -467,8 +465,6 @@ pub struct Ideogram46ImageRequest {
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_frame: Option<Ideogram46ImageEditFrame>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mask: Option<MediaInput>,
 }
 
 impl ModelRequest for Ideogram46ImageRequest {

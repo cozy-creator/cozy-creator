@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{
     AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
     PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec,
-    StagedMedia, entrypoint_spec,
+    entrypoint_spec,
 };
 
 use crate::shared::{
@@ -25,8 +25,6 @@ pub struct GenerateInput {
     pub steps: Option<i64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(staged_media(image))]
-    pub mask: Option<StagedMedia>,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -41,8 +39,6 @@ pub struct ImageInput {
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(staged_media(image))]
-    pub mask: Option<StagedMedia>,
 }
 
 pub(super) const IDEOGRAM_COMPONENT_USE: &[(&str, &[&str])] = &[

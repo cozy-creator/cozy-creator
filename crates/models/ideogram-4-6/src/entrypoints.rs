@@ -2,7 +2,7 @@
 //! (`_/ideogram-4-6`): ZERO raw request JSON, ZERO double-parsing, ONE immutable resolved layout
 //! shared by admission & execution, native 4×4 reference patchify (`32 px` stride up to 16 MP),
 //! `cr-497` step-boundary pause/resume, `cr-665` Workflow (1)/(2) `edit_frame`, and `cr-667`
-//! automatic drift-less localized edit snapback (+ upstream `diff_snapback` for explicit masks).
+//! automatic drift-less localized edit snapback.
 
 #![forbid(unsafe_code)]
 
@@ -26,15 +26,11 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
     outpaint_paste_allowed, resolve_inherited_canvas_aspect, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::{
-    KEEP_TRANSPARENT_THRESHOLD, SourceImage, paste_original_rgba8,
-};
+use strassen_media::BINARY_MEGAPIXEL;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::fit::SizeRule;
-use strassen_media::image::{RgbImage, rgba8_to_rgb8};
-use strassen_media::resize::{
-    RoundingMode, cover_crop_region, resize_bilinear_planes_f32, resize_cover_crop_rgb8,
-    resize_cover_crop_rgba8,
-};
+use strassen_media::image::{WEBP_VP8L_MAX_DIMENSION, composite_rgba8_over_white, rgb8_to_rgba8};
+use strassen_media::resize::{RoundingMode, resize_bicubic_rgb8, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, concat_optional_tensors,
     decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
@@ -51,8 +47,8 @@ use strassen_model::prepare::{
 use strassen_model::staged_media::order_edit_reference;
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, ImageDitPrepareSummary,
-    ModelError, PrepareMeta, StagedMediaRegistration, StepCheckpointReader, StepCheckpointWriter,
-    TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
+    ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, image_dit_package,
     load_full_res_edit_snapback_source, resolve_prepared_or, should_apply_in_place_edit_snapback,
     vae_slot_mount,
@@ -60,7 +56,8 @@ use strassen_model::{
 
 use crate::config::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MEGAPIXELS, IDEOGRAM46_DEFAULT_MU,
-    IDEOGRAM46_DEFAULT_STD, IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_MAX_IMAGE_SIDE,
+    IDEOGRAM46_DEFAULT_STD, IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_MAX_ASPECT_RATIO,
+    IDEOGRAM46_MAX_IMAGE_PIXELS, IDEOGRAM46_MAX_IMAGE_SIDE,
     IDEOGRAM46_MAX_REFERENCE_TOKENS, IDEOGRAM46_MAX_STEPS, IDEOGRAM46_MAX_TEXT_TOKENS,
     IDEOGRAM46_MIN_IMAGE_SIDE, IDEOGRAM46_PIXEL_STRIDE, IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS,
     IDEOGRAM46_QWEN3_VL_MAX_LAYER, IDEOGRAM46_REF_PIXEL_STRIDE, Ideogram46Config,
@@ -73,7 +70,6 @@ use crate::model::{
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_host_tensor, ideogram46_step_forward,
     ideogram46_tokens_to_latent_nchw_ops,
 };
-use crate::snapback::{SnapbackParams, diff_snapback};
 
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
@@ -81,7 +77,6 @@ const TE_SLOT: &str = "text_encoder";
 const IDEOGRAM46_OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "ideogram_4_6.outlier_qk_layers";
 const IDEOGRAM46_CHECKPOINT_KIND: &str = "ideogram-4-6";
 const IDEOGRAM46_I2I_NOISE_DOMAIN: &str = "ideogram-4-6.i2i-noise-stream/1:";
-const IDEOGRAM46_MASK_ARTIFACT_ID: &str = "ideogram_mask";
 
 /// Default step count for Ideogram 4.6 (`12`, CFG-free `V4_6_TURBO_12`).
 pub const fn default_steps() -> usize {
@@ -154,7 +149,9 @@ pub fn ideogram46_latent_noise_spec(
 #[derive(Debug, Clone, PartialEq)]
 pub struct IdeogramResolvedLayout {
     pub common: ImageDitResolvedLayout,
-    pub mask_artifact_id: Option<String>,
+    /// The size the picture is given back at. An edit's has its source's own shape, which `common`'s canvas, on multiples of
+    /// 32 pixels, only comes near.
+    pub output: (u32, u32),
 }
 
 // ============================================================================
@@ -163,20 +160,20 @@ pub struct IdeogramResolvedLayout {
 
 #[entrypoint(package = "_/ideogram-4-6")]
 async fn generate(req: &mut Request<'_>, input: GenerateInput) -> Result<Image> {
-    let layout = resolve_ideogram_layout(req, "generate", || IdeogramPlanInput::from_generate(&input))?;
+    let layout = resolve_ideogram_layout(req, "generate", || generate_request(&input))?;
     run_ideogram_entrypoint(req, &layout).await
 }
 
 #[entrypoint(package = "_/ideogram-4-6")]
 async fn image(req: &mut Request<'_>, input: ImageInput) -> Result<Image> {
-    let layout = resolve_ideogram_layout(req, "image", || IdeogramPlanInput::from_image(&input))?;
+    let layout = resolve_ideogram_layout(req, "image", || image_request(&input))?;
     run_ideogram_entrypoint(req, &layout).await
 }
 
 fn resolve_ideogram_layout(
     req: &Request<'_>,
     entrypoint: &str,
-    fallback: impl FnOnce() -> IdeogramPlanInput,
+    fallback: impl FnOnce() -> ImageDitRequestInput,
 ) -> Result<Arc<IdeogramResolvedLayout>> {
     resolve_prepared_or(req, &format!("ideogram_4_6::{entrypoint}"), || {
         build_ideogram_layout(fallback(), (None, None), &PrepareMeta::default(), false)
@@ -236,6 +233,8 @@ fn ideogram_ref_prep_policy(
     }
 }
 
+/// The whole reference stretched to multiples of 32, as `_encode_reference_image` does (`image.resize(size, BICUBIC)`). Only
+/// what an `edit_frame` leaves of a picture can be longer than 6:1 here, and loses its ends instead.
 fn ideogram_standard_ref_rgba(
     rgba: &[u8],
     (src_w, src_h): (u32, u32),
@@ -245,157 +244,28 @@ fn ideogram_standard_ref_rgba(
         op: "ideogram_4_6::ref_size".into(),
         detail: e.to_string(),
     })?;
-    let buf = if src_w == sw && src_h == sh {
-        rgba.to_vec()
+    let (from, to) = ((src_w, src_h), (sw, sh));
+    let buf = if f64::from(src_w.max(src_h)) > IDEOGRAM46_MAX_ASPECT_RATIO * f64::from(src_w.min(src_h)) {
+        let [fw, fh, tw, th] = [from.0, from.1, to.0, to.1].map(|side| side as usize);
+        let cropped = resize_cover_crop_rgba8(rgba, fw, fh, tw, th, RoundingMode::HalfAwayFromZero);
+        cropped.map_err(|e| AuthorError::InvalidOp { op: "ideogram_4_6::ref_crop".into(), detail: e.to_string() })?
     } else {
-        resize_cover_crop_rgba8(
-            rgba,
-            src_w as usize,
-            src_h as usize,
-            sw as usize,
-            sh as usize,
-            RoundingMode::HalfAwayFromZero,
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "ideogram_4_6::ref_resize".into(),
-            detail: e.to_string(),
-        })?
+        stretched_rgba8(rgba, from, to)?
     };
     Ok((buf, None, sw, sh))
 }
 
-fn source_is_transparent(src: &SourceImage) -> bool {
-    if src.channels != 4 {
-        return false;
+fn stretched_rgba8(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Result<Vec<u8>> {
+    if from == to {
+        return Ok(rgba.to_vec());
     }
-    let total = src.width.saturating_mul(src.height);
-    if total == 0 {
-        return false;
-    }
-    let under_half = src
-        .pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| px[3] < 128)
-        .count();
-    (under_half as f64 / total as f64) > KEEP_TRANSPARENT_THRESHOLD
-}
-
-/// Apply explicit-mask `diff_snapback` safely across all `edit_frame` and alpha regimes:
-/// - **Outpaint (`ef.has_outpaint()`):** only applies when Workflow (1) pure outpaint produced a
-///   1:1 framed `raw_edit_source` (`interior_preserve && raw_edit_source.is_some()`), merging
-///   `user_mask` with `outpaint_mask` so outpainted margins stay editable. Workflow (2) unpadded
-///   edit+expand and Workflow (1) `> 1.25×` upscales (`raw_edit_source == None`) bypass cleanly so
-///   an unframed source is never stretched over an expanded canvas.
-/// - **Transparent cutouts:** bypasses cleanly when `source_is_transparent(src)` (`> 0.1%` pixels
-///   with `alpha < 128`), matching `cr-667`.
-/// - **Alpha preservation:** copies only RGB from `diff_snapback`, leaving RGBA8 alpha intact.
-#[allow(clippy::too_many_arguments)]
-fn apply_masked_diff_snapback_rgba8(
-    mut rgba_full: Vec<u8>,
-    eff_w: u32,
-    eff_h: u32,
-    user_mask_gray: &[u8],
-    mask_w: usize,
-    mask_h: usize,
-    edit_frame: Option<EditFrame>,
-    interior_preserve: bool,
-    outpaint_mask: Option<&[u8]>,
-    raw_edit_source: Option<&SourceImage>,
-    unframed_source: Option<&SourceImage>,
-) -> Result<Vec<u8>> {
-    let has_outpaint = edit_frame.is_some_and(|ef| ef.has_outpaint());
-    let chosen_src: &SourceImage = if has_outpaint {
-        if !interior_preserve {
-            tracing::info!(
-                "ideogram-4-6: bypassing masked diff_snapback on Workflow (2) unpadded edit+expand"
-            );
-            return Ok(rgba_full);
-        }
-        let Some(canvas) = raw_edit_source else {
-            tracing::info!(
-                "ideogram-4-6: bypassing masked diff_snapback on outpaint where original paste-back is disallowed (>1.25x upscale)"
-            );
-            return Ok(rgba_full);
-        };
-        canvas
-    } else if let Some(canvas) = raw_edit_source {
-        canvas
-    } else if let Some(src) = unframed_source {
-        src
-    } else {
-        return Ok(rgba_full);
-    };
-
-    if source_is_transparent(chosen_src) {
-        tracing::info!(
-            "ideogram-4-6: bypassing masked diff_snapback on transparent source cutout (cr-667 parity)"
-        );
-        return Ok(rgba_full);
-    }
-
-    let (ew, eh) = (eff_w as usize, eff_h as usize);
-    let merged_mask = merge_mask_with_outpaint(
-        user_mask_gray,
-        mask_w,
-        mask_h,
-        has_outpaint.then_some(outpaint_mask).flatten(),
-        ew,
-        eh,
-    )?;
-    let src_rgb = if chosen_src.channels == 4 {
-        rgba8_to_rgb8(&chosen_src.pixels)
-    } else {
-        chosen_src.pixels.clone()
-    };
-    let ref_rgb_data = if chosen_src.width == ew && chosen_src.height == eh {
-        src_rgb
-    } else {
-        resize_cover_crop_rgb8(
-            &src_rgb,
-            chosen_src.width,
-            chosen_src.height,
-            ew,
-            eh,
-            RoundingMode::HalfAwayFromZero,
-        )
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "ideogram_4_6::mask_snapback_resize".into(),
-            detail: e.to_string(),
-        })?
-    };
-    let ref_rgb = RgbImage::new(ew, eh, ref_rgb_data).map_err(|e| AuthorError::InvalidOp {
-        op: "ideogram_4_6::mask_snapback_src".into(),
+    let rgb = composite_rgba8_over_white(rgba);
+    let rgb = resize_bicubic_rgb8(&rgb, from.0 as usize, from.1 as usize, to.0 as usize, to.1 as usize);
+    let rgb = rgb.map_err(|e| AuthorError::InvalidOp {
+        op: "ideogram_4_6::stretch".into(),
         detail: e.to_string(),
     })?;
-    let out_rgb = RgbImage {
-        width: ew,
-        height: eh,
-        data: rgba8_to_rgb8(&rgba_full),
-    };
-    let snapped = diff_snapback(
-        &out_rgb,
-        &ref_rgb,
-        Some((&merged_mask, ew, eh)),
-        None,
-        SnapbackParams::default(),
-    )
-    .map_err(|e| AuthorError::InvalidOp {
-        op: "ideogram_4_6::diff_snapback".into(),
-        detail: e.to_string(),
-    })?;
-    for (dst, src_px) in rgba_full
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(snapped.data.as_chunks::<3>().0)
-    {
-        dst[0] = src_px[0];
-        dst[1] = src_px[1];
-        dst[2] = src_px[2];
-    }
-    Ok(rgba_full)
+    Ok(rgb8_to_rgba8(&rgb))
 }
 
 /// Inspect `layers.{i}.attention.{norm_q,norm_k}.weight` via
@@ -433,75 +303,6 @@ fn resolve_ideogram46_attention(req: &Request<'_>) -> DenseAttention {
         Some(layers) => base.with_outlier_layers(layers.iter().copied()),
         None => base,
     }
-}
-
-/// Extract a single-channel `[0, 255]` mask plane from RGBA8 pixels:
-/// - If RGB is uniformly black/zero while alpha varies (`any px[3] < 255`), extract alpha.
-/// - Otherwise compute Rec.601 luma `((77 * r + 150 * g + 29 * b + 128) >> 8) as u8`.
-fn extract_mask_gray_from_rgba8(mask_rgba: &[u8]) -> Vec<u8> {
-    let pixels = mask_rgba.as_chunks::<4>().0;
-    let rgb_all_zero = pixels.iter().all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0);
-    let alpha_varies = pixels.iter().any(|px| px[3] < 255);
-    if rgb_all_zero && alpha_varies {
-        pixels.iter().map(|px| px[3]).collect()
-    } else {
-        pixels
-            .iter()
-            .map(|px| {
-                let r = u32::from(px[0]);
-                let g = u32::from(px[1]);
-                let b = u32::from(px[2]);
-                ((77 * r + 150 * g + 29 * b + 128) >> 8) as u8
-            })
-            .collect()
-    }
-}
-
-fn merge_mask_with_outpaint(
-    user_gray: &[u8],
-    mw: usize,
-    mh: usize,
-    outpaint_mask: Option<&[u8]>,
-    ew: usize,
-    eh: usize,
-) -> Result<Vec<u8>> {
-    if mw == 0 || mh == 0 || user_gray.len() != mw * mh {
-        return Err(AuthorError::InvalidShape {
-            op: "ideogram_4_6::mask_crop".into(),
-            detail: format!(
-                "invalid user mask {mw}x{mh} (bytes={})",
-                user_gray.len()
-            ),
-        });
-    }
-    let crop = cover_crop_region(mw, mh, ew, eh).map_err(|e| AuthorError::InvalidOp {
-        op: "ideogram_4_6::mask_crop".into(),
-        detail: e.to_string(),
-    })?;
-    let mut cropped = Vec::with_capacity(crop.width * crop.height);
-    for y in 0..crop.height {
-        let row = (crop.y + y) * mw + crop.x;
-        for x in 0..crop.width {
-            cropped.push(f32::from(user_gray[row + x]));
-        }
-    }
-    let resized = if crop.width == ew && crop.height == eh {
-        cropped
-    } else {
-        resize_bilinear_planes_f32(&cropped, 1, crop.height, crop.width, eh, ew).map_err(|e| {
-            AuthorError::InvalidOp {
-                op: "ideogram_4_6::mask_resize".into(),
-                detail: e.to_string(),
-            }
-        })?
-    };
-    let mut merged = Vec::with_capacity(ew * eh);
-    for (idx, &v) in resized.iter().enumerate() {
-        let u = RoundingMode::HalfAwayFromZero.round_f32_to_u8(v);
-        let o = outpaint_mask.map_or(0, |om| om[idx]);
-        merged.push(u.max(o));
-    }
-    Ok(merged)
 }
 
 // ============================================================================
@@ -896,16 +697,17 @@ async fn run_ideogram_entrypoint<'r>(
     drop(raw_latent_nchw);
     let rgb_host = req.readback(&rgb_dev).await?;
     drop(rgb_dev);
-    let mut rgba_full = decoded_host_tensor_to_rgba8(
+    let decoded = decoded_host_tensor_to_rgba8(
         &rgb_host,
         vae_cfg.out_channels,
         eff_w,
         eff_h,
         "ideogram_4_6::decode",
     )?;
+    let mut rgba_full = stretched_rgba8(&decoded, (eff_w, eff_h), layout.output)?;
+    let (eff_w, eff_h) = layout.output;
 
     // 7. Post-decode edit preservation / Snapback:
-    //    - Explicit user `mask` (+ optional outpaint mask): upstream `diff_snapback`
     //    - Workflow (1) pure outpaint: crisp feathered `paste_original_rgba8`
     //    - In-place edit / pure crop (`<edit:name>`): `cr-667` drift-less localized edit snapback
     //    - Workflow (2) Edit + Canvas Expansion / plain multi-ref / T2I: raw output
@@ -915,42 +717,7 @@ async fn run_ideogram_entrypoint<'r>(
             &layout.common.effective_prompt,
             layout.common.references.len(),
         );
-    let rgba_out = if let (Some(mask_id), Some(primary_ref)) = (
-        layout.mask_artifact_id.as_deref(),
-        layout.common.references.first(),
-    ) {
-        let mask_handle = req.staged_image(mask_id)?;
-        let mask_img = req.open_image(&mask_handle).await?;
-        let mask_rgba = mask_img.to_rgba8()?;
-        let user_gray = extract_mask_gray_from_rgba8(&mask_rgba);
-        let has_outpaint = layout.common.edit_frame.is_some_and(|ef| ef.has_outpaint());
-        let unframed_source = if !has_outpaint && raw_edit_source.is_none() {
-            Some(
-                load_full_res_edit_snapback_source(
-                    req,
-                    &primary_ref.artifact_id,
-                    layout.common.edit_frame,
-                    "ideogram_4_6::mask_snapback_src",
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-        apply_masked_diff_snapback_rgba8(
-            rgba_full,
-            eff_w,
-            eff_h,
-            &user_gray,
-            mask_img.width() as usize,
-            mask_img.height() as usize,
-            layout.common.edit_frame,
-            interior_preserve_post,
-            outpaint_mask.as_deref(),
-            raw_edit_source.as_ref(),
-            unframed_source.as_ref(),
-        )?
-    } else if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
+    let rgba_out = if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
         &outpaint_mask,
         &raw_edit_source,
         &layout.common.edit_frame,
@@ -999,62 +766,89 @@ async fn run_ideogram_entrypoint<'r>(
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage` (0 Raw JSON!)
 // ============================================================================
 
-struct IdeogramPlanInput {
-    common: ImageDitRequestInput,
-    mask: Option<cozy_plugin_spec::StagedMedia>,
+fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
+    EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
 }
 
-impl IdeogramPlanInput {
-    fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
-        EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
-    }
+fn generate_request(i: &GenerateInput) -> ImageDitRequestInput {
+    let mut request = ImageDitRequestInput::for_prompt(
+        i.prompt.clone(),
+        i.aspect_ratio.clone(),
+        i.megapixels,
+        i.seed,
+        false,
+        i.edit_frame.as_ref().map(catalog_edit_frame),
+    );
+    request.steps = i.steps;
+    request
+}
 
-    fn from_generate(i: &GenerateInput) -> Self {
-        let mut c = ImageDitRequestInput::for_prompt(
-            i.prompt.clone(),
-            i.aspect_ratio.clone(),
-            i.megapixels,
-            i.seed,
-            false,
-            i.edit_frame.as_ref().map(Self::catalog_edit_frame),
-        );
-        c.steps = i.steps;
-        Self {
-            common: c,
-            mask: i.mask.clone(),
-        }
-    }
+fn image_request(i: &ImageInput) -> ImageDitRequestInput {
+    ImageDitRequestInput::for_prompt(
+        i.prompt.clone(),
+        i.aspect_ratio.clone(),
+        Some(i.megapixels as f64),
+        i.seed,
+        false,
+        i.edit_frame.as_ref().map(catalog_edit_frame),
+    )
+}
 
-    fn from_image(i: &ImageInput) -> Self {
-        let c = ImageDitRequestInput::for_prompt(
-            i.prompt.clone(),
-            i.aspect_ratio.clone(),
-            Some(i.megapixels as f64),
-            i.seed,
-            false,
-            i.edit_frame.as_ref().map(Self::catalog_edit_frame),
-        );
-        Self {
-            common: c,
-            mask: i.mask.clone(),
+/// The canvas of an edit and the size it's given back at. As in `pipeline_ideogram4_6.py`, the picture is made in the shape the
+/// reference is stretched to and stretched back to the source's own, so that it lies on its source: at the source's size, or
+/// at about `megapixels` if they're given.
+fn edit_sizes(source: (u32, u32), megapixels: Option<f64>) -> strassen_model::Result<((u32, u32), (u32, u32))> {
+    let reference = snap_reference_size(source.0, source.1);
+    let (canvas, output) = match megapixels {
+        None => (reference, source),
+        Some(megapixels) => {
+            let canvas = canvas_in_shape(reference, megapixels);
+            let pixels = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
+            let scale = (pixels(canvas) / pixels(source)).sqrt();
+            let side = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+            (canvas, (side(source.0), side(source.1)))
         }
+    };
+    if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
+        return Err(ModelError::InvalidInput(format!(
+            "the edited picture would be {}x{}, and WebP holds at most {WEBP_VP8L_MAX_DIMENSION} pixels a side; set `megapixels`",
+            output.0, output.1
+        )));
     }
+    Ok((canvas, output))
+}
+
+/// About `megapixels` on multiples of 16 in the shape of `like`. The long side follows from the short one as it was rounded, so
+/// the shape is kept to half a multiple of the long side.
+fn canvas_in_shape(like: (u32, u32), megapixels: f64) -> (u32, u32) {
+    let ratio = f64::from(like.0.max(like.1)) / f64::from(like.0.min(like.1));
+    let grid = f64::from(IDEOGRAM46_PIXEL_STRIDE);
+    let largest = IDEOGRAM46_MAX_IMAGE_PIXELS as f64;
+    let mut short = ((megapixels * BINARY_MEGAPIXEL).min(largest) / ratio).sqrt() / grid;
+    short = short.round().max(f64::from(IDEOGRAM46_MIN_IMAGE_SIDE) / grid);
+    while (short * ratio).round() * grid > f64::from(IDEOGRAM46_MAX_IMAGE_SIDE)
+        || short * (short * ratio).round() * grid * grid > largest
+    {
+        short -= 1.0;
+    }
+    let (short, long) = ((short * grid) as u32, ((short * ratio).round() * grid) as u32);
+    if like.0 >= like.1 { (long, short) } else { (short, long) }
 }
 
 fn build_ideogram_layout(
-    mut spec: IdeogramPlanInput,
+    mut spec: ImageDitRequestInput,
     dim_overrides: (Option<u32>, Option<u32>),
     _meta: &PrepareMeta,
     is_staged: bool,
 ) -> strassen_model::Result<(IdeogramResolvedLayout, ImageDitPrepareSummary)> {
-    let has_edit = order_edit_reference(&mut spec.common.prompt, true)?.is_some();
-    let ref_media: Vec<_> = std::mem::take(&mut spec.common.prompt.references)
+    let has_edit = order_edit_reference(&mut spec.prompt, true)?.is_some();
+    let ref_media: Vec<_> = std::mem::take(&mut spec.prompt.references)
         .into_iter()
         .map(|r| r.media)
         .collect();
     let has_edit_target = has_edit && !ref_media.is_empty();
-    let mut effective_prompt = spec.common.prompt.text.clone();
-    let mut edit_frame = validated_edit_frame(spec.common.edit_frame)?;
+    let mut effective_prompt = spec.prompt.text.clone();
+    let mut edit_frame = validated_edit_frame(spec.edit_frame)?;
     let interior_preserve = settle_pure_outpaint(
         &mut edit_frame,
         &mut effective_prompt,
@@ -1062,17 +856,16 @@ fn build_ideogram_layout(
         "image 1",
     );
 
-    validate_megapixels(spec.common.megapixels)?;
+    validate_megapixels(spec.megapixels)?;
     let target_mp = spec
-        .common
         .megapixels
         .unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
-    let (rw, rh) = aspect_pair_u32(spec.common.aspect_ratio.as_ref());
+    let (rw, rh) = aspect_pair_u32(spec.aspect_ratio.as_ref());
     let (ar_w, ar_h) =
         resolve_ideogram_4_6_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
     let explicit_dimensions = dim_overrides.0.is_some()
         || dim_overrides.1.is_some()
-        || spec.common.aspect_ratio.is_some();
+        || spec.aspect_ratio.is_some();
     let ((base_w, base_h), adjustments) = resolve_image_overrides(
         dim_overrides,
         (ar_w, ar_h),
@@ -1083,7 +876,7 @@ fn build_ideogram_layout(
         ),
     )?;
 
-    let mut batch = stage_image_references("ideogram_ref", &ref_media, has_edit_target, is_staged)?;
+    let batch = stage_image_references("ideogram_ref", &ref_media, has_edit_target, is_staged)?;
     let first_media_dims = batch
         .resolved
         .first()
@@ -1092,15 +885,19 @@ fn build_ideogram_layout(
 
     // Only inherit reference 0's aspect ratio when it is an explicit edit target (`<edit:name>`)
     // or governed by `edit_frame`; plain style/subject references never warp the output aspect.
-    let (width, height) = if let Some((fw, fh)) = resolve_inherited_canvas_aspect(
+    let inherited = resolve_inherited_canvas_aspect(
         explicit_dimensions,
         has_edit_target,
         edit_frame,
         first_media_dims,
-    ) {
-        resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?
-    } else {
-        (base_w, base_h)
+    );
+    let ((width, height), output) = match inherited {
+        Some(source) if edit_frame.is_none() => edit_sizes(source, spec.megapixels)?,
+        Some((fw, fh)) => {
+            let size = resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?;
+            (size, size)
+        }
+        None => ((base_w, base_h), (base_w, base_h)),
     };
     check_image_size("Ideogram 4.6 output canvas", width, height)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -1131,6 +928,12 @@ fn build_ideogram_layout(
                 snap_reference_size(width, height)
             }
         } else {
+            // `snap_reference_size` keeps within 6:1, which for a longer picture would squeeze it.
+            if f64::from(src_w.max(src_h)) > IDEOGRAM46_MAX_ASPECT_RATIO * f64::from(src_w.min(src_h)) {
+                return Err(ModelError::InvalidInput(format!(
+                    "reference image {idx} is {src_w}x{src_h}; Ideogram 4.6 takes an aspect ratio of at most {IDEOGRAM46_MAX_ASPECT_RATIO}:1"
+                )));
+            }
             snap_reference_size(src_w, src_h)
         };
         check_image_size(&format!("reference image {idx}"), prep_w, prep_h)
@@ -1149,34 +952,14 @@ fn build_ideogram_layout(
         )));
     }
 
-    // Refuse explicit `mask` on pure T2I (no reference images) instead of silently staging and
-    // ignoring `ideogram_mask`; stage cleanly when at least one reference is bound.
-    let mut mask_artifact_id = None;
-    if let Some(ref mask_media) = spec.mask {
-        if references.is_empty() {
-            return Err(ModelError::InvalidInput(
-                "Ideogram 4.6 `mask` requires at least one reference image in `prompt`".into(),
-            ));
-        }
-        let art_id = IDEOGRAM46_MASK_ARTIFACT_ID.to_owned();
-        if is_staged {
-            let (reg, dig) = StagedMediaRegistration::from_staged_image(art_id.clone(), mask_media)?;
-            if !dig.is_empty() {
-                batch.staged_media_digests.insert(art_id.clone(), dig);
-            }
-            batch.staged_media.push(reg);
-        }
-        mask_artifact_id = Some(art_id);
-    }
-
-    let steps = bounded_steps(spec.common.steps, default_steps(), IDEOGRAM46_MAX_STEPS as i64)?;
+    let steps = bounded_steps(spec.steps, default_steps(), IDEOGRAM46_MAX_STEPS as i64)?;
     let edit_preserve = interior_preserve
         || (references.is_empty()
             && edit_frame.is_some_and(|ef| {
                 ef.has_outpaint()
                     && (ef.preserve_interior || is_blank_edit_prompt(&effective_prompt))
             }));
-    let seed = spec.common.seed.unwrap_or(42);
+    let seed = spec.seed.unwrap_or(42);
     let extras = ImageDitPlanExtras {
         effective_prompt: effective_prompt.clone(),
         steps,
@@ -1197,7 +980,7 @@ fn build_ideogram_layout(
         text_tokens: extras.text_tokens,
         reference_tokens: total_ref_tokens,
         reference_count: references.len(),
-        aspect_ratio: spec.common.aspect_ratio.map(|a| a.as_str().to_owned()),
+        aspect_ratio: spec.aspect_ratio.map(|a| a.as_str().to_owned()),
         guidance_scale: extras.guidance_scale,
         upscale_denoise: None,
         edit_preserve: extras.edit_preserve,
@@ -1231,14 +1014,14 @@ fn build_ideogram_layout(
     Ok((
         IdeogramResolvedLayout {
             common,
-            mask_artifact_id,
+            output,
         },
         summary,
     ))
 }
 
 fn finalize_ideogram_hints(
-    spec: IdeogramPlanInput,
+    spec: ImageDitRequestInput,
     ctx: &TypedPrepareCtx<'_>,
 ) -> strassen_model::Result<EntrypointPrepareHints> {
     let (layout, summary) = build_ideogram_layout(
@@ -1247,9 +1030,10 @@ fn finalize_ideogram_hints(
         ctx.meta,
         ctx.is_staged,
     )?;
-    Ok(EntrypointPrepareHints::from_image_dit_summary(
-        ctx, summary, layout,
-    ))
+    let output = layout.output;
+    let mut hints = EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout);
+    (hints.output_meta.width, hints.output_meta.height) = output;
+    Ok(hints)
 }
 
 fn ideogram46_custom_mounts() -> CustomSlotMountFn {
@@ -1299,10 +1083,10 @@ pub fn package() -> TypedEntrypointPackage {
         true,
     )
     .with_entrypoint(&GENERATE_REGISTRATION, |i: &GenerateInput, ctx| {
-        finalize_ideogram_hints(IdeogramPlanInput::from_generate(i), ctx)
+        finalize_ideogram_hints(generate_request(i), ctx)
     })
     .with_entrypoint(&IMAGE_REGISTRATION, |i: &ImageInput, ctx| {
-        finalize_ideogram_hints(IdeogramPlanInput::from_image(i), ctx)
+        finalize_ideogram_hints(image_request(i), ctx)
     })
 }
 
@@ -1346,7 +1130,8 @@ mod tests {
         assert!(pkg.spec().entrypoints.iter().any(|e| e.name == "generate"));
         assert!(pkg.spec().entrypoints.iter().any(|e| e.name == "image"));
         let taps = ideogram46_taps();
-        assert_eq!(taps.ordered.len(), 13);
+        // `QWEN3_VL_ACTIVATION_LAYERS`, each layer's output before the final norm.
+        assert_eq!(taps, Taps::layers([0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 35], LayerPack::Interleaved));
         assert_eq!(taps.pack, LayerPack::Interleaved);
 
         let meta = PrepareMeta::default();
@@ -1484,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn snap_reference_size_clamps_6to1_and_narrow_wf2_overlaps_and_refuses_t2i_mask() {
+    fn snap_reference_size_clamps_6to1_and_narrow_wf2_overlaps() {
         // P1-3: 272x1600 (5.88:1) previously floored to 256x1600 (6.25:1) and failed check_image_size.
         let (sw, sh) = snap_reference_size(272, 1600);
         assert_eq!((sw, sh), (256, 1536));
@@ -1506,7 +1291,7 @@ mod tests {
         // Prepare-time Workflow (2) ref token admission matches actual overlap crop dims.
         let pkg = package();
         let meta = PrepareMeta::default();
-        let (_f, mut staged) = dummy_png_staged(1024, 1024);
+        let (_f, staged) = dummy_png_staged(1024, 1024);
         // Overlap is x=[0.875, 1.0] (128x1024) -> snaps to 256x1536 -> 8 * 48 = 384 tokens!
         let wf2_narrow = pkg
             .prepare_invocation(
@@ -1522,128 +1307,69 @@ mod tests {
             .unwrap();
         assert_eq!(wf2_narrow.geometry.as_ref().unwrap().reference_tokens, 384);
 
-        // P2-4: Explicit `mask` on pure T2I (no references) is refused loudly at prepare time.
-        staged.insert(staged_item("mask0", _f.path().to_path_buf(), "11111111", 512, 512));
-        let t2i_mask_err = pkg
-            .prepare_invocation(
-                "generate",
-                json!({ "prompt": "a red fox", "mask": "mask0" }),
-                &meta,
-                Some(&staged),
-            )
-            .unwrap_err();
-        assert!(t2i_mask_err.to_string().contains("mask"), "{t2i_mask_err}");
-
         // P1-2: Bridged fallback TextEncodeRequest enforces Overflow::Fail at 2048 tokens.
         let te_req = ideogram46_text_encode_request("hello", false, Some(53248));
         assert_eq!(te_req.max_tokens, IDEOGRAM46_MAX_TEXT_TOKENS);
         assert!(te_req.fail_on_overflow);
     }
 
+    /// What the model sees and what it paints have one shape, and the result has its source's.
     #[test]
-    fn masked_diff_snapback_guards_outpaint_upscale_wf2_and_transparent_cutouts() {
-        let (w, h) = (64usize, 64usize);
-        let make_rgba = |r: u8, g: u8, b: u8, a: u8| -> Vec<u8> {
-            (0..(w * h)).flat_map(|_| [r, g, b, a]).collect()
+    fn an_edit_comes_back_in_its_sources_shape() {
+        let edit = |(w, h): (u32, u32), megapixels: Option<f64>| {
+            let (_f, mut staged) = dummy_png_staged(8, 8);
+            staged.insert(staged_item("source", _f.path().to_path_buf(), "cccccccc", w, h));
+            let edited = json!([{ "key": "source", "type": "image", "file": "source", "role": "edit" }]);
+            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited } });
+            if let Some(megapixels) = megapixels {
+                request["megapixels"] = json!(megapixels);
+            }
+            package().prepare_invocation("generate", request, &PrepareMeta::default(), Some(&staged))
         };
-        let out_rgba = make_rgba(220, 40, 40, 255);
-        let ref_src = SourceImage::rgba8(w, h, make_rgba(100, 100, 100, 255)).unwrap();
-        let outpaint_ef = Some(EditFrame::rect(-0.5, 0.0, 2.0, 1.0));
-        let empty_mask = vec![0u8; w * h];
-
-        // 1. P1-1: Workflow (2) Edit+Canvas Expansion + mask MUST bypass (never stretch unframed ref!).
-        let wf2_out = apply_masked_diff_snapback_rgba8(
-            out_rgba.clone(),
-            w as u32,
-            h as u32,
-            &empty_mask,
-            w,
-            h,
-            outpaint_ef,
-            false,
-            None,
-            None,
-            Some(&ref_src),
-        )
-        .unwrap();
-        assert_eq!(wf2_out, out_rgba, "WF2 edit+expand must bypass masked diff_snapback");
-
-        // 2. P1-1: Workflow (1) Pure Outpaint + mask with > 1.25x upscale (`raw_edit_source == None`)
-        //    MUST bypass cleanly instead of stretching unframed source over expanded canvas!
-        let wf1_upscale_out = apply_masked_diff_snapback_rgba8(
-            out_rgba.clone(),
-            w as u32,
-            h as u32,
-            &empty_mask,
-            w,
-            h,
-            outpaint_ef,
-            true,
-            Some(&empty_mask),
-            None,
-            Some(&ref_src),
-        )
-        .unwrap();
-        assert_eq!(wf1_upscale_out, out_rgba, "WF1 >1.25x upscale must bypass masked diff_snapback");
-
-        // 3. P1-1: Workflow (1) Pure Outpaint + mask with framed `raw_edit_source` merges
-        //    `outpaint_mask` so margins stay editable (red) while unmasked far interior (> 60px
-        //    feather) snaps back to exact reference (100, 100, 100).
-        let (fw, fh) = (160usize, 64usize);
-        let framed_ref = SourceImage::rgba8(
-            fw,
-            fh,
-            (0..(fw * fh)).flat_map(|_| [100u8, 100, 100, 255]).collect(),
-        )
-        .unwrap();
-        let empty_fmask = vec![0u8; fw * fh];
-        let mut op_mask = vec![0u8; fw * fh];
-        let mut wf1_gen: Vec<u8> = (0..(fw * fh)).flat_map(|_| [104u8, 104, 104, 255]).collect();
-        for y in 0..fh {
-            for x in 0..16 {
-                op_mask[y * fw + x] = 255; // left outpainted margin
-                let p = (y * fw + x) * 4;
-                wf1_gen[p] = 220;
-                wf1_gen[p + 1] = 40;
-                wf1_gen[p + 2] = 40;
+        let canvas = |hints: &EntrypointPrepareHints| {
+            let side = |name: &str| hints.features[name].as_u64().unwrap() as u32;
+            (side("width"), side("height"))
+        };
+        for (source, megapixels, painted, output) in [
+            ((1920, 1080), None, (1920, 1056), (1920, 1080)),
+            ((1920, 1080), Some(4.0), (2768, 1520), (2735, 1538)),
+            ((1080, 1350), None, (1056, 1344), (1080, 1350)),
+            ((1536, 1024), None, (1536, 1024), (1536, 1024)),
+            ((200, 300), None, (256, 384), (200, 300)),
+            ((1920, 1080), Some(1000.0), (5504, 3024), (5440, 3060)),
+        ] {
+            let hints = edit(source, megapixels).unwrap();
+            assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");
+        }
+        for source in [(1920, 1080), (1080, 1350), (1000, 750), (800, 600), (4000, 3000), (1170, 2532), (3000, 520)] {
+            let seen = snap_reference_size(source.0, source.1);
+            for megapixels in [None, Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
+                let (w, h) = canvas(&edit(source, megapixels).unwrap());
+                let apart = f64::from(w * seen.1) / f64::from(h * seen.0) - 1.0;
+                assert!(apart.abs() < 0.01, "{source:?} {megapixels:?}: sees {seen:?}, paints {w}x{h}");
             }
         }
-        let wf1_snapped = apply_masked_diff_snapback_rgba8(
-            wf1_gen,
-            fw as u32,
-            fh as u32,
-            &empty_fmask,
-            fw,
-            fh,
-            outpaint_ef,
-            true,
-            Some(&op_mask),
-            Some(&framed_ref),
-            None,
-        )
-        .unwrap();
-        // Left outpainted margin stays generated (red) and far unmasked interior restores exact 100.
-        assert!(wf1_snapped[0] > 180 && wf1_snapped[1] < 80, "margin lost: {:?}", &wf1_snapped[0..4]);
-        let far = (32 * fw + 150) * 4;
-        assert_eq!(&wf1_snapped[far..far + 4], &[100, 100, 100, 255]);
+        let refused = |source| edit(source, None).unwrap_err().to_string();
+        assert!(refused((18_000, 4_000)).contains("WebP"), "{}", refused((18_000, 4_000)));
+        assert!(edit((18_000, 4_000), Some(4.0)).is_ok());
+        assert!(refused((1_900, 300)).contains("6:1"), "{}", refused((1_900, 300)));
+    }
 
-        // 4. P2-4: Transparent cutout source + mask bypasses cleanly (matching cr-667).
-        let transparent_src = SourceImage::rgba8(w, h, make_rgba(100, 100, 100, 0)).unwrap();
-        let trans_out = apply_masked_diff_snapback_rgba8(
-            out_rgba.clone(),
-            w as u32,
-            h as u32,
-            &empty_mask,
-            w,
-            h,
-            None,
-            false,
-            None,
-            None,
-            Some(&transparent_src),
-        )
-        .unwrap();
-        assert_eq!(trans_out, out_rgba, "transparent cutout must bypass masked diff_snapback");
+    /// Every column of a ramp from black to white is still there after the way to the model's size and back.
+    #[test]
+    fn a_stretched_picture_is_whole() {
+        let (w, h) = (1080u32, 40u32);
+        let ramp: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 255 / (w - 1)) as u8; 3].into_iter().chain([255])).collect();
+        let (there, _, tw, th) = ideogram_standard_ref_rgba(&ramp.repeat(8), (w, h * 8)).unwrap();
+        assert_eq!((tw, th), (1056, 320));
+        let back = stretched_rgba8(&there, (tw, th), (w, h * 8)).unwrap();
+        assert!(back.iter().zip(&ramp.repeat(8)).all(|(a, b)| a.abs_diff(*b) <= 1));
+
+        // What a frame leaves of a picture may be a strip. It keeps its proportions: 8:1 in, the middle 6:1 of it out.
+        let strip: Vec<u8> = (0..1024 * 128u32).flat_map(|i| [(i / 512) as u8; 3].into_iter().chain([255])).collect();
+        let (cut, _, cw, ch) = ideogram_standard_ref_rgba(&strip, (128, 1024)).unwrap();
+        assert_eq!((cw, ch), (256, 1536));
+        assert!((cut[0] as i32 - 32).abs() <= 1 && (cut[cut.len() - 4] as i32 - 223).abs() <= 1, "{} {}", cut[0], cut[cut.len() - 4]);
     }
 
     /// cr-693: what the catalogue says of the canvas is what Ideogram 4.6 actually produces.
@@ -1697,35 +1423,5 @@ mod tests {
         }
         let detected = detect_ideogram46_outlier_qk_layers(&store, DIT_SLOT, 6);
         assert_eq!(detected, vec![0, 2, 4]);
-    }
-
-    #[test]
-    fn extract_mask_gray_handles_rec601_luma_alpha_only_and_bilinear_resize() {
-        // Green/blue RGB mask extracts Rec.601 luma instead of dropping to 0 on red channel.
-        let rgb_mask = vec![
-            0, 255, 0, 255, // pure green -> (150*255+128)>>8 = 149
-            0, 0, 255, 255, // pure blue  -> (29*255+128)>>8  = 29
-            255, 255, 255, 255, // white  -> 255
-            0, 0, 0, 255, // black       -> 0
-        ];
-        assert_eq!(extract_mask_gray_from_rgba8(&rgb_mask), vec![149, 29, 255, 0]);
-
-        // Black RGB with varying alpha extracts alpha channel directly.
-        let alpha_mask = vec![
-            0, 0, 0, 0,
-            0, 0, 0, 96,
-            0, 0, 0, 200,
-            0, 0, 0, 255,
-        ];
-        assert_eq!(extract_mask_gray_from_rgba8(&alpha_mask), vec![0, 96, 200, 255]);
-
-        // Antialiased bilinear resize smoothly interpolates a 2x2 step onto 4x4 (not nearest-neighbor 0/255).
-        let small = vec![0u8, 255, 0, 255];
-        let merged = merge_mask_with_outpaint(&small, 2, 2, None, 4, 4).unwrap();
-        assert_eq!(merged.len(), 16);
-        assert_eq!(merged[0], 0);
-        assert!(merged[1] > 0 && merged[1] < 255, "expected bilinear interpolation, got {:?}", &merged[0..4]);
-        assert!(merged[2] > merged[1] && merged[2] < 255, "expected monotonic transition, got {:?}", &merged[0..4]);
-        assert_eq!(merged[3], 255);
     }
 }
