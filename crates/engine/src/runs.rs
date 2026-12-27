@@ -1809,6 +1809,21 @@ impl Runs {
         }
         Ok(named)
     }
+    /// Each picture that run `id` reads as `spec`, its megapixels, by its file's header.
+    fn pictures(&self, id: &str, spec: &Spec) -> needs::Pictures {
+        use std::io::Read as _;
+        const HEADER: u64 = 1 << 20;
+        let bare = |digest: &str| digest.trim_start_matches("sha256:").to_owned();
+        needs::pictures(&spec.input, &|digest| {
+            let file = spec.inputs.iter().find(|file| bare(&file.digest) == bare(digest) && file.media_type.starts_with("image/"))?;
+            let object = tensorfs::format::ObjectRef { sha256: bare(digest), length: file.length };
+            let mut head = vec![];
+            self.service.engine.open_run_part(Some(id), &object).ok()?.take(HEADER).read_to_end(&mut head).ok()?;
+            let picture = strassen_media::image::probe_bytes(&head)?;
+            Some((picture.width.into(), picture.height.into()))
+        })
+    }
+
     /// A warning of run `id` by its `code`, which its controller keeps among the run's warnings (`cozy run watch --once`): on its root
     /// run's log, a call's led by its function, as `Engine::append_warning` says one.
     fn warn(&self, id: &str, code: &str, text: &str) {
@@ -2028,11 +2043,15 @@ impl Runs {
         }
         // Its size by its function's own variables (cl-1286): what its time here is kept under. One that gives none is left out, said once.
         if !spec.warm && api::interface::entrypoint(&interface, &spec.entrypoint).is_some() {
-            let cost = admitted.cost(&spec.entrypoint, &spec.input);
+            let mut cost = admitted.cost(&spec.entrypoint, &spec.input, &needs::Pictures::new());
+            if cost.unmeasured() {
+                cost = admitted.cost(&spec.entrypoint, &spec.input, &self.pictures(id, &spec));
+            }
             if let Some(fault) = cost.faults.first() {
                 self.warn(id, "estimate_invalid", &format!("its estimate can't be read ({fault}), so it is sized and timed as if it declared none."));
             }
-            for (name, why) in &cost.size_unanswered {
+            // A picture whose header says no size (AVIF, HEIC) is no fault of the package.
+            for (name, why) in cost.size_unanswered.iter().filter(|_| !cost.unmeasured()) {
                 self.warn(id, "size_unanswered", &format!("its size variable {name} gives no value for this request ({why}), so its time leaves it out."));
             }
             if cost.sized() {

@@ -12440,7 +12440,7 @@ mod option_b_pool_tests {
         let mut h3_rec = ltx_rec.clone();
         h3_rec.invocation.package = "_/minimax-h3".into();
         let h3_no_refs = pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens;
-        h3_rec.size = Some(api::machine::JobSize { values: Default::default(), refs: Some(2) });
+        h3_rec.size = Some(api::machine::JobSize { refs: Some(2), ..Default::default() });
         assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
         let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });

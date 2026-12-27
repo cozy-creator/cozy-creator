@@ -2351,7 +2351,7 @@ impl Engine {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
             if !live.record.state.terminal() && live.record.size.is_none() {
-                live.record.size = Some(size.clone());
+                (live.record.sized, live.record.size) = (size.declared, Some(size.clone()));
             }
             Ok(())
         })? {

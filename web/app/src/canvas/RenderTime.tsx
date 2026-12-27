@@ -41,7 +41,8 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
   const estimate = estimates.get(name)
   const runMs = estimate?.run_ms != null && estimate.run_ms >= SHOWN_MS ? estimate.run_ms : undefined
   const faster = Boolean(estimate?.faster)
-  if (runMs === undefined && !faster) return null
+  const unknown = estimate != null && estimate.run_ms == null && !faster
+  if (runMs === undefined && !faster && !unknown) return null
   const machine = estimate?.machine === "local" ? "this computer" : estimate?.machine
   const where = estimate?.card ? `${machine}'s ${estimate.card}` : machine
   return (
@@ -49,6 +50,11 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
       {runMs !== undefined && (
         <span className="render-time" role="note" aria-label="Render time" title={`Typical time on ${where}, once it starts`}>
           {about(runMs)}
+        </span>
+      )}
+      {unknown && (
+        <span className="render-time" role="note" aria-label="Render time" title={`Its first render on ${where} will say how long it takes`}>
+          No time known yet
         </span>
       )}
       {faster && (
