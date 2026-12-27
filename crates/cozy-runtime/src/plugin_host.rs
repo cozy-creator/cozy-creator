@@ -1180,6 +1180,7 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
     }
 
     fn on_stage_with_phase(&mut self, stage: &str, phase: Option<&str>) {
+        tracing::info!(stage, heap_mib = platform::heap::held() >> 20, "what the run holds in RAM as a stage begins, pinned memory aside");
         self.stage = stage.to_owned();
         self.last_at = Instant::now();
         if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
