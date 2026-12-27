@@ -453,6 +453,8 @@ jobs:
           set +e
           pnpm --dir web/journeys test:cpu
           pw_exit=$?
+          # The box's rewrite drawer, with the rewriter's answers stubbed.
+          COZY_JOURNEY_ARTIFACTS="$RUNNER_TEMP/ui-artifacts/rewrite" pnpm --dir web/journeys smoke:rewrite || pw_exit=1
           set -e
 
           resolved_sha=$(git rev-parse HEAD)

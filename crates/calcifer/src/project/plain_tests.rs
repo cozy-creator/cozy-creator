@@ -128,6 +128,66 @@ fn a_compiled_prompt_keeps_its_labels_beside_boxes_of_the_same_name() {
     });
 }
 
+/// A Refresh is sent with a seed of its own, so its words are others. Any other rewrite has none: the same words come from the same prompt,
+/// and are made once.
+#[test]
+fn a_refresh_is_sent_with_a_seed() {
+    deep(async {
+        for force in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+            let ask = json!({"mode": "qwen4", "on": ["rental"], "force": force});
+            let asked = super::vlm_routes::enhance_asset(State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(ask.to_string())));
+            let payload = sent(&api, &project, "prompt-enhancer/enhance", async move { asked.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+            assert_eq!(payload.get("seed").map(|seed| seed.as_u64().unwrap() > 0), force.then_some(true), "{payload}");
+        }
+    });
+}
+
+/// A person's own rewriter that knows no seed isn't sent one by a Refresh: it would refuse the whole call (cl-1740).
+#[test]
+fn a_rewriter_is_only_sent_what_it_declares() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let builtin = api::builtins::find("prompt-enhancer").unwrap().interface_value();
+        let mut request = api::interface::entrypoint(&builtin, "enhance").unwrap()["request"].clone();
+        let fields = request["fields"].as_array_mut().unwrap();
+        let all = fields.len();
+        fields.retain(|field| field["name"] != "seed");
+        assert_eq!(fields.len(), all - 1, "Cozy's own knows it");
+        let interface = json!({
+            "format": "cozy.package.interface/1", "application": "own:app",
+            "entrypoints": [{
+                "name": "rewrite", "tool": {"label": "My rewriter"}, "request": request, "result": {"fields": [{"name": "text", "type": "str"}]},
+                "invocable": {"module": "own", "export": "rewrite"},
+            }],
+        });
+        std::fs::write(root.path().join("module.wasm"), [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]).unwrap();
+        std::fs::write(root.path().join("interface.json"), interface.to_string()).unwrap();
+        let install = json!({"package": "acme/own", "version": "0.1.0", "path": root.path().join("module.wasm")});
+        let _ = crate::toolbox::install_package(State(api.clone()), Ok(Bytes::from(install.to_string()))).await.unwrap();
+
+        let (asking, id) = (api.clone(), project.id.clone());
+        let payload = sent(&api, &project, "acme/own/rewrite", async move {
+            let canonical: CanonicalPrompt = serde_json::from_value(json!({"prompt": "A boat.", "media": []})).unwrap();
+            let builtin = api::builtins::find("minimax-h3").unwrap();
+            let interface = builtin.interface();
+            let callable = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+            let empty = Map::new();
+            let prompt = PromptFor {
+                package: builtin.package, entrypoint: "generate", model_target: "minimax-h3/generate", callable, interface: Some(&interface),
+                made: &empty, canonical: &canonical, explicit_inputs: &empty, explicit_fields: None, mode: EnhancerMode::Custom("acme/own/rewrite".into()),
+            };
+            let place = Place { project: Some(id), on: vec![On::Machine("rental".into())], ..Place::default() };
+            format!("{:?}", asking.enhancer.enhance(&asking, prompt, place, true, true).await)
+        }).await;
+        assert_eq!((&payload["prompt"], payload.get("seed")), (&json!("A boat."), None));
+    });
+}
+
 /// A box's rewrite runs on the machine its request names, and nowhere else.
 #[test]
 fn a_rewrite_runs_on_the_machine_it_is_asked_for() {

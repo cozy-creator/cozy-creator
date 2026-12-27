@@ -1138,6 +1138,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     checkpoint: str | None
     loras: Sequence[str]
     inferable_params: Sequence[JsonValue]
+    seed: int | None
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):

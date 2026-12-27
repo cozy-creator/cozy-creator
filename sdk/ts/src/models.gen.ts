@@ -996,6 +996,8 @@ export interface PromptEnhancerEnhanceRequest {
   loras?: string[];
   /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
   inferable_params?: JsonValue[];
+  /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
+  seed?: number | null;
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */
