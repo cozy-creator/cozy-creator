@@ -36,18 +36,24 @@ impl KeptSize {
         let fits = |kept: &Self| area(kept.canvas) <= makes.max_megapixels && kept.canvas.0.max(kept.canvas.1) <= makes.max_side;
         match fit {
             Fit::Stretch => {
-                let step = |side: u32| ((f64::from(side) * scale / f64::from(grid)).round_ties_even() as u32).max(1) * grid;
-                Some(Self { source, given: source, canvas: (step(width), step(height)) }).filter(fits)
+                let steps = |round: fn(f64) -> f64| {
+                    let step = |side: u32| (round(f64::from(side) * scale / f64::from(grid)) as u32).max(1) * grid;
+                    Some(Self { source, given: source, canvas: (step(width), step(height)) }).filter(fits)
+                };
+                steps(f64::round_ties_even).or_else(|| steps(f64::floor))
             }
             // The margin goes up to whole steps, and the canvas is that times a simple fraction. So both have the very same shape.
             Fit::Margin => {
-                let as_large = |parts: u32| {
-                    let times = if scale <= 1.0 { parts } else { (scale * f64::from(parts)).ceil() as u32 };
+                let made = |parts: u32, times: u32| {
                     let up = |side: u32| side.div_ceil(grid * parts) * grid * parts;
                     let given = (up(width), up(height));
                     Self { source, given, canvas: (given.0 / parts * times, given.1 / parts * times) }
                 };
-                (1..=4).map(as_large).filter(fits).min_by(|a, b| area(a.canvas).total_cmp(&area(b.canvas)))
+                // The least that's as large as asked. If that's more than the model makes, the most it does.
+                let least = |parts: u32| (scale * f64::from(parts)).ceil() as u32;
+                let by_area = |a: &Self, b: &Self| area(a.canvas).total_cmp(&area(b.canvas));
+                (1..=4).map(|parts| made(parts, least(parts))).filter(fits).min_by(by_area)
+                    .or_else(|| (1..=4).flat_map(|parts| (parts..least(parts)).map(move |times| made(parts, times))).filter(fits).max_by(by_area))
             }
         }
     }
@@ -127,9 +133,14 @@ mod tests {
         let plan = |source, makes, megapixels, fit| KeptSize::plan(source, makes, megapixels, fit).map(|kept| (kept.given, kept.canvas));
         assert_eq!(plan((1920, 1080), &KLEIN, 1.98, Fit::Margin), Some(((1920, 1088), (1920, 1088))));
         assert_eq!(plan((1024, 1024), &KLEIN, 2.0, Fit::Margin), Some(((1024, 1024), (1536, 1536))));
+        // 4 megapixels in this shape and in these steps are more than 4, so it's the next smaller one.
+        assert_eq!(plan((1920, 1080), &KLEIN, 4.0, Fit::Margin), Some(((1920, 1104), (2560, 1472))));
         // As the originals do: 2720x1536 for 1920x1080 (`get_image_canvas_size`), and the steps next to it for one that's large enough.
         assert_eq!(plan((1920, 1080), &H3, 4.0, Fit::Stretch), Some(((1920, 1080), (2720, 1536))));
         assert_eq!(plan((1365, 911), &AspectGridSpec { min_megapixels: 0.0, ..H3 }, 0.0, Fit::Stretch), Some(((1365, 911), (1376, 896))));
+
+        // The nearest steps would be over the most it makes.
+        assert_eq!(plan((1500, 950), &H3, 20.0, Fit::Stretch), Some(((1500, 950), (5728, 3616))));
 
         // Resized there and back, each line is where it was.
         for (source, makes, megapixels, fit) in [((1920, 1080), &H3, 4.0, Fit::Stretch), ((1365, 911), &H3, 4.0, Fit::Stretch), ((1365, 911), &KLEIN, 2.0, Fit::Margin)] {
