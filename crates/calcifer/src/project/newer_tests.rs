@@ -477,6 +477,7 @@ async fn the_rows_another_cozy_wrote_arent_taken_for_the_document() {
     conn.execute("UPDATE versions SET record = json_remove(record, '$.routed')", []).unwrap();
     assert!(db::load(&conn, &at).unwrap().lock.asset(BOX).unwrap().versions[0].routed.is_none(), "its own rows it takes as they are");
     conn.execute("UPDATE meta SET value = json_set(value, '$.by', 'another') WHERE key = 'rows_at'", []).unwrap();
+    conn.execute("INSERT INTO facts (kind, name, value) VALUES ('newer', 'a', 'b')", []).unwrap();
     assert!(db::load(&conn, &at).unwrap().lock.asset(BOX).unwrap().versions[0].routed.is_some());
     drop(conn);
     let api = build_test_api(temp.path());
@@ -484,6 +485,9 @@ async fn the_rows_another_cozy_wrote_arent_taken_for_the_document() {
     project.folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))]))).unwrap();
     assert_eq!(record(&dir, "SELECT record FROM versions WHERE number = 1")["routed"]["tool"], "painter/image");
     assert!(project.folder.integrity().unwrap().is_empty());
+    project.folder.update_lock(|lock| drop(lock.makes.insert("painter/film".into(), "video".into()))).unwrap();
+    let facts: i64 = Connection::open(&at).unwrap().query_row("SELECT COUNT(*) FROM facts WHERE kind = 'newer'", [], |row| row.get(0)).unwrap();
+    assert_eq!(facts, 1, "a kind of fact this Cozy doesn't write isn't its to delete");
 }
 
 /// What a person sends is another thing: a field with a slip in its name is said, and nothing is written.

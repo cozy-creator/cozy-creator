@@ -913,7 +913,7 @@ impl Document {
 
     pub(super) fn set_identity(&mut self, id: &str, name: &str) -> Result<(), Error> {
         let mut projection = (*self.projection).clone();
-        set_value(&mut projection, "identity", json!({ "id": id, "name": name }));
+        set_named(&mut projection, id, name);
         self.update_projection(projection)
     }
 
@@ -1469,9 +1469,13 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
     normalize_orders(&mut next, "boxes", after.written.boxes.iter().map(|held| &held.id));
     let (id, name) = identity.unwrap_or_else(|| (super::new_key(), String::new()));
     set_value(&mut next, "schema", FORMAT.into());
-    let named = over(root_value(&next, "identity"), |was| Some(json!({"id":was["id"],"name":was["name"]})), json!({"id":id,"name":name}));
-    set_value(&mut next, "identity", named);
+    set_named(&mut next, &id, &name);
     next
+}
+
+fn set_named(projection: &mut Projection, id: &str, name: &str) {
+    let named = over(root_value(projection, "identity"), |was| Some(json!({ "id": was["id"], "name": was["name"] })), json!({ "id": id, "name": name }));
+    set_value(projection, "identity", named);
 }
 
 fn normalize_orders<'a>(projection: &mut Projection, key: &str, ids: impl Iterator<Item = &'a String>) {

@@ -1383,7 +1383,7 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         }
     }
     if before.reserved != after.reserved || before.makes != after.makes || before.releases != after.releases {
-        tx.execute("DELETE FROM facts", [])?;
+        tx.execute("DELETE FROM facts WHERE kind IN ('reserved', 'makes', 'release')", [])?;
         for (name, tags) in &after.reserved {
             tx.execute("INSERT INTO facts (kind, name, value) VALUES ('reserved', ?1, ?2)", params![name, json(tags)])?;
         }
