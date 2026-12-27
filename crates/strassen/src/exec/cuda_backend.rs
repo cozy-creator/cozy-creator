@@ -1584,16 +1584,27 @@ impl Drop for LiveExecBackend {
 }
 
 fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId) -> Result<u64, ExecError> {
+    to_host_ram(engine, store, handle, None)
+}
+
+/// Into RAM that is `reserved` for it, or else into what the store finds.
+fn to_host_ram(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId, reserved: Option<varena::PinnedHostReservation>) -> Result<u64, ExecError> {
     #[cfg(feature = "cuda")]
     if engine.is_cuda() {
         let failed = |at, e| map_strassen_err(at, handle.byte_len(), e);
         let cuda = engine.cuda_inner().map_err(|e| failed("host_ram_tier_evict", e))?;
         cuda.bind_thread_context().map_err(|e| failed("host_ram_tier_evict_ctx", e))?;
-        return store.evict_to_host_ram_cuda(cuda, handle);
+        return match reserved {
+            Some(ram) => store.move_to_ram_cuda(cuda, handle, ram),
+            None => store.evict_to_host_ram_cuda(cuda, handle),
+        };
     }
     #[cfg(not(feature = "cuda"))]
     let _ = engine;
-    store.evict_to_host_ram_cpu(handle)
+    match reserved {
+        Some(ram) => store.move_to_ram_cpu(handle, ram),
+        None => store.evict_to_host_ram_cpu(handle),
+    }
 }
 
 fn lacks_ram(moved: &Result<(), ExecError>) -> bool {
@@ -1861,13 +1872,13 @@ impl LiveExecBackend {
 
     /// Takes a tensor out of the store and into RAM. `None` if the computer has too little: there it is still.
     pub(crate) fn take_to_ram(&mut self, tensor: &DeviceTensorId) -> Option<InRam> {
-        let on_device = self.tensor_store.idle_bytes_on_device(tensor)?;
-        if on_device > 0 && !varena::live_host_admission_allows(on_device as usize) {
-            return None;
+        if self.tensor_store.idle_bytes_on_device(tensor)? > 0 {
+            let ram = self.tensor_store.ram_to_leave_store_for(tensor)?;
+            let moved = to_host_ram(&self.engine, &mut self.tensor_store, tensor, Some(ram));
+            let moved = moved.inspect_err(|err| tracing::debug!("a saved chat doesn't leave for RAM: {err}")).ok()?;
+            self.stats.host_ram_evictions_total += 1;
+            self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moved);
         }
-        let moved = to_host(&self.engine, &mut self.tensor_store, tensor).inspect_err(|err| tracing::debug!("a saved chat doesn't leave for RAM: {err}")).ok()?;
-        self.stats.host_ram_evictions_total += u64::from(moved > 0);
-        self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moved);
         let taken = self.tensor_store.take_from_ram(tensor);
         self.sync_tensor_store_stats();
         taken
@@ -2129,7 +2140,7 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let missing = self.ram_missing_for(layers) as usize;
-            return experts::room_in_ram(missing).is_ok() && varena::global_pinned_host_budget().may_return(missing);
+            return varena::global_pinned_host_budget().may_return(missing) && experts::room_in_ram(missing).is_ok();
         }
         let _ = layers;
         false
@@ -2155,15 +2166,12 @@ impl LiveExecBackend {
         }
         let needed: u64 = layers.iter().map(ExpertLayer::bytes_in_ram).sum();
         let lacking = needed.saturating_sub(self.ram_for_experts());
-        // Those of models that aren't on the card make way by themselves, once they're enough for the rest.
-        let elsewhere = varena::global_pinned_host_budget().spare_bytes() as u64;
-        let own = lacking.saturating_sub(elsewhere);
-        if !(1..=self.tensor_store.saved_bytes_in_ram(false)).contains(&own) {
+        if !(1..=self.tensor_store.saved_bytes_in_ram(false)).contains(&lacking) {
             return false;
         }
-        let forgotten = self.forget_saved(own, own);
+        let forgotten = self.forget_saved(lacking, lacking);
         let found = self.has_ram_for_experts(layers);
-        tracing::info!(layers = layers.len(), lacking, elsewhere, forgotten, found, "saved chats make way in RAM for experts");
+        tracing::info!(layers = layers.len(), lacking, forgotten, found, "saved chats make way in RAM for experts");
         found
     }
 
@@ -2213,10 +2221,10 @@ impl LiveExecBackend {
         }
     }
 
-    /// The page-locked RAM that experts have, and what they could still get.
+    /// The page-locked RAM that experts have, and what they could still get. Chats of models that aren't on the card make way for them.
     pub(crate) fn ram_for_experts(&self) -> u64 {
         let budget = varena::global_pinned_host_budget();
-        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
+        let free = varena::ledger::host::admission(&varena::ledger::host::budget()).saturating_add(budget.spare_bytes() as i64).max(0) as u64;
         let free = free.min(budget.remaining_bytes() as u64);
         free + self.expert_bytes_in_ram()
     }
@@ -2538,8 +2546,7 @@ impl LiveExecBackend {
     /// than on a computer on which nothing else runs.
     pub(crate) fn most_ram_for_experts(&self) -> u64 {
         let computer = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
-        let elsewhere = varena::global_pinned_host_budget().spare_bytes() as u64;
-        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram(false) + elsewhere).min(computer)
+        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram(false)).min(computer)
     }
 
     pub(crate) fn tensor_store_has_forgotten(&mut self) -> bool {

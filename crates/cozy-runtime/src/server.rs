@@ -10851,6 +10851,14 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     ActiveYieldRegistry::emit_residency_to_sink(&reader_worker_state, device, &places, sink, idle);
                                 }
                             }
+                            Ok(Command::ForgetProject(forget)) => {
+                                // At once: the command itself waits for the call that runs. It clears what that one still has.
+                                strassen::author::forget_saved_chats(&forget.project);
+                                reader_worker_state.forget_project(&forget.project);
+                                if tx.send(ReaderMsg::Command(Command::ForgetProject(forget))).is_err() {
+                                    break;
+                                }
+                            }
                             Ok(Command::AbortNcclComm(abort)) => {
                                 if abort.worker_incarnation == 0
                                     || abort.worker_incarnation

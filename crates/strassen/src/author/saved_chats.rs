@@ -7,17 +7,14 @@
 //! one used longest ago. They're in RAM only, never in a file, and go when their project is locked.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Mutex, MutexGuard, Once,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Mutex, MutexGuard, Once},
 };
 
 use super::{
     llm::{CachedPrefixEntry, ModelState},
     session::matches_project,
 };
-use crate::exec::tensor_store::InRam;
+use crate::exec::tensor_store::{InRam, now};
 
 /// A saved chat without its model.
 pub(crate) struct Chat {
@@ -63,12 +60,6 @@ fn held<T>(what: &'static Mutex<T>) -> MutexGuard<'static, T> {
     what.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Later each time it's asked, whichever model's chat it's for.
-pub(crate) fn now() -> u64 {
-    static CLOCK: AtomicU64 = AtomicU64::new(1);
-    CLOCK.fetch_add(1, Relaxed)
-}
-
 /// Whether the chat's project was locked since it was used. A model that was busy with another project then didn't hear of it.
 pub(crate) fn is_gone(chat: &CachedPrefixEntry) -> bool {
     held(&GONE).iter().any(|(project, at)| chat.last_used_seq < *at && matches_project(chat.authority_scope.as_deref(), project))
@@ -76,9 +67,7 @@ pub(crate) fn is_gone(chat: &CachedPrefixEntry) -> bool {
 
 pub(crate) fn leave(mut left: Left) {
     static GIVES_WAY: Once = Once::new();
-    GIVES_WAY.call_once(|| {
-        varena::global_pinned_host_budget().gives_way(varena::Spare { bytes: || saved_chats_bytes() as usize, free: drop_saved_chats });
-    });
+    GIVES_WAY.call_once(|| varena::global_pinned_host_budget().gives_way(drop_saved_chats));
     let mut all = held(&LEFT);
     left.chats.retain(|chat| !is_gone(&chat.entry));
     left.chats.sort_by_key(Chat::goes);
@@ -132,5 +121,17 @@ pub fn forget_saved_chats(project: &str) -> usize {
         left.lets_go();
         !left.chats.is_empty()
     });
+    if gone > 0 {
+        platform::heap::give_back();
+    }
     gone
+}
+
+/// Leaves a chat of `project` with `bytes` of state, as a session does.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn leave_a_chat(project: &str, bytes: usize) {
+    let tensor = InRam::zeros(bytes, varena::global_pinned_host_budget()).expect("RAM for a chat");
+    let entry = CachedPrefixEntry { authority_scope: Some(format!("project:{project}:chat")), last_used_seq: now(), ..Default::default() };
+    let chat = Chat { entry, state: ModelState::of_one(1), earlier: false };
+    leave(Left { weights: [0; 32], chats: vec![chat], tensors: BTreeMap::from([(1, tensor)]) });
 }

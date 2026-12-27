@@ -3,9 +3,8 @@ use std::sync::Weak;
 
 use serde::{Deserialize, Serialize};
 
-use crate::author::saved_chats;
 use crate::author::text::TokenKind;
-use crate::exec::tensor_store::DeviceTensorId;
+use crate::exec::tensor_store::{DeviceTensorId, now};
 
 use super::step_exec::DRAFT_PREFIX_MAX_REREAD_TOKENS;
 use super::{DraftPolicy, Keep, MediaLayout, ModelState, State};
@@ -359,7 +358,7 @@ impl LlmPrefixCache {
         if best_lcp == 0 {
             return None;
         }
-        self.entries[idx].last_used_seq = saved_chats::now();
+        self.entries[idx].last_used_seq = now();
         let mut state = self.entries[idx].state.clone();
         // The head can't be cut back: what it reads next is the target's row of the last token.
         if best_lcp < self.entries[idx].consumed {
@@ -409,7 +408,10 @@ impl LlmPrefixCache {
             Self::entry_release_ids(entry, &mut to_release);
             return to_release;
         }
-        entry.last_used_seq = saved_chats::now();
+        // One that was away with its model comes back as used when it was.
+        if entry.last_used_seq == 0 {
+            entry.last_used_seq = now();
+        }
 
         if let Some(pos) = self.entries.iter().position(|e| {
             e.authority_scope == entry.authority_scope
@@ -438,6 +440,10 @@ impl LlmPrefixCache {
             let oldest = (0..self.entries.len())
                 .min_by_key(|&i| self.entries[i].last_used_seq)
                 .unwrap_or(0);
+            if self.entries.get(oldest).is_some_and(|oldest| oldest.last_used_seq > entry.last_used_seq) {
+                Self::entry_release_ids(entry, &mut to_release);
+                return to_release;
+            }
             Self::entry_release_ids(self.entries.remove(oldest), &mut to_release);
         }
         self.entries.push(entry);

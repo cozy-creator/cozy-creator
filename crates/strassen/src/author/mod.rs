@@ -113,6 +113,8 @@ pub use sampler::{
     apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas, log_snr,
     step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use saved_chats::leave_a_chat;
 pub use saved_chats::{drop_saved_chats, forget_saved_chats, saved_chats_bytes};
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
