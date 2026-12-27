@@ -498,7 +498,7 @@ fn ask_with_experts(
         }
         // The longest between two pieces of text.
         let longest = written.windows(2).map(|w| w[1] - w[0]).max();
-        host.session_mut().backend_mut().settle_request_keep_warm();
+        host.session_mut().backend_mut().settle_request_keep_warm(true);
         let mut moved = [0u64; 3];
         for (layer, (copied, picked, bytes)) in expert_copies(host.session()) {
             let (c, p, _) = before.get(&layer).copied().unwrap_or_default();
@@ -878,7 +878,7 @@ fn run() -> std::process::ExitCode {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_before_t1 = host.session().stats().pinned_weights_evicted_total;
     let uploads_before_t1 = host.session().stats().pinned_bytes_uploaded_total;
@@ -902,7 +902,7 @@ fn run() -> std::process::ExitCode {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_after_t1 = host.session().stats().pinned_weights_evicted_total;
     let uploads_after_t1 = host.session().stats().pinned_bytes_uploaded_total;
@@ -927,7 +927,7 @@ fn run() -> std::process::ExitCode {
         ))
     })
     .unwrap();
-    host.session_mut().backend_mut().settle_request_keep_warm();
+    host.session_mut().backend_mut().settle_request_keep_warm(true);
 
     let evictions_after_t2 = host.session().stats().pinned_weights_evicted_total;
     let uploads_after_t2 = host.session().stats().pinned_bytes_uploaded_total;
