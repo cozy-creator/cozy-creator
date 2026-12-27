@@ -289,7 +289,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     };
     let failed = |error: &Error| {
         let said = format!("Couldn't {}", functions::meant(&call.name, &arguments));
-        keep(project, answer, &call.id, did(Did::failed(&*error.message, said))).map(|_| true)
+        keep(project, answer, &call.id, did(Did::failed(functions::failed(&call.name, error), said))).map(|_| true)
     };
     let doing = match functions::doing(&at, &call.name, &arguments).await {
         Err(error) if passes(&error) => return Err(error),
@@ -320,7 +320,12 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     if let Some(what) = functions::takes(project, &edit_of(project, name, answer)?, &call.name, &arguments)? {
         match now.work.asked.get(&call.id) {
             Some(Asked::Yes) => {}
-            Some(asked) => return keep(project, answer, &call.id, did(asked.not_done(&what.said()))).map(|_| true),
+            Some(asked) => {
+                let stopped = |call: &&Called| now.work.asked.get(&call.id).is_some_and(|asked| *asked != Asked::Yes);
+                let last = now.turn.own().all(|other| other.id == call.id || now.turn.did.contains_key(&other.id));
+                let left: Vec<String> = now.turn.own().filter(|_| last).filter(stopped).flat_map(|call| functions::boxes_given(&Value::String(call.arguments.clone()))).collect();
+                return keep(project, answer, &call.id, did(asked.not_done(&what, &left))).map(|_| true);
+            }
             None => return judged(api, project, answer, now).await,
         }
     }
@@ -586,7 +591,7 @@ pub(super) async fn say(State(api): State<Arc<Api>>, Path((id, name)): Path<(Str
         WorkSay::Agree { answer, asked, on, gpus, agreed } => agree(&api, &project, &name, &answer, &asked, Goes { on, gpus, agreed, receipt: false }).await.map_err(Refusal)?,
         WorkSay::Refuse { answer, call } => {
             let (_, wants, _) = asking(&project, &name, &answer, &call).map_err(Refusal)?;
-            let output = format!("The person said no to this: {}. Don't ask for it again unless they do.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. Don't ask for it again unless they do.", wants.what);
             let did = Did { refused: wants.of.into_values().collect(), ..Did::failed(output, "You said no") };
             if !keep(&project, &answer, &call, did).map_err(Refusal)? {
                 return Err(Refusal(gone()));
@@ -617,7 +622,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
     loop {
         let (call, was, given) = asking(project, name, answer, &asked.call)?;
         let (known, _) = learned(project, name, answer)?;
-        let couldnt = |error: &Error| keep(project, answer, &call.id, Did::failed(&*error.message, format!("Couldn't {}", functions::meant(&call.name, &given)))).map(drop);
+        let couldnt = |error: &Error| keep(project, answer, &call.id, Did::failed(functions::failed(&call.name, error), format!("Couldn't {}", functions::meant(&call.name, &given)))).map(drop);
         let doing = match functions::doing(&At { api, project, by: By::Chat(name, &known) }, &call.name, &given).await {
             Ok(doing) => doing,
             Err(error) if passes(&error) || vault::closes(project).await => return Err(error),

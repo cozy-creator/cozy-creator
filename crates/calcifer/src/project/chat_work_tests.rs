@@ -315,6 +315,7 @@ fn a_chat_takes_from_a_person_only_what_they_ask_for() {
         let did: Vec<_> = turn.calls.iter().map(|call| (turn.did[&call.id].said.as_str(), turn.did[&call.id].failed)).collect();
         let left = "Didn't delete the box shot_1 (image): nothing you wrote here asks for it. If you want it, just say so.";
         assert_eq!(did[2..], [(left, true), ("Changed shot_2: description, prompt", false), ("Made delete_everything: text", false), ("Changed delete_everything: text", false)]);
+        assert!(turn.did["call_2"].output.starts_with("Not deleted: the box shot_1 is still there, as it was. Cozy stopped this: the person's own words"), "{turn:?}");
         assert_eq!((chat.field("shot_1", "prompt"), chat.field("shot_2", "prompt")), (json!("A fox at dawn"), json!("The fox sleeps in the dark")));
 
         // They say so. It's shown all they wrote, what the chat did, and which of these boxes it spoke of, but nothing it said, nor the name it
@@ -331,7 +332,7 @@ fn a_chat_takes_from_a_person_only_what_they_ask_for() {
         chat.edits("shot_2", json!({"fields": {"prompt": "Mine"}})).await;
         let did = chat.does("And shot_2", &[("read_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"}))]).await;
         assert_eq!((did[1].failed, chat.field("shot_2", "prompt")), (true, json!("Mine")), "{did:?}");
-        assert!(did[1].said.contains("Cozy couldn't check that you asked for it"), "{did:?}");
+        assert!(did[1].said.contains("Cozy couldn't check that you asked for it") && did[1].output.starts_with("Not deleted: the box shot_2 is still there"), "{did:?}");
         chat.api.down().await.unwrap();
     });
 }
@@ -408,6 +409,9 @@ fn what_a_chat_did_before_is_the_persons() {
         *chat.judge.says.lock().unwrap() = Some(json!([]));
         let did = chat.does("Thanks", &[read("script"), read("draft"), write("script", "text", "SOLD"), ("delete_box", json!({"name": "draft"}))]).await;
         assert!(did[2].failed && did[3].failed, "{did:?}");
+        // The last of what wasn't done says how all of it stands.
+        assert!(did[2].output.starts_with("Not changed: the box script is as it was. ") && !did[2].output.contains("these boxes"), "{did:?}");
+        assert!(did[3].output.ends_with(" So these boxes are all still there, as they were: script, draft."), "{did:?}");
         assert!(shown(&chat, 1).contains("\n1: write over the text of the box script (text)\n2: delete box 2 of the 2 that the chat made for message 1 (image)\n\n"));
         assert_eq!((chat.field("script", "text"), chat.field("draft", "prompt")), (json!("A fox walks home"), json!("A fox")));
 
@@ -1499,7 +1503,9 @@ fn a_client_calls_them_too() {
             // A model's own text of its arguments will do.
             let (status, answer) = chat.calls(name, json!(arguments.to_string()), None).await;
             let same = if did.failed { &answer["error"]["message"] } else { &answer["output"] };
-            assert_eq!((status == 200, same), (!did.failed, &json!(did.output)), "{answer}");
+            // Of a change, its model is told first that nothing came of it.
+            let said = did.output.strip_prefix("Not done, nothing was changed. ").unwrap_or(&did.output);
+            assert_eq!((status == 200, same), (!did.failed, &json!(said)), "{answer}");
             rev = if status == 200 { answer["rev"].clone() } else { rev };
         }
         assert_eq!(chat.calls("rm", json!({}), None).await.0, 404);

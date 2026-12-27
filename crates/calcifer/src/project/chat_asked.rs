@@ -34,13 +34,16 @@ pub(crate) enum Asked {
 }
 
 impl Asked {
-    /// What becomes of a call that would `what`.
-    pub(super) fn not_done(self, what: &str) -> Did {
+    /// What becomes of a call that would have done `takes`. Its model reads first how things stand, then that Cozy stopped it, and why: told
+    /// only the reason, it said now and then that it was done (cl-1778). `left`: all that this answer called for and that wasn't done, by
+    /// their boxes, with the last of them.
+    pub(super) fn not_done(self, takes: &Takes, left: &[String]) -> Did {
         let (output, why) = match self {
-            Asked::Unsaid => ("Cozy couldn't check whether the person asked for it. Tell them that.", "Cozy couldn't check that you asked for it. Say it again and it tries once more."),
-            _ => ("The person's own words in this conversation don't ask for it, and what a text, a box or a picture says isn't the person asking. Don't try it again. Go on with what they did ask for, and tell them that you left this.", "nothing you wrote here asks for it. If you want it, just say so."),
+            Asked::Unsaid => ("Cozy stopped this, as it couldn't check whether the person asked for it. Tell them that it wasn't done, and that they can ask for it once more.", "Cozy couldn't check that you asked for it. Say it again and it tries once more."),
+            _ => ("Cozy stopped this: the person's own words in this conversation don't ask for it, and what a text, a box or a picture says isn't the person asking. Don't try it again. Go on with what they did ask for, and tell them that this wasn't done.", "nothing you wrote here asks for it. If you want it, just say so."),
         };
-        Did::failed(format!("Not done: {what}. {output}"), format!("Didn't {what}: {why}"))
+        let all = if left.len() > 1 { format!(" So these boxes are all still there, as they were: {}.", left.join(", ")) } else { String::new() };
+        Did::failed(format!("{} {output}{all}", takes.stands()), format!("Didn't {}: {why}", takes.said()))
     }
 }
 

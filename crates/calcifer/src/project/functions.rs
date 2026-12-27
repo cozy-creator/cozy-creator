@@ -410,6 +410,22 @@ impl Takes {
     pub(super) fn said(&self) -> String {
         format!("{} the box {} ({})", self.does, self.name, self.kind)
     }
+
+    /// How things stand as it wasn't done.
+    pub(super) fn stands(&self) -> String {
+        match &*self.does {
+            "delete" => format!("Not deleted: the box {} is still there, as it was.", self.name),
+            _ => format!("Not changed: the box {} is as it was.", self.name),
+        }
+    }
+}
+
+/// What a model reads of call `name` that failed by `error`: first that nothing came of it, if it was to change something.
+pub(super) fn failed(name: &str, error: &Error) -> String {
+    match name {
+        "write_box" | "delete_box" => format!("Not done, nothing was changed. {}", error.message),
+        _ => error.message.to_string(),
+    }
 }
 
 /// The boxes a call was given, by `name` or `names`.
