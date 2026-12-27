@@ -3086,7 +3086,8 @@ pub(super) fn orbit_turn_to_go_on_in(req: &mut Request<'_>, turbo: bool) -> Auth
     let own = req.resume_checkpoint()
         .map(|raw| paused_before_step(raw, all))
         .transpose()?
-        .map(|step| if step < orbit_steps(turbo) { OrbitTurn::Short } else { OrbitTurn::Long });
+        // After the short turn's last step it's still that one's: made, but not decoded.
+        .map(|step| if step <= orbit_steps(turbo) { OrbitTurn::Short } else { OrbitTurn::Long });
     if !req.distributed().is_distributed() {
         return Ok(own);
     }

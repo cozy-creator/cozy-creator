@@ -339,6 +339,9 @@ pub(super) fn unpack_h3_step_checkpoint(
                 format!("checkpoint schedule turbo={} != request turbo={}", sched.turbo, eff_req.turbo),
             ));
         }
+        if series != StepSeries::ALONE && plan.num_frames != eff_req.num_frames {
+            return Err(invalid_op(op, format!("checkpoint of a video of {} frames != this one of {}", plan.num_frames, eff_req.num_frames)));
+        }
         if plan.width != eff_req.width || plan.height != eff_req.height {
             return Err(AuthorError::InvalidShape {
                 op: op.into(),
@@ -579,7 +582,7 @@ pub(super) fn unpack_h3_step_checkpoint(
         return Err(invalid_op(op, "missing required checkpoint tensor \"text_hidden\""));
     }
 
-    let next_step = reader.next_step.checked_sub(series.before).filter(|step| *step <= expected_steps)
+    let next_step = reader.next_step.checked_sub(series.before).filter(|step| (1..=expected_steps).contains(step))
         .ok_or_else(|| invalid_op(op, format!("paused before step {}, which isn't this video's", reader.next_step)))?;
     let meta = reader.finish()?;
     let mut plan = meta.plan_hdr;
@@ -793,13 +796,15 @@ mod tests {
         let (short, long) = (OrbitTurn::Short.series(true), OrbitTurn::Long.series(true));
         let paused = |step| pack_h3_step_checkpoint(&dec.plan, &dec.schedule, dec.text_hidden.clone(), cfg.text_dim as usize, step, 16, None).unwrap();
         assert_eq!(paused_before_step(&paused(11), 16).unwrap(), 11);
-        assert_eq!(unpack_h3_step_checkpoint(&paused(11), &cfg, &req, long).unwrap().next_step, 3);
-        assert_eq!(unpack_h3_step_checkpoint(&paused(5), &cfg, &req, short).unwrap().next_step, 5);
-        assert!(unpack_h3_step_checkpoint(&paused(5), &cfg, &req, long).is_err());
+        let turn = MinimaxH3Request { num_frames: 22, ..req.clone() };
+        let goes_on_at = |step, series| unpack_h3_step_checkpoint(&paused(step), &cfg, &turn, series).map(|state| state.next_step).ok();
+        assert_eq!([5, 8, 9, 11].map(|step| goes_on_at(step, short)), [Some(5), Some(8), None, None]);
+        assert_eq!([5, 8, 9, 11].map(|step| goes_on_at(step, long)), [None, None, Some(1), Some(3)]);
+        assert!(unpack_h3_step_checkpoint(&paused(11), &cfg, &req, long).is_err(), "another turn's length");
         // Only the first of two GPUs' ranks has the checkpoint, and both go on in the same turn.
         assert_eq!(turns_of_two_ranks(None), [None; 2]);
         assert_eq!(turns_of_two_ranks(Some(paused(5))), [Some(OrbitTurn::Short); 2]);
-        assert_eq!(turns_of_two_ranks(Some(paused(8))), [Some(OrbitTurn::Long); 2]);
+        assert_eq!(turns_of_two_ranks(Some(paused(8))), [Some(OrbitTurn::Short); 2]);
         assert_eq!(turns_of_two_ranks(Some(paused(11))), [Some(OrbitTurn::Long); 2]);
         assert_eq!(dec.post_meta, Some(post_meta));
         assert_eq!(dec.plan.video_latents, plan.video_latents);
