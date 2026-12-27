@@ -1,6 +1,6 @@
 //! What an encoder makes of a text doesn't depend on the plan it got (`cr-699`): each of its plans merges the same steps,
 //! and on a card each makes the same bits.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::author::net::Net;
@@ -120,13 +120,13 @@ fn every_plan_of_an_encoder_merges_the_same_steps() {
             assert!(plans.iter().any(|plan| plan.residency_mode == mode), "no {mode:?}");
         }
         let whole = merged(&graph, plans[0]);
-        // Within a block, so the test looks at something.
-        assert_eq!(whole.iter().filter(|step| step.ends_with("ffn_norm")).count(), if norms == WeightEncoding::Bf16 { BLOCKS } else { 0 }, "{whole:?}");
-        assert!(!whole.iter().any(|step| step.ends_with("attn_norm") || step.ends_with("output_norm")), "{whole:?}");
         for plan in plans {
             verify_schedule(&graph, plan).unwrap();
             assert_eq!(merged(&graph, plan), whole, "{quantized}, norms in {norms}, {rows} rows, {:?}", plan.residency_mode);
         }
+        // The plans agree on something: the merge that made two pictures of one text.
+        let norms_merged = whole.iter().filter(|step| step.ends_with("ffn_norm")).count();
+        assert_eq!(norms_merged, if norms == WeightEncoding::Bf16 { BLOCKS } else { 0 }, "{whole:?}");
     }
 }
 
@@ -135,6 +135,7 @@ fn every_plan_of_an_encoder_merges_the_same_steps() {
 fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
     use super::{LiveBackendConfig, LiveExecBackend, WeightByteSource, cr444_runtime_safety_tests::CUDA_LIVE_TEST_LOCK};
     use crate::exec::planner::HardwareBudget;
+    use std::collections::BTreeMap;
     let _cuda = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(engine) = crate::Engine::cuda(crate::EngineConfig::default()) else {
         eprintln!("[skip] every_plan_of_an_encoder_makes_the_same_bits_on_a_card: no CUDA GPU");

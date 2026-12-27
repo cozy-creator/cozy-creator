@@ -4324,6 +4324,7 @@ pub(super) fn plan_analyzed_fusions(
     }
 
     // Pass F5: BF16 `Add(residual, x) + RmsNorm` fusion via `residual_rms_norm_adaln_bf16`.
+    let reads_once = graph.reads_once();
     for idx in start_op..end_op {
         if all_skip_ops.contains(&idx) || f6b_claimed_adds.contains(&idx) {
             continue;
@@ -4340,9 +4341,16 @@ pub(super) fn plan_analyzed_fusions(
         if add_d.dtype != DType::Bf16 || f32_val_slot.contains_key(&outs_add[0].0) {
             continue;
         }
-        // Not into the next block: where blocks are streamed its norm's weight isn't there yet, and every plan has to round alike.
+        // An encoder's not into the next block: where blocks are streamed its norm's weight isn't there yet, and all of an
+        // encoder's plans have to round alike.
         let mut op_norm = idx + 1;
-        while op_norm < end_op && base.skip_ops.contains(&op_norm) {
+        while op_norm < end_op
+            && (base.skip_ops.contains(&op_norm)
+                || !reads_once
+                    && get_compute(op_norm).is_some_and(|(n, _, _, _, _)| {
+                        matches!(n.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_))
+                    }))
+        {
             op_norm += 1;
         }
         if !in_range(op_norm)
@@ -4356,9 +4364,6 @@ pub(super) fn plan_analyzed_fusions(
         let Some((node_norm, _, ins_norm, outs_norm, _)) = get_compute(op_norm) else {
             continue;
         };
-        if f32_val_slot.contains_key(&outs_norm[0].0) {
-            continue;
-        }
         let OpKind::RmsNorm {
             eps,
             weight,
@@ -4368,6 +4373,9 @@ pub(super) fn plan_analyzed_fusions(
         else {
             continue;
         };
+        if f32_val_slot.contains_key(&outs_norm[0].0) {
+            continue;
+        }
         let add_out_v = outs_add[0].0;
         let norm_reads_add = ins_norm[0].0 == add_out_v
             || reshape_alias_children
