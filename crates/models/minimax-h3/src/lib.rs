@@ -1482,8 +1482,9 @@ mod tests {
     /// RTX 4090, 6 GiB leave 5,420 and 5 GiB 4,400 (cr-619, cr-664).
     #[test]
     fn a_step_of_15_s_fits_in_6_gib_by_groups_of_heads() {
-        // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log.
-        let on_a_card = [[10_358, 6_578, 5_082, 4_172], [10_940, 6_868, 5_082, 4_172]];
+        // What the session asked for on an RTX 4090 in this very step, whole and in 2, 4 and 8 groups, by its log. But for the
+        // dense one in 8: that was 4,172 there, before results took the place of operands (cr-681).
+        let on_a_card = [[10_358, 6_578, 5_082, 4_148], [10_940, 6_868, 5_082, 4_172]];
         let calculated = steps(362, 0, 8).map(|(step, _, kernel)| {
             [least(&step, kernel, false, 60 << 30), least_in_groups(&step, kernel, 2), least_in_groups(&step, kernel, 4), least_in_groups(&step, kernel, 8)].map(|bytes| bytes >> 20)
         });

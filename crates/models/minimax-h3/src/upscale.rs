@@ -222,10 +222,10 @@ pub fn forward_latent_resizer_3d<'g>(
     ops.conv3d("conv_out", h, cfg.in_channels, [3, 3, 3], [1, 1, 1], [1, 1, 1])
 }
 
-/// What [`forward_latent_resizer_3d`] needs at once to make latents of this size, beside its weights: at its largest moment
-/// 5 values of all frames, and room for 2 more that cuDNN's convolution along the frames asks for (cr-619).
+/// What [`forward_latent_resizer_3d`] needs at least to make latents of this size, beside its weights: in 16 parts of the rows
+/// (`strassen::exec::parts`) two values of all frames, and what one part takes. Whole it needs 7 (cr-681).
 pub(crate) fn latent_resizer_bytes(cfg: &LatentResizer3DConfig, frames: usize, (h, w): (usize, usize)) -> u64 {
-    (7 * 2 * cfg.channels * frames * h * w) as u64
+    (2 * cfg.channels * frames * h * w) as u64 * 21 / 8
 }
 
 /// Permute a 5D channels-last Conv3d weight `[C_out, kT, kH, kW, C_in]` (as stored by TensorFS
@@ -867,7 +867,10 @@ mod tests {
         use strassen::author::MemoryWeightResolver;
         use strassen::exec::WeightEncoding;
         use strassen::exec::kernels::ExecTarget;
-        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::check::verify_schedule;
+        use strassen::exec::graph::{OpGraph, OpKind, OpNode};
+        use strassen::exec::parts::in_parts;
+        use strassen::exec::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
         let cfg = LatentResizer3DConfig::canonical();
         let (c, embed) = (cfg.channels, cfg.embed_dim);
         let mut r = MemoryWeightResolver::new();
@@ -911,27 +914,24 @@ mod tests {
             ];
             let graph = Ops::record_multi(&inputs, &r, |ops, xs| Ok(vec![forward_latent_resizer_3d(ops, &cfg, xs[0], xs[1], to)?])).unwrap();
             let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-            // cuDNN asked for 1,054 and 2,372 MiB there: as much as the convolution along the frames makes in F32.
-            let room_of_its_own = |node: &strassen::exec::graph::OpNode, _: &_| {
-                let made = graph.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
-                Ok(if matches!(node.op, strassen::exec::graph::OpKind::Conv1d { .. }) { made } else { 1 << 20 })
-            };
-            let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm89, &budget, room_of_its_own).unwrap();
-            let (planned, counted) = (ladder.primary().unwrap().arena.total_arena_bytes, latent_resizer_bytes(&cfg, 37, to));
-            eprintln!("to {to:?}: {} MiB planned, {} counted", planned >> 20, counted >> 20);
-            assert!(planned.abs_diff(counted) < 64 << 20, "{planned} for {counted}");
-            for parts in [4, 8, 16] {
-                let cut = strassen::exec::parts::in_parts(&graph, parts).unwrap();
-                let policy = strassen::exec::planner::PlanSearchPolicy { tight: true, ..Default::default() };
-                let of_its_own = |node: &strassen::exec::graph::OpNode, _: &_| {
-                    let made = cut.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
-                    Ok(if matches!(node.op, strassen::exec::graph::OpKind::Conv1d { .. }) { made } else { 1 << 20 })
+            let value = (2 * cfg.channels * 37 * to.0 * to.1) as u64;
+            let planned = |graph: &OpGraph, tight: bool| {
+                // cuDNN asked for 1,054 and 2,372 MiB of the whole: as much as the convolution along the frames makes in F32.
+                let of_its_own = |node: &OpNode, _: &_| {
+                    let made = graph.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
+                    Ok(if matches!(node.op, OpKind::Conv1d { .. }) { made } else { 1 << 20 })
                 };
-                let ladder = strassen::exec::planner::compile_plan_ladder_prepared_with_policy(&cut, ExecTarget::Sm89, &budget, policy, of_its_own).unwrap();
-                let (plan, value) = (ladder.primary().unwrap(), (2 * cfg.channels * 37 * to.0 * to.1) as u64);
-                strassen::exec::check::verify_schedule(&cut, plan).unwrap();
-                eprintln!("to {to:?} in {parts} parts: {} MiB planned, {:.2} values", plan.arena.total_arena_bytes >> 20, plan.arena.total_arena_bytes as f64 / value as f64);
-            }
+                let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
+                let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, of_its_own).unwrap();
+                verify_schedule(graph, ladder.primary().unwrap()).unwrap();
+                ladder.primary().unwrap().arena.total_arena_bytes
+            };
+            // What the card asked for: 3,644 and 8,258 MiB.
+            assert!(planned(&graph, false).abs_diff(7 * value) < 64 << 20);
+            let in_parts = [4, 8, 16].map(|parts| planned(&in_parts(&graph, parts).unwrap(), true));
+            let counted = latent_resizer_bytes(&cfg, 37, to);
+            eprintln!("to {to:?}: {:?} MiB in 4, 8 and 16 parts, {} counted", in_parts.map(|bytes| bytes >> 20), counted >> 20);
+            assert!(in_parts[2] <= counted && counted - in_parts[2] < counted / 16, "{in_parts:?} for {counted}");
             from = to;
         }
     }
