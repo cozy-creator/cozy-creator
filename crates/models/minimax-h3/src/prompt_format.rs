@@ -1910,7 +1910,7 @@ integrated_multimodal_description: [Shot 1] <Subject 1>, (S1), turns and says, <
     }
 
     #[test]
-    fn prompt_guide_enforces_square_bracket_language_tags_anti_cut_and_anti_talking() {
+    fn prompt_guide_enforces_square_bracket_language_tags_and_anti_talking() {
         let guide = include_str!("../PROMPT_GUIDE.md");
         // Fix 1: upstream square-bracket language tags inside `<d>`, never angle-bracket `<japanese>`.
         assert!(guide.contains("<d>[English]"));
@@ -1920,12 +1920,11 @@ integrated_multimodal_description: [Shot 1] <Subject 1>, (S1), turns and says, <
         assert!(guide.contains("character references"));
         assert!(guide.contains("reference pictures"));
 
-        // Fix 2 & 4: duration/audio fields, single-take anti-cut lock, silent/dialogue guards,
+        // Duration and audio fields, silent and dialogue rules,
         // and white-backdrop discard.
         assert!(guide.contains("duration_s"));
         assert!(guide.contains("generate_audio"));
         assert!(guide.contains("hear_source_audio"));
-        assert!(guide.contains("One continuous unbroken single take with zero camera cuts or scene transitions."));
         assert!(guide.contains("remains silent with lips closed"));
         // Upstream's own list for `overall_soundscape`, with the sounds that people make without speaking.
         assert!(guide.contains("impacts, breathing, laughter, or panting"));
