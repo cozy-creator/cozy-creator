@@ -1082,10 +1082,10 @@ fn prepare_or_resume_h3_inputs<'r>(
     let locked_audio_window = if eff_req.preserves_source_audio() {
         let max_s = (f64::from(eff_req.num_frames) / f64::from(H3_FPS) + 0.5)
             .max(default_audio_max_seconds());
+        let carried = eff_req.pickup.as_ref().map_or(0, |p| p.carry_frames as usize);
         let start_s = eff_req
-            .pickup
-            .as_ref()
-            .map_or(0.0, |p| locked_audio_clip_window(p, p.carry_frames as usize).0);
+            .sound_goes_on_at()
+            .map_or(0.0, |at| locked_audio_clip_window(at, carried).0);
         Some((start_s, max_s))
     } else {
         None
@@ -1522,6 +1522,7 @@ async fn prepare_and_encode_h3_conditions(
     let carried = carried_context.as_ref().map_or(Carry::NONE, AVContext::carry);
     let sound_from =
         first_delivered_frame(eff_req, carried, retake_delivery.is_some(), plate_num_frames);
+    let sound_goes_on_at = eff_req.sound_goes_on_at();
     for (dr, input) in decoded_refs.into_iter().zip(&eff_req.references) {
         // Exact Audio Lock (Q1): `<Audio 1>` is only heard at the target's own time, not in an earlier
         // reference-prefix slot out of phase with it. `<Video 1>` (Akatz) keeps its audio paired with its
@@ -1539,42 +1540,23 @@ async fn prepare_and_encode_h3_conditions(
             }
             _ => None,
         };
-        if locks && let Some((ref l, ref r)) = dr.audio_stereo {
-            if let Some(ref pick) = eff_req.pickup {
-                // On a pickup / 60s shot segment with locked `<Audio 1>` or audio-bearing
-                // `<Video 1>`, lock its soundtrack continuously from
-                // `pickup.start_s - head_frames / 24.0` across ticks `0..T` (matching Stage 6's
-                // `with_source_sound` offset) and suppress carried audio below so zero ticks
-                // collide (`cr-710`).
-                if let Some((pl, pr)) = resolve_pickup_locked_audio_pcm(
-                    input,
-                    &dr,
-                    pick,
-                    carried.head_frames() as usize,
-                    effective_num_frames,
-                )? {
-                    let rows = encode_audio_condition_on_request(req, meta, &pl, &pr).await?;
-                    owned_locked_audio = Some((
-                        0,
-                        trim_stereo_audio_latent_ticks(rows, a_channels, target_audio_ticks),
-                    ));
-                }
-            } else {
-                let (first_tick, silence) = ticks_before(sound_from);
-                let rows = match aud_rows_vec {
-                    Some(ref rows) if sound_from == 0 => rows.clone(),
-                    _ => {
-                        let from_tick = |ch: &[f32]| [&vec![0.0; silence][..], ch].concat();
-                        encode_audio_condition_on_request(req, meta, &from_tick(l), &from_tick(r))
-                            .await?
-                    }
-                };
-                let ticks = target_audio_ticks.saturating_sub(first_tick);
-                owned_locked_audio = Some((
-                    first_tick,
-                    trim_stereo_audio_latent_ticks(rows, a_channels, ticks),
-                ));
-            }
+        if locks
+            && let Some((first_tick, l, r)) = locked_sound(
+                input,
+                &dr,
+                sound_goes_on_at,
+                sound_from,
+                carried.head_frames() as usize,
+                effective_num_frames,
+            )?
+        {
+            let rows = match aud_rows_vec {
+                Some(ref rows) if sound_from == 0 && sound_goes_on_at.is_none() => rows.clone(),
+                _ => encode_audio_condition_on_request(req, meta, &l, &r).await?,
+            };
+            let ticks = target_audio_ticks.saturating_sub(first_tick);
+            owned_locked_audio =
+                Some((first_tick, trim_stereo_audio_latent_ticks(rows, a_channels, ticks)));
         }
         let audio_rows = aud_rows_vec.as_ref().map_or(0, |v| v.len() / a_channels);
 
@@ -1669,8 +1651,10 @@ async fn prepare_and_encode_h3_conditions(
 
     // Enforce exclusivity between `owned_locked_audio` and carried/suffix context audio across
     // pickups, standalone continuations, and retakes so two clean `t = 1.0` audio tensors never
-    // collide at overlapping rotary ticks (`cr-710`).
-    if owned_locked_audio.is_some() {
+    // collide at overlapping rotary ticks (`cr-710`). A pickup's new sound only begins with the
+    // part, so before it the take's own is heard.
+    let new_with_the_part = eff_req.pickup.is_some() && sound_goes_on_at.is_none();
+    if owned_locked_audio.is_some() && !new_with_the_part {
         for slot in [&mut carried_context, &mut suffix_context] {
             if let Some(ref mut ctx) = *slot {
                 ctx.audio = None;
@@ -1867,20 +1851,40 @@ fn first_delivered_frame(eff_req: &MinimaxH3Request, carried: Carry, retake: boo
     }
 }
 
-/// Resolve stereo 32 kHz PCM for a locked `<Audio 1>` or audio-bearing `<Video 1>` reference on
-/// a pickup / multi-segment shot, aligned continuously from `pickup.start_s - carried_head / 24.0`
-/// across ticks `0..T` so Stage 3 conditioning matches Stage 6's `with_source_sound` offset (`cr-710`).
+/// A locked `<Audio 1>`, or `<Video 1>` with sound, as H3 hears it, and the tick of the video it begins at. One that goes on from
+/// the take (`goes_on_at`) is heard from the first carried frame on; a new one from `sound_from`, the first delivered frame. Either
+/// way as the video gets it (`with_source_sound`).
+pub(super) fn locked_sound(
+    input: &H3ReferenceInput,
+    dr: &DecodedRefMedia,
+    goes_on_at: Option<f64>,
+    sound_from: usize,
+    carried_head_frames: usize,
+    effective_num_frames: u32,
+) -> Result<Option<(usize, Vec<f32>, Vec<f32>)>> {
+    if let Some(at) = goes_on_at {
+        let heard = resolve_pickup_locked_audio_pcm(input, dr, at, carried_head_frames, effective_num_frames)?;
+        return Ok(heard.map(|(left, right)| (0, left, right)));
+    }
+    let (first_tick, silence) = ticks_before(sound_from);
+    let from_tick = |channel: &[f32]| [&vec![0.0; silence][..], channel].concat();
+    Ok(dr.audio_stereo.as_ref().map(|(left, right)| (first_tick, from_tick(left), from_tick(right))))
+}
+
+/// Resolve stereo 32 kHz PCM for a locked `<Audio 1>` or audio-bearing `<Video 1>` reference that
+/// goes on at `goes_on_at` on a pickup / multi-segment shot, aligned continuously from `carried_head / 24.0`
+/// before that across ticks `0..T` so Stage 3 conditioning matches Stage 6's `with_source_sound` offset (`cr-710`).
 pub(super) fn resolve_pickup_locked_audio_pcm(
     input: &H3ReferenceInput,
     dr: &DecodedRefMedia,
-    pick: &crate::plugin_video_req::PickupRequest,
+    goes_on_at: f64,
     carried_head_frames: usize,
     effective_num_frames: u32,
 ) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
     let Some((ref l, ref r)) = dr.audio_stereo else {
         return Ok(None);
     };
-    let (want_start_s, lead_pad) = locked_audio_clip_window(pick, carried_head_frames);
+    let (want_start_s, lead_pad) = locked_audio_clip_window(goes_on_at, carried_head_frames);
     let can_seek_source = matches!(
         input.source,
         MediaSource::Staged(_) | MediaSource::InlineAudio { .. }
@@ -2496,7 +2500,7 @@ async fn decode_and_mux_h3_video_audio(
             }
             .head_frames() as usize;
             let audio_offset_s = locked_audio_deliver_offset_s(
-                eff_req.pickup.as_ref(),
+                eff_req.sound_goes_on_at(),
                 carried_head,
                 deliver_start_frame,
             );

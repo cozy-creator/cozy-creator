@@ -8341,7 +8341,12 @@ impl Walk {
         let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
-        if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+        let mut called = package.callable(&renderer.function).zip(whole);
+        if let Some((callable, whole)) = called.as_mut().filter(|(callable, whole)| crate::runs::goes::picks_up(callable, whole)) {
+            crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
+            submit.spec.payload = Some(crate::runs::bind::json_object(whole));
+        }
+        if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);

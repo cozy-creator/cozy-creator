@@ -198,6 +198,8 @@ pub struct H3ReferenceInput {
     /// `true` when a studio white backdrop is an intentional visual constraint that must be
     /// preserved verbatim (e.g. `_/orbit` `<Picture 1>` with `OrbitBackdrop::White`, `cr-710`).
     pub preserve_white_margin: bool,
+    /// Of a sound that the take it goes on from has already: the second of the take at which it began.
+    pub began_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -585,6 +587,7 @@ fn parse_typed_prompt_references(
                 lends_voice: prompt_ref.voice_owner.is_some(),
                 is_edit,
                 preserve_white_margin: false,
+                began_s: r.began_s,
             },
             prompt_ref,
             always_include,
@@ -1204,6 +1207,7 @@ pub fn prepare_edit_request(
                 lends_voice: false,
                 is_edit: true,
                 preserve_white_margin: false,
+                began_s: None,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1358,6 +1362,7 @@ pub fn prepare_ref2va_segment_request(
                 lends_voice: false,
                 is_edit: false,
                 preserve_white_margin: false,
+                began_s: None,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1483,6 +1488,7 @@ impl MinimaxH3Request {
                 lends_voice: false,
                 is_edit: false,
                 preserve_white_margin: false,
+                began_s: None,
             }],
             first_frame: Some(frame.clone()),
             last_frame: Some(frame),
@@ -1650,6 +1656,15 @@ impl MinimaxH3Request {
             MediaSource::Staged(path) => Some(path),
             _ => None,
         }
+    }
+
+    /// Of a pickup whose sound its take has already: the second of that sound at which the new part begins. None: the sound is new and
+    /// begins with the part, or nothing is picked up. Only the request says which it is, never how long the sound lasts.
+    pub(crate) fn sound_goes_on_at(&self) -> Option<f64> {
+        let pickup = self.pickup.as_ref()?;
+        let explicit = self.references.iter().find(|r| r.kind == RefKind::Audio && !r.lends_voice);
+        let heard = explicit.or_else(|| self.references.iter().find(|r| r.kind == RefKind::Video && r.has_audio == Some(true)))?;
+        Some(pickup.start_s - heard.began_s?).filter(|at| *at > 0.0)
     }
 
     /// Source audio or video file whose original audio track is muxed verbatim when
@@ -2194,6 +2209,7 @@ mod tests {
             lends_voice: false,
             is_edit: false,
             preserve_white_margin: false,
+            began_s: None,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {

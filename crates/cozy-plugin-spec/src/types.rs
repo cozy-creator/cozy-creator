@@ -967,6 +967,10 @@ pub struct PromptReference {
     pub use_audio: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_owner: Option<String>,
+    /// Of a sound that the take being gone on from has already: the second of that take at which it began. It's heard on from there.
+    /// Without it, a sound begins with the new part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began_s: Option<f64>,
 }
 
 /// Structured prompt input: prompt text plus optional ordered staged media references.
@@ -1032,6 +1036,7 @@ impl PromptInput {
                                     asset_type: None,
                                     use_audio: false,
                                     voice_owner: None,
+                                    began_s: None,
                                 });
                                 continue;
                             }
@@ -1075,6 +1080,7 @@ impl PromptInput {
                                         asset_type: None,
                                         use_audio: false,
                                         voice_owner: None,
+                                        began_s: None,
                                     });
                                 }
                                 serde_json::Value::Object(r_obj) => {
@@ -1328,6 +1334,13 @@ fn parse_prompt_reference_obj(
             });
         }
     };
+    let began_s = match r_obj.remove("began_s") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_f64().filter(|second| second.is_finite()).ok_or_else(|| SchemaError::InvalidType {
+            field: ref_field.to_owned(),
+            message: "prompt reference `began_s` must be a number of seconds".to_owned(),
+        })?),
+    };
     match r_obj.remove("metadata") {
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
@@ -1362,5 +1375,6 @@ fn parse_prompt_reference_obj(
         asset_type,
         use_audio,
         voice_owner,
+        began_s,
     }))
 }
