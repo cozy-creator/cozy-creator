@@ -488,6 +488,9 @@ pub(crate) struct Asset {
     /// Media held for Undo by a composite box, independent of the source boxes.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub held_media: BTreeSet<String>,
+    /// How many of its versions this Cozy can't read, as a newer one wrote them: they're stored as they were, and on no list here (cl-1692).
+    #[serde(skip)]
+    pub unread: u32,
 }
 
 /// What stopped the last try at it, on `inputs`: kept until a version lands or it's tried again, so a reader who wasn't watching hears it too.
@@ -4288,20 +4291,19 @@ mod audit_tests {
     }
 
     #[test]
-    fn db_read_rejects_traversal_sha256_and_ext_in_lock_files() {
+    fn db_read_takes_no_traversal_sha256_or_ext_from_lock_files() {
         let dir = tempfile::tempdir().unwrap();
         let _folder = init_project(dir.path());
         let db_path = dir.path().join(db::DB);
         let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-        // Inject a crafted traversal sha256 into lock_files.
+        // A crafted traversal sha256 in lock_files names no file here.
         conn.execute(
             "INSERT INTO lock_files (sha256, record) VALUES (?1, ?2)",
             rusqlite::params!["sha256:../../.ssh/id_rsa", r#"{"ext":".txt"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert!(db::read(&conn, &db_path).unwrap().1.lock.files.is_empty());
 
         // Replace with a valid sha256 but crafted traversal ext.
         conn.execute("DELETE FROM lock_files", []).unwrap();
@@ -4311,8 +4313,7 @@ mod audit_tests {
             rusqlite::params![valid_sha, r#"{"ext":"/../../secret"}"#],
         )
         .unwrap();
-        let err = db::read(&conn, &db_path).unwrap_err();
-        assert_eq!(err.code, "project_db_invalid");
+        assert_eq!(db::read(&conn, &db_path).unwrap().1.lock.files[&valid_sha].ext, "");
     }
 
     #[cfg(unix)]

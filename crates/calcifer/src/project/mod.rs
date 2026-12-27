@@ -93,6 +93,7 @@ mod thumbs;
 pub(crate) mod binder;
 pub(crate) use binder::Inline;
 mod tools;
+mod unknown;
 mod unseen;
 mod draft_takes;
 mod edits;

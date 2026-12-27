@@ -722,7 +722,7 @@ pub(super) fn patched(folder: &folder::Folder, name: &str, asked: &AssetPatch, r
             let held = written.get(&name).ok_or_else(|| own_lines(&name))?;
             let intrinsic = held.get("tool").and_then(Value::as_str).is_some_and(|target| format::plain_tool(target, folder) == tool::EDIT);
             let current = if intrinsic { "video".to_owned() }
-                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND))? { kind.to_owned() }
+                else if let Some(kind) = format::node_kind(held.get(format::NODE_KIND)).ok().flatten() { kind.to_owned() }
                 else {
                     let doc = Doc::load(folder)?;
                     let i = doc.find(&name).ok_or_else(|| own_lines(&name))?;

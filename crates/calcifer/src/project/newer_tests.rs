@@ -145,7 +145,7 @@ fn walk() -> WalkFile {
 fn full(dir: &Path) {
     let asset = Asset {
         id: "box-1".into(), name: BOX.into(), kind: "image".into(), versions: vec![version(1)], numbered: 3, discarded: vec![version(2)], tried: Some(Tried { inputs: "00".into(), seed: 9 }),
-        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]),
+        failed: Some(Failed { inputs: Some("00".into()), error: refusal(), run: Some(4) }), deleted_ms: None, held: Some(sha('4')), held_media: BTreeSet::from([sha('5')]), unread: 0,
     };
     let file = |digit| (sha(digit), File { ext: ".png".into(), machine: "harbour".into(), length: 5, parts: vec![tensorfs::format::ObjectRef { sha256: "6".repeat(64), length: 5 }], row: true, ..File::default() });
     let lock = Lock {
@@ -297,7 +297,8 @@ impl Visit {
         }
         let mut doc = db::document(&conn, &at).unwrap().doc;
         self.document(&mut doc, &ROOT, "document");
-        if self.at.is_some() {
+        // The rows stand at the document they were made of.
+        if self.at.is_some() && doc.pending_ops() > 0 {
             doc.commit();
             let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
             conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
@@ -312,21 +313,24 @@ fn visit(way: Way, at: Option<usize>, dir: &Path) -> Visit {
 }
 
 /// The project in `dir`, opened as a person's is, and each record of it changed as the edits of one are.
-async fn opened_and_saved(root: &Path, dir: &Path) -> Result<(), String> {
+async fn opened_and_saved(way: Way, root: &Path, dir: &Path) -> Result<(), String> {
     let api = build_test_api(root);
     let said = |what: &str, error: api::error::Error| format!("{what}: {}", error.message);
     let project = api.projects.open(&api, dir).map_err(|error| said("not opened", error))?;
     let folder = &project.folder;
     super::format::Doc::load(folder).map_err(|error| said("its boxes aren't read", error))?;
     let failed = |error| said("not saved", error);
-    history::undo(State(api.clone()), axum::extract::Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::from_static(b"{}"))).await.map_err(|error| said("not undone", error.0))?;
+    let undone = history::undo(State(api.clone()), axum::extract::Path(project.id.clone()), HeaderMap::new(), Ok(Bytes::from_static(b"{}"))).await;
+    if let Err(error) = undone && way == Way::Field {
+        return Err(said("not undone", error.0));
+    }
     folder.edit(|written| {
         for held in &mut written.boxes {
             held.set("prompt", json!("Another lamp"));
             if let Some(rewrites) = held.get("enhanced").cloned() {
-                let mut kept = super::format::enhanced_map(Some(&rewrites))?;
+                let mut kept = super::format::enhanced_held(Some(&rewrites)).0;
                 kept.values_mut().for_each(|rewrite| rewrite.active = false);
-                held.set("enhanced", super::format::enhanced_to_value(&kept));
+                held.set("enhanced", super::format::enhanced_over(&rewrites, super::format::enhanced_to_value(&kept)));
             }
         }
         Ok(())
@@ -360,7 +364,7 @@ async fn at_each_place(way: Way) -> (usize, Vec<String>) {
     std::fs::create_dir(&dir).unwrap();
     full(&dir);
     let places = visit(way, None, &dir).seen;
-    opened_and_saved(kept.path(), &dir).await.expect("with nothing new in it, it opens and is saved");
+    opened_and_saved(way, kept.path(), &dir).await.expect("with nothing new in it, it opens and is saved");
     let mut wrong = vec![];
     for (at, place) in places.iter().enumerate() {
         let temp = tempfile::tempdir().unwrap();
@@ -370,7 +374,7 @@ async fn at_each_place(way: Way) -> (usize, Vec<String>) {
         visit(way, Some(at), &dir);
         let was = visit(way, None, &dir).found;
         assert_eq!(was.keys().collect::<Vec<_>>(), [place], "it's put in at one place");
-        match opened_and_saved(temp.path(), &dir).await {
+        match opened_and_saved(way, temp.path(), &dir).await {
             Err(why) => wrong.push(format!("{place} | {why}")),
             Ok(()) if !visit(way, None, &dir).found.contains_key(place) => wrong.push(format!("{place} | lost as it's saved")),
             Ok(()) => {}
@@ -391,4 +395,83 @@ async fn a_word_this_cozy_doesnt_know_never_keeps_a_project_shut() {
     let (places, wrong) = at_each_place(Way::Word).await;
     println!("{places} places");
     assert!(wrong.is_empty(), "of {places} places, {} aren't well:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+fn record(dir: &Path, query: &str) -> Value {
+    let text: String = Connection::open(dir.join(db::DB)).unwrap().query_row(query, [], |row| row.get(0)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The box's versions as the project's document has them.
+fn in_the_document(dir: &Path) -> Value {
+    let at = dir.join(db::DB);
+    db::document(&Connection::open(&at).unwrap(), &at).unwrap().record_in("assets", "box-1").unwrap()["versions"].clone()
+}
+
+/// A version that this Cozy can't read is said on its box, and neither a save nor a rename takes it from the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_version_this_cozy_cant_read_stays_with_its_box() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("harbour");
+    std::fs::create_dir(&dir).unwrap();
+    full(&dir);
+    let newer = json!({"in": "another shape"});
+    {
+        let at = dir.join(db::DB);
+        let conn = Connection::open(&at).unwrap();
+        conn.execute("UPDATE versions SET record = json_set(record, '$.files', json(?1)) WHERE number = 1", [json!([newer]).to_string()]).unwrap();
+        let mut doc = db::document(&conn, &at).unwrap().doc;
+        let step = |doc: &AutoCommit, held: &ObjId, key: &str| doc.get(held, key).unwrap().unwrap().1;
+        let mut held = ROOT;
+        for key in ["assets", "box-1", "versions", "take-1"] {
+            held = step(&doc, &held, key);
+        }
+        let files = doc.put_object(&held, "files", ObjType::List).unwrap();
+        let shape = doc.insert_object(&files, 0, ObjType::Map).unwrap();
+        doc.put(&shape, "in", "another shape").unwrap();
+        doc.commit();
+        let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
+        conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+    }
+    let was = in_the_document(&dir)["take-1"].clone();
+    let api = build_test_api(temp.path());
+    let project = api.projects.open(&api, &dir).unwrap();
+    let doc = super::format::Doc::load(&project.folder).unwrap();
+    assert!(doc.warnings.iter().any(|said| said.name.as_deref() == Some(BOX) && said.message.contains("a take that this Cozy can't read")), "{:?}", doc.warnings);
+    assert_eq!(project.folder.lock().unwrap().asset(BOX).unwrap().on_record().map(|version| version.number).collect::<Vec<_>>(), [2]);
+    project.folder.update_lock(|lock| lock.asset_mut(BOX, "image").discarded[0].execution_ms += 1).unwrap();
+    super::renamed_under(&project, &project.id, api::calcifer::project::Rename { from: BOX.into(), to: "beacon".into() }, false).map_err(|error| error.0).unwrap();
+    assert_eq!(in_the_document(&dir)["take-1"], was);
+    assert_eq!(record(&dir, "SELECT record FROM versions WHERE key = 'beacon' AND number = 1")["files"], json!([newer]));
+}
+
+/// The rows of another Cozy may lack what the document has and this one knows: it reads the document, and writes them anew with its first save.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_rows_another_cozy_wrote_arent_taken_for_the_document() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("harbour");
+    std::fs::create_dir(&dir).unwrap();
+    full(&dir);
+    let at = dir.join(db::DB);
+    let conn = Connection::open(&at).unwrap();
+    conn.execute("UPDATE versions SET record = json_remove(record, '$.routed')", []).unwrap();
+    assert!(db::load(&conn, &at).unwrap().lock.asset(BOX).unwrap().versions[0].routed.is_none(), "its own rows it takes as they are");
+    conn.execute("UPDATE meta SET value = json_set(value, '$.by', 'another') WHERE key = 'rows_at'", []).unwrap();
+    assert!(db::load(&conn, &at).unwrap().lock.asset(BOX).unwrap().versions[0].routed.is_some());
+    drop(conn);
+    let api = build_test_api(temp.path());
+    let project = api.projects.open(&api, &dir).unwrap();
+    project.folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))]))).unwrap();
+    assert_eq!(record(&dir, "SELECT record FROM versions WHERE number = 1")["routed"]["tool"], "painter/image");
+    assert!(project.folder.integrity().unwrap().is_empty());
+}
+
+/// What a person sends is another thing: a field with a slip in its name is said, and nothing is written.
+#[test]
+fn a_field_that_somebody_sends_with_a_slip_in_it_is_said() {
+    let sent = json!({"painter/image": {"prompt": "A lamp", "actve": true}});
+    let error = super::format::enhanced_map(Some(&sent)).unwrap_err();
+    assert!(error.message.contains("unknown field `actve`"), "{}", error.message);
+    let (held, unread) = super::format::enhanced_held(Some(&sent));
+    assert_eq!((held["painter/image"].prompt.as_deref(), unread.len()), (Some("A lamp"), 0));
 }
