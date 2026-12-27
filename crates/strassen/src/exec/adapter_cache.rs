@@ -610,6 +610,15 @@ impl WeightAdapters {
         self.encoding
     }
 
+    /// For the rounding of the merge: the same for the same weight and adapters, on every machine and in every run.
+    pub(crate) fn seed(&self) -> u32 {
+        let mut hash = cozytensors::sha256::Sha256::new();
+        hash.update(self.name.as_bytes());
+        hash.update(&self.cache_key.adapter_digest);
+        let digest = hash.finish();
+        u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use crate::adapter::LoraDelta;
+use crate::adapter::{LoraDelta, QuantBakeRounding};
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
@@ -276,14 +276,29 @@ impl OnCard {
     fn launch(&self, args: &LoraBakeDeltaArgs) -> Result<(), ExecError> {
         let (rows, cols) = self.adapters.shape();
         let room = self.work.holds(self.adapters.work_size(&self.cuda));
+        let rank = args.rank as usize;
+        // The kernel draws by a row's place in its launch, so each part has a seed of its own, and the parts are the same with room and without.
+        let seed = |first: usize| args.seed.wrapping_add((first as u32).wrapping_mul(0x9E37_79B9));
+        let parts = (0..rows).step_by(self.adapters.product_rows()).map(|first| (first, self.adapters.product_rows().min(rows - first)));
         let (Some(up), Some(down), Some(workspace), true) =
             (args.up, args.down, &self.work.gemm, room && self.adapters.encoding() != WeightEncoding::NvFp4)
         else {
-            return self.requantize(0, rows, args);
+            if self.adapters.encoding() == WeightEncoding::NvFp4 {
+                return self.requantize(0, rows, args);
+            }
+            for (first, count) in parts {
+                let part = LoraBakeDeltaArgs {
+                    up: args.up.map(|up| up + (first * rank * 4) as u64),
+                    row_gain: args.row_gain.map(|gain| gain + (first * 4) as u64),
+                    seed: seed(first),
+                    ..*args
+                };
+                self.requantize(first, count, &part)?;
+            }
+            return Ok(());
         };
-        let (rank, delta) = (args.rank as usize, self.work_ptr(self.at.delta_f32)?);
-        for first in (0..rows).step_by(self.adapters.product_rows()) {
-            let count = self.adapters.product_rows().min(rows - first);
+        let delta = self.work_ptr(self.at.delta_f32)?;
+        for (first, count) in parts {
             self.cuda
                 .cublas()
                 .matmul_nn_f32(up + (first * rank * 4) as u64, down, delta, count, cols, rank, workspace, self.stream)
@@ -294,6 +309,7 @@ impl OnCard {
                 rank: 0,
                 dense_delta: Some(delta),
                 row_gain: args.row_gain.map(|gain| gain + (first * 4) as u64),
+                seed: seed(first),
                 ..*args
             };
             self.requantize(first, count, &product)?;
@@ -358,10 +374,13 @@ impl GpuMerge<'_> {
         } else {
             (None, None)
         };
+        let int8 = self.adapters.encoding() == WeightEncoding::Int8;
         Ok(LoraBakeDeltaArgs {
             up: sent.0,
             down: sent.1,
             rank,
+            rounding: if int8 { QuantBakeRounding::Stochastic } else { QuantBakeRounding::Feedback },
+            seed: self.adapters.seed(),
             ..Default::default()
         })
     }
