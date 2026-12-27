@@ -2475,22 +2475,25 @@ fn check_operands(
             let [b, s, hk, d] = bshd(ins[0], "q")?;
             same(ins[0], ins[1], "k vs q")?;
             let [vb, vs, hv, vd] = bshd(ins[2], "v")?;
+            let ok_dt = |dt: DType| dt == ins[2].dtype || dt == DType::F32;
             ensure(
                 (b, hk, d) == (1, *num_k_heads, *head_dim)
                     && (vb, vs, hv, vd) == (b, s, *num_v_heads, *head_dim)
+                    && matches!(ins[2].dtype, DType::F32 | DType::Bf16 | DType::Fp16)
                     && *num_k_heads > 0
                     && *num_v_heads > 0
                     && num_v_heads.is_multiple_of(*num_k_heads)
                     && matches!(*head_dim, 16 | 32 | 64 | 128)
-                    && ins[2].dtype == ins[0].dtype
+                    && ok_dt(ins[0].dtype)
                     && ins[3].shape == [b, s, hv]
                     && ins[4].shape == [b, s, hv]
-                    && ins[3].dtype == ins[0].dtype
-                    && ins[4].dtype == ins[0].dtype,
+                    && ok_dt(ins[3].dtype)
+                    && ok_dt(ins[4].dtype),
                 || {
                     format!(
-                        "delta_net invalid inputs q={:?} v={:?} gate={:?} beta={:?}",
-                        ins[0].shape, ins[2].shape, ins[3].shape, ins[4].shape
+                        "delta_net invalid inputs q={:?}({}) v={:?}({}) gate={:?}({}) beta={:?}({})",
+                        ins[0].shape, ins[0].dtype, ins[2].shape, ins[2].dtype,
+                        ins[3].shape, ins[3].dtype, ins[4].shape, ins[4].dtype
                     )
                 },
             )?;
@@ -2538,7 +2541,16 @@ fn check_operands(
             dt_bias,
         } => {
             arity(ins, outs, 1, 1)?;
-            same(ins[0], outs[0], "gdn_decay_gate output")?;
+            ensure(
+                outs[0].shape == ins[0].shape
+                    && (outs[0].dtype == ins[0].dtype || outs[0].dtype == DType::F32),
+                || {
+                    format!(
+                        "gdn_decay_gate output {:?} {} incompatible with input {:?} {}",
+                        outs[0].shape, outs[0].dtype, ins[0].shape, ins[0].dtype
+                    )
+                },
+            )?;
             ensure(ins[0].shape.last().copied() == Some(*num_v_heads), || {
                 format!(
                     "gdn_decay_gate last dim {:?} != num_v_heads={num_v_heads}",

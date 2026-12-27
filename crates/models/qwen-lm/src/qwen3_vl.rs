@@ -503,8 +503,8 @@ pub fn smart_resize(
     }
 
     let f = f64::from(factor);
-    let mut h_bar = ((h / f).round() as u64 * u64::from(factor)).max(u64::from(factor));
-    let mut w_bar = ((w / f).round() as u64 * u64::from(factor)).max(u64::from(factor));
+    let mut h_bar = ((h / f).round_ties_even() as u64 * u64::from(factor)).max(u64::from(factor));
+    let mut w_bar = ((w / f).round_ties_even() as u64 * u64::from(factor)).max(u64::from(factor));
 
     if h_bar * w_bar > max_pixels {
         let beta = ((h * w) / (max_pixels as f64)).sqrt();
@@ -1004,6 +1004,15 @@ fn patch_embed<'g>(
 /// Qwen3-VL vision encoder tower (`MediaFn`, exact port of `tools/mtmd/models/qwen3vl.cpp`).
 pub fn vision_tower<'g>(o: &Ops<'g>, a: &Patches<'g>) -> AuthorResult<MediaRows<'g>> {
     let c = o.config::<VisionConfigEnvelope>()?.into_vision();
+    vision_tower_with_config(o, &c, a)
+}
+
+#[doc(hidden)]
+pub fn vision_tower_with_config<'g>(
+    o: &Ops<'g>,
+    c: &Qwen3VlVisionConfig,
+    a: &Patches<'g>,
+) -> AuthorResult<MediaRows<'g>> {
     c.validate()?;
 
     let n_pairs = a.grid.temporal as usize;
@@ -1403,6 +1412,16 @@ mod tests {
         assert_eq!(
             smart_resize(256, 256, 32, 4096, 1_003_520).unwrap(),
             (256, 256)
+        );
+        // cr-672 [P2-6]: Ties-to-even rounding (`720 / 32 = 22.5 -> 22 * 32 = 704`, matching
+        // Python `round()` / HF `Qwen2VLImageProcessor` & `llama.cpp` `mtmd-image.cpp`).
+        assert_eq!(
+            smart_resize(1280, 720, 32, 65_536, 16_777_216).unwrap(),
+            (1280, 704)
+        );
+        assert_eq!(
+            smart_resize(720, 1280, 32, 65_536, 16_777_216).unwrap(),
+            (704, 1280)
         );
         // Large 4096x2048 downscales below max_pixels keeping multiples of 32.
         let (h, w) = smart_resize(2048, 4096, 32, 4096, 1_003_520).unwrap();

@@ -105,6 +105,8 @@ pub struct QuantizationResult {
 struct Pending<'a> {
     spec: &'a QuantizeTensor,
     component: Component,
+    total_rows: usize,
+    cols: usize,
     rows_per_chunk: usize,
     source: Source,
     row_source_bytes: u64,
@@ -366,10 +368,30 @@ impl Writer {
                     "quantization output logical dtype must be floating point",
                 );
             }
-            let [rows, cols] = spec.shape.as_slice() else {
-                return fail(Kind::Invalid, "native quantization needs a rank-2 matrix");
+            let is_ggml = spec.strategy == encode::GGML_REF_STRATEGY
+                && encode::ggml_written(&spec.encoding.scheme)
+                    .is_some_and(|ty| spec.encoding == ty.encoding());
+            let (lead, rows, cols): (&[u64], u64, u64) = match spec.shape.as_slice() {
+                [rows, cols] => (&spec.shape[..1], *rows, *cols),
+                [experts, out, cols] if is_ggml && *experts > 1 && *out > 1 => {
+                    let total_rows = checked(experts.checked_mul(*out))?;
+                    (&spec.shape[..2], total_rows, *cols)
+                }
+                _ => {
+                    return fail(
+                        Kind::Invalid,
+                        "native quantization needs a rank-2 matrix or rank-3 GGML packed MoE tensor ([E>1, out>1, cols])",
+                    );
+                }
             };
+            let rows_usize = usize::try_from(rows)
+                .map_err(|_| invalid("quantization row count exceeds address space"))?;
+            let cols_usize = usize::try_from(cols)
+                .map_err(|_| invalid("quantization column count exceeds address space"))?;
             if spec.strategy == encode::SVDQ_FIT_STRATEGY {
+                if spec.shape.len() != 2 {
+                    return fail(Kind::Invalid, "SVDQ fitting requires a rank-2 matrix");
+                }
                 if writer.is_none() {
                     return fail(
                         Kind::Unsupported,
@@ -383,7 +405,7 @@ impl Writer {
                         checked(cols.checked_add(*scale_width as u64))?
                     }
                 };
-                let parts = fitting::parts(*rows, *cols);
+                let parts = fitting::parts(rows, cols);
                 let bytes = parts.iter().try_fold(0u64, |sum, (_, dtype, shape)| {
                     checked(sum.checked_add(checked(dtype.byte_len(shape))?))
                 })?;
@@ -394,6 +416,8 @@ impl Writer {
                     pending.push(Pending {
                         spec,
                         component: component.clone(),
+                        total_rows: rows_usize,
+                        cols: cols_usize,
                         rows_per_chunk: 1,
                         source,
                         row_source_bytes,
@@ -464,7 +488,7 @@ impl Writer {
             };
             let w4a8 = spec.strategy == encode::W4A8_STRATEGY;
             let fp8 = spec.strategy == encode::FP8_ROWWISE_STRATEGY;
-            if *rows == 0 || *cols == 0 || cols % block != 0 {
+            if rows == 0 || cols == 0 || cols % block != 0 {
                 return fail(
                     Kind::Invalid,
                     "quantization needs nonempty complete rows aligned to the encoding block",
@@ -518,7 +542,7 @@ impl Writer {
                 .and_then(|n| n.checked_add(4096)),
             )?;
             let room = (options.max_buffer_bytes as u64).saturating_sub(scratch);
-            let rows_per_chunk = (room / row_memory).min(*rows);
+            let rows_per_chunk = (room / row_memory).min(rows);
             if rows_per_chunk == 0 && active {
                 return fail(
                     Kind::Full,
@@ -534,23 +558,20 @@ impl Writer {
                     0
                 })
             }))?;
+            let with_lead = |tail: &[u64]| -> Vec<u64> { [lead, tail].concat() };
             let parts = if let Some(ty) = ggml {
-                vec![("blocks".into(), Dtype::U8, vec![*rows, *cols / ty.block, ty.size])]
+                vec![("blocks".into(), Dtype::U8, with_lead(&[cols / ty.block, ty.size]))]
             } else if nvfp4 {
                 vec![
                     ("weight".into(), Dtype::F4, spec.shape.clone()),
-                    ("scale".into(), Dtype::F8_E4M3, vec![*rows, *cols / 16]),
+                    ("scale".into(), Dtype::F8_E4M3, with_lead(&[cols / 16])),
                     ("scale_2".into(), Dtype::F32, vec![]),
                 ]
             } else if w4a8 {
                 vec![
-                    ("weight".into(), Dtype::I8, vec![*rows, *cols / 2]),
-                    (
-                        "group_scale".into(),
-                        Dtype::F8_E4M3,
-                        vec![*rows, *cols / 16],
-                    ),
-                    ("scale".into(), Dtype::F32, vec![*rows]),
+                    ("weight".into(), Dtype::I8, with_lead(&[cols / 2])),
+                    ("group_scale".into(), Dtype::F8_E4M3, with_lead(&[cols / 16])),
+                    ("scale".into(), Dtype::F32, lead.to_vec()),
                     ("codebook".into(), Dtype::F32, vec![16]),
                 ]
             } else {
@@ -560,7 +581,7 @@ impl Writer {
                         if fp8 { Dtype::F8_E4M3 } else { Dtype::I8 },
                         spec.shape.clone(),
                     ),
-                    ("scale".into(), Dtype::F32, vec![*rows]),
+                    ("scale".into(), Dtype::F32, lead.to_vec()),
                 ]
             };
             let later = parts.iter().skip(1).try_fold(0u64, |sum, (_, dtype, shape)| {
@@ -578,6 +599,8 @@ impl Writer {
                 pending.push(Pending {
                     spec,
                     component: component.clone(),
+                    total_rows: rows_usize,
+                    cols: cols_usize,
                     rows_per_chunk: rows_per_chunk as usize,
                     source,
                     row_source_bytes,
@@ -688,7 +711,7 @@ impl Writer {
         options: &Quantization<'_>,
     ) -> Result<MeasuredTensor> {
         let spec = pending.spec;
-        let rows = spec.shape[0] as usize;
+        let rows = pending.total_rows;
         let reader = float_reader(source, pending);
         reader.fetch(options.control).await?;
         let mut read_bytes = 0u64;
@@ -840,7 +863,7 @@ impl Stream<'_, '_> {
     /// The first part's next bytes, encoding the next chunk when these ran out; 0 at its end.
     fn head(&mut self, into: &mut [u8]) -> Result<usize> {
         while self.at == self.head.len() {
-            if self.next == self.pending.spec.shape[0] as usize {
+            if self.next == self.pending.total_rows {
                 let (_, dtype, shape) = &self.pending.parts[0];
                 if Some(self.head_bytes) != dtype.byte_len(shape) {
                     return fail(Kind::Integrity, "quantizer emitted a different part length");
@@ -881,7 +904,8 @@ impl Stream<'_, '_> {
     fn chunk(&mut self, observe: impl FnOnce(usize, usize, &[u8])) -> Result<()> {
         let pending = self.pending;
         let spec = pending.spec;
-        let (rows, cols) = (spec.shape[0] as usize, spec.shape[1] as usize);
+        let (rows, cols) = (pending.total_rows, pending.cols);
+        let lead_dims = spec.shape.len() - 1;
         let start = self.next;
         let count = pending.rows_per_chunk.min(rows - start);
         let values = self.reader.read_local(start, count, self.control)?;
@@ -923,11 +947,15 @@ impl Stream<'_, '_> {
         let mut head = Vec::new();
         for (index, part) in encoded.parts.into_iter().enumerate() {
             let (role, dtype, geometry) = &pending.parts[index];
-            let mut expected = geometry.clone();
             let shared = geometry.is_empty() || role == "codebook";
-            if let Some(rows) = expected.first_mut().filter(|_| !shared) {
-                *rows = count as u64;
-            }
+            let expected = if shared {
+                geometry.clone()
+            } else {
+                let mut exp = Vec::with_capacity(1 + geometry.len().saturating_sub(lead_dims));
+                exp.push(count as u64);
+                exp.extend_from_slice(&geometry[lead_dims..]);
+                exp
+            };
             if part.role != *role || part.dtype != *dtype || part.shape != expected {
                 return fail(
                     Kind::Integrity,
@@ -1017,7 +1045,7 @@ fn float_reader<'s>(source: &'s Checkpoint, pending: &'s Pending<'_>) -> FloatRe
         key: &pending.spec.key,
         dtype: &pending.spec.source_dtype,
         layout: &pending.source,
-        columns: pending.spec.shape[1] as usize,
+        columns: pending.cols,
     }
 }
 
@@ -1277,5 +1305,400 @@ mod tests {
             expected.update(&bytes);
         }
         assert_eq!(got, crate::sha256::hex(&expected.finish()));
+    }
+
+    #[test]
+    fn rank3_packed_moe_experts_quantize_and_decode_roundtrip_and_sensitive_ggml_excludes_hold() {
+        // cr-672 [P1-4]: Quantizing rank-3 packed MoE expert tensors `[E, out, in]` must produce
+        // `[E, out, in / block, block_bytes]` `blocks` parts passing `cozytensors::decode`, while
+        // `GGML_DEFAULT_EXCLUDES` keeps sensitive rank-2 tensors (`token_embd`, `output`/`lm_head`,
+        // `ssm_beta`/`ssm_alpha`/`ssm_ba`, `hc_*`, `indexer.*`, `ple_*`, `per_layer_token_embd`)
+        // plain without excluding `attn_output.weight`!
+        use crate::format::{Body, ClassRef, Dtype};
+        use crate::quantize::{SchemeSpec, SelectionOptions, select_tensors};
+        use crate::{Client, Config, ConversionControl, Open, Quantization, WriterOptions, open_writer};
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let client = Client::new(Config {
+                cache_dir: dir.path().join("store"),
+                ..Config::from_env()
+            })
+            .unwrap();
+
+            let (experts, out_dim, in_dim) = (4usize, 6usize, 256usize);
+            let mut moe_vals = vec![0.0_f32; experts * out_dim * in_dim];
+            for e in 0..experts {
+                for r in 0..out_dim {
+                    for c in 0..in_dim {
+                        // Give each expert a distinct amplitude & phase so slice-order bugs fail loudly.
+                        let idx = (e * out_dim + r) * in_dim + c;
+                        moe_vals[idx] = ((e as f32 + 1.0) * 0.25)
+                            * (((r * 13 + c * 7 + e * 3) as f32) * 0.03).sin();
+                    }
+                }
+            }
+            let moe_bytes: Vec<u8> = moe_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let plain_mat: Vec<u8> = (0..4 * 256)
+                .flat_map(|i| (((i % 19) as f32 - 9.0) * 0.05).to_le_bytes())
+                .collect();
+
+            let sensitive_keys = [
+                "token_embd.weight",
+                "model.embed_tokens.weight",
+                "output.weight",
+                "lm_head.weight",
+                "blk.0.ssm_beta.weight",
+                "blk.0.ssm_alpha.weight",
+                "blk.0.ssm_ba.weight",
+                "blk.0.hc_attn_down_inject.weight",
+                "blk.0.hc_ffn.up.weight",
+                "output_hc_down.weight",
+                "blk.3.indexer.q_proj.weight",
+                "blk.3.indexer.k_proj.weight",
+                "blk.1.ple_key.weight",
+                "blk.1.ple_value.weight",
+                "blk.1.ple.key.weight",
+                "per_layer_token_embd.weight",
+                "model.embed_tokens_per_layer.weight",
+            ];
+
+            let src_id = {
+                let mut w = open_writer(
+                    &client,
+                    WriterOptions {
+                        model_id: Some("local/qwen4-moe-test"),
+                        lane: Some("f32"),
+                        ..WriterOptions::default()
+                    },
+                )
+                .unwrap();
+                {
+                    let mut comp = w
+                        .component(
+                            "model",
+                            ClassRef::new("cozy", "1", "Qwen4ExpForCausalLM"),
+                            Default::default(),
+                            None,
+                        )
+                        .unwrap();
+                    comp.set_arch("cozy.qwen4.lm/1").unwrap();
+                    comp.put(
+                        "blk.0.ffn_gate_exps.weight",
+                        Dtype::F32,
+                        &[experts as u64, out_dim as u64, in_dim as u64],
+                        &mut moe_bytes.as_slice(),
+                    )
+                    .unwrap();
+                    comp.put(
+                        "blk.3.attn_output.weight",
+                        Dtype::F32,
+                        &[4, 256],
+                        &mut plain_mat.as_slice(),
+                    )
+                    .unwrap();
+                    for key in sensitive_keys {
+                        comp.put(key, Dtype::F32, &[4, 256], &mut plain_mat.as_slice())
+                            .unwrap();
+                    }
+                }
+                w.commit().await.unwrap()
+            };
+
+            let source = client
+                .open(
+                    &src_id.id().id(),
+                    &Open {
+                        gpus: Some(vec![]),
+                        local_files_only: true,
+                        lazy: true,
+                        ..Open::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            for (scheme_name, block, block_size, max_rel_err) in [
+                ("ggml.q8_0", 32u64, 34u64, 0.02f64),
+                ("ggml.q4_k", 256u64, 144u64, 0.12f64),
+            ] {
+                let scheme = SchemeSpec::parse(scheme_name).unwrap();
+                let selected = select_tensors(
+                    &source,
+                    &SelectionOptions {
+                        default_scheme: &scheme,
+                        overrides: &[],
+                        components: &["model"],
+                        includes: &[],
+                        excludes: &[],
+                        output_precision: "preserve",
+                        strict_includes: false,
+                        always_apply_scheme_default_excludes: true,
+                        require_all_components: true,
+                    },
+                )
+                .unwrap();
+                let keys: Vec<&str> = selected.tensors.iter().map(|t| t.key.as_str()).collect();
+                assert_eq!(
+                    keys,
+                    vec!["blk.0.ffn_gate_exps.weight", "blk.3.attn_output.weight"],
+                    "{scheme_name}: must select rank-3 MoE & attn_output while excluding all sensitive keys"
+                );
+
+                let mut w = open_writer(
+                    &client,
+                    WriterOptions {
+                        base: Some(&source),
+                        model_id: Some("local/qwen4-moe-test"),
+                        lane: Some(scheme.default_lane),
+                        ..WriterOptions::default()
+                    },
+                )
+                .unwrap();
+                let res = w
+                    .quantize(
+                        &source,
+                        &Quantization {
+                            tensors: &selected.tensors,
+                            calibration: None,
+                            component: None,
+                            max_buffer_bytes: 1 << 20,
+                            max_new_bytes: u64::MAX,
+                            max_relative_frobenius: Some(max_rel_err),
+                            control: &ConversionControl::default(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.encoded_keys, 2);
+                let out_id = w.commit().await.unwrap();
+                let quantized = client
+                    .open(
+                        &out_id.id().id(),
+                        &Open {
+                            gpus: Some(vec![]),
+                            local_files_only: true,
+                            lazy: true,
+                            ..Open::default()
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let comp = quantized.component("model").unwrap();
+                let t = comp
+                    .tensors()
+                    .iter()
+                    .find(|t| t.key == "blk.0.ffn_gate_exps.weight")
+                    .unwrap();
+                assert_eq!(t.shape, vec![experts as u64, out_dim as u64, in_dim as u64]);
+                match &t.body {
+                    Body::Encoded { encoding, parts } => {
+                        assert_eq!(encoding.scheme, scheme_name);
+                        assert_eq!(parts.len(), 1);
+                        assert_eq!(parts[0].role, "blocks");
+                        assert_eq!(
+                            parts[0].shape,
+                            vec![experts as u64, out_dim as u64, in_dim as u64 / block, block_size]
+                        );
+                    }
+                    Body::Data(_) => panic!("expected encoded rank-3 MoE tensor"),
+                }
+                // Decode round-trip through TensorFS / cozytensors::decode verifies every expert slice!
+                let decoded_bytes = comp.read_decoded("blk.0.ffn_gate_exps.weight").unwrap();
+                let decoded: Vec<f32> = decoded_bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                assert_eq!(decoded.len(), moe_vals.len());
+                let (mut sse, mut energy) = (0.0f64, 0.0f64);
+                for (&a, &b) in moe_vals.iter().zip(&decoded) {
+                    let diff = f64::from(a - b);
+                    sse += diff * diff;
+                    energy += f64::from(a) * f64::from(a);
+                }
+                let rel_err = (sse / energy).sqrt();
+                assert!(
+                    rel_err < max_rel_err,
+                    "{scheme_name}: decoded rank-3 MoE relative Frobenius {rel_err} >= {max_rel_err}"
+                );
+                // Every sensitive tensor stayed plain Body::Data.
+                for key in sensitive_keys {
+                    let st = comp.tensors().iter().find(|t| t.key == key).unwrap();
+                    assert!(
+                        matches!(st.body, Body::Data(_)),
+                        "{scheme_name}: sensitive key {key} must stay plain"
+                    );
+                }
+            }
+
+            // P1-A: Explicit `include: &["model.output.weight"]` under `ggml.q8_0` MUST still be
+            // selected (preserving `_/flux.3-klein` & `_/p-h3-image` prompt-upsampler recipes),
+            // while `ggml.q4_k` and unguided (`includes: &[]`) runs exclude `output.weight`.
+            let q8 = SchemeSpec::parse("ggml.q8_0").unwrap();
+            let q4 = SchemeSpec::parse("ggml.q4_k").unwrap();
+            let explicit_q8 = select_tensors(
+                &source,
+                &SelectionOptions {
+                    default_scheme: &q8,
+                    overrides: &[],
+                    components: &["model"],
+                    includes: &["model.output.weight"],
+                    excludes: &[],
+                    output_precision: "preserve",
+                    strict_includes: false,
+                    always_apply_scheme_default_excludes: true,
+                    require_all_components: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                explicit_q8.tensors.iter().map(|t| t.key.as_str()).collect::<Vec<_>>(),
+                vec!["output.weight"],
+                "explicit ggml.q8_0 recipe include for model.output.weight must remain selected"
+            );
+            let mut q4_skip_reasons: Vec<(String, String)> = Vec::new();
+            let explicit_q4 = crate::quantize::select_with_observer(
+                &source,
+                &SelectionOptions {
+                    default_scheme: &q4,
+                    overrides: &[],
+                    components: &["model"],
+                    includes: &["model.output.weight"],
+                    excludes: &[],
+                    output_precision: "preserve",
+                    strict_includes: false,
+                    always_apply_scheme_default_excludes: true,
+                    require_all_components: false,
+                },
+                |_, _, _| Ok(()),
+                |_, tensor, reason| {
+                    if tensor.key == "output.weight" {
+                        q4_skip_reasons.push((tensor.key.clone(), reason.to_owned()));
+                    }
+                },
+            )
+            .unwrap();
+            assert!(
+                explicit_q4.tensors.is_empty(),
+                "ggml.q4_k must exclude output.weight even with explicit include"
+            );
+            assert_eq!(
+                q4_skip_reasons,
+                vec![("output.weight".to_owned(), "scheme_default".to_owned())]
+            );
+
+            // P1-B: Non-GGML schemes and degenerate rank-3 tensors (`[8192, 1, 4]` conv1d,
+            // `[1, 6, 3072]` scale_shift_table) MUST be skipped with reason `"rank"`.
+            let rank3_guard_id = {
+                let mut w = open_writer(
+                    &client,
+                    WriterOptions {
+                        model_id: Some("local/rank3-guard-test"),
+                        lane: Some("f32"),
+                        ..WriterOptions::default()
+                    },
+                )
+                .unwrap();
+                {
+                    let mut comp = w
+                        .component(
+                            "model",
+                            ClassRef::new("cozy", "1", "Qwen4ExpForCausalLM"),
+                            Default::default(),
+                            None,
+                        )
+                        .unwrap();
+                    comp.set_arch("cozy.qwen4.lm/1").unwrap();
+                    let conv_bytes = vec![0u8; 8192 * 4 * 4];
+                    comp.put(
+                        "blk.0.ssm_conv1d.weight",
+                        Dtype::F32,
+                        &[8192, 1, 4],
+                        &mut conv_bytes.as_slice(),
+                    )
+                    .unwrap();
+                    let sst_bytes = vec![0u8; 6 * 3072 * 4];
+                    comp.put(
+                        "blocks.0.scale_shift_table",
+                        Dtype::F32,
+                        &[1, 6, 3072],
+                        &mut sst_bytes.as_slice(),
+                    )
+                    .unwrap();
+                    comp.put(
+                        "blk.0.ffn_gate_exps.weight",
+                        Dtype::F32,
+                        &[experts as u64, out_dim as u64, in_dim as u64],
+                        &mut moe_bytes.as_slice(),
+                    )
+                    .unwrap();
+                }
+                w.commit().await.unwrap()
+            };
+            let rank3_src = client
+                .open(
+                    &rank3_guard_id.id().id(),
+                    &Open {
+                        gpus: Some(vec![]),
+                        local_files_only: true,
+                        lazy: true,
+                        ..Open::default()
+                    },
+                )
+                .await
+                .unwrap();
+
+            for scheme_name in ["fp8.rowwise", "ggml.q8_0", "nvfp4", "int8.convrot"] {
+                let scheme = SchemeSpec::parse(scheme_name).unwrap();
+                let mut skipped: std::collections::BTreeMap<String, String> =
+                    std::collections::BTreeMap::new();
+                let sel = crate::quantize::select_with_observer(
+                    &rank3_src,
+                    &SelectionOptions {
+                        default_scheme: &scheme,
+                        overrides: &[],
+                        components: &["model"],
+                        includes: &[],
+                        excludes: &[],
+                        output_precision: "preserve",
+                        strict_includes: false,
+                        always_apply_scheme_default_excludes: true,
+                        require_all_components: false,
+                    },
+                    |_, _, _| Ok(()),
+                    |_, tensor, reason| {
+                        skipped.insert(tensor.key.clone(), reason.to_owned());
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    skipped.get("blk.0.ssm_conv1d.weight").map(String::as_str),
+                    Some("rank"),
+                    "{scheme_name}: [8192, 1, 4] conv1d must be skipped with reason \"rank\""
+                );
+                assert_eq!(
+                    skipped.get("blocks.0.scale_shift_table").map(String::as_str),
+                    Some("rank"),
+                    "{scheme_name}: [1, 6, 3072] scale_shift_table must be skipped with reason \"rank\""
+                );
+                let sel_keys: Vec<&str> = sel.tensors.iter().map(|t| t.key.as_str()).collect();
+                if scheme.is_ggml() {
+                    assert_eq!(sel_keys, vec!["blk.0.ffn_gate_exps.weight"]);
+                } else {
+                    assert!(
+                        sel_keys.is_empty(),
+                        "{scheme_name}: non-GGML scheme must not select rank-3 tensors ({sel_keys:?})"
+                    );
+                    assert_eq!(
+                        skipped.get("blk.0.ffn_gate_exps.weight").map(String::as_str),
+                        Some("rank")
+                    );
+                }
+            }
+        });
     }
 }
