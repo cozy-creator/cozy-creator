@@ -1248,9 +1248,11 @@ impl Mp4WriteSummary {
 }
 
 /// x264's memory goes by its threads. Left alone it takes three for two cores: at 3840 × 2160 1.2 GB on 4 cores, 7.3 on 64 (cr-714).
+/// And no more than one for 32 rows of pixels, as it does by itself.
 #[cfg(feature = "ffmpeg")]
-fn x264_threads() -> usize {
-    thread::available_parallelism().map_or(12, |cores| (cores.get() * 3 / 2).clamp(1, 12))
+fn x264_threads(height: u32) -> usize {
+    let cores = thread::available_parallelism().map_or(8, |cores| cores.get());
+    (cores * 3 / 2).min(12).min(height as usize / 32).max(1)
 }
 
 /// What `ffmpeg` and the frames that wait for it take in RAM while an MP4 of this size is written: measured with 12 threads.
@@ -1262,37 +1264,41 @@ pub const fn mp4_writer_bytes(width: usize, height: usize, chunk_frames: usize) 
 #[cfg(feature = "ffmpeg")]
 const MP4_WAITING_BYTES: usize = 256 << 20;
 
-/// How many bytes of pictures wait for `ffmpeg`.
+/// How many bytes of pictures wait for `ffmpeg`. `None`: nobody writes any more, and nobody waits for it.
 #[cfg(feature = "ffmpeg")]
-#[derive(Default)]
 struct Waiting {
-    bytes: Mutex<usize>,
+    bytes: Mutex<Option<usize>>,
     fewer: Condvar,
 }
 
 #[cfg(feature = "ffmpeg")]
 impl Waiting {
-    fn add(&self, bytes: usize) {
-        let waiting = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        let full = |waiting: &mut usize| *waiting > 0 && *waiting + bytes > MP4_WAITING_BYTES;
-        *self.fewer.wait_while(waiting, full).unwrap_or_else(|e| e.into_inner()) += bytes;
+    fn new() -> Arc<Self> {
+        Arc::new(Self { bytes: Mutex::new(Some(0)), fewer: Condvar::new() })
     }
 
-    fn take(&self, bytes: usize) {
+    fn add(&self, bytes: usize) {
+        let waiting = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let full = |waiting: &mut Option<usize>| waiting.is_some_and(|waiting| waiting > 0 && waiting + bytes > MP4_WAITING_BYTES);
+        let mut waiting = self.fewer.wait_while(waiting, full).unwrap_or_else(|e| e.into_inner());
+        *waiting = waiting.map(|waiting| waiting + bytes);
+    }
+
+    fn change(&self, to: impl FnOnce(usize) -> Option<usize>) {
         let mut waiting = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        *waiting = waiting.saturating_sub(bytes);
+        *waiting = waiting.and_then(to);
         self.fewer.notify_all();
     }
 }
 
-/// Lets the sender go on, to find that nobody writes any more.
+/// Once this is gone, nobody waits any more: the next chunk finds that nobody writes.
 #[cfg(feature = "ffmpeg")]
 struct Writing(Arc<Waiting>);
 
 #[cfg(feature = "ffmpeg")]
 impl Drop for Writing {
     fn drop(&mut self) {
-        self.0.take(usize::MAX);
+        self.0.change(|_| None);
     }
 }
 
@@ -1307,7 +1313,7 @@ fn spawn_stdin_writer(
     thread::spawn(move || {
         let waiting = Writing(waiting);
         while let Ok(chunk) = rx.recv() {
-            waiting.0.take(chunk.len());
+            waiting.0.change(|waiting| Some(waiting - chunk.len()));
             // Frame by frame: a decoder hands over dozens at once.
             for frame in chunk.chunks(frame_bytes) {
                 stdin.write_all(frame)?;
@@ -1429,7 +1435,7 @@ impl Mp4StreamWriter {
             "-crf",
             &config.crf.to_string(),
             "-threads:v",
-            &x264_threads().to_string(),
+            &x264_threads(config.height).to_string(),
             "-pix_fmt",
             "yuv420p",
             "-colorspace",
@@ -1479,7 +1485,7 @@ impl Mp4StreamWriter {
         };
 
         let (video_tx, video_rx) = mpsc::channel::<Vec<u8>>();
-        let waiting = Arc::<Waiting>::default();
+        let waiting = Waiting::new();
         let stdin_thread = spawn_stdin_writer(stdin, frame_bytes, video_rx, Arc::clone(&waiting));
 
         Ok(Self {
@@ -3328,6 +3334,34 @@ mod tests {
             let off: u64 = back.iter().zip(&rgb).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
             assert!(off / (rgb.len() as u64) < 4, "{width}x{height}: off by {off} in {} values", rgb.len());
         }
+    }
+
+    /// Large frames wait for each other, and for nobody once ffmpeg is gone, however many come.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn nobody_waits_for_a_writer_that_is_gone() {
+        let waiting = Waiting::new();
+        let writing = Writing(Arc::clone(&waiting));
+        let large = MP4_WAITING_BYTES * 3 / 4;
+        waiting.add(large);
+        let (came, next) = mpsc::channel();
+        let pushing = {
+            let waiting = Arc::clone(&waiting);
+            thread::spawn(move || {
+                for _ in 0..3 {
+                    waiting.add(large);
+                    came.send(()).unwrap();
+                }
+            })
+        };
+        assert!(next.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "it waits for the first one");
+        writing.0.change(|waiting| Some(waiting - large));
+        next.recv().unwrap();
+        assert!(next.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        drop(writing);
+        next.recv().unwrap();
+        next.recv().unwrap();
+        pushing.join().unwrap();
     }
 
     #[cfg(feature = "ffmpeg")]

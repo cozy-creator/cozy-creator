@@ -2759,13 +2759,13 @@ impl LiveExecBackend {
         self.cost_tracker.flush()
     }
 
-    /// Publish a new source version. Rebind even the same provider after changing
-    /// its contents. Explicitly registered weights continue to take precedence.
     /// [`WeightByteSource::give_ram`] of this backend's weights.
     pub(crate) fn give_ram(&self, bytes: u64) -> u64 {
         self.weight_source.as_ref().map_or(0, |source| source.give_ram(bytes))
     }
 
+    /// Publish a new source version. Rebind even the same provider after changing
+    /// its contents. Explicitly registered weights continue to take precedence.
     pub fn bind_weight_source(&mut self, source: Arc<dyn WeightByteSource>) {
         let _ = self.invalidate_weight_bindings_scoped(None, None);
         self.weight_source = Some(source);

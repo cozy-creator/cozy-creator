@@ -270,16 +270,21 @@ fn halo_crop_bounds(idx: usize, count: usize, len: usize, overlaps: &[usize]) ->
     Ok((lo, len - hi))
 }
 
-/// What tiles, numbers and frames take in RAM while a clip after the other is decoded: it goes by the size of a frame and by how many a
-/// window has, not by the length of the video.
+/// What tiles, numbers and frames take in RAM while a clip after the other is decoded: it goes by the size of a frame, by how many a window
+/// has and by how many tiles are decoded at once, not by the length of the video. No less than was counted, up to half as much again.
 fn ram_of(plan: &TiledVaePlan, temporal: &CausalTemporalDecodePlan) -> u64 {
     let (adds, blended, _) = window_frame_geometry(temporal);
     let frames = temporal.windows.first().map_or(0, |window| window.latent_len()) * temporal.temporal_ratio;
-    let tile = plan.tile_size_px.unwrap_or(plan.pix_h).min(plan.pix_h);
-    let (frame, row) = (plan.pix_h * plan.pix_w * 3, tile * plan.pix_w * 3);
-    // Three windows' frames as bytes, what is blended as numbers of 4 bytes twice, three rows of tiles as numbers of 2, which overlap, and
-    // what one of them adds as numbers of 4 before and after it's blended.
-    (frame * (3 * adds + 2 * 4 * blended) + row * frames * (3 * 2 * 3 / 2 + 2 * 4)) as u64
+    let tile = plan.tile_size_px.unwrap_or(usize::MAX);
+    let (tile_height, tile_width) = (tile.min(plan.pix_h), tile.min(plan.pix_w));
+    let grid = plan.spatial_grid().ok().flatten();
+    let (columns, tiles) = grid.map_or((1, 1), |grid| (grid.num_cols(), grid.num_tiles()));
+    let batch = TiledVaePlan::balanced_tile_batch(tiles, plan.tile_batch_size).max(1);
+    // Two rows of tiles, a third or a batch that waits, one that is decoded and one that is taken in, as numbers of 2 bytes.
+    let held = (2 * columns + (columns.div_ceil(batch) + 2) * batch) * tile_height * tile_width * 3 * frames * 2;
+    // Three windows' frames as bytes, what is blended as numbers of 4 twice, and what a row of tiles adds, before and after it's blended.
+    let frame = plan.pix_h * plan.pix_w * 3;
+    (held + frame * (3 * adds + 2 * 4 * blended) + tile_height * plan.pix_w * 3 * frames * 2 * 4) as u64
 }
 
 /// The tiles of `plan`'s pictures, or a single one that is as large as they are.
@@ -316,6 +321,9 @@ where
         })
         .map_err(|e| tiled_err("cut tiles", e))?;
         let made = decode_tile_batch(req, state, &z, &shape).await?;
+        if made.shape().first() != shape.first() {
+            return Err(tiled_err("decode tiles", format!("the model made {:?} of {shape:?}", made.shape())));
+        }
         on_tiles(state, made)?;
     }
     Ok(())
@@ -339,7 +347,7 @@ where
     decode_tiles(req, plan, &grid, (z, shape), state, decode_tile_batch, |_, tiles| {
         with_bounded_media_pool(world_size, || {
             rows.push(&tiles, |band| {
-                whole.place(&band, height);
+                whole.place(band, height);
                 Ok(())
             })
         })
@@ -1607,7 +1615,7 @@ mod tests {
             shape[0] = 4.min(count - start);
             let some = tiles.bytes()[start * bytes..(start + shape[0]) * bytes].to_vec();
             rows.push(&HostTensor::from_raw(TensorDesc::contiguous(shape, tiles.dtype()), some)?, |band| {
-                whole.place(&band, height);
+                whole.place(band, height);
                 Ok(())
             })?;
         }

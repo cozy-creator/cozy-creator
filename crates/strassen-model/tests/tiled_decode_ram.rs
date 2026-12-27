@@ -9,7 +9,7 @@ use strassen::author::{AuthorSession, MemoryWeightResolver, OperationId, Request
 use strassen::exec::HardwareBudget;
 use strassen::prelude::*;
 use strassen_media::tiling::CausalTemporalDecodePlan;
-use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaePlan, decode_tiled_distributed};
+use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry, decode_tiled_distributed};
 
 struct Counting;
 
@@ -50,38 +50,62 @@ fn done<F: Future>(future: F) -> F::Output {
     }
 }
 
-/// MiniMax H3's decoder at an eighth of 3840 × 2176: tiles of 32 pixels that share 8, seven latents in 28 frames at once.
-fn most_for(latents: usize) -> (usize, usize) {
-    const RATIO: usize = 4;
-    let (height, width) = (272, 480);
-    let temporal = CausalTemporalDecodePlan::with_params(latents, 17, 4, 3).unwrap();
-    let frames = temporal.output_frames;
-    let plan = TiledVaePlan {
-        pix_h: height,
-        pix_w: width,
-        out_channels: 3,
-        spatial_ratio: RATIO,
-        tile_size_px: Some(32),
-        min_overlap_px: 8,
-        blend_mode: SpatialBlendMode::EndpointRamp,
-        tile_batch_size: 4,
-        temporal: Some(temporal),
-        pixel_mean: [0.5; 3],
-        pixel_std: [0.25; 3],
-    };
-    let shape = [1, 1, latents, height / RATIO, width / RATIO];
-    let z = vec![0.25_f32; shape.iter().product()];
+const RATIO: usize = 4;
+const HEIGHT: usize = 272;
+const WIDTH: usize = 480;
+/// One frame as bytes.
+const FRAME: usize = HEIGHT * WIDTH * 3;
+
+/// Tiles of one number each, without a card.
+fn tiles(tiles: &[f32], shape: &[usize], dtype: DType) -> AuthorResult<HostTensor> {
+    let made = [shape[0], 3, 4 * shape[2], RATIO * shape[3], RATIO * shape[4]];
+    let number = tiles[0].to_bits().to_le_bytes();
+    let number = if dtype == DType::F32 { &number[..] } else { &number[2..] };
+    HostTensor::from_raw(TensorDesc::contiguous(made, dtype), number.repeat(made.iter().product()))
+}
+
+/// The most that `work` held at once, beyond what was there before.
+fn most(work: impl FnOnce(&mut Request<'_>)) -> usize {
     let resolver = MemoryWeightResolver::new();
     let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
     let mut session = AuthorSession::new(Engine::cpu(strassen::SmArch::Sm89), RequestSpec::new(1, OperationId::new("test", "decode"), budget));
     let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
     with_request(&mut host, |req| {
-        let mut shown = 0;
         let before = HELD.load(Relaxed);
         MOST.store(before, Relaxed);
+        work(req);
+        MOST.load(Relaxed) - before
+    })
+}
+
+fn plan(tile: usize, overlap: usize, blend_mode: SpatialBlendMode, tile_batch_size: usize, temporal: Option<CausalTemporalDecodePlan>) -> TiledVaePlan {
+    TiledVaePlan {
+        pix_h: HEIGHT,
+        pix_w: WIDTH,
+        out_channels: 3,
+        spatial_ratio: RATIO,
+        tile_size_px: Some(tile),
+        min_overlap_px: overlap,
+        blend_mode,
+        tile_batch_size,
+        temporal,
+        pixel_mean: [0.5; 3],
+        pixel_std: [0.25; 3],
+    }
+}
+
+/// MiniMax H3's decoder at an eighth of 3840 × 2176: tiles of 32 pixels that share 8, seven latents in 28 frames at once. The most it holds,
+/// and how many frames it makes.
+fn windows(latents: usize, batch: usize) -> (usize, usize) {
+    let temporal = CausalTemporalDecodePlan::with_params(latents, 17, 4, 3).unwrap();
+    let frames = temporal.output_frames;
+    let shape = [1, 1, latents, HEIGHT / RATIO, WIDTH / RATIO];
+    let z = vec![0.25_f32; shape.iter().product()];
+    let most = most(|req| {
+        let mut shown = 0;
         let decode = decode_tiled_distributed(
             req,
-            Some(plan),
+            Some(plan(32, 8, SpatialBlendMode::EndpointRamp, batch, Some(temporal))),
             None,
             true,
             DType::Bf16,
@@ -89,30 +113,47 @@ fn most_for(latents: usize) -> (usize, usize) {
             &mut shown,
             |_| Ok(()),
             |shown, frames| {
-                assert_eq!(frames.data.len(), frames.num_frames * height * width * 3);
+                assert_eq!(frames.data.len(), frames.num_frames * FRAME);
                 *shown += frames.num_frames;
                 Ok(())
             },
-            async |_, _, tiles, shape| {
-                let made = [shape[0], 3, 4 * shape[2], RATIO * shape[3], RATIO * shape[4]];
-                HostTensor::from_raw(TensorDesc::contiguous(made, DType::Bf16), tiles[0].to_bits().to_le_bytes()[2..].repeat(made.iter().product()))
-            },
+            async |_, _, z, shape| tiles(z, shape, DType::Bf16),
         );
         assert_eq!(done(decode).unwrap(), frames);
         assert_eq!(shown, frames);
-        (MOST.load(Relaxed) - before, frames)
-    })
+    });
+    (most, frames)
 }
 
+/// SeedVR2's: the whole clip in each of a few large tiles, one after the other, as numbers of 4 bytes.
+fn whole_clip(latents: usize) -> (usize, usize) {
+    let shape = [1, 1, latents, HEIGHT / RATIO, WIDTH / RATIO];
+    let z = vec![0.25_f32; shape.iter().product()];
+    let most = most(|req| {
+        let (plan, oom) = (plan(128, 32, SpatialBlendMode::FeatherAccum, 1, None), TiledVaeOomPolicy::default());
+        let decode = async |_: &mut Request<'_>, (): &mut (), z: &[f32], shape: &[usize]| tiles(z, shape, DType::F32);
+        let (_, made) = done(decode_spatial_tiled_with_oom_retry(req, &plan, &oom, &z, &shape, &mut (), |(), _| Ok(()), decode)).unwrap();
+        assert_eq!(made, [1, 3, 4 * latents, HEIGHT, WIDTH]);
+    });
+    (most, 4 * latents)
+}
+
+/// One test, as they count together.
 #[test]
 fn what_a_decode_holds_goes_by_the_frame_and_not_by_the_length() {
-    most_for(7);
-    let (five, frames) = most_for(37);
-    let (fifteen, more_frames) = most_for(107);
-    assert!(more_frames > 2 * frames + 100, "{frames} and {more_frames} frames");
-    let frame = 272 * 480 * 3;
-    eprintln!("{frames} frames: {} KB at most, {more_frames}: {}; {:.1} and {:.1} frames as bytes", five >> 10, fifteen >> 10, five as f64 / frame as f64, fifteen as f64 / frame as f64);
-    assert!(fifteen < five + five / 10, "{five} for {frames} frames, {fifteen} for {more_frames}");
-    // Two windows' frames as bytes, their five to blend as numbers twice, and three rows of tiles: a whole window alone would be 112 as numbers.
-    assert!(five < 160 * frame, "{:.1} frames as bytes", five as f64 / frame as f64);
+    let in_frames = |bytes: usize| bytes as f64 / FRAME as f64;
+    windows(7, 4);
+    for (batch, limit) in [(4, 110), (64, 170)] {
+        let ((five, frames), (fifteen, more_frames)) = (windows(37, batch), windows(107, batch));
+        eprintln!("{batch} tiles at once, {frames} frames: {:.1} frames as bytes at most; {more_frames}: {:.1}", in_frames(five), in_frames(fifteen));
+        assert!(more_frames > 2 * frames + 100 && fifteen < five + five / 10);
+        // Whole, one window's tiles are 74 and its numbers 112.
+        assert!(five < limit * FRAME, "{:.1} frames as bytes", in_frames(five));
+    }
+
+    let (held, frames) = whole_clip(10);
+    let (clip, tile) = (4 * FRAME * frames, 4 * 3 * 128 * 128 * frames);
+    eprintln!("{frames} frames in tiles that are added up: {:.1} frames as bytes at most, of which the clip is {:.1}", in_frames(held), in_frames(clip));
+    // The clip, its weights, and a tile as it came and as numbers.
+    assert!(held < clip + 4 * HEIGHT * WIDTH + 2 * tile + tile / 4, "{:.1}", in_frames(held));
 }

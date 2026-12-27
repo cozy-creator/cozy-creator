@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen_media::tiling::{
-    CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, TileNumbers, TileRow, blend_f32, denormalize_ncthw_to_rgb8_frames, slice_axis_f32,
+    AxisTilePlan, CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, TileNumbers, TileRow, blend_f32, denormalize_ncthw_to_rgb8_frames, slice_axis_f32,
 };
 
 use super::{SpatialBlendMode, TemporalWindowSlice, feather_1d, halo_crop_bounds, tiled_err, window_frame_geometry};
@@ -41,7 +41,11 @@ pub(super) struct Whole {
 }
 
 impl Whole {
-    pub(super) fn place(&mut self, band: &Band, height: usize) {
+    pub(super) fn place(&mut self, band: Band, height: usize) {
+        if self.shape.is_empty() && band.rows() == height {
+            (self.values, self.shape) = (band.values, band.shape);
+            return;
+        }
         let rank = band.shape.len();
         let width = band.shape[rank - 1];
         if self.shape.is_empty() {
@@ -60,23 +64,25 @@ impl Whole {
 }
 
 /// Tiles in, in the order of their rows, and bands out. After a clip's last tile the next clip's first may come.
+///
+/// [`SpatialBlendMode::EndpointRamp`] needs a row of tiles and the one above it. The other modes add each tile to a sum of the whole clip and
+/// keep none, which is less where a tile is a good part of the picture, as SeedVR2's are. Their one band is the clip.
 pub(super) struct TileRows {
     grid: TileGridPlan,
     mode: SpatialBlendMode,
     /// How many pictures or clips of a batch lie in each tile.
     batch: usize,
-    /// The row of tiles that comes now.
-    at: usize,
+    /// How many tiles of the clip have come.
+    came: usize,
     row: Vec<u8>,
     above: Vec<u8>,
-    /// For the modes that add up weighted tiles: from this row of tiles' first row of pixels, as high as a tile.
     sum: Vec<f32>,
     weight: Vec<f32>,
 }
 
 impl TileRows {
     pub(super) fn new(grid: TileGridPlan, mode: SpatialBlendMode, batch: usize) -> Self {
-        Self { grid, mode, batch, at: 0, row: Vec::new(), above: Vec::new(), sum: Vec::new(), weight: Vec::new() }
+        Self { grid, mode, batch, came: 0, row: Vec::new(), above: Vec::new(), sum: Vec::new(), weight: Vec::new() }
     }
 
     pub(super) fn push(&mut self, tiles: &HostTensor, mut done: impl FnMut(Band) -> AuthorResult<()>) -> AuthorResult<()> {
@@ -94,109 +100,103 @@ impl TileRows {
         }
         let mut one = shape.to_vec();
         one[0] = self.batch;
-        let columns = self.grid.num_cols();
-        let tile_bytes = bytes.len() / count;
-        for tiles in bytes.chunks_exact(tile_bytes) {
-            if self.row.is_empty() {
-                self.row.reserve_exact(columns * tile_bytes);
+        let (columns, tile_bytes) = (self.grid.num_cols(), bytes.len() / count);
+        for tile in bytes.chunks_exact(tile_bytes) {
+            if self.grid.num_tiles() == 1 {
+                done(Band { top: 0, values: numbers.read(tile), shape: one.clone() })?;
+                continue;
             }
-            self.row.extend_from_slice(tiles);
-            if self.row.len() == columns * tile_bytes {
-                done(self.finish_row(numbers, &one)?)?;
+            let (r, c) = (self.came / columns, self.came % columns);
+            let last = self.came + 1 == self.grid.num_tiles();
+            if self.mode == SpatialBlendMode::EndpointRamp {
+                if self.row.is_empty() {
+                    self.row.reserve_exact(columns * tile_bytes);
+                }
+                self.row.extend_from_slice(tile);
+                if c + 1 == columns {
+                    done(self.finish_row(numbers, &one, r)?)?;
+                }
+            } else {
+                self.add(&numbers.read(tile), &one, (r, c))?;
+                if last {
+                    done(self.finish_sum(one.clone()))?;
+                }
             }
+            self.came = if last { 0 } else { self.came + 1 };
         }
         Ok(())
     }
 
-    fn finish_row(&mut self, numbers: TileNumbers, one: &[usize]) -> AuthorResult<Band> {
-        let (starts, rows) = (&self.grid.y.starts, self.grid.num_rows());
-        let (r, last) = (self.at, self.at + 1 == rows);
-        let (height, width) = (one[one.len() - 2], self.grid.x.starts.last().unwrap_or(&0) + one[one.len() - 1]);
-        let top = starts[r];
-        let shown = if last { height } else { starts[r + 1] - top };
-        let planes = one[..one.len() - 2].iter().product();
+    /// The rows of pixels that row `r` of the tiles finishes.
+    fn finish_row(&mut self, numbers: TileNumbers, one: &[usize], r: usize) -> AuthorResult<Band> {
+        let (rank, starts) = (one.len(), &self.grid.y.starts);
+        let (height, width) = (one[rank - 2], one[rank - 1]);
+        let shown = starts.get(r + 1).map_or(height, |next| next - starts[r]);
         let row = TileRow {
             tiles: &self.row,
             numbers,
-            planes,
-            tile: (height, one[one.len() - 1]),
+            planes: one[..rank - 2].iter().product(),
+            tile: (height, width),
             above: r.checked_sub(1).map(|up| (self.above.as_slice(), self.grid.y.overlaps[up])),
             below: height - shown,
             width_overlaps: &self.grid.x.overlaps,
         };
-        let values = match self.mode {
-            SpatialBlendMode::EndpointRamp => row.stitch().map_err(|e| tiled_err("row of tiles", e))?,
-            _ => {
-                self.sum.resize(planes * height * width, 0.0);
-                self.weight.resize(height * width, 0.0);
-                add_up(&row, &self.grid, self.mode, r, width, (&mut self.sum[..], &mut self.weight[..]))?;
-                take_rows((&mut self.sum[..], &mut self.weight[..]), height, shown, width)
-            }
-        };
-        if last {
-            (self.sum, self.weight) = (Vec::new(), Vec::new());
-        }
+        let values = row.stitch().map_err(|e| tiled_err("row of tiles", e))?;
         // The row above isn't needed any more, and its memory serves the next one.
         std::mem::swap(&mut self.above, &mut self.row);
         self.row.clear();
-        self.at = if last { 0 } else { r + 1 };
         let mut shape = one.to_vec();
-        let rank = shape.len();
-        (shape[rank - 2], shape[rank - 1]) = (shown, width);
-        Ok(Band { top, values, shape })
+        (shape[rank - 2], shape[rank - 1]) = (shown, self.size().1);
+        Ok(Band { top: self.grid.y.starts[r], values, shape })
     }
-}
 
-/// Adds the tiles of row `r`, each times its weights, to `sum` and the weights to `weight`. [`SpatialBlendMode::HaloCrop`] puts the inner
-/// part of each tile there instead, with a weight of one.
-fn add_up(row: &TileRow<'_>, grid: &TileGridPlan, mode: SpatialBlendMode, r: usize, width: usize, (sum, weight): (&mut [f32], &mut [f32])) -> AuthorResult<()> {
-    let (height, tile_width) = row.tile;
-    let plane = height * tile_width;
-    let ramps = |overlaps: &[usize], at: usize, len: usize| {
-        let before = at.checked_sub(1).map_or(0, |up| overlaps[up]);
-        let after = overlaps.get(at).copied().unwrap_or(0);
-        feather_1d(len, before, after, mode == SpatialBlendMode::CosineFeather)
-    };
-    for (c, tile) in row.tiles.chunks_exact(row.planes * plane * row.numbers.bytes()).enumerate() {
-        let (tile, left) = (row.numbers.read(tile), grid.x.starts[c]);
-        if mode == SpatialBlendMode::HaloCrop {
-            let (top, bottom) = halo_crop_bounds(r, grid.num_rows(), height, &grid.y.overlaps)?;
-            let (from, to) = halo_crop_bounds(c, grid.num_cols(), tile_width, &grid.x.overlaps)?;
-            sum.par_chunks_mut(height * width).zip(tile.par_chunks(plane)).for_each(|(sum, tile)| {
-                for y in top..bottom {
-                    sum[y * width + left + from..y * width + left + to].copy_from_slice(&tile[y * tile_width + from..y * tile_width + to]);
-                }
-            });
-            weight.fill(1.0);
-            continue;
-        }
-        let (down, across) = (ramps(&grid.y.overlaps, r, height), ramps(&grid.x.overlaps, c, tile_width));
-        sum.par_chunks_mut(height * width).zip(tile.par_chunks(plane)).for_each(|(sum, tile)| {
-            for (y, (tile, &a)) in tile.chunks_exact(tile_width).zip(&down).enumerate() {
-                let sum = &mut sum[y * width + left..][..tile_width];
-                sum.iter_mut().zip(tile).zip(&across).for_each(|((sum, value), b)| *sum += value * (a * b));
+    fn size(&self) -> (usize, usize) {
+        let whole = |axis: &AxisTilePlan| axis.starts.last().unwrap_or(&0) + axis.lengths.last().unwrap_or(&0);
+        (whole(&self.grid.y), whole(&self.grid.x))
+    }
+
+    /// Adds a tile, times its weights, to the sum and the weights to theirs. [`SpatialBlendMode::HaloCrop`] puts the inner part of the tile there
+    /// instead, with a weight of one.
+    fn add(&mut self, tile: &[f32], one: &[usize], (r, c): (usize, usize)) -> AuthorResult<()> {
+        let (rank, (all_rows, all_width)) = (one.len(), self.size());
+        let (height, width) = (one[rank - 2], one[rank - 1]);
+        let (rows, columns) = (&self.grid.y, &self.grid.x);
+        let first = rows.starts[r] * all_width + columns.starts[c];
+        self.sum.resize(one[..rank - 2].iter().product::<usize>() * all_rows * all_width, 0.0);
+        self.weight.resize(all_rows * all_width, 0.0);
+        let (down, across, inner) = if self.mode == SpatialBlendMode::HaloCrop {
+            let (top, bottom) = halo_crop_bounds(r, rows.starts.len(), height, &rows.overlaps)?;
+            let (left, right) = halo_crop_bounds(c, columns.starts.len(), width, &columns.overlaps)?;
+            (vec![1.0; height], vec![1.0; width], (top..bottom, left..right))
+        } else {
+            let ramp = |overlaps: &[usize], at: usize, len: usize| {
+                let before = at.checked_sub(1).map_or(0, |up| overlaps[up]);
+                feather_1d(len, before, overlaps.get(at).copied().unwrap_or(0), self.mode == SpatialBlendMode::CosineFeather)
+            };
+            (ramp(&rows.overlaps, r, height), ramp(&columns.overlaps, c, width), (0..height, 0..width))
+        };
+        self.sum.par_chunks_mut(all_rows * all_width).zip(tile.par_chunks(height * width)).for_each(|(sum, tile)| {
+            for y in inner.0.clone() {
+                let (sum, tile) = (&mut sum[first + y * all_width..][inner.1.clone()], &tile[y * width..][inner.1.clone()]);
+                let a = down[y];
+                sum.iter_mut().zip(tile).zip(&across[inner.1.clone()]).for_each(|((sum, value), b)| *sum += value * (a * b));
             }
         });
-        for (y, &a) in down.iter().enumerate() {
-            let weight = &mut weight[y * width + left..][..tile_width];
-            weight.iter_mut().zip(&across).for_each(|(weight, b)| *weight += a * b);
+        for y in inner.0.clone() {
+            let weight = &mut self.weight[first + y * all_width..][inner.1.clone()];
+            weight.iter_mut().zip(&across[inner.1.clone()]).for_each(|(weight, b)| *weight += down[y] * b);
         }
+        Ok(())
     }
-    Ok(())
-}
 
-/// The first `shown` rows of the sum over their weights, and the rows after them to the top for the next row of tiles.
-fn take_rows((sum, weight): (&mut [f32], &mut [f32]), height: usize, shown: usize, width: usize) -> Vec<f32> {
-    let (taken, all) = (shown * width, height * width);
-    let mut values = vec![0.0_f32; sum.len() / all * taken];
-    values.par_chunks_mut(taken).zip(sum.par_chunks_mut(all)).for_each(|(values, sum)| {
-        values.iter_mut().zip(&*sum).zip(&*weight).for_each(|((value, sum), weight)| *value = sum / weight.max(1e-8));
-        sum.copy_within(taken.., 0);
-        sum[all - taken..].fill(0.0);
-    });
-    weight.copy_within(taken.., 0);
-    weight[all - taken..].fill(0.0);
-    values
+    /// The sum over its weights, as one band.
+    fn finish_sum(&mut self, mut shape: Vec<usize>) -> Band {
+        let (rank, (rows, width)) = (shape.len(), self.size());
+        let (mut values, weight) = (std::mem::take(&mut self.sum), std::mem::take(&mut self.weight));
+        values.par_chunks_mut(rows * width).for_each(|values| values.iter_mut().zip(&weight).for_each(|(value, weight)| *value /= weight.max(1e-8)));
+        (shape[rank - 2], shape[rank - 1]) = (rows, width);
+        Band { top: 0, values, shape }
+    }
 }
 
 /// Bands of one window in time after the other in, frames as bytes out.
@@ -248,7 +248,7 @@ impl FramesOfBands {
             if self.slice.rank > 0 && self.window == self.slice.window_start && self.blends && overlap > 0 {
                 let head = overlap.min(own.shape[2]);
                 if count > 0 {
-                    self.head.place(&own.frames(0, head)?, self.height);
+                    self.head.place(own.frames(0, head)?, self.height);
                 }
                 if count > head {
                     self.show(&own.frames(head, count - head)?)?;
@@ -294,7 +294,7 @@ impl FramesOfBands {
                 }
                 frames = self.shown(width);
             } else if self.blends && self.plan.frame_overlap > 0 {
-                before.iter().for_each(|band| tail.place(band, self.height));
+                before.into_iter().for_each(|band| tail.place(band, self.height));
             }
         }
         Ok(LastFrames { head: self.head.done(), frames, tail: tail.done() })
