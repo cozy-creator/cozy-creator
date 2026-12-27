@@ -605,7 +605,7 @@ fn picture(
             .collect(),
         environments,
         warm,
-        disk: disk(&identity.store, lifecycle.models_leave()),
+        disk: disk(&identity.store, if lifecycle.is_local() { crate::reclaim::OWN_COMPUTER } else { 0 }),
         models: models.models,
         webrtc: identity.webrtc_bound.map(|bound| {
             let cert_der = identity

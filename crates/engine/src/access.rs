@@ -1318,7 +1318,7 @@ mod tests {
     fn a_download_the_disk_refuses_says_what_is_still_to_come() {
         let tmp = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
-        store.leave_free_of_models(1 << 60);
+        store.share_disk(1 << 60, |_| true);
         let machine = Machine::new(store.clone(), None).unwrap();
         let fetch = Fetch::new(machine, None, 101);
         let object = |n: u8, length| ObjectRef { length, ..ObjectRef::of(&[n]) };

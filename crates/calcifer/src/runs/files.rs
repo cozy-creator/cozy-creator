@@ -348,6 +348,7 @@ fn store_at(root: PathBuf) -> Result<StoreHandle, Error> {
         now = MOVED.wait(now).unwrap_or_else(|e| e.into_inner());
     }
     let handle = open_active_writer(root.clone()).map_err(unusable)?;
+    engine::in_process::share(handle.store());
     let closed = Arc::new((Mutex::new(false), Condvar::new()));
     let standalone = Arc::new(StandaloneWriter { writer: Arc::clone(&handle.writer), _signal: StandaloneDropSignal(Arc::clone(&closed)) });
     now.standalone = Some((root, Arc::downgrade(&standalone), closed));
@@ -1210,6 +1211,7 @@ mod writer_ownership_tests {
         // must be cleared so subsequent `store()` calls never receive the stopped writer.
         drop(handover);
         let after = store().expect("store() after Handover drop opens fresh standalone store");
+        assert!(after.store().models_leave() > 0, "with no engine running, models go for a file");
         assert!(
             !Arc::ptr_eq(&after.writer, &old_writer),
             "store() must never hand out a stopped machine's leaving writer after Handover drops"

@@ -604,6 +604,16 @@ pub fn find(package: &str) -> Option<&'static BuiltinPackage> {
     BUILTINS.iter().find(|builtin| std::iter::once(&builtin.package).chain(builtin.aliases).any(|name| same_name(name, &needle)))
 }
 
+/// Whether Cozy removes `model` (`org/name`, in any release) from a person's own computer only when they say so, whatever it came for:
+/// what Qwen4 and MiniMax H3's video and image tools read (cl-1762; Paul, 2026-12-26: "we're almost always going to want qwen-4 on
+/// their hard drive, along with minimax h3 video and image").
+pub fn stays(model: &str) -> bool {
+    ["_/qwen4", "_/minimax-h3", "_/minimax-h3-image"].into_iter().filter_map(find)
+        .flat_map(|builtin| builtin.spec.entrypoints.iter().flat_map(|spec| spec.slots.unwrap_or(builtin.spec.slots)))
+        .filter_map(|slot| slot.default_ref)
+        .any(|held| held.split('@').next().is_some_and(|held| held.eq_ignore_ascii_case(model)))
+}
+
 /// Look up a built-in package by its `executor_api::Start.application` entrypoint (`flux_2:app`,
 /// `h3:app`, `orbit:app`). Only matches `module:attribute` strings so synthetic test labels do not
 /// accidentally override explicit schema defaults.
