@@ -8091,6 +8091,8 @@ impl Walk {
         match &sent {
             // The summary it waited for saw the stop first.
             Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            // It has its turn again (`Done::Sent`), so it's still owed, also after a restart.
+            Err(error) if error.code == UNSENT => {}
             Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
             Ok(()) => {}
         }
