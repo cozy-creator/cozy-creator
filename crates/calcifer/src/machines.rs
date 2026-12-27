@@ -2897,12 +2897,12 @@ impl Machines {
                     continue;
                 }
                 Err(Unplaced::Unable(why)) => {
-                    let Some(code) = crate::project::taken_back(&api, &run) else {
+                    if !crate::project::taken_back(&api, &run) {
                         self.calcifer.waiting(&run.id, why);
                         continue;
-                    };
+                    }
                     let missed = self.calcifer.run_now(&run.id).and_then(|run| self.never_came(&run));
-                    let reason = wire::Reason { code: code.into(), message: missed.map_or(why, |missed| missed.line), ..Default::default() };
+                    let reason = wire::Reason { code: crate::project::UNSENT.into(), message: missed.map_or(why, |missed| missed.line), ..Default::default() };
                     if let Err(e) = self.calcifer.fail(&run.id, reason) {
                         warn!(run = %run.id, "{e}");
                     }

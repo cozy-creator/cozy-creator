@@ -195,7 +195,15 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
             assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = ?1", [name]).unwrap(), 1);
         };
-        let missed = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Shot").and_then(|row| row.no_room?.missed);
+        let missed = |name: &str| super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == name).and_then(|row| row.no_room?.missed);
+        // One that had served and stops: its prompt's rewrite is lost there, and the render isn't sent as it was typed.
+        rental(&api, "served", 5, Some(1 << 40));
+        project.folder.set_machines(&["rental".into(), "served".into()]).unwrap();
+        api.calcifer.machine_changed();
+        until("its rewrite goes to the one that serves", &|| went("prompt-enhancer/enhance", "served")).await;
+        api.calcifer.machine_ended("served", "its provider stopped it").unwrap();
+        until("it waits for room for its rewriter again", &|| held(&project) == [REWRITER_WAITS]).await;
+        assert!(missed("Shot").is_none() && !went("minimax-h3", "rental"));
         for (n, target, name) in [(2, "prompt-enhancer/enhance", "for-the-rewrite"), (3, "minimax-h3", "for-the-render")] {
             if n == 3 {
                 free(&api, 52);
@@ -207,23 +215,21 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             project.folder.set_machines(&["rental".into(), name.into()]).unwrap();
             api.calcifer.machine_changed();
             until("it goes to the new one", &|| went(target, name)).await;
-            assert_eq!((missed(), held(&project).len()), (None, 0));
+            assert_eq!((missed("Shot"), held(&project).len()), (None, 0));
             api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
             api.machines.place_unplaced().await;
-            until("it waits as before", &|| missed().is_some()).await;
-            assert_eq!(missed().unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
+            until("it waits as before", &|| missed("Shot").is_some()).await;
+            assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
             assert_eq!(held(&project), waits);
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
-        // One that was asked on the new machine alone has nowhere to go back to: it fails, and says the same.
+        // One that was asked on the new machine alone waits as well.
         reached_by_nobody("for-boat-alone", 4);
         renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
         until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
         api.calcifer.machine_ended("for-boat-alone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
         api.machines.place_unplaced().await;
-        let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.versions.first()?.failure.clone());
-        until("it fails", &|| failed().is_some()).await;
-        assert!(failed().unwrap().message.contains("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider"), "{:?}", failed());
+        until("it waits too", &|| held(&project).len() == 2 && missed("Boat").is_some()).await;
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(project.walker.lock().unwrap().missed.is_empty());

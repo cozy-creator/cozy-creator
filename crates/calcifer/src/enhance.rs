@@ -161,8 +161,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    /// `no_room`: none of its machines has the disk space for its rewriter. `missed`: the rental that was to have it never came up.
-    Skipped { note: String, no_room: bool, missed: Option<::api::calcifer::project::MissedRental> },
+    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended.
+    Skipped { note: String, no_room: bool, unsent: Option<Error> },
     Off,
 }
 
@@ -441,7 +441,7 @@ impl EnhancerService {
                 Err(fail) => Ok(EnhanceOutcome::Skipped {
                     note: fail.note,
                     no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
-                    missed: fail.error.metadata.clone().filter(|_| fail.error.code == crate::project::UNSENT).and_then(|missed| serde_json::from_value(missed).ok()),
+                    unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
                 }),
             };
         }

@@ -402,7 +402,8 @@ impl Asked {
         self.guard.ended = true;
         if self.run.status != Status::Completed {
             let missed = self.guard.api.machines.never_came(&self.run);
-            if missed.is_some() || self.run.reason.as_ref().is_some_and(|reason| reason.code == crate::project::UNSENT) {
+            // Asked on a machine that ended before it answered, it's lost there: its asker finds another.
+            if self.run.reason.as_ref().is_some_and(|reason| [crate::project::UNSENT, ::api::calcifer::MACHINE_LOST].contains(&reason.code.as_str())) {
                 let said = missed.as_ref().map(|missed| missed.line.clone()).or(self.run.reason.map(|reason| reason.message));
                 let mut unsent = Error::new(Kind::Unavailable, crate::project::UNSENT, said.unwrap_or_default());
                 unsent.metadata = missed.and_then(|missed| serde_json::to_value(missed).ok());

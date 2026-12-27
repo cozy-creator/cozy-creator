@@ -7171,6 +7171,15 @@ impl Walk {
                             }
                         }
                     }
+                    // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended: it has its turn
+                    // again, and the next plan says what it waits for (cl-1799).
+                    Err(error) if error.code == UNSENT => {
+                        let mut walker = self.project.walker.lock().expect("walker lock");
+                        if let Some(missed) = error.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
+                            walker.missed.insert(key.clone(), missed);
+                        }
+                        walker.graph.put_back(id);
+                    }
                     // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
                     Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
                         self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
@@ -7798,14 +7807,14 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed. Or the rental that was to
-                                // have it never came up: it has its turn again without that.
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, missed }) => {
+                                // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
-                                    if waits || missed.is_some() {
-                                        let mut walker = self.project.walker.lock().expect("walker lock");
-                                        walker.again.insert(key.clone());
-                                        if let Some(missed) = missed { walker.missed.insert(key.clone(), missed); }
+                                    if let Some(unsent) = unsent {
+                                        return Err(unsent);
+                                    }
+                                    if waits {
+                                        self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                                         return Ok(());
                                     }
                                     enhance_note = Some(note);
@@ -9448,21 +9457,17 @@ fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
     Map::from_iter([("models".to_owned(), Value::Object(models))])
 }
 
-/// What `row`, which no machine ever took and none can run any more, ends as if somebody follows it here (cl-1799). None: it waits.
-/// `UNSENT`: it goes back to whoever asked for it, a render to its walk (`Walk::roomless`) and its prompt's rewrite too
-/// (`Walk::rewrite_waits`). Its box says why it waits and what can be done, as if it had never been sent. A render asked on that machine
-/// alone has nowhere to go back to, and fails.
-pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> Option<&'static str> {
-    if row.started_at_ms.is_some() {
-        return None;
+/// Whether `row`, which none of its machines can run any more, goes back to whoever asked for it, as `UNSENT` (cl-1799): a render to its
+/// walk (`Walk::roomless`), and what a render asks on its way too, its prompt's rewrite or Auto's choice (`Done::Sent`). Its box says why
+/// it waits and what can be done, as if it had never been sent. One that has made part of a long shot waits here, and goes on from there.
+pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> bool {
+    let made = || api.calcifer.prompt(row).map_or(true, |prompt| prompt.goes.is_some_and(|goes| !goes.made.is_empty()));
+    if row.started_at_ms.is_some() || made() {
+        return false;
     }
-    if crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id) {
-        return Some(UNSENT);
-    }
-    let project = api.projects.now_open().into_iter().find(|project| project.id == row.owner).filter(|project| *project.walking.lock().expect("walking lock"))?;
-    let target = project.folder.walk_now().ok()?.pending.into_values().find(|pending| pending.run == row.number && !pending.stopped)?.target;
-    let ended = |on: &On| matches!(on, On::Machine(name) if api.machines.ended_here(name));
-    Some(if !target.any && target.on.iter().all(ended) { api::calcifer::MACHINE_LOST } else { UNSENT })
+    let project = || api.projects.now_open().into_iter().find(|project| project.id == row.owner).filter(|project| *project.walking.lock().expect("walking lock"));
+    let sent = |walk: folder::WalkFile| walk.pending.values().any(|pending| pending.run == row.number && !pending.stopped);
+    crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id) || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
 }
 
 /// Why a run ends that goes back to whoever asked for it (`taken_back`).
