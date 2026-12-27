@@ -648,7 +648,7 @@ pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -
         .ok_or_else(|| MediaError::Config("composite_on_rgb output bytes overflow".into()))?;
     let mut out = vec![0; out_bytes];
     let rows = image.data.par_chunks(image.width * 3).zip(alpha.alpha_u8.par_chunks(image.width));
-    out.par_chunks_mut(image.width * 3).zip(rows).for_each(|(out, (image, alpha))| {
+    let blend = |(out, (image, alpha)): (&mut [u8], (&[u8], &[u8]))| {
         let given = image.as_chunks::<3>().0.iter().zip(alpha);
         for (out, (px, &a)) in out.as_chunks_mut::<3>().0.iter_mut().zip(given) {
             let a = u16::from(a);
@@ -656,7 +656,8 @@ pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -
                 out[c] = ((u16::from(px[c]) * a + u16::from(bg_rgb[c]) * (255 - a) + 127) / 255) as u8;
             }
         }
-    });
+    };
+    with_bounded_media_pool(1, || out.par_chunks_mut(image.width * 3).zip(rows).for_each(blend));
     RgbImage::new(image.width, image.height, out)
 }
 
@@ -920,11 +921,12 @@ fn refine_foreground_in_tiles(mut image: RgbImage, alpha: &AlphaMatte, side: usi
             .collect()
     });
     let rows = image.data.par_chunks_mut(w * 3).zip(alpha.alpha_u8.par_chunks(w));
-    rows.for_each(|(row, levels)| {
+    let blacken = |(row, levels): (&mut [u8], &[u8])| {
         for (pixel, &level) in row.as_chunks_mut::<3>().0.iter_mut().zip(levels) {
             *pixel = if level == 0 { [0; 3] } else { *pixel };
         }
-    });
+    };
+    with_bounded_media_pool(1, || rows.for_each(blacken));
     for (area, rgb) in refined {
         for (row, rgb) in area.rows(w).zip(rgb.chunks_exact((area.x1 - area.x0) * 3)) {
             image.data[row.start * 3..row.end * 3].copy_from_slice(rgb);
