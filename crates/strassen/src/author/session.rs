@@ -1490,13 +1490,20 @@ impl AuthorSession {
         // The ranks of a gang make a result together and go on from the same saved chat, so none may lose either by itself.
         if self.backend.process_group().is_none() {
             let before = self.backend.tensor_store().host_ram_tier_bytes();
-            self.backend.forget_saved(owed() as u64);
+            // An earlier point that is free after this graph counts as given back, so that no other chat's only one goes for it. What
+            // others have to have doesn't wait.
+            let (bytes, needed) = ram.owed_bytes();
+            let soon_free = if needed == 0 { self.backend.tensor_store().earlier_points_in_use() } else { 0 };
+            let forgotten = self.backend.forget_saved(bytes as u64, (bytes as u64).saturating_sub(soon_free));
+            if forgotten + soon_free > 0 {
+                tracing::info!(bytes, needed, forgotten, soon_free, "saved chats make way in RAM for other programs");
+            }
             // Nothing of a chat that lost some of its state is of use.
             let store = self.backend.tensor_store();
             let lost = self.llm_prefix_cache.take_lost(|saved| store.has(saved));
             self.release_saved(&lost);
             self.note_earlier_points();
-            ram.gave_back((before - self.backend.tensor_store().host_ram_tier_bytes()) as usize);
+            ram.gave_back((before - self.backend.tensor_store().host_ram_tier_bytes() + soon_free) as usize);
             let mut results = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
             let (freed, dropped) = results.evict_unborrowed_bytes(owed(), false);
             drop((results, dropped));

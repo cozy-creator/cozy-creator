@@ -1592,16 +1592,23 @@ impl DeviceTensorStore {
         self.earlier_points.contains(&id)
     }
 
-    /// Drops what only saved chats have in RAM until `bytes` are free there: [what they need least](Self::set_earlier_points)
-    /// first, then what was used longest ago. Those chats have to be read again. Returns how many are.
-    pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
+    /// The bytes in RAM of [earlier points](Self::set_earlier_points) that a message going on from them still reads. After its first
+    /// graph it reads a copy or what it has written itself. Not those it [writes on behind](Self::write_behind): it has them to its end.
+    pub(crate) fn earlier_points_in_use(&self) -> u64 {
+        let in_use = self.entries.iter().filter(|&(&id, entry)| entry.only_saved() && entry.refcount > entry.saved && self.is_earlier_point(id));
+        in_use.filter(|(_, entry)| matches!(entry.backing, TensorBacking::HostRamTier { .. })).map(|(_, entry)| entry.byte_len).sum()
+    }
+
+    /// Drops what only saved chats have in RAM: [what they need least](Self::set_earlier_points) until `bytes` are free there, then what
+    /// was used longest ago until `from_latest` are. Those chats have to be read again. Returns how many are.
+    pub(crate) fn forget_saved(&mut self, bytes: u64, from_latest: u64) -> u64 {
         let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
         let idle = self.entries.iter().filter(|(_, entry)| entry.refcount == entry.saved && in_ram(entry));
         let mut idle: Vec<_> = idle.map(|(&id, entry)| (!self.is_earlier_point(id), entry.touch_seq, id, entry.byte_len)).collect();
         idle.sort_unstable();
         let mut freed = 0;
-        for (.., id, len) in idle {
-            if freed >= bytes {
+        for (is_latest, _, id, len) in idle {
+            if freed >= if is_latest { from_latest } else { bytes } {
                 break;
             }
             self.entries.remove(&id);

@@ -2451,8 +2451,8 @@ impl LiveExecBackend {
     }
 
     /// See [`DeviceTensorStore::forget_saved`].
-    pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
-        let freed = self.tensor_store.forget_saved(bytes);
+    pub(crate) fn forget_saved(&mut self, bytes: u64, from_latest: u64) -> u64 {
+        let freed = self.tensor_store.forget_saved(bytes, from_latest);
         self.sync_tensor_store_stats();
         freed
     }

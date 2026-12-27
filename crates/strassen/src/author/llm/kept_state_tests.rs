@@ -2750,7 +2750,8 @@ fn two_chats_in_turns_both_stay_when_ram_is_asked_back() {
     }
 }
 
-/// Two answers go on from the same point of a chat. It's an earlier one until neither is left, saved or not.
+/// Two answers go on from the same point of a chat. It's an earlier one until neither is left, saved or not. While they read it, it
+/// counts as given back, and another chat's only point stays, unless others have to have the RAM. Not if one writes on behind it.
 #[test]
 fn a_point_is_an_earlier_one_while_a_message_will_be_saved_behind_it() {
     let mut session = session_with(Engine::cpu(SmArch::Sm120), &weights().0);
@@ -2784,6 +2785,29 @@ fn a_point_is_an_earlier_one_while_a_message_will_be_saved_behind_it() {
         drafts: DraftPolicy::Off,
     };
     let mut answers = Vec::from([(); 2].map(|()| session.will_be_saved(message.clone(), 3)));
+
+    let ram = varena::PinnedHostBudget::with_limit(8);
+    session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
+    session.retain_tensor(&point).unwrap();
+    session.backend_mut().tensor_store_and_engine_mut().0.evict_to_host_ram_cpu(&point).unwrap();
+    let another_chat = |session: &mut AuthorSession| {
+        let other = session.import_tensor(TensorDesc::contiguous([1], DType::F32), &[0; 4]).unwrap();
+        session.retain_saved(&other, 2).unwrap();
+        session.release_tensor(&other).unwrap();
+        session.backend_mut().tensor_store_and_engine_mut().0.evict_to_host_ram_cpu(&other).unwrap();
+        other
+    };
+    let mut other = another_chat(&mut session);
+    for (needed, writes_behind, stays) in [(0, false, true), (1, false, false), (0, true, false)] {
+        if !session.tensor_store().has(&other) {
+            other = another_chat(&mut session);
+        }
+        assert!(!writes_behind || session.backend_mut().write_behind(&point, (1, 1), 2));
+        ram.owe(1, needed);
+        session.give_back_idle();
+        assert_eq!((session.tensor_store().has(&other), ram.owed_bytes()), (stays, (0, 0)), "{needed} B can't wait, writes: {writes_behind}");
+        assert!(session.tensor_store().has(&point));
+    }
     for left in [2, 1, 0] {
         answers.truncate(left);
         session.give_back_idle();
