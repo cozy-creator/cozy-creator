@@ -41,7 +41,7 @@ def start(h, *a, **k):
     """As `cozy login` leaves it, at the stand-in."""
     say("hub:", said(h.cozy("config", "set", "hub_url", AT))); keys = next(p for p in (h.dir / ".cozy" / "keys", h.dir / "keys") if p.parent.exists()); keys.mkdir(parents=True, exist_ok=True); name = hashlib.sha256(AT.encode()).hexdigest()
     der = bytes.fromhex("3034020100300b0609608648016503040312042280 20".replace(" ", "")) + secrets.token_bytes(32)
-    for file, doc in ((f"device-{name}.json", {"version": 2, "algorithm": "ML-DSA-65", "hub": AT, "email": "a@example.test", "device_key_id": "dk_test", "private_key": b64(der)}), (f"device-{name}.bearer.json", {"token": "test", "expires": 4294967295, "device_key_id": "dk_test"})): (keys / file).write_text(json.dumps(doc)); (keys / file).chmod(0o600)
+    for file, doc in ((f"device-{name}.json", {"version": 2, "algorithm": "ml-dsa-65", "hub": AT, "email": "a@example.test", "device_key_id": "dk_test", "private_key": b64(der)}), (f"device-{name}.bearer.json", {"token": "test", "expires": 4294967295, "device_key_id": "dk_test"})): (keys / file).write_text(json.dumps(doc)); (keys / file).chmod(0o600)
     return starts(h, *a, **k)
 Home.start = start
 s = Page(54, boat=FLUX); p = s.page; say("signed in:", said(s.h.cozy("account"))[:200]); s.box("boat"); s.render(); wait = lambda what, is_, secs=120: next((True for _ in range(secs * 4) if is_() or p.wait_for_timeout(250)), None) or check(what, False, (s.says(), s.runs(), p.locator(".focus-viewport").first.inner_text()[:300]))
