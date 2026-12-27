@@ -382,7 +382,7 @@ struct GraphBytes {
     of_slot: BTreeMap<usize, u64>,
     code: u64,
     /// What the graph before took, as the next is likely to take as much.
-    last: u64,
+    last: Option<u64>,
     free_at_begin: Option<usize>,
 }
 
@@ -1237,14 +1237,12 @@ impl CudaEngineInner {
         }
     }
 
-    /// Whether another graph, as large as the largest until now, leaves the driver what it needs for a kernel's first launch
+    /// Whether another graph, as large as the one before, leaves the driver what it needs for a kernel's first launch
     /// (`varena::DRIVER_ROOM_BYTES`). For a graph that is worth it, idle things leave the card first.
     fn has_room_for_a_graph(&self, worth_room: bool) -> bool {
         // Of the first nothing is known yet.
-        let needs = match self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).last {
-            0 => varena::DRIVER_ROOM_BYTES / 4,
-            last => last as usize,
-        };
+        let last = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).last;
+        let needs = last.map_or(varena::DRIVER_ROOM_BYTES / 4, |bytes| bytes as usize);
         let fits = || self.varena_device.room_for_graphs() >= needs;
         fits() || worth_room
             && self
@@ -1346,7 +1344,7 @@ impl CudaEngineInner {
             let code = bytes.free_at_begin.take().map_or(0, |begin| begin.saturating_sub(before)) as u64;
             let took = (before.saturating_sub(after) as u64).min(varena::DRIVER_ROOM_BYTES as u64);
             bytes.code = (bytes.code + code.min(CODE_AT_ONCE)).min(CODE_IN_ALL);
-            bytes.last = took;
+            bytes.last = Some(took);
             bytes.of_slot.insert(slot, took);
             let owner = self.varena_owner.id();
             self.varena_device.debit_external_vram(varena::ExternalVramKind::GraphExec, owner, bytes.of_slot.values().sum());
