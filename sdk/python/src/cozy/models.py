@@ -371,7 +371,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "generate",
         "title": "MiniMax H3",
-        "summary": "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -988,7 +988,7 @@ class MinimaxH3GeneratePickup(TypedDict, total=False):
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
+    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
 
     prompt: PromptInput
     duration_s: float

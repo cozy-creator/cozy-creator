@@ -58,7 +58,7 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 | Tool | Inputs |
 |---|---|
-| A shot, `minimax-h3/generate` | `prompt`, `duration_s` (`5..=15`, alias `duration`), `turbo`, `aspect_ratio`, `first_frame`, `last_frame`, `plate` (`video`, `use_audio`), `preset`, `resolution`; on `generate`, `turbo`, on unless it says `false`, and `steps`, only with it off |
+| A shot, `minimax-h3/generate` | `prompt`, `duration_s` (from 5; more than 15 in several goes, up to 907; alias `duration`), `turbo`, `aspect_ratio`, `first_frame`, `last_frame`, `plate` (`video`, `use_audio`), `preset`, `resolution`; on `generate`, `turbo`, on unless it says `false`, and `steps`, only with it off |
 | An upscale, `minimax-h3/upscale` | `video`, `resolution` |
 | A picture, `qwen-image-2/generate_turbo`, `generate` | `prompt`, `aspect_ratio`, `megapixels`. They're one box, and its Turbo flips `tool` between them |
 | An edit or a frame, `cozy/edit`, `cozy/frame` | See below |
