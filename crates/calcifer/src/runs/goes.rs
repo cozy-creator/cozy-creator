@@ -3,9 +3,6 @@ use api::{calcifer::goes::Goes, interface::{Callable, GoesOn}, machine as v1};
 use serde_json::{Map, Value};
 use strassen_media::{FrameGrid, timeline::Goes as Grid};
 
-/// The most goes a run has.
-const MOST: u32 = 64;
-
 /// How a function that says `on` makes a longer one; None: its numbers don't work.
 pub(crate) fn grid(on: &GoesOn) -> Option<Grid> {
     Grid::new(on.fps, FrameGrid::new(on.every, on.offset, on.least, on.most), on.carries)
@@ -30,8 +27,7 @@ pub(crate) fn longest<'a>(callable: &'a Callable, payload: &Map<String, Value>) 
         return None;
     }
     grid(on)?;
-    let adds = on.most.saturating_sub(on.carries) / on.every * on.every;
-    Some((&on.length, (f64::from(on.most + (MOST - 1) * adds) / f64::from(on.fps)).floor()))
+    Some((&on.length, on.longest()?))
 }
 
 /// The frame each go of a call of `callable` with `payload` ends at; None if one is enough, or it makes only one.
