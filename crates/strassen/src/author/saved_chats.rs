@@ -156,9 +156,10 @@ pub fn when_chats_are_copied(told: Option<Told>) {
     *held(&WHEN_COPIED) = told;
 }
 
+/// From a thread of its own: who is told may need what others hold while they wait for this one.
 pub fn chats_are_copied() {
     let told = held(&WHEN_COPIED).clone();
     if let Some(told) = told {
-        told();
+        let _ = std::thread::Builder::new().name("cozy-chats-copied".into()).spawn(move || told());
     }
 }

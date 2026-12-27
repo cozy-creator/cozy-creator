@@ -2145,7 +2145,7 @@ impl LiveExecBackend {
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let missing = self.ram_missing_for(layers) as usize;
-            return varena::global_pinned_host_budget().may_return(missing) && experts::room_in_ram(missing).is_ok();
+            return varena::global_pinned_host_budget().may_return_over_spare(missing) && experts::room_in_ram(missing).is_ok();
         }
         let _ = layers;
         false

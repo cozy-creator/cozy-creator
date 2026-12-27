@@ -23,6 +23,10 @@ pub(crate) fn take(of: (u64, u64)) -> Option<InRam> {
     copies().remove(&of)
 }
 
+pub(crate) fn has(of: (u64, u64)) -> bool {
+    copies().contains_key(&of)
+}
+
 /// Drops those of the store's tensors that it hasn't any more.
 pub(crate) fn keep_only(store: u64, has: impl Fn(u64) -> bool) {
     copies().retain(|&(of, tensor), _| of != store || has(tensor));

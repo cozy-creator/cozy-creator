@@ -259,6 +259,15 @@ impl PinnedHostBudget {
         self.may_return_to(host_ledger::admission(&host_ledger::budget()), bytes)
     }
 
+    /// The same for what is reserved here once it returns: what is spare makes way for that.
+    pub fn may_return_over_spare(&self, bytes: usize) -> bool {
+        self.may_return_over_spare_to(host_ledger::admission(&host_ledger::budget()), bytes)
+    }
+
+    fn may_return_over_spare_to(&self, admission_bytes: i64, bytes: usize) -> bool {
+        self.may_return_to(admission_bytes.saturating_add(i64::try_from(self.spare_bytes()).unwrap_or(i64::MAX)), bytes)
+    }
+
     fn may_return_to(&self, admission_bytes: i64, bytes: usize) -> bool {
         let beyond = if self.given.load(Ordering::Acquire) { BEYOND_A_RETURN } else { 0 };
         let found = bytes == 0 || host_admission_allows(admission_bytes, bytes.saturating_add(beyond));
@@ -473,6 +482,16 @@ mod tests {
         budget.gave_back(300 * MIB);
         assert!(!returns(300, 300) && !returns(1323, 300) && returns(1324, 300));
         assert!(returns(100, 100), "the next one needs no more than itself");
+    }
+
+    #[test]
+    fn what_makes_way_for_it_keeps_nothing_from_returning() {
+        let budget = PinnedHostBudget::with_limit(8 << 30);
+        budget.gave_back(5 << 30);
+        let _copies = budget.reserve(4 << 30, true).unwrap();
+        // 8 GiB were free before the copies, and 5 return: with the one beyond that's 6.
+        assert!(!budget.may_return_to(4 << 30, 5 << 30));
+        assert!(budget.may_return_over_spare_to(4 << 30, 5 << 30));
     }
 
     #[test]
