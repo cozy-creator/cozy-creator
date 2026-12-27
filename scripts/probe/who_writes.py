@@ -41,4 +41,4 @@ for k in range(4):
     for x in dbs:
         w = x.with_name(x.name + "-wal"); have = frames(w) if w.exists() else []; new, where = rows(x); old = saw[x][0]
         say(f"  {x.name}: {len(have) - n[x]} new frames:", [("commit" if c else "") + f"{pg}:{where.get(pg)}" for pg, c in have[n[x]:]][:60] if len(have) >= n[x] else "it began anew"); say("  rows:", {t: ([r[:200] for r in new[t] - old.get(t, set())], [r[:200] for r in old.get(t, set()) - new[t]]) for t in new if new[t] != old.get(t)}); saw[x] = (new, where); n[x] = len(have)
-q.terminate(); vol.end(); h.kill(); finish()
+new = T / "new.png"; new.write_bytes(PNG + os.urandom(3_000_000)); say("a new picture:", said(p.cozy("run", f"{T}/mine/paint/paint", "input=five", "--file", f"file={new}", "--json", timeout=30))[-500:]); q.terminate(); vol.end(); h.kill(); finish()

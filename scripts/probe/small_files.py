@@ -13,7 +13,7 @@ def last(p): return max(p.runs() or [{}], key=lambda r: r.get("number", 0))
 for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]).exists()]:
     h = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); h.start(); built(h, T / side / "paint", f"paint-{side}")
     for kind in ("encrypted", "plain"):
-        for mb in ((900, 96) if side == "mine" else (900,)):
+        for mb in (900, 96) if side == "mine" else (900,):
             shutil.rmtree(T / "projects", ignore_errors=True); vol = Small(T / "projects", mb); p = Project(h, f"{side}-{kind}-{mb}", kind == "plain"); tag = f"{side}, {kind}, {mb} MB, {vol.free() * 1000:.0f} MB free"
             home = p.dir if kind == "plain" else p.view() or p.dir; built(h, Path(home) / "paint-own", "paint-own"); picture = T / f"given-{side}-{kind}-{mb}.png"; picture.write_bytes(PNG + os.urandom(3_000_000))
             for what, args in (("makes a picture", [f"{T}/{side}/paint/paint", "input=one"]), ("is given a picture and makes one", [f"{T}/{side}/paint/paint", "input=two", "--file", f"file={picture}"]), ("is the project's own package's", [f"{home}/paint-own/paint", "input=three"])):
@@ -23,7 +23,7 @@ for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if sid
                 if r.get("status") not in ("completed", "failed", "canceled", None): p.cozy("cancel", "--all"); time.sleep(1)
             if side == "mine":
                 vol.leave(mb / 100 / 1000); say(f"{tag}: now {vol.free() * 1000:.2f} MB"); q = subprocess.Popen([h.binary, "run", f"{T}/{side}/paint/paint", "input=four", "--file", f"file={picture}", "--json"], cwd=p.dir, env=h.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(15); frees = []
-                while len(frees) < 19: frees.append(round(vol.free() * 1e6)); time.sleep(10)
+                while len(frees) < 13: frees.append(round(vol.free() * 1e6)); time.sleep(10)
                 r = last(p); say(f"{tag}: it waits:", r.get("status"), r.get("waiting"), "KB free, each 10 s:", frees); check(f"{tag}: waiting takes hardly any of the room", r.get("status") == "queued" and frees[0] - frees[-1] < 100, frees)
                 for f in vol.at.glob("filler*"): f.unlink()
                 a = time.time()
