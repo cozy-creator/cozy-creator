@@ -704,8 +704,6 @@ pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbIma
 const FOREGROUND_WINDOWS: [usize; 2] = [90, 6];
 /// Side of the squares that the cores share.
 const FOREGROUND_TILE: usize = 192;
-/// A pixel this close to `alpha == 1` keeps its bytes: the estimate is off by at most `2 * (1 - alpha)`, under half a level.
-const FOREGROUND_SOLID: f32 = 1.0 / 1024.0;
 
 /// The pixels `x0..x1` by `y0..y1` of a picture.
 #[derive(Clone, Copy)]
@@ -861,7 +859,11 @@ impl ForegroundScratch {
         self.alpha.clear();
         self.image.iter_mut().for_each(Vec::clear);
         for row in all.rows(w) {
-            self.alpha.extend(alpha.alpha_f32[row.clone()].iter().map(|a| a.clamp(0.0, 1.0)));
+            // Quantize through `alpha_u8 / 255.0` (matching upstream `BiRefNet/image_proc.py::refine_foreground`)
+            // so sub-0.5/255 sigmoid background tails (`alpha_u8 == 0`) contribute exact `0.0` instead of
+            // dominating the 90x90 coarse blur over wispy dark foreground hair (`cr-711`).
+            self.alpha
+                .extend(alpha.alpha_u8[row.clone()].iter().map(|&a| LEVELS[usize::from(a)]));
             let pixels = image.data[row.start * 3..row.end * 3].as_chunks::<3>().0;
             for (c, plane) in self.image.iter_mut().enumerate() {
                 plane.extend(pixels.iter().map(|pixel| LEVELS[usize::from(pixel[c])]));
@@ -936,7 +938,7 @@ fn refine_foreground_in_tiles(mut image: RgbImage, alpha: &AlphaMatte, side: usi
         .flat_map(|y0| (0..w).step_by(side).map(move |x0| (x0, y0)))
         .map(|(x0, y0)| Area { x0, y0, x1: (x0 + side).min(w), y1: (y0 + side).min(h) })
         .collect();
-    let soft = |i: usize| alpha.alpha_u8[i] != 0 && 1.0 - alpha.alpha_f32[i] >= FOREGROUND_SOLID;
+    let soft = |i: usize| alpha.alpha_u8[i] != 0 && alpha.alpha_u8[i] != 255;
     let soft_part = |tile: &Area| {
         let rows = tile.rows(w).enumerate().filter_map(|(y, mut row)| {
             let (y, start) = (tile.y0 + y, row.start);
@@ -978,12 +980,18 @@ pub fn refine_foreground_rgb(image: RgbImage, alpha: &AlphaMatte) -> Result<RgbI
     refine_foreground_in_tiles(image, alpha, FOREGROUND_TILE)
 }
 
-/// Dilate/bleed visible foreground RGB (`alpha > 0`) outward into fully transparent (`alpha == 0`)
-/// pixels via O(W·H) isotropic 8-neighbor multi-source BFS averaging.
+/// Minimum alpha level seeded as trusted foreground by [`bleed_foreground_rgb_into_transparent`]
+/// when any pixel reaches `>= 128` (prevents noisy `alpha == 1` background fringe from flooding
+/// transparent regions with edge garbage before VAE encode, `cr-711`).
+const BLEED_SEED_ALPHA_MIN: u8 = 128;
+
+/// Dilate/bleed trusted foreground RGB (`alpha >= 128`, falling back to `alpha > 0` only when no
+/// pixel reaches `128`) outward into transparent and faint-fringe pixels via O(W·H) isotropic
+/// 8-neighbor multi-source BFS averaging.
 ///
-/// Preserves every `alpha > 0` pixel identically while ensuring transparent regions carry smooth
-/// nearby foreground colors instead of black/garbage RGB that would otherwise bleed across edges
-/// during Lanczos resampling or VAE/DiT restoration.
+/// Preserves every seed pixel identically while ensuring transparent/low-alpha regions carry
+/// smooth nearby foreground colors instead of black or background-fringe garbage that would
+/// otherwise bleed across edges during Lanczos resampling or VAE/DiT restoration.
 pub fn bleed_foreground_rgb_into_transparent(
     image: &RgbImage,
     alpha_u8: &[u8],
@@ -1002,10 +1010,15 @@ pub fn bleed_foreground_rgb_into_transparent(
         )));
     }
 
+    let seed_threshold = if alpha_u8.iter().any(|&a| a >= BLEED_SEED_ALPHA_MIN) {
+        BLEED_SEED_ALPHA_MIN
+    } else {
+        1
+    };
     let mut known = vec![false; pixels];
     let mut known_count = 0usize;
     for (i, &a) in alpha_u8.iter().enumerate() {
-        if a > 0 {
+        if a >= seed_threshold {
             known[i] = true;
             known_count += 1;
         }
@@ -1262,8 +1275,8 @@ mod tests {
                 ((80.0 - distance) / 9.0).clamp(1e-6, 1.0)
             })),
             ("hair", Box::new(move |i| if i % w > 330 && (i % w + i / w / 3).is_multiple_of(41) { 0.4 } else { 0.0 })),
-            // Level 255, and yet the estimate rounds to another byte.
-            ("nearly solid", Box::new(move |i| if i % w > 300 && (i % w).is_multiple_of(29) { 0.9982 } else { 1.0 })),
+            // Level 254 (highest non-solid quantized matte level under `alpha_u8 / 255.0`).
+            ("nearly solid", Box::new(move |i| if i % w > 300 && (i % w).is_multiple_of(29) { 254.0 / 255.0 } else { 1.0 })),
             ("noise in a corner", Box::new(move |i| if i % w < 40 && i / w < 30 { noise(i) as f32 / 96.0 } else { 1.0 })),
         ];
         let reach = 48isize;
@@ -1335,6 +1348,99 @@ mod tests {
                     "transparent pixel {i} should inherit uniform foreground RGB"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn refine_foreground_zeros_sub_u8_background_alpha_tail() {
+        // Reproduces cr-711 #2: ~90 px of wispy dark hair (`[20, 20, 20]`, alpha = 0.25) inside a
+        // 128x128 bright white `[255, 255, 255]` background whose raw network sigmoid sits at
+        // `0.0015` (< 0.5/255, so `alpha_u8 == 0`). Without zeroing the sub-u8 tail, ~8,000 bright
+        // background pixels dominate the 90x90 coarse box and wash dark hair out to >100/255 gray.
+        let (w, h) = (128usize, 128usize);
+        let mut alpha_f32 = vec![0.0015_f32; w * h];
+        let mut rgb = vec![255u8; w * h * 3];
+        let hair_fg = [20.0_f32, 20.0_f32, 20.0_f32];
+        let bg = [255.0_f32, 255.0_f32, 255.0_f32];
+        let mut hair_pixels = Vec::new();
+        // Thin 3x30 dark hair wisp centered in the bright background.
+        for y in 49..79 {
+            for x in 63..66 {
+                let idx = y * w + x;
+                let a = 0.25_f32;
+                alpha_f32[idx] = a;
+                for c in 0..3 {
+                    rgb[idx * 3 + c] = (a * hair_fg[c] + (1.0 - a) * bg[c]).round() as u8;
+                }
+                hair_pixels.push(idx);
+            }
+        }
+        let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
+        assert_eq!(matte.alpha_u8[0], 0, "0.0015 background tail must quantize to u8 0");
+
+        let refined = refine_foreground_rgb(RgbImage::new(w, h, rgb).unwrap(), &matte).unwrap();
+        let center_idx = 64 * w + 64;
+        let center_px = &refined.data[center_idx * 3..center_idx * 3 + 3];
+        // Clean foreground estimate should stay dark (close to `[20, 20, 20]`), not washed bright.
+        for (c, &v) in center_px.iter().enumerate() {
+            assert!(
+                v <= 40,
+                "channel {c} of wispy dark hair washed out by background alpha_f32 tail: got {v} (pixel {center_px:?})"
+            );
+        }
+        // All background pixels with `alpha_u8 == 0` never leak raw white background into hair mean.
+        let mean_hair: f32 = hair_pixels
+            .iter()
+            .map(|&i| f32::from(refined.data[i * 3]))
+            .sum::<f32>()
+            / hair_pixels.len() as f32;
+        assert!(
+            mean_hair <= 40.0,
+            "mean refined hair brightness {mean_hair} indicates background tail washout"
+        );
+    }
+
+    #[test]
+    fn bleed_foreground_seeds_from_opaque_and_ignores_alpha_1_fringe() {
+        // Reproduces cr-711 #3: solid green subject (`alpha = 255`) surrounded by a 1-px noisy
+        // `alpha == 1` magenta fringe (`[255, 0, 255]`) and `alpha == 0` black background.
+        let (w, h) = (16usize, 16usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut alpha = vec![0u8; w * h];
+        for y in 5..11 {
+            for x in 5..11 {
+                let idx = y * w + x;
+                if (6..10).contains(&y) && (6..10).contains(&x) {
+                    alpha[idx] = 255;
+                    rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[20, 180, 60]);
+                } else {
+                    // Noisy alpha == 1 fringe carrying garbage background color.
+                    alpha[idx] = 1;
+                    rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[255, 0, 255]);
+                }
+            }
+        }
+        let img = RgbImage::new(w, h, rgb).unwrap();
+        let bled = bleed_foreground_rgb_into_transparent(&img, &alpha).unwrap();
+        for i in 0..(w * h) {
+            assert_eq!(
+                &bled.data[i * 3..i * 3 + 3],
+                &[20, 180, 60],
+                "pixel {i} (alpha={}) polluted by alpha==1 fringe",
+                alpha[i]
+            );
+        }
+
+        // Fallback when NO pixel reaches `alpha >= 128` (translucent mist/glass): seeds from `a > 0`.
+        let mut mist_rgb = vec![0u8; 8 * 8 * 3];
+        let mut mist_alpha = vec![0u8; 8 * 8];
+        let seed = 4 * 8 + 4;
+        mist_alpha[seed] = 48;
+        mist_rgb[seed * 3..seed * 3 + 3].copy_from_slice(&[90, 140, 210]);
+        let mist_img = RgbImage::new(8, 8, mist_rgb).unwrap();
+        let mist_bled = bleed_foreground_rgb_into_transparent(&mist_img, &mist_alpha).unwrap();
+        for i in 0..(8 * 8) {
+            assert_eq!(&mist_bled.data[i * 3..i * 3 + 3], &[90, 140, 210]);
         }
     }
 }

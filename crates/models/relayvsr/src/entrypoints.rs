@@ -155,6 +155,121 @@ fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolve
     })
 }
 
+/// Check if a staged input video already meets or exceeds `options.resolution` without
+/// letterboxing/aspect change (`is_bypass`), and if so stream the untouched container bytes
+/// directly into the output artifact without decoding frames or re-encoding (preserving exact
+/// quality, audio, and odd dimensions such as `1921x1080`, `cr-711`).
+pub(crate) fn try_bypass_staged_video(
+    req: &mut Request<'_>,
+    video: &StagedMedia,
+    options: &UpscaleOptions,
+    seed: u64,
+) -> AuthorResult<Option<Video>> {
+    let Some(resolved) = video.resolved() else {
+        return Ok(None);
+    };
+    let Some(path) = resolved.path() else {
+        return Ok(None);
+    };
+    let Ok(probe) = Mp4Reader::probe(path) else {
+        return Ok(None);
+    };
+    if probe.width == 0 || probe.height == 0 {
+        return Ok(None);
+    }
+    let src_w = probe.width as usize;
+    let src_h = probe.height as usize;
+    let (fitted, canvas) =
+        fit_video_canvas(src_w, src_h, options.resolution, options.aspect_ratio)
+            .map_err(media_author_err)?;
+    let is_bypass = fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
+    if !is_bypass {
+        return Ok(None);
+    }
+
+    let frame_count_u64 = match probe.frame_count {
+        Some(0) => 0,
+        Some(n) => n,
+        None => Mp4Reader::video_frame_times(path)
+            .ok()
+            .map(|times| times.len() as u64)
+            .or_else(|| {
+                let dur = probe.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?;
+                let fps = probe.fps();
+                (fps.is_finite() && fps > 0.0).then(|| (dur * fps).round().max(1.0) as u64)
+            })
+            .unwrap_or(0),
+    };
+    if frame_count_u64 == 0 {
+        return Err(AuthorError::InvalidOp {
+            op: "relayvsr::upscale".into(),
+            detail: "input video contains zero decodable frames".into(),
+        });
+    }
+    let frame_count = u32::try_from(frame_count_u64).unwrap_or(u32::MAX);
+    let fps_rational =
+        (probe.fps_num > 0 && probe.fps_den > 0).then_some((probe.fps_num, probe.fps_den));
+    let exact_fps = if probe.fps().is_finite() && probe.fps() > 0.0 {
+        probe.fps()
+    } else {
+        24.0
+    };
+    let rat_fps = match fps_rational {
+        Some((num, den)) => RationalFps::new(num, den),
+        None => RationalFps::new(exact_fps.round().clamp(1.0, 240.0) as u32, 1),
+    };
+
+    req.check_cancelled()?;
+    let bytes = std::fs::read(path).map_err(|e| {
+        AuthorError::Strassen(strassen::Error::Runtime(format!(
+            "failed to read bypass video {}: {e}",
+            path.display()
+        )))
+    })?;
+    req.progress(1, 1, "");
+
+    let media_type = if resolved.media_type.starts_with("video/") {
+        resolved.media_type.clone()
+    } else {
+        "video/mp4".to_owned()
+    };
+    let warnings = vec![format!(
+        "this video is {src_w}x{src_h}, already {}: it comes back as it is",
+        options.resolution.as_str()
+    )];
+    let video_meta = BTreeMap::from([
+        ("has_audio".into(), json!(probe.has_audio)),
+        ("num_frames".into(), json!(frame_count)),
+        ("fps".into(), json!(exact_fps)),
+        ("seed".into(), json!(seed)),
+    ]);
+    let output_meta = BTreeMap::from([
+        ("width".into(), json!(probe.width)),
+        ("height".into(), json!(probe.height)),
+        ("num_frames".into(), json!(frame_count)),
+        ("frame_count".into(), json!(frame_count)),
+        ("fps".into(), json!(exact_fps)),
+        ("seed".into(), json!(seed)),
+        ("resolution".into(), json!(options.resolution.as_str())),
+        ("keyframes_generated".into(), json!(0usize)),
+        ("warnings".into(), json!(warnings)),
+    ]);
+    let emitted = req.emit_encoded_video(EncodedVideoOutput {
+        bytes,
+        media_type,
+        width: probe.width,
+        height: probe.height,
+        fps: rat_fps,
+        frame_count,
+        has_audio: probe.has_audio,
+        video_meta,
+        output_meta,
+        model_override: None,
+        sidecars: Vec::new(),
+    })?;
+    Ok(Some(emitted))
+}
+
 // ============================================================================
 // Pure `#[entrypoint]` (`upscale`)
 // ============================================================================
@@ -186,6 +301,11 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     };
     cfg.validate().map_err(AuthorError::Strassen)?;
 
+    let options = plan.options();
+    if let Some(video) = try_bypass_staged_video(req, &plan.video, &options, plan.seed)? {
+        return Ok(video);
+    }
+
     req.stage("decoding");
     let decoded = decode_staged_video_rgb8(&plan.video, None)?;
     if decoded.frames.is_empty() {
@@ -198,7 +318,6 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
 
     let src_w = decoded.frames[0].width;
     let src_h = decoded.frames[0].height;
-    let options = plan.options();
     let (fitted, canvas) = fit_video_canvas(
         src_w,
         src_h,

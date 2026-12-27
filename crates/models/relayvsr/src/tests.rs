@@ -786,3 +786,177 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
         }
     }
 }
+
+#[test]
+fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
+    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs, StagedMedia};
+    use crate::entrypoints::try_bypass_staged_video;
+
+    if !strassen_media::mux::ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+
+    // Generate both a standard even 1920x1080 MP4 and an odd-dimension 1921x1080 yuv444p MP4
+    // (which previously crashed `ThreadedMp4Muxer`'s yuv420p even-dimension check, `cr-711`).
+    let even_mp4 = dir.path().join("even_1080p.mp4");
+    let odd_mp4 = dir.path().join("odd_1921x1080.mp4");
+    let small_mp4 = dir.path().join("small_480p.mp4");
+    for (path, size, pix_fmt) in [
+        (&even_mp4, "1920x1080", "yuv420p"),
+        (&odd_mp4, "1921x1080", "yuv444p"),
+        (&small_mp4, "640x360", "yuv420p"),
+    ] {
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                &format!("color=c=blue:s={size}:r=24:d=0.125"),
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", pix_fmt,
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ffmpeg failed generating {}", path.display());
+    }
+
+    let make_staged = |id: &str, path: &std::path::Path| -> StagedMedia {
+        let mut media = StagedMedia::new(id).unwrap();
+        let mut inputs = StagedInputs::new();
+        inputs.insert(ResolvedStagedMedia::from_path(
+            id,
+            MediaKind::Video,
+            path.to_path_buf(),
+        ));
+        media.resolve(id, MediaKind::Video, &inputs).unwrap();
+        media
+    };
+
+    let store = Arc::new(CheckpointWeightStore::new().with_strict_slots(true));
+    let eng = Engine::cpu(SmArch::Sm120);
+    let mut host = HostAuthorSession::open_for_cpu_test(Arc::clone(&eng), None, store).unwrap();
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&eng));
+    let mut env = harness.env();
+
+    // 1. Even 1920x1080 and odd 1921x1080 both bypass losslessly with byte-identical container output.
+    for (label, path, expected_w, expected_h) in [
+        ("even_1080p", &even_mp4, 1920u32, 1080u32),
+        ("odd_1921x1080", &odd_mp4, 1921u32, 1080u32),
+    ] {
+        let orig_bytes = std::fs::read(path).unwrap();
+        let staged = make_staged(label, path);
+        let opts = UpscaleOptions {
+            resolution: ResolutionTier::R1080p,
+            aspect_ratio: None,
+            ..UpscaleOptions::default()
+        };
+        let vid = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move { try_bypass_staged_video(req, &staged, &opts, 42) })
+            })
+            .unwrap()
+            .unwrap_or_else(|| panic!("{label} should trigger lossless bypass"));
+        assert_eq!(vid.width(), expected_w, "{label} width");
+        assert_eq!(vid.height(), expected_h, "{label} height");
+        assert!(vid.frame_count() >= 1, "{label} frame_count");
+        let emitted = host
+            .artifact_store()
+            .lock()
+            .unwrap()
+            .resolve_video_encoded_bytes(&vid)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            emitted, orig_bytes,
+            "{label} bypass output must be byte-for-byte identical to staged input"
+        );
+    }
+
+    // 2. Below-target 640x360 returns None so normal RelayVSR upscaling runs.
+    let small_staged = make_staged("small", &small_mp4);
+    let opts = UpscaleOptions::default();
+    let non_bypass = host
+        .run_request(&mut env, 1, move |req| {
+            Box::pin(async move { try_bypass_staged_video(req, &small_staged, &opts, 42) })
+        })
+        .unwrap();
+    assert!(non_bypass.is_none(), "640x360 must not bypass 1080p upscale");
+}
+
+#[test]
+fn wan_kv_ring_host_streamed_caps_ram_spills_and_evicts_cleanly() {
+    use crate::wan_vsr::WanKvRing;
+
+    let work = tempfile::tempdir().unwrap();
+    let context = 4usize;
+    let num_layers = 3usize;
+    // Each tensor is 64 bytes (16 f32s); 1 layer pair = 128 bytes; 1 full slot = 384 bytes.
+    // Cap RAM budget at 256 bytes (2 layers) so overflow tensors spill transparently to disk.
+    let budget = 256u64;
+    let mut ring = WanKvRing::new(context, WanKvRingStorageMode::HostStreamed)
+        .unwrap()
+        .with_host_ram_budget(budget)
+        .with_spill_parent(Some(work.path().to_path_buf()));
+
+    let make_tensor = |keyframe: usize, layer: usize, is_v: bool| -> HostTensor {
+        let base = (keyframe * 100 + layer * 10 + usize::from(is_v)) as f32;
+        let vals: Vec<f32> = (0..16).map(|i| base + i as f32 * 0.25).collect();
+        HostTensor::from_f32(&vals, [1, 4, 2, 2]).unwrap()
+    };
+
+    // Simulate 6 keyframes (covering full ring fill and wrap-around eviction).
+    let mut active_frame_in_slot = [None::<usize>; 4];
+    for f in 0..6usize {
+        let num_slots = (f + 1).min(context);
+        let write_slot = f % context;
+        let prior_slots: Vec<usize> = (0..num_slots).filter(|&s| s != write_slot).collect();
+        let evict_slot = (f + 1 >= context).then_some((f + 1) % context);
+
+        ring.prepare_host_write_slot(write_slot, num_layers);
+        for layer in 0..num_layers {
+            for &s_idx in &prior_slots {
+                let expected_f = active_frame_in_slot[s_idx].expect("live prior slot");
+                let (got_k, got_v) = ring
+                    .read_host_layer(s_idx, layer, evict_slot == Some(s_idx))
+                    .unwrap();
+                assert_eq!(got_k.bytes(), make_tensor(expected_f, layer, false).bytes());
+                assert_eq!(got_v.bytes(), make_tensor(expected_f, layer, true).bytes());
+            }
+            ring.store_host_layer(
+                write_slot,
+                layer,
+                make_tensor(f, layer, false),
+                make_tensor(f, layer, true),
+            )
+            .unwrap();
+            assert!(
+                ring.host_ram_bytes() <= budget,
+                "keyframe {f} layer {layer} exceeded host RAM budget: {} > {budget}",
+                ring.host_ram_bytes()
+            );
+        }
+        if let Some(ev) = evict_slot {
+            active_frame_in_slot[ev] = None;
+        }
+        active_frame_in_slot[write_slot] = Some(f);
+
+        // Live spill files on disk stay strictly bounded (never accumulate across keyframes).
+        if let Some(spill_dir) = ring.spill_dir_path() {
+            let file_count = std::fs::read_dir(spill_dir).unwrap().count();
+            assert!(
+                file_count <= (context - 1) * num_layers * 2,
+                "keyframe {f} leaked spill files: {file_count}"
+            );
+        }
+    }
+
+    let spill_path = ring
+        .spill_dir_path()
+        .expect("overflow beyond budget should create spill dir")
+        .to_path_buf();
+    assert!(spill_path.is_dir());
+    drop(ring);
+    assert!(
+        !spill_path.exists(),
+        "dropping WanKvRing must clean up its temporary spill directory"
+    );
+}

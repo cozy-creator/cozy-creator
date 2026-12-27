@@ -391,6 +391,29 @@ async fn decode_slice<'r>(
     Ok(out)
 }
 
+/// Verify every element in a VAE encode/decode float buffer is finite, returning an explicit
+/// diagnostic error instead of silently letting a single FP16 `NaN`/`Inf` slip through
+/// `clamp(-30.0, 20.0)` and poison downstream color correction into a solid black frame (`cr-711`).
+pub(crate) fn ensure_finite_vae_slice(vals: &[f32], stage: &str) -> AuthorResult<()> {
+    let mut bad_count = 0usize;
+    let mut first_bad: Option<(usize, f32)> = None;
+    for (idx, &v) in vals.iter().enumerate() {
+        if !v.is_finite() {
+            bad_count += 1;
+            if first_bad.is_none() {
+                first_bad = Some((idx, v));
+            }
+        }
+    }
+    if let Some((first_idx, first_val)) = first_bad {
+        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+            "seedvr2 {stage} produced {bad_count}/{} non-finite values (first at index {first_idx}: {first_val})",
+            vals.len()
+        ))));
+    }
+    Ok(())
+}
+
 /// How far a pass over all tiles is, one slice of time after another: a single tile of a long video can take minutes.
 struct Slices {
     done: usize,
@@ -743,9 +766,20 @@ pub async fn vae_encode_video<'r>(
                     let idx_m = ((ch * t_lat + ti) * h_lat + y) * w_lat + x;
                     let idx_lv = (((ch + c_lat) * t_lat + ti) * h_lat + y) * w_lat + x;
                     let mean = posterior[idx_m] * inv_w;
-                    let logvar = (posterior[idx_lv] * inv_w).clamp(-30.0, 20.0);
+                    let raw_logvar = posterior[idx_lv] * inv_w;
+                    if !mean.is_finite() || !raw_logvar.is_finite() {
+                        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+                            "seedvr2 vae_encode_video posterior non-finite at ch={ch} t={ti} y={y} x={x} (mean={mean}, logvar={raw_logvar})"
+                        ))));
+                    }
+                    let logvar = raw_logvar.clamp(-30.0, 20.0);
                     let std = (0.5 * logvar).exp();
                     let sample = (mean + std * post_noise[idx_m]) * scale;
+                    if !sample.is_finite() {
+                        return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+                            "seedvr2 vae_encode_video sampled non-finite latent at ch={ch} t={ti} y={y} x={x}"
+                        ))));
+                    }
                     let dst = ((ti * h_lat + y) * w_lat + x) * c_lat + ch;
                     latent_thwc[dst] = sample;
                 }
@@ -795,6 +829,7 @@ pub async fn vae_decode_video<'r>(
             ),
         });
     }
+    ensure_finite_vae_slice(latent_thwc_f32, "vae_decode_video (input latent)")?;
     let t_out = (t_lat - 1) * vt + 1;
     let h_out = h_lat * vs;
     let w_out = w_lat * vs;

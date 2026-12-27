@@ -640,3 +640,23 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
         "BF16 fallback decode output must be finite"
     );
 }
+
+#[test]
+fn vae_finite_guard_accepts_clean_buffers_and_rejects_nan_or_inf_loudly() {
+    use crate::vae::ensure_finite_vae_slice;
+
+    ensure_finite_vae_slice(&[0.0, -1.0, 1.0, 12.5], "vae_encode_video").unwrap();
+
+    let nan_err = ensure_finite_vae_slice(&[0.5, f32::NAN, -0.25], "vae_decode_video")
+        .unwrap_err()
+        .to_string();
+    assert!(nan_err.contains("vae_decode_video"), "{nan_err}");
+    assert!(nan_err.contains("1/3"), "{nan_err}");
+    assert!(nan_err.contains("index 1"), "{nan_err}");
+
+    let inf_err = ensure_finite_vae_slice(&[0.0, 1.0, f32::INFINITY, f32::NEG_INFINITY], "vae_encode_video")
+        .unwrap_err()
+        .to_string();
+    assert!(inf_err.contains("2/4"), "{inf_err}");
+    assert!(inf_err.contains("index 2"), "{inf_err}");
+}
