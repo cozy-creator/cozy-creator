@@ -588,7 +588,7 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
     let mut host = SessionRequestHost::new(&mut sess_no_fb);
     let enc_err = with_request(&mut host, |req| {
         block_on_ready(async {
-            let mut rng = Noise::seed(42);
+            let mut rng = Noise::torch_cpu(42);
             vae_encode_video(req, &cfg, &pixels, 1, 8, 8, &mut rng).await
         })
     })
@@ -619,7 +619,7 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
     let mut host = SessionRequestHost::new(&mut sess_fb);
     let (enc_out, t_lat, h_lat, w_lat) = with_request(&mut host, |req| {
         block_on_ready(async {
-            let mut rng = Noise::seed(42);
+            let mut rng = Noise::torch_cpu(42);
             vae_encode_video(req, &cfg, &pixels, 1, 8, 8, &mut rng).await
         })
     })
