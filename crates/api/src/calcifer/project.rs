@@ -988,6 +988,9 @@ pub struct VersionPrefix {
     /// A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slow: bool,
+    /// A chat's: with more free RAM where it was answered it could get longer before it's summed up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_of_ram: bool,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,

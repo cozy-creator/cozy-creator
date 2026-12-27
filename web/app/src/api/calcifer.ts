@@ -4603,6 +4603,10 @@ unsummed?: string | null,
  */
 slow?: boolean,
 /**
+ * A chat's: with more free RAM where it was answered it could get longer before it's summed up.
+ */
+short_of_ram?: boolean,
+/**
  * A chat's: the functions its answer calls.
  */
 calls?: Array<Called>,

@@ -69,7 +69,7 @@ fn turn() -> chat::Turn {
         told: "The project has two boxes.".into(), returned: vec![Returned { call: "call-0".into(), output: "done".into() }],
         calls: vec![Called { id: "call-1".into(), name: "read_box".into(), arguments: "{}".into(), own: true, did: "Read pier".into(), failed: true }],
         thinking: "Look first.".into(), functions: BTreeSet::from(["read_box".into()]), did: BTreeMap::from([("call-1".into(), did)]), again: true, ended: "It stopped.".into(),
-        room: Some(compaction::Room { tokens: 10, fits: 100, target: 50 }), summed: Some(summed()), ahead: Some(summed()),
+        room: Some(compaction::Room { tokens: 10, fits: 100, target: 50, short_of_ram: true }), summed: Some(summed()), ahead: Some(summed()),
         unsummed: Some(chat_fit::Unsummed { why: "Too short.".into(), tokens: 10, stopped: true }),
     }
 }
@@ -119,7 +119,7 @@ fn boxes() -> Vec<Boxed> {
 }
 
 fn walk() -> WalkFile {
-    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7 }, Some(summed()))) };
+    let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
     let take = |key: &str| Take {
         key: key.into(), asset: BOX.into(), number: 3, asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
         chat: Some(next.clone()), character_look: Some("look-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,

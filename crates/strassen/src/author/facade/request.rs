@@ -976,7 +976,7 @@ impl<'r> Request<'r> {
         let wrap = |rec, lineage| self.wrap_tensor(rec, lineage);
         let tokens = s.consumed();
         let fits = crate::author::llm::room_of(&mut **self.host.borrow_mut(), s, model, tokens, &wrap)?;
-        Ok(fits.map(|fits| crate::author::llm::Room { fits, target: fits.min(crate::author::llm::LONGEST_CHAT) }))
+        Ok(fits.map(|(fits, short_of_ram)| crate::author::llm::Room { fits, target: fits.min(crate::author::llm::LONGEST_CHAT), short_of_ram }))
     }
 
     /// Encode text + ordered multimodal media through `spec.model` bound to `role` under this

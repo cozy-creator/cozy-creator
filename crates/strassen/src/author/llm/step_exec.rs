@@ -1203,6 +1203,8 @@ pub struct Room {
     pub fits: usize,
     /// A chat is best summed up before it's longer than this.
     pub target: usize,
+    /// It's no longer because RAM is short: experts of its model stay on the card that would make room for it there.
+    pub short_of_ram: bool,
 }
 
 /// The longest [`Room::target`], whatever the card has room for. A person shouldn't wait much more than half a minute until a chat
@@ -1211,20 +1213,20 @@ pub struct Room {
 /// take about 30 to 40 s.
 pub(crate) const LONGEST_CHAT: usize = 1 << 17;
 
-/// [`Room::fits`] of `session`'s conversation, `tokens` long, which `model` reads.
+/// [`Room::fits`] and [`Room::short_of_ram`] of `session`'s conversation, `tokens` long, which `model` reads.
 pub(crate) fn room_of<'r>(
     host: &mut (dyn RequestHost + '_),
     session: &mut Session<'r>,
     model: &'static Lm,
     tokens: usize,
     wrap: &Wrap<'_, 'r>,
-) -> AuthorResult<Option<usize>> {
+) -> AuthorResult<Option<(usize, bool)>> {
     let config = host.slot_config_json(&session.role)?;
     let own = configured_max_context_len(&config);
-    let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own) };
+    let (Some(limit), Some(card)) = (own, host.model_ceiling_bytes()) else { return Ok(own.map(|own| (own, false))) };
     // One piece fits wherever the model runs.
     if tokens <= PROMPT_PIECE || limit <= PROMPT_PIECE {
-        return Ok(own);
+        return Ok(Some((limit, false)));
     }
     let ram = host.most_ram_for_experts() >> 30;
     let key = (session.config_digest, host.weights_revision(), card, ram);
@@ -1237,10 +1239,10 @@ pub(crate) fn room_of<'r>(
         Ok(room) => room,
         Err(why) => {
             tracing::warn!("how long a conversation fits this card isn't known: {why}");
-            return Ok(own);
+            return Ok(Some((limit, false)));
         }
     };
-    tracing::info!(room, limit, ram_gib = ram, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
+    tracing::info!(room = room.0, limit, ram_gib = ram, short_of_ram = room.1, ms = began.elapsed().as_millis() as u64, "a conversation can get this long on this card");
     if let Some(rooms) = host.lm_rooms() {
         rooms.insert(key, room);
     }
@@ -1257,7 +1259,8 @@ pub(super) fn room_on_card<'r>(
     ram: u64,
     drafts: bool,
     wrap: &Wrap<'_, 'r>,
-) -> AuthorResult<usize> {
+) -> AuthorResult<(usize, bool)> {
+    let mut lacks_ram = false;
     let mut takes = |room: usize| -> AuthorResult<(usize, [f64; 2])> {
         let (ids, positions) = ([0; PROMPT_PIECE], [0; PROMPT_PIECE]);
         let step = Step {
@@ -1277,7 +1280,8 @@ pub(super) fn room_on_card<'r>(
             true => drafted_round(host, session, model, false, room, recorded.in_place, wrap)?.1,
             false => None,
         };
-        let (whole, least) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph), ram)?;
+        let (whole, least, lacks) = host.step_bytes(&recorded.graph, head.as_ref().map(|head| &head.graph), ram)?;
+        lacks_ram |= lacks;
         // Twice: a question during a summary needs a state of its own beside the summary's.
         let kept = recorded.kept.iter().chain(head.iter().flat_map(|head| &head.kept));
         let states = 2.0 * kept.map(|kept| kept.with_room(room).byte_len().unwrap_or(0)).sum::<u64>() as f64;
@@ -1293,7 +1297,8 @@ pub(super) fn room_on_card<'r>(
             points.insert(0, takes(PROMPT_PIECE)?);
         }
     }
-    Ok(most_tokens(&points, card, limit))
+    let room = most_tokens(&points, card, limit);
+    Ok((room, lacks_ram && room < limit.min(LONGEST_CHAT)))
 }
 
 /// How many tokens fit in `card` bytes, up to `limit`, by what each of `points` takes with all of the

@@ -828,7 +828,7 @@ mod mtp_auto_tests {
         };
         let (short, long) = (PROMPT_PIECE, PROMPT_PIECE + 404);
         ask(short, false).unwrap();
-        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE }));
+        assert_eq!(ask(long, false).unwrap(), Some(Room { fits: PROMPT_PIECE, target: PROMPT_PIECE, short_of_ram: false }));
         let refused = ask(long, true).unwrap_err();
         assert!(matches!(refused, AuthorError::ContextLengthExceeded { prompt: 4500, limit: PROMPT_PIECE, on_card: true }), "{refused}");
         let lacked = ask(short, true).unwrap_err();

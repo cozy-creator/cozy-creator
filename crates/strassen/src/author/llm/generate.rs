@@ -787,7 +787,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             let prompt = self.prompt.len();
                             let outgrown = !tried_drafting && err.outgrew_memory();
                             let fits = outgrown.then(|| room_of(host, self.session, model, prompt, &wrap_tensor).ok()).flatten().flatten();
-                            let err = match fits.filter(|&fits| fits < prompt) {
+                            let err = match fits.map(|(fits, _)| fits).filter(|&fits| fits < prompt) {
                                 Some(limit) => {
                                     tracing::warn!("a conversation of {prompt} tokens, where {limit} fit, has no room: {err}");
                                     AuthorError::ContextLengthExceeded { prompt, limit, on_card: true }

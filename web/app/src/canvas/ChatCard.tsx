@@ -181,9 +181,9 @@ function Aside({ line, text, live, summary, children }: { line: string; text: st
 }
 
 /** Where the model stops reading older messages, what it reads instead, and the files in them it doesn't see any more. */
-function Summary({ text, unseen = [] }: SummaryNow) {
+function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortOfRam?: boolean }) {
   const files = unseen.length === 1 ? `one ${unseen[0]!.kind}` : unseen.every((file) => file.kind === unseen[0]!.kind) ? `${unseen.length} ${unseen[0]?.kind}s` : `${unseen.length} files`
-  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}`
+  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}${shortOfRam ? ", as there was too little free RAM for a longer conversation" : ""}`
   return (
     <Aside line={line} text={text} summary>
       {unseen.length > 0 && (
@@ -198,12 +198,12 @@ function Summary({ text, unseen = [] }: SummaryNow) {
 const wordsIn = new Intl.Segmenter(undefined, { granularity: "word" })
 
 /** Older messages being summed up, with how much of that is written. */
-function SummingUp({ view, sum, children }: { view: NodeRecord; sum: SumNow; children?: ReactNode }) {
+function SummingUp({ view, sum, shortOfRam, children }: { view: NodeRecord; sum: SumNow; shortOfRam?: boolean; children?: ReactNode }) {
   const written = useWords(view, sum.run ?? undefined)
   const count = useMemo(() => [...wordsIn.segment(written ?? "")].filter((part) => part.isWordLike).length, [written])
   return (
     <p className="chat-note" data-summing>
-      Summing up the older messages to fit the model…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
+      Summing up the older messages{shortOfRam ? ", as there's too little free RAM for a longer conversation" : " to fit the model"}…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
       {children}
     </p>
   )
@@ -468,6 +468,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const answer = turn === live ? words : turn.answer
           const thought = turn === live ? thinking : store.thoughtOf(turn.id)
           const own = turn.calls?.filter((call) => call.own) ?? []
+          const before = turns.find((other) => other.id === turn.after)
           const theirs = turn.calls?.filter((call) => !call.own) ?? []
           const working = work?.answer === turn.id ? work : undefined
           let question = index
@@ -475,8 +476,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
-              {turn.summary && <Summary {...turn.summary} />}
-              {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
+              {turn.summary && <Summary {...turn.summary} shortOfRam={before?.shortOfRam} />}
+              {turn.asked?.returned?.length ? <Returns calls={before?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
                 {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
@@ -489,14 +490,14 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
                 {turn === live && warning && <p className="chat-note" role="status">{warning}</p>}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
                 {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
                 {sum?.answer === turn.id && (
-                  <SummingUp view={view} sum={sum}>
+                  <SummingUp view={view} sum={sum} shortOfRam={turn.shortOfRam}>
                     <button type="button" className="tb canvas-control" title="Stop summing up" disabled={ending === turn.id} onClick={() => endWork(turn.id)}><Icon name="stop" />Stop</button>
                   </SummingUp>
                 )}
