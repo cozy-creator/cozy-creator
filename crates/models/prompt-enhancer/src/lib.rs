@@ -403,31 +403,72 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
 
 /// Whether `text` holds the asked-for object or a part of it, however it's quoted.
 fn holds_envelope(text: &str) -> bool {
-    let after = |key: &str| text.match_indices(key).any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'));
-    text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
+    official::holds_json_envelope(text, &["prompt", "params", "selected_slots"])
 }
 
-/// The prompt and the sanitized `params` of a structured reply. Plain text without any such object is the prompt as it
-/// stands. Anything else gives `""`, a failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
-fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Value>) {
+fn extract_structured_reply_fields(
+    reply: &Map<String, Value>,
+    specs: &[InferableParamSpec],
+) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
+    let prompt = reply
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("enhancer returned a JSON object without a non-empty string \"prompt\"")?
+        .to_owned();
+    let params = (reply
+        .get("params")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten())
+    .filter_map(|(key, value)| {
+        let spec = specs.iter().find(|spec| spec.name == *key)?;
+        Some((key.clone(), sanitize_param_value(value, spec)?))
+    })
+    .collect();
+    Ok((prompt, params))
+}
+
+/// The prompt and the sanitized `params` of a structured reply. Tries strict full-string JSON
+/// first, then falls back to `extract_last_json_object_with_any_key` when Qwen-4 wraps a valid
+/// structured envelope (`{"prompt": "...", "params": {...}}`) in brief prose. Plain text without
+/// any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so raw JSON
+/// never leaks into diffusion models and stray `{"prompt": "..."}` quotes inside prose sentences
+/// are never fished out as prompts.
+fn parse_qwen4_structured_reply(
+    raw: &str,
+    specs: &[InferableParamSpec],
+) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
-    let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) else {
-        let prompt = if holds_envelope(text) { String::new() } else { raw.to_owned() };
-        return (prompt, BTreeMap::new());
-    };
-    let prompt = reply.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
-    let params = (reply.get("params").and_then(Value::as_object).into_iter().flatten())
-        .filter_map(|(key, value)| {
-            let spec = specs.iter().find(|spec| spec.name == *key)?;
-            Some((key.clone(), sanitize_param_value(value, spec)?))
-        })
-        .collect();
-    (prompt, params)
+    if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) {
+        return extract_structured_reply_fields(&reply, specs);
+    }
+    if let Some(reply) = api::param_inference::extract_last_json_object_with_any_key(text, &["prompt"])
+        && (reply.get("params").is_some_and(Value::is_object)
+            || reply.get("selected_slots").is_some_and(Value::is_array))
+    {
+        return extract_structured_reply_fields(&reply, specs);
+    }
+    if holds_envelope(text) {
+        return Err("enhancer returned a malformed JSON envelope");
+    }
+    Ok((raw.to_owned(), BTreeMap::new()))
 }
 
-/// What the second request for a rewrite says after the guide.
-const ONCE_MORE: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
+/// What the second request for a plain-text rewrite says after the guide.
+const ONCE_MORE_PLAIN: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
+
+/// What the second request for a structured JSON rewrite says after the guide.
+const ONCE_MORE_STRUCTURED: &str = "Your last answer could not be used. Respond with ONLY the single valid JSON object {\"prompt\": \"...\", \"params\": {...}} matching the schema above (no markdown fences, no commentary, no notes, no analysis, nothing in bold, no negative prompt). Inside `prompt`, keep every required media label and word for word what the user put in quotation marks.";
+
+fn retry_reason(err: &AuthorError) -> &str {
+    match err {
+        AuthorError::InvalidOp { detail, .. } => detail.as_str(),
+        _ => "invalid rewrite output",
+    }
+}
 
 /// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
 fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
@@ -437,7 +478,7 @@ fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse, specs: &[Infer
     let (prompt, params) = match specs {
         [] => (raw.to_owned(), BTreeMap::new()),
         _ if api::think::has_unclosed_think_block(raw) => return Err(unusable("enhancer returned an unclosed <think> block".into())),
-        _ => parse_qwen4_structured_reply(raw, specs),
+        _ => parse_qwen4_structured_reply(raw, specs).map_err(|why| unusable(why.to_owned()))?,
     };
     let prompt = validate_enhanced_output(canonical, &prompt).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
@@ -696,7 +737,21 @@ pub mod ops {
                         aspect_ratio: None,
                     }
                 }
-                other => unwrap_native_output_structured(other, raw),
+                other => {
+                    let res = unwrap_native_output_structured(other, raw);
+                    let expects_json = matches!(
+                        other,
+                        cozy_plugin_spec::NativeOutputUnwrapSpec::JsonField(_)
+                            | cozy_plugin_spec::NativeOutputUnwrapSpec::LastJsonObject { .. }
+                    );
+                    if expects_json && res.prompt.is_empty() && !raw.trim().is_empty() {
+                        return Err(AuthorError::InvalidOp {
+                            op: "enhance_invalid".into(),
+                            detail: "official enhancer returned a malformed JSON envelope".into(),
+                        });
+                    }
+                    res
+                }
             };
             let prompt = validate_enhanced_output(&canonical, &unwrapped.prompt).map_err(|why| {
                 AuthorError::InvalidOp {
@@ -758,10 +813,27 @@ pub mod ops {
             }
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
-            // A rewrite that can't be used is asked for once more, and told what counts. Another seed alone gave the same notes again.
-            let mut unusable = None;
-            for system in [system.clone(), format!("{system}\n\n{ONCE_MORE}")] {
-                payload.insert("system".into(), Value::String(system));
+            // A rewrite that can't be used is asked for once more, with the concise reason and a
+            // perturbed seed, while preserving the active plain vs structured JSON contract.
+            let base_seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            let mut unusable: Option<AuthorError> = None;
+            for attempt in 0..2u64 {
+                if attempt == 0 {
+                    payload.insert("system".into(), Value::String(system.clone()));
+                    payload.insert("seed".into(), json!(base_seed));
+                } else {
+                    let retry_guidance = if inferable_specs.is_empty() {
+                        ONCE_MORE_PLAIN
+                    } else {
+                        ONCE_MORE_STRUCTURED
+                    };
+                    let why = unusable.as_ref().map_or("invalid rewrite", retry_reason);
+                    payload.insert(
+                        "system".into(),
+                        Value::String(format!("{system}\n\n{retry_guidance} Reason: {why}.")),
+                    );
+                    payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                }
                 let env = ChildAskEnvelope {
                     envelope: true,
                     payload: Value::Object(payload.clone()),
@@ -862,7 +934,13 @@ mod tests {
                 schema_hash,
                 payload: parsed,
             });
-            let again = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"]["system"].as_str().is_some_and(|system| system.ends_with(ONCE_MORE)));
+            let again = self.captured.lock().unwrap().last().is_some_and(|call| {
+                call.payload["payload"]["system"]
+                    .as_str()
+                    .is_some_and(|system| {
+                        system.contains(ONCE_MORE_PLAIN) || system.contains(ONCE_MORE_STRUCTURED)
+                    })
+            });
             let response = self.response.lock().unwrap();
             let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
@@ -1215,13 +1293,32 @@ mod tests {
             assert!(utf8_out.params.is_empty());
         }
 
+        // 2c. Prose-wrapped valid structured JSON envelope (`{"prompt": ..., "params": {...}}`)
+        //     extracts cleanly on Attempt 1 without falling into retry.
+        for prose_wrapped in [
+            r#"Here is the enhanced prompt: {"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":"A wide alpine sunset at dusk.","params":{"aspect_ratio":"16:9"}} Note: {chose wide framing}"#,
+        ] {
+            let (wrapped_ok, wrapped_calls) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [prose_wrapped], "finish_reason": "stop" }),
+            );
+            let wrapped_out: EnhanceOutput =
+                serde_json::from_value(wrapped_ok.expect("prose-wrapped JSON parses on Attempt 1"))
+                    .unwrap();
+            assert_eq!(wrapped_calls.len(), 1);
+            assert_eq!(wrapped_out.prompt, "A wide alpine sunset at dusk.");
+            assert_eq!(wrapped_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        }
+
         // 3. Anything else that holds the object or a part of it is a failed rewrite, never a prompt.
         for bad in [
             r#"{"prompt":"A wide sunset.","params":{"aspect_ratio":"16:9""#,
             r#"{"params":{"aspect_ratio":"16:9"}}"#,
             "```json\n{\"prompt\": broken}\n```",
             r#"{"prompt":{"summary":"A wide sunset."},"params":{}}"#,
-            r#"{"prompt":"A wide sunset.","params":{}} Note: {chose wide framing}"#,
             r#"Enhanced result: {"prompt":"A wide sunset.","params":{"duration_s":10"#,
             r#"Enhanced result: {"pro"#,
             "{'prompt': 'A wide sunset.', 'params': {'duration_s': 10}}",
@@ -1244,19 +1341,116 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let notes = "1.  **Analyze the Request:**\n    *   **User Prompt:** \"a red moth\"\n\nA red moth on black velvet.";
         let ask = |again: &str| {
-            let request = json!({"prompt": "a red moth", "target_model": "flux.3-klein/image"});
+            let request = json!({"prompt": "a red moth", "target_model": "flux.3-klein/image", "seed": 41});
             let (answer, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [notes], "finish_reason": "stop", "again": {"texts": [again], "finish_reason": "stop"}}));
             (answer.map(|answer| serde_json::from_value::<EnhanceOutput>(answer).unwrap().prompt), calls)
         };
         let (prompt, calls) = ask("A red moth rests on black velvet.");
         assert_eq!(prompt.unwrap(), "A red moth rests on black velvet.");
-        let mut second = calls[1].payload.clone();
-        let system = second["payload"]["system"].as_str().unwrap().strip_suffix(ONCE_MORE).expect("told what counts").trim_end().to_owned();
-        second["payload"]["system"] = json!(system);
-        assert_eq!((calls.len(), &second), (2, &calls[0].payload));
+        assert_eq!(calls.len(), 2);
+        let second_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(second_sys.contains(ONCE_MORE_PLAIN));
+        assert!(
+            second_sys.contains("Reason: enhancer returned its notes on the way to a prompt."),
+            "retry prompt must include concise rejection reason: {second_sys}"
+        );
+        assert_eq!(calls[0].payload["payload"]["seed"], json!(41));
+        assert_eq!(calls[1].payload["payload"]["seed"], json!(42));
         let (prompt, calls) = ask(notes);
         assert!(prompt.is_err());
         assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn structured_retry_preserves_json_schema_passes_reason_and_perturbs_seed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a wide panoramic alpine valley at sunrise",
+            "target_model": "qwen-image-2/image",
+            "seed": 7,
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.0625,
+                "max_ratio": 16.0
+            }]
+        });
+        let (ok, calls) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"prompt\": \"truncated"],
+                "finish_reason": "stop",
+                "again": {
+                    "texts": ["{\"prompt\":\"A sweeping wide panoramic sunrise over an alpine valley.\",\"params\":{\"aspect_ratio\":\"16:9\"}}"],
+                    "finish_reason": "stop"
+                }
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("structured retry must succeed")).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(out.prompt, "A sweeping wide panoramic sunrise over an alpine valley.");
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        let retry_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(
+            retry_sys.contains(ONCE_MORE_STRUCTURED),
+            "structured retry must use structured JSON guidance: {retry_sys}"
+        );
+        assert!(
+            !retry_sys.contains(ONCE_MORE_PLAIN),
+            "structured retry must NOT contradict JSON schema with plain-text-only ONCE_MORE_PLAIN"
+        );
+        assert!(
+            retry_sys.contains("Reason: enhancer returned a malformed JSON envelope."),
+            "structured retry must include concise rejection reason: {retry_sys}"
+        );
+        assert_eq!(calls[0].payload["payload"]["seed"], json!(7));
+        assert_eq!(calls[1].payload["payload"]["seed"], json!(8));
+    }
+
+    #[test]
+    fn enhance_official_minimax_h3_image_extracts_aspect_ratio_recovers_quotes_and_rejects_broken_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "a storefront sign saying OPEN at dusk",
+            "mode": "official",
+            "target_model": "minimax-h3-image/generate",
+            "inferable_params": [{
+                "name": "aspect_ratio",
+                "type": "aspect_ratio",
+                "min_ratio": 0.42857142857142855,
+                "max_ratio": 2.3333333333333335
+            }]
+        });
+
+        // 1. Loose quote recovery + target_aspect_ratio extraction in Official mode.
+        let (ok, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>plan</think>{\"expanded_caption\": \"A glowing storefront sign reading \"OPEN\" at dusk.\", \"target_aspect_ratio\": \"16:9\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("loose typography quotes recover cleanly")).unwrap();
+        assert_eq!(out.prompt, r#"A glowing storefront sign reading "OPEN" at dusk."#);
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+
+        // 2. Irrecoverably broken JSON envelope is rejected as enhance_invalid (never leaked raw).
+        let (err, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"expanded_caption\": \"Truncated caption without closing"],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(err.is_err(), "broken official JSON envelope must fail cleanly, got {err:?}");
     }
 
     #[test]

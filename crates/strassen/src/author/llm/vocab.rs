@@ -372,7 +372,7 @@ impl Tokens {
             self.vocab_size = other.vocab_size;
         }
         let base_idx = self.ids.len();
-        let pos_offset = self.positions.last().map_or(0, |&p| p + 1);
+        let pos_offset = self.next_mrope_pos;
         let base_media_idx = self.media_spans.len();
         self.ids.extend_from_slice(&other.ids);
         self.kinds.extend_from_slice(&other.kinds);
@@ -476,7 +476,11 @@ impl Tokens {
         self.media_spans.truncate(keep_spans);
         self.media_layouts.truncate(keep_spans);
         self.turn_boundaries.retain(|&b| b <= max_len);
-        self.next_mrope_pos = self.positions.last().map_or(0, |&p| p + 1);
+        self.next_mrope_pos = if let Some(ref mr) = self.mrope_positions {
+            mr[..3 * max_len].iter().copied().max().map_or(0, |p| p + 1)
+        } else {
+            self.positions.last().map_or(0, |&p| p + 1)
+        };
         Ok(())
     }
 }
@@ -733,4 +737,118 @@ pub struct TextDelta {
     pub seq: u64,
     pub byte_offset: usize,
     pub part: Part,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::author::llm::contract::pack_mrope_planes;
+    use crate::author::media::ArtifactStore;
+
+    /// Build a token sequence `[text(0), text(1), media 2x3 at base=2 (6 vision tokens), trailing_text(5)?]`.
+    fn tokens_with_2x3_media(trailing_text: bool) -> Tokens {
+        let mut store = ArtifactStore::new();
+        let img = store.register_image_rgb8(1, 1, vec![0; 3]).unwrap();
+        let media = Media::Image(img);
+        let digest = media.content_digest();
+        let mut ids = vec![10, 11, 99, 99, 99, 99, 99, 99];
+        let mut kinds = vec![
+            TokenKind::Text,
+            TokenKind::Text,
+            TokenKind::Vision,
+            TokenKind::Vision,
+            TokenKind::Vision,
+            TokenKind::Vision,
+            TokenKind::Vision,
+            TokenKind::Vision,
+        ];
+        // 2x3 image at base=2: T=2 for all 6 tokens, H in 2..4, W in 2..5 -> next_mrope_pos = 2 + max(1, 2, 3) = 5.
+        let mut positions = vec![0, 1, 2, 2, 2, 2, 2, 2];
+        let mut mt = vec![0, 1, 2, 2, 2, 2, 2, 2];
+        let mut mh = vec![0, 1, 2, 2, 2, 3, 3, 3];
+        let mut mw = vec![0, 1, 2, 3, 4, 2, 3, 4];
+        let mut next_pos = 5;
+        if trailing_text {
+            ids.push(12);
+            kinds.push(TokenKind::Text);
+            positions.push(5);
+            mt.push(5);
+            mh.push(5);
+            mw.push(5);
+            next_pos = 6;
+        }
+        let span = MediaSpan {
+            media_index: 0,
+            media,
+            start: 2,
+            len: 6,
+            digest,
+        };
+        let mrope = pack_mrope_planes(&mt, &mh, &mw);
+        Tokens::from_parts(
+            ids,
+            vec![span],
+            kinds,
+            positions,
+            Vec::new(),
+            Some("m".into()),
+            None,
+            None,
+            String::new(),
+            String::new(),
+            0,
+        )
+        .with_media_mrope(Vec::new(), Some(mrope), next_pos)
+    }
+
+    #[test]
+    fn tokens_extend_preserves_next_mrope_pos_after_trailing_media_span() {
+        let mut lhs = tokens_with_2x3_media(false);
+        assert_eq!(lhs.next_mrope_pos(), 5);
+        assert_eq!(lhs.positions().last(), Some(&2));
+
+        let rhs = Tokens::from_ids(&[20, 21]);
+        lhs.extend(&rhs).expect("extend after trailing media span");
+
+        // Appended text tokens must start at next_mrope_pos=5 (not positions.last()+1 = 3!).
+        assert_eq!(&lhs.positions()[8..10], &[5, 6]);
+        assert_eq!(lhs.next_mrope_pos(), 7);
+        let mr = lhs.mrope_positions().expect("mrope positions present");
+        let n = lhs.len();
+        assert_eq!(n, 10);
+        for ax in 0..4 {
+            assert_eq!(
+                &mr[ax * n + 8..ax * n + 10],
+                &[5, 6],
+                "axis {ax} collided with trailing media span coordinates"
+            );
+        }
+    }
+
+    #[test]
+    fn tokens_truncate_preserving_media_recomputes_next_mrope_pos_from_3d_max() {
+        let mut toks = tokens_with_2x3_media(true);
+        assert_eq!(toks.len(), 9);
+        assert_eq!(toks.next_mrope_pos(), 6);
+
+        // Truncating inside the media span must fail loudly.
+        assert!(toks.truncate_preserving_media(5).is_err());
+
+        // Truncating right after the 2x3 media span (len=8) must set next_mrope_pos = max(T,H,W)+1 = 5
+        // rather than positions.last()+1 = 3.
+        toks.truncate_preserving_media(8)
+            .expect("truncate right after media span");
+        assert_eq!(toks.len(), 8);
+        assert_eq!(toks.next_mrope_pos(), 5);
+
+        // Subsequent push / extend must start cleanly at position 5 without colliding with H/W in [2..=4].
+        toks.push(&[30]).expect("push after truncate");
+        assert_eq!(toks.positions()[8], 5);
+        assert_eq!(toks.next_mrope_pos(), 6);
+
+        // Truncating to empty resets next_mrope_pos cleanly to 0.
+        toks.truncate_preserving_media(0)
+            .expect("truncate to empty");
+        assert_eq!(toks.next_mrope_pos(), 0);
+    }
 }

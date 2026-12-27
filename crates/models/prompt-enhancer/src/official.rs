@@ -213,7 +213,7 @@ pub fn format_official_prompts(
         cfg.user_t2i
     };
     let draft = canonical.prompt.as_str();
-    let user = match fmt {
+    let mut user = match fmt {
         NativeUserFormat::Default | NativeUserFormat::PlainDraft => draft.to_owned(),
         NativeUserFormat::Template {
             template,
@@ -257,6 +257,18 @@ pub fn format_official_prompts(
             out
         }
     };
+    if let Some(neg) = canonical
+        .negative_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !user.is_empty() && !user.ends_with('\n') {
+            user.push('\n');
+        }
+        user.push_str("Avoid: ");
+        user.push_str(neg);
+    }
     (system, user)
 }
 
@@ -267,15 +279,45 @@ pub struct NativeUnwrapResult {
     pub aspect_ratio: Option<String>,
 }
 
+/// Whether `text` holds a JSON envelope or fragment (for any of `keys` or any quoted JSON key
+/// opening after `{`), so callers never leak raw malformed JSON into diffusion text encoders.
+pub(crate) fn holds_json_envelope(text: &str, keys: &[&str]) -> bool {
+    let has_json_open = text.match_indices('{').any(|(at, _)| {
+        let rest = text[at + 1..].trim_start();
+        rest.starts_with('"') || rest.starts_with('\'')
+    });
+    if has_json_open {
+        return true;
+    }
+    keys.iter().any(|&key| {
+        for quote in ['"', '\''] {
+            let needle = format!("{quote}{key}{quote}");
+            if text
+                .match_indices(&needle)
+                .any(|(at, _)| text[at + needle.len()..].trim_start().starts_with(':'))
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 /// Unwraps structured output envelopes emitted by official native prompt enhancers, preserving
 /// prompt text AND any declared aspect-ratio parameter (`aspect_key` taking precedence over
 /// `ratio_follow_key`).
+///
+/// When `cfg` expects a JSON envelope (`JsonField` / `LastJsonObject`), tries strict JSON parsing
+/// first, then loose field recovery for unescaped typography quotes inside otherwise well-formed
+/// envelopes. If both fail and `raw` still contains a JSON envelope fragment, returns an empty
+/// prompt so downstream validation rejects it rather than leaking raw JSON into diffusion models.
 pub fn unwrap_native_output_structured(
     cfg: NativeOutputUnwrapSpec,
     raw: &str,
 ) -> NativeUnwrapResult {
     let cleaned = api::think::strip_think_blocks(raw);
     let trimmed = cleaned.trim();
+    let unfenced = api::param_inference::strip_markdown_fence(trimmed);
     match cfg {
         NativeOutputUnwrapSpec::None => NativeUnwrapResult {
             prompt: trimmed.to_owned(),
@@ -286,35 +328,72 @@ pub fn unwrap_native_output_structured(
                 .unwrap_or_else(|| trimmed.to_owned()),
             aspect_ratio: None,
         },
-        NativeOutputUnwrapSpec::JsonField(keys) => NativeUnwrapResult {
-            prompt: extract_json_string_field(trimmed, keys).unwrap_or_else(|| trimmed.to_owned()),
-            aspect_ratio: None,
-        },
+        NativeOutputUnwrapSpec::JsonField(keys) => {
+            if let Some(prompt) = extract_json_string_field(unfenced, keys) {
+                return NativeUnwrapResult {
+                    prompt,
+                    aspect_ratio: None,
+                };
+            }
+            if let Some(loose) = extract_loose_json_fields(unfenced, keys, None, None) {
+                return NativeUnwrapResult {
+                    prompt: loose.prompt,
+                    aspect_ratio: None,
+                };
+            }
+            let prompt = if holds_json_envelope(unfenced, keys) {
+                String::new()
+            } else {
+                trimmed.to_owned()
+            };
+            NativeUnwrapResult {
+                prompt,
+                aspect_ratio: None,
+            }
+        }
         NativeOutputUnwrapSpec::LastJsonObject {
             prompt_keys,
             aspect_key,
             ratio_follow_key,
         } => {
-            let Some(map) =
-                api::param_inference::extract_last_json_object_with_any_key(trimmed, prompt_keys)
-            else {
-                return NativeUnwrapResult {
-                    prompt: trimmed.to_owned(),
-                    aspect_ratio: None,
+            if let Some(map) =
+                api::param_inference::extract_last_json_object_with_any_key(unfenced, prompt_keys)
+                && let Some(prompt) = first_non_empty_string(&map, prompt_keys)
+            {
+                let extract_aspect = |key: Option<&str>| -> Option<String> {
+                    let k = key?;
+                    let raw_val = map.get(k)?.as_str()?.trim();
+                    api::param_inference::is_valid_aspect_ratio(raw_val)
+                        .then(|| raw_val.to_owned())
                 };
+                let aspect_ratio =
+                    extract_aspect(aspect_key).or_else(|| extract_aspect(ratio_follow_key));
+                return NativeUnwrapResult {
+                    prompt,
+                    aspect_ratio,
+                };
+            }
+            if let Some(loose) =
+                extract_loose_json_fields(unfenced, prompt_keys, aspect_key, ratio_follow_key)
+            {
+                return loose;
+            }
+            let mut expected_keys: Vec<&str> = Vec::with_capacity(prompt_keys.len() + 2);
+            expected_keys.extend_from_slice(prompt_keys);
+            if let Some(k) = aspect_key {
+                expected_keys.push(k);
+            }
+            if let Some(k) = ratio_follow_key {
+                expected_keys.push(k);
+            }
+            let prompt = if holds_json_envelope(unfenced, &expected_keys) {
+                String::new()
+            } else {
+                trimmed.to_owned()
             };
-            let prompt = first_non_empty_string(&map, prompt_keys)
-                .unwrap_or_else(|| trimmed.to_owned());
-            let extract_aspect = |key: Option<&str>| -> Option<String> {
-                let k = key?;
-                let raw_val = map.get(k)?.as_str()?.trim();
-                api::param_inference::is_valid_aspect_ratio(raw_val).then(|| raw_val.to_owned())
-            };
-            let aspect_ratio =
-                extract_aspect(aspect_key).or_else(|| extract_aspect(ratio_follow_key));
             NativeUnwrapResult {
                 prompt,
-                aspect_ratio,
+                aspect_ratio: None,
             }
         }
     }
@@ -331,6 +410,173 @@ fn extract_json_string_field(text: &str, keys: &[&str]) -> Option<String> {
     }
     api::param_inference::extract_last_json_object_with_any_key(text, keys)
         .and_then(|map| first_non_empty_string(&map, keys))
+}
+
+fn find_last_json_string_field_start(obj: &str, keys: &[&str]) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for &key in keys {
+        let needle = format!("\"{key}\"");
+        for (pos, _) in obj.rmatch_indices(&needle) {
+            let after_key_idx = pos + needle.len();
+            let after_key = &obj[after_key_idx..];
+            let trimmed_ws = after_key.trim_start();
+            let Some(after_colon) = trimmed_ws.strip_prefix(':') else {
+                continue;
+            };
+            let after_colon_ws = after_colon.trim_start();
+            let Some(after_quote) = after_colon_ws.strip_prefix('"') else {
+                continue;
+            };
+            let body_start = obj.len() - after_quote.len();
+            if best.is_none_or(|(prev_pos, _)| pos > prev_pos) {
+                best = Some((pos, body_start));
+            }
+            break;
+        }
+    }
+    best.map(|(_, body_start)| body_start)
+}
+
+fn looks_like_trailing_json_field(s: &str) -> bool {
+    for (pos, _) in s.match_indices('"') {
+        let after = s[pos + 1..].trim_start();
+        let Some(after_comma) = after.strip_prefix(',') else {
+            continue;
+        };
+        let Some(after_open) = after_comma.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        let Some((key, rest)) = after_open.split_once('"') else {
+            continue;
+        };
+        if !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && rest.trim_start().starts_with(':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn unescape_loose_json_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Loose fallback parser for slightly malformed JSON envelopes (mirroring
+/// `minimax_h3::image_h3::parse_loose_pe_fields`), recovering unescaped inner double quotes in
+/// typography captions while still rejecting truncated or structurally broken envelopes.
+fn extract_loose_json_fields(
+    text: &str,
+    prompt_keys: &[&str],
+    aspect_key: Option<&str>,
+    ratio_follow_key: Option<&str>,
+) -> Option<NativeUnwrapResult> {
+    let close = text.rfind('}')?;
+    let mut candidate_span: Option<(&str, usize)> = None;
+    for (brace_idx, ch) in text[..close].char_indices().rev() {
+        if ch != '{' {
+            continue;
+        }
+        let obj = &text[brace_idx..=close];
+        if let Some(body_start) = find_last_json_string_field_start(obj, prompt_keys) {
+            candidate_span = Some((obj, body_start));
+            break;
+        }
+    }
+    let (obj, body_start) = candidate_span?;
+    let inner_after_open = &obj[body_start..obj.len() - 1];
+
+    let sibling_keys: Vec<&str> = aspect_key.into_iter().chain(ratio_follow_key).collect();
+    let mut end_in_body: Option<usize> = None;
+    for &sib in &sibling_keys {
+        let needle = format!("\"{sib}\"");
+        for (pos, _) in inner_after_open.match_indices(&needle) {
+            let after_key = inner_after_open[pos + needle.len()..].trim_start();
+            if !after_key.starts_with(':') {
+                continue;
+            }
+            let before = inner_after_open[..pos].trim_end();
+            let Some(before_comma) = before.strip_suffix(',') else {
+                continue;
+            };
+            if let Some(stripped) = before_comma.trim_end().strip_suffix('"') {
+                let candidate_end = stripped.len();
+                if end_in_body.is_none_or(|cur| candidate_end < cur) {
+                    end_in_body = Some(candidate_end);
+                }
+            }
+        }
+    }
+
+    let raw_prompt = if let Some(end) = end_in_body {
+        &inner_after_open[..end]
+    } else {
+        let before_close = inner_after_open.trim_end();
+        let before_close = before_close.strip_suffix(',').unwrap_or(before_close).trim_end();
+        let stripped = before_close.strip_suffix('"')?;
+        if looks_like_trailing_json_field(stripped) {
+            return None;
+        }
+        stripped
+    };
+
+    let unescaped = unescape_loose_json_string(raw_prompt);
+    let prompt = unescaped.trim();
+    if prompt.is_empty() {
+        return None;
+    }
+
+    let extract_loose_aspect = |key: Option<&str>| -> Option<String> {
+        let k = key?;
+        let needle = format!("\"{k}\"");
+        for (pos, _) in obj.rmatch_indices(&needle) {
+            let after_key = obj[pos + needle.len()..].trim_start();
+            let Some(after_colon) = after_key.strip_prefix(':') else {
+                continue;
+            };
+            let Some(after_quote) = after_colon.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            if let Some((val, _)) = after_quote.split_once('"') {
+                let val = val.trim();
+                if api::param_inference::is_valid_aspect_ratio(val) {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+        None
+    };
+
+    let aspect_ratio =
+        extract_loose_aspect(aspect_key).or_else(|| extract_loose_aspect(ratio_follow_key));
+    Some(NativeUnwrapResult {
+        prompt: prompt.to_owned(),
+        aspect_ratio,
+    })
 }
 
 fn first_non_empty_string(map: &Map<String, Value>, keys: &[&str]) -> Option<String> {
@@ -559,5 +805,144 @@ mod tests {
         plain.media[0].role = "reference".into();
         let plain = resolve_official_plan(Some("p-h3-image/generate"), &plain, true, None, &[]).unwrap();
         assert_eq!(plain.user, "<Picture 1>: <__media__><Picture 1> reads in a cafe");
+    }
+
+    #[test]
+    fn ph3_official_plan_uses_4096_max_tokens_and_minimax_h3_image_uses_last_json_object() {
+        let t2i = sample_t2i();
+        let ph3_t2i = resolve_official_plan(Some("p-h3-image/generate"), &t2i, false, None, &[])
+            .expect("p-h3-image t2i plan");
+        let ph3_i2i = resolve_official_plan(Some("p-h3-image/generate"), &t2i, true, None, &[])
+            .expect("p-h3-image i2i plan");
+        assert_eq!(ph3_t2i.max_tokens, 4096);
+        assert_eq!(ph3_i2i.max_tokens, 4096);
+
+        let mm = resolve_official_plan(Some("minimax-h3-image/generate"), &t2i, false, None, &[])
+            .expect("minimax-h3-image plan");
+        assert_eq!(
+            mm.unwrap,
+            NativeOutputUnwrapSpec::LastJsonObject {
+                prompt_keys: &["expanded_caption", "caption", "prompt"],
+                aspect_key: Some("target_aspect_ratio"),
+                ratio_follow_key: Some("aspect_ratio"),
+            }
+        );
+
+        let parsed_edit = unwrap_native_output_structured(
+            mm.unwrap,
+            r#"{"expanded_caption":"A sunlit botanical conservatory.","target_aspect_ratio":"3:4","aspect_ratio":"1:1"}"#,
+        );
+        assert_eq!(parsed_edit.prompt, "A sunlit botanical conservatory.");
+        assert_eq!(parsed_edit.aspect_ratio.as_deref(), Some("3:4"));
+
+        let parsed_t2i = unwrap_native_output_structured(
+            mm.unwrap,
+            r#"{"expanded_caption":"A glass fox at dusk.","aspect_ratio":"16:9"}"#,
+        );
+        assert_eq!(parsed_t2i.prompt, "A glass fox at dusk.");
+        assert_eq!(parsed_t2i.aspect_ratio.as_deref(), Some("16:9"));
+    }
+
+    #[test]
+    fn unwrap_native_output_recovers_loose_unescaped_quotes_and_rejects_broken_json_envelopes() {
+        let mm_spec = NativeOutputUnwrapSpec::LastJsonObject {
+            prompt_keys: &["expanded_caption", "caption", "prompt"],
+            aspect_key: Some("target_aspect_ratio"),
+            ratio_follow_key: Some("aspect_ratio"),
+        };
+
+        // 1. Unescaped inner double quotes inside typography caption + sibling ratio recover cleanly.
+        let loose_edit = unwrap_native_output_structured(
+            mm_spec,
+            r#"<think>typography</think>{"expanded_caption": "A weathered neon sign reading "OPEN 24H" glows above the doorway.", "target_aspect_ratio": "16:9"}"#,
+        );
+        assert_eq!(
+            loose_edit.prompt,
+            r#"A weathered neon sign reading "OPEN 24H" glows above the doorway."#
+        );
+        assert_eq!(loose_edit.aspect_ratio.as_deref(), Some("16:9"));
+
+        // 2. Sibling ratio appearing before the caption with unescaped quotes also recovers cleanly.
+        let loose_reordered = unwrap_native_output_structured(
+            mm_spec,
+            r#"{"aspect_ratio": "4:3", "expanded_caption": "A cafe chalkboard reading "Fresh Espresso" on a sidewalk."}"#,
+        );
+        assert_eq!(
+            loose_reordered.prompt,
+            r#"A cafe chalkboard reading "Fresh Espresso" on a sidewalk."#
+        );
+        assert_eq!(loose_reordered.aspect_ratio.as_deref(), Some("4:3"));
+
+        // 3. Qwen-Image-2 with two sibling keys (`wh_ratio` + `ratio_follow`) stops at the earliest sibling.
+        let qwen_spec = NativeOutputUnwrapSpec::LastJsonObject {
+            prompt_keys: &["rewritten_prompt", "rewrited_prompt", "prompt"],
+            aspect_key: Some("wh_ratio"),
+            ratio_follow_key: Some("ratio_follow"),
+        };
+        let loose_qwen = unwrap_native_output_structured(
+            qwen_spec,
+            r#"{"rewritten_prompt": "A brass plaque reading "EST. 1924" on oak.", "wh_ratio": "3:2", "ratio_follow": "1:1"}"#,
+        );
+        assert_eq!(
+            loose_qwen.prompt,
+            r#"A brass plaque reading "EST. 1924" on oak."#
+        );
+        assert_eq!(loose_qwen.aspect_ratio.as_deref(), Some("3:2"));
+
+        // 4. Truncated / missing-prompt / wrong-type JSON envelopes are NEVER leaked raw.
+        for broken in [
+            r#"{"expanded_caption": "Truncated caption without closing brace", "target_aspect_ratio": "16:9""#,
+            r#"{"target_aspect_ratio": "16:9"}"#,
+            r#"{"expanded_caption": {"nested": "bad"}, "target_aspect_ratio": "16:9"}"#,
+            "{\n  \"expanded_caption\": \"\" \n}",
+            r#""expanded_caption": "No braces at all""#,
+            r#"{"expanded_caption": "Broken sibling", "other": bad}"#,
+        ] {
+            let res = unwrap_native_output_structured(mm_spec, broken);
+            assert!(
+                res.prompt.is_empty(),
+                "malformed JSON envelope must return empty prompt instead of leaking raw JSON: {broken:?} -> {res:?}"
+            );
+        }
+
+        // 5. Plain text without any JSON envelope still passes through cleanly.
+        let plain = unwrap_native_output_structured(
+            mm_spec,
+            "A red panda riding a skateboard through autumn leaves.",
+        );
+        assert_eq!(
+            plain.prompt,
+            "A red panda riding a skateboard through autumn leaves."
+        );
+        assert_eq!(plain.aspect_ratio, None);
+    }
+
+    #[test]
+    fn format_official_prompts_forwards_negative_prompt_for_flux_klein_t2i_and_i2i() {
+        let mut req = sample_t2i();
+        req.negative_prompt = Some("  blurry, extra text, crowds  ".into());
+
+        let t2i = resolve_official_plan(Some("flux.3-klein/generate"), &req, false, None, &[])
+            .expect("flux.3-klein t2i plan");
+        assert_eq!(
+            t2i.user,
+            "TARGET CANVAS: 16:9\na red panda riding a skateboard\nAvoid: blurry, extra text, crowds"
+        );
+
+        let i2i = resolve_official_plan(Some("flux.3-klein/generate"), &req, true, None, &[])
+            .expect("flux.3-klein i2i plan");
+        assert_eq!(
+            i2i.user,
+            "a red panda riding a skateboard\nAvoid: blurry, extra text, crowds"
+        );
+
+        // Whitespace-only or absent negative_prompt leaves the prompt untouched.
+        req.negative_prompt = Some("   ".into());
+        let clean = resolve_official_plan(Some("flux.3-klein/generate"), &req, false, None, &[])
+            .expect("flux.3-klein clean plan");
+        assert_eq!(
+            clean.user,
+            "TARGET CANVAS: 16:9\na red panda riding a skateboard"
+        );
     }
 }

@@ -240,7 +240,11 @@ pub const SPEC: ModelSpec = ModelSpec {
             edit_presence_penalty: Some(0.0),
             thinking: Some(true),
             stop: &["<|im_end|>", "<|endoftext|>"],
-            unwrap: NativeOutputUnwrapSpec::JsonField(&["expanded_caption", "caption", "prompt"]),
+            unwrap: NativeOutputUnwrapSpec::LastJsonObject {
+                prompt_keys: &["expanded_caption", "caption", "prompt"],
+                aspect_key: Some("target_aspect_ratio"),
+                ratio_follow_key: Some("aspect_ratio"),
+            },
             ..NativeRewriterSpec::DEFAULT
         }),
     },
