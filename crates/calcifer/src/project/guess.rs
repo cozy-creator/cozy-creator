@@ -399,7 +399,7 @@ async fn guesses_in(api: &Arc<Api>, project: &Arc<Project>, touched: &Mutex<Touc
         return Some(vec![]);
     }
     // What each box's render would send, which its function's needs rules read (cl-1103).
-    let Some(asking) = Asking::of(&project.folder) else {
+    let Some(asking) = Asking::of(api, &project.folder) else {
         unguessed(&folder, "", "its boxes can't be read");
         return Some(vec![]);
     };

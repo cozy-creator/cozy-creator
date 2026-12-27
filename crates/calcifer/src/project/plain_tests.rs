@@ -147,6 +147,21 @@ fn a_rewrite_runs_on_the_machine_it_is_asked_for() {
     });
 }
 
+/// The Hub says how large Qwen4 is.
+fn qwen4_weighs(api: &Api) {
+    super::fit::weighs(&api.machines.hubs.default_origin(), crate::vlm::default_qwen4_checkpoint(), 37_000_000_000);
+}
+
+/// The machine called rental (`files_room_tests::rental`) has Qwen4.
+pub(super) fn has_qwen4(api: &Api) {
+    qwen4_weighs(api);
+    let qwen4 = crate::vlm::default_qwen4_checkpoint();
+    let mut frame = api.machines.live_frame("rental").unwrap();
+    let held = v1::Checkpoint { tree: format!("sha256:{qwen4}"), manifest: "sha256:header".into(), role: "model".into(), bytes: 37_000_000_000, held_bytes: 37_000_000_000, ..Default::default() };
+    frame.models = vec![v1::Model { model: qwen4.split('@').next().unwrap().into(), checkpoints: vec![held], ..Default::default() }];
+    api.machines.stream_test_frame("rental", frame);
+}
+
 /// A rewrite made while its prompt is typed goes to an idle machine, as urgent as a render's: a render can come to wait for that very run.
 #[test]
 fn a_rewrite_made_ahead_goes_as_a_renders_does() {
@@ -160,18 +175,14 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
         );
         // Nobody pressed anything, so nothing is downloaded for it: not where Qwen4 is missing, nor while the Hub doesn't say how large it is.
         super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
-        let (hub, qwen4) = (api.machines.hubs.default_origin(), crate::vlm::default_qwen4_checkpoint());
         let put_off = async |why: &str| {
             let said = typed().await.unwrap().0;
             assert!(said["status"] == "skipped" && said["note"].as_str().unwrap().contains(why), "{said}");
         };
         put_off("rental may not have the model for it").await;
-        super::fit::weighs(&hub, qwen4, 37_000_000_000);
+        qwen4_weighs(&api);
         put_off("rental has to download 37").await;
-        let mut frame = api.machines.live_frame("rental").unwrap();
-        let held = v1::Checkpoint { tree: format!("sha256:{qwen4}"), manifest: "sha256:header".into(), role: "model".into(), bytes: 37_000_000_000, held_bytes: 37_000_000_000, ..Default::default() };
-        frame.models = vec![v1::Model { model: qwen4.split('@').next().unwrap().into(), checkpoints: vec![held], ..Default::default() }];
-        api.machines.stream_test_frame("rental", frame);
+        has_qwen4(&api);
         let typed = typed();
         sent(&api, &project, "prompt-enhancer/enhance", async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
         assert_eq!(priority(&api, &project).await, Priority::Normal);

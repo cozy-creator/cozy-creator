@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+pub mod goes;
 mod heard;
 pub use heard::{Heard, News};
 pub mod inspect;
@@ -97,6 +98,9 @@ pub struct SubmitRun {
     /// How its prompt was asked, where `spec` doesn't say.
     #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
     pub prompt: AskedPrompt,
+    /// It's longer than its model makes in one go: `spec` is its first, and these are all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes: Option<Box<goes::Goes>>,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
@@ -566,6 +570,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether it's a shot that ended before all of it was made (`goes`).
+    pub fn short(&self) -> bool {
+        self.warnings.iter().any(|warning| warning.code == goes::SHORT)
+    }
+
     /// What a reader outside an encrypted project may know of one of its runs (cl-1242, the release coordinator's ruling): that it
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their

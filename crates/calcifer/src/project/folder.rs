@@ -292,6 +292,9 @@ pub(crate) struct Version {
     /// Segment boundaries reported by the run, independent of subsequent run history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seams: Option<Vec<u32>>,
+    /// Its segments and their words, if it was made in several goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<api::calcifer::goes::Shot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -353,9 +356,10 @@ impl Version {
         self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
-    /// Whether someone stopped it partway: its words end where they had got to.
+    /// Whether it ended partway: an answer someone stopped, whose words end where they had got to, or a shot that's shorter than it was
+    /// asked for.
     pub(crate) fn stopped(&self) -> bool {
-        self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
+        self.shot.as_ref().is_some_and(api::calcifer::goes::Shot::short) || self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
     }
 
     /// Whether it answers what was said before it, too.
@@ -514,7 +518,8 @@ impl Asset {
         self.versions.iter().filter(|version| !version.is_failed())
     }
 
-    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from.
+    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from,
+    /// and a shot that ended early one only a person chooses.
     pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
         self.succeeded_versions().rev().find(|version| !version.stopped())
     }
@@ -3139,10 +3144,10 @@ impl Folder {
 
     /// What a run landed at `dest`, of `digest`, kept in `files/` by hash: a hard link where the filesystem allows. In this order: what's
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
-    /// of that output was, which goes if nothing else names it. So a file here is a file measured.
+    /// of that output was, which it answers: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
     /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
-    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Option<Error>), Error> {
+    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Vec<String>, Option<Error>), Error> {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
@@ -3151,7 +3156,7 @@ impl Folder {
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
-            return Ok((None, None));
+            return Ok((None, vec![], None));
         }
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3233,10 +3238,31 @@ impl Folder {
             };
             (at, old.into_inner(), listed.err())
         };
-        if unlisted.is_none() {
-            self.drop_unused(&old)?;
+        Ok((Some(path), if unlisted.is_none() { old } else { vec![] }, unlisted))
+    }
+
+    /// See `project::only_film`.
+    pub(super) fn only_film(&self, run: &api::ids::RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
+        let other = |row: &RunFile| row.run_id.as_ref() == Some(run) && row.output == "video" && Some(row.sha256.as_str()) != film;
+        let mut gone: Vec<String> = earlier.into_iter().filter(|sha256| Some(sha256.as_str()) != film).collect();
+        gone.extend(self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
         }
-        Ok((Some(path), unlisted))
+        let right = |rows: &mut Vec<RunFile>, film: Option<&str>| match film {
+            Some(film) => rows.iter_mut().filter(|row| other(row)).for_each(|row| row.sha256 = film.to_owned()),
+            None => rows.retain(|row| !other(row)),
+        };
+        self.act(|| {
+            self.update_walk(|walk| right(&mut walk.walk.landing, film))?;
+            self.update_lock(|lock| {
+                // What its take has already isn't listed beside it.
+                let taken = lock.assets.values().flat_map(Asset::on_record).any(|version| lock.runs.iter().any(|row| other(row) && row.of(version)));
+                right(&mut lock.runs, film.filter(|_| !taken));
+            })
+        })?;
+        self.drop_unused(&gone)
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
@@ -4309,7 +4335,7 @@ mod audit_tests {
             to
         };
         let before = copied("before.db");
-        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().2.is_none());
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));
@@ -4326,8 +4352,9 @@ mod audit_tests {
             std::fs::write(&landed, said).unwrap();
             let sha256 = hash(&landed).unwrap();
             let made = RunFile { run, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
-            let (path, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
+            let (path, replaced, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
             assert!(unlisted.is_none());
+            folder.drop_unused(&replaced).unwrap();
             path.unwrap()
         };
         let both = lands(7, "the same bytes");

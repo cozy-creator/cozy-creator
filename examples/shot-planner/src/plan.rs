@@ -859,6 +859,8 @@ fn evaluate_shot(
             end: shot.end,
             prompt: String::new(),
             cut: true,
+            same: None,
+            segments: None,
         };
         return Ok((
             ShotDecision {
@@ -1265,6 +1267,8 @@ fn evaluate_shot(
             end: shot.end,
             prompt: String::new(),
             cut: true,
+            same: None,
+            segments: None,
         };
         return Ok((
             ShotDecision {
@@ -1405,6 +1409,8 @@ fn evaluate_shot(
         end: shot.end,
         prompt: span_prompt,
         cut: true,
+        same: None,
+        segments: None,
     };
 
     Ok((

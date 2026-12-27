@@ -1591,7 +1591,8 @@ fn lands(dir: &std::path::Path, (row, digest): &(crate::store::RunRow, String), 
     let dest = super::landing(dir).join(format!("{run}-image.png"));
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
     std::fs::write(&dest, picture).unwrap();
-    super::landed(dir, &super::Landed { run_id: &row.id, run, target: &row.target, output: "image", index: 0, digest, measured: None }, &dest).unwrap()
+    let (kept, _, said) = super::landed(dir, &super::Landed { run_id: &row.id, run, target: &row.target, output: "image", index: 0, digest, measured: None }, &dest).unwrap();
+    (kept, said)
 }
 
 /// Run `number` ends on its machine and its file lands, as Calcifer does both.
