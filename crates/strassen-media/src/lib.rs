@@ -76,8 +76,8 @@ impl MediaError {
 
 pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, fit_video_canvas,
-    parse_aspect_pair, parse_reduced_aspect_ratio, picture_size, resolve_standard_aspect_ratio,
-    size_at_area, size_in_range, snap_to_multiple,
+    fit_video_canvas_by_area, parse_aspect_pair, parse_reduced_aspect_ratio, picture_size,
+    resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
 pub use color::{ColorCorrection, correct_frame_chw_f32, correct_frame_chw_f32_masked};
 pub use edit_frame::{

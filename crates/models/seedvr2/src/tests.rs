@@ -5,7 +5,7 @@ use strassen::author::pipeline::OperationId;
 use strassen::author::{AuthorSession, RequestSpec};
 use strassen::exec::planner::HardwareBudget;
 use strassen::{Engine, SmArch};
-use strassen_media::aspect::{ResolutionTier, fit_video_canvas, picture_size};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area, picture_size};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
 use strassen_media::image::RgbImage;
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
@@ -42,21 +42,21 @@ fn window_plan_bijection_and_per_window_rope_invariants() {
 #[test]
 fn geometry_temporal_extend_blend_and_color_invariants() {
     assert_eq!(
-        fit_video_canvas(480, 270, ResolutionTier::R1080p, None).unwrap(),
+        fit_video_canvas_by_area(480, 270, ResolutionTier::R1080p, None).unwrap(),
         ((1920, 1080), (1920, 1080))
     );
     // Portrait 9:16 video preserves portrait orientation (never pillarboxed to 608x1080).
     assert_eq!(
-        fit_video_canvas(720, 1280, ResolutionTier::R1080p, None).unwrap(),
+        fit_video_canvas_by_area(720, 1280, ResolutionTier::R1080p, None).unwrap(),
         ((1080, 1920), (1080, 1920))
     );
     // Explicit aspect_ratio overrides still fit/letterbox onto the requested canvas cleanly.
     assert_eq!(
-        fit_video_canvas(480, 480, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
+        fit_video_canvas_by_area(480, 480, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
         ((1080, 1080), (1920, 1080))
     );
     assert_eq!(
-        fit_video_canvas(720, 1280, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
+        fit_video_canvas_by_area(720, 1280, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
         ((608, 1080), (1920, 1080))
     );
     assert_eq!(picture_size(225, 225, ResolutionTier::R2160p).unwrap(), (2160, 2160));

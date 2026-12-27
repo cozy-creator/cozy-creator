@@ -379,7 +379,6 @@ pub fn fit_video_canvas(
         )));
     }
 
-    let round_even = |v: f64| (2 * ((v / 2.0).round() as usize)).max(2);
     let base_canvas = tier.canvas();
     match aspect_ratio {
         None => {
@@ -403,12 +402,40 @@ pub fn fit_video_canvas(
                 round_even(f64::from(aw) * c_scale),
                 round_even(f64::from(ah) * c_scale),
             );
-            let scale = (cw as f64 / width as f64).min(ch as f64 / height as f64);
-            let fit_w = round_even(width as f64 * scale).min(cw);
-            let fit_h = round_even(height as f64 * scale).min(ch);
-            Ok(((fit_w, fit_h), (cw, ch)))
+            Ok((fit_inside(width, height, (cw, ch)), (cw, ch)))
         }
     }
+}
+
+/// [`fit_video_canvas`] with SeedVR2's sizes: an `aspect_ratio` wider than 16:9 or taller than 9:16 keeps `tier`'s number of
+/// pixels, as upstream's `NaResize(mode="area")` does (at 1080p `21:9` -> `2200×942`, `4:1` -> `2880×720`).
+pub fn fit_video_canvas_by_area(
+    width: usize,
+    height: usize,
+    tier: ResolutionTier,
+    aspect_ratio: Option<(u32, u32)>,
+) -> Result<((usize, usize), (usize, usize))> {
+    let boxed = fit_video_canvas(width, height, tier, aspect_ratio)?;
+    let (tier_w, tier_h) = tier.canvas();
+    match aspect_ratio.map(|(aw, ah)| (f64::from(aw), f64::from(ah))) {
+        Some((aw, ah)) if aw.max(ah) / aw.min(ah) > tier_w as f64 / tier_h as f64 => {
+            let scale = ((tier_w * tier_h) as f64 / (aw * ah)).sqrt();
+            let canvas = (round_even(aw * scale), round_even(ah * scale));
+            Ok((fit_inside(width, height, canvas), canvas))
+        }
+        _ => Ok(boxed),
+    }
+}
+
+fn round_even(v: f64) -> usize {
+    (2 * ((v / 2.0).round() as usize)).max(2)
+}
+
+/// The largest even size of `width`:`height`'s shape inside `canvas`.
+fn fit_inside(width: usize, height: usize, canvas: (usize, usize)) -> (usize, usize) {
+    let scale = (canvas.0 as f64 / width as f64).min(canvas.1 as f64 / height as f64);
+    let side = |side: usize, limit: usize| round_even(side as f64 * scale).min(limit);
+    (side(width, canvas.0), side(height, canvas.1))
 }
 
 /// Output `(width, height)` preserving aspect ratio with short side at `resolution`'s edge,
@@ -523,5 +550,19 @@ mod tests {
             fit_video_canvas(480, 270, ResolutionTier::R1080p, Some((4, 1))).unwrap(),
             ((854, 480), (1920, 480))
         );
+        // By area only what is wider or taller than the tier, and only where a ratio is asked for.
+        let hd = ResolutionTier::R1080p;
+        for (source, ratio, fitted, canvas) in [
+            ((480, 270), (21, 9), (1674, 942), (2200, 942)),
+            ((480, 270), (4, 1), (1280, 720), (2880, 720)),
+            ((270, 480), (1, 4), (720, 1280), (720, 2880)),
+        ] {
+            assert_eq!(fit_video_canvas_by_area(source.0, source.1, hd, Some(ratio)).unwrap(), (fitted, canvas), "{ratio:?}");
+        }
+        for ratio in [None, Some((16, 9)), Some((4, 3)), Some((1, 1)), Some((3, 4)), Some((9, 16))] {
+            for (w, h) in [(832, 480), (480, 832), (960, 240)] {
+                assert_eq!(fit_video_canvas_by_area(w, h, hd, ratio).unwrap(), fit_video_canvas(w, h, hd, ratio).unwrap(), "{ratio:?}");
+            }
+        }
     }
 }
