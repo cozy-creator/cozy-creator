@@ -854,12 +854,6 @@ pub struct PromptEnhancerEnhanceMediaItem {
     pub asset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub character_group: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sheet_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned: Option<bool>,
 }
 
 /// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
@@ -867,7 +861,7 @@ pub struct PromptEnhancerEnhanceMediaItem {
 pub struct PromptEnhancerEnhanceRequest {
     /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
     pub prompt: String,
-    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description?, character_group?, sheet_kind?, pinned? }`).
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<PromptEnhancerEnhanceMediaItem>>,
     /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
@@ -885,9 +879,6 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
-    /// Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub canvas_expansion: Option<String>,
     /// Optional negative prompt authored by the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub negative_prompt: Option<String>,
@@ -912,9 +903,6 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
-    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seed: Option<i64>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {

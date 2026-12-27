@@ -1043,20 +1043,17 @@ pub(crate) struct Unwritten {
 }
 
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words`, its inferred parameters are
-    /// `inferred_params`, and its dynamically selected reference slots are `selected_slots`, along
-    /// with the typed prompt words, applied inferred parameters, and applied selected slots.
+    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
+    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
     pub(crate) fn payload(
         &self,
         run: &crate::store::RunRow,
         words: &str,
         inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
-        selected_slots: &[usize],
     ) -> Option<(
         v1::Json,
         std::collections::BTreeMap<String, String>,
         std::collections::BTreeMap<String, serde_json::Value>,
-        Vec<u32>,
     )> {
         let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
@@ -1069,18 +1066,7 @@ impl Unwritten {
             &self.rewriting.inferable_params,
             &self.explicit_fields,
         );
-        let applied_slots = crate::enhance::apply_selected_slots_to_payload(
-            &self.field,
-            &mut sent,
-            selected_slots,
-            &self.rewriting.media,
-        );
-        Some((
-            bind::json_object(&sent),
-            crate::enhance::typed_words(&typed, &sent),
-            applied,
-            applied_slots,
-        ))
+        Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have

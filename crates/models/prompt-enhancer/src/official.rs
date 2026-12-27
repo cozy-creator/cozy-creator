@@ -358,7 +358,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         }
     }
 
@@ -505,9 +504,6 @@ mod tests {
                     label: format!("<Picture {slot}>"),
                     asset: format!("sha256:{slot:04}"),
                     description: None,
-                    character_group: None,
-                    sheet_kind: None,
-                    pinned: true,
                 })
                 .collect(),
             edit_mode: None,
@@ -516,7 +512,6 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
-            canvas_expansion: None,
         };
 
         let single = resolve_official_plan(

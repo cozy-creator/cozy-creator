@@ -2139,7 +2139,6 @@ fn canonical_version_sig(asset: &Asset, version: &Version, discarded: bool) -> V
         "fields": version.fields,
         "routed": version.routed,
         "inferred_params": version.inferred_params,
-        "selected_slots": version.selected_slots,
         "failure": version.failure,
     })
 }
@@ -2289,9 +2288,6 @@ fn version_doc_value(
     map.insert("routed".into(), encoded(&version.routed));
     if !version.inferred_params.is_empty() {
         map.insert("inferred_params".into(), encoded(&version.inferred_params));
-    }
-    if !version.selected_slots.is_empty() {
-        map.insert("selected_slots".into(), encoded(&version.selected_slots));
     }
     map.insert("failure".into(), encoded(&version.failure));
     map.insert("discarded".into(), Value::Bool(discarded));
@@ -2826,7 +2822,6 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
         fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
         routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
         inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        selected_slots: raw.get("selected_slots").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
         failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
     })
 }

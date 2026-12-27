@@ -1119,9 +1119,6 @@ class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
     label: str
     asset: str
     description: str | None
-    character_group: str | None
-    sheet_kind: str | None
-    pinned: bool
 
 
 class PromptEnhancerEnhanceRequest(TypedDict, total=False):
@@ -1134,7 +1131,6 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     mode: Literal["qwen4", "official"]
     target_model: str | None
     aspect_ratio: str | None
-    canvas_expansion: str | None
     negative_prompt: str | None
     edit_mode: str | None
     duration_s: float | None
@@ -1143,7 +1139,6 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     checkpoint: str | None
     loras: Sequence[str]
     inferable_params: Sequence[JsonValue]
-    seed: int | None
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):
