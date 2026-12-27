@@ -2156,6 +2156,7 @@ fn check_operands(
                 || format!("kaiser_sinc_resample1d filter must be F32, got {} ({} B)", filter.encoding, filter.bytes),
             )
         }
+        OpKind::ToRam | OpKind::FromRam { .. } => ensure(false, || "no value waits in RAM on a card yet".to_owned()),
         OpKind::SliceAt { axis, len } => {
             arity(ins, outs, 2, 1)?;
             ensure(

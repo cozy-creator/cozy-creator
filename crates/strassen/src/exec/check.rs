@@ -307,7 +307,8 @@ fn check_input_in_backing(
     }
 }
 
-/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside.
+/// As [`check_slice_in_backing`], for what a step writes, or leaves out: only an `unwritten` value may lie outside, or a copy
+/// that waits in RAM.
 fn check_output_in_backing(
     graph: &OpGraph,
     val: ValId,
@@ -315,10 +316,38 @@ fn check_output_in_backing(
     arena_backing_bytes: u64,
     context: &str,
 ) -> Result<(u64, u64), CheckError> {
-    match graph.unwritten.contains(&val) {
+    match graph.unwritten.contains(&val) || graph.in_ram(val) {
         true => check_input_in_backing(slice, arena_backing_bytes, context),
         false => check_slice_in_backing(slice, arena_backing_bytes, context),
     }
+}
+
+/// Only [`OpKind::FromRam`] reads what waits in RAM, and it reads one piece of it. That nobody reads a place there before it's
+/// written, or writes one that is still to be read, is what the check of the arena finds: the places in RAM are compared like
+/// all others, in the order of the computing stream, on which these copies run.
+fn check_copies_to_and_from_ram(graph: &OpGraph, node: &OpNode) -> Result<(), CheckError> {
+    let refuse = |detail: String| Err(CheckError::InvalidNodeBinding { node_id: node.id, detail });
+    let reads = matches!(node.op, OpKind::FromRam { .. });
+    if let Some(input) = node.inputs.iter().find(|&&input| graph.in_ram(input) != reads) {
+        return refuse(format!("{} reads {input}, which {} in RAM", node.op.tag(), if reads { "isn't" } else { "waits" }));
+    }
+    let (&[input], &[output]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
+        return if reads || matches!(node.op, OpKind::ToRam) { refuse("a copy to or from RAM has one value on each side".to_owned()) } else { Ok(()) };
+    };
+    let (Some(from), Some(to)) = (graph.value_desc(input), graph.value_desc(output)) else { return refuse("missing descriptor".to_owned()) };
+    let as_expected = match node.op {
+        OpKind::ToRam => from == to,
+        OpKind::FromRam { axis, start, len } => {
+            axis < from.shape.len()
+                && from.shape[..axis].iter().all(|&len| len == 1)
+                && start.checked_add(len).is_some_and(|end| end <= from.shape[axis])
+                && to.dtype == from.dtype
+                && to.shape.len() == from.shape.len()
+                && to.shape.iter().zip(&from.shape).enumerate().all(|(at, (&to, &from))| to == if at == axis { len } else { from })
+        }
+        _ => true,
+    };
+    if as_expected { Ok(()) } else { refuse(format!("{} of {:?} gives {:?}", node.op.tag(), from.shape, to.shape)) }
 }
 
 /// The labels are written out only for an error: every output is compared with every live value.
@@ -593,10 +622,17 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         });
     }
     for (&val_id, slice) in &plan.arena.value_slices {
-        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id))) {
+        if slice.is_outside() != (graph.has_no_room(val_id, plan.target) && (graph.unwritten.contains(&val_id) || graph.inputs.contains(&val_id) || graph.in_ram(val_id))) {
             return Err(CheckError::InvalidVmmReservation {
                 context: format!("{val_id} is planned in the arena or in place, and the graph says the other"),
             });
+        }
+        // What waits in RAM lies in the step's own page-locked RAM, and nothing else does.
+        if slice.in_ram().is_some() != graph.in_ram(val_id) || (graph.in_ram(val_id) && graph.outputs.contains(&val_id)) {
+            return Err(CheckError::InvalidVmmReservation { context: format!("{val_id} is planned in RAM, or elsewhere, and the graph says the other") });
+        }
+        if let Some(at) = slice.in_ram() {
+            check_slice_in_backing(&ArenaSlice { offset: at, ..*slice }, plan.arena.ram_bytes, &format!("{val_id} in RAM"))?;
         }
         let _ = check_input_in_backing(
             slice,
@@ -1373,6 +1409,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         detail: "OpKind::WeightH2D cannot execute as ComputeNode".to_owned(),
                     });
                 }
+                check_copies_to_and_from_ram(graph, node)?;
                 if is_tiled && active_tile.is_none() {
                     return Err(CheckError::InvalidTileSchedule {
                         context: ctx.clone(),

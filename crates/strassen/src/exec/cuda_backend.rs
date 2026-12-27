@@ -1496,6 +1496,8 @@ pub struct LiveExecBackend {
     weight_source: Option<Arc<dyn WeightByteSource>>,
     tap_sink: Option<TapSink>,
     cpu_arena: Vec<u8>,
+    /// What waits in RAM ([`OpKind::ToRam`]), where the CPU computes.
+    cpu_ram: Vec<u8>,
     cpu_prepared_outputs: BTreeMap<ValId, Vec<u8>>,
     /// This run's outputs that leave the arena, and whether each has.
     leaving: BTreeMap<ValId, bool>,
@@ -1652,6 +1654,7 @@ impl LiveExecBackend {
             weight_source: None,
             tap_sink: None,
             cpu_arena: Vec::new(),
+            cpu_ram: Vec::new(),
             cpu_prepared_outputs: BTreeMap::new(),
             leaving: BTreeMap::new(),
             in_place: BTreeMap::new(),
@@ -2229,6 +2232,25 @@ impl LiveExecBackend {
         let on_card = self.tensor_store.resident_tensor_bytes();
         let returning = self.bytes_in_place(|lies| lies == Lies::Beside, true);
         on_card.saturating_add(returning).saturating_sub(self.bytes_in_place(|lies| lies == Lies::WithBlock, false))
+    }
+
+    fn copy_to_or_from_ram_cpu(&mut self, node: &OpNode, from_desc: &TensorDesc, from: ArenaSlice, to: ArenaSlice) -> Result<(), ExecError> {
+        let lacks = || ExecError::Backend { context: node.name.clone(), detail: "a copy to or from RAM isn't planned there".to_owned() };
+        let len = to.len as usize;
+        if let (OpKind::ToRam, Some(at)) = (&node.op, to.in_ram()) {
+            let end = at as usize + len;
+            if self.cpu_ram.len() < end {
+                self.cpu_ram.resize(end, 0);
+            }
+            self.cpu_ram[at as usize..end].copy_from_slice(self.cpu_arena.get(from.offset as usize..).and_then(|bytes| bytes.get(..len)).ok_or_else(lacks)?);
+        } else if let (OpKind::FromRam { axis, start, .. }, Some(at)) = (&node.op, from.in_ram()) {
+            let row = from_desc.shape[axis + 1..].iter().product::<usize>() * from_desc.dtype.byte_size();
+            let bytes = self.cpu_ram.get(at as usize + start * row..).and_then(|bytes| bytes.get(..len)).ok_or_else(lacks)?;
+            self.cpu_arena.get_mut(to.offset as usize..).and_then(|place| place.get_mut(..len)).ok_or_else(lacks)?.copy_from_slice(bytes);
+        } else {
+            return Err(lacks());
+        }
+        Ok(())
     }
 
     /// The CPU's kernels read nothing but the arena. What a node reads elsewhere is copied behind it for that node.
@@ -10284,6 +10306,9 @@ impl ExecBackend for LiveExecBackend {
         }
 
         let _ = (kernel_id, workspace_slice);
+        if matches!(node.op, OpKind::ToRam | OpKind::FromRam { .. }) {
+            return self.copy_to_or_from_ram_cpu(node, input_descs[0], input_slices[0].1, output_slices[0].1);
+        }
         let arena_len = self.cpu_arena.len();
         let read = self.copy_behind_cpu_arena(input_slices)?;
         let done = self.execute_node_cpu(
