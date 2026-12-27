@@ -1082,6 +1082,14 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
+    fn read_weight_host_tensor(&self, slot: &str, key: &str) -> AuthorResult<HostTensor> {
+        let store = self.session.weights().ok_or_else(|| AuthorError::InvalidOp {
+            op: "Request::weight_host_tensor".into(),
+            detail: format!("weight store unavailable for '{slot}:{key}'"),
+        })?;
+        store.read_host_tensor(slot, key)
+    }
+
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
         Arc::clone(&self.drop_queue)
     }

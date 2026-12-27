@@ -179,6 +179,7 @@ pub(crate) trait RequestHost {
     fn default_weight_slot(&self) -> &str;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
+    fn read_weight_host_tensor(&self, slot: &str, key: &str) -> AuthorResult<HostTensor>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,

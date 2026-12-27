@@ -1683,12 +1683,8 @@ impl CheckpointWeightStore {
         self.insert_tensor(slot, logical_key, &stacked.slice_dim0(step)?)
     }
 
-    pub fn slice_weight_dim0(
-        &self,
-        slot: &str,
-        key: &str,
-        index: usize,
-    ) -> AuthorResult<HostTensor> {
+    /// Read a dense float weight tensor (`F32` / `BF16` / `FP16`) from `slot:key` into host memory.
+    pub fn read_host_tensor(&self, slot: &str, key: &str) -> AuthorResult<HostTensor> {
         let meta = self.resolve(slot, key)?;
         let dtype = match meta.encoding {
             WeightEncoding::F32 => DType::F32,
@@ -1696,20 +1692,28 @@ impl CheckpointWeightStore {
             WeightEncoding::F16 => DType::Fp16,
             other => {
                 return Err(AuthorError::InvalidOp {
-                    op: "slice_weight_dim0".into(),
+                    op: "CheckpointWeightStore::read_host_tensor".into(),
                     detail: format!("non-dense '{slot}:{key}' ({other})"),
                 });
             }
         };
         let shape = meta.shape.ok_or_else(|| AuthorError::InvalidShape {
-            op: "slice_weight_dim0".into(),
+            op: "CheckpointWeightStore::read_host_tensor".into(),
             detail: format!("unknown shape for '{slot}:{key}'"),
         })?;
         HostTensor::from_raw(
             TensorDesc::contiguous(shape, dtype),
             self.load_weight_bytes(slot, key)?,
-        )?
-        .slice_dim0(index)
+        )
+    }
+
+    pub fn slice_weight_dim0(
+        &self,
+        slot: &str,
+        key: &str,
+        index: usize,
+    ) -> AuthorResult<HostTensor> {
+        self.read_host_tensor(slot, key)?.slice_dim0(index)
     }
 
     /// Read a dense float weight tensor from `slot:key` decoded into host `Vec<f32>`.

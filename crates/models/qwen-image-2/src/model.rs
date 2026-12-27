@@ -21,7 +21,6 @@ use strassen::exec::WeightEncoding;
 #[cfg(test)]
 use strassen::manifest::WeightManifest;
 use strassen::prelude::*;
-use strassen_model::PDD_SLOT;
 
 #[cfg(test)]
 use crate::is_quantizable_block_linear;
@@ -408,13 +407,19 @@ pub fn forward_step_block<'g>(
     })
 }
 
-/// Per-step output projection (`proj_out` or Fun-Acc PDD head `pdd:pdd_head.{step}`) to the velocity.
+/// Per-step output projection (`proj_out` or dynamic Fun-Acc PDD head `(w_f32 [1, out_c, D],
+/// optional b_f32 [1, 1, out_c])`) to the velocity.
+///
+/// Passing per-step PDD head weights as graph inputs (`Sampler::with_tensor_table`) instead of
+/// indexing `pdd:pdd_head.{step}` keeps the 32-block DiT `OpGraph` and `GraphFingerprint`
+/// 100% step-invariant across all 4 Turbo steps (`cr-730`: 1× compile + 1× CUDA Graph capture
+/// + 3× fast replays).
 pub fn forward_step_out<'g>(
     ops: &Ops<'g>,
     h: Value<'g>,
     norm_out_scale: Value<'g>,
     cfg: &QwenImage2Config,
-    pdd_step: Option<usize>,
+    pdd_head: Option<(Value<'g>, Option<Value<'g>>)>,
 ) -> AuthorResult<Value<'g>> {
     let (out_c, eps) = (cfg.packed_out_channels() as usize, cfg.eps);
     let out_mod = Mod {
@@ -422,15 +427,19 @@ pub fn forward_step_out<'g>(
         scale: norm_out_scale,
         rows: Rows::PerBatch,
     };
-    match pdd_step {
-        Some(step) => ops.slot(PDD_SLOT)?.modulate_linear(
-            &format!("pdd_head.{step}"),
-            h,
-            &out_mod,
-            Norm::LAYER,
-            eps,
-            out_c,
-        ),
+    match pdd_head {
+        Some((w_f32, b_opt)) => {
+            let mod_h = ops.modulate(h, &out_mod, Norm::LAYER, eps)?;
+            let mod_h_f32 = ops.cast_if_needed(mod_h, DType::F32)?;
+            let w_f32 = ops.cast_if_needed(w_f32, DType::F32)?;
+            let mut out = ops.bmm_nt(mod_h_f32, w_f32)?;
+            if let Some(b_f32) = b_opt {
+                let b_f32 = ops.cast_if_needed(b_f32, DType::F32)?;
+                let b_exp = ops.expand(b_f32, &ops.shape(out)?)?;
+                out = ops.add(out, b_exp)?;
+            }
+            ops.cast(out, DType::Bf16)
+        }
         None => ops.modulate_linear("proj_out", h, &out_mod, Norm::LAYER, eps, out_c),
     }
 }
@@ -443,9 +452,9 @@ pub fn forward_step_out_and_euler<'g>(
     norm_out_scale: Value<'g>,
     dt_f32: Value<'g>,
     cfg: &QwenImage2Config,
-    pdd_step: Option<usize>,
+    pdd_head: Option<(Value<'g>, Option<Value<'g>>)>,
 ) -> AuthorResult<Value<'g>> {
-    let v_pred = forward_step_out(ops, h, norm_out_scale, cfg, pdd_step)?;
+    let v_pred = forward_step_out(ops, h, norm_out_scale, cfg, pdd_head)?;
     let v_f32 = if ops.dtype(v_pred)? == DType::F32 {
         v_pred
     } else {
@@ -465,7 +474,7 @@ pub fn forward_step<'g>(
     sin_target: Value<'g>,
     prefix_kv: &[(Value<'g>, Value<'g>)],
     cfg: &QwenImage2Config,
-    pdd_step: Option<usize>,
+    pdd_head: Option<(Value<'g>, Option<Value<'g>>)>,
     attention: &DenseAttention,
 ) -> AuthorResult<Value<'g>> {
     let embedded = forward_step_embed(ops, latents, t_sin, cfg)?;
@@ -474,7 +483,7 @@ pub fn forward_step<'g>(
         let kv = prefix_kv.get(idx).copied();
         h = forward_step_block(ops, idx, h, mods, cos_target, sin_target, kv, cfg, attention)?;
     }
-    forward_step_out(ops, h, embedded[2], cfg, pdd_step)
+    forward_step_out(ops, h, embedded[2], cfg, pdd_head)
 }
 
 #[cfg(test)]
@@ -895,5 +904,101 @@ mod tests {
             rel_err_split > 0.15,
             "expected >15% split BF16 cancellation on w=-0.99, got {rel_err_split:.3}"
         );
+    }
+
+    #[test]
+    fn forward_step_with_dynamic_pdd_head_binds_on_sm89_and_sm120() {
+        let mut cfg = QwenImage2Config::base_21();
+        cfg.num_layers = 2;
+        let (d, ff, out_c, t_c, heads, hd) = (
+            cfg.hidden_dim() as usize,
+            cfg.mlp_hidden_dim() as usize,
+            cfg.packed_out_channels() as usize,
+            cfg.timestep_embed_dim as usize,
+            cfg.num_attention_heads as usize,
+            cfg.attention_head_dim as usize,
+        );
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "img_in.weight", vec![d, out_c]).unwrap();
+        r.insert_bf16("model", "time_text_embed.timestep_embedder.linear_1.weight", vec![d, t_c]).unwrap();
+        r.insert_bf16("model", "time_text_embed.timestep_embedder.linear_2.weight", vec![d, d]).unwrap();
+        r.insert_bf16("model", "modulation.1.weight", vec![4 * d, d]).unwrap();
+        r.insert_bf16("model", "norm_out.linear.weight", vec![d, d]).unwrap();
+        for layer in 0..cfg.num_layers {
+            let p = format!("transformer_blocks.{layer}");
+            for leaf in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0"] {
+                r.insert_bf16("model", format!("{p}.{leaf}.weight"), vec![d, d]).unwrap();
+            }
+            r.insert_bf16("model", format!("{p}.attn.norm_q.weight"), vec![hd]).unwrap();
+            r.insert_bf16("model", format!("{p}.attn.norm_k.weight"), vec![hd]).unwrap();
+            r.insert_bf16("model", format!("{p}.img_mlp.gate_layer.weight"), vec![ff, d]).unwrap();
+            r.insert_bf16("model", format!("{p}.img_mlp.proj.weight"), vec![ff, d]).unwrap();
+            r.insert_bf16("model", format!("{p}.img_mlp.out.weight"), vec![d, ff]).unwrap();
+        }
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 16 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 4,
+            block_compute_ms_hint: 1.0,
+        };
+        for with_bias in [false, true] {
+            let mut owned_inputs = vec![
+                ("x".to_owned(), TensorDesc::contiguous(vec![1, 16, out_c], DType::F32)),
+                ("t".to_owned(), TensorDesc::contiguous(vec![1, t_c], DType::Bf16)),
+                ("ct".to_owned(), TensorDesc::contiguous(vec![16, hd / 2], DType::F32)),
+                ("st".to_owned(), TensorDesc::contiguous(vec![16, hd / 2], DType::F32)),
+                ("pdd_w".to_owned(), TensorDesc::contiguous(vec![1, out_c, d], DType::F32)),
+            ];
+            if with_bias {
+                owned_inputs.push(("pdd_b".to_owned(), TensorDesc::contiguous(vec![1, 1, out_c], DType::F32)));
+            }
+            let kv_start = owned_inputs.len();
+            let kv_desc = TensorDesc::contiguous(vec![1, 8, heads, hd], DType::Bf16);
+            for i in 0..2 * cfg.num_layers {
+                owned_inputs.push((format!("kv{i}"), kv_desc.clone()));
+            }
+            let descs: Vec<(&str, TensorDesc)> =
+                owned_inputs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+            let graph = Ops::record(&descs, &r, |ops, i| {
+                let pdd_b = with_bias.then(|| i[5]);
+                let kv: Vec<_> = i[kv_start..].as_chunks::<2>().0.iter().map(|&[k, v]| (k, v)).collect();
+                forward_step(
+                    ops,
+                    i[0],
+                    i[1],
+                    i[2],
+                    i[3],
+                    &kv,
+                    &cfg,
+                    Some((i[4], pdd_b)),
+                    &DenseAttention::default(),
+                )
+            })
+            .expect("record dynamic pdd_head forward_step");
+
+            assert!(
+                graph.nodes.iter().any(|n| matches!(n.op, OpKind::BmmNT)),
+                "dynamic pdd_head must lower through step-invariant BmmNT"
+            );
+            assert!(
+                !graph
+                    .nodes
+                    .iter()
+                    .any(|n| n.op.weight_refs().into_iter().any(|w| w.key.contains("pdd_head"))),
+                "step-invariant forward_step must not embed per-step pdd_head WeightRefs"
+            );
+            assert_eq!(graph.value_desc(graph.outputs[0]).unwrap().dtype, DType::Bf16);
+
+            for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
+                    .unwrap_or_else(|e| panic!("plan dynamic pdd_head (bias={with_bias}) on {target:?}: {e}"));
+                let plan = ladder.primary().expect("primary plan");
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| {
+                    panic!("bind_cuda_plan dynamic pdd_head (bias={with_bias}) on {target:?}: {e}")
+                });
+            }
+        }
     }
 }

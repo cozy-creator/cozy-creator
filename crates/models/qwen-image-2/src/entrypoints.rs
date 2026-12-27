@@ -565,6 +565,71 @@ async fn denoise<'r>(
     denoise_by_block(req, cfg, joint, prompt_embeds, refs, latent, sigmas, sampler, start_step, pdd_steps, policy).await
 }
 
+struct Qwen2PddHeadTables {
+    weights: Vec<HostTensor>,
+    biases: Option<Vec<HostTensor>>,
+}
+
+/// Load Fun-Acc per-step PDD output heads (`pdd:pdd_head.{0..n-1}.weight` and optional `.bias`)
+/// into F32 `HostTensor`s shaped `[1, out_c, D]` (and `[1, 1, out_c]`) indexed by step, so
+/// [`denoise_whole`] and [`denoise_by_block`] bind them as step-invariant graph inputs via
+/// [`Sampler::with_tensor_table`] without ever reading `st.index()` (`cr-730`).
+fn load_qwen2_pdd_head_tables(
+    req: &Request<'_>,
+    cfg: &QwenImage2Config,
+    sampler: &Sampler,
+    pdd_steps: usize,
+) -> Result<Qwen2PddHeadTables> {
+    let (out_c, d) = (cfg.packed_out_channels() as usize, cfg.hidden_dim() as usize);
+    let unique = pdd_steps.max(1);
+    let mut unique_ws = Vec::with_capacity(unique);
+    for idx in 0..unique {
+        let key = format!("pdd_head.{idx}.weight");
+        let ht = req.weight_host_tensor(Some(PDD_SLOT), &key)?;
+        if ht.shape() != [out_c, d] {
+            return Err(AuthorError::WeightShapeMismatch {
+                slot: PDD_SLOT.to_owned(),
+                key,
+                expected: vec![out_c, d],
+                actual: ht.shape().to_vec(),
+            });
+        }
+        unique_ws.push(HostTensor::from_f32(&ht.to_f32()?, [1, out_c, d])?);
+    }
+    let has_bias = (0..unique)
+        .any(|idx| req.weight_bytes(Some(PDD_SLOT), &format!("pdd_head.{idx}.bias")).is_some());
+    let unique_bs = if has_bias {
+        let mut bs = Vec::with_capacity(unique);
+        for idx in 0..unique {
+            let key = format!("pdd_head.{idx}.bias");
+            let ht = req.weight_host_tensor(Some(PDD_SLOT), &key)?;
+            if ht.shape() != [out_c] {
+                return Err(AuthorError::WeightShapeMismatch {
+                    slot: PDD_SLOT.to_owned(),
+                    key,
+                    expected: vec![out_c],
+                    actual: ht.shape().to_vec(),
+                });
+            }
+            bs.push(HostTensor::from_f32(&ht.to_f32()?, [1, 1, out_c])?);
+        }
+        Some(bs)
+    } else {
+        None
+    };
+
+    let mut weights = Vec::with_capacity(sampler.num_steps());
+    let mut biases = unique_bs.as_ref().map(|_| Vec::with_capacity(sampler.num_steps()));
+    for st in sampler.steps() {
+        let idx = st.index().min(pdd_steps.saturating_sub(1));
+        weights.push(unique_ws[idx].clone());
+        if let (Some(dst), Some(src)) = (biases.as_mut(), unique_bs.as_ref()) {
+            dst.push(src[idx].clone());
+        }
+    }
+    Ok(Qwen2PddHeadTables { weights, biases })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn denoise_whole<'r>(
     req: &mut Request<'r>,
@@ -584,7 +649,21 @@ async fn denoise_whole<'r>(
         HostTensor::from_raw(TensorDesc::contiguous(vec![1, t_dim], DType::Bf16), bytes)
     };
     let t_sins = sampler.steps().map(|st| t_sin(step_timestep(sigmas, &st))).collect::<Result<_>>()?;
-    let sampler = sampler.clone().with_tensor_table("t_sin", t_sins)?;
+    let mut sampler = sampler.clone().with_tensor_table("t_sin", t_sins)?;
+    let (has_pdd_head, has_pdd_bias) = match pdd_steps {
+        Some(n) => {
+            let heads = load_qwen2_pdd_head_tables(req, cfg, &sampler, n)?;
+            sampler = sampler.with_tensor_table("pdd_head_w", heads.weights)?;
+            let has_b = if let Some(bs) = heads.biases {
+                sampler = sampler.with_tensor_table("pdd_head_b", bs)?;
+                true
+            } else {
+                false
+            };
+            (true, has_b)
+        }
+        None => (false, false),
+    };
 
     let (prefix_len, target_len) = (joint.prefix_len, joint.target_len);
     let (cos_prefix, sin_prefix) = import_rope_pair(req, &joint.rope.slice_tokens(0, prefix_len)?, DType::F32).await?;
@@ -612,8 +691,14 @@ async fn denoise_whole<'r>(
     let cond = (&cos_target, &sin_target, &prefix_kv);
     let outcome = req
         .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
-            let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
-            forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_step, &attention)
+            let pdd_head = if has_pdd_head {
+                let w = st.tensor("pdd_head_w")?;
+                let b = has_pdd_bias.then(|| st.tensor("pdd_head_b")).transpose()?;
+                Some((w, b))
+            } else {
+                None
+            };
+            forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_head, &attention)
         })
         .await?;
     Ok(match outcome {
@@ -777,6 +862,9 @@ async fn denoise_by_block<'r>(
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
     let attention = resolve_qwen2_attention(req);
+    let pdd_tables = pdd_steps
+        .map(|n| load_qwen2_pdd_head_tables(req, cfg, sampler, n))
+        .transpose()?;
 
     for (s_idx, st) in sampler.steps().enumerate().skip(start_step) {
         req.check_cancelled()?;
@@ -842,16 +930,26 @@ async fn denoise_by_block<'r>(
             }
         }
 
-        let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
+        let pdd_head = match pdd_tables.as_ref() {
+            Some(tables) => {
+                let w = req.import(tables.weights[s_idx].clone()).await?;
+                let b = match tables.biases.as_ref() {
+                    Some(bs) => Some(req.import(bs[s_idx].clone()).await?),
+                    None => None,
+                };
+                Some((w, b))
+            }
+            None => None,
+        };
         let next_latent = req
             .compute(
-                &((&cur_latent, &h), (&norm_out_scale, &dt_dev)),
-                |ops, ((x, h_in), (nos, dt))| {
-                    forward_step_out_and_euler(ops, x, h_in, nos, dt, cfg, pdd_step)
+                &((&cur_latent, &h), (&norm_out_scale, &dt_dev), &pdd_head),
+                |ops, ((x, h_in), (nos, dt), pdd)| {
+                    forward_step_out_and_euler(ops, x, h_in, nos, dt, cfg, pdd)
                 },
             )
             .await?;
-        drop((h, step_mods, norm_out_scale, dt_dev));
+        drop((h, step_mods, norm_out_scale, dt_dev, pdd_head));
         cur_latent = next_latent;
         req.sync_compute()?;
 
@@ -4243,5 +4341,281 @@ mod tests {
         assert_eq!(joint.reference_tokens, 24 + 8 + 16 + 8 + 16);
         assert_eq!(joint.target_len, 60);
         assert_eq!(joint.prefix_len + joint.target_len, joint.total_len);
+    }
+
+    #[test]
+    fn turbo_denoise_whole_reuses_single_step_invariant_graph_and_matches_explicit_per_step_pdd_heads() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Wake, Waker};
+        use strassen::HardwareBudget;
+        use strassen::author::facade::{SessionRequestHost, with_request};
+        use strassen::author::{AuthorSession, OperationId, RequestSpec};
+
+        struct ThreadWake(std::thread::Thread);
+        impl Wake for ThreadWake {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+            let mut cx = Context::from_waker(&waker);
+            let mut fut = pin!(fut);
+            loop {
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(v) => return v,
+                    Poll::Pending => std::thread::park(),
+                }
+            }
+        }
+
+        let make_session = |store: Arc<CheckpointWeightStore>| {
+            let mut session = AuthorSession::new(
+                Engine::cpu(SmArch::Sm89),
+                RequestSpec::new(
+                    1,
+                    OperationId::new("_/qwen-image-2", "generate_turbo"),
+                    HardwareBudget {
+                        usable_vram_bytes: 8 << 30,
+                        vram_cap_bytes: None,
+                        pcie_h2d_gbps: 25.0,
+                        steps: 4,
+                        block_compute_ms_hint: 1.0,
+                    },
+                ),
+            );
+            session.rebind_weights(store);
+            session
+        };
+
+        let (in_c, ctx_c) = (4usize, 4usize);
+        let prompt_a = HostTensor::from_f32_as(
+            &[0.5, -0.25, 0.75, 0.1, -0.3, 0.4, 0.2, -0.6, 0.15, -0.45, 0.35, 0.25],
+            [1, 3, ctx_c],
+            DType::Bf16,
+        )
+        .unwrap();
+        let prompt_b = HostTensor::from_f32_as(
+            &[-0.4, 0.6, -0.1, 0.3, 0.5, -0.2, 0.4, 0.1, -0.3, 0.2, -0.5, 0.45],
+            [1, 3, ctx_c],
+            DType::Bf16,
+        )
+        .unwrap();
+        let ref_ht = HostTensor::from_f32_as(
+            &[0.2, 0.4, -0.1, 0.3, -0.2, 0.1, 0.5, -0.4, 0.3, -0.1, 0.2, 0.6, 0.1, 0.2, -0.3, 0.4],
+            [1, 4, in_c],
+            DType::Bf16,
+        )
+        .unwrap();
+        let init_ht = HostTensor::from_f32(
+            &[0.8, -0.4, 0.2, 1.1, -0.7, 0.3, -0.9, 0.5, 0.1, 0.6, -0.2, 0.4, -0.5, 0.9, 0.3, -0.8],
+            [1, 4, in_c],
+        )
+        .unwrap();
+        let sigmas = [1.0_f64, 0.9169867, 0.7861579, 0.5494910, 0.0];
+
+        for with_bias in [false, true] {
+            let (cfg, store) = make_tiny_qwen2_2layer_fixture();
+            if with_bias {
+                for step in 0..4 {
+                    let bias: Vec<f32> = (0..in_c)
+                        .map(|c| 0.05 * (step as f32 + 1.0) * (c as f32 - 1.5))
+                        .collect();
+                    store
+                        .insert_bf16(PDD_SLOT, format!("pdd_head.{step}.bias"), [in_c], &bias)
+                        .unwrap();
+                }
+            }
+            let joint = build_joint_layout_with_compressed_refs(
+                3,
+                (2, 2),
+                &[(2, 2)],
+                &[],
+                None,
+                Some(&[false, true, false]),
+                false,
+                cfg.axes_dims_rope,
+            )
+            .unwrap();
+            let sampler = Sampler::new(
+                SamplerKind::Euler,
+                Grid::sigmas(sigmas.iter().map(|&s| s as f32).collect(), SigmaSpace::Flow).unwrap(),
+                PredictionKind::Velocity,
+            )
+            .unwrap();
+
+            // 1. Run 4-step Turbo `denoise_whole` on a fresh session and assert ONLY 2 compiled
+            //    graphs (1 prefix + 1 shared step graph across all 4 steps, 3 plan cache hits!).
+            let mut session = make_session(Arc::clone(&store));
+            let run_whole = |session: &mut AuthorSession, prompt: &HostTensor| -> Vec<f32> {
+                let mut req_host = SessionRequestHost::new(session).with_default_slot(DIT_SLOT);
+                with_request(&mut req_host, |req| {
+                    block_on(async {
+                        let pe = req.import(prompt.clone()).await?;
+                        let rl = req.import(ref_ht.clone()).await?;
+                        let lat = req.import(init_ht.clone()).await?;
+                        match denoise_whole(
+                            req, &cfg, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, Some(4),
+                        )
+                        .await?
+                        {
+                            Qwen2DenoiseOutcome::Completed { latent, whole, .. } => {
+                                assert!(whole);
+                                req.readback(&latent).await?.to_f32()
+                            }
+                            Qwen2DenoiseOutcome::Paused { .. } => unreachable!(),
+                        }
+                    })
+                })
+                .unwrap()
+            };
+
+            let whole_out = run_whole(&mut session, &prompt_a);
+            assert_eq!(
+                session.cached_plan_count(),
+                2,
+                "4-step Turbo denoise_whole (bias={with_bias}) must compile 1 prefix + 1 step-invariant DiT graph (not 1 + 4)"
+            );
+            assert_eq!(session.plan_cache_misses(), 2);
+            assert_eq!(
+                session.plan_cache_hits(),
+                3,
+                "steps 1..3 must hit the single step-0 compiled graph (matched_index == None)"
+            );
+
+            // Second warm call with different prompt values of the same shape incurs 0 new compiles!
+            let _warm_out = run_whole(&mut session, &prompt_b);
+            assert_eq!(session.cached_plan_count(), 2);
+            assert_eq!(session.plan_cache_misses(), 2);
+            assert_eq!(session.plan_cache_hits(), 8);
+
+            // 2. Compare bit-for-bit against explicit per-step `pdd:pdd_head.{step}` forward
+            //    (`Modulate` + `Linear("pdd_head.{step}")`, exact CUDA `ModulateLinear` semantics).
+            let mut ref_session = make_session(Arc::clone(&store));
+            let explicit_out = {
+                let mut req_host = SessionRequestHost::new(&mut ref_session).with_default_slot(DIT_SLOT);
+                with_request(&mut req_host, |req| {
+                    block_on(async {
+                        let pe = req.import(prompt_a.clone()).await?;
+                        let rl = req.import(ref_ht.clone()).await?;
+                        let mut cur = req.import(init_ht.clone()).await?;
+                        let t_dim = cfg.timestep_embed_dim as usize;
+                        let mk_t_sin = |ts: f32| {
+                            HostTensor::from_raw(
+                                TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+                                timestep_sinusoidal_bf16(&[ts], t_dim),
+                            )
+                        };
+                        let (cp, sp) = import_rope_pair(req, &joint.rope.slice_tokens(0, joint.prefix_len)?, DType::F32).await?;
+                        let (ct, st_r) = import_rope_pair(req, &joint.rope.slice_tokens(joint.prefix_len, joint.target_len)?, DType::F32).await?;
+                        let t0 = req.import(mk_t_sin(0.0)?).await?;
+                        let made = req
+                            .compute_many(&((&pe, Some(&rl)), (&t0, &cp, &sp)), |ops, ((p, refs), (t0, cp, sp))| {
+                                forward_prefix(ops, p, refs, t0, cp, sp, &joint.prefix_runs, &joint.token_metadata.prefix_segments, &cfg)
+                            })
+                            .await?;
+                        let prefix_kv: Vec<_> = made.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+                        let attention = resolve_qwen2_attention(req);
+                        let out_c = cfg.packed_out_channels() as usize;
+                        for st in sampler.steps() {
+                            let step_idx = st.index();
+                            let ts_dev = req.import(mk_t_sin(step_timestep(&sigmas, &st))?).await?;
+                            let dt_dev = req.import(HostTensor::from_f32(&[st.dt()], [1])?).await?;
+                            cur = req
+                                .compute(&((&cur, &ts_dev, &dt_dev), (&ct, &st_r, &prefix_kv)), |ops, ((x, t_sin, dt), (ct, st_r, kv))| {
+                                    let embedded = forward_step_embed(ops, x, t_sin, &cfg)?;
+                                    let (mut h, mods) = (embedded[0], slice_block_mods(ops, embedded[1], &cfg)?);
+                                    for idx in 0..cfg.num_layers {
+                                        h = forward_step_block(ops, idx, h, mods, ct, st_r, kv.get(idx).copied(), &cfg, &attention)?;
+                                    }
+                                    let out_mod = Mod { shift: None, scale: embedded[2], rows: Rows::PerBatch };
+                                    let mod_h = ops.modulate(h, &out_mod, Norm::LAYER, cfg.eps)?;
+                                    let pdd = ops.slot(PDD_SLOT)?;
+                                    let head_name = format!("pdd_head.{step_idx}");
+                                    let v_pred = if with_bias {
+                                        pdd.linear_bias(&head_name, mod_h, out_c)?
+                                    } else {
+                                        pdd.linear(&head_name, mod_h, out_c)?
+                                    };
+                                    let v_f32 = ops.cast(v_pred, DType::F32)?;
+                                    ops.add(x, ops.scale_by(v_f32, dt)?)
+                                })
+                                .await?;
+                        }
+                        req.readback(&cur).await?.to_f32()
+                    })
+                })
+                .unwrap()
+            };
+            let max_abs = whole_out
+                .iter()
+                .zip(explicit_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert_eq!(
+                max_abs, 0.0,
+                "step-invariant Turbo denoise_whole (bias={with_bias}) must match explicit per-step pdd_head.{{0..3}} bit-for-bit (max_abs={max_abs})"
+            );
+            assert_eq!(
+                whole_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                explicit_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+
+            // 3. Compare bit-for-bit against `denoise_by_block` (Exact BF16 KvCache).
+            let mut blk_session = make_session(Arc::clone(&store));
+            let by_block_out = {
+                let mut req_host = SessionRequestHost::new(&mut blk_session).with_default_slot(DIT_SLOT);
+                let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact);
+                with_request(&mut req_host, |req| {
+                    block_on(async {
+                        let pe = req.import(prompt_a.clone()).await?;
+                        let rl = req.import(ref_ht.clone()).await?;
+                        let lat = req.import(init_ht.clone()).await?;
+                        match denoise_by_block(
+                            req, &cfg, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, Some(4), &policy,
+                        )
+                        .await?
+                        {
+                            Qwen2DenoiseOutcome::Completed { latent, whole, .. } => {
+                                assert!(!whole);
+                                req.readback(&latent).await?.to_f32()
+                            }
+                            Qwen2DenoiseOutcome::Paused { .. } => unreachable!(),
+                        }
+                    })
+                })
+                .unwrap()
+            };
+            assert_eq!(
+                whole_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                by_block_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Turbo denoise_whole and denoise_by_block (bias={with_bias}) must be bit-identical"
+            );
+
+            // 4. Prove EVERY step (0, 1, 2, 3) actually applies its own `pdd_head.{step}` weight!
+            if !with_bias {
+                for perturbed_step in 0..4 {
+                    let (_, store_p) = make_tiny_qwen2_2layer_fixture();
+                    let d = cfg.hidden_dim() as usize;
+                    let mut w = vec![0.0_f32; in_c * d];
+                    for i in 0..in_c.min(d) {
+                        w[i * d + i] = 1.75;
+                    }
+                    store_p
+                        .insert_bf16(PDD_SLOT, format!("pdd_head.{perturbed_step}.weight"), [in_c, d], &w)
+                        .unwrap();
+                    let mut sess_p = make_session(store_p);
+                    let out_p = run_whole(&mut sess_p, &prompt_a);
+                    assert_ne!(
+                        out_p, whole_out,
+                        "perturbing pdd_head.{perturbed_step}.weight must change final output"
+                    );
+                }
+            }
+        }
     }
 }

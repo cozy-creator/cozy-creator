@@ -395,6 +395,15 @@ impl<'r> Request<'r> {
             .map(|meta| meta.encoding)
     }
 
+    /// Read a dense float weight tensor (`F32` / `BF16` / `FP16`) from `slot` (or the request's
+    /// default weight slot when `slot` is `None`) into host memory (`HostTensor`).
+    pub fn weight_host_tensor(&self, slot: Option<&str>, key: &str) -> AuthorResult<HostTensor> {
+        self.check_cancelled()?;
+        let h = self.host.borrow();
+        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
+        h.read_weight_host_tensor(resolved_slot, key)
+    }
+
     /// Query the total encoded device byte footprint of all weights mounted in `slot`
     /// (deduplicating aliased logical keys that share the same physical tensor).
     pub fn slot_weight_bytes(&self, slot: &str) -> AuthorResult<u64> {
