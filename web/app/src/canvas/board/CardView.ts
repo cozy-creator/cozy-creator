@@ -354,14 +354,17 @@ export class CardView {
     }
     const progress = show.progress
     if (!progress || progress.phase === "local") return
-    const time = progress.time
+    const cancel = progress.cancel ? 70 : 0
+    // A size that leaves its words too little room goes to the end of the line above, where no time stands: the words name what is waited for.
+    const fits = !progress.count || width(progress.state, BODY, false, true) + 6 + width(progress.count, BODY, false, true) <= w - cancel - 8
+    const above = !fits && Boolean(progress.leads) && !progress.time
+    const time = above ? progress.count : progress.time
     const timeWidth = time ? width(time, SMALL) : 0
     label("machine", ellipsis(progress.machine, w - timeWidth - 8, SMALL), 0, y, w - timeWidth - 8, { size: SMALL, color: colors.mute })
     if (time) label("time", time, w - timeWidth, y, timeWidth, { size: SMALL, color: colors.mute })
     y += UNDER.machine
-    const cancel = progress.cancel ? 70 : 0
-    const count = progress.count ? width(progress.count, BODY, false, true) : 0
-    const words = ellipsis(progress.state, Math.max(0, w - cancel - count - (count ? 6 : 0) - 8), BODY, false, true, true)
+    const count = progress.count && !above ? width(progress.count, BODY, false, true) : 0
+    const words = ellipsis(above ? progress.state.replace(/,$/, "") : progress.state, Math.max(0, w - cancel - count - (count ? 6 : 0) - 8), BODY, false, true, true)
     // Waiting on a download or an install, its words lead to it on its machine (cl-1205, cl-1218).
     const color = progress.phase === "failed" ? colors.failed : progress.leads ? colors.ember2 : colors.ink
     label("progress", words, 0, y + 4, w - cancel - count, { size: BODY, color, bold: true })
