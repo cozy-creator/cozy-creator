@@ -513,41 +513,71 @@ pub(crate) mod tests {
         }
         assert!(tried >= 4, "{tried}");
     }
-    /// On a card: with results over their operands the same bits, which tries each kernel that writes so, and in parts as close
-    /// as cuDNN's convolutions come for fewer rows. A norm and the SiLU behind it are one launch where their places allow it, which
-    /// rounds once instead of twice. So the bits are compared with each step launched alone.
+    /// On a card: with results over their operands each step makes the same bits, which tries each kernel that writes so, and in
+    /// parts the network's result is as close as cuDNN's convolutions come for fewer rows.
     #[cfg(feature = "cuda")]
     #[test]
     fn parts_of_the_rows_make_what_the_whole_makes_on_a_card() {
         use crate::author::pipeline::compile_plan_for_with_policy;
         use crate::engine::Engine;
         use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend, WeightByteSource};
+        use crate::exec::executor::ExecBackend;
         use crate::exec::schedule_opt::ScheduleOptPlan;
         use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
         let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] parts_of_the_rows_make_what_the_whole_makes_on_a_card: no CUDA GPU");
             return;
         };
+        let mut wrong = Vec::new();
         for size in [Size { channels: 64, frames: 9, rows: 40, wide: 24 }, Size { channels: 512, frames: 37, rows: 48, wide: 84 }] {
             let (graph, store) = graph(DType::Bf16, size);
-            let run = |graph: &OpGraph, over_operands: bool, alone: bool| -> Vec<f64> {
+            let inputs: BTreeMap<_, Vec<u8>> = graph.inputs.iter().map(|&input| {
+                let count = graph.value_desc(input).unwrap().numel().unwrap();
+                (input, numbers(count, input.0).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect())
+            }).collect();
+            let planned = |graph: &OpGraph, over_operands: bool| {
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() });
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
                 let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { over_operands, ..PlanSearchPolicy::default() }).unwrap();
-                let mut plan = ladder.primary().unwrap().clone();
-                if alone {
+                let plan = ladder.primary().unwrap().clone();
+                let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();
+                eprintln!("{} channels: {} nodes, {over} over an operand, {} KiB, {:?}", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 10, plan.residency_mode);
+                (backend, plan)
+            };
+            // What each step makes, read back before the next is launched.
+            let steps = |over_operands: bool| -> Vec<(String, u64)> {
+                let (mut backend, plan) = planned(&graph, over_operands);
+                backend.prepare(&graph, &plan).unwrap();
+                inputs.iter().for_each(|(input, bytes)| backend.write_input(&plan.arena.value_slices[input], bytes).unwrap());
+                let mut made = Vec::new();
+                for op in &plan.schedule {
+                    let ScheduleOp::ComputeNode { node_id, kernel_id, input_slices, output_slices, workspace_slice, weight_slot, .. } = op else { continue };
+                    let node = graph.node(*node_id).unwrap();
+                    let descs = |values: &[ValId]| values.iter().map(|&value| graph.value_desc(value).unwrap()).collect::<Vec<_>>();
+                    backend.execute_node(node, kernel_id, &descs(&node.inputs), input_slices, &descs(&node.outputs), output_slices, workspace_slice.as_ref(), *weight_slot).unwrap();
+                    for (_, slice) in output_slices {
+                        let sum = |sum: u64, eight: &[u8; 8]| (sum ^ u64::from_le_bytes(*eight)).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+                        made.push((format!("{} ({kernel_id})", node.name), backend.read_output(slice).unwrap().as_chunks::<8>().0.iter().fold(0, sum)));
+                    }
+                }
+                made
+            };
+            let apart = steps(false);
+            for (what, others) in [("the same plan once more", steps(false)), ("results over their operands", steps(true))] {
+                let differ: Vec<_> = apart.iter().zip(&others).filter(|(a, b)| a != b).map(|((name, _), _)| name.as_str()).collect();
+                eprintln!("{what}, step by step: {} of {} differ, the first {:?}", differ.len(), apart.len(), differ.iter().take(3).collect::<Vec<_>>());
+                if !differ.is_empty() || apart.len() != others.len() {
+                    wrong.push(format!("{} channels, {what}: {}", size.channels, differ.first().unwrap_or(&"another count")));
+                }
+            }
+            // As a run launches them, with what `schedule_opt` merges or without.
+            let run = |graph: &OpGraph, over_operands: bool, merged: bool| -> Vec<f64> {
+                let (mut backend, mut plan) = planned(graph, over_operands);
+                if !merged {
                     plan.segment_opts.iter_mut().for_each(|segment| segment.plan = ScheduleOptPlan::default());
                 }
-                let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();
-                let merged = plan.segment_opts.iter().map(|segment| segment.plan.fused_gn_silu.len()).sum::<usize>();
-                let inputs: BTreeMap<_, Vec<u8>> = graph.inputs.iter().map(|&input| {
-                    let count = graph.value_desc(input).unwrap().numel().unwrap();
-                    (input, numbers(count, input.0).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect())
-                }).collect();
-                let begun = std::time::Instant::now();
                 let made = backend.execute_plan_with_graph_capture(graph, &plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
-                eprintln!("{} channels: {} nodes, {over} over an operand, {merged} norms with their SiLU, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
                 made.as_chunks::<2>().0.iter().map(|two| f64::from(bf16_bits_to_f32(u16::from_le_bytes(*two)))).collect()
             };
             // How many numbers differ, and how far off the worst row is, in dB. A fault where two parts meet would sit in a few rows.
@@ -564,17 +594,22 @@ pub(crate) mod tests {
                 eprintln!("{what}: {others} of {} numbers differ, {:.1} dB, in row {worst}, the worst, {of_worst:.1}", made.len(), db(by_row.iter().sum()));
                 (others, of_worst)
             };
-            let alone = run(&graph, false, true);
-            assert_eq!(compare("once more", &run(&graph, false, true), &alone).0, 0);
-            assert_eq!(compare("results over their operands", &run(&graph, true, true), &alone).0, 0);
             let whole = run(&graph, false, false);
-            compare("norms with their SiLU", &whole, &alone);
+            compare("once more", &run(&graph, false, false), &whole);
+            compare("results over their operands", &run(&graph, true, false), &whole);
+            let merged = run(&graph, false, true);
+            compare("merged", &merged, &whole);
+            compare("merged, once more", &run(&graph, false, true), &merged);
+            compare("merged, results over their operands", &run(&graph, true, true), &merged);
             for parts in [2, 4, 8, 16] {
-                let made = run(&in_parts(&graph, parts).unwrap(), true, false);
-                compare(&format!("{parts} parts, each step alone in the whole"), &made, &alone);
+                let made = run(&in_parts(&graph, parts).unwrap(), true, true);
+                compare(&format!("{parts} parts, against the whole merged"), &made, &merged);
                 let (others, of_worst) = compare(&format!("{parts} parts"), &made, &whole);
-                assert!(others == 0 || of_worst > 40.0, "{parts} parts: {of_worst:.1} dB in the worst row");
+                if others > 0 && of_worst < 40.0 {
+                    wrong.push(format!("{} channels, {parts} parts: {of_worst:.1} dB in the worst row", size.channels));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }
