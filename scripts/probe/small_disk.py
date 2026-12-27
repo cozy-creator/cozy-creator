@@ -20,10 +20,11 @@ for side in os.environ.get("SIDES", "rc mine").split():
             q, s, r = go("x" * 930); say(f"{tag}: {r.get('status')} after {s:.1f} s", f"{vol.free() * 1000:.0f} MB free", r.get("waiting") or ""); check(f"{tag}: the run is completed", r.get("status") == "completed", (r.get("status"), r.get("waiting"))) if side == "mine" else None
             if q.poll() is None: q.kill(); p.cozy("run", "cancel", r.get("number") or 1)
             if side == "mine" or mb == 900:
-                keep = max(mb / 50 / 1000 / 2, .001); vol.leave(keep); q, s, r = go(big, 12); say(f"{tag}, {vol.free() * 1000:.1f} MB free: {r.get('status')}, it says:", r.get("waiting") or r.get("reason")); held = r.get("status") not in ("completed", "failed")
+                vol.leave(mb / 50 / 1000 / 3); q, s, r = go("y" * 930, 20); say(f"{tag}, {vol.free() * 1000:.1f} MB free: {r.get('status')}", r.get("waiting") or r.get("reason") or ""); check(f"{tag}: nearly full a small run still goes", r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
+                vol.leave(0); q, s, r = go("z" * 930, 14); says = r.get("waiting") or r.get("reason"); say(f"{tag}, {vol.free() * 1000:.2f} MB free: {r.get('status')}, it says:", says); held = r.get("status") not in ("completed", "failed") and "disk space" in str(says)
                 [f.unlink() for f in vol.at.glob("filler*")]; t = time.time()
                 while q.poll() is None and time.time() - t < 60: time.sleep(.3)
-                r = (p.runs() or [{}])[0]; say(f"{tag}: with room again: {r.get('status')} after {time.time() - t:.1f} s"); check(f"{tag}: nearly full it waits and says why, and goes on by itself", held and r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
+                r = (p.runs() or [{}])[0]; say(f"{tag}: with room again: {r.get('status')} after {time.time() - t:.1f} s"); check(f"{tag}: full it waits and says why, and goes on by itself", held and r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
             p.lock() if kind == "encrypted" else None; vol.end(); time.sleep(.5)
     h.kill()
 finish()
