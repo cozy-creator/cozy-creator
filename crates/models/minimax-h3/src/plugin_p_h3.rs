@@ -773,6 +773,7 @@ async fn run_ph3_entrypoint<'r>(
             decode_op_name: "ph3_vae_decode",
             output_tap_name: TAP_PH3_OUTPUT,
             output_format: norm.output_format,
+            outpaint_paste: true,
             in_place_snapback,
         },
     )

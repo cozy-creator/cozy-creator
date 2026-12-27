@@ -24,9 +24,9 @@ use strassen_components::vae::{
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
-    settle_pure_outpaint,
+    outpaint_paste_allowed, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -45,7 +45,7 @@ use strassen_model::{
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
     TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
     apply_in_place_edit_snapback_rgba8, image_dit_package, load_full_res_edit_snapback_source,
-    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
+    plan_image_dit_geometry, resolve_prepared_or,
     should_apply_in_place_edit_snapback, vae_slot_mount, validate_ref_grids_tokens,
 };
 
@@ -1337,9 +1337,31 @@ async fn run_qwen2_entrypoint<'r>(
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
     } else if interior_preserve_post {
-        rgba = preserve_outpaint_rgba8(
-            rgba, out_w, out_h, outpaint_mask.as_deref(), edit_source.as_ref(), "qwen_image_2::edit_preserve",
-        )?;
+        if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
+            outpaint_mask.as_deref(),
+            edit_source.as_ref(),
+            layout.edit_frame.as_ref(),
+            layout.references.first(),
+        ) {
+            let paste = if source.src_width > 0 && source.src_height > 0 {
+                outpaint_paste_allowed(
+                    Some(mask),
+                    frame,
+                    source.src_width,
+                    source.src_height,
+                    out_w,
+                    out_h,
+                )
+            } else {
+                true
+            };
+            paste_original_rgba8(&mut rgba, canvas, mask, paste).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "qwen_image_2::paste_original".into(),
+                    detail: e.to_string(),
+                }
+            })?;
+        }
     } else if should_apply_in_place_edit_snapback(
         layout.has_edit_target,
         layout.upscale,

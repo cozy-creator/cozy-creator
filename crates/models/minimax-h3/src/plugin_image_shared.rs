@@ -19,9 +19,7 @@ use strassen_media::edit_frame::{
     aspect_ratio_mismatches, crop_unpadded_overlap_rgb8, overlap_patches,
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
-use strassen_media::edit_preserve::{
-    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-};
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, encode_image_dit_prompt, outpaint_early_clamp_steps,
@@ -1784,6 +1782,9 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     pub(crate) decode_op_name: &'a str,
     pub(crate) output_tap_name: &'a str,
     pub(crate) output_format: ImageFormat,
+    /// Whether Workflow (1) pure outpaint pastes original interior pixels (`true`) or performs
+    /// colour-only matching (`false`, when source was upscaled `> 1.25x`).
+    pub(crate) outpaint_paste: bool,
     /// Optional `(primary_ref_artifact_id, edit_frame, model_label)` for automatic drift-less
     /// localized edit snapback (`cr-667`) on in-place `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) in_place_snapback: Option<(&'a str, Option<EditFrame>, &'a str)>,
@@ -1822,11 +1823,10 @@ pub(crate) async fn decode_and_finish_h3_image(
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
     let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        preserve_unchanged_rgb8_masked(
-            src, Some(mask), &chunk.data, out_w as usize, out_h as usize, &KeepUnchangedConfig::default(),
-        )
-        .map_err(|e| invalid_op("preserve_unchanged_rgb8_masked", e))?
-        .0
+        let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
+        paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
+            .map_err(|e| invalid_op("paste_original_rgba8", e))?;
+        strassen_media::image::rgba8_to_rgb8(&rgba)
     } else if let Some((ref_artifact_id, edit_frame, model_label)) = spec.in_place_snapback {
         let src = load_full_res_edit_snapback_source(
             req,

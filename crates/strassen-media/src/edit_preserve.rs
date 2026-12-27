@@ -276,21 +276,54 @@ fn compute_keep_plan(
     output: &[f32],
     height: usize,
     width: usize,
+    outpaint_mask: Option<&[u8]>,
     cfg: &KeepUnchangedConfig,
 ) -> Result<KeepPlan> {
     let hw = height * width;
+    let valid_full_count = if let Some(mask) = outpaint_mask {
+        if mask.len() != hw {
+            return Err(MediaError::Geometry(format!(
+                "keep_unchanged outpaint_mask len {} != {width}x{height} ({hw})",
+                mask.len()
+            )));
+        }
+        let cnt = mask.iter().filter(|&&m| m == 0).count();
+        if cnt == 0 {
+            return Ok(KeepPlan::Bypass {
+                reason: "the outpaint mask has no valid interior overlap".into(),
+                scale: 1.0,
+                shift: (0.0, 0.0),
+            });
+        }
+        cnt
+    } else {
+        hw
+    };
+
     // 1. Opaque-only source guard.
     if picture.channels == 4 {
-        let alpha_under = picture
-            .pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| (f32::from(px[3]) / 255.0) < 0.5)
-            .count();
-        if (alpha_under as f64 / (picture.width * picture.height) as f64)
-            > cfg.transparent_threshold
-        {
+        let (alpha_under, denom) =
+            if let Some(mask) = outpaint_mask && picture.width == width && picture.height == height {
+                let under = picture
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(mask.iter())
+                    .filter(|&(px, &m)| m == 0 && (f32::from(px[3]) / 255.0) < 0.5)
+                    .count();
+                (under, valid_full_count)
+            } else {
+                let under = picture
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|px| (f32::from(px[3]) / 255.0) < 0.5)
+                    .count();
+                (under, picture.width * picture.height)
+            };
+        if (alpha_under as f64 / denom as f64) > cfg.transparent_threshold {
             return Ok(KeepPlan::Bypass {
                 reason: "the picture has transparency".into(),
                 scale: 1.0,
@@ -338,9 +371,29 @@ fn compute_keep_plan(
     let (sh, sw) = measurement_dims(height, width, cfg.measure_side);
     let small_source = crate::resize::resize_area_chw_f32(&source, 3, height, width, sh, sw)?;
     let small_output = crate::resize::resize_area_chw_f32(output, 3, height, width, sh, sw)?;
+    let shw = sh * sw;
+    let valid_small =
+        outpaint_mask.map(|mask| downsample_valid_interior_mask(mask, height, width, sh, sw));
+    let valid_count = match valid_small.as_deref() {
+        Some(valid) => {
+            let cnt = valid.iter().filter(|&&v| v).count();
+            if cnt == 0 {
+                return Ok(KeepPlan::Bypass {
+                    reason: "the outpaint mask has no valid interior overlap".into(),
+                    scale: 1.0,
+                    shift: (0.0, 0.0),
+                });
+            }
+            cnt
+        }
+        None => shw,
+    };
+    let is_valid = |i: usize| -> bool { valid_small.as_deref().is_none_or(|v| v[i]) };
 
-    // 5. Phase-correlation alignment over isotropic & per-axis scale candidates.
-    let (mut sx, mut sy, mut tx, mut ty, closer) = align_edges(&small_source, &small_output, sh, sw);
+    // 5. Phase-correlation alignment over isotropic & per-axis scale candidates (excluding
+    //    synthetic outpaint margins when `outpaint_mask` is present).
+    let (mut sx, mut sy, mut tx, mut ty, closer) =
+        align_edges_masked(&small_source, &small_output, sh, sw, valid_small.as_deref());
     if closer < cfg.aligned_gain {
         sx = 1.0;
         sy = 1.0;
@@ -351,9 +404,17 @@ fn compute_keep_plan(
     let scale = (sx * sy).sqrt();
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
 
-    // 6. CIE76 Lab ΔE on Gaussian-blurred measurement images + channel gain/offset fit.
+    // 6. CIE76 Lab ΔE on normalized-masked Gaussian-blurred measurement images + channel
+    //    gain/offset fit strictly over valid interior pixels (`mask == 0`).
     let lab_source = rgb_to_lab_chw(
-        &gaussian_blur_chw(&small_source, 3, sh, sw, cfg.blur_sigma)?,
+        &gaussian_blur_chw_masked(
+            &small_source,
+            3,
+            sh,
+            sw,
+            cfg.blur_sigma,
+            valid_small.as_deref(),
+        )?,
         sh,
         sw,
     );
@@ -369,14 +430,16 @@ fn compute_keep_plan(
         WarpMode::Bilinear,
     );
     let lab_moved = rgb_to_lab_chw(
-        &gaussian_blur_chw(&moved, 3, sh, sw, cfg.blur_sigma)?,
+        &gaussian_blur_chw_masked(&moved, 3, sh, sw, cfg.blur_sigma, valid_small.as_deref())?,
         sh,
         sw,
     );
-    let shw = sh * sw;
 
-    let mut still_indices = Vec::with_capacity(shw);
+    let mut still_indices = Vec::with_capacity(valid_count);
     for i in 0..shw {
+        if !is_valid(i) {
+            continue;
+        }
         let dl = lab_moved[i] - lab_source[i];
         let da = lab_moved[shw + i] - lab_source[shw + i];
         let db = lab_moved[2 * shw + i] - lab_source[2 * shw + i];
@@ -385,7 +448,7 @@ fn compute_keep_plan(
             still_indices.push(i);
         }
     }
-    if (still_indices.len() as f64 / shw as f64) < cfg.min_still {
+    if (still_indices.len() as f64 / valid_count as f64) < cfg.min_still {
         return Ok(KeepPlan::Bypass {
             reason: "the edit changed most of the picture".into(),
             scale,
@@ -432,11 +495,13 @@ fn compute_keep_plan(
             let mv = moved[base + i];
             let cv = (mv * g + off).clamp(0.0, 1.0);
             corrected[base + i] = cv;
-            mean_moved[c] += f64::from(mv);
-            mean_corr[c] += f64::from(cv);
+            if is_valid(i) {
+                mean_moved[c] += f64::from(mv);
+                mean_corr[c] += f64::from(cv);
+            }
         }
-        mean_moved[c] /= shw as f64;
-        mean_corr[c] /= shw as f64;
+        mean_moved[c] /= valid_count as f64;
+        mean_corr[c] /= valid_count as f64;
     }
 
     let lab_mean_corr = rgb_pixel_to_lab([
@@ -464,21 +529,31 @@ fn compute_keep_plan(
     }
 
     let lab_corr = rgb_to_lab_chw(
-        &gaussian_blur_chw(&corrected, 3, sh, sw, cfg.blur_sigma)?,
+        &gaussian_blur_chw_masked(
+            &corrected,
+            3,
+            sh,
+            sw,
+            cfg.blur_sigma,
+            valid_small.as_deref(),
+        )?,
         sh,
         sw,
     );
     // Also guard against zero-mean contrast/relight boosts (where mean RGB didn't move, e.g.
     // opposite pink/cyan rim light or heavy S-curve contrast relight, yet per-pixel corrected
-    // Lab shifted significantly across the frame).
+    // Lab shifted significantly across the valid interior).
     let mut sum_corr_shift = 0.0_f64;
     for i in 0..shw {
+        if !is_valid(i) {
+            continue;
+        }
         let dl = f64::from(lab_corr[i] - lab_moved[i]);
         let da = f64::from(lab_corr[shw + i] - lab_moved[shw + i]);
         let db = f64::from(lab_corr[2 * shw + i] - lab_moved[2 * shw + i]);
         sum_corr_shift += (dl * dl + da * da + db * db).sqrt();
     }
-    let pixel_drift = sum_corr_shift / shw as f64;
+    let pixel_drift = sum_corr_shift / valid_count as f64;
     let effective_drift = drift.max(pixel_drift);
     if effective_drift > cfg.global_shift {
         return Ok(KeepPlan::Bypass {
@@ -492,6 +567,9 @@ fn compute_keep_plan(
     let mut de_corr = vec![0.0_f32; shw];
     let mut changed_count = 0usize;
     for i in 0..shw {
+        if !is_valid(i) {
+            continue;
+        }
         let dl = lab_corr[i] - lab_source[i];
         let da = lab_corr[shw + i] - lab_source[shw + i];
         let db = lab_corr[2 * shw + i] - lab_source[2 * shw + i];
@@ -502,7 +580,7 @@ fn compute_keep_plan(
             changed_count += 1;
         }
     }
-    if (changed_count as f64 / shw as f64) > cfg.global_fraction {
+    if (changed_count as f64 / valid_count as f64) > cfg.global_fraction {
         return Ok(KeepPlan::Bypass {
             reason: "the edit changed most of the picture".into(),
             scale,
@@ -510,7 +588,8 @@ fn compute_keep_plan(
         });
     }
 
-    // Fast path: nothing exceeded `changed_delta_e` -> preserve 100% of original pixels!
+    // Fast path: nothing inside the valid interior exceeded `changed_delta_e` -> preserve 100%
+    // of original interior pixels!
     if changed_count == 0 {
         return Ok(KeepPlan::KeepAllSource {
             source,
@@ -552,60 +631,47 @@ fn compute_keep_plan(
         }
     }
 
-    // 8. Optional CIE-Lab (D65) boundary-ring shade-matching (`cr-667`, Ideogram 4.6):
-    //    Measure local `(ΔL*, Δa*, Δb*)` on the genuinely still pixels of the outer transition
-    //    ring (`core_pad < d <= total_reach && de_corr < still_delta_e`, falling back to full
-    //    `!core && d <= total_reach` ring) so cast shadows never bias the estimate while localized
-    //    DiT exposure/contrast/white-balance steps right at the edit boundary are eliminated.
+    // 8. Optional CIE-Lab (D65) boundary-ring shade-matching (`cr-667`, `cr-709`):
+    //    Measure local `(ΔL*, Δa*, Δb*)` ONLY on genuinely still valid-interior pixels in the
+    //    outer transition ring (`!core && is_valid && core_pad < d <= total_reach && de_corr <
+    //    still_delta_e`). Require at least 16 still pixels (skip cleanly otherwise — never fall
+    //    back to non-still shadow/glow halos) and clamp per-channel shift to
+    //    `[-still_delta_e, still_delta_e]` (`[-6.0, 6.0]` default, matching `ideogram-4-6`).
     let lab_shift = if cfg.shade_match && total_reach > 0.0 {
         let outer_r = total_reach.max(1.0);
         let outer_r_sq = outer_r * outer_r;
         let inner_r_sq = core_pad * core_pad;
         let min_ring_px = 16usize;
+        let max_ch_shift = cfg.still_delta_e.max(0.0);
 
-        let accumulate_ring = |strict_still: bool| -> (usize, f64, f64, f64) {
-            let mut count = 0usize;
-            let (mut sum_dl, mut sum_da, mut sum_db) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for i in 0..shw {
-                if core[i] || dist_sq[i] > outer_r_sq {
-                    continue;
-                }
-                if strict_still && (dist_sq[i] <= inner_r_sq || de_corr[i] >= cfg.still_delta_e) {
-                    continue;
-                }
-                let olab = rgb_pixel_to_lab([moved[i], moved[shw + i], moved[2 * shw + i]]);
-                let rlab = rgb_pixel_to_lab([
-                    small_source[i],
-                    small_source[shw + i],
-                    small_source[2 * shw + i],
-                ]);
-                sum_dl += f64::from(rlab[0] - olab[0]);
-                sum_da += f64::from(rlab[1] - olab[1]);
-                sum_db += f64::from(rlab[2] - olab[2]);
-                count += 1;
+        let mut ring_count = 0usize;
+        let (mut sum_dl, mut sum_da, mut sum_db) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..shw {
+            if core[i]
+                || !is_valid(i)
+                || dist_sq[i] <= inner_r_sq
+                || dist_sq[i] > outer_r_sq
+                || de_corr[i] >= cfg.still_delta_e
+            {
+                continue;
             }
-            (count, sum_dl, sum_da, sum_db)
-        };
-
-        let (mut ring_count, mut sum_dl, mut sum_da, mut sum_db) = accumulate_ring(true);
-        if ring_count < min_ring_px {
-            (ring_count, sum_dl, sum_da, sum_db) = accumulate_ring(false);
+            let olab = rgb_pixel_to_lab([moved[i], moved[shw + i], moved[2 * shw + i]]);
+            let rlab = rgb_pixel_to_lab([
+                small_source[i],
+                small_source[shw + i],
+                small_source[2 * shw + i],
+            ]);
+            sum_dl += f64::from(rlab[0] - olab[0]);
+            sum_da += f64::from(rlab[1] - olab[1]);
+            sum_db += f64::from(rlab[2] - olab[2]);
+            ring_count += 1;
         }
+
         if ring_count >= min_ring_px {
             let inv = 1.0 / ring_count as f64;
-            let mut dl = (sum_dl * inv) as f32;
-            let mut da = (sum_da * inv) as f32;
-            let mut db = (sum_db * inv) as f32;
-            // Safety clamp: global relights already bypass above `global_shift`, so bound any
-            // local residual ring correction cleanly to prevent adversarial color distortion.
-            let max_norm = (cfg.global_shift as f32 * 1.5).max(12.0);
-            let norm = (dl * dl + da * da + db * db).sqrt();
-            if norm > max_norm {
-                let s = max_norm / norm;
-                dl *= s;
-                da *= s;
-                db *= s;
-            }
+            let dl = ((sum_dl * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
+            let da = ((sum_da * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
+            let db = ((sum_db * inv) as f32).clamp(-max_ch_shift, max_ch_shift);
             if dl.abs() >= 0.05 || da.abs() >= 0.05 || db.abs() >= 0.05 {
                 Some([dl, da, db])
             } else {
@@ -650,6 +716,9 @@ fn compute_keep_plan(
         )?;
         let mut diff_small = vec![0.0_f32; 3 * shw];
         for i in 0..shw {
+            if !is_valid(i) {
+                continue;
+            }
             let mut mrgb = [moved[i], moved[shw + i], moved[2 * shw + i]];
             if let Some([dl, da, db]) = lab_shift {
                 let lab = rgb_pixel_to_lab(mrgb);
@@ -659,7 +728,14 @@ fn compute_keep_plan(
             diff_small[shw + i] = mrgb[1] - small_source[shw + i];
             diff_small[2 * shw + i] = mrgb[2] - small_source[2 * shw + i];
         }
-        let low_diff = gaussian_blur_chw(&diff_small, 3, sh, sw, KEEP_TWO_BAND_LOWPASS_SIGMA)?;
+        let low_diff = gaussian_blur_chw_masked(
+            &diff_small,
+            3,
+            sh,
+            sw,
+            KEEP_TWO_BAND_LOWPASS_SIGMA,
+            valid_small.as_deref(),
+        )?;
         (Some(mask_high), Some((low_diff, sh, sw)))
     } else {
         (None, None)
@@ -690,7 +766,17 @@ fn compute_keep_plan(
             WarpMode::Bicubic,
         ))
     };
-    let mean_changed: f64 = mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64;
+    let mean_changed: f64 = if let Some(mask) = outpaint_mask {
+        mask_full
+            .iter()
+            .zip(mask.iter())
+            .filter(|&(_, &m)| m == 0)
+            .map(|(&v, _)| f64::from(v))
+            .sum::<f64>()
+            / valid_full_count as f64
+    } else {
+        mask_full.iter().map(|&v| f64::from(v)).sum::<f64>() / hw as f64
+    };
     Ok(KeepPlan::Blend {
         source,
         warped_full,
@@ -761,7 +847,7 @@ pub fn keep_unchanged_with_config(
         output[i] = (decoded_chw[i] * 0.5 + 0.5).clamp(0.0, 1.0);
     }
 
-    match compute_keep_plan(picture, &output, height, width, cfg)? {
+    match compute_keep_plan(picture, &output, height, width, None, cfg)? {
         KeepPlan::Bypass {
             reason,
             scale,
@@ -875,6 +961,17 @@ pub fn preserve_unchanged_rgb8(
     height: usize,
     cfg: &KeepUnchangedConfig,
 ) -> Result<(Vec<u8>, Kept)> {
+    preserve_unchanged_rgb8_inner(picture, None, output_rgb, width, height, cfg)
+}
+
+fn preserve_unchanged_rgb8_inner(
+    picture: &SourceImage,
+    outpaint_mask: Option<&[u8]>,
+    output_rgb: &[u8],
+    width: usize,
+    height: usize,
+    cfg: &KeepUnchangedConfig,
+) -> Result<(Vec<u8>, Kept)> {
     validate_source_image(picture)?;
     if height == 0 || width == 0 {
         return Err(MediaError::Config(format!(
@@ -901,7 +998,7 @@ pub fn preserve_unchanged_rgb8(
         output_chw[2 * hw + i] = f32::from(px[2]) / 255.0;
     }
 
-    match compute_keep_plan(picture, &output_chw, height, width, cfg)? {
+    match compute_keep_plan(picture, &output_chw, height, width, outpaint_mask, cfg)? {
         KeepPlan::Bypass {
             reason,
             scale,
@@ -1068,7 +1165,9 @@ pub fn blend_outpaint_mask_rgb8(
 }
 
 /// Apply [`preserve_unchanged_rgb8`] scoped strictly to the original overlap when `outpaint_mask`
-/// (`0` = keep original overlap, `255` = outpaint margin) is present.
+/// (`0` = keep original overlap, `255` = outpaint margin) is present, excluding synthetic outpaint
+/// margins from alignment, Lab blur, drift gates, change-mask EDT dilation, and shade-matching
+/// (`cr-709`).
 pub fn preserve_unchanged_rgb8_masked(
     picture: &SourceImage,
     outpaint_mask: Option<&[u8]>,
@@ -1077,7 +1176,8 @@ pub fn preserve_unchanged_rgb8_masked(
     height: usize,
     cfg: &KeepUnchangedConfig,
 ) -> Result<(Vec<u8>, Kept)> {
-    let (preserved, kept) = preserve_unchanged_rgb8(picture, output_rgb, width, height, cfg)?;
+    let (preserved, kept) =
+        preserve_unchanged_rgb8_inner(picture, outpaint_mask, output_rgb, width, height, cfg)?;
     let Some(mask) = outpaint_mask else {
         return Ok((preserved, kept));
     };
@@ -1571,6 +1671,114 @@ pub(crate) fn gaussian_blur_chw(
     Ok(out)
 }
 
+/// Normalized-convolution Gaussian blur scoped strictly to `valid == true` pixels so synthetic
+/// outpaint margins (`valid == false`) contribute exact `0.0` weight and never bleed across the
+/// interior boundary (`cr-709`).
+fn gaussian_blur_chw_masked(
+    x: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    sigma: f32,
+    valid: Option<&[bool]>,
+) -> Result<Vec<f32>> {
+    let Some(valid) = valid else {
+        return gaussian_blur_chw(x, channels, h, w, sigma);
+    };
+    let hw = h * w;
+    if sigma <= 0.0 {
+        let mut out = vec![0.0_f32; channels * hw];
+        for c in 0..channels {
+            let base = c * hw;
+            for i in 0..hw {
+                if valid[i] {
+                    out[base + i] = x[base + i];
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let w_mask: Vec<f32> = valid.iter().map(|&v| if v { 1.0_f32 } else { 0.0_f32 }).collect();
+    let w_blur = crate::mask::gaussian_blur_mask_separable_f32(&w_mask, w, h, sigma)?;
+    let mut masked_plane = vec![0.0_f32; hw];
+    let mut out = vec![0.0_f32; channels * hw];
+    for c in 0..channels {
+        let base = c * hw;
+        for i in 0..hw {
+            masked_plane[i] = if valid[i] { x[base + i] } else { 0.0_f32 };
+        }
+        let blurred = crate::mask::gaussian_blur_mask_separable_f32(&masked_plane, w, h, sigma)?;
+        for i in 0..hw {
+            if valid[i] {
+                out[base + i] = blurred[i] / w_blur[i].max(1e-6);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Conservatively downsample `outpaint_mask` (`0` = valid interior overlap, `> 0` = feather/margin)
+/// onto the `(sh, sw)` measurement grid using the exact area footprints of
+/// [`crate::resize::resize_area_chw_f32`] so no measurement pixel marked `true` ever mixes
+/// synthetic outpaint fill (`White` / `EdgeSmear`) into the interior (`cr-709`).
+fn downsample_valid_interior_mask(
+    mask: &[u8],
+    height: usize,
+    width: usize,
+    sh: usize,
+    sw: usize,
+) -> Vec<bool> {
+    if height == sh && width == sw {
+        return mask.iter().map(|&m| m == 0).collect();
+    }
+    let y_bounds: Vec<(usize, usize)> = (0..sh)
+        .map(|dy| {
+            let y0 = (dy * height) / sh;
+            let y1 = ((dy + 1) * height).div_ceil(sh).max(y0 + 1).min(height);
+            (y0, y1)
+        })
+        .collect();
+    let x_bounds: Vec<(usize, usize)> = (0..sw)
+        .map(|dx| {
+            let x0 = (dx * width) / sw;
+            let x1 = ((dx + 1) * width).div_ceil(sw).max(x0 + 1).min(width);
+            (x0, x1)
+        })
+        .collect();
+    let mut valid = vec![false; sh * sw];
+    let mut any_valid = false;
+    for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
+        for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
+            let mut all_interior = true;
+            'cell: for sy in y0..y1 {
+                let row = &mask[sy * width..sy * width + width];
+                for &m in &row[x0..x1] {
+                    if m != 0 {
+                        all_interior = false;
+                        break 'cell;
+                    }
+                }
+            }
+            if all_interior {
+                valid[dy * sw + dx] = true;
+                any_valid = true;
+            }
+        }
+    }
+    if any_valid {
+        return valid;
+    }
+    // Fallback for extremely thin valid strips: sample each measurement cell's center pixel.
+    for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
+        let cy = (y0 + y1) / 2;
+        for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
+            let cx = (x0 + x1) / 2;
+            valid[dy * sw + dx] = mask[cy * width + cx] == 0;
+        }
+    }
+    valid
+}
+
 #[inline]
 pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -1894,6 +2102,180 @@ pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
     }
     let denom = (na2.sqrt() * nb2.sqrt()).max(1e-9);
     dot / denom
+}
+
+/// Phase-correlation alignment over isotropic (`1 + step/400`, `step in -12..=12`) and per-axis
+/// (`±15/1000`) scales (`keep.py::_align`), optionally masked to valid interior pixels so
+/// synthetic outpaint borders (`White` / `EdgeSmear`) never dominate phase correlation (`cr-709`).
+fn align_edges_masked(
+    picture_rgb: &[f32],
+    output_rgb: &[f32],
+    h: usize,
+    w: usize,
+    valid: Option<&[bool]>,
+) -> (f64, f64, f64, f64, f64) {
+    let Some(valid) = valid else {
+        return align_edges(picture_rgb, output_rgb, h, w);
+    };
+
+    // Only keep forward-difference edge pixels whose 3-point stencil `(x,y), (x+1,y), (x,y+1)`
+    // lies strictly inside `valid`, guaranteeing zero synthetic border step energy.
+    let hw = h * w;
+    let mut valid_edge = vec![false; hw];
+    let mut valid_edge_count = 0usize;
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (w, 0usize, h, 0usize);
+    for y in 0..h.saturating_sub(1) {
+        let row = y * w;
+        let next_row = (y + 1) * w;
+        for x in 0..w.saturating_sub(1) {
+            if valid[row + x] && valid[row + x + 1] && valid[next_row + x] {
+                valid_edge[row + x] = true;
+                valid_edge_count += 1;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if valid_edge_count < 16 {
+        return (1.0, 1.0, 0.0, 0.0, 0.0);
+    }
+
+    let box_h = max_y - min_y + 1;
+    let box_w = max_x - min_x + 1;
+    let hann_h = hann_window_periodic(box_h);
+    let hann_w = hann_window_periodic(box_w);
+
+    let edge_map_masked = |gray: &[f32], window: bool| -> Vec<f32> {
+        let mut e = vec![0.0_f32; hw];
+        let mut sum = 0.0_f64;
+        for y in min_y..=max_y {
+            let row = y * w;
+            for x in min_x..=max_x {
+                let i = row + x;
+                if !valid_edge[i] {
+                    continue;
+                }
+                let gx = gray[i + 1] - gray[i];
+                let gy = gray[(y + 1) * w + x] - gray[i];
+                let mag = (gx * gx + gy * gy).sqrt();
+                e[i] = mag;
+                sum += f64::from(mag);
+            }
+        }
+        if !window {
+            return e;
+        }
+        let mean = (sum / valid_edge_count as f64) as f32;
+        for y in min_y..=max_y {
+            let row = y * w;
+            let hh = hann_h[y - min_y];
+            for x in min_x..=max_x {
+                let i = row + x;
+                if valid_edge[i] {
+                    e[i] = (e[i] - mean) * hh * hann_w[x - min_x];
+                }
+            }
+        }
+        e
+    };
+
+    let match_edges_masked = |a: &[f32], b: &[f32]| -> f64 {
+        let mut sum_a = 0.0_f64;
+        let mut sum_b = 0.0_f64;
+        for y in min_y..=max_y {
+            let row = y * w;
+            for x in min_x..=max_x {
+                let i = row + x;
+                if valid_edge[i] {
+                    sum_a += f64::from(a[i]);
+                    sum_b += f64::from(b[i]);
+                }
+            }
+        }
+        let mean_a = sum_a / valid_edge_count as f64;
+        let mean_b = sum_b / valid_edge_count as f64;
+        let mut dot = 0.0_f64;
+        let mut na2 = 0.0_f64;
+        let mut nb2 = 0.0_f64;
+        for y in min_y..=max_y {
+            let row = y * w;
+            for x in min_x..=max_x {
+                let i = row + x;
+                if valid_edge[i] {
+                    let da = f64::from(a[i]) - mean_a;
+                    let db = f64::from(b[i]) - mean_b;
+                    dot += da * db;
+                    na2 += da * da;
+                    nb2 += db * db;
+                }
+            }
+        }
+        let denom = (na2.sqrt() * nb2.sqrt()).max(1e-9);
+        dot / denom
+    };
+
+    let pic_gray = mean_rgb_gray(picture_rgb, h, w);
+    let out_gray = mean_rgb_gray(output_rgb, h, w);
+    let windowed = edge_map_masked(&pic_gray, true);
+    let edges = edge_map_masked(&pic_gray, false);
+
+    let fft2 = Fft2dPlan::new(h, w);
+    let mut init_scratch = Fft2dScratch::new(&fft2);
+    let fft_a = fft2.forward_real(&windowed, &mut init_scratch);
+
+    let eval_stage = |candidates: &[(f64, f64)], best: &mut (f64, f64, f64, f64, f64)| {
+        let results: Vec<(f64, f64, f64, f64, f64)> = candidates
+            .par_iter()
+            .map_init(
+                || Fft2dScratch::new(&fft2),
+                |scratch, &(sx, sy)| {
+                    let w_gray = warp_chw(&out_gray, 1, h, w, sx, sy, 0.0, 0.0, WarpMode::Bilinear);
+                    let b_win = edge_map_masked(&w_gray, true);
+                    let (_peak, dy, dx) = phase_correlate(&fft2, scratch, &fft_a, &b_win);
+                    let tx = -2.0 * dx / (w as f64) * sx;
+                    let ty = -2.0 * dy / (h as f64) * sy;
+                    let aligned_gray =
+                        warp_chw(&out_gray, 1, h, w, sx, sy, tx, ty, WarpMode::Bilinear);
+                    let aligned_edges = edge_map_masked(&aligned_gray, false);
+                    let score = match_edges_masked(&edges, &aligned_edges);
+                    (score, sx, sy, tx, ty)
+                },
+            )
+            .collect();
+        for cand in results {
+            if cand.0 > best.0 {
+                *best = cand;
+            }
+        }
+    };
+
+    let mut best = (f64::NEG_INFINITY, 1.0, 1.0, 0.0, 0.0);
+    let iso_candidates: Vec<(f64, f64)> = (-12..=12)
+        .map(|step| {
+            let scale = 1.0 + (step as f64) / 400.0;
+            (scale, scale)
+        })
+        .collect();
+    eval_stage(&iso_candidates, &mut best);
+
+    let (base_x, base_y) = (best.1, best.2);
+    let x_candidates: Vec<(f64, f64)> = (-15..=15)
+        .filter(|&step| step != 0)
+        .map(|step| (base_x + (step as f64) / 1000.0, base_y))
+        .collect();
+    eval_stage(&x_candidates, &mut best);
+
+    let (base_x2, base_y2) = (best.1, best.2);
+    let y_candidates: Vec<(f64, f64)> = (-15..=15)
+        .filter(|&step| step != 0)
+        .map(|step| (base_x2, base_y2 + (step as f64) / 1000.0))
+        .collect();
+    eval_stage(&y_candidates, &mut best);
+
+    let still = match_edges_masked(&edges, &edge_map_masked(&out_gray, false));
+    (best.1, best.2, best.3, best.4, best.0 - still)
 }
 
 /// Phase-correlation alignment over isotropic (`1 + step/400`, `step in -12..=12`) and per-axis
@@ -3579,5 +3961,222 @@ mod tests {
         // Center of edited patch stays bright green!
         let fg = (64 * w + 64) * 3;
         assert!(snapped[fg + 1] > 180 && snapped[fg] < 60);
+    }
+
+    #[test]
+    fn preserve_unchanged_rgb8_masked_dark_wide_outpaint_preserves_full_interior_without_erosion_or_bypass() {
+        use crate::edit_frame::{EditFrame, OutpaintFill, prepare_edit_frame_with_options};
+
+        // 1. Wide dark outpaint (>90% margin) against `OutpaintFill::White`:
+        //    64x64 dark textured interior centered in 256x256 canvas (93.75% outpaint margin >
+        //    KEEP_GLOBAL_FRACTION = 0.85!). Previously unmasked `compute_keep_plan` saw 94% White
+        //    vs dark margin disagreement, marked the margin `core=true`, tripped `KeepPlan::Bypass`,
+        //    and eroded 30-123 px inward from the rim.
+        let (sw, sh) = (64u32, 64u32);
+        let mut dark_src = Vec::with_capacity((sw * sh * 3) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let tex = if ((x / 4) + (y / 4)) % 2 == 0 { 10u8 } else { 0u8 };
+                dark_src.extend_from_slice(&[14 + tex, 18 + tex, 26 + tex]);
+            }
+        }
+        let (cw, ch) = (256u32, 256u32);
+        let wide_frame = EditFrame::rect(-1.5, -1.5, 4.0, 4.0);
+        let prepared = prepare_edit_frame_with_options(
+            &dark_src, sw, sh, &wide_frame, cw, ch, 4, OutpaintFill::White,
+        )
+        .unwrap();
+        let mask = prepared.mask_gray.as_ref().expect("outpaint mask");
+        let pic = SourceImage::rgb8(cw as usize, ch as usize, prepared.rgb.clone()).unwrap();
+
+        // Generated output: dark starry night across the entire 93.75% margin + mild ±2 VAE drift
+        // inside the original interior.
+        let mut gen_rgb = vec![0u8; (cw * ch * 3) as usize];
+        for y in 0..(ch as usize) {
+            for x in 0..(cw as usize) {
+                let i = y * (cw as usize) + x;
+                let off = i * 3;
+                if mask[i] == 0 {
+                    gen_rgb[off] = pic.pixels[off].saturating_add(2);
+                    gen_rgb[off + 1] = pic.pixels[off + 1].saturating_sub(2);
+                    gen_rgb[off + 2] = pic.pixels[off + 2].saturating_add(1);
+                } else {
+                    gen_rgb[off] = 10;
+                    gen_rgb[off + 1] = 14;
+                    gen_rgb[off + 2] = 24;
+                }
+            }
+        }
+        let cfg = KeepUnchangedConfig {
+            measure_side: 256,
+            ..KeepUnchangedConfig::default()
+        };
+        let (out, kept) =
+            preserve_unchanged_rgb8_masked(&pic, Some(mask), &gen_rgb, cw as usize, ch as usize, &cfg)
+                .unwrap();
+        assert!(
+            kept.skipped.is_none(),
+            "wide dark outpaint must NEVER trip spurious bypass: {kept:?}"
+        );
+        assert_eq!(kept.fraction, 1.0, "100% of interior overlap must be preserved");
+
+        // EVERY single pixel strictly inside `mask == 0` (right up to the 4 px feather seam —
+        // ZERO 30-123 px rim erosion!) MUST match `pic.pixels` bit-exact!
+        let mut interior_checked = 0usize;
+        for i in 0..(cw as usize * ch as usize) {
+            let off = i * 3;
+            if mask[i] == 0 {
+                assert_eq!(
+                    &out[off..off + 3],
+                    &pic.pixels[off..off + 3],
+                    "interior pixel ({},{}) eroded instead of staying bit-exact",
+                    i % (cw as usize),
+                    i / (cw as usize)
+                );
+                interior_checked += 1;
+            } else if mask[i] == 255 {
+                assert_eq!(
+                    &out[off..off + 3],
+                    &gen_rgb[off..off + 3],
+                    "outpaint margin pixel overwritten"
+                );
+            }
+        }
+        assert!(interior_checked > 2500, "expected full interior verified, got {interior_checked}");
+
+        // 2. Outpaint + localized interior edit against White margins:
+        //    Interior rim right next to the 4 px feather seam stays bit-exact (ZERO EDT dilation
+        //    from synthetic White margins!), while the localized center edit stays intact.
+        let (sw2, sh2) = (160u32, 160u32);
+        let dark_pic2 = synthetic_textured_picture(sw2 as usize, sh2 as usize);
+        let mid_frame = EditFrame::rect(-0.3, -0.3, 1.6, 1.6);
+        let prep2 = prepare_edit_frame_with_options(
+            &dark_pic2.pixels, sw2, sh2, &mid_frame, cw, ch, 4, OutpaintFill::White,
+        )
+        .unwrap();
+        let mask2 = prep2.mask_gray.as_ref().expect("outpaint mask2");
+        let pic2 = SourceImage::rgb8(cw as usize, ch as usize, prep2.rgb.clone()).unwrap();
+        let mut gen2 = pic2.pixels.clone();
+        for y in 0..(ch as usize) {
+            for x in 0..(cw as usize) {
+                let i = y * (cw as usize) + x;
+                let off = i * 3;
+                if mask2[i] > 0 {
+                    gen2[off] = 20;
+                    gen2[off + 1] = 30;
+                    gen2[off + 2] = 45;
+                } else if (118..138).contains(&x) && (118..138).contains(&y) {
+                    gen2[off] = 245;
+                    gen2[off + 1] = 20;
+                    gen2[off + 2] = 20;
+                } else {
+                    gen2[off] = gen2[off].saturating_add(2);
+                }
+            }
+        }
+        let (out2, kept2) =
+            preserve_unchanged_rgb8_masked(&pic2, Some(mask2), &gen2, cw as usize, ch as usize, &cfg)
+                .unwrap();
+        assert!(kept2.skipped.is_none(), "unexpected skip: {kept2:?}");
+        // Rim pixels right inside `mask2 == 0` (1 px past the 4 px outpaint feather) stay bit-exact!
+        let (ox, oy, ow, oh) = prep2.overlap_rect;
+        for &(rx, ry) in &[
+            (ox as usize + 5, oy as usize + 5),
+            ((ox + ow) as usize - 6, oy as usize + 5),
+            (ox as usize + 5, (oy + oh) as usize - 6),
+            ((ox + ow) as usize - 6, (oy + oh) as usize - 6),
+        ] {
+            let idx = ry * (cw as usize) + rx;
+            assert_eq!(mask2[idx], 0, "rim probe ({rx},{ry}) should be inside mask==0");
+            assert_eq!(
+                &out2[idx * 3..idx * 3 + 3],
+                &pic2.pixels[idx * 3..idx * 3 + 3],
+                "rim pixel ({rx},{ry}) suffered EDT erosion from outpaint margin"
+            );
+        }
+        // Center red edit stays red and far margin stays dark generated sky!
+        let center_off = (128 * (cw as usize) + 128) * 3;
+        assert!(out2[center_off] > 220 && out2[center_off + 1] < 40);
+        assert_eq!(&out2[0..3], &[20, 30, 45]);
+    }
+
+    #[test]
+    fn snapback_lab_shade_match_skips_non_still_shadow_halo_and_clamps_channel_shift() {
+        let (w, h) = (128usize, 128usize);
+        let pic = SourceImage::rgb8(w, h, vec![128u8; w * h * 3]).unwrap();
+
+        // 1. Localized bright neutral subject (r <= 12) surrounded by a colored blue glow halo
+        //    (12 < r <= 26, `[124, 126, 139]` vs `[128, 128, 128]` ≈ 7.6 ΔE ->
+        //    `still_delta_e <= de < changed_delta_e`), covering the ENTIRE outer shade-match ring
+        //    (`total_reach = 0.03 * 128 = 3.84 px`) so `< 16` genuinely still ring pixels exist.
+        //    Previously `accumulate_ring(false)` fell back to averaging the blue halo and inverted
+        //    the neutral subject into yellow!
+        let mut halo_out = vec![128u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 64.0).hypot(y as f32 - 64.0)) as f64;
+                let off = (y * w + x) * 3;
+                if d <= 12.0 {
+                    halo_out[off] = 210;
+                    halo_out[off + 1] = 210;
+                    halo_out[off + 2] = 210;
+                } else if d <= 26.0 {
+                    // Blue halo (~7.6 ΔE from [128,128,128]: above still=6.0, below changed=10.0).
+                    halo_out[off] = 124;
+                    halo_out[off + 1] = 126;
+                    halo_out[off + 2] = 139;
+                }
+            }
+        }
+        let cfg = KeepUnchangedConfig {
+            measure_side: 128,
+            blur_sigma: 0.0,
+            ..KeepUnchangedConfig::snapback()
+        };
+        let (snapped, kept) = preserve_unchanged_rgb8(&pic, &halo_out, w, h, &cfg).unwrap();
+        assert!(kept.skipped.is_none(), "unexpected skip: {:?}", kept.skipped);
+        let c = (64 * w + 64) * 3;
+        assert_eq!(
+            &snapped[c..c + 3],
+            &[210, 210, 210],
+            "non-still blue glow halo must skip Lab shade-match instead of inverting neutral subject tint"
+        );
+
+        // 2. When `>= 16` genuinely still ring pixels exist with a large local residual
+        //    (+14 u8 global background offset so `still_indices` passes `< 6.0` ΔE + +22 u8
+        //    around the ring so `de_corr ≈ 3.1 < 6.0` while raw `rlab - olab ≈ -8.5 L*`),
+        //    per-channel Lab shift MUST be clamped to `[-6.0, 6.0]` (matching `ideogram-4-6`).
+        let mut shifted_out = vec![142u8; w * h * 3]; // +14 u8 (~5.3 L* < still=6.0)
+        for y in 0..h {
+            for x in 0..w {
+                let d = ((x as f32 - 64.0).hypot(y as f32 - 64.0)) as f64;
+                let off = (y * w + x) * 3;
+                if d <= 12.0 {
+                    shifted_out[off] = 210;
+                    shifted_out[off + 1] = 210;
+                    shifted_out[off + 2] = 210;
+                } else if d <= 24.0 {
+                    // Ring has +22 u8 raw shift (~8.5 L* > 6.0), yet only +8 u8 (~3.1 ΔE < 6.0)
+                    // after the global +14 u8 drift fit!
+                    shifted_out[off] = 150;
+                    shifted_out[off + 1] = 150;
+                    shifted_out[off + 2] = 150;
+                }
+            }
+        }
+        let (clamped, kept_clamped) =
+            preserve_unchanged_rgb8(&pic, &shifted_out, w, h, &cfg).unwrap();
+        assert!(kept_clamped.skipped.is_none(), "unexpected skip: {:?}", kept_clamped.skipped);
+        let orig_lab = rgb_pixel_to_lab([210.0 / 255.0; 3]);
+        let got_lab = rgb_pixel_to_lab([
+            f32::from(clamped[c]) / 255.0,
+            f32::from(clamped[c + 1]) / 255.0,
+            f32::from(clamped[c + 2]) / 255.0,
+        ]);
+        let dl = orig_lab[0] - got_lab[0];
+        assert!(
+            dl > 5.0 && dl <= KEEP_STILL_DELTA_E + 0.5,
+            "shade-match L* shift must apply and clamp to <= {KEEP_STILL_DELTA_E}, got dl={dl:.2}"
+        );
     }
 }
