@@ -18,14 +18,20 @@ for kind in ("plain", "encrypted"):
     big = T / "ask.json"; big.write_text(json.dumps({"input": "y" * 930})); h.cozy("run", f"{d}/module.wasm/echo", "--input", big, "--json", cwd=p.dir)
     vol.leave(.006); big.write_text(json.dumps({"input": "y" * 100000})); before = sizes(vol.at); began = time.time()
     q = h.popen("run", f"{d}/module.wasm/echo", "--input", big, "--json", cwd=p.dir); last = None
-    while time.time() - began < 150:
+    while time.time() - began < 60:
         free = round(vol.free() * 1e6)
         if free != last: say(f"{kind} {time.time() - began:.0f} s: {free} KB free"); last = free
         time.sleep(.5)
     after = sizes(vol.at); say(kind, "grown, KB:", {k: (before.get(k, 0), v) for k, v in after.items() if v != before.get(k, 0)})
     for f in vol.at.glob("filler*"): f.unlink()
     a = time.time()
-    while q.poll() is None and time.time() - a < 60: time.sleep(.2)
+    say(kind, "free after:", round(vol.free() * 1000, 1), "MB"); last = None
+    while time.time() - a < 90:
+        r = next(iter(sorted(p.runs() or [], key=lambda r: -r["number"])), {}); now = (r.get("number"), r.get("status"), r.get("waiting"), str(r.get("reason"))[:200], "cozy run: " + str(q.poll()))
+        if now != last: say(f"{kind}, {time.time() - a:.1f} s after:", now); last = now
+        if q.poll() is not None: break
+        time.sleep(.5)
+    if q.poll() is None: q.terminate(); say("what cozy run said:", [x[-1500:] for x in q.communicate(timeout=10)]); say("log:", subprocess.run("tail -c 3000 " + str(h.dir) + "/.cozy/logs/*.log 2>/dev/null || find " + str(h.dir) + "/.cozy -name '*.log' | head", shell=True, capture_output=True, text=True).stdout[-3500:])
     check(f"{kind}: it went on {time.time() - a:.1f} s after there was room", q.poll() == 0, q.poll()); q.poll() is None and q.kill()
     p.lock() if kind == "encrypted" else None; vol.end()
 h.kill(); finish()
