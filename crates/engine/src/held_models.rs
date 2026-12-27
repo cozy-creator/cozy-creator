@@ -138,9 +138,10 @@ fn moved(root: &Path) -> u64 {
     platform::durable::space(root).map_or(0, |space| space.free / (space.total / 100).max(1))
 }
 
-/// The store at `root`'s held models, and of what each lacks what `drive`, the machine's NFS drive, holds (cl-1282); none while
-/// it cannot be read.
-pub(crate) fn listing(root: &Path, drive: Option<&Arc<Machine>>) -> Listing {
+/// `store`'s held models, and of what each lacks what `drive`, the machine's NFS drive, holds (cl-1282); none while it cannot be
+/// read.
+pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
+    let root = store.root();
     if !root.join("format").is_file() {
         return Listing::default();
     }
@@ -161,7 +162,7 @@ pub(crate) fn listing(root: &Path, drive: Option<&Arc<Machine>>) -> Listing {
             return listing.clone();
         }
     }
-    let listing = list(&ro, &seen, drive).unwrap_or_else(|error| {
+    let listing = list(store, &ro, &seen, drive).unwrap_or_else(|error| {
         tracing::warn!("held models unreadable: {error}");
         Listing::default()
     });
@@ -194,7 +195,7 @@ fn seen(ro: &ReadOnlyStore) -> std::io::Result<Seen> {
     Ok(seen)
 }
 
-fn list(ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
+fn list(store: &Store, ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
     let mut closures: BTreeMap<&str, Vec<ObjectRef>> = BTreeMap::new();
     let mut holders: HashMap<ObjectRef, usize> = HashMap::new();
     let mut models: Vec<v1::Model> = vec![];
@@ -206,7 +207,17 @@ fn list(ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::i
         let bytes = closure.iter().map(|o| o.length).sum();
         let (held, absent): (Vec<ObjectRef>, Vec<ObjectRef>) = closure.into_iter().partition(|o| ro_holds(ro, o));
         let (complete, held_bytes) = (absent.is_empty(), held.iter().map(|o| o.length).sum());
-        let drive_bytes = drive.filter(|_| !complete).map_or(0, |drive| drive.near(&absent));
+        let near = |absent: &[ObjectRef]| drive.filter(|_| !absent.is_empty()).map_or(0, |drive| drive.near(absent));
+        let drive_bytes = near(&absent);
+        let components = parsed.as_ref().filter(|_| !complete).map_or(vec![], |parsed| {
+            let files = storage::repo_files_of_id(store, &tree.id(), header);
+            parsed.components().iter().map(|component| {
+                let chunks = storage::chunks_with_tables(store, &header.sha256, parsed, files.as_ref(), std::slice::from_ref(&component.name)).objects;
+                let absent: Vec<ObjectRef> = chunks.iter().filter(|o| !ro_holds(ro, o)).cloned().collect();
+                let bytes = |objects: &[ObjectRef]| objects.iter().map(|o| o.length).sum();
+                v1::ReadComponent { name: component.name.clone(), bytes: bytes(&chunks), missing: bytes(&absent), drive: near(&absent) }
+            }).collect()
+        });
         let entry = closures.entry(model).or_default();
         for object in held { if !entry.contains(&object) { entry.push(object); } }
         if models.last().is_none_or(|m| m.model != *model) {
@@ -227,6 +238,7 @@ fn list(ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::i
             bytes,
             held_bytes,
             drive_bytes,
+            components,
         });
     }
     for objects in closures.values() {
@@ -263,7 +275,7 @@ mod tests {
             model.set_lane("1", "bf16", tree.clone());
             Some(model)
         }).unwrap();
-        let before = listing(root.path(), None);
+        let before = listing(&store, None);
         assert_eq!(before.models[0].checkpoints[0].complete, Some(false));
         assert_eq!(before.bytes, header.length);
 
@@ -275,7 +287,7 @@ mod tests {
             Err(())
         };
         assert!(interrupted().is_err());
-        let partial = listing(root.path(), None);
+        let partial = listing(&store, None);
         assert_eq!(partial.models[0].checkpoints[0].complete, Some(false));
         assert_eq!(partial.bytes, header.length + first.length);
 
@@ -283,9 +295,40 @@ mod tests {
             let _inventory = ModelChange;
             store.put_bytes(b"second weights").unwrap();
         }
-        let complete = listing(root.path(), None);
+        let complete = listing(&store, None);
         assert_eq!(complete.models[0].checkpoints[0].complete, Some(true));
         assert_eq!(complete.bytes, header.length + first.length + second.length);
+    }
+
+    /// Of a checkpoint held in part it's said which parts are here: a call that reads one of them fetches nothing (cl-1763).
+    #[test]
+    fn a_checkpoint_held_in_part_says_which_parts() {
+        use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor};
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(root.path()).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let store = writer.store().clone();
+        let here = store.put_bytes(&[1; 64]).unwrap();
+        let away = ObjectRef::of(&[2; 64]);
+        let part = |name: &str, chunk| Component {
+            name: name.into(), class: ClassRef::new("diffusers", "0", "Model"), config: Config::new(), assets: BTreeMap::new(), config_file: None,
+            tensors: vec![Tensor { key: "weight".into(), dtype: Dtype::BF16, shape: vec![4, 8], body: Body::Data(Location { chunk, offset: 0, length: 64 }) }],
+        };
+        let header = Header::new(vec![here, away.clone()], None, vec![part("prompt_upsampler", 0), part("transformer", 1)], Default::default()).unwrap();
+        let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let tree = store.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+        store.update_ref("test/parts", |_| {
+            let mut model = Model::new("test/parts");
+            model.set_lane("1", "bf16", tree.clone());
+            Some(model)
+        }).unwrap();
+        let parts = || listing(&store, None).models[0].checkpoints[0].components.iter().map(|part| (part.name.clone(), part.bytes, part.missing)).collect::<Vec<_>>();
+        assert_eq!(parts(), [("prompt_upsampler".to_owned(), 64, 0), ("transformer".to_owned(), 64, 64)]);
+        {
+            let _inventory = ModelChange;
+            store.put_bytes(&[2; 64]).unwrap();
+        }
+        assert_eq!(parts(), [], "all of it is here");
     }
 
     /// A `local/` name is its owner's to give: no Hub's commit takes it, however the name is cased.

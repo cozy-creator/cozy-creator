@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::author::BiasMode;
+use strassen::author::{BiasMode, PreNorm};
 use strassen::prelude::*;
 
 use strassen_media::tiling::{
@@ -111,214 +111,56 @@ impl H3VaeEncoderConfig {
     }
 }
 
-fn causal_reflect_pad3d<'g>(
-    ops: &Ops<'g>,
-    x: Value<'g>,
-    pad_t_left: usize,
-    spatial_pad: (usize, usize, usize, usize),
-) -> AuthorResult<Value<'g>> {
-    let mut h = if pad_t_left > 0 {
-        ops.pad(x, &[(0, 0), (0, 0), (pad_t_left, 0), (0, 0), (0, 0)])?
-    } else {
-        x
-    };
-    let (pl, pr, pt, pb) = spatial_pad;
-    if pl > 0 || pr > 0 {
-        let w = ops.shape(h)?[4];
-        let mut parts = Vec::with_capacity(3);
-        if pl > 0 {
-            let idx = if w > 1 { 1 } else { 0 };
-            parts.push(ops.slice(h, 4, idx, 1)?);
-        }
-        parts.push(h);
-        if pr > 0 {
-            let idx = if w > 1 { w - 2 } else { 0 };
-            parts.push(ops.slice(h, 4, idx, 1)?);
-        }
-        h = ops.concat(&parts, 4)?;
+/// The first convolution, `[B, 3, T, H, W] -> [B, T, H, W, C]`: two zero frames in front, one mirrored pixel around.
+fn conv_in<'g>(ops: &Ops<'g>, x: Value<'g>, out_channels: usize) -> AuthorResult<Value<'g>> {
+    let mut x = ops.pad(x, &[(0, 0), (0, 0), (2, 0), (0, 0), (0, 0)])?;
+    for axis in [4, 3] {
+        let size = ops.shape(x)?[axis];
+        x = ops.concat(&[ops.slice(x, axis, 1, 1)?, x, ops.slice(x, axis, size - 2, 1)?], axis)?;
     }
-    if pt > 0 || pb > 0 {
-        let hh = ops.shape(h)?[3];
-        let mut parts = Vec::with_capacity(3);
-        if pt > 0 {
-            let idx = if hh > 1 { 1 } else { 0 };
-            parts.push(ops.slice(h, 3, idx, 1)?);
-        }
-        parts.push(h);
-        if pb > 0 {
-            let idx = if hh > 1 { hh - 2 } else { 0 };
-            parts.push(ops.slice(h, 3, idx, 1)?);
-        }
-        h = ops.concat(&parts, 3)?;
-    }
-    Ok(h)
-}
-
-fn time_isolated_gn_silu<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    groups: usize,
-    eps: f32,
-) -> AuthorResult<Value<'g>> {
-    let sh = ops.shape(x)?;
-    let (b, c, t, h, w) = (sh[0], sh[1], sh[2], sh[3], sh[4]);
-    let btchw = ops.reshape(ops.permute(x, &[0, 2, 1, 3, 4])?, [b * t, c, h, w])?;
-    let gn = ops.silu(ops.group_norm(name, btchw, groups, eps)?)?;
-    ops.permute(ops.reshape(gn, [b, t, c, h, w])?, &[0, 2, 1, 3, 4])
-}
-
-/// Invoke `conv3d_grouped` casting `x` to match the weight's native dense float encoding when
-/// a checkpoint mixes e.g. `BF16` `conv_in` with `FP16` residual `conv3d` layers.
-#[allow(clippy::too_many_arguments)]
-fn conv3d_matching_weight<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    out_channels: usize,
-    kernel: [usize; 3],
-    stride: [usize; 3],
-    padding: [usize; 3],
-    groups: usize,
-    bias: BiasMode,
-) -> AuthorResult<Value<'g>> {
-    let cur_dt = ops.dtype(x)?;
-    let target_dt = match ops.weight_encoding(&format!("{name}.weight")) {
-        Ok(strassen::exec::WeightEncoding::F16) => DType::Fp16,
-        Ok(strassen::exec::WeightEncoding::Bf16) => DType::Bf16,
-        Ok(strassen::exec::WeightEncoding::F32) => DType::F32,
-        _ => cur_dt,
-    };
-    let x_in = if target_dt != cur_dt {
-        ops.cast(x, target_dt)?
-    } else {
-        x
-    };
-    ops.conv3d_grouped(name, x_in, out_channels, kernel, stride, padding, groups, bias)
+    let x = ops.conv3d_grouped("conv_in", x, out_channels, [3, 3, 3], [1, 1, 1], [0, 0, 0], 1, BiasMode::Required)?;
+    ops.permute(x, &[0, 2, 3, 4, 1])
 }
 
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 Causal 3D VAE Encoder clip
-/// `[B, in_channels, T, H, W] -> [B, 2 * latent_channels, T_out, H/16, W/16]`.
+/// `[B, in_channels, T, H, W] -> [B, 2 * latent_channels, T_out, H/16, W/16]`, with channels last in between.
 pub fn forward_h3_vae_encoder_clip<'g>(
     ops: &Ops<'g>,
     cfg: &H3VaeEncoderConfig,
     x: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
+    const AROUND: [usize; 4] = [1, 1, 1, 1];
     let enc = ops.sub("encoder");
     let first_ch = cfg.block_out_channels[0];
-    let last_ch = *cfg.block_out_channels.last().unwrap_or(&first_ch);
     let moments_ch = 2 * cfg.latent_channels;
+    let norm = |name| Some(PreNorm { name, groups: cfg.norm_num_groups, eps: cfg.norm_eps });
 
-    let mut h = conv3d_matching_weight(
-        &enc,
-        "conv_in",
-        causal_reflect_pad3d(&enc, x, 2, (1, 1, 1, 1))?,
-        first_ch,
-        [3, 3, 3],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )?;
-
+    let mut h = conv_in(&enc, x, first_ch)?;
+    let mut in_ch = first_ch;
     for (i, &out_ch) in cfg.block_out_channels.iter().enumerate() {
-        let in_ch = if i == 0 { first_ch } else { cfg.block_out_channels[i - 1] };
-        let tf = cfg.temporal_downsample_factors[i];
-        let sf = cfg.spatial_downsample_factors[i];
+        let (tf, sf) = (cfg.temporal_downsample_factors[i], cfg.spatial_downsample_factors[i]);
         h = enc.block(i, "down_blocks", |blk| {
-            let mut cur = h;
             for j in 0..cfg.layers_per_block {
-                let r_in = if j == 0 { in_ch } else { out_ch };
                 let r = blk.sub(format!("resnets.{j}"));
-                let g1 = time_isolated_gn_silu(&r, "norm1", cur, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c1 = conv3d_matching_weight(
-                    &r,
-                    "conv1",
-                    causal_reflect_pad3d(&r, g1, 2, (1, 1, 1, 1))?,
-                    out_ch,
-                    [3, 3, 3],
-                    [1, 1, 1],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
-                let g2 = time_isolated_gn_silu(&r, "norm2", c1, cfg.norm_num_groups, cfg.norm_eps)?;
-                let c2 = conv3d_matching_weight(
-                    &r,
-                    "conv2",
-                    causal_reflect_pad3d(&r, g2, 2, (1, 1, 1, 1))?,
-                    out_ch,
-                    [3, 3, 3],
-                    [1, 1, 1],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
-                let res = if r_in != out_ch {
-                    conv3d_matching_weight(
-                        &r,
-                        "conv_shortcut",
-                        cur,
-                        out_ch,
-                        [1, 1, 1],
-                        [1, 1, 1],
-                        [0, 0, 0],
-                        1,
-                        BiasMode::Required,
-                    )?
+                let skip = if in_ch == out_ch {
+                    h
                 } else {
-                    let c2_dt = r.dtype(c2)?;
-                    if r.dtype(cur)? != c2_dt {
-                        r.cast(cur, c2_dt)?
-                    } else {
-                        cur
-                    }
+                    r.causal_conv3d("conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?
                 };
-                cur = r.add(res, c2)?;
+                let y = r.causal_conv3d("conv1", h, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm1"), None)?;
+                h = r.causal_conv3d("conv2", y, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm2"), Some(skip))?;
+                in_ch = out_ch;
             }
             if tf * sf > 1 {
-                let sp = if sf == 2 { (0, 1, 0, 1) } else { (0, 0, 0, 0) };
-                let ds = blk.sub("downsamplers.0");
-                cur = conv3d_matching_weight(
-                    &ds,
-                    "conv",
-                    causal_reflect_pad3d(&ds, cur, 2, sp)?,
-                    out_ch,
-                    [3, 3, 3],
-                    [tf, sf, sf],
-                    [0, 0, 0],
-                    1,
-                    BiasMode::Required,
-                )?;
+                let edges = if sf == 2 { [0, 1, 0, 1] } else { [0; 4] };
+                h = blk.sub("downsamplers.0").causal_conv3d("conv", h, out_ch, [3, 3, 3], [tf, sf, sf], edges, None, None)?;
             }
-            Ok(cur)
+            Ok(h)
         })?;
     }
-
-    let _ = last_ch;
-    let g_out = time_isolated_gn_silu(&enc, "norm_out", h, cfg.norm_num_groups, cfg.norm_eps)?;
-    let c_out = conv3d_matching_weight(
-        &enc,
-        "conv_out",
-        causal_reflect_pad3d(&enc, g_out, 2, (1, 1, 1, 1))?,
-        moments_ch,
-        [3, 3, 3],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )?;
-    conv3d_matching_weight(
-        ops,
-        "quant_conv",
-        c_out,
-        moments_ch,
-        [1, 1, 1],
-        [1, 1, 1],
-        [0, 0, 0],
-        1,
-        BiasMode::Required,
-    )
+    let h = enc.causal_conv3d("conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm_out"), None)?;
+    let h = ops.causal_conv3d("quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?;
+    ops.permute(h, &[0, 4, 1, 2, 3])
 }
 
 async fn run_encoder_clip_untiled(
@@ -770,5 +612,56 @@ mod tests {
             "expected ModelError::Cancelled after clip 1, got {res:?}"
         );
         assert_eq!(sink.events, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn the_encoder_binds_in_fp16_on_every_kind_of_card() {
+        use strassen::author::MemoryWeightResolver;
+        use strassen::exec::{ExecTarget, HardwareBudget, bind_cuda_plan, compile_plan_ladder_prepared};
+
+        let cfg = H3VaeEncoderConfig::canonical();
+        let mut weights = MemoryWeightResolver::new();
+        let mut add = |key: String, shape: Vec<usize>| {
+            weights.insert_f16("model", format!("{key}.bias"), vec![shape[0]]).unwrap();
+            weights.insert_f16("model", format!("{key}.weight"), shape).unwrap();
+        };
+        let moments = 2 * cfg.latent_channels;
+        let mut from = cfg.block_out_channels[0];
+        add("encoder.conv_in".into(), vec![from, 3, 3, 3, 3]);
+        for (i, &to) in cfg.block_out_channels.iter().enumerate() {
+            for j in 0..cfg.layers_per_block {
+                let resnet = format!("encoder.down_blocks.{i}.resnets.{j}");
+                add(format!("{resnet}.norm1"), vec![from]);
+                add(format!("{resnet}.conv1"), vec![to, from, 3, 3, 3]);
+                add(format!("{resnet}.norm2"), vec![to]);
+                add(format!("{resnet}.conv2"), vec![to, to, 3, 3, 3]);
+                if from != to {
+                    add(format!("{resnet}.conv_shortcut"), vec![to, from, 1, 1, 1]);
+                }
+                from = to;
+            }
+            add(format!("encoder.down_blocks.{i}.downsamplers.0.conv"), vec![to, to, 3, 3, 3]);
+        }
+        add("encoder.norm_out".into(), vec![from]);
+        add("encoder.conv_out".into(), vec![moments, from, 3, 3, 3]);
+        add("quant_conv".into(), vec![moments, moments, 1, 1, 1]);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 6 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for (batch, frames) in [(1, CLIP_LENGTH), (cfg.tile_batch_size, 1)] {
+            let x = TensorDesc::contiguous(vec![batch, 3, frames, TILE_SIZE, TILE_SIZE], DType::Fp16);
+            let graph = Ops::record(&[("x", x)], &weights, |ops, x| forward_h3_vae_encoder_clip(ops, &cfg, x[0])).unwrap();
+            for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20)).unwrap();
+                let plan = ladder.primary().expect("it fits");
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("{frames} frames on {target}: {e}"));
+                assert!(plan.arena.kernel_choices.iter().all(|c| c.capture_safe), "{frames} frames on {target}");
+            }
+        }
     }
 }

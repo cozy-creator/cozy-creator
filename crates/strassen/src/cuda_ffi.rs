@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 pub use crate::kernels::abi::{
     CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
     FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
-    FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
+    FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
     FnStrassenCutlassFp8GemmEvtResGateSm120, FnStrassenCutlassFp8GemmEvtWorkspaceBytes,
     FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
@@ -32,7 +32,7 @@ pub use crate::kernels::abi::{
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
-    StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
+    StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
     StrassenQsaSparseAttnDesc,
 };
@@ -2572,7 +2572,7 @@ impl Drop for Ram {
 /// locked (`cr-519`). The budget for page-locked RAM counts it from the start.
 pub(crate) struct RamToLock {
     ram: Ram,
-    reserved: varena::PinnedHostReservation,
+    reserved: Option<varena::PinnedHostReservation>,
     /// Holds the RAM in the machine's ledger until it is in use.
     _pin: varena::ledger::host::HostPinReservation,
 }
@@ -2581,7 +2581,13 @@ impl RamToLock {
     /// `None` if the budget or the machine has no room for `bytes`.
     pub(crate) fn try_alloc(bytes: usize, budget: &Arc<varena::PinnedHostBudget>) -> Option<Self> {
         let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
-        Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: Some(reserved), _pin })
+    }
+
+    /// The same for `bytes` that the caller has in the budget: `None` if the machine has no room for them.
+    pub(crate) fn counted_elsewhere(bytes: usize) -> Option<Self> {
+        let _pin = varena::ledger::host::try_reserve_pin(bytes as u64, 0)?;
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: None, _pin })
     }
 
     pub(crate) fn as_uninit(&mut self) -> UninitByteSlice<'_> {
@@ -2603,7 +2609,7 @@ impl RamToLock {
             ram: Some(self.ram),
             owner_device: driver.current_device(),
             owner_context: driver.current_context().unwrap_or(std::ptr::null_mut()),
-            budget_reservation: Some(self.reserved),
+            budget_reservation: self.reserved,
             driver,
         };
         locked.on_card = locked.driver.mem_host_on_card(ptr.cast())?;
@@ -6025,6 +6031,140 @@ impl StrassenKernelOps {
         Some((scratch, ws))
     }
 
+    /// Bytes of workspace cuDNN needs for an unpadded [`Self::conv3d_ndhwc`] on `x` (`[N, T, H, W, C]`), or `None` if
+    /// it isn't loaded or doesn't take the shape.
+    pub fn conv3d_ndhwc_workspace_bytes(
+        &self,
+        dtype: crate::DType,
+        x: [usize; 5],
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+    ) -> Option<usize> {
+        let (code, loaded) = match dtype {
+            crate::DType::Bf16 => (0, self.sidecar.has_cudnn_conv3d()),
+            crate::DType::Fp16 => (2, self.sidecar.has_cudnn_conv3d_f16()),
+            _ => return None,
+        };
+        let cudnn = self.sidecar.cudnn().filter(|_| loaded)?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let i = |v: usize| c_int::try_from(v).ok();
+        let ([n, t, h, w, c], [kt, kh, kw], [st, sh, sw]) = (x, kernel, stride);
+        query_cudnn_conv3d_ws_bytes(
+            cudnn, i(n)?, i(c)?, i(t)?, i(h)?, i(w)?, i(c_out)?, i(kt)?, i(kh)?, i(kw)?, i(st)?, i(sh)?, i(sw)?, 0, 0, 0, 0,
+            1, 1, 1, code, true,
+        )
+        .map(|(bytes, _)| bytes)
+    }
+
+    /// cuDNN's unpadded 3D convolution with channels last: `x` is `[N, T, H, W, C]`, `weight` `[K, T, H, W, C]`.
+    /// `Ok(false)` if cuDNN isn't loaded or doesn't take the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_ndhwc(
+        &self,
+        dtype: crate::DType,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        x_shape: [usize; 5],
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(false) };
+        let (name, launch) = match dtype {
+            crate::DType::Bf16 => ("cudnn_conv3d_ndhwc_bf16", cudnn.conv3d_ndhwc_bf16),
+            crate::DType::Fp16 => ("cudnn_conv3d_ndhwc_f16", cudnn.conv3d_ndhwc_f16),
+            _ => return Ok(false),
+        };
+        let Some(launch) = launch else { return Ok(false) };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let ([n, t, h, w, c], [kt, kh, kw], [st, sh, sw]) = (x_shape.map(|v| v as c_int), kernel.map(|v| v as c_int), stride.map(|v| v as c_int));
+        // SAFETY: the caller supplies live buffers of these shapes and a workspace of the size `conv3d_ndhwc_workspace_bytes` gave.
+        let rc = unsafe {
+            launch(
+                x as *const c_void,
+                weight as *const c_void,
+                out as *mut c_void,
+                n, c, t, h, w, c_out as c_int, kt, kh, kw, st, sh, sw, 0, 0, 0, 0, 1, 1, 1,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        classify_cudnn_try_outcome(name, CudnnLaunchResult::Status(rc))
+    }
+
+    /// Bytes of workspace [`Self::group_norm_silu_pad3d`] needs for its statistics, or `None` if the library lacks it.
+    pub fn group_norm_silu_pad3d_workspace_bytes(&self, [n, t, h, w, c]: [usize; 5], groups: usize) -> Option<usize> {
+        let query = self.sidecar.quant().ck_group_norm_pad3d_workspace_bytes?;
+        self.sidecar.quant().ck_group_norm_pad3d?;
+        let i = |v: usize| c_int::try_from(v).ok();
+        let mut bytes = 0usize;
+        // SAFETY: only `bytes` is written.
+        let rc = unsafe { query(i(n)?, i(c)?, i(t)?, i(h)?, i(w)?, i(groups)?, &mut bytes) };
+        (rc == 0).then_some(bytes)
+    }
+
+    /// GroupNorm over each frame and SiLU (`norm`: groups, eps, weight, bias), then `front` zero frames and mirrored
+    /// `edges` (left, right, top, bottom), in one pass over `x` (`[N, T, H, W, C]`). Without `norm` it only pads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_silu_pad3d(
+        &self,
+        dtype: crate::DType,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        [n, t, h, w, c]: [usize; 5],
+        norm: Option<(usize, f32, CuDevicePtr, CuDevicePtr)>,
+        front: usize,
+        [left, right, top, bottom]: [usize; 4],
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let launch = self
+            .sidecar
+            .quant()
+            .ck_group_norm_pad3d
+            .ok_or_else(|| Error::Unsupported("the loaded kernel library has no group_norm_silu_pad3d".into()))?;
+        let code = match dtype {
+            crate::DType::Fp16 => 1,
+            crate::DType::Bf16 => 2,
+            dt => return Err(Error::Unsupported(format!("group_norm_silu_pad3d on {dt}"))),
+        };
+        let (groups, eps, gamma, beta) = norm.unwrap_or((1, 0.0, 0, 0));
+        // SAFETY: the caller supplies live buffers of these shapes and a workspace of the size the query gave.
+        check_cu("group_norm_silu_pad3d", unsafe {
+            launch(
+                x as *const c_void,
+                gamma as *const c_void,
+                beta as *const c_void,
+                out as *mut c_void,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                std::ptr::null(),
+                n as c_int,
+                c as c_int,
+                t as c_int,
+                h as c_int,
+                w as c_int,
+                groups as c_int,
+                eps,
+                left as c_int,
+                right as c_int,
+                top as c_int,
+                bottom as c_int,
+                front as c_int,
+                c_int::from(norm.is_some()),
+                0,
+                (w * c) as i64,
+                code,
+                stream.raw(),
+            )
+        })
+    }
+
     /// One cuDNN 9 5D NCDHW Conv3d launch on caller-planned NDHWC scratch and workspace (sized by
     /// [`Self::conv3d_cudnn_bytes`]); never allocates. `Ok(false)` when cuDNN is absent or
     /// declines the shape, so the caller can fall back; buffers found too small are an error.
@@ -6443,54 +6583,6 @@ impl StrassenKernelOps {
             None,
             stream,
         )
-    }
-
-    /// Pre-build and cache a cuDNN 9 bottom-right causal SDPA execution plan OUTSIDE CUDA Graph capture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cudnn_sdpa_causal_prepare(
-        &self,
-        batch: i32,
-        heads: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        v_seq_stride: i64,
-        o_seq_stride: i64,
-    ) -> Result<()> {
-        validate_causal_sdpa_dims("cudnn_sdpa_causal_prepare", batch, heads, seq_q, seq_k, head_dim)?;
-        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
-            )
-        })?;
-        let func = cudnn.sdpa_causal_prepare.ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
-            )
-        })?;
-        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
-        // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
-        let rc = unsafe {
-            func(
-                batch,
-                heads,
-                seq_q,
-                seq_k,
-                head_dim,
-                q_seq_stride,
-                k_seq_stride,
-                v_seq_stride,
-                o_seq_stride,
-            )
-        };
-        if rc == 801 {
-            return Err(Error::Unsupported(format!(
-                "cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
-            )));
-        }
-        check_cu("cudnn_sdpa_causal_prepare", rc)
     }
 
     /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`) with explicit
@@ -14172,27 +14264,6 @@ pub struct GgmlGdnLaunch {
     pub rq3: i32,
     pub kda: bool,
     pub allow_mma_prefill: bool,
-}
-
-/// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv`.
-#[derive(Debug, Clone, Copy)]
-pub struct GgmlSsmConvLaunch {
-    pub src0: CuDevicePtr,
-    pub src1: CuDevicePtr,
-    pub bias: Option<CuDevicePtr>,
-    pub dst: CuDevicePtr,
-    pub src0_nb0: i32,
-    pub src0_nb1: i32,
-    pub src0_nb2: i32,
-    pub src1_nb1: i32,
-    pub dst_nb0: i32,
-    pub dst_nb1: i32,
-    pub dst_nb2: i32,
-    pub nc: i32,
-    pub nr: i32,
-    pub n_t: i32,
-    pub n_s: i32,
-    pub apply_silu: bool,
 }
 
 /// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv_state`.

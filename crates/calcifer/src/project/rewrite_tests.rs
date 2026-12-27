@@ -860,7 +860,9 @@ fn a_take_that_is_ready_waits_for_no_rewrite() {
             let sent = went.map(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"].clone());
             assert_eq!(sent, words.map(|words| json!(words)));
             until("ended", || rewrite().unwrap().status.is_some()).await;
-            assert!(says().values().all(|rewriting| !rewriting));
+            // One that's sent has its new words. A stopped one is rewritten until its walk lets go of it, which is later than its stop.
+            assert!(words.is_none() || says().get("shot") != Some(&true));
+            until("let go", || says().values().all(|rewriting| !rewriting)).await;
             api.down().await.unwrap();
         }
     });

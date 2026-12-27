@@ -1180,15 +1180,6 @@ STRASSEN_EXPORT int cudnn_sdpa_prepare_desc(
     if (desc == nullptr) return static_cast<int>(cudaErrorInvalidValue);
     return strassen_cudnn::prepare_sdpa_desc_impl(*desc, out_workspace_bytes);
 }
-STRASSEN_EXPORT int cudnn_sdpa_causal_prepare(
-    int b, int h, int sq, int sk, int d, int64_t qs, int64_t ks, int64_t vs, int64_t os) {
-    if (b <= 0 || h <= 0 || sq <= 0 || sk <= 0 || d <= 0) return static_cast<int>(cudaErrorInvalidValue);
-    StrassenCudnnSdpaDesc desc{};
-    desc.dtype = StrassenCudnnSdpaDesc::DTYPE_BF16;
-    desc.batch = b; desc.h_q = h; desc.h_kv = h; desc.seq_q = sq; desc.seq_k = sk; desc.head_dim = d;
-    desc.causal = 1; desc.q_seq_stride = qs; desc.k_seq_stride = ks; desc.v_seq_stride = vs; desc.o_seq_stride = os;
-    return strassen_cudnn::prepare_sdpa_desc_impl(desc, nullptr);
-}
 
 STRASSEN_EXPORT int cudnn_sdpa_bf16(
     const void* q, const void* k, const void* v, void* out, int b, int h, int sq, int sk, int d,
@@ -1290,11 +1281,6 @@ STRASSEN_EXPORT int cudnn_conv2d_f16_ex(
         strassen_cudnn::kDtHalf, x, w, y, n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw,
         scratch, scratch_bytes, ws, ws_bytes, stream);
 }
-STRASSEN_EXPORT int cudnn_conv2d_bf16(
-    const void* x, const void* w, void* y, int n, int ci, int hi, int wi, int co, int kh, int kw,
-    int sh, int sw, int ph, int pw, int dh, int dw, void* ws, size_t ws_bytes, cudaStream_t stream) {
-    return cudnn_conv2d_bf16_ex(x, w, y, n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, nullptr, 0, ws, ws_bytes, stream);
-}
 STRASSEN_EXPORT int cudnn_conv2d_f16(
     const void* x, const void* w, void* y, int n, int ci, int hi, int wi, int co, int kh, int kw,
     int sh, int sw, int ph, int pw, int dh, int dw, void* ws, size_t ws_bytes, cudaStream_t stream) {
@@ -1353,14 +1339,6 @@ STRASSEN_EXPORT int cudnn_conv3d_ndhwc_f16(
     void* ws, size_t ws_bytes, cudaStream_t stream) {
     return strassen_cudnn::execute_conv3d_ndhwc_impl(
         x, w, y, strassen_cudnn::kDtHalf, 2u, n, ci, di, hi, wi, co, kt, kh, kw,
-        st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, ws, ws_bytes, stream);
-}
-STRASSEN_EXPORT int cudnn_conv3d_ndhwc_f32(
-    const void* x, const void* w, void* y, int n, int ci, int di, int hi, int wi, int co, int kt, int kh, int kw,
-    int st, int sh, int sw, int ptl, int ptr, int ph, int pw, int dlt, int dlh, int dlw,
-    void* ws, size_t ws_bytes, cudaStream_t stream) {
-    return strassen_cudnn::execute_conv3d_ndhwc_impl(
-        x, w, y, strassen_cudnn::kDtFloat, 4u, n, ci, di, hi, wi, co, kt, kh, kw,
         st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, ws, ws_bytes, stream);
 }
 STRASSEN_EXPORT int cudnn_conv3d_bf16_ex(

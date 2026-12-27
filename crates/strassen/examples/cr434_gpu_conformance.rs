@@ -5598,7 +5598,7 @@ fn case_10_pinned_dma_and_fence(
     backend.prepare(&graph, &plan).map_err(|e| e.to_string())?;
     for (slot, weights, bytes) in &h2d_ops {
         backend
-            .weight_h2d(*slot, weights, *bytes)
+            .weight_h2d(*slot, weights, &[], *bytes)
             .map_err(|e| format!("dma warmup weight_h2d: {e}"))?;
     }
     let _ = engine.sync_copy();
@@ -5611,7 +5611,7 @@ fn case_10_pinned_dma_and_fence(
     let t_steady = Instant::now();
     for (slot, weights, bytes) in &h2d_ops {
         backend
-            .weight_h2d(*slot, weights, *bytes)
+            .weight_h2d(*slot, weights, &[], *bytes)
             .map_err(|e| format!("dma steady weight_h2d: {e}"))?;
     }
     let _ = engine.sync_copy();

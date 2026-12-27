@@ -14,12 +14,14 @@ use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
+use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::exec::cuda_backend::attention::ASKED;
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
+use crate::exec::graph::NodeId;
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
@@ -318,6 +320,40 @@ static STACKED: Lm = Lm {
         mode: DraftMode::ShiftedOwnKv,
         round_cost: |_| Some(1.86),
     }),
+    chat_dialect: None,
+};
+
+/// The output matrix of [`TOPPED`], in parts as large as a block, so that no step has larger activations than another.
+const OUT_PARTS: [&str; 3] = ["heavy_out.0", "heavy_out.1", "heavy_out.2"];
+
+/// What its encoder of pictures reads.
+const EYE_PARTS: [&str; 3] = ["heavy_eye.0", "heavy_eye.1", "heavy_eye.2"];
+
+/// [`STACKED`] with a large output matrix, which only a step that returns logits reads, and a large encoder of pictures.
+static TOPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        x = block(o, x, p, kv, average, true)?;
+        for part in OUT_PARTS.iter().filter(|_| p.needs_logits()) {
+            x = weighed(o, x, part, LAYER)?;
+        }
+        out(o, x, p, "lm_head")
+    },
+    media: Some(MediaModel {
+        layout: picture_layout,
+        encode: |o, a| {
+            let mut rows = picture_rows(o, a)?;
+            for part in EYE_PARTS {
+                rows.primary = weighed(o, rows.primary, part, LAYER)?;
+            }
+            Ok(rows)
+        },
+        positions: None,
+    }),
+    draft: None,
     chat_dialect: None,
 };
 
@@ -974,6 +1010,71 @@ fn only_the_first_word_tries_a_plan_that_finds_no_room() {
     }
 }
 
+/// Only the last step of a prompt reads the output matrix. Once the one before pushed that out for blocks of its own, and the last
+/// one those for the matrix: 1.3 GB for each question to a 27B at 15 GiB. Fails if a question loads anything again.
+///
+/// A long prompt's earlier pieces have no use for that room: each would copy the blocks in that it could have kept. Fails if they
+/// copy more than where the matrix isn't loaded yet.
+#[test]
+fn a_question_pushes_nothing_out_that_its_answer_reads() {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(OUT_PARTS.map(str::to_owned)).chain(EYE_PARTS.map(str::to_owned)) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit, prompt: &dyn Fn(&SessionRequestHost<'_>) -> Tokens| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let moved = |session: &AuthorSession| {
+            let stats = session.stats();
+            [stats.pinned_bytes_uploaded_total, stats.streamed_bytes_h2d_total]
+        };
+        let before = moved(session);
+        let mut host = host_of(session, &store, &names);
+        let prompt = prompt(&host);
+        let said = with_request(&mut host, |req| {
+            let mut s = in_pieces(req, 8);
+            say(&TOPPED, req, &mut s, Prompt(prompt), 6, DraftPolicy::Off).unwrap()
+        });
+        drop(host);
+        let [loaded, copied] = moved(session);
+        (said.tokens, loaded - before[0], copied - before[1])
+    };
+    let answer = |session: &mut AuthorSession, limit, ids: &[u32]| ask(session, limit, &|_| Tokens::from_ids(ids));
+    let questions: Vec<_> = (2..6).map(|first| [first, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]).collect();
+    let mut whole = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let want: Vec<_> = questions.iter().map(|ids| answer(&mut whole, None, ids).0).collect();
+    let long = words(43);
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let first = [7, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12];
+        // What a card holds that isn't counted one by one, such as whole pages, is more than a few of these blocks.
+        const LIMIT: u64 = 1 << 30;
+        answer(&mut session, Some(LIMIT), &first);
+        let beside = LIMIT - session.backend().room_for_model().unwrap();
+        let limit = Some(whole.peak_plan_vram_bytes() - 2 * LAYER_BYTES + beside);
+        answer(&mut session, limit, &first);
+        for (ids, want) in questions.iter().zip(&want) {
+            let (said, loaded, _) = answer(&mut session, limit, ids);
+            assert_eq!(&said, want);
+            assert!(session.stats().streamed_bytes_h2d_last_run > 0, "all blocks have room");
+            assert_eq!(loaded, 0, "{} blocks", loaded as f64 / LAYER_BYTES as f64);
+        }
+        // What encoded a new picture leaves for the blocks before the answer comes.
+        let (_, _, copied) = answer(&mut session, limit, &words(9));
+        for shade in [3, 5] {
+            let about = |host: &SessionRequestHost<'_>| about_a_picture(host, shade);
+            let (said, _, with_picture) = ask(&mut session, limit, &about);
+            assert_eq!(said, ask(&mut whole, None, &about).0);
+            let blocks = [with_picture, copied].map(|bytes| bytes / LAYER_BYTES);
+            assert!(with_picture <= copied, "{blocks:?} blocks copied with a picture and without");
+        }
+        let (said, _, copied) = answer(&mut session, limit, &long);
+        let first = answer(&mut session_with(engine, &store), limit, &long);
+        assert_eq!(said, first.0);
+        assert!(copied <= first.2, "{} blocks copied, {} at first", copied / LAYER_BYTES, first.2 / LAYER_BYTES);
+    }
+}
+
 /// Once blocks took all the room, the draft head never got any, and answers went on undrafted. But where all blocks stay
 /// without it none leaves for it, also if the answer was to be drafted: copying one for each step costs far more.
 #[test]
@@ -1589,6 +1690,84 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
     });
 }
 
+/// As a picture's references are read: a pass makes keys, and every step reads them all.
+#[test]
+fn large_keys_are_held_once_and_read_where_they_lie() {
+    const ROWS: usize = 5 << 16;
+    const LAYERS: usize = 8;
+    const NEW: usize = 1024;
+    /// Small whole numbers, so that every sum is exact.
+    fn row(at: usize) -> f32 {
+        (at % 97) as f32
+    }
+    fn keys_of<'r>(req: &mut Request<'r>, times: f32) -> AuthorResult<Vec<Tensor<'r>>> {
+        let x: Vec<f32> = (0..ROWS * D).map(|at| times * row(at)).collect();
+        let x = block_on(req.import(HostTensor::from_f32(&x, [ROWS, D])?))?;
+        let mut keys = block_on(req.compute_many(&x, |o, x| {
+            let (o, mut h, mut keys) = (o.slot("m")?, x, Vec::new());
+            for i in 0..LAYERS {
+                h = o.block(i, "layers", |o| {
+                    let key = o.reshape(o.linear("same", h, D)?, [1, ROWS, D])?;
+                    keys.push(key);
+                    o.add(o.reshape(key, [ROWS, D])?, x)
+                })?;
+            }
+            keys.push(h);
+            Ok(keys)
+        }))?;
+        keys.pop();
+        Ok(keys)
+    }
+    let (store, names) = weights();
+    let same: Vec<f32> = (0..D * D).map(|i| (i % (D + 1) == 0) as u8 as f32).collect();
+    for i in 0..LAYERS {
+        store.insert_f32("m", format!("layers.{i}.same.weight"), [D, D], &same).unwrap();
+    }
+    // As it is, with each captured graph that moved compared to a new one, and with a first pass that lacks memory
+    // halfway, so that a lower plan makes the keys.
+    let ways = [(false, None), (true, None), (false, Some(NodeId(9)))];
+    for engine in engines().into_iter().filter(|engine| engine.is_cuda()) {
+        let drains = ways.map(|(check, lacks)| {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            session.backend_mut().check_followed_graphs = check;
+            let mut host = host_of(&mut session, &store, &names);
+            host.session_mut().backend_mut().inject_oom_once_at_node = lacks;
+            let grid = Grid::Times { t: vec![0.0, 0.25, 0.5, 0.75, 1.0], increasing: true };
+            let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity).unwrap();
+            with_request(&mut host, |req| {
+                // Both at once, so that the second picture's are in other places.
+                let keys = [keys_of(req, 1.0)?, keys_of(req, 2.0)?];
+                for (i, key) in keys.iter().flatten().enumerate() {
+                    let got = block_on(req.readback(key))?.to_f32()?;
+                    let of = ((i / LAYERS + 1) * (i % LAYERS + 1)) as f32;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(at)), "key {i}");
+                }
+                for (times, keys) in [(1.0, &keys[0]), (2.0, &keys[1]), (1.0, &keys[0])] {
+                    let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
+                    let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
+                        let mut sum = x;
+                        for key in keys {
+                            let all = o.concat(&[key, sum], 1)?;
+                            sum = o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)?;
+                        }
+                        o.add(sum, o.scale(x, -1.0)?)
+                    }))?;
+                    let got = block_on(req.readback(&done))?.to_f32()?;
+                    let of = times * (LAYERS * (LAYERS + 1) / 2) as f32;
+                    let first = (ROWS - NEW) * D;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(first + at)), "the sum of picture {times}");
+                }
+                AuthorResult::Ok(())
+            })
+            .unwrap();
+            let keys = (LAYERS * ROWS * D * 4) as u64;
+            assert!(host.session().peak_plan_vram_bytes() < keys, "a plan has room for all keys");
+            host.session().backend().stats().drain_count
+        });
+        assert!(drains[2] > drains[0], "the pass didn't lack memory: {drains:?}");
+    }
+}
+
 #[test]
 fn a_chat_that_grows_keeps_its_plan() {
     everywhere(|host, model| {
@@ -2115,7 +2294,7 @@ fn kept_graphs_leave_before_weights_do() {
         let (want, before) = answer(host);
         assert!(before.captured_graph_count > 0);
         // The prompt, which has no graph of its own, lacks memory.
-        let first = crate::exec::graph::NodeId(0);
+        let first = NodeId(0);
         host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
         let (said, after) = answer(host);
         assert_eq!(said, want);

@@ -4,7 +4,7 @@
 use api::canonical_prompt::CanonicalPrompt;
 use cozy_plugin_spec::{
     ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat,
-    SlotSpec,
+    SlotSpec, ph3_upsampler::edits_picture_1,
 };
 use serde_json::{Map, Value};
 
@@ -95,26 +95,6 @@ fn find_slot<'a>(spec: &'a ModelSpec, entrypoint: Option<&str>, leaf: &str) -> O
     spec.slots.iter().find(|s| s.name.eq_ignore_ascii_case(leaf))
 }
 
-fn append_slot_components(slot: Option<&SlotSpec>, checkpoint: String) -> String {
-    if !api::model_ref::components(&checkpoint).1.is_empty() {
-        return checkpoint;
-    }
-    let components: Vec<&str> = slot
-        .map(|s| {
-            s.components
-                .iter()
-                .copied()
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if components.is_empty() || (components.len() == 1 && components[0] == "model") {
-        return checkpoint;
-    }
-    format!("{checkpoint}:{}", components.join(","))
-}
-
 /// Resolve the official native prompt rewriter plan for `target_model` from `cozy-model-catalog`.
 pub fn resolve_official_plan(
     target_model: Option<&str>,
@@ -160,7 +140,7 @@ pub fn resolve_official_plan(
             .slots_for(has_images)
             .iter()
             .find_map(|want| find_slot(spec, entrypoint.as_deref(), want));
-        append_slot_components(matched_slot, ov.to_owned())
+        api::model_ref::with_components(ov, matched_slot.map_or(&[], |slot| slot.components))
     } else {
         nr.slots_for(has_images)
             .iter()
@@ -168,7 +148,7 @@ pub fn resolve_official_plan(
                 let slot = find_slot(spec, entrypoint.as_deref(), want)?;
                 let default_ref = slot.default_ref?.trim();
                 (!default_ref.is_empty())
-                    .then(|| append_slot_components(Some(slot), default_ref.to_owned()))
+                    .then(|| api::model_ref::with_components(default_ref, slot.components))
             })
             .ok_or_else(|| format!("official prompt enhancer slot is unavailable for {target}"))?
     };
@@ -252,15 +232,29 @@ pub fn format_official_prompts(
             Some(ar) => format!("{prefix}{ar}{sep}{draft}"),
             None => draft.to_owned(),
         },
-        NativeUserFormat::MediaHeaderPrefix { item_template } => {
-            let mut lines: Vec<String> = canonical
+        NativeUserFormat::MediaHeaderPrefix {
+            item_template,
+            draft_prefix,
+        } => {
+            let mut out = String::new();
+            for m in canonical
                 .media
                 .iter()
                 .filter(|m| m.kind.eq_ignore_ascii_case("image"))
-                .map(|m| item_template.replace("{n}", &m.slot.to_string()))
-                .collect();
-            lines.push(draft.to_owned());
-            lines.join("\n")
+            {
+                out.push_str(&item_template.replace("{n}", &m.slot.to_string()));
+            }
+            let trimmed = draft.trim();
+            if let Some(prefix) = draft_prefix
+                && edits_picture_1(canonical.is_edit(), canonical.media.len())
+            {
+                let lead = prefix.trim_end();
+                if !trimmed.starts_with(lead) && !trimmed.starts_with("subject_definitions:") {
+                    out.push_str(prefix);
+                }
+            }
+            out.push_str(trimmed);
+            out
         }
     };
     (system, user)
@@ -285,6 +279,11 @@ pub fn unwrap_native_output_structured(
     match cfg {
         NativeOutputUnwrapSpec::None => NativeUnwrapResult {
             prompt: trimmed.to_owned(),
+            aspect_ratio: None,
+        },
+        NativeOutputUnwrapSpec::Ph3Upsampler => NativeUnwrapResult {
+            prompt: cozy_plugin_spec::ph3_upsampler::validate_ph3_upsampler_output(raw, false)
+                .unwrap_or_else(|| trimmed.to_owned()),
             aspect_ratio: None,
         },
         NativeOutputUnwrapSpec::JsonField(keys) => NativeUnwrapResult {
@@ -423,6 +422,10 @@ mod tests {
         let mm = resolve_official_plan(Some("minimax-h3-image/generate"), &t2i, false, None, &[])
             .expect("minimax-h3-image official plan");
         assert_eq!(mm.checkpoint, "minimaxai/minimax-h3-image-pe@0.1.0");
+        // Calcifer sends that checkpoint by its name, so that a quote reads it: the same plan.
+        for (target, has_images, plan) in [("p-h3-image/generate", false, &ph3), ("flux.3-klein/image", false, &klein), ("qwen-image-2/image", false, &qwen_t2i), ("qwen-image-2/image", true, &qwen_i2i), ("minimax-h3-image/generate", false, &mm)] {
+            assert_eq!(&resolve_official_plan(Some(target), &t2i, has_images, Some(&plan.checkpoint), &[]).unwrap(), plan);
+        }
 
         assert!(
             resolve_official_plan(Some("flux.3-klein/upscale"), &t2i, false, None, &[]).is_err(),
@@ -487,5 +490,74 @@ mod tests {
         );
         assert_eq!(r3.prompt, "Keep composition.");
         assert_eq!(r3.aspect_ratio, None);
+    }
+
+    #[test]
+    fn ph3_official_plan_formats_inline_i2i_media_headers_without_stray_newlines() {
+        let mk = |prompt: &str, count: usize| CanonicalPrompt {
+            prompt: prompt.into(),
+            media: (1..=count)
+                .map(|slot| api::canonical_prompt::CanonicalMedia {
+                    slot,
+                    role: if slot == 1 { "edit".into() } else { "reference".into() },
+                    kind: "image".into(),
+                    label: format!("<Picture {slot}>"),
+                    asset: format!("sha256:{slot:04}"),
+                    description: None,
+                })
+                .collect(),
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+        };
+
+        let single = resolve_official_plan(
+            Some("p-h3-image/generate"),
+            &mk("turn the sky into golden sunset", 1),
+            true,
+            None,
+            &[],
+        )
+        .expect("p-h3-image i2i plan");
+        assert_eq!(
+            single.user,
+            "<Picture 1>: <__media__>Edit <Picture 1>. turn the sky into golden sunset"
+        );
+        assert_eq!(single.unwrap, NativeOutputUnwrapSpec::Ph3Upsampler);
+
+        let multi = resolve_official_plan(
+            Some("p-h3-image/generate"),
+            &mk("put the red scarf from <Picture 2> onto <Picture 1>", 2),
+            true,
+            None,
+            &[],
+        )
+        .expect("p-h3-image multi-picture i2i plan");
+        assert_eq!(
+            multi.user,
+            "<Picture 1>: <__media__><Picture 2>: <__media__>Edit <Picture 1>. put the red scarf from <Picture 2> onto <Picture 1>"
+        );
+
+        let already_prefixed = resolve_official_plan(
+            Some("p-h3-image/generate"),
+            &mk("Edit <Picture 1>. add falling snow", 1),
+            true,
+            None,
+            &[],
+        )
+        .expect("no double Edit prefix");
+        assert_eq!(
+            already_prefixed.user,
+            "<Picture 1>: <__media__>Edit <Picture 1>. add falling snow"
+        );
+
+        // `<name>` only uses a picture (#4806).
+        let mut plain = mk("<Picture 1> reads in a cafe", 1);
+        plain.media[0].role = "reference".into();
+        let plain = resolve_official_plan(Some("p-h3-image/generate"), &plain, true, None, &[]).unwrap();
+        assert_eq!(plain.user, "<Picture 1>: <__media__><Picture 1> reads in a cafe");
     }
 }

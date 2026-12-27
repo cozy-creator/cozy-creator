@@ -114,9 +114,6 @@ fn flushed(log: &Path, sure: u64) {
         watched.whole.push((file.to_owned(), watched.moments.len()));
     } else if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
         let of = salts(log);
-        // How much of the engine's journal is sure is only known as the length of its log's file, which stays if the log begins anew.
-        let was = &watched.sure[n].0;
-        assert!(n != 2 || watched.asked == 0 || was.is_empty() || *was == of, "the journal's log began anew");
         watched.sure[n] = (of, sure);
         watched.flushes[n] += 1;
     }

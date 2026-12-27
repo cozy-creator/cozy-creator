@@ -1092,6 +1092,18 @@ pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
     format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
 }
 
+/// Why a rewrite made ahead isn't sent to `on`, by its quote (none: the machine gave none, or the Hub didn't say how large its model is):
+/// nobody pressed anything yet, and that model can be 37 GB.
+pub(crate) fn not_ahead(on: &On, offer: Option<&Offer>) -> Option<String> {
+    let why = match offer.map(|offer| offer.fetch_bytes) {
+        Some(0) => return None,
+        Some(bytes) => format!("has to download {} for it first", crate::bytes(bytes as f64)),
+        None => "may not have the model for it".to_owned(),
+    };
+    let here = if on.is_local() { "This computer".to_owned() } else { on.to_string() };
+    Some(format!("{here} {why}; prompt enhancement will run when you press Render."))
+}
+
 /// What a machine's refusal says of it (`it has 1 GPU in service, …`), with its name.
 fn refused_line(offer: &Offer, otherwise: &str) -> String {
     let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };

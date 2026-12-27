@@ -1352,6 +1352,8 @@ pub(crate) trait RequestHost {
     /// to complete before releasing per-step ephemerals, committing state, or emitting
     /// `on_progress`. No-op on CPU hosts.
     fn sync_compute(&mut self) -> AuthorResult<()>;
+    /// Whether a tensor lies on the GPU, where kernels can read it.
+    fn is_on_card(&self, handle_id: u64) -> bool;
     fn is_cuda_host(&self) -> bool;
     fn supports_device_argmax(&self) -> bool;
     /// Whether nobody else holds the handle's tensor, or [`Self::write_behind`] let its chat write there.
@@ -1387,12 +1389,14 @@ pub(crate) trait RequestHost {
     /// If the device has no room for more state of the chat that keeps these, other chats' leaves before them.
     fn leave_last(&mut self, state: &[u64]);
     /// Runs one step of a language model: `graph.outputs[0]` comes back to the host if
-    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads.
+    /// `first_to_host`, the rest stay on the device. `next` is how many tokens the step after it reads, and `ends_prompt`
+    /// whether a prompt ends with this one or the next.
     fn run_lm_graph(
         &mut self,
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
         first_to_host: bool,
+        ends_prompt: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
         drafted: Drafted<'_>,
@@ -1604,6 +1608,11 @@ pub(crate) trait RequestHost {
     fn emit_tap(&mut self, name: &str, tensor: &HostTensor) -> AuthorResult<()>;
     fn dense_attention(&self) -> DenseAttention;
     fn inference_profile(&self) -> crate::adapter::InferenceProfile;
+    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
+    fn swap_request_loras(
+        &mut self,
+        stack: Vec<(String, crate::author::AdapterOverlay)>,
+    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>>;
     fn set_output_meta(&mut self, key: &str, value: serde_json::Value);
     fn push_warning(&mut self, warning: serde_json::Value);
     fn record_encoded_video_meta(
@@ -2676,6 +2685,64 @@ impl<'r> Request<'r> {
         self.host.borrow_mut().memory_phase(phase)
     }
 
+    /// Temporarily filter the active request LoRA stack for a sub-stage (for example Orbit's
+    /// ORB360-free 5 s bridge shot), capturing the live stack directly from the session
+    /// (preserving caller LoRAs without sharing `ResolvedRequestAdapters::loras`) and
+    /// unconditionally restoring the exact previous stack before returning.
+    pub async fn with_filtered_loras<T>(
+        &mut self,
+        mut keep: impl FnMut(&crate::adapter::LoraAdapter) -> bool,
+        f: impl AsyncFnOnce(&mut Self) -> AuthorResult<T>,
+    ) -> AuthorResult<T> {
+        let current = self.host.borrow().request_loras()?;
+        let mut changed = false;
+        let mut filtered_stack = Vec::with_capacity(current.len());
+        for (name, ov) in &current {
+            let total = ov.loras.len();
+            let kept: Vec<_> = ov
+                .loras
+                .adapters()
+                .iter()
+                .filter(|ad| keep(ad))
+                .cloned()
+                .collect();
+            if kept.len() == total {
+                filtered_stack.push((name.clone(), ov.clone()));
+            } else {
+                changed = true;
+                if !kept.is_empty() {
+                    let mut set = crate::adapter::LoraSet::empty();
+                    for ad in kept {
+                        set.push(ad);
+                    }
+                    filtered_stack.push((
+                        name.clone(),
+                        crate::author::AdapterOverlay {
+                            loras: Arc::new(set),
+                            slot: ov.slot.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+        if !changed {
+            return f(self).await;
+        }
+        let prev = self.host.borrow_mut().swap_request_loras(filtered_stack)?;
+        let res = f(self).await;
+        if let Err(restore_err) = self.host.borrow_mut().swap_request_loras(prev) {
+            tracing::error!(
+                error = %restore_err,
+                "failed to restore previous request LoRA stack after scoped filter"
+            );
+            return match res {
+                Err(err) => Err(err),
+                Ok(_) => Err(restore_err),
+            };
+        }
+        res
+    }
+
     /// Look up a typed host-owned immutable session/request resource by key.
     pub fn host_resource<T: Any + Send + Sync + 'static>(&self, key: &str) -> Option<Arc<T>> {
         self.host
@@ -3682,6 +3749,7 @@ impl<'r> Request<'r> {
                 },
             )?
         };
+        let graph = large_outputs_leave(graph);
         let resolved_dynamic = collect_ordered_dynamic_inputs(
             op_name,
             &graph,
@@ -4356,6 +4424,8 @@ impl<'r> Request<'r> {
         let mut in_handles = Vec::with_capacity(old_handles.len() + input_handles.len());
         in_handles.extend_from_slice(&old_handles);
         in_handles.extend_from_slice(&input_handles);
+        let stay = self.inputs_in_place(&graph, state_count, &input_handles[..bound_inputs.len()]);
+        let graph = if stay.is_empty() { graph } else { graph.with_in_place(stay).with_room_beside() };
 
         // Fast path: direct unaliased in-place `write_slice` state update with minimal undo region.
         if !has_extra_output {
@@ -4824,6 +4894,19 @@ impl<'r> Request<'r> {
         )
     }
 
+    /// Which inputs a step can read where they lie, instead of from a copy in its working memory: those on the card, and
+    /// those that only one block reads, which its plan brings there. `handles` are those of the inputs from `first` on,
+    /// which it doesn't change. Asked before each step: between two, they can go to host memory.
+    fn inputs_in_place(&self, graph: &OpGraph, first: usize, handles: &[u64]) -> BTreeSet<ValId> {
+        let h = self.host.borrow();
+        let read = graph.large_inputs_of_blocks();
+        let steady = graph.inputs[first..].iter().copied().zip(handles.iter().copied());
+        let mut steady: BTreeMap<ValId, u64> = steady.filter(|(val, _)| read.contains(val)).collect();
+        let travel = if h.is_cuda_host() { graph.of_one_block(steady.keys().copied().collect()) } else { BTreeMap::new() };
+        steady.retain(|val, &mut handle| travel.contains_key(val) || h.is_on_card(handle));
+        held_once(graph, steady.into_keys().collect()).unwrap_or_default()
+    }
+
     /// Unified device-resident sampling loop backing both [`Request::sample`] and
     /// [`Request::sample_streams`] (plus their resumable `cr-497` variants).
     #[allow(clippy::too_many_arguments)]
@@ -5051,8 +5134,14 @@ impl<'r> Request<'r> {
                         recorded_cases.len() - 1
                     };
 
+                    let first_cond = state_count + 4 + extra_scalars_len;
+                    let case = &mut recorded_cases[case_idx];
+                    let stay = self.inputs_in_place(&case.graph, first_cond, &cond_handles);
+                    if stay != case.graph.in_place {
+                        case.graph = case.graph.clone().with_in_place(stay).with_room_beside();
+                    }
                     let case = &recorded_cases[case_idx];
-                    let base_dynamic = state_count + 4 + extra_scalars_len + cond_handles.len();
+                    let base_dynamic = first_cond + cond_handles.len();
                     let mut in_handles = Vec::with_capacity(case.graph.inputs.len());
                     {
                         let h = self.host.borrow();
@@ -5728,6 +5817,35 @@ fn lineage_for_dynamic_input(item: &ResolvedDynamicInput) -> [u8; 32] {
     }
 }
 
+/// From so many bytes on it's worth the few milliseconds of launching a pass's kernels one by one, or of capturing a
+/// step's graph anew for the next request, that its working memory doesn't hold a second copy of them.
+const WORTH_HOLDING_ONCE: u64 = 512 << 20;
+
+fn held_once(graph: &OpGraph, vals: BTreeSet<ValId>) -> Option<BTreeSet<ValId>> {
+    let bytes = vals.iter().filter_map(|&val| graph.value_desc(val)?.byte_len().ok());
+    (bytes.sum::<u64>() >= WORTH_HOLDING_ONCE).then_some(vals)
+}
+
+/// What a pass makes for later ones and is done with before it ends, such as each block's keys and values.
+fn large_outputs_leave(graph: OpGraph) -> OpGraph {
+    // No merged step makes an output of these.
+    let own_step = |op: &OpKind| {
+        matches!(op, OpKind::QkNormRope { .. } | OpKind::Reshape { .. } | OpKind::Slice { .. } | OpKind::Permute { .. })
+    };
+    let read: BTreeSet<ValId> = graph.nodes.iter().flat_map(|node| node.inputs.iter().copied()).collect();
+    let made: BTreeSet<ValId> = graph
+        .nodes
+        .iter()
+        .filter(|node| own_step(&node.op))
+        .flat_map(|node| node.outputs.iter().copied())
+        .filter(|val| read.contains(val) && graph.outputs.contains(val))
+        .collect();
+    match held_once(&graph, made) {
+        Some(leaving) => graph.with_leaving(leaving).with_room_beside(),
+        None => graph,
+    }
+}
+
 fn materialize_bound_handles_raw<'r>(
     host: &SharedHost<'r>,
     items: &[BoundInput<'r>],
@@ -6021,6 +6139,10 @@ pub struct SessionRequestHost<'a> {
     card_bytes: Option<u64>,
     #[cfg(test)]
     free_gpu_override: Option<u64>,
+    /// If set, all tensors count as on a GPU, but for the second run's: they went to host memory before it. How many inputs
+    /// each run reads where they lie, and how many outputs leave the working memory early.
+    #[cfg(test)]
+    as_on_card: Option<Vec<(usize, usize)>>,
     #[cfg(any(test, feature = "test-hooks"))]
     speculative_repair_fault: Arc<Mutex<Option<&'static str>>>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -6111,6 +6233,8 @@ impl<'a> SessionRequestHost<'a> {
             card_bytes: None,
             #[cfg(test)]
             free_gpu_override: None,
+            #[cfg(test)]
+            as_on_card: None,
             #[cfg(any(test, feature = "test-hooks"))]
             speculative_repair_fault: Arc::new(Mutex::new(None)),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -6982,6 +7106,21 @@ impl RequestHost for SessionRequestHost<'_> {
         }
     }
 
+    fn request_loras(&self) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
+        Ok(self.session.adapter_stack())
+    }
+
+    fn swap_request_loras(
+        &mut self,
+        stack: Vec<(String, crate::author::AdapterOverlay)>,
+    ) -> AuthorResult<Vec<(String, crate::author::AdapterOverlay)>> {
+        let prev = self.session.adapter_stack();
+        if self.session.weights().is_some() {
+            self.session.set_adapter_stack(stack)?;
+        }
+        Ok(prev)
+    }
+
     fn drop_queue(&self) -> Arc<Mutex<Vec<u64>>> {
         Arc::clone(&self.drop_queue)
     }
@@ -7303,8 +7442,18 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         input_handles: &[u64],
     ) -> AuthorResult<Vec<HandleRecord>> {
+        #[cfg(test)]
+        let on_cpu = self.as_on_card.as_mut().map(|runs| {
+            runs.push((graph.in_place.len(), graph.leaving.len()));
+            assert_eq!(graph.beside, graph.clone().with_room_beside().beside, "plans leave room for both");
+            // The CPU reads copies only.
+            graph.clone().with_in_place(BTreeSet::new())
+        });
+        #[cfg(test)]
+        let graph = on_cpu.as_ref().unwrap_or(graph);
         self.ensure_device_ready()?;
         self.reclaim_dropped_handles();
+        self.session.backend_mut().yield_gate.clone_from(&self.yield_gate);
         if input_handles.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
                 op: "SessionRequestHost::run_graph_handles".into(),
@@ -7318,7 +7467,11 @@ impl RequestHost for SessionRequestHost<'_> {
         let mut input_map: BTreeMap<ValId, ExecInput<'_>> = BTreeMap::new();
         for (&val_id, &hid) in graph.inputs.iter().zip(input_handles) {
             let dev_id = self.lookup_device("run_graph_handles", hid)?.clone();
-            input_map.insert(val_id, ExecInput::Device(dev_id));
+            let input = match graph.in_place.contains(&val_id) {
+                true => ExecInput::DeviceDirect(dev_id),
+                false => ExecInput::Device(dev_id),
+            };
+            input_map.insert(val_id, input);
         }
         let mut output_bindings = BTreeMap::new();
         for out_val in graph.unique_outputs() {
@@ -7369,6 +7522,14 @@ impl RequestHost for SessionRequestHost<'_> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.session.backend().engine().sync_compute()?;
         Ok(())
+    }
+
+    fn is_on_card(&self, handle_id: u64) -> bool {
+        #[cfg(test)]
+        if let Some(runs) = &self.as_on_card {
+            return runs.len() != 1;
+        }
+        self.lookup_device("is_on_card", handle_id).is_ok_and(|dev| self.session.tensor_store().is_cuda_device(dev))
     }
 
     fn is_cuda_host(&self) -> bool {
@@ -7497,11 +7658,13 @@ impl RequestHost for SessionRequestHost<'_> {
         graph: &OpGraph,
         inputs: &[FastGraphInput<'_>],
         first_to_host: bool,
+        ends_prompt: bool,
         allow_graph_capture: bool,
         next: Option<usize>,
         drafted: Drafted<'_>,
     ) -> AuthorResult<(Vec<u8>, Vec<HandleRecord>)> {
         self.ensure_device_ready()?;
+        self.session.ends_prompt = ends_prompt;
         self.reclaim_dropped_handles();
         if inputs.len() != graph.inputs.len() {
             return Err(AuthorError::InvalidOp {
@@ -8658,7 +8821,7 @@ mod step_sync_tests {
             1,
             OperationId::new("test", "step_sync"),
             HardwareBudget {
-                usable_vram_bytes: 1 << 30,
+                usable_vram_bytes: 8 << 30,
                 vram_cap_bytes: None,
                 pcie_h2d_gbps: 25.0,
                 steps: 4,
@@ -8671,7 +8834,7 @@ mod step_sync_tests {
     #[test]
     fn room_is_made_once_and_only_where_all_of_it_fits() {
         let resolver = MemoryWeightResolver::new();
-        // On a card of 1 GiB.
+        // On a card of 8 GiB.
         let ask = |free: u64, wanted: u64| {
             let mut asked = Vec::new();
             let mut session = test_session();
@@ -8684,12 +8847,12 @@ mod step_sync_tests {
             drop(host);
             (room.unwrap(), asked)
         };
-        let (free, asked) = ask(1 << 30, 512 << 20);
+        let (free, asked) = ask(8 << 30, 512 << 20);
         assert!(free.on_card > 512 << 20 && free.now == free.on_card && asked.is_empty(), "{free:?}, {asked:?}");
         let (full, asked) = ask(100 << 20, 512 << 20);
         assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
         assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
-        assert_eq!(ask(100 << 20, 1 << 30), (full, vec![]), "nothing leaves for what the card can't have");
+        assert_eq!(ask(100 << 20, 8 << 30), (full, vec![]), "nothing leaves for what the card can't have");
     }
 
     #[test]
@@ -8818,6 +8981,79 @@ mod step_sync_tests {
                 vec![(1, 4, 1), (2, 4, 2), (3, 4, 3), (4, 4, 4)]
             );
             assert_eq!(syncs.load(Ordering::SeqCst), 4);
+        }
+    }
+
+    #[test]
+    fn a_passs_large_outputs_leave_when_later_steps_read_them() {
+        // Two of 256 MiB, and two of half that. The last output is small, and nothing reads it.
+        for (row, left) in [(1 << 26, 2), (1 << 25, 0)] {
+            let resolver = MemoryWeightResolver::new();
+            let mut session = test_session();
+            let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+            host.as_on_card = Some(Vec::new());
+            with_request(&mut host, |req| {
+                let x = req.zeros(TensorDesc::contiguous([1, row], DType::F32))?;
+                block_on(req.compute_many(&x, |o, x| {
+                    let key = o.reshape(x, [row, 1])?;
+                    let value = o.reshape(key, [1, row])?;
+                    Ok(vec![key, value, o.slice(value, 1, 0, 4)?])
+                }))
+                .map(|made| assert_eq!(made.len(), 3))
+            })
+            .unwrap();
+            assert_eq!(host.as_on_card.take().unwrap(), [(0, left)]);
+        }
+    }
+
+    #[test]
+    fn a_steps_large_inputs_are_read_where_they_lie_while_theyre_on_the_card() {
+        const STEPS: usize = 3;
+        let base = || {
+            let t = (0..=STEPS).map(|i| i as f32 / STEPS as f32).collect();
+            Sampler::new(SamplerKind::Euler, Grid::Times { t, increasing: true }, PredictionKind::Velocity).unwrap()
+        };
+        // The first one is used up before the block, so it would only take room from it.
+        fn sum<'g>(o: &Ops<'g>, x: Value<'g>, keys: &[Value<'g>]) -> AuthorResult<Value<'g>> {
+            let add = |o: &Ops<'g>, x, key| o.add(x, o.slice(key, 1, 0, 4)?);
+            let x = add(o, x, keys[0])?;
+            o.block(0, "blocks", |o| keys[1..].iter().try_fold(x, |x, &key| add(o, x, key)))
+        }
+        // 256 MiB each, and half of that together with a small one.
+        for (key, held) in [(1 << 26, 2), (1 << 25, 0)] {
+            for way in ["sample", "sample_streams", "advance"] {
+                let resolver = MemoryWeightResolver::new();
+                let mut session = test_session();
+                let mut host = SessionRequestHost::new(&mut session).with_resolver(&resolver);
+                host.as_on_card = Some(Vec::new());
+                with_request(&mut host, |req| {
+                    let f32s = |n| TensorDesc::contiguous([1, n], DType::F32);
+                    let x = req.zeros(f32s(4))?;
+                    let keys = vec![req.zeros(f32s(1 << 20))?, req.zeros(f32s(key))?, req.zeros(f32s(key))?];
+                    match way {
+                        "sample" => {
+                            block_on(req.sample(x, &base(), &keys, |o, x, _, keys| sum(o, x, &keys)))?;
+                        }
+                        "sample_streams" => {
+                            let dts = || StreamUpdateSchedule::from_dts(vec![0.5; STEPS]).unwrap();
+                            let sampler = MultiStreamSampler::from_base(base(), vec![dts(), dts()]).unwrap();
+                            let xs = vec![x, req.zeros(f32s(4))?];
+                            block_on(req.sample_streams(xs, &sampler, &keys, |o, xs, _, keys| {
+                                Ok(vec![Some(sum(o, xs[0], &keys)?), Some(xs[1])])
+                            }))?;
+                        }
+                        _ => {
+                            let mut state = block_on(req.state(x))?;
+                            for _ in 0..STEPS {
+                                block_on(req.advance(&mut state, &keys, |o, x, keys| sum(o, x, &keys)))?;
+                            }
+                        }
+                    }
+                    AuthorResult::Ok(())
+                })
+                .unwrap();
+                assert_eq!(host.as_on_card.take().unwrap(), [(held, 0), (0, 0), (held, 0)], "{way}");
+            }
         }
     }
 }

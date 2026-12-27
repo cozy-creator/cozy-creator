@@ -54,10 +54,10 @@ impl JournalBackend {
     }
 
     /// Does an emptying that the journal's WAL owes (a reader outside Engine held a retirement's pages), on the status reader's connection,
-    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `_held`, as in `Engine::empty_wal`.
-    pub(crate) fn empty_owed(&self, _held: &Journal) {
+    /// which holds that reader off: not if it reads just now, then a later write does it. With the journal `held`, as in `Engine::empty_wal`.
+    pub(crate) fn empty_owed(&self, held: &Journal) {
         if let (false, Some(Ok(reader))) = (self.zero_trace, self.reader.as_ref().map(Mutex::try_lock)) {
-            if Journal::wal_retry() { reader.empty_wal(); }
+            if held.wal_retry() { reader.empty_wal(); }
         }
     }
 
@@ -831,9 +831,8 @@ impl RunTable {
             .iter()
             .filter_map(|child_id| {
                 let ck = RunKey::new(parent_key.scope.clone(), child_id);
-                inner.runs.get(&ck).map(|c| c.record.clone())
+                inner.runs.get(&ck).filter(|c| !c.record.state.terminal()).map(|c| c.record.clone())
             })
-            .filter(|rec| !rec.state.terminal())
             .collect()
     }
 

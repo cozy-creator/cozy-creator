@@ -79,6 +79,7 @@ fn work(graph: &OpGraph, node: &OpNode) -> u64 {
         OpKind::Conv3d { in_channels, groups, kernel, .. } => {
             times(out(), 2 * in_channels / (*groups).max(1) * kernel.iter().product::<usize>())
         }
+        OpKind::CausalConv3d { in_channels, kernel, .. } => times(out(), 2 * in_channels * kernel.iter().product::<usize>()),
         _ => 0,
     }
 }

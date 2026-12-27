@@ -607,9 +607,32 @@ export function installingOf(machines: Machine[], pkg: string | undefined, proje
   return undefined
 }
 
+/** The model of the prompt rewriter that a rewrite of `project` waits for, coming to its machine. */
+export function rewriterOf(machines: Machine[], project: string | null | undefined): Installing | undefined {
+  for (const machine of machines) {
+    const activity = ownActivity(machine, project)
+    for (const { run } of machine.status?.runs ?? []) {
+      if (!run?.project_id || run.project_id !== project || !/(^|\/)prompt-enhancer\//.test(run.target)) continue
+      const operation = waitedOf(activity, run).find((one) => one.kind === "download")
+      if (operation) return { machine: machine.name, operation }
+    }
+  }
+  return undefined
+}
+
 export interface Installing {
   machine: string
   operation: Operation
+}
+
+/** The same, for a box whose prompt is being rewritten: nobody chose that model, so the box names it (cl-1754). */
+export function useRewriter(rewriting: boolean, project: string | null): Installing | undefined {
+  const { client } = useConnection()
+  const { data } = useQuery({
+    ...machinesQuery(client),
+    select: (list) => (rewriting ? rewriterOf(list.machines, project) : undefined),
+  })
+  return data
 }
 
 /** Package `pkg` installing on any machine: a box whose render waits for it before its run is sent says so. */

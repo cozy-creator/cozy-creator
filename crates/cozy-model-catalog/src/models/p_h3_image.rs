@@ -165,7 +165,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     entrypoints: ENTRYPOINTS,
     slots: GENERATE_SLOTS,
     parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 8.0, default_mp: 4.0 }),
+    canvas: Some(CanvasPolicy { grid: 32, min_side: 256, max_side: 8192, max_mp: 16.0, default_mp: 4.0 }),
     prompting: PromptingSpec {
         dialect: "natural",
         edit_first: true,
@@ -192,13 +192,14 @@ pub const SPEC: ModelSpec = ModelSpec {
             },
             user_i2i: NativeUserFormat::MediaHeaderPrefix {
                 item_template: "<Picture {n}>: <__media__>",
+                draft_prefix: Some("Edit <Picture 1>. "),
             },
             temperature: 0.0,
             max_tokens: 1024,
             edit_max_tokens: Some(1536),
             top_p: Some(1.0),
             thinking: Some(true),
-            unwrap: NativeOutputUnwrapSpec::None,
+            unwrap: NativeOutputUnwrapSpec::Ph3Upsampler,
             ..NativeRewriterSpec::DEFAULT
         }),
     },

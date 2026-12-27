@@ -876,6 +876,11 @@ pub fn forward_h3_project_static_rows<'g>(
     }
 }
 
+/// The bytes of a step's modulation: 6 rows in BF16 for each block and each stretch of tokens.
+pub(crate) fn modulation_bytes(cfg: &MinimaxH3Config, stretches: usize) -> u64 {
+    2 * 6 * cfg.num_layers as u64 * cfg.hidden_size as u64 * stretches as u64
+}
+
 /// One contiguous source run assembling rank-local `packed_hidden` in [`forward_h3_ref2va_dit_velocities`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum H3PackRun {
