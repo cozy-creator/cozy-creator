@@ -717,6 +717,39 @@ async fn a_file_still_to_come_follows_its_moved_project() {
     }
 }
 
+/// A file that stayed on a machine is fetched as something names it by its hash, and is found by the name it lands under, which has its
+/// ending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_stayed_on_a_machine_is_found_as_it_lands() {
+    use ::api::machine as v1;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "named-as-it-lands");
+    let api = computer(temp.path());
+    let said = "the finished picture";
+    put(&working(&api, &root).await.unwrap().1, said).await;
+    let id = asked(&api, &root).await;
+    let open = api.projects.open(&api, &root).unwrap();
+    let owner = RunOwner::of(&open, &api.calcifer);
+    crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
+    let store = owner.store().unwrap();
+    store.mark_sent(id.as_str(), "local").unwrap();
+    store.accept(id.as_str(), "local", &v1::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+    let digest = ::api::ids::Digest::of(said.as_bytes()).to_string();
+    let product = v1::Product { output: "picture".into(), rev: 1, length: said.len() as u64, digest: digest.clone(), media_type: "text/plain".into(), ..Default::default() };
+    store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), outputs: vec![product], ..Default::default() }, 1).unwrap();
+    drop(store);
+    open.folder.stays(&digest, "local", said.len() as u64).unwrap();
+
+    let holding = Holding::new(api.calcifer.clone(), root.clone());
+    let scope = crate::private_io::of_output(&landing(&root)).unwrap();
+    // Named first: it waits for the file, which comes as the run's own.
+    let named = crate::private_io::context(scope, holding.file(&digest));
+    let (found, ()) = tokio::join!(named, async { api.calcifer.export(&id) });
+    let found = found.unwrap().unwrap();
+    assert_eq!(std::fs::read_to_string(&found).map_err(|why| (why.kind(), found)), Ok(said.to_owned()));
+    off(&api).await;
+}
+
 /// What waits for a machine is placed anew once its project chooses others.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_choice_of_machines_places_what_waits() {

@@ -1029,14 +1029,14 @@ impl Holding {
         match lock.matching(&hex).as_slice() {
             [] => Ok(None),
             [file] => {
-                let Some(at) = folder.path(&file.path) else {
-                    return Ok(None);
-                };
-                if file.stays() && !folder.file_exists(&file.path) {
+                let mut path = file.path.clone();
+                if file.stays() && !folder.file_exists(&path) {
                     let fetched = self.calcifer.bring(&file.sha256, &file.machine).await;
                     fetched.map_err(|why| Error::new(Kind::Unavailable, "file_on_a_machine", format!("{written} is on {}, and Cozy couldn't download it: {}.", file.machine, inner(&why.to_string()))))?;
+                    // What its name ends in is known as it lands.
+                    if let Some(landed) = folder.lock()?.files.get(&file.sha256) { path.clone_from(&landed.path); }
                 }
-                Ok(Some(at))
+                Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
         }
