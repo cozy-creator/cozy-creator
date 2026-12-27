@@ -924,9 +924,10 @@ fn is_oom_or_infeasible(err: &AuthorError) -> bool {
     )
 }
 
-/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
-/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
-pub async fn encode_flux2_rgb_adaptive<'r>(
+/// Untiled-first on-device raw NCHW `AutoencoderKL` encode (`[1, in_c, H, W]` ->
+/// `[1, latent_c, H/scale, W/scale]` without Flux2 BN or patchification), stepping down to
+/// on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
+pub async fn encode_autoencoder_kl_nchw_adaptive<'r>(
     req: &mut Request<'r>,
     rgb_nchw: HostTensor,
     vae_slot: &str,
@@ -936,11 +937,11 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
     let rgb_dev = req.import(rgb_nchw).await?;
     let mut lacked = match req
         .compute(&rgb_dev, |ops, x| {
-            flux2_vae_encode_tokens(&ops.slot(vae_slot)?, x, cfg)
+            autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x, cfg)
         })
         .await
     {
-        Ok(toks) => return Ok(toks),
+        Ok(latent_nchw) => return Ok(latent_nchw),
         Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
     };
@@ -960,7 +961,7 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
         let ov_lat = (tile_lat / 4).min(16);
         if h_lat == 0 || w_lat == 0 {
             return Err(AuthorError::InvalidShape {
-                op: "encode_flux2_rgb_adaptive".into(),
+                op: "encode_autoencoder_kl_nchw_adaptive".into(),
                 detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
             });
         }
@@ -976,25 +977,125 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_encode", tiles);
+        let plan = TilePlan::approximate("autoencoder_kl_encode", tiles);
         match req
             .tile_map(&rgb_dev, &plan, |ops, x_tile| {
                 autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x_tile, cfg)
             })
             .await
         {
-            Ok(latent_nchw) => {
-                return req
-                    .compute(&latent_nchw, |ops, z| {
-                        flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)
-                    })
-                    .await;
-            }
+            Ok(latent_nchw) => return Ok(latent_nchw),
             Err(err) if is_oom_or_infeasible(&err) => lacked = err,
             Err(err) => return Err(err),
         }
     }
     Err(lacked)
+}
+
+async fn decode_autoencoder_kl_nchw_tiled<'r>(
+    req: &mut Request<'r>,
+    latent_nchw: &Tensor<'r>,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+    mut lacked: AuthorError,
+) -> AuthorResult<Tensor<'r>> {
+    let shape = latent_nchw.shape();
+    if shape.len() != 4 || shape[2] == 0 || shape[3] == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "decode_autoencoder_kl_nchw_tiled".into(),
+            detail: format!("expected non-empty 4D NCHW latent, got {shape:?}"),
+        });
+    }
+    let (h_lat, w_lat) = (shape[2], shape[3]);
+    let scale = cfg.decoder_spatial_scale_factor();
+    let max_lat = h_lat.max(w_lat);
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
+    for tile_lat in [128usize, 64, 32] {
+        if tile_lat >= max_lat && tile_lat > 32 {
+            continue;
+        }
+        let next = Some(tile_lat * scale);
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
+        (attempt, tried) = (attempt + 1, next);
+        let ov_lat = (tile_lat / 4).min(16);
+        let y_spans = tile_spans_1d(
+            h_lat,
+            tile_lat.min(h_lat),
+            ov_lat.min(tile_lat.saturating_sub(1)),
+        );
+        let x_spans = tile_spans_1d(
+            w_lat,
+            tile_lat.min(w_lat),
+            ov_lat.min(tile_lat.saturating_sub(1)),
+        );
+        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
+        for &(y, th) in &y_spans {
+            for &(x, tw) in &x_spans {
+                tiles.push(Tile::new(
+                    Region::rect_2d(y, x, th, tw),
+                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
+                    Window::Ramp,
+                ));
+            }
+        }
+        let plan = TilePlan::approximate("autoencoder_kl_decode", tiles);
+        match req
+            .tile_map(latent_nchw, &plan, |ops, z_tile| {
+                autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)
+            })
+            .await
+        {
+            Ok(rgb_dev) => return Ok(rgb_dev),
+            Err(err) if is_oom_or_infeasible(&err) => lacked = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(lacked)
+}
+
+/// Untiled-first on-device raw NCHW `AutoencoderKL` decode (`[1, latent_c, h_lat, w_lat]` ->
+/// `[1, out_c, H, W]` without Flux2 BN or unpatchification), stepping down to on-device
+/// feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
+pub async fn decode_autoencoder_kl_nchw_adaptive<'r>(
+    req: &mut Request<'r>,
+    latent_nchw: &Tensor<'r>,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    cfg.validate()?;
+    let shape = latent_nchw.shape();
+    if shape.len() != 4 || shape[2] == 0 || shape[3] == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "decode_autoencoder_kl_nchw_adaptive".into(),
+            detail: format!("expected non-empty 4D NCHW latent, got {shape:?}"),
+        });
+    }
+    let lacked = match req
+        .compute(latent_nchw, |ops, z| {
+            autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z, cfg)
+        })
+        .await
+    {
+        Ok(rgb_dev) => return Ok(rgb_dev),
+        Err(err) if is_oom_or_infeasible(&err) => err,
+        Err(err) => return Err(err),
+    };
+    decode_autoencoder_kl_nchw_tiled(req, latent_nchw, vae_slot, cfg, lacked).await
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
+/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
+pub async fn encode_flux2_rgb_adaptive<'r>(
+    req: &mut Request<'r>,
+    rgb_nchw: HostTensor,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    let latent_nchw = encode_autoencoder_kl_nchw_adaptive(req, rgb_nchw, vae_slot, cfg).await?;
+    req.compute(&latent_nchw, |ops, z| {
+        flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)
+    })
+    .await
 }
 
 /// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`], stepping down
@@ -1008,7 +1109,7 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Tensor<'r>> {
     cfg.validate()?;
-    let mut lacked = match req
+    let lacked = match req
         .compute(tokens, |ops, z| {
             flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
         })
@@ -1024,50 +1125,7 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
             flux2_tokens_to_latent_nchw(&ops.slot(vae_slot)?, z, rows, cols, cfg)
         })
         .await?;
-
-    let (h_lat, w_lat) = (rows * cfg.patch_size, cols * cfg.patch_size);
-    let scale = cfg.decoder_spatial_scale_factor();
-    let max_lat = h_lat.max(w_lat);
-    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
-    for tile_lat in [128usize, 64, 32] {
-        if tile_lat >= max_lat && tile_lat > 32 {
-            continue;
-        }
-        let next = Some(tile_lat * scale);
-        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
-        (attempt, tried) = (attempt + 1, next);
-        let ov_lat = (tile_lat / 4).min(16);
-        if h_lat == 0 || w_lat == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "decode_flux2_tokens_adaptive".into(),
-                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
-            });
-        }
-        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
-        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
-        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
-        for &(y, th) in &y_spans {
-            for &(x, tw) in &x_spans {
-                tiles.push(Tile::new(
-                    Region::rect_2d(y, x, th, tw),
-                    Region::rect_2d(y * scale, x * scale, th * scale, tw * scale),
-                    Window::Ramp,
-                ));
-            }
-        }
-        let plan = TilePlan::approximate("flux2_vae_decode", tiles);
-        match req
-            .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
-                autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)
-            })
-            .await
-        {
-            Ok(rgb_dev) => return Ok(rgb_dev),
-            Err(err) if is_oom_or_infeasible(&err) => lacked = err,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(lacked)
+    decode_autoencoder_kl_nchw_tiled(req, &unpatched_dev, vae_slot, cfg, lacked).await
 }
 
 fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {

@@ -22,6 +22,7 @@ members = [
     "crates/executor-api",
     "crates/models/birefnet",
     "crates/models/flux-3-klein",
+    "crates/models/ideogram-4-6",
     "crates/models/minimax-h3",
     "crates/models/prompt-enhancer",
     "crates/models/qwen-image-2",

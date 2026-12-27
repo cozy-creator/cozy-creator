@@ -150,6 +150,10 @@ pub struct TextEncodeRequest {
     /// all-zero hidden state without hitting the remote LLM service.
     #[serde(default)]
     pub empty_prompt_zeros: bool,
+    /// When `true`, fail loudly if the tokenized prompt exceeds `max_tokens` instead of silently
+    /// truncating (`Overflow::Fail` on `StrassenNativeTeService`).
+    #[serde(default)]
+    pub fail_on_overflow: bool,
 }
 
 impl TextEncodeRequest {
@@ -178,6 +182,7 @@ impl TextEncodeRequest {
             expected_hidden_dim: None,
             all_layers_count: None,
             empty_prompt_zeros: false,
+            fail_on_overflow: false,
         }
     }
 
@@ -264,6 +269,11 @@ impl TextEncodeRequest {
 
     pub fn with_empty_prompt_zeros(mut self, empty_zeros: bool) -> Self {
         self.empty_prompt_zeros = empty_zeros;
+        self
+    }
+
+    pub fn with_fail_on_overflow(mut self, fail: bool) -> Self {
+        self.fail_on_overflow = fail;
         self
     }
 
