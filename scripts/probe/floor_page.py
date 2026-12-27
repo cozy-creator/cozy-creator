@@ -31,7 +31,7 @@ class Page:
         try: s.page.screenshot(path=str(SHOTS / f"{name}.png"), timeout=90000); say("picture", name)
         except Exception as e: say("no picture", name, str(e)[:80])
     def coming(s): return [(a.get("display_label") or a["subject"], round(a["bytes_done"] / 1e9, 1), round(a["bytes_total"] / 1e9, 1)) for a in (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or [] if a["bytes_total"] > 1e8]
-    def disk(s): d = ((s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status") or {}).get("disk") or {}; tmp = [f for f in (s.vol.at / "store").rglob("partial-*") if not f.name.endswith(".held")]; return {k: round(v / 1e9, 2) for k, v in d.items() if v}, f"{len(tmp)} partials with {sum(f.stat().st_blocks for f in tmp) * 512 / 1e9:.1f} GB"
+    def disk(s): d = {k: v for k, v in ((s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status") or {}).items() if k.startswith("disk") and isinstance(v, (int, float))}; tmp = [f for f in (s.vol.at / "store").rglob("partial-*") if not f.name.endswith(".held")]; return {k: round(v / 1e9, 2) for k, v in d.items() if v}, f"{len(tmp)} partials with {sum(f.stat().st_blocks for f in tmp) * 512 / 1e9:.1f} GB"
     def runs(s): return [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:220]) for r in s.p.runs() or []]
     def latest(s, name): return next((n.get("latest") for n in (s.p.cozy("get", "--json").json() or {}).get("nodes") or [] if n["name"] == name), None)
     def end(s):
