@@ -1159,15 +1159,15 @@ mod tests {
                 let distance = ((i % w) as f32 - 130.0).hypot((i / w) as f32 - 140.0);
                 ((80.0 - distance) / 9.0).clamp(1e-6, 1.0)
             })),
-            ("hair", Box::new(move |i| if i % w > 330 && (i % w + i / w / 3) % 41 == 0 { 0.4 } else { 0.0 })),
+            ("hair", Box::new(move |i| if i % w > 330 && (i % w + i / w / 3).is_multiple_of(41) { 0.4 } else { 0.0 })),
             // Level 255, and yet the estimate rounds to another byte.
-            ("nearly solid", Box::new(move |i| if i % w > 300 && i % w % 29 == 0 { 0.9982 } else { 1.0 })),
+            ("nearly solid", Box::new(move |i| if i % w > 300 && (i % w).is_multiple_of(29) { 0.9982 } else { 1.0 })),
             ("noise in a corner", Box::new(move |i| if i % w < 40 && i / w < 30 { noise(i) as f32 / 96.0 } else { 1.0 })),
         ];
         let reach = 48isize;
         for (name, mask) in masks {
             let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(mask).collect()).unwrap();
-            let blue = |i: usize| if i % w % 29 == 0 { 0 } else { 255 - noise(i * 3) };
+            let blue = |i: usize| if (i % w).is_multiple_of(29) { 0 } else { 255 - noise(i * 3) };
             let rgb = (0..w * h).flat_map(|i| [(noise(i) + i % w / 5) as u8, (i / w / 3) as u8, blue(i) as u8]);
             let picture = RgbImage::new(w, h, rgb.collect()).unwrap();
             let whole = refine_foreground_in_tiles(&picture, &matte, w).unwrap();
