@@ -604,7 +604,12 @@ where
         if attempt > 0 {
             on_reset(state, &cur_plan)?;
         }
-        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, state, &mut decode_tile_batch).await {
+        // Fewer or smaller tiles come before a tile in parts, so that a decoder's norms go over the same tiles as before.
+        let smaller = attempt < oom.max_retries && cur_plan.step_down_on_oom(oom).is_some();
+        let _ = req.memory_phase(MemoryPhase::HasSmaller(smaller));
+        let decoded = decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, state, &mut decode_tile_batch).await;
+        let _ = req.memory_phase(MemoryPhase::HasSmaller(false));
+        match decoded {
             Ok(out) => return Ok(out),
             Err(err) if is_cancelled_error(&err) => return Err(err),
             Err(err) if err.is_oom() && attempt < oom.max_retries => {
@@ -1316,6 +1321,8 @@ where
     let (mut cur_plan, mut relieved, mut attempt) = (initial_plan, false, 0usize);
     let local_done = loop {
         req.check_cancelled()?;
+        let smaller = attempt < oom.max_retries && cur_plan.step_down_on_oom(&oom).is_some();
+        let _ = req.memory_phase(MemoryPhase::HasSmaller(smaller));
         let attempt_res: AuthorResult<LocalSliceDone> = async {
             if attempt > 0 {
                 on_reset(state)?;
@@ -1345,6 +1352,7 @@ where
             }
         }
         .await;
+        let _ = req.memory_phase(MemoryPhase::HasSmaller(false));
 
         if let Err(ref err) = attempt_res && is_cancelled_error(err) {
             return Err(attempt_res.err().unwrap());

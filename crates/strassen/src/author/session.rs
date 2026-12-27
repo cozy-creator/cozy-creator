@@ -35,7 +35,7 @@ use crate::exec::executor::{
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::heads::{has_groups, in_groups};
-use crate::exec::parts::in_parts;
+use crate::exec::parts::{has_parts, in_parts};
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -637,6 +637,8 @@ pub struct AuthorSession {
     fits: HashMap<ExecutableKey, Fit>,
     /// This request's graphs that have [`Ways`].
     ways: HashMap<GraphFingerprint, Ways>,
+    /// Whether this request tries something smaller itself if a step lacks memory (`MemoryPhase::HasSmaller`).
+    pub(super) caller_has_smaller: bool,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
     draft_head: DraftHead,
@@ -975,6 +977,7 @@ impl AuthorSession {
             ),
             fits: HashMap::new(),
             ways: HashMap::new(),
+            caller_has_smaller: false,
             running_fit: true,
             draft_head: DraftHead::default(),
             #[cfg(test)]
@@ -2023,9 +2026,14 @@ impl AuthorSession {
             Err(_) => None,
         };
         let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
-        let (by_heads, by_rows) = (has_groups(graph), in_parts(graph, 4).is_some());
-        let ways = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
-        for (heads, count) in ways.chain([4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (false, parts))) {
+        let (by_heads, by_rows) = (has_groups(graph), has_parts(graph));
+        let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
+        let parts = [4, 8, 16].into_iter().filter(|_| by_rows && !self.caller_has_smaller).map(|parts| (false, parts));
+        if by_rows && let Some(needs) = least(&plans) {
+            // Else a plan made while the caller had something smaller would stay when it no longer has.
+            chosen_for.start = needs.min(room);
+        }
+        for (heads, count) in groups.chain(parts) {
             let Some(needs) = least(&plans) else { break };
             if needs <= room {
                 chosen_for.start = needs;
@@ -2034,7 +2042,7 @@ impl AuthorSession {
             let Some(cut) = (if heads { in_groups(graph, count) } else { in_parts(graph, count) }) else { continue };
             let by = if heads { "groups of heads" } else { "parts of the picture's rows" };
             tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
-            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
+            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, over_operands: !heads, ..policy });
             // Less than the whole needs, and no refusal in place of plans that run.
             if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
                 (plans, chosen_for.end) = (cut, needs + block);
@@ -2067,6 +2075,7 @@ impl AuthorSession {
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
         self.ways.clear();
+        self.caller_has_smaller = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2955,6 +2964,27 @@ mod tests {
             assert_eq!(session.resolve_compiled(&graph).unwrap().0.room, 0..u64::MAX);
         }
         assert_eq!(session.plan_cache_misses(), 1);
+    }
+
+    /// A decoder whose tiles can still be halved is refused, and halves them, before one of its tiles goes in parts.
+    #[test]
+    fn a_network_goes_in_parts_where_its_caller_has_nothing_smaller() {
+        use crate::exec::parts::tests::{Size, graph};
+        let (graph, store) = graph(crate::DType::F32, Size { channels: 64, frames: 9, rows: 64, wide: 32 });
+        let mut spec = make_spec(1, 25.0, 1);
+        spec.hw_budget.usable_vram_bytes = 1 << 30;
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        session.rebind_weights(store);
+        let norms_and_nodes = |session: &mut AuthorSession| {
+            session.resolve_compiled(&graph).map(|(plans, ..)| (plans.ladder.graph.nodes.len(), plans.ladder.least_bytes().unwrap()))
+        };
+        let (whole, needs) = norms_and_nodes(&mut session).unwrap();
+        session.spec.hw_budget.usable_vram_bytes = needs - 1;
+        session.caller_has_smaller = true;
+        assert!(norms_and_nodes(&mut session).is_err());
+        session.caller_has_smaller = false;
+        let (in_parts, less) = norms_and_nodes(&mut session).unwrap();
+        assert!(in_parts > whole && less < needs, "{in_parts} nodes for {whole}, {less} bytes for {needs}");
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.

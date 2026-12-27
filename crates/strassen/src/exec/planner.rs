@@ -1646,7 +1646,7 @@ pub fn compile_plan_ladder_prepared_with_policy(
     let late = late_reads(graph);
     let arena = |over_operands| allocate_arena_from_byte_lens(graph, &choices, &lens, &late, 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight, over_operands);
     let mut arena_of = arena(false)?;
-    if policy.tight {
+    if policy.over_operands {
         // Fewer values, but some of them live longer, so it isn't always the smaller one.
         let over = arena(true)?;
         if over.total_arena_bytes < arena_of.total_arena_bytes {
@@ -1688,9 +1688,12 @@ pub struct PlanSearchPolicy {
     pub allow_single_slot: bool,
     pub allow_activation_striped: bool,
     /// For a step that has to fit in less than it would like: its quantized inputs lie in `QuantActScratch` alone, which
-    /// every plan then has. The arena is packed in a second order as well, and with results in the place of operands that nothing
-    /// reads any more, and the smallest is taken. Any other step keeps its plans, and saves the time.
+    /// every plan then has, and the arena is packed in a second order as well and the smaller one taken. Any other step
+    /// keeps its plans, and saves the time.
     pub tight: bool,
+    /// Results may take the place of operands that nothing reads any more ([`OpKind::may_write_over`]), if the arena gets
+    /// smaller by it. For a network in parts ([`super::parts::in_parts`]), which writes each part over a value that's there.
+    pub over_operands: bool,
 }
 
 impl Default for PlanSearchPolicy {
@@ -1703,6 +1706,7 @@ impl Default for PlanSearchPolicy {
             allow_single_slot: true,
             allow_activation_striped: true,
             tight: false,
+            over_operands: false,
         }
     }
 }

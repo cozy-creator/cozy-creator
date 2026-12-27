@@ -18329,16 +18329,28 @@ impl LiveExecBackend {
                     };
                     axis_starts[ax] = s;
                 }
-                let runs = crate::exec::tensor_store::compute_write_slice_runs(
-                    &base_desc.shape,
-                    &upd_desc.shape,
-                    &axis_starts,
-                    base_desc.dtype.byte_size(),
-                    &node.name,
-                )?;
-                for (dst_off, src_off, len) in runs {
-                    cuda.dtod_async(dst_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                        .map_err(|e| map_strassen_err(&node.name, len as u64, e))?;
+                let (base, update) = (&base_desc.shape, &upd_desc.shape);
+                let mut shorter = (0..base.len().min(update.len())).filter(|&axis| base[axis] != update[axis]);
+                if let (Some(axis), None, true) = (shorter.next(), shorter.next(), base.len() == update.len())
+                    && axis_starts[axis] + update[axis] <= base[axis]
+                {
+                    // Rows of a picture lie in one piece for each frame of each channel. All of them go in one copy.
+                    let row = base[axis + 1..].iter().product::<usize>() * base_desc.dtype.byte_size();
+                    let (width, height) = (update[axis] * row, base[..axis].iter().product());
+                    cuda.memcpy_2d_dtod_async(dst_ptr, base[axis] * row, axis_starts[axis] * row, upd_ptr, width, 0, width, height)
+                        .map_err(|e| map_strassen_err(&node.name, (width * height) as u64, e))?;
+                } else {
+                    let runs = crate::exec::tensor_store::compute_write_slice_runs(
+                        base,
+                        update,
+                        &axis_starts,
+                        base_desc.dtype.byte_size(),
+                        &node.name,
+                    )?;
+                    for (dst_off, src_off, len) in runs {
+                        cuda.dtod_async(dst_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                            .map_err(|e| map_strassen_err(&node.name, len as u64, e))?;
+                    }
                 }
                 Ok(())
             }

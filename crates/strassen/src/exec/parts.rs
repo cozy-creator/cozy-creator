@@ -69,7 +69,7 @@ struct Old<'g> {
 /// `graph` with what lies between its norms in so many parts, or `None` if nothing there can go in parts. Its inputs, outputs
 /// and states keep their numbers.
 pub fn in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
-    if parts < 2 || !graph.states.is_empty() || !graph.growing.is_empty() || graph.ulysses_rank.world_size > 1 {
+    if parts < 2 || !goes_in_parts(graph) {
         return None;
     }
     let old = Old::new(graph);
@@ -121,6 +121,18 @@ pub fn in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
     cut.is_stripeable = false;
     cut.fingerprint = cut.compute_fingerprint();
     Some(cut)
+}
+
+/// Whether [`in_parts`] can take anything of `graph` apart.
+pub fn has_parts(graph: &OpGraph) -> bool {
+    goes_in_parts(graph) && {
+        let old = Old::new(graph);
+        (0..graph.nodes.len()).any(|at| old.reach(at).is_some() && old.stretch(at).is_some_and(|stretch| old.place(&stretch, 2).is_some()))
+    }
+}
+
+fn goes_in_parts(graph: &OpGraph) -> bool {
+    graph.states.is_empty() && graph.growing.is_empty() && graph.ulysses_rank.world_size <= 1
 }
 
 /// Where the parts of a stretch's result go.
@@ -349,7 +361,7 @@ fn shape_len(desc: &TensorDesc) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use super::*;
@@ -362,11 +374,11 @@ mod tests {
     use crate::exec::planner::{ArenaSlice, CompiledPlan, HardwareBudget, PlanSearchPolicy, ScheduleOp, compile_plan_ladder_prepared_with_policy};
 
     #[derive(Clone, Copy)]
-    struct Size {
-        channels: usize,
-        frames: usize,
-        rows: usize,
-        wide: usize,
+    pub(crate) struct Size {
+        pub(crate) channels: usize,
+        pub(crate) frames: usize,
+        pub(crate) rows: usize,
+        pub(crate) wide: usize,
     }
 
     const SMALL: Size = Size { channels: 8, frames: 3, rows: 13, wide: 5 };
@@ -433,7 +445,7 @@ mod tests {
         store
     }
 
-    fn graph(dtype: DType, size: Size) -> (OpGraph, Arc<CheckpointWeightStore>) {
+    pub(crate) fn graph(dtype: DType, size: Size) -> (OpGraph, Arc<CheckpointWeightStore>) {
         let store = weights(dtype, size.channels);
         let inputs = [
             ("x", TensorDesc::contiguous(vec![1, 2, size.frames, size.rows, size.wide], dtype)),
@@ -447,6 +459,7 @@ mod tests {
         let (graph, store) = graph(DType::F32, SMALL);
         let whole = result(&graph, &store);
         let count = |graph: &OpGraph, which: fn(&OpKind) -> bool| graph.nodes.iter().filter(|node| which(&node.op)).count();
+        assert!(has_parts(&graph));
         for parts in [2, 3, 4] {
             let cut = in_parts(&graph, parts).unwrap();
             assert_eq!((&cut.inputs, &cut.outputs), (&graph.inputs, &graph.outputs));
@@ -465,7 +478,7 @@ mod tests {
         let (graph, _) = graph(DType::Bf16, SMALL);
         let whole = (2 * SMALL.channels * SMALL.frames * SMALL.rows * SMALL.wide) as u64;
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-        let policy = PlanSearchPolicy { tight: true, ..PlanSearchPolicy::default() };
+        let policy = PlanSearchPolicy { over_operands: true, ..PlanSearchPolicy::default() };
         let plan = |graph: &OpGraph| {
             let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0)).unwrap();
             ladder.primary().unwrap().clone()
@@ -515,11 +528,11 @@ mod tests {
         };
         for size in [Size { channels: 64, frames: 9, rows: 40, wide: 24 }, Size { channels: 512, frames: 37, rows: 48, wide: 84 }] {
             let (graph, store) = graph(DType::Bf16, size);
-            let run = |graph: &OpGraph, tight: bool| {
+            let run = |graph: &OpGraph, over_operands: bool| {
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() });
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-                let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { tight, ..PlanSearchPolicy::default() }).unwrap();
+                let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { over_operands, ..PlanSearchPolicy::default() }).unwrap();
                 let plan = ladder.primary().unwrap();
                 let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();
                 let inputs: BTreeMap<_, Vec<u8>> = graph.inputs.iter().map(|&input| {
@@ -528,7 +541,7 @@ mod tests {
                 }).collect();
                 let begun = std::time::Instant::now();
                 let made = backend.execute_plan_with_graph_capture(graph, plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
-                eprintln!("{} channels, tight {tight}: {} nodes, {over} over an operand, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
+                eprintln!("{} channels: {} nodes, {over} over an operand, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
                 made
             };
             let whole = run(&graph, false);
@@ -539,9 +552,16 @@ mod tests {
                 let made = numbers(&run(&in_parts(&graph, parts).unwrap(), true));
                 let (error, signal) = made.iter().zip(&of_whole).fold((0.0, 0.0), |(error, signal), (a, b)| (error + (a - b).powi(2), signal + b.powi(2)));
                 let others = made.iter().zip(&of_whole).filter(|(a, b)| a != b).count();
-                let db = 10.0 * (signal / error).log10();
-                eprintln!("{parts} parts: {others} of {} numbers differ, {db:.1} dB", made.len());
-                assert!(others == 0 || db > 40.0, "{parts} parts: {db:.1} dB");
+                // A fault where two parts meet would sit in a few rows.
+                let mut by_row = vec![0.0; size.rows];
+                for (at, (a, b)) in made.iter().zip(&of_whole).enumerate() {
+                    by_row[at / size.wide % size.rows] += (a - b).powi(2);
+                }
+                let db = |error: f64| 10.0 * (signal / error).log10();
+                let worst = (0..size.rows).max_by(|&a, &b| by_row[a].total_cmp(&by_row[b])).unwrap();
+                let (all, of_worst) = (db(error), db(by_row[worst] * size.rows as f64));
+                eprintln!("{parts} parts: {others} of {} numbers differ, {all:.1} dB, in row {worst}, the worst, {of_worst:.1}", made.len());
+                assert!(others == 0 || of_worst > 40.0, "{parts} parts: {of_worst:.1} dB in row {worst}");
             }
         }
     }

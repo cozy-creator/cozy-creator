@@ -1304,6 +1304,9 @@ pub enum MemoryPhase {
         min_free_bytes: u64,
         aggressive: bool,
     },
+    /// Whether the caller has something smaller to try where a step lacks memory, such as half a tile. As long as it has, the
+    /// session refuses such a step and doesn't go through it in parts of the rows ([`crate::exec::parts`]).
+    HasSmaller(bool),
 }
 
 /// Host memory snapshot returned by [`Request::memory_phase`].
@@ -8670,6 +8673,10 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::HasSmaller(yes) => {
+                self.session.caller_has_smaller = yes;
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,
