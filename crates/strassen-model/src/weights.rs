@@ -595,40 +595,70 @@ pub const HOST_LATENT_MEMO_MAX_ENTRIES: usize = 128;
 /// Default maximum host-RAM footprint (512 MiB; 0 bytes GPU VRAM) for [`HostLatentMemo`].
 pub const HOST_LATENT_MEMO_MAX_BYTES: usize = 512 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct HostLatentMemoEntry<S> {
     shape: S,
     data: Vec<f32>,
     last_used: u64,
+    _charge: varena::PinnedHostReservation,
 }
 
-/// Bounded host-RAM LRU cache of normalized visual/condition latents holding **0 bytes GPU VRAM**.
+/// Bounded host-RAM LRU cache of normalized visual/condition latents holding **0 bytes GPU VRAM**
+/// and accounting retained host buffers against [`varena::PinnedHostBudget`].
 #[derive(Debug)]
 pub struct HostLatentMemo<K, S> {
     entries: HashMap<K, HostLatentMemoEntry<S>>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
+    host_budget: Arc<varena::PinnedHostBudget>,
+    use_live_host_admission: bool,
     clock: u64,
     hits: u64,
     misses: u64,
 }
 
 impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
+    /// Create a bounded cache backed by an isolated [`varena::PinnedHostBudget`] capped at
+    /// `max_bytes` (never racing on the process-wide budget in unit tests).
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self::with_host_budget(
+            max_entries,
+            max_bytes,
+            varena::PinnedHostBudget::with_limit(max_bytes),
+            false,
+        )
+    }
+
+    /// Create a bounded cache bound to the process-wide [`varena::global_pinned_host_budget`]
+    /// with live host-RAM admission (`try_reserve_live`).
+    pub fn default_bounded() -> Self {
+        Self::with_host_budget(
+            HOST_LATENT_MEMO_MAX_ENTRIES,
+            HOST_LATENT_MEMO_MAX_BYTES,
+            Arc::clone(varena::global_pinned_host_budget()),
+            true,
+        )
+    }
+
+    /// Create a bounded cache charging retained entries against an explicit [`varena::PinnedHostBudget`].
+    pub fn with_host_budget(
+        max_entries: usize,
+        max_bytes: usize,
+        host_budget: Arc<varena::PinnedHostBudget>,
+        use_live_host_admission: bool,
+    ) -> Self {
         Self {
             entries: HashMap::new(),
             total_bytes: 0,
             max_entries,
             max_bytes,
+            host_budget,
+            use_live_host_admission,
             clock: 0,
             hits: 0,
             misses: 0,
         }
-    }
-
-    pub fn default_bounded() -> Self {
-        Self::new(HOST_LATENT_MEMO_MAX_ENTRIES, HOST_LATENT_MEMO_MAX_BYTES)
     }
 
     pub fn len(&self) -> usize {
@@ -670,6 +700,30 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
         }
     }
 
+    fn evict_lru(&mut self) -> bool {
+        let Some(lru_key) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, e)| e.last_used)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        if let Some(evicted) = self.entries.remove(&lru_key) {
+            self.total_bytes = self.total_bytes.saturating_sub(evicted._charge.bytes());
+            return true;
+        }
+        false
+    }
+
+    fn try_reserve_host(&self, bytes: usize) -> Option<varena::PinnedHostReservation> {
+        if self.use_live_host_admission {
+            self.host_budget.try_reserve_live(bytes)
+        } else {
+            self.host_budget.try_reserve(bytes)
+        }
+    }
+
     pub fn insert(&mut self, key: K, shape: S, data: Vec<f32>) {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
@@ -677,36 +731,31 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
         if data.iter().any(|v| !v.is_finite()) {
             return;
         }
-        let entry_bytes = data.len().saturating_mul(std::mem::size_of::<f32>());
+        let Some(entry_bytes) = data.len().checked_mul(std::mem::size_of::<f32>()) else {
+            return;
+        };
         if entry_bytes > self.max_bytes {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old.data.len().saturating_mul(std::mem::size_of::<f32>()));
+            self.total_bytes = self.total_bytes.saturating_sub(old._charge.bytes());
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes)
         {
-            let Some(lru_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-            else {
+            if !self.evict_lru() {
                 break;
-            };
-            if let Some(evicted) = self.entries.remove(&lru_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(
-                    evicted
-                        .data
-                        .len()
-                        .saturating_mul(std::mem::size_of::<f32>()),
-                );
             }
         }
+        let charge = loop {
+            if let Some(res) = self.try_reserve_host(entry_bytes) {
+                break res;
+            }
+            if !self.evict_lru() {
+                return;
+            }
+        };
         self.clock = self.clock.saturating_add(1);
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.insert(
@@ -715,8 +764,37 @@ impl<K: Eq + Hash + Clone, S: Clone> HostLatentMemo<K, S> {
                 shape,
                 data,
                 last_used: self.clock,
+                _charge: charge,
             },
         );
+    }
+
+    /// Lock-disciplined cache lookup + unlocked async encode + duplicate-recheck publish.
+    ///
+    /// Never holds `memo` across `encode().await` and never caches errors or cancellations.
+    pub async fn get_or_encode<E, F>(
+        memo: &Mutex<Self>,
+        key: K,
+        encode: F,
+    ) -> std::result::Result<(S, Vec<f32>), E>
+    where
+        F: AsyncFnOnce() -> std::result::Result<(S, Vec<f32>), E>,
+    {
+        let cached = {
+            memo.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&key)
+        };
+        if let Some(hit) = cached {
+            return Ok(hit);
+        }
+        let (shape, latents) = encode().await?;
+        let mut guard = memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get_if_present(&key) {
+            return Ok(hit);
+        }
+        guard.insert(key, shape.clone(), latents.clone());
+        Ok((shape, latents))
     }
 }
 
@@ -754,6 +832,139 @@ mod tests {
         assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
         assert_eq!(memo.get(&"c"), Some(([1, 2], vec![5.0, 6.0])));
         assert_eq!(memo.stats(), (3, 1));
+    }
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut fut = std::pin::pin!(fut);
+        match fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(v) => v,
+            Poll::Pending => panic!("weights test future yielded Pending"),
+        }
+    }
+
+    #[test]
+    fn host_latent_memo_charges_host_budget_evicts_and_skips_cleanly_on_denial() {
+        let budget = varena::PinnedHostBudget::with_limit(24);
+        let mut memo: HostLatentMemo<&'static str, [usize; 2]> =
+            HostLatentMemo::with_host_budget(8, 24, Arc::clone(&budget), false);
+
+        memo.insert("a", [1, 2], vec![1.0, 2.0]);
+        memo.insert("b", [1, 2], vec![3.0, 4.0]);
+        assert_eq!((memo.len(), memo.total_bytes(), budget.used_bytes()), (2, 16, 16));
+        // Touch `a` so `b` is LRU.
+        assert_eq!(memo.get(&"a"), Some(([1, 2], vec![1.0, 2.0])));
+
+        // External pressure takes 8 B (used = 24/24); inserting 12 B evicts LRU `b` (8 B),
+        // still short (16+12 > 24), then evicts `a` (8 B), and succeeds at 8 + 12 = 20 B.
+        let ext = budget.try_reserve(8).expect("8 B external reserve");
+        assert_eq!(budget.used_bytes(), 24);
+        memo.insert("c", [1, 3], vec![5.0, 6.0, 7.0]);
+        assert_eq!((memo.len(), memo.total_bytes(), budget.used_bytes()), (1, 12, 20));
+        assert_eq!(memo.get(&"c"), Some(([1, 3], vec![5.0, 6.0, 7.0])));
+        assert_eq!(memo.get(&"a"), None);
+
+        // External pressure leaves only 4 B free; inserting 16 B evicts `c` (used drops to 8 B),
+        // retry 8+16 = 24 succeeds; now take another 12 B external so only 12 B remains and
+        // 16 B insert must skip caching gracefully with 0 leaked reservations.
+        let ext2 = budget.try_reserve(4).expect("4 B external reserve");
+        drop(ext);
+        let ext_big = budget.try_reserve(8).expect("8 B external reserve");
+        // External holds ext2 (4) + ext_big (8) = 12 B; memo holds `c` (12 B).
+        assert_eq!(budget.used_bytes(), 24);
+        memo.insert("denied", [1, 4], vec![9.0; 4]);
+        assert!(memo.is_empty());
+        assert_eq!((memo.total_bytes(), budget.used_bytes()), (0, 12));
+
+        // Releasing external reservations restores exact 0 B accounting on drop.
+        drop(ext2);
+        drop(ext_big);
+        memo.insert("ok", [1, 2], vec![1.0, 2.0]);
+        assert_eq!(budget.used_bytes(), 8);
+        drop(memo);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn host_latent_memo_get_or_encode_hits_misses_errors_and_unlocked_recheck() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        let budget = varena::PinnedHostBudget::with_limit(64);
+        let memo: Mutex<HostLatentMemo<&'static str, [usize; 2]>> = Mutex::new(
+            HostLatentMemo::with_host_budget(8, 64, Arc::clone(&budget), false),
+        );
+        let calls = AtomicUsize::new(0);
+
+        // 1. Cold miss encodes once; warm hit skips encode; distinct key encodes again.
+        let first = poll_ready(HostLatentMemo::get_or_encode(&memo, "k1", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![1.5, 2.5]))
+        }))
+        .unwrap();
+        let warm = poll_ready(HostLatentMemo::get_or_encode(&memo, "k1", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![99.0, 99.0]))
+        }))
+        .unwrap();
+        let k2 = poll_ready(HostLatentMemo::get_or_encode(&memo, "k2", async || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &'static str>(([1, 2], vec![3.5, 4.5]))
+        }))
+        .unwrap();
+        assert_eq!((calls.load(Ordering::SeqCst), &first, &warm, &k2), (2, &([1, 2], vec![1.5, 2.5]), &([1, 2], vec![1.5, 2.5]), &([1, 2], vec![3.5, 4.5])));
+        assert_eq!(memo.lock().unwrap().stats(), (1, 2));
+        assert_eq!(budget.used_bytes(), 16);
+
+        // 2. Failed encode never publishes or charges host budget.
+        let err = poll_ready(HostLatentMemo::get_or_encode(&memo, "bad", async || {
+            Err::<([usize; 2], Vec<f32>), _>("encode failed")
+        }));
+        assert_eq!(err, Err("encode failed"));
+        assert_eq!(memo.lock().unwrap().get_if_present(&"bad"), None);
+        assert_eq!(budget.used_bytes(), 16);
+
+        // 3. Unlocked await + concurrent duplicate publish returns published value cleanly.
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: std::pin::Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 {
+                    Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    Poll::Pending
+                }
+            }
+        }
+        struct NoopWake;
+        impl Wake for NoopWake {
+            fn wake(self: Arc<Self>) {}
+        }
+        let waker = Waker::from(Arc::new(NoopWake));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(HostLatentMemo::get_or_encode(&memo, "race", async || {
+            YieldOnce(false).await;
+            Ok::<_, &'static str>(([1, 2], vec![7.0, 8.0]))
+        }));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        // Lock MUST be free while `encode().await` is suspended.
+        {
+            let mut g = memo.try_lock().expect("memo lock must not be held across await");
+            g.insert("race", [1, 2], vec![42.0, 43.0]);
+        }
+        let raced = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(res) => res.unwrap(),
+            Poll::Pending => panic!("second poll must complete"),
+        };
+        assert_eq!(raced, ([1, 2], vec![42.0, 43.0]));
+        assert_eq!(memo.lock().unwrap().get(&"race"), Some(([1, 2], vec![42.0, 43.0])));
+        assert_eq!(budget.used_bytes(), 24);
     }
 
     #[test]
