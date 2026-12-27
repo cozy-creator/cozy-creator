@@ -945,19 +945,7 @@ pub async fn finish_rgba8_webp_output(
     height: u32,
     crop_box: Option<(u32, u32, u32, u32)>,
 ) -> strassen::prelude::Result<strassen::prelude::Image> {
-    let (rgba, out_w, out_h) = match crop_box {
-        Some((l, t, cw, ch)) if cw > 0 && ch > 0 && l + cw <= width && t + ch <= height => {
-            let (sw, lu, tu, cwu, chu) =
-                (width as usize, l as usize, t as usize, cw as usize, ch as usize);
-            let mut out = Vec::with_capacity(cwu * chu * 4);
-            for y in tu..(tu + chu) {
-                let start = (y * sw + lu) * 4;
-                out.extend_from_slice(&rgba_full[start..start + cwu * 4]);
-            }
-            (out, cw, ch)
-        }
-        _ => (rgba_full, width, height),
-    };
+    let (rgba, out_w, out_h) = crate::geometry::crop_rgba8_box(rgba_full, width, height, crop_box);
     let host_image = strassen::prelude::HostImage::from_rgba8(out_w, out_h, rgba)?;
     req.image_from_host(host_image, &strassen::prelude::ImageEncode::webp())
         .await

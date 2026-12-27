@@ -107,9 +107,11 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_in_place_edit_snapback_rgb8,
-    apply_in_place_edit_snapback_rgba8, apply_primary_edit_frame_rgb, author_edit_frame,
-    load_full_res_edit_snapback_source, patch_token_count,
+    InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
+    apply_in_place_edit_snapback_rgb8, apply_in_place_edit_snapback_rgba8,
+    apply_primary_edit_frame_rgb, author_edit_frame, catalog_edit_frame, crop_rgba8_box,
+    load_full_res_edit_snapback_source, maybe_apply_in_place_edit_snapback_rgb8,
+    maybe_apply_in_place_edit_snapback_rgba8, patch_token_count,
     prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
     prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
     should_apply_in_place_edit_snapback,
@@ -126,7 +128,8 @@ pub use crate::prepare::{
 };
 pub use crate::step_checkpoint::{
     FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
+    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
+    validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
@@ -151,9 +154,9 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, mount_encoded_conv3d_on_store, permute_5d_conv3d_cl_to_cf,
-    prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
-    should_permute_5d_conv3d_cl_to_cf,
+    detect_outlier_qk_norm_layers, load_checkpoint_tokenizer, mount_encoded_conv3d_on_store,
+    permute_5d_conv3d_cl_to_cf, prefetch_checkpoint_needs,
+    serialize_component_tensors_to_safetensors, should_permute_5d_conv3d_cl_to_cf,
 };
 
 #[cfg(test)]
