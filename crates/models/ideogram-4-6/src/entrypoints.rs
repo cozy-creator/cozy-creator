@@ -29,8 +29,8 @@ use strassen_media::edit_frame::{
 use strassen_media::BINARY_MEGAPIXEL;
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::fit::SizeRule;
-use strassen_media::image::{composite_rgba8_over_white, rgb8_to_rgba8};
-use strassen_media::resize::resize_bicubic_rgb8;
+use strassen_media::image::{WEBP_VP8L_MAX_DIMENSION, composite_rgba8_over_white, rgb8_to_rgba8};
+use strassen_media::resize::{RoundingMode, resize_bicubic_rgb8, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, concat_optional_tensors,
     decoded_host_tensor_to_rgba8, enter_text_encode_stage, finish_rgba8_webp_output,
@@ -56,7 +56,8 @@ use strassen_model::{
 
 use crate::config::{
     IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MEGAPIXELS, IDEOGRAM46_DEFAULT_MU,
-    IDEOGRAM46_DEFAULT_STD, IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_MAX_ASPECT_RATIO, IDEOGRAM46_MAX_IMAGE_SIDE,
+    IDEOGRAM46_DEFAULT_STD, IDEOGRAM46_DEFAULT_STEPS, IDEOGRAM46_MAX_ASPECT_RATIO,
+    IDEOGRAM46_MAX_IMAGE_PIXELS, IDEOGRAM46_MAX_IMAGE_SIDE,
     IDEOGRAM46_MAX_REFERENCE_TOKENS, IDEOGRAM46_MAX_STEPS, IDEOGRAM46_MAX_TEXT_TOKENS,
     IDEOGRAM46_MIN_IMAGE_SIDE, IDEOGRAM46_PIXEL_STRIDE, IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS,
     IDEOGRAM46_QWEN3_VL_MAX_LAYER, IDEOGRAM46_REF_PIXEL_STRIDE, Ideogram46Config,
@@ -232,7 +233,8 @@ fn ideogram_ref_prep_policy(
     }
 }
 
-/// The whole reference stretched to multiples of 32, as `_encode_reference_image` does (`image.resize(size, BICUBIC)`).
+/// The whole reference stretched to multiples of 32, as `_encode_reference_image` does (`image.resize(size, BICUBIC)`). Only
+/// what an `edit_frame` leaves of a picture can be longer than 6:1 here, and loses its ends instead.
 fn ideogram_standard_ref_rgba(
     rgba: &[u8],
     (src_w, src_h): (u32, u32),
@@ -242,7 +244,15 @@ fn ideogram_standard_ref_rgba(
         op: "ideogram_4_6::ref_size".into(),
         detail: e.to_string(),
     })?;
-    Ok((stretched_rgba8(rgba, (src_w, src_h), (sw, sh))?, None, sw, sh))
+    let (from, to) = ((src_w, src_h), (sw, sh));
+    let buf = if f64::from(src_w.max(src_h)) > IDEOGRAM46_MAX_ASPECT_RATIO * f64::from(src_w.min(src_h)) {
+        let [fw, fh, tw, th] = [from.0, from.1, to.0, to.1].map(|side| side as usize);
+        let cropped = resize_cover_crop_rgba8(rgba, fw, fh, tw, th, RoundingMode::HalfAwayFromZero);
+        cropped.map_err(|e| AuthorError::InvalidOp { op: "ideogram_4_6::ref_crop".into(), detail: e.to_string() })?
+    } else {
+        stretched_rgba8(rgba, from, to)?
+    };
+    Ok((buf, None, sw, sh))
 }
 
 fn stretched_rgba8(rgba: &[u8], from: (u32, u32), to: (u32, u32)) -> Result<Vec<u8>> {
@@ -784,14 +794,45 @@ fn image_request(i: &ImageInput) -> ImageDitRequestInput {
     )
 }
 
-/// An edit has its source's shape and, unless `megapixels` asks for another, its size. The model works on the nearest smaller
-/// multiples of 32 ([`snap_reference_size`]) and the picture is stretched back, as in `pipeline_ideogram4_6.py`, so that it
-/// lies on its source.
-fn edit_output_size((width, height): (u32, u32), megapixels: Option<f64>) -> (u32, u32) {
-    let Some(megapixels) = megapixels else { return (width, height) };
-    let (w, h) = (f64::from(width), f64::from(height));
-    let scale = (megapixels * BINARY_MEGAPIXEL / (w * h)).sqrt();
-    ((w * scale).round() as u32, (h * scale).round() as u32)
+/// The canvas of an edit and the size it's given back at. As in `pipeline_ideogram4_6.py`, the picture is made in the shape the
+/// reference is stretched to and stretched back to the source's own, so that it lies on its source: at the source's size, or
+/// at about `megapixels` if they're given.
+fn edit_sizes(source: (u32, u32), megapixels: Option<f64>) -> strassen_model::Result<((u32, u32), (u32, u32))> {
+    let reference = snap_reference_size(source.0, source.1);
+    let (canvas, output) = match megapixels {
+        None => (reference, source),
+        Some(megapixels) => {
+            let canvas = canvas_in_shape(reference, megapixels);
+            let pixels = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
+            let scale = (pixels(canvas) / pixels(source)).sqrt();
+            let side = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
+            (canvas, (side(source.0), side(source.1)))
+        }
+    };
+    if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
+        return Err(ModelError::InvalidInput(format!(
+            "the edited picture would be {}x{}, and WebP holds at most {WEBP_VP8L_MAX_DIMENSION} pixels a side; set `megapixels`",
+            output.0, output.1
+        )));
+    }
+    Ok((canvas, output))
+}
+
+/// About `megapixels` on multiples of 16 in the shape of `like`. The long side follows from the short one as it was rounded, so
+/// the shape is kept to half a multiple of the long side.
+fn canvas_in_shape(like: (u32, u32), megapixels: f64) -> (u32, u32) {
+    let ratio = f64::from(like.0.max(like.1)) / f64::from(like.0.min(like.1));
+    let grid = f64::from(IDEOGRAM46_PIXEL_STRIDE);
+    let largest = IDEOGRAM46_MAX_IMAGE_PIXELS as f64;
+    let mut short = ((megapixels * BINARY_MEGAPIXEL).min(largest) / ratio).sqrt() / grid;
+    short = short.round().max(f64::from(IDEOGRAM46_MIN_IMAGE_SIDE) / grid);
+    while (short * ratio).round() * grid > f64::from(IDEOGRAM46_MAX_IMAGE_SIDE)
+        || short * (short * ratio).round() * grid * grid > largest
+    {
+        short -= 1.0;
+    }
+    let (short, long) = ((short * grid) as u32, ((short * ratio).round() * grid) as u32);
+    if like.0 >= like.1 { (long, short) } else { (short, long) }
 }
 
 fn build_ideogram_layout(
@@ -851,10 +892,7 @@ fn build_ideogram_layout(
         first_media_dims,
     );
     let ((width, height), output) = match inherited {
-        Some(source) if edit_frame.is_none() => {
-            let output = edit_output_size(source, spec.megapixels);
-            (snap_reference_size(output.0, output.1), output)
-        }
+        Some(source) if edit_frame.is_none() => edit_sizes(source, spec.megapixels)?,
         Some((fw, fh)) => {
             let size = resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?;
             (size, size)
@@ -1275,41 +1313,63 @@ mod tests {
         assert!(te_req.fail_on_overflow);
     }
 
-    /// An edit is made on multiples of 32 and given back in its source's shape, so that it lies on it.
+    /// What the model sees and what it paints have one shape, and the result has its source's.
     #[test]
     fn an_edit_comes_back_in_its_sources_shape() {
-        let pkg = package();
-        for (source, megapixels, canvas, output) in [
-            ((1920, 1080), None, (1920, 1056), (1920, 1080)),
-            ((1920, 1080), Some(4.0), (2720, 1536), (2731, 1536)),
-            ((1080, 1350), None, (1056, 1344), (1080, 1350)),
-            ((1536, 1024), None, (1536, 1024), (1536, 1024)),
-            ((200, 300), None, (256, 384), (200, 300)),
-        ] {
-            let (_f, staged) = dummy_png_staged(source.0, source.1);
-            let edited = json!([{ "key": "img0", "type": "image", "file": "img0", "role": "edit" }]);
-            let mut request = json!({ "prompt": { "text": "make <edit:img0> brighter", "references": edited } });
+        let edit = |(w, h): (u32, u32), megapixels: Option<f64>| {
+            let (_f, mut staged) = dummy_png_staged(8, 8);
+            staged.insert(staged_item("source", _f.path().to_path_buf(), "cccccccc", w, h));
+            let edited = json!([{ "key": "source", "type": "image", "file": "source", "role": "edit" }]);
+            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited } });
             if let Some(megapixels) = megapixels {
                 request["megapixels"] = json!(megapixels);
             }
-            let hints = pkg.prepare_invocation("generate", request, &PrepareMeta::default(), Some(&staged)).unwrap();
-            assert_eq!((hints.features["width"].clone(), hints.features["height"].clone()), (json!(canvas.0), json!(canvas.1)), "{source:?}");
-            assert_eq!((hints.output_meta.width, hints.output_meta.height), output, "{source:?}");
-            let (w, h) = snap_reference_size(source.0, source.1);
-            assert_eq!(hints.geometry.unwrap().reference_tokens, (w / 32) * (h / 32), "{source:?}");
+            package().prepare_invocation("generate", request, &PrepareMeta::default(), Some(&staged))
+        };
+        let canvas = |hints: &EntrypointPrepareHints| {
+            let side = |name: &str| hints.features[name].as_u64().unwrap() as u32;
+            (side("width"), side("height"))
+        };
+        for (source, megapixels, painted, output) in [
+            ((1920, 1080), None, (1920, 1056), (1920, 1080)),
+            ((1920, 1080), Some(4.0), (2768, 1520), (2735, 1538)),
+            ((1080, 1350), None, (1056, 1344), (1080, 1350)),
+            ((1536, 1024), None, (1536, 1024), (1536, 1024)),
+            ((200, 300), None, (256, 384), (200, 300)),
+            ((1920, 1080), Some(1000.0), (5504, 3024), (5440, 3060)),
+        ] {
+            let hints = edit(source, megapixels).unwrap();
+            assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");
         }
+        for source in [(1920, 1080), (1080, 1350), (1000, 750), (800, 600), (4000, 3000), (1170, 2532), (3000, 520)] {
+            let seen = snap_reference_size(source.0, source.1);
+            for megapixels in [None, Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
+                let (w, h) = canvas(&edit(source, megapixels).unwrap());
+                let apart = f64::from(w * seen.1) / f64::from(h * seen.0) - 1.0;
+                assert!(apart.abs() < 0.01, "{source:?} {megapixels:?}: sees {seen:?}, paints {w}x{h}");
+            }
+        }
+        let refused = |source| edit(source, None).unwrap_err().to_string();
+        assert!(refused((18_000, 4_000)).contains("WebP"), "{}", refused((18_000, 4_000)));
+        assert!(edit((18_000, 4_000), Some(4.0)).is_ok());
+        assert!(refused((1_900, 300)).contains("6:1"), "{}", refused((1_900, 300)));
+    }
 
-        // The whole picture is there, stretched: its left edge is black and its right edge white, before and after.
+    /// Every column of a ramp from black to white is still there after the way to the model's size and back.
+    #[test]
+    fn a_stretched_picture_is_whole() {
         let (w, h) = (1080u32, 40u32);
         let ramp: Vec<u8> = (0..w * h).flat_map(|i| [(i % w * 255 / (w - 1)) as u8; 3].into_iter().chain([255])).collect();
-        let there = stretched_rgba8(&ramp, (w, h), (1056, 32)).unwrap();
-        let back = stretched_rgba8(&there, (1056, 32), (w, h)).unwrap();
-        assert!(back.iter().zip(&ramp).all(|(a, b)| a.abs_diff(*b) <= 1));
+        let (there, _, tw, th) = ideogram_standard_ref_rgba(&ramp.repeat(8), (w, h * 8)).unwrap();
+        assert_eq!((tw, th), (1056, 320));
+        let back = stretched_rgba8(&there, (tw, th), (w, h * 8)).unwrap();
+        assert!(back.iter().zip(&ramp.repeat(8)).all(|(a, b)| a.abs_diff(*b) <= 1));
 
-        let (_f, staged) = dummy_png_staged(1900, 300);
-        let request = json!({ "prompt": { "text": "like <img0>", "references": { "img0": "img0" } } });
-        let refused = pkg.prepare_invocation("generate", request, &PrepareMeta::default(), Some(&staged)).unwrap_err();
-        assert!(refused.to_string().contains("6:1"), "{refused}");
+        // What a frame leaves of a picture may be a strip. It keeps its proportions: 8:1 in, the middle 6:1 of it out.
+        let strip: Vec<u8> = (0..1024 * 128u32).flat_map(|i| [(i / 512) as u8; 3].into_iter().chain([255])).collect();
+        let (cut, _, cw, ch) = ideogram_standard_ref_rgba(&strip, (128, 1024)).unwrap();
+        assert_eq!((cw, ch), (256, 1536));
+        assert!((cut[0] as i32 - 32).abs() <= 1 && (cut[cut.len() - 4] as i32 - 223).abs() <= 1, "{} {}", cut[0], cut[cut.len() - 4]);
     }
 
     /// cr-693: what the catalogue says of the canvas is what Ideogram 4.6 actually produces.
