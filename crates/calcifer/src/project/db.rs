@@ -17,7 +17,7 @@ use sha2::{Digest as _, Sha256};
 use crate::packages_store::PackagesStore;
 use super::{
     crdt,
-    folder::{Asset, Ask, File, Lock, Measured, RunFile, TOMBSTONE, Version, WalkFile},
+    folder::{Asset, Ask, File, Lock, Measured, RunFile, TOMBSTONE, Unread, Version, WalkFile},
     format,
     graph::name_key,
     unknown,
@@ -345,14 +345,14 @@ fn read_lock(conn: &Connection, at: &Path) -> Result<Lock, Error> {
             None => unread("a box's record"),
         }
     }
-    let mut rows = conn.prepare("SELECT key, discarded, record FROM versions ORDER BY key, number").map_err(e)?;
-    for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?))).map_err(e)? {
-        let (key, discarded, record) = row.map_err(e)?;
+    let mut rows = conn.prepare("SELECT key, discarded, record, number FROM versions ORDER BY key, number").map_err(e)?;
+    for row in rows.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?, row.get::<_, u32>(3)?))).map_err(e)? {
+        let (key, discarded, record, number) = row.map_err(e)?;
         let Some(held) = lock.assets.get_mut(&key) else { continue };
         // A version is what it was made as, or nothing: half of one could pass for a finished take.
         let Ok(version) = serde_json::from_str::<Version>(&record) else {
-            held.unread += 1;
             unread("a version");
+            held.unread.push(Unread::of(id_of(&record), number, discarded, record));
             continue;
         };
         if discarded { held.discarded.push(version) } else { held.versions.push(version) }
@@ -634,13 +634,14 @@ fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
         false => tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
             params![WALK_UNREAD, json(&(&walk.bound, &walk.unread))])?,
     };
-    match walk.is_empty() {
-        true => tx.execute("DELETE FROM walk", []),
-        false => {
-            let was: Option<String> = tx.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).optional()?;
-            tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [unknown::over(was.as_deref(), walk)])
-        }
-    }.map(drop)
+    let was: Option<String> = tx.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).optional()?.filter(|_| !walk.anew);
+    let mut next = unknown::over(was.as_deref(), walk);
+    if walk.is_empty() {
+        let Some(was) = was.filter(|_| next != json(walk)) else { return tx.execute("DELETE FROM walk", []).map(drop) };
+        // What only a newer Cozy knows is still to do, and whose it is stays with it.
+        next = unknown::over(Some(&was), &WalkFile { bound: WalkFile::read(was.clone()).bound, ..walk.clone() });
+    }
+    tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [next]).map(drop)
 }
 
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
@@ -1290,6 +1291,13 @@ fn written_rows(tx: &Transaction, before: &Written, after: &Written, digest: &mu
     Ok(())
 }
 
+/// What a record says is its id.
+fn id_of(record: &str) -> String {
+    #[derive(serde::Deserialize)]
+    struct Named { #[serde(default)] id: String }
+    serde_json::from_str::<Named>(record).map(|named| named.id).unwrap_or_default()
+}
+
 fn record_in(tx: &Transaction, query: &str, key: &str) -> rusqlite::Result<Option<String>> {
     tx.query_row(query, [key], |row| row.get(0)).optional()
 }
@@ -1303,11 +1311,10 @@ impl Records {
         let mut found = Self::default();
         for (key, held) in before.assets.iter().filter(|(key, held)| after.assets.get(*key) != Some(held)) {
             found.assets.extend(record_in(tx, "SELECT record FROM lock_assets WHERE key = ?1", key)?.map(|record| (held.id.clone(), record)));
-            let ids: HashMap<u32, &str> = held.on_record().map(|version| (version.number, version.id.as_str())).collect();
-            let mut rows = tx.prepare("SELECT number, record FROM versions WHERE key = ?1")?;
-            for row in rows.query_map([key], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, String>(1)?)))? {
-                let (number, record) = row?;
-                found.versions.extend(ids.get(&number).map(|id| ((*id).to_owned(), record)));
+            let mut rows = tx.prepare("SELECT record FROM versions WHERE key = ?1")?;
+            for record in rows.query_map([key], |row| row.get::<_, String>(0))? {
+                let record = record?;
+                found.versions.insert(id_of(&record), record);
             }
         }
         if before.runs != after.runs {
@@ -1329,15 +1336,7 @@ impl Records {
 /// The lock's rows that differ: an asset whose record or versions moved, a file whose row did, the runs and the facts.
 fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Result<()> {
     let stored = Records::of(tx, before, after)?;
-    let now: HashMap<&str, &String> = after.assets.iter().map(|(key, held)| (held.id.as_str(), key)).collect();
-    for (key, held) in before.assets.iter().filter(|(key, _)| !after.assets.contains_key(*key)) {
-        for version in held.on_record() {
-            tx.execute("DELETE FROM versions WHERE key = ?1 AND number = ?2", params![key, version.number])?;
-        }
-        // What this Cozy can't read of it goes where the box went.
-        if let Some(now) = now.get(held.id.as_str()).filter(|_| held.unread > 0) {
-            tx.execute("UPDATE OR IGNORE versions SET key = ?2 WHERE key = ?1", params![key, now])?;
-        }
+    for key in before.assets.keys().filter(|key| !after.assets.contains_key(*key)) {
         tx.execute("DELETE FROM versions WHERE key = ?1", [key])?;
         tx.execute("DELETE FROM lock_assets WHERE key = ?1", [key])?;
     }
@@ -1350,20 +1349,38 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
             let record = unknown::over(stored.assets.get(&held.id).map(String::as_str), &bare(held));
             tx.execute("INSERT OR REPLACE INTO lock_assets (key, record) VALUES (?1, ?2)", params![key, record])?;
         }
-        fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, &Version)> {
-            held.into_iter().flat_map(|held| held.versions.iter().map(|v| (v.number, (false, v))).chain(held.discarded.iter().map(|v| (v.number, (true, v))))).collect()
+        #[derive(PartialEq)]
+        enum Row<'a> { Read(&'a Version), Unread(&'a Unread) }
+        fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, Row<'_>)> {
+            held.into_iter().flat_map(|held| {
+                let unread = held.unread.iter().map(|v| (v.number, (v.discarded, Row::Unread(v))));
+                unread.chain(held.versions.iter().map(|v| (v.number, (false, Row::Read(v))))).chain(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))))
+            }).collect()
         }
         let (old, new) = (numbered(was), numbered(Some(held)));
         for number in old.keys().filter(|number| !new.contains_key(*number)) {
             tx.execute("DELETE FROM versions WHERE key = ?1 AND number = ?2", params![key, *number as i64])?;
         }
         for (number, (discarded, version)) in new.iter().filter(|(number, row)| old.get(*number) != Some(row)) {
-            tx.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?1, ?2, ?3, ?4)", params![key, *number as i64, discarded, unknown::over(stored.versions.get(&version.id).map(String::as_str), *version)])?;
+            let record = match version {
+                Row::Read(version) => unknown::over(stored.versions.get(&version.id).map(String::as_str), *version),
+                Row::Unread(version) => version.record.clone(),
+            };
+            tx.execute("INSERT OR REPLACE INTO versions (key, number, discarded, record) VALUES (?1, ?2, ?3, ?4)", params![key, *number as i64, discarded, record])?;
         }
     }
     let row = |lock: &Lock, sha256: &str| lock.files.get(sha256).filter(|file| file.row).map(file_record);
-    for (sha256, _) in before.files.iter().filter(|(sha256, file)| file.row && row(after, sha256).is_none()) {
+    for sha256 in before.files.keys().filter(|sha256| !after.files.contains_key(*sha256)) {
         tx.execute("DELETE FROM lock_files WHERE sha256 = ?1", [sha256])?;
+    }
+    // This Cozy needs no row for it any more, but a newer one may have said something there.
+    for sha256 in before.files.iter().filter(|(sha256, file)| file.row && after.files.contains_key(*sha256) && row(after, sha256).is_none()).map(|(sha256, _)| sha256) {
+        let Some(was) = record_in(tx, "SELECT record FROM lock_files WHERE sha256 = ?1", sha256)? else { continue };
+        match unknown::over(Some(&was), &File::default()) {
+            rest if rest == "{}" => drop(tx.execute("DELETE FROM lock_files WHERE sha256 = ?1", [sha256])?),
+            rest if rest != was => drop(tx.execute("UPDATE lock_files SET record = ?2 WHERE sha256 = ?1", params![sha256, rest])?),
+            _ => {}
+        }
     }
     for (sha256, file) in after.files.iter().filter(|(_, file)| file.row) {
         if row(before, sha256).is_none_or(|was| was != file_record(file)) {

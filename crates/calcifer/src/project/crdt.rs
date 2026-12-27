@@ -1481,7 +1481,7 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
 }
 
 fn set_named(projection: &mut Projection, id: &str, name: &str) {
-    let named = over(root_value(projection, "identity"), |was| Some(only(was, &["id", "name"])), json!({ "id": id, "name": name }));
+    let named = over(root_value(projection, "identity").filter(|was| was["id"] == id), |was| Some(only(was, &["id", "name"])), json!({ "id": id, "name": name }));
     set_value(projection, "identity", named);
 }
 
@@ -2159,6 +2159,7 @@ pub(super) fn has_canonical_content(asset: &Asset) -> bool {
         || asset.deleted_ms.is_some()
         || asset.held.is_some()
         || !asset.held_media.is_empty()
+        || !asset.unread.is_empty()
 }
 
 /// Canonical fingerprint of one version excluding host-local `run` and delta-compression layout.
@@ -2214,6 +2215,7 @@ fn canonical_asset_sig(key: &str, asset: &Asset) -> Value {
         "held": asset.held,
         "held_media": asset.held_media,
         "versions": versions,
+        "unread": asset.unread.iter().map(|unread| &unread.id).collect::<BTreeSet<_>>(),
     })
 }
 
@@ -2413,8 +2415,8 @@ fn asset_doc_value(
                 continue;
             }
             let mut tomb = old_v.clone();
-            // One this Cozy can't read isn't gone: it's on no list here, and stays as it is.
-            if let Some(obj) = tomb.as_object_mut().filter(|_| decode_version_doc(old_v, old_vid, None).is_ok()) {
+            // One this Cozy can't read isn't gone while its box has it.
+            if let Some(obj) = tomb.as_object_mut().filter(|_| !asset.unread.iter().any(|unread| unread.id == *old_vid)) {
                 obj.insert("purged".into(), Value::Bool(true));
             }
             versions.insert(old_vid.clone(), tomb);
@@ -2907,13 +2909,13 @@ fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<V
 fn project_asset_numbers(
     mut entries: Vec<RawVersionDoc>,
     local_runs: &BTreeMap<String, u64>,
-) -> Result<(Vec<Version>, Vec<Version>, u32, u32), Error> {
+) -> Result<(Vec<Version>, Vec<Version>, u32, Vec<folder::Unread>), Error> {
     entries.sort_by(|a, b| (a.original_number, &a.id).cmp(&(b.original_number, &b.id)));
     let mut prev = 0u32;
     let mut last_text: Option<String> = None;
     let mut versions = Vec::new();
     let mut discarded = Vec::new();
-    let mut unread = 0;
+    let mut unread = Vec::new();
     for entry in entries {
         let claimed = entry.original_number.max(1);
         let assigned = claimed.max(
@@ -2926,7 +2928,7 @@ fn project_asset_numbers(
         }
         // One that a newer Cozy wrote and this one can't read has its number all the same.
         let Ok(mut take) = decode_version_doc(&entry.raw, &entry.id, local_runs.get(&entry.id).copied()) else {
-            unread += 1;
+            unread.push(folder::Unread::of(entry.id, assigned, entry.discarded, entry.raw.to_string()));
             continue;
         };
         take.number = assigned;

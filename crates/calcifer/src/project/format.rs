@@ -184,6 +184,12 @@ pub(super) fn enhanced_over(held: &Value, mut next: Value) -> Value {
             super::unknown::keep(was, known, next);
         }
     }
+    // Nobody could send one that isn't read here.
+    if let Some(next) = next.as_object_mut() {
+        for model_key in enhanced_held(Some(held)).1 {
+            next.entry(&model_key).or_insert_with(|| held[&model_key].clone());
+        }
+    }
     next
 }
 
@@ -737,7 +743,7 @@ impl Doc {
             }
         }
         for i in 0..doc.assets.len() {
-            let unread = lock.asset(&doc.assets[i].name).map_or(0, |held| held.unread);
+            let unread = lock.asset(&doc.assets[i].name).map_or(0, |held| held.unread.len());
             if unread > 0 {
                 let (name, takes) = (doc.assets[i].name.clone(), if unread == 1 { "a take that this Cozy can't read, so it isn't shown. It's kept as it is.".to_owned() } else { format!("{unread} takes that this Cozy can't read, so they aren't shown. They're kept as they are.") });
                 doc.warn(&name, format!("{name} has {takes} {UPDATE}"));
@@ -1897,7 +1903,7 @@ pub(super) fn approved_file(approved: Option<&Value>, lock: &Lock) -> Option<Str
 /// Only its first media may initialize an approval. An explicit unpin stays unpinned.
 pub(super) fn can_initialize_approval(folder: &Folder, name: &str) -> Result<bool, Error> {
     let approved = folder.reading_boxes(|written| written.get(name).and_then(|held| held.get("approved")).cloned())?;
-    folder.reading_lock(|lock| approved_file(approved.as_ref(), lock).is_none() && lock.asset(name).is_none_or(|held| held.on_record().next().is_none()))
+    folder.reading_lock(|lock| approved_file(approved.as_ref(), lock).is_none() && lock.asset(name).is_none_or(|held| !held.has_versions()))
 }
 
 /// The sha256 a file pin's value names, or how it fails, to follow "{name}'s {field}".

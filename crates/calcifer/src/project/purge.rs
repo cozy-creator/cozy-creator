@@ -238,8 +238,8 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
     // Held throughout: a file kept meanwhile isn't deleted.
     let _collecting = folder.collecting();
     let set_aside = |key: &str| key.contains(TOMBSTONE);
-    let ended = |held: &super::folder::Asset| held.files().next().is_some() && held.lapsed(now);
-    let emptied = |held: &super::folder::Asset| held.files().next().is_none() && held.deleted_ms.is_some();
+    let ended = |held: &super::folder::Asset| held.holds() && held.lapsed(now);
+    let emptied = |held: &super::folder::Asset| !held.holds() && held.deleted_ms.is_some();
 
     // Compute live set and commit lock mutations atomically inside `folder.act()`.
     // All disk unlinks happen strictly *after* SQLite commits.
@@ -295,6 +295,7 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
                 if gone.contains(key) {
                     held.versions.clear();
                     held.discarded.clear();
+                    held.unread.clear();
                     held.held = None;
                     held.held_media.clear();
                     held.deleted_ms.get_or_insert(now);
@@ -363,7 +364,7 @@ fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>, now: 
 
 /// When the next box set aside in `lock` is due to go.
 fn next_due(lock: &Lock, window: i64) -> Option<i64> {
-    (lock.assets.iter()).filter(|(key, held)| key.contains(TOMBSTONE) && held.files().next().is_some()).filter_map(|(_, held)| held.deleted_ms).map(|at| at + window).min()
+    (lock.assets.iter()).filter(|(key, held)| key.contains(TOMBSTONE) && held.holds()).filter_map(|(_, held)| held.deleted_ms).map(|at| at + window).min()
 }
 
 /// What Calcifer made of each of `freed` and keeps by its hash, gone: thumbnails, posters and previews (`<hex>-…`) in the project's own
