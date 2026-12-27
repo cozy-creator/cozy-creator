@@ -3597,6 +3597,14 @@ pub struct OpGraph {
     #[serde(default)]
     pub growing: BTreeMap<ValId, usize>,
     pub outputs: Vec<ValId>,
+    /// The outputs copied to where they stay as soon as they're made: once this graph has read them, a plan gives
+    /// their room to others.
+    #[serde(default)]
+    pub leaving: BTreeSet<ValId>,
+    /// The GPU memory of `in_place` and `leaving`, if plans are to leave room for them beside their own. Language models'
+    /// graphs say nothing here: where their experts have slots, their session makes that room.
+    #[serde(default)]
+    pub beside: u64,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
     pub blocks: Vec<BlockSummary>,
@@ -3636,6 +3644,33 @@ impl OpGraph {
     /// This graph with `inputs` read and written in place.
     pub fn with_in_place(mut self, inputs: BTreeSet<ValId>) -> Self {
         self.in_place = inputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// The large inputs that blocks read: those a step gains by reading where they lie. Its working memory is fullest in its
+    /// blocks, and a copy of an input stays in it until the last read. What is used up before the blocks would take its own room
+    /// on the card from them for nothing.
+    pub fn large_inputs_of_blocks(&self) -> BTreeSet<ValId> {
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val: &ValId| self.value_desc(*val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let read = self.nodes.iter().filter(|node| node.block.is_some()).flat_map(|node| node.inputs.iter().copied());
+        let inputs: BTreeSet<ValId> = self.inputs.iter().copied().filter(|val| large(val) && !self.outputs.contains(val)).collect();
+        read.filter(|val| inputs.contains(val)).collect()
+    }
+
+    /// See [`Self::leaving`].
+    pub fn with_leaving(mut self, outputs: BTreeSet<ValId>) -> Self {
+        self.leaving = outputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// See [`Self::beside`].
+    pub fn with_room_beside(mut self) -> Self {
+        let held = self.in_place.iter().chain(&self.leaving);
+        let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
+        self.beside = taken.sum();
         self.fingerprint = self.compute_fingerprint();
         self
     }
@@ -3866,6 +3901,11 @@ impl OpGraph {
         for &out in &self.outputs {
             h.write_u32(out.0);
         }
+        h.write_usize(self.leaving.len());
+        for &out in &self.leaving {
+            h.write_u32(out.0);
+        }
+        h.write_u64(self.beside);
 
         h.write_usize(self.states.len());
         for st in &self.states {
@@ -4590,6 +4630,8 @@ impl GraphBuilder {
             unwritten: BTreeSet::new(),
             growing: BTreeMap::new(),
             outputs: self.outputs,
+            leaving: BTreeSet::new(),
+            beside: 0,
             states: self.states,
             nodes: self.nodes,
             blocks: self.blocks,
