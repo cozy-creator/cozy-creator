@@ -12,7 +12,7 @@ use super::upscale::resolve_upscale_draft_hw;
 use crate::continuation::{
     AVContext, CONTEXT_FRAMES, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, RetakePlan,
 };
-use crate::orbit::{ORBIT_GENERATED_FRAMES, OrbitLoopMode};
+use crate::orbit::ORBIT_GENERATED_FRAMES;
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, MediaSource, MinimaxH3Request,
     MinimaxH3UpscaleRequest, OrbitRequest, RetakeRequest, encoded_latent_frames,
@@ -350,21 +350,18 @@ impl MinimaxH3UpscaleRequest {
 impl OrbitRequest {
     pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<StepRows> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
-        let pinned = self.loop_mode == OrbitLoopMode::Pinned;
         MinimaxH3Request::for_orbit(
             "",
             &self.subject_mention,
             Vec::new(),
             w,
             h,
-            &self.extra_references,
             Vec::new(),
             self.width,
             self.height,
             ORBIT_GENERATED_FRAMES,
             self.seed,
             self.turbo,
-            pinned,
             profile,
         )?
         .step_rows(profile)

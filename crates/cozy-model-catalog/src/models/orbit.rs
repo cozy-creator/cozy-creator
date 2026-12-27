@@ -1,32 +1,22 @@
 //! Built-in model specification for `_/orbit`.
 
 use cozy_plugin_spec::{
-    AspectRatio, CallSpec, EntrypointSpec, ModelChoice, ModelInputs, ModelSpec, OutputKind,
-    PromptInput, PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, entrypoint_spec,
+    AspectRatio, CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
+    PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, entrypoint_spec,
 };
 
 use crate::models::minimax_h3::H3Quality;
 use crate::shared::{RATIO_4_EXTRA_JSON, RETIRED_INSTRUCTIONS, VIDEO_WARNINGS_OPT_RESULT_JSON};
 
-/// Loop closure strategy for `_/orbit` (`pinned` single-shot default, or `bridged` 5 s FL2VA join).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
-pub enum OrbitLoopMode {
-    #[default]
-    Pinned,
-    Bridged,
-}
-
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "orbit", summary = "Turn the camera clockwise around the frozen subject of one reference image. H3 and ORB360 create a full 360° loop that ends where it began.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct OrbitInput {
-    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<{name}>\"}],\"min\":1,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 1, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<{name}>\"}],\"min\":1,\"max\":1,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(extra_json = RATIO_4_EXTRA_JSON)]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(choice, default)]
     pub quality: H3Quality,
-    #[cozy(choice, default, advanced)]
-    pub loop_mode: OrbitLoopMode,
     pub seed: Option<u64>,
 }
 

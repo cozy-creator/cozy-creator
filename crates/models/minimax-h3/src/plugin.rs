@@ -301,6 +301,7 @@ fn h3_video_mount_plan(
         MinimaxH3PreparedRequest::Standard(r) => {
             (r.target_trunk(), r.needs_audio_vae(), r.profile)
         }
+        // Its sound is computed but never decoded.
         MinimaxH3PreparedRequest::Orbit(o) => (MinimaxH3Variant::Ref2va, false, o.profile),
         MinimaxH3PreparedRequest::Upscale(u) => (MinimaxH3Variant::Fl2va, false, u.profile),
     };

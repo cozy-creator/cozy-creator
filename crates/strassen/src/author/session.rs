@@ -1807,13 +1807,6 @@ impl AuthorSession {
         self.weights = Some(store);
     }
 
-    /// Snapshot the active named adapter stack on the bound [`CheckpointWeightStore`].
-    pub fn adapter_stack(&self) -> Vec<(String, AdapterOverlay)> {
-        self.weights
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.adapter_stack())
-    }
-
     pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> AuthorResult<u64> {
         let store = self.require_store("set_adapters")?;
         let digest = store.set_adapters(overlay)?;

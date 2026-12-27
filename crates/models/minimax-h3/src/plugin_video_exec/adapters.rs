@@ -481,25 +481,6 @@ pub(crate) struct H3RequestAdapterBundle {
     pub(crate) plate_adapter_receipt: Option<Value>,
 }
 
-/// Predicate returning `true` for every adapter kept during `OrbitLoopMode::Bridged`'s 5 s
-/// bridge shot (preserves PDD-8 Turbo and any caller LoRAs while stripping `orb360:*`).
-#[inline]
-pub(crate) fn is_orbit_bridge_kept_adapter(adapter: &strassen::adapter::LoraAdapter) -> bool {
-    !adapter.name.starts_with("orb360:") && adapter.name != "orb360"
-}
-
-/// Strip every `orb360:*` adapter from a [`LoraSet`] while preserving PDD-8 Turbo and caller LoRAs.
-#[cfg(test)]
-pub(crate) fn orbit_bridge_loras_without_orb360(turn_loras: &LoraSet) -> Arc<LoraSet> {
-    let mut out = LoraSet::empty();
-    for adapter in turn_loras.adapters() {
-        if is_orbit_bridge_kept_adapter(adapter) {
-            out.push(adapter.clone());
-        }
-    }
-    Arc::new(out)
-}
-
 /// Mount ALL MiniMax-H3 slots (`model`, `vae_encoder`, `vae_decoder`, optional `audio_vae`,
 /// optional `latent_upscaler`) onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
 /// VRAM (only CPU metadata & TensorFS slices are indexed at mount time).
@@ -755,10 +736,6 @@ pub(crate) fn resolve_h3_request_adapters(
             applied_names.push(loaded_orb.name.clone());
             loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
             stack.push(loaded_orb);
-            // Keep `ResolvedRequestAdapters.loras` unshared (Arc refcount == 1) so
-            // `cozy-runtime::lora_slots::append_caller_loras` can push caller LoRAs via
-            // `Arc::get_mut`; Bridged pass 2 filters the live session stack via
-            // `Request::with_filtered_loras`.
             finish_h3_adapter_resolution(
                 fingerprint,
                 Arc::new(stack.into_lora_set()),
