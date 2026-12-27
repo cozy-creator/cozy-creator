@@ -24,7 +24,6 @@ use strassen::{DenoiseGeometry, Error, Result};
 use strassen_media::fit::{FrameGrid, SizeRule, resample_frame_count_at_fps};
 use strassen_media::mux::{Mp4Probe, Mp4Reader};
 use strassen_model::{EntrypointPrepareHints, ModelError, Result as ModelResult};
-use tensorfs::sha256::hex_digest;
 
 use crate::continuation::{AVContext, CONTEXT_FRAMES, Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
@@ -1752,7 +1751,7 @@ pub struct MinimaxH3UpscaleRequest {
     pub resolution: UpscaleResolution,
     pub strength: f64,
     pub preset: UpscalePreset,
-    pub seed: Option<u64>,
+    pub seed: u64,
     pub warnings: Vec<String>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
@@ -1769,7 +1768,7 @@ fn build_upscale_request(
     resolution_raw: &str,
     raw_strength: f64,
     preset: UpscalePreset,
-    seed: Option<u64>,
+    seed: u64,
 ) -> ModelResult<MinimaxH3PreparedRequest> {
     let mut warnings = Vec::new();
     let mut prompt = raw_prompt.trim().to_owned();
@@ -1837,7 +1836,7 @@ pub fn prepare_upscale_request(input: &UpscaleInput) -> ModelResult<MinimaxH3Pre
         &input.to,
         input.denoise,
         UpscalePreset::Standard,
-        None,
+        input.seed.unwrap_or(42),
     )
 }
 
@@ -1855,7 +1854,7 @@ pub fn prepare_regenerate_shot_request(
         &input.resolution,
         input.denoise,
         upscale_preset_from_quality(input.quality),
-        Some(input.seed),
+        input.seed,
     )
 }
 
@@ -1874,27 +1873,7 @@ impl MinimaxH3UpscaleRequest {
         if let Some(backend) = self.attention_backend {
             hints.set_feature("attention_backend", backend.as_str());
         }
-        if let Some(seed) = self.seed {
-            hints.set_feature("seed", seed);
-        }
-    }
-
-    pub fn effective_seed(&self) -> u64 {
-        if let Some(s) = self.seed {
-            return s;
-        }
-        let id_str = match &self.video {
-            MediaSource::PlateOpening => "plate opening".to_owned(),
-            MediaSource::Ref { value, .. } => value.clone(),
-            MediaSource::Staged(p) => p.to_string_lossy().into_owned(),
-            MediaSource::InlineBytes(b) => hex_digest(b),
-            MediaSource::InlineRgb { width, height, .. } => format!("rgb:{width}x{height}"),
-            MediaSource::InlineAudio {
-                left, sample_rate, ..
-            } => format!("audio:{}:{sample_rate}", left.len()),
-        };
-        let digest = hex_digest(format!("{id_str}/h3/upscale").as_bytes());
-        u32::from_str_radix(&digest[..8], 16).map_or(42, u64::from)
+        hints.set_feature("seed", self.seed);
     }
 }
 
@@ -2141,7 +2120,7 @@ impl MinimaxH3PreparedRequest {
 #[cfg(test)]
 mod tests {
     use cozy_plugin_spec::ModelInputs as _;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
     use strassen_media::rational::Rational;
 
@@ -2804,6 +2783,18 @@ mod tests {
         }
         let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
         assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
+    }
+
+    /// Its noise came from the name of its input's folder, which is another one in every run.
+    #[test]
+    fn an_upscale_repeats_itself_with_its_seed() {
+        let seed_of = |folder: &str, seed: Value| {
+            let input = json!({ "video": format!("/{folder}/inputs/000-video"), "prompt": { "text": "A fox runs." }, "seed": seed });
+            let MinimaxH3PreparedRequest::Upscale(upscale) = prepare_upscale_request(&UpscaleInput::from_wire_value(input).unwrap()).unwrap() else { unreachable!() };
+            upscale.seed
+        };
+        assert_eq!((seed_of("one", json!(7)), seed_of("other", json!(7)), seed_of("one", json!(8))), (7, 7, 8));
+        assert_eq!(seed_of("one", Value::Null), seed_of("other", Value::Null));
     }
 
     #[test]
