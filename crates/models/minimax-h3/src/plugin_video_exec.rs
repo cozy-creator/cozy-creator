@@ -1727,14 +1727,8 @@ pub(crate) fn decode_video_source(
     })
 }
 
-/// Maximum source duration decoded for voice-timbre reference clips (`lends_voice == true`)
-/// before selecting the cleanest 6.5–8.0 s voiced window (`cr-676`). Timeline-aligned / Exact
-/// Audio Lock (`lends_voice == false`) references stay capped at [`H3_MAX_DURATION_S`] and 100%
-/// bit-exact untouched.
-const H3_VOICE_TIMBRE_MAX_DECODE_S: u32 = 30;
-
-fn decode_audio_source(src: &MediaSource, max_duration_s: u32) -> Result<(Vec<f32>, Vec<f32>)> {
-    let max_seconds = f64::from(max_duration_s);
+fn decode_audio_source(src: &MediaSource) -> Result<(Vec<f32>, Vec<f32>)> {
+    let max_seconds = f64::from(H3_MAX_DURATION_S);
     let (left, right) = match src {
         MediaSource::InlineAudio {
             left,
@@ -1746,7 +1740,7 @@ fn decode_audio_source(src: &MediaSource, max_duration_s: u32) -> Result<(Vec<f3
                     "inline audio reference sample_rate ({sample_rate} Hz) must match MiniMax-H3 audio sample rate ({H3_AUDIO_SAMPLING_RATE} Hz)"
                 )));
             }
-            let max_samples = (max_duration_s as usize) * (H3_AUDIO_SAMPLING_RATE as usize);
+            let max_samples = (H3_MAX_DURATION_S as usize) * (H3_AUDIO_SAMPLING_RATE as usize);
             let len = left.len().min(right.len()).min(max_samples);
             (left[..len].to_vec(), right[..len].to_vec())
         }
@@ -1775,50 +1769,10 @@ fn decode_audio_source(src: &MediaSource, max_duration_s: u32) -> Result<(Vec<f3
     Ok((left, right))
 }
 
-/// Decode an `<Audio N>` reference slot.
-///
-/// Strictly when `r.lends_voice && generate_audio` (a voice-timbre cloning reference, NEVER
-/// Exact Audio Lock / `fully_copy` / `partially_copy` / `hear_source_audio` / plate audio),
-/// trims dead silence, selects the cleanest 6.5–8.0 s voiced span, and normalizes active speech
-/// to `-18 dBFS` with a `-1 dBTP` soft peak limiter (`cr-676`).
-fn decode_audio_reference(
-    r: &H3ReferenceInput,
-    generate_audio: bool,
-) -> Result<(Vec<f32>, Vec<f32>)> {
-    if !r.lends_voice || !generate_audio {
-        return decode_audio_source(&r.source, H3_MAX_DURATION_S);
-    }
-    let (raw_left, raw_right) = decode_audio_source(&r.source, H3_VOICE_TIMBRE_MAX_DECODE_S)?;
-    let prep = strassen_media::preprocess_voice_timbre_reference(
-        &raw_left,
-        &raw_right,
-        H3_AUDIO_SAMPLING_RATE,
-    )
-    .map_err(|e| Error::Media(e.to_string()))?;
-    let s = prep.stats;
-    let sr = f64::from(s.sample_rate);
-    tracing::info!(
-        orig_duration_s = format_args!("{:.2}", s.orig_samples as f64 / sr),
-        orig_rms_db = format_args!("{:.1}", s.orig_rms_db),
-        window_start_s = format_args!("{:.2}", s.window_start_sample as f64 / sr),
-        window_end_s = format_args!("{:.2}", s.window_end_sample as f64 / sr),
-        out_duration_s = format_args!("{:.2}", s.out_samples as f64 / sr),
-        out_rms_db = format_args!("{:.1}", s.out_rms_db),
-        out_voiced_rms_db = format_args!("{:.1}", s.out_voiced_rms_db),
-        applied_gain_db = format_args!("{:+.1}", s.applied_gain_db),
-        out_peak = format_args!("{:.3}", s.out_peak),
-        voiced_fraction = format_args!("{:.2}", s.voiced_fraction),
-        was_silent = s.was_silent,
-        "minimax-h3 voice-timbre audio reference preprocessed"
-    );
-    Ok((prep.left, prep.right))
-}
-
 fn decode_all_reference_media(
     references: &[H3ReferenceInput],
     plate: Option<&DecodedRefMedia>,
     default_short_edge: u32,
-    generate_audio: bool,
 ) -> Result<Vec<DecodedRefMedia>> {
     enum RawRefSlot {
         Image { w: u32, h: u32, rgb: Vec<u8> },
@@ -1864,7 +1818,7 @@ fn decode_all_reference_media(
                 slots.push(RawRefSlot::Ready(vid));
             }
             RefKind::Audio => {
-                let (left, right) = decode_audio_reference(r, generate_audio)?;
+                let (left, right) = decode_audio_source(&r.source)?;
                 slots.push(RawRefSlot::Ready(DecodedRefMedia {
                     kind: RefKind::Audio,
                     width: 0,
@@ -2632,7 +2586,6 @@ fn prepare_or_resume_h3_inputs<'r>(
         &eff_req.references,
         decoded_guide.as_ref(),
         default_reference_image_short_edge(profile),
-        eff_req.generate_audio,
     )?;
     let decoded_first = match eff_req.first_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
@@ -6238,123 +6191,6 @@ mod tests {
             let sp = make_spec(upscale_window_step_attention_policy(&qual_base, step_idx, 3));
             assert_eq!(sp.block_attention_approx(10), Approx::Exact);
         }
-    }
-
-    #[test]
-    fn cr676_voice_timbre_preprocessing_only_runs_for_lends_voice_with_generate_audio() {
-        use std::f64::consts::PI;
-        use cozy_model_catalog::models::minimax_h3::GenerateInput;
-        use cozy_plugin_spec::ModelInputs as _;
-        use crate::plugin_video_req::prepare_generate_request;
-
-        let sr = H3_AUDIO_SAMPLING_RATE;
-        let total = (14.3 * f64::from(sr)).round() as usize;
-        let mut raw_left = vec![0.0f32; total];
-        let quiet_amp = 10.0_f64.powf(-30.0 / 20.0) * 2.0_f64.sqrt();
-        for (start_s, end_s) in [(0.6, 1.5), (2.5, 9.7), (10.5, 13.7)] {
-            let i0 = (start_s * f64::from(sr)).round() as usize;
-            let i1 = (end_s * f64::from(sr)).round() as usize;
-            for (k, slot) in raw_left[i0..i1].iter_mut().enumerate() {
-                let t = (i0 + k) as f64 / f64::from(sr);
-                *slot = (quiet_amp * (2.0 * PI * 260.0 * t).sin()) as f32;
-            }
-        }
-        // Subtle L/R difference so exact bit-for-bit preservation checks both channels.
-        let raw_right: Vec<f32> = raw_left.iter().map(|&v| v * 0.95).collect();
-        let make_ref = |lends_voice: bool| H3ReferenceInput {
-            kind: RefKind::Audio,
-            source: MediaSource::InlineAudio {
-                left: raw_left.clone(),
-                right: raw_right.clone(),
-                sample_rate: sr,
-            },
-            has_audio: Some(true),
-            lends_voice,
-            is_edit: false,
-        };
-
-        // 1. Exact Audio Lock (`hear_source_audio=true, generate_audio=false, lends_voice=false`):
-        //    100% bit-for-bit untouched (zero trim, zero shift, zero gain change).
-        let exact_lock = decode_all_reference_media(&[make_ref(false)], None, 1024, false).unwrap();
-        let (el, er) = exact_lock[0].audio_stereo.as_ref().unwrap();
-        assert_eq!(el, &raw_left);
-        assert_eq!(er, &raw_right);
-
-        // 2. `fully_copy` / `partially_copy` with `generate_audio=true` (`lends_voice=false`):
-        //    100% bit-for-bit untouched!
-        let copy_track = decode_all_reference_media(&[make_ref(false)], None, 1024, true).unwrap();
-        let (cl, cr) = copy_track[0].audio_stereo.as_ref().unwrap();
-        assert_eq!(cl, &raw_left);
-        assert_eq!(cr, &raw_right);
-
-        // 3. Even if `lends_voice=true`, `generate_audio=false` (Exact Audio Lock mode) bypasses
-        //    preprocessing 100% bit-for-bit.
-        let lock_with_flag = decode_all_reference_media(&[make_ref(true)], None, 1024, false).unwrap();
-        let (ll, lr) = lock_with_flag[0].audio_stereo.as_ref().unwrap();
-        assert_eq!(ll, &raw_left);
-        assert_eq!(lr, &raw_right);
-
-        // 4. Voice-timbre reference (`lends_voice=true, generate_audio=true`): trimmed to 6.5–8.0 s,
-        //    normalized to -18 dBFS (+-0.5 dB), peaks <= 0.892 (-1 dBTP).
-        let voice_ref = decode_all_reference_media(&[make_ref(true)], None, 1024, true).unwrap();
-        let (vl, vr) = voice_ref[0].audio_stereo.as_ref().unwrap();
-        let out_dur = vl.len() as f64 / f64::from(sr);
-        assert_eq!(vl.len(), vr.len());
-        assert!((6.5..=8.0).contains(&out_dur), "expected 6.5–8.0 s, got {out_dur:.3} s");
-        let ms: f64 = vl
-            .iter()
-            .zip(vr.iter())
-            .map(|(&l, &r)| f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r))
-            .sum::<f64>()
-            / (2.0 * vl.len() as f64);
-        let rms_db = 20.0 * ms.sqrt().log10();
-        let peak = vl.iter().chain(vr.iter()).fold(0.0f32, |m, &v| m.max(v.abs()));
-        assert!((rms_db - (-18.0)).abs() <= 0.5, "expected ~-18 dBFS, got {rms_db:.2} dB");
-        assert!(peak <= 0.892, "expected peak <= 0.892 (-1 dBTP), got {peak}");
-
-        // 5. Request-level wire verification: `fully_copy` / `partially_copy` / `hear_source_audio`
-        //    set `lends_voice == false`, whereas `voice_owner` sets `lends_voice == true`.
-        for mode in ["fully_copy", "partially_copy"] {
-            let inp = GenerateInput::from_wire_value(json!({
-                "prompt": {
-                    "text": format!(
-                        "subject_definitions:\n<Picture 1> is the scene.\n<Audio 1> is the track.\n\n\
-                         retention_analysis:\n<Audio 1>: {mode}.\n\ndetailed_description:\n[Shot 1] Moves."
-                    ),
-                    "references": [
-                        { "key": "Picture 1", "type": "image", "file": "img_1" },
-                        { "key": "Audio 1", "type": "audio", "file": "aud_1" }
-                    ]
-                },
-                "hear_source_audio": mode == "fully_copy",
-                "generate_audio": mode == "partially_copy"
-            }))
-            .unwrap();
-            let MinimaxH3PreparedRequest::Standard(req) =
-                prepare_generate_request(&inp, (None, None)).unwrap()
-            else {
-                panic!("expected Standard request");
-            };
-            assert!(!req.references[1].lends_voice, "{mode} must keep lends_voice=false");
-        }
-        let timbre_inp = GenerateInput::from_wire_value(json!({
-            "prompt": {
-                "text": "subject_definitions:\n<Hero> is shown in <Picture 1>.\n\ndetailed_description:\n[Shot 1] <Hero> (S1) speaks.",
-                "references": [
-                    { "key": "Hero", "type": "image", "file": "img_1" },
-                    { "key": "HeroVoice", "type": "audio", "file": "aud_1", "voice_owner": "Hero" }
-                ]
-            },
-            "hear_source_audio": false,
-            "generate_audio": true
-        }))
-        .unwrap();
-        let MinimaxH3PreparedRequest::Standard(timbre_req) =
-            prepare_generate_request(&timbre_inp, (None, None)).unwrap()
-        else {
-            panic!("expected Standard request");
-        };
-        assert!(timbre_req.references[1].lends_voice && timbre_req.generate_audio);
     }
 
     #[test]
