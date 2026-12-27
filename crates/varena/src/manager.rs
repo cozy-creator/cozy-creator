@@ -1753,6 +1753,16 @@ impl GpuMemoryManager {
             .map_or(free, |cap| free.min(cap.saturating_sub(self.total_accounted_bytes())))
     }
 
+    /// What more captured graphs may take here: what the slack still holds of them, and of what is free beyond that all but the
+    /// driver's room. A plan that fills the card needs the rest again in its next step.
+    pub fn room_for_graphs(&self) -> usize {
+        let in_slack = self.safety_slack_bytes().saturating_sub(DRIVER_ROOM_BYTES);
+        let left_there = in_slack.saturating_sub(self.graphs_and_code_bytes.load(Ordering::Acquire));
+        let unused = self.usable_capacity_bytes().saturating_sub(self.tracked_resident_bytes());
+        let beyond = unused.saturating_sub(DRIVER_ROOM_BYTES);
+        self.driver_room_bytes().saturating_sub(DRIVER_ROOM_BYTES).min(left_there + beyond)
+    }
+
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
     /// (`weights + scratch + persistent + pending_reservations`).
     pub fn tracked_resident_bytes(&self) -> usize {

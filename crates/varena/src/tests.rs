@@ -2906,13 +2906,24 @@ fn graphs_and_code_lie_in_the_slack_but_for_the_drivers_room() {
     mgr.record_baseline_overhead(250 * MIB);
     let fits = 16 * GIB - MEASURED_BASELINE_SLACK_BYTES - 250 * MIB;
     assert_eq!(mgr.usable_capacity_bytes(), fits);
+    let model = mgr.alloc_persistent(fits - 100 * MIB, 1).unwrap();
+    let unused = mgr.usable_capacity_bytes() - mgr.tracked_resident_bytes();
+    assert!(unused >= 90 * MIB);
 
     let holds = MEASURED_BASELINE_SLACK_BYTES - DRIVER_ROOM_BYTES;
     backend.inner.set_extra_driver_used_bytes(holds);
     mgr.debit_external_vram(ExternalVramKind::GraphExec, 7, (holds - 8 * MIB) as u64);
     mgr.debit_external_vram(ExternalVramKind::ModuleCode, 7, 8 * MIB as u64);
     assert_eq!(mgr.usable_capacity_bytes(), fits, "they lie in the slack");
-    assert_eq!(mgr.driver_room_bytes() - fits, DRIVER_ROOM_BYTES, "beside a full plan the driver keeps its room");
+    assert_eq!(mgr.driver_room_bytes() - unused, DRIVER_ROOM_BYTES, "beside a full plan the driver keeps its room");
+    // Then no more graphs where the plan needs the rest again, but some where it leaves more than the driver needs.
+    assert_eq!(mgr.room_for_graphs(), unused - DRIVER_ROOM_BYTES);
+    let more = mgr.alloc_persistent(unused - 50 * MIB, 1).unwrap();
+    assert_eq!(mgr.room_for_graphs(), 0);
+    mgr.free_persistent(more, 1).unwrap();
+    mgr.free_persistent(model, 1).unwrap();
+    mgr.trim_fast().unwrap();
+    assert_eq!(mgr.tracked_resident_bytes(), 0);
 
     backend.inner.set_extra_driver_used_bytes(holds + 100 * MIB);
     mgr.debit_external_vram(ExternalVramKind::GraphExec, 7, (holds + 92 * MIB) as u64);

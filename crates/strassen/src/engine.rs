@@ -381,7 +381,7 @@ impl Drop for CudaEngineInner {
 struct GraphBytes {
     of_slot: BTreeMap<usize, u64>,
     code: u64,
-    /// The largest graph until now, as the next may be as large.
+    /// The largest graph until now, as the next may be as large. At most the driver's room, as another program may take memory in between.
     largest: u64,
     free_at_begin: Option<usize>,
 }
@@ -1233,13 +1233,12 @@ impl CudaEngineInner {
     /// Whether another graph, as large as the largest until now, leaves the driver what it needs for a kernel's first launch
     /// (`varena::DRIVER_ROOM_BYTES`). For a graph that is worth it, idle things leave the card first.
     fn has_room_for_a_graph(&self, worth_room: bool) -> bool {
-        let one = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).largest as usize;
-        let needs = varena::DRIVER_ROOM_BYTES + one;
-        let fits = || self.varena_device.driver_room_bytes() >= needs;
+        let needs = (self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).largest as usize).max(1);
+        let fits = || self.varena_device.room_for_graphs() >= needs;
         fits() || worth_room
             && self
                 .varena_device
-                .acquire_with_reclaim(needs, || {
+                .acquire_with_reclaim(needs + varena::DRIVER_ROOM_BYTES, || {
                     if fits() { Ok(()) } else { Err(varena::Error::OutOfMemory { requested_bytes: needs }) }
                 })
                 .is_ok()
@@ -1336,7 +1335,7 @@ impl CudaEngineInner {
             let code = bytes.free_at_begin.take().map_or(0, |begin| begin.saturating_sub(before)) as u64;
             let took = before.saturating_sub(after) as u64;
             bytes.code += code;
-            bytes.largest = bytes.largest.max(took);
+            bytes.largest = bytes.largest.max(took.min(varena::DRIVER_ROOM_BYTES as u64));
             bytes.of_slot.insert(slot, took);
             let owner = self.varena_owner.id();
             self.varena_device.debit_external_vram(varena::ExternalVramKind::GraphExec, owner, bytes.of_slot.values().sum());
