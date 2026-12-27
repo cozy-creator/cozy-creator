@@ -1240,10 +1240,8 @@ async fn prepare_and_encode_h3_conditions(
 
     // When a locked `<Audio 1>` or audio-bearing `<Video 1>` soundtrack (`hear_source_audio=true,
     // generate_audio=false`) owns the segment's audio timeline, suppress `carried_context.audio`
-    // (on pickups, standalone continuations, and retakes) so two clean `t=1.0` audio tensors never
-    // collide at overlapping rotary ticks (`cr-710`).
-    let replaces_carried_audio = eff_req.preserves_source_audio()
-        && (eff_req.has_explicit_audio_ref() || eff_req.has_video_audio_ref());
+    // so two clean `t=1.0` audio tensors never collide at overlapping rotary ticks (`cr-710`).
+    let replaces_carried_audio = eff_req.replaces_carried_sound();
 
     let continuation_ctx: Option<AVContext> = if let Some(ref cont) = eff_req.continuation {
         let bytes = read_media_raw_bytes(&cont.source)?;
@@ -1651,10 +1649,8 @@ async fn prepare_and_encode_h3_conditions(
 
     // Enforce exclusivity between `owned_locked_audio` and carried/suffix context audio across
     // pickups, standalone continuations, and retakes so two clean `t = 1.0` audio tensors never
-    // collide at overlapping rotary ticks (`cr-710`). A pickup's new sound only begins with the
-    // part, so before it the take's own is heard.
-    let new_with_the_part = eff_req.pickup.is_some() && sound_goes_on_at.is_none();
-    if owned_locked_audio.is_some() && !new_with_the_part {
+    // collide at overlapping rotary ticks (`cr-710`).
+    if owned_locked_audio.is_some() && replaces_carried_audio {
         for slot in [&mut carried_context, &mut suffix_context] {
             if let Some(ref mut ctx) = *slot {
                 ctx.audio = None;

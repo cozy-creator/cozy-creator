@@ -1667,6 +1667,15 @@ impl MinimaxH3Request {
         Some(pickup.start_s - heard.began_s?).filter(|at| *at > 0.0)
     }
 
+    /// Whether a locked sound takes the place of the one carried from before, so that no moment has two. A pickup's new sound doesn't: it
+    /// begins with the part, and before it the take's own is heard.
+    pub(crate) fn replaces_carried_sound(&self) -> bool {
+        let new_with_the_part = self.pickup.is_some() && self.sound_goes_on_at().is_none();
+        self.preserves_source_audio()
+            && (self.has_explicit_audio_ref() || self.has_video_audio_ref())
+            && !new_with_the_part
+    }
+
     /// Source audio or video file whose original audio track is muxed verbatim when
     /// `hear_source_audio == true && generate_audio == false`.
     /// Priority: explicit `<Audio 1>` > non-silent edit `plate` (`guide_video`, when not overridden

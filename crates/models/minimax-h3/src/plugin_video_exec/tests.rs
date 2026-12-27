@@ -143,6 +143,7 @@ fn a_new_sound_begins_with_the_part_and_the_takes_own_goes_on() {
 
     let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "She sings on."}})).unwrap();
     let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else { panic!() };
+    (req.hear_source_audio, req.generate_audio) = (true, false);
     req.pickup = Some(PickupRequest { take_video: None, start_s: 5.0, carry_frames: 22, carry_audio: true, joined: true });
     let (first_delivered, head) = (first_delivered_frame(&req, Carry::new(22, true).unwrap(), false, None), 22);
     // The sound, where in the take it began, and where in it the new part begins: before 0 there's silence.
@@ -151,6 +152,8 @@ fn a_new_sound_begins_with_the_part_and_the_takes_own_goes_on() {
             kind: RefKind::Audio, source: MediaSource::Staged(source.clone()), has_audio: Some(true), lends_voice: false, is_edit: false, preserve_white_margin: false, began_s,
         }];
         let goes_on_at = req.sound_goes_on_at();
+        // Before a new sound, H3 hears the take's own.
+        assert_eq!(req.replaces_carried_sound(), goes_on_at.is_some(), "{began_s:?}");
         let window = (goes_on_at.map_or(0.0, |at| locked_audio_clip_window(at, head).0), 15.0);
         let decoded = decode_all_reference_media(&req.references, None, 160, 96, 512, Some(window)).unwrap();
         let (tick, heard, _) = locked_sound(&req.references[0], &decoded[0], goes_on_at, first_delivered, head, 124).unwrap().unwrap();
@@ -173,6 +176,9 @@ fn a_new_sound_begins_with_the_part_and_the_takes_own_goes_on() {
             assert!((f64::from(got[n]) - want).abs() < 0.08, "delivered, {began_s:?} at {t}: {} for {want}", got[n]);
         }
     }
+    // Without a pickup, as in a retake, a locked sound is the only one.
+    req.pickup = None;
+    assert!(req.replaces_carried_sound());
 }
 
 #[test]
