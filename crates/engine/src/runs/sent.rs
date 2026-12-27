@@ -764,16 +764,13 @@ mod tests {
                 runs.settled(record);
             }
         }));
-        let ready = |id: &str| {
-            let run = engine.get(&accept(&runs, id, "", Some(&one))).unwrap();
-            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
-        };
-        // Its executor has it, so a pass that settles what nobody runs leaves it alone, whenever that comes.
         let running = |id: &str| {
-            let run = ready(id);
-            assert!(engine.claim_owned_for_test(&run).unwrap());
+            let run = engine.get(&accept(&runs, id, "", Some(&one))).unwrap();
+            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap();
+            assert!(engine.claim_owned_for_test(&run.id).unwrap());
+            // It has an executor, so a pass that settles what nobody runs leaves it alone, whenever that comes.
             engine.reconcile().unwrap();
-            run
+            run.id
         };
         let let_go = |run: String| { engine.mark_owned_for_test(&run, false); run };
         let ends: [(&str, &dyn Fn() -> String); 10] = [
