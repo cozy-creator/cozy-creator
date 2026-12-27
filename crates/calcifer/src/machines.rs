@@ -3969,6 +3969,7 @@ pub(crate) fn refusal(name: &str, e: LinkError) -> Error {
         )
         .next(format!("cozy machine show {name}")),
         LinkError::Held(message) => Error::new(Kind::Unavailable, "file_held", message),
+        LinkError::Full(message) => Error::new(Kind::Capacity, "machine_disk_full", message),
         LinkError::Broken { code, message } => Error::new(Kind::Unavailable, "machine_failed", format!("{name}: {message}"))
             .cause(code)
             .next(format!("cozy machine logs {name}")),

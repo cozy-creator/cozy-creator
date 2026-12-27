@@ -1082,9 +1082,9 @@ mod tests {
         let err = rx
             .recv_timeout(Duration::from_secs(5))
             .expect("DEADLOCK: WriterHandle::partial -> on_short -> Mutex<StoreWriter> hung")
-            .expect("oversized partial must fail with Error::Short");
+            .expect("oversized partial must fail with Error::Filled");
         thread.join().unwrap();
-        assert!(matches!(err, Error::Short { .. }), "expected Error::Short, got {err:?}");
+        assert!(matches!(err, Error::Filled { .. }), "expected Error::Filled, got {err:?}");
         assert!(on_short_calls.load(Ordering::Acquire) >= 1, "on_short callback must have run");
     }
 

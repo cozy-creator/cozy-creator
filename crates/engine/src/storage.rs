@@ -212,7 +212,7 @@ pub(crate) fn transport(store: &Store, kind: &str, subject: &str, detail: &str) 
 
 pub(crate) fn io_error(error: tensorfs::store::Error) -> io::Error {
     let kind = match &error {
-        tensorfs::store::Error::Full { .. } => io::ErrorKind::StorageFull,
+        tensorfs::store::Error::Full { .. } | tensorfs::store::Error::Short { .. } | tensorfs::store::Error::Low { .. } | tensorfs::store::Error::Filled { .. } => io::ErrorKind::StorageFull,
         tensorfs::store::Error::Absent(_) => io::ErrorKind::NotFound,
         tensorfs::store::Error::StoreBusy { .. } => io::ErrorKind::AlreadyExists,
         tensorfs::store::Error::Reconciling { .. } => io::ErrorKind::WouldBlock,

@@ -54,6 +54,9 @@ pub(crate) enum LinkError {
     /// Another program has a file open that the machine needs, said in the machine's words. Ask again.
     #[error("{0}")]
     Held(String),
+    /// Its disk, or that of the run's project, has no room for what it was sent, said in its words. Ask again: there may be soon.
+    #[error("{0}")]
+    Full(String),
     /// It answered with an internal failure of its own: its bug, not its being busy.
     #[error("{code}: {message}")]
     Broken { code: String, message: String },
@@ -82,6 +85,7 @@ impl From<Error> for LinkError {
                 LinkError::Broken { code: error.code, message: error.message }
             }
             Error::Refused { error, .. } if error.code == "file_held" => LinkError::Held(error.into_message()),
+            Error::Refused { error, .. } if error.code == "machine_disk_full" => LinkError::Full(error.into_message()),
             Error::Refused { error, .. } => {
                 LinkError::Unanswered(format!("{}: {}", error.code, error.message))
             }

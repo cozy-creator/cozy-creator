@@ -238,6 +238,8 @@ struct Live {
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
     said_wait: Option<String>,
+    /// What its log said last of its files that its machine had already (`write_inputs`).
+    said_reused: Option<String>,
     /// What its text outputs said so far, and thought, while it runs (xs-209). All of it is one attempt's answer: `attempt`, the first
     /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500). `unwritten`: its
     /// journal couldn't be written once, as Calcifer's log says.
@@ -558,6 +560,7 @@ impl From<LinkError> for Stop {
             LinkError::Unauthorized(message) => Stop::Unauthorized(message),
             e @ LinkError::Unanswered(_) => Stop::Unanswered(e.to_string()),
             LinkError::Held(message) => Stop::Held(message),
+            LinkError::Full(message) => Stop::Waiting(message),
             LinkError::Broken { code, message } => Stop::Broken(code, message),
         }
     }
@@ -4256,8 +4259,12 @@ impl Calcifer {
                 "reused {} ({size}) already on {machine}",
                 fields.join(", ")
             );
-            let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
-            self.publish(&run.id, events);
+            // Once: a run that waits is sent again and again, and each line in its log takes of the disk that it may wait for (cl-1522).
+            let said = lock(&self.live).entry(run.id.clone()).or_default().said_reused.replace(text.clone());
+            if said.as_ref() != Some(&text) {
+                let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
+                self.publish(&run.id, events);
+            }
         }
         let lacking: Vec<Lacking> = (inputs.iter().zip(held))
             .filter(|((_, length), held)| !whole(held, *length))
