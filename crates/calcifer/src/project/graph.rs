@@ -274,7 +274,8 @@ pub(crate) fn bracketed(text: &str) -> Vec<&str> {
 pub(crate) fn parts(text: &str) -> Vec<&str> {
     let (mut parts, mut rest) = (vec![], text);
     while let Some(first) = rest.chars().next() {
-        let end = rest[first.len_utf8()..].find(['<', '>', '\n']).filter(|&end| first == '<' && end > 0 && rest.as_bytes()[end + 1] == b'>');
+        // Looked for only where a mention can begin: from every character, a long line would take the square of its length.
+        let end = if first == '<' { rest[1..].find(['<', '>', '\n']).filter(|&end| end > 0 && rest.as_bytes()[end + 1] == b'>') } else { None };
         let (part, after) = rest.split_at(end.map_or(first.len_utf8(), |end| end + 2));
         parts.push(part);
         rest = after;
@@ -403,6 +404,14 @@ fn topological(upstream: &[Vec<usize>]) -> Result<Vec<usize>, Vec<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pasted book without a line break is told apart at once: by the square of its length this would take hours.
+    #[test]
+    fn a_long_line_is_in_as_many_parts_as_characters() {
+        assert_eq!(parts("a<b> <c<d>\n<>é"), ["a", "<b>", " ", "<", "c", "<d>", "\n", "<", ">", "é"]);
+        assert_eq!(parts(&"é".repeat(4 << 20)).len(), 4 << 20);
+        assert_eq!(parts(&"<".repeat(1 << 20)).len(), 1 << 20);
+    }
 
     #[test]
     fn mention_parses_edit_prefix_and_preserves_box_named_edit() {
