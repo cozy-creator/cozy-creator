@@ -84,11 +84,11 @@ mod tests {
         sized_weights_with(graph, strassen::exec::WeightEncoding::Bf16)
     }
 
-    /// Drive an immediately-ready CPU `strassen::author` future to completion in tests.
-    pub(super) fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
+    /// Drive an immediately-ready CPU `strassen::author` future or `Pending` handle to completion in tests.
+    pub(super) fn block_on_ready<F: std::future::IntoFuture>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut.into_future());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
             std::task::Poll::Ready(v) => v,
             std::task::Poll::Pending => panic!("expected CPU strassen future to resolve synchronously"),
         }

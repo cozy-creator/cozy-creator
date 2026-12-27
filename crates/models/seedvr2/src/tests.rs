@@ -446,10 +446,10 @@ fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
     };
     cfg.validate().unwrap();
 
-    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
+    fn block_on_ready<F: std::future::IntoFuture>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut.into_future());
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-        match fut.as_mut().poll(&mut cx) {
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
             std::task::Poll::Ready(v) => v,
             std::task::Poll::Pending => {
                 panic!("expected CPU strassen future to resolve synchronously")
