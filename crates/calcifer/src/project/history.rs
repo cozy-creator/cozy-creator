@@ -296,6 +296,32 @@ pub(super) fn last_by(folder: &Folder, name: &str, field: Option<&str>) -> Optio
     entries.iter().filter(|entry| entry.changes.iter().any(touched)).map(when).max_by_key(|(at, _)| *at).map(|(_, by)| by)
 }
 
+/// Whether what `field` of box `held` says is what a chat wrote there for the message `edit` names, or with none, whether it made the box for
+/// it. Not once somebody changed that since, nor what it did for another message: that's the person's by now.
+pub(super) fn is_chats(folder: &Folder, edit: &str, held: &Boxed, field: Option<&str>) -> bool {
+    let entries = book(folder).entries();
+    let of = entries.iter().filter(|entry| entry.is_chats() && entry.undone.is_none() && entry.edits.iter().any(|held| held == edit));
+    of.flat_map(|entry| &entry.changes).filter(|change| name_key(change.name()) == name_key(&held.name)).any(|change| match (change, field) {
+        (Change::Asset { before: None, after: Some(left), .. }, None) => same_fields(left, held),
+        (Change::Asset { before, after: Some(left), .. }, Some(field)) => left.get(field) == held.get(field) && before.as_ref().and_then(|before| before.get(field)) != left.get(field),
+        (Change::Fields { fields, .. }, Some(field)) => fields.get(field).is_some_and(|(before, left)| before != left && *left == held.get(field).cloned().unwrap_or_default()),
+        _ => false,
+    })
+}
+
+/// The keys of the names that chats gave boxes they made, the oldest first, as far back as the history goes.
+pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
+    let mut named = vec![];
+    for change in book(folder).entries().iter().filter(|entry| entry.is_chats()).flat_map(|entry| &entry.changes) {
+        if let Change::Asset { name, before: None, .. } = change
+            && !named.contains(&name_key(name))
+        {
+            named.push(name_key(name));
+        }
+    }
+    named
+}
+
 /// When the oldest edit the history keeps was made: no Undo reaches past it.
 pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
