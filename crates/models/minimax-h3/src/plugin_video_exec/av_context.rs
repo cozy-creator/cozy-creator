@@ -49,6 +49,24 @@ pub(super) fn read_media_raw_bytes(src: &MediaSource) -> Result<Vec<u8>> {
     }
 }
 
+/// A context's sound: the last `AUDIO_TICKS` of what's encoded if `trailing`, else the first.
+pub(super) async fn encode_context_sound(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    a_channels: usize,
+    (left, right): (Vec<f32>, Vec<f32>),
+    trailing: bool,
+) -> AuthorResult<AVContextAudio> {
+    let raw = encode_audio_condition_on_request(req, meta, &left, &right).await?;
+    drop((left, right));
+    let data = if trailing {
+        slice_trailing_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
+    } else {
+        trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
+    };
+    Ok(AVContextAudio { shape: [data.len() / a_channels, a_channels], data })
+}
+
 /// Encode a visual + optional stereo audio context slice into an [`AVContext`] v3 structure
 /// using unlocked memoized Video VAE encoding and causal AudioVAE lead-in slicing.
 pub(super) async fn finish_context_video_on_request(
@@ -66,20 +84,11 @@ pub(super) async fn finish_context_video_on_request(
         src.width,
     )
     .await?;
-    let carried_audio = if let Some((l, r)) = src.audio_pcm {
-        let raw = encode_audio_condition_on_request(req, meta, &l, &r).await?;
-        drop((l, r));
-        let a_data = if src.slice_trailing_audio {
-            slice_trailing_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
-        } else {
-            trim_stereo_audio_latent_ticks(raw, a_channels, AUDIO_TICKS)
-        };
-        Some(AVContextAudio {
-            shape: [a_data.len() / a_channels, a_channels],
-            data: a_data,
-        })
-    } else {
-        None
+    let carried_audio = match src.audio_pcm {
+        Some(sound) => {
+            Some(encode_context_sound(req, meta, a_channels, sound, src.slice_trailing_audio).await?)
+        }
+        None => None,
     };
     AVContext::new(
         Some(AVContextVideo {
