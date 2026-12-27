@@ -1293,6 +1293,7 @@ mod tests {
             promote_edit_to_front: true,
             supports_edit: true,
             normalize_dots: false,
+            one_picture_per_person: false,
             labels: vec![
                 LabelRule {
                     when: Some("size(references) == 1".into()),
