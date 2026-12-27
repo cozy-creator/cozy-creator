@@ -6160,8 +6160,9 @@ impl Walk {
         moved
     }
 
-    /// Places the jobs not sent yet: the nearest `plan::PLANNED` that are ready, as many of those that aren't, and beside them what waits for
-    /// a machine that can run it, which holds up nothing behind it (cl-967, cl-1791). Every machine is pictured from the Status it pushed, each
+    /// Places the jobs not sent yet (cl-967): the nearest `plan::PLANNED` for each set of machines, so that many for busy ones hold up none
+    /// for another; as many again of each priority, and of those not ready yet (cl-1791). What waits for a machine that can run it is
+    /// looked at beside them, as it holds up nothing either. Every machine is pictured from the Status it pushed, each
     /// job beginning once what it reads ends, ahead of it on each machine the runs sent there that it hasn't accepted yet. A ready job's
     /// place is where it goes at its turn; one waiting for another's output, where its weights are fetched ahead, else the first of its
     /// machines, as a ready one goes at its turn. A ready job waits for its package to say what it calls, but not for its install, which
@@ -6181,7 +6182,7 @@ impl Walk {
             // One being sent keeps what it was quoted and where it was placed.
             let going: HashSet<String> = (graph.open_jobs().into_iter()).filter(|&id| graph.jobs[id].state == walker::State::Going).map(|id| graph.jobs[id].key.clone()).collect();
             let ready: HashSet<usize> = graph.ready(usize::MAX).into_iter().collect();
-            let (mut next, mut later) = (0, 0);
+            let mut nearer: HashMap<(bool, v1::Priority, Vec<On>), usize> = HashMap::new();
             let unsent: Vec<Unsent> = (graph.open_jobs().into_iter())
                 .filter(|&id| graph.jobs[id].state == walker::State::Waiting)
                 .filter_map(|id| {
@@ -6202,10 +6203,12 @@ impl Walk {
                     Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
                 .filter(|unsent| {
-                    let nearer = if unsent.ready { &mut next } else { &mut later };
-                    let waits = walker.unable.contains_key(&unsent.key) || walker.waiting.contains(&unsent.key);
-                    let looks = waits || *nearer < plan::PLANNED;
-                    *nearer += usize::from(!waits);
+                    if walker.unable.contains_key(&unsent.key) || walker.waiting.contains(&unsent.key) {
+                        return true;
+                    }
+                    let alike = nearer.entry((unsent.ready, unsent.priority, unsent.target.on.clone())).or_default();
+                    *alike += 1;
+                    let looks = *alike <= plan::PLANNED;
                     if !looks {
                         past.insert(unsent.id);
                     }
