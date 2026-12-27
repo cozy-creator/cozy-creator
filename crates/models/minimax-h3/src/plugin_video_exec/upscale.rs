@@ -39,8 +39,8 @@ use crate::video_vae::encoder::{
     encode_h3_vae_clip_f32, finish_h3_vae_condition_from_clip_moments,
 };
 use crate::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, H3_VIDEO_LATENTS_MEAN, LatentStats, TemporalEncodePlan,
-    h3_video_latent_stats, normalize_rgb8_frames_to_ncthw,
+    CONDITION_POSTERIOR_SEED, H3_VIDEO_LATENTS_MEAN, TemporalEncodePlan, h3_video_latent_stats,
+    normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,

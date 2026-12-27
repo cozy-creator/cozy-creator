@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::prelude::*;
-use strassen_media::tiling::{LatentStats, round_trip_f16_slice, sample_posterior_f32};
+use strassen_media::tiling::{
+    LatentStats, concat_axis_f32, round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
+};
 use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaeEncodePlan, encode_causal_3d_tiled};
 
 use crate::video_vae::tiling::{

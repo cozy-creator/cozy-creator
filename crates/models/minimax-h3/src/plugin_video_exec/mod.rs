@@ -2357,7 +2357,6 @@ async fn decode_and_mux_h3_video_audio(
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
 ) -> AuthorResult<H3DecodedMuxResult> {
-    let effective_num_frames = post_meta.effective_num_frames;
     let deliver_start_frame = post_meta.deliver_start_frame;
     let deliver_end_frame = post_meta.deliver_end_frame;
     let (video_ncthw_f32, latent_shape) =
