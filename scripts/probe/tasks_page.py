@@ -10,7 +10,7 @@ for function in about["functions"]:
 subprocess.run("(sudo apt-get update && sudo apt-get install -y ffmpeg) > /dev/null 2>&1; sudo mkdir -p /opt/fit/standin && sudo chmod -R a+rwX /opt/fit", shell=True)
 subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=size=640x360", "-frames:v", "1", "-f", "image2", "-c:v", "png", "/opt/fit/standin/image"], check=True, capture_output=True)
 shutil.copy("/opt/fit/standin/image", "/opt/fit/standin/dropped.png")
-CHECKS = b"Check one thing before the project is changed" in open(h.binary, "rb").read() # the build has cl-1758
+CHECKS = b"check whether the person asked for it. Tell them that." in open(h.binary, "rb").read() # the build has cl-1758; the question itself is in the stand-in model too
 plainly = lambda told: re.sub(r"pasted_text [0-9a-f]{6}>", "pasted_text>", told) # the word in the marks
 for plain in (True, False):
     p = Project(h, "plain" if plain else "encrypted", plain); installed(p); chatted(p); o = p.cozy("machine", "use", "local"); check(f"{p.dir.name}: it renders here", o.code == 0, o)
