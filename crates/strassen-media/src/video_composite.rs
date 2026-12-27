@@ -20,9 +20,10 @@
 //! 2. **Pass 2 — Bounded-Memory Native-Resolution Streaming Composite:**
 //!    - Streams native-resolution source frames and Lanczos-upscaled generated frames in adaptive
 //!      bounded chunks (`<= 64 MiB` per buffer, keeping peak RAM well under 512 MiB even at 4K).
-//!    - Copies untouched native pixels (`α == 0.0` or outside cover-crop overlap) **100% bit-exact**
-//!      (`0` max diff) and composites edited pixels (`α > 0.0`) in linear light using exact D65
-//!      CIE-Lab boundary-ring color matching.
+//!    - Copies untouched native pixels (`α == 0.0`, including untouched `CoverCrop` outer margins)
+//!      **100% bit-exact** (`0` max diff) and composites edited pixels (`α > 0.0`) in linear light
+//!      using exact D65 CIE-Lab boundary-ring color matching (extending color-matched interior edge
+//!      pixels across narrow `CoverCrop` margins when an edited subject crosses the crop border).
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -99,7 +100,9 @@ const LINEAR_TO_SRGB_LUT_LEN: usize = 4096;
 #[serde(rename_all = "snake_case")]
 pub enum VideoSourceAlignment {
     /// Matches `FrameFit::Cover` (`cover_crop_region`): uniform scale + centered overlap inside
-    /// the native source frame, keeping any cropped outer margins 100% bit-exact from native source.
+    /// the native source frame. Untouched outer margins (`α == 0.0` at the interior edge) copy
+    /// native source 100% bit-exact, while edited regions crossing the crop border extend the
+    /// color-matched generated edge so old subject pixels never bleed out behind the edit.
     #[default]
     CoverCrop,
     /// Full-frame stretch mapping `gen` onto the entire native source frame.
@@ -1381,39 +1384,14 @@ impl BilinearAxisLut {
 struct CompositeLuts {
     x_lut: BilinearAxisLut,
     y_lut: BilinearAxisLut,
-    /// Optional gentle border taper weights (`[0, 1]`) only on edges where `region` cropped the
-    /// native frame, preventing a hard vertical/horizontal cut if an edit touches the crop border.
-    x_edge_taper: Vec<f32>,
-    y_edge_taper: Vec<f32>,
 }
 
 impl CompositeLuts {
     fn new(geom: &CompositeGeometry) -> Self {
         let r = geom.region;
-        let build_taper = |len: usize, crop_lo: usize, crop_hi: usize| -> Vec<f32> {
-            let mut t = vec![1.0_f32; len];
-            if crop_lo > 0 {
-                let ramp = crop_lo.min(8).min(len / 4);
-                for (i, slot) in t.iter_mut().take(ramp).enumerate() {
-                    *slot = smoothstep01((i as f32 + 0.5) / ramp as f32);
-                }
-            }
-            if crop_hi > 0 {
-                let ramp = crop_hi.min(8).min(len / 4);
-                for i in 0..ramp {
-                    let idx = len - 1 - i;
-                    t[idx] = t[idx].min(smoothstep01((i as f32 + 0.5) / ramp as f32));
-                }
-            }
-            t
-        };
-        let crop_right = geom.src_w.saturating_sub(r.x + r.width);
-        let crop_bottom = geom.src_h.saturating_sub(r.y + r.height);
         Self {
             x_lut: BilinearAxisLut::new(geom.mw, r.width),
             y_lut: BilinearAxisLut::new(geom.mh, r.height),
-            x_edge_taper: build_taper(r.width, r.x, crop_right),
-            y_edge_taper: build_taper(r.height, r.y, crop_bottom),
         }
     }
 }
@@ -1422,6 +1400,13 @@ impl CompositeLuts {
 ///
 /// `orig_rgb` has dims `(geom.src_w, geom.src_h)`. `gen_region_rgb` has dims
 /// `(geom.region.width, geom.region.height)`. Writes `(out_w, out_h)` RGB8 into `out_rgb`.
+///
+/// For pixels outside `geom.region` (`CoverCrop` outer strips), clamps to the nearest interior
+/// edge `(rx, ry)` to read the boundary matte `alpha`:
+/// - Untouched background edges (`alpha == 0.0`) copy `orig_rgb(x, y)` 100% bit-exact.
+/// - Edited subjects crossing the crop border (`alpha > 0.0`) blend using the inward 3-pixel
+///   edge-normal average of the color-matched generated RGB so replaced-subject pixels never bleed
+///   out from behind the edited region.
 #[allow(clippy::too_many_arguments)]
 fn composite_single_frame_native(
     orig_rgb: &[u8],
@@ -1446,37 +1431,41 @@ fn composite_single_frame_native(
     let identity_color = grade.is_near_identity() && lab_shift.is_none();
     let inv_255 = 1.0_f32 / 255.0_f32;
 
-    let rx_end_clipped = (r.x + r.width).min(out_w);
-    let ry_end_clipped = (r.y + r.height).min(out_h);
+    let rx_end = r.x + r.width;
+    let ry_end = r.y + r.height;
+    let max_rx = r.width - 1;
+    let max_ry = r.height - 1;
 
     for y in 0..out_h {
         let orig_row = &orig_rgb[y * src_row_bytes..y * src_row_bytes + out_row_bytes];
         let out_row = &mut out_rgb[y * out_row_bytes..(y + 1) * out_row_bytes];
 
-        if y < r.y || y >= ry_end_clipped {
-            out_row.copy_from_slice(orig_row);
-            continue;
-        }
-        let ry = y - r.y;
+        let in_y = y >= r.y && y < ry_end;
+        let ry = y.saturating_sub(r.y).min(max_ry);
         let my0 = luts.y_lut.i0[ry];
         let my1 = luts.y_lut.i1[ry];
         let wy = luts.y_lut.w[ry];
-        let y_taper = luts.y_edge_taper[ry];
         let a_row0 = &alpha_small[my0 * mw..(my0 + 1) * mw];
         let a_row1 = &alpha_small[my1 * mw..(my1 + 1) * mw];
+
+        // Fast path: untouched top/bottom CoverCrop strip copies native row verbatim.
+        if !in_y && a_row0.iter().all(|&v| v == 0) && a_row1.iter().all(|&v| v == 0) {
+            out_row.copy_from_slice(orig_row);
+            continue;
+        }
+
         let gen_row = &gen_region_rgb[ry * gen_row_bytes..(ry + 1) * gen_row_bytes];
+        let (sy_start, sy_end) = if y < r.y {
+            (0usize, 3usize.min(r.height))
+        } else if y >= ry_end {
+            (r.height.saturating_sub(3), r.height)
+        } else {
+            (ry, ry + 1)
+        };
 
-        if r.x > 0 {
-            let left_bytes = r.x.min(out_w) * 3;
-            out_row[..left_bytes].copy_from_slice(&orig_row[..left_bytes]);
-        }
-        if rx_end_clipped < out_w {
-            let right_off = rx_end_clipped * 3;
-            out_row[right_off..].copy_from_slice(&orig_row[right_off..]);
-        }
-
-        let active_cols = rx_end_clipped.saturating_sub(r.x);
-        for rx in 0..active_cols {
+        for x in 0..out_w {
+            let in_x = x >= r.x && x < rx_end;
+            let rx = x.saturating_sub(r.x).min(max_rx);
             let mx0 = luts.x_lut.i0[rx];
             let mx1 = luts.x_lut.i1[rx];
             let a00 = a_row0[mx0];
@@ -1484,7 +1473,6 @@ fn composite_single_frame_native(
             let a10 = a_row1[mx0];
             let a11 = a_row1[mx1];
 
-            let x = r.x + rx;
             let op = x * 3;
             // Fast-path bit-exact native source copy whenever all 4 bilinear alpha taps are 0!
             if (a00 | a01 | a10 | a11) == 0 {
@@ -1497,8 +1485,7 @@ fn composite_single_frame_native(
             let wx = luts.x_lut.w[rx];
             let top = f32::from(a00) + (f32::from(a01) - f32::from(a00)) * wx;
             let bot = f32::from(a10) + (f32::from(a11) - f32::from(a10)) * wx;
-            let alpha = ((top + (bot - top) * wy) * inv_255 * y_taper * luts.x_edge_taper[rx])
-                .clamp(0.0, 1.0);
+            let alpha = ((top + (bot - top) * wy) * inv_255).clamp(0.0, 1.0);
             if alpha <= 0.0 {
                 out_row[op] = orig_row[op];
                 out_row[op + 1] = orig_row[op + 1];
@@ -1506,23 +1493,50 @@ fn composite_single_frame_native(
                 continue;
             }
 
-            let gp = rx * 3;
-            let gr = gen_row[gp];
-            let gg = gen_row[gp + 1];
-            let gb = gen_row[gp + 2];
+            let mut gen_lin = if in_x && in_y {
+                let gp = rx * 3;
+                let gr = gen_row[gp];
+                let gg = gen_row[gp + 1];
+                let gb = gen_row[gp + 2];
 
-            if alpha >= 1.0 && identity_color {
-                out_row[op] = gr;
-                out_row[op + 1] = gg;
-                out_row[op + 2] = gb;
-                continue;
-            }
+                if alpha >= 1.0 && identity_color {
+                    out_row[op] = gr;
+                    out_row[op + 1] = gg;
+                    out_row[op + 2] = gb;
+                    continue;
+                }
+                [
+                    gen_lin_luts[0][usize::from(gr)],
+                    gen_lin_luts[1][usize::from(gg)],
+                    gen_lin_luts[2][usize::from(gb)],
+                ]
+            } else {
+                // Outer CoverCrop strip where an edited subject crosses the crop boundary:
+                // average 2–3 innermost border pixels along the edge normal in linear light
+                // so replaced-subject pixels never bleed out and 1 px noise never streaks.
+                let (sx_start, sx_end) = if x < r.x {
+                    (0usize, 3usize.min(r.width))
+                } else if x >= rx_end {
+                    (r.width.saturating_sub(3), r.width)
+                } else {
+                    (rx, rx + 1)
+                };
+                let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+                let mut cnt = 0usize;
+                for sy in sy_start..sy_end {
+                    let row_base = sy * gen_row_bytes;
+                    for sx in sx_start..sx_end {
+                        let gp = row_base + sx * 3;
+                        sr += gen_lin_luts[0][usize::from(gen_region_rgb[gp])];
+                        sg += gen_lin_luts[1][usize::from(gen_region_rgb[gp + 1])];
+                        sb += gen_lin_luts[2][usize::from(gen_region_rgb[gp + 2])];
+                        cnt += 1;
+                    }
+                }
+                let inv_cnt = 1.0 / (cnt.max(1) as f32);
+                [sr * inv_cnt, sg * inv_cnt, sb * inv_cnt]
+            };
 
-            let mut gen_lin = [
-                gen_lin_luts[0][usize::from(gr)],
-                gen_lin_luts[1][usize::from(gg)],
-                gen_lin_luts[2][usize::from(gb)],
-            ];
             if let Some([dl, da, db]) = lab_shift {
                 let lab = linear_rgb_to_lab(gen_lin);
                 gen_lin = lab_to_linear_rgb([lab[0] + dl, lab[1] + da, lab[2] + db]);
@@ -3017,5 +3031,202 @@ mod tests {
             / decoded_audio.left.len() as f32)
             .sqrt();
         assert!(rms > 0.05, "preserved gen audio unexpectedly silent (rms={rms})");
+    }
+
+    #[test]
+    fn cover_crop_outer_margins_keep_untouched_bit_exact_and_extend_edited_subject_edges() {
+        // Case A: Studio-style vertical CoverCrop strips (640x360 -> 640x352 => top/bottom 4 px
+        // strips outside active_region) with a swapped dark green sweater crossing the bottom edge
+        // over a bright white/blue original shirt.
+        let (src_w, src_h) = (640usize, 360usize);
+        let (gen_w_v, gen_h_v) = (640usize, 352usize);
+        let n_frames = 3usize;
+
+        let mut orig_v: Vec<Vec<u8>> = (0..n_frames)
+            .map(|t| make_textured_scene_frame(src_w, src_h, t))
+            .collect();
+        // Paint bright white/blue original shirt across x=360..480, y=240..360 (crossing bottom crop!).
+        for frame in &mut orig_v {
+            for y in 240..src_h {
+                for x in 360..480 {
+                    let p = (y * src_w + x) * 3;
+                    frame[p] = 242;
+                    frame[p + 1] = 246;
+                    frame[p + 2] = 250;
+                }
+            }
+        }
+        let gen_v: Vec<Vec<u8>> = orig_v
+            .iter()
+            .map(|orig| {
+                let mut edited = orig.clone();
+                // Replace the bright shirt with a dark forest-green sweater all the way to the bottom!
+                for y in 240..src_h {
+                    for x in 360..480 {
+                        let p = (y * src_w + x) * 3;
+                        edited[p] = 26;
+                        edited[p + 1] = 74;
+                        edited[p + 2] = 44;
+                    }
+                }
+                // Apply H3-like global darkening/contrast shift.
+                for b in &mut edited {
+                    *b = (f32::from(*b) * 1.10 - 16.0).clamp(0.0, 255.0).round() as u8;
+                }
+                resize_cover_crop_rgb8(
+                    &edited,
+                    src_w,
+                    src_h,
+                    gen_w_v,
+                    gen_h_v,
+                    RoundingMode::HalfAwayFromZero,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let orig_v_refs: Vec<&[u8]> = orig_v.iter().map(Vec::as_slice).collect();
+        let gen_v_refs: Vec<&[u8]> = gen_v.iter().map(Vec::as_slice).collect();
+        let (out_v_opt, rep_v) = composite_video_rgb8_frames(
+            &orig_v_refs,
+            (src_w as u32, src_h as u32),
+            &gen_v_refs,
+            (gen_w_v as u32, gen_h_v as u32),
+            &VideoCompositeConfig::auto(),
+        )
+        .unwrap();
+        assert!(!rep_v.bypassed, "unexpected vertical bypass: {rep_v:?}");
+        assert!(
+            rep_v.active_region.y > 0 && rep_v.active_region.y + rep_v.active_region.height < src_h,
+            "expected top/bottom CoverCrop strips: {:?}",
+            rep_v.active_region
+        );
+        let out_v = out_v_opt.unwrap();
+        let bottom_strip_y0 = rep_v.active_region.y + rep_v.active_region.height;
+
+        // 1. Untouched top strip (entire row) and untouched left side of bottom strip stay 100% BIT-EXACT!
+        for t in 0..n_frames {
+            for y in 0..rep_v.active_region.y {
+                let row = y * src_w * 3;
+                assert_eq!(
+                    &out_v[t][row..row + src_w * 3],
+                    &orig_v[t][row..row + src_w * 3],
+                    "untouched top CoverCrop strip must stay 100% bit-exact"
+                );
+            }
+            for y in bottom_strip_y0..src_h {
+                for x in 0..200 {
+                    let p = (y * src_w + x) * 3;
+                    assert_eq!(
+                        &out_v[t][p..p + 3],
+                        &orig_v[t][p..p + 3],
+                        "untouched bottom CoverCrop strip at ({x},{y}) must stay 100% bit-exact"
+                    );
+                }
+            }
+            // 2. Edited bottom strip under dark green sweater (x=385..455) must extend dark green,
+            //    NEVER bleeding the bright white/blue original shirt (RGB ~245)!
+            for y in bottom_strip_y0..src_h {
+                for x in 385..455 {
+                    let p = (y * src_w + x) * 3;
+                    let px = &out_v[t][p..p + 3];
+                    assert!(
+                        px[0] < 70 && px[1] > px[0] && px[1] < 120 && px[2] < 85,
+                        "old bright shirt bled into bottom CoverCrop strip at ({x},{y}): {px:?}"
+                    );
+                }
+            }
+        }
+
+        // Case B: Bridge-style horizontal CoverCrop strips (640x360 -> 448x256 => left/right 5 px
+        // strips outside active_region) with a swapped dark green sleeve exiting the right edge
+        // over a bright tan forearm.
+        let (gen_w_h, gen_h_h) = (448usize, 256usize);
+        let mut orig_h = orig_v;
+        for frame in &mut orig_h {
+            // Paint bright tan forearm on right border x=560..640, y=130..230.
+            for y in 130..230 {
+                for x in 560..src_w {
+                    let p = (y * src_w + x) * 3;
+                    frame[p] = 228;
+                    frame[p + 1] = 176;
+                    frame[p + 2] = 138;
+                }
+            }
+        }
+        let gen_h: Vec<Vec<u8>> = orig_h
+            .iter()
+            .map(|orig| {
+                let mut edited = orig.clone();
+                // Replace the tan forearm with a dark green sleeve exiting the right border!
+                for y in 130..230 {
+                    for x in 560..src_w {
+                        let p = (y * src_w + x) * 3;
+                        edited[p] = 24;
+                        edited[p + 1] = 72;
+                        edited[p + 2] = 40;
+                    }
+                }
+                for b in &mut edited {
+                    *b = (f32::from(*b) * 1.10 - 16.0).clamp(0.0, 255.0).round() as u8;
+                }
+                resize_cover_crop_rgb8(
+                    &edited,
+                    src_w,
+                    src_h,
+                    gen_w_h,
+                    gen_h_h,
+                    RoundingMode::HalfAwayFromZero,
+                )
+                .unwrap()
+            })
+            .collect();
+
+        let orig_h_refs: Vec<&[u8]> = orig_h.iter().map(Vec::as_slice).collect();
+        let gen_h_refs: Vec<&[u8]> = gen_h.iter().map(Vec::as_slice).collect();
+        let (out_h_opt, rep_h) = composite_video_rgb8_frames(
+            &orig_h_refs,
+            (src_w as u32, src_h as u32),
+            &gen_h_refs,
+            (gen_w_h as u32, gen_h_h as u32),
+            &VideoCompositeConfig::auto(),
+        )
+        .unwrap();
+        assert!(!rep_h.bypassed, "unexpected horizontal bypass: {rep_h:?}");
+        assert!(
+            rep_h.active_region.x > 0 && rep_h.active_region.x + rep_h.active_region.width < src_w,
+            "expected left/right CoverCrop strips: {:?}",
+            rep_h.active_region
+        );
+        let out_h = out_h_opt.unwrap();
+        let right_strip_x0 = rep_h.active_region.x + rep_h.active_region.width;
+
+        for t in 0..n_frames {
+            // Untouched left strip and untouched top portion of right strip stay 100% BIT-EXACT.
+            for y in 0..src_h {
+                for x in 0..rep_h.active_region.x {
+                    let p = (y * src_w + x) * 3;
+                    assert_eq!(&out_h[t][p..p + 3], &orig_h[t][p..p + 3]);
+                }
+            }
+            for y in 0..70 {
+                for x in right_strip_x0..src_w {
+                    let p = (y * src_w + x) * 3;
+                    assert_eq!(&out_h[t][p..p + 3], &orig_h[t][p..p + 3]);
+                }
+            }
+            // Right strip where dark green sleeve exits (y=155..205) extends dark green,
+            // NEVER protruding the bright tan forearm (R ~228)!
+            for y in 155..205 {
+                for x in right_strip_x0..src_w {
+                    let p = (y * src_w + x) * 3;
+                    let px = &out_h[t][p..p + 3];
+                    assert!(
+                        px[0] < 70 && px[1] > px[0] && px[1] < 120 && px[2] < 85,
+                        "old tan forearm bled into right CoverCrop strip at ({x},{y}): {px:?}"
+                    );
+                }
+            }
+        }
     }
 }
