@@ -45,7 +45,7 @@ pub(crate) struct Status {
     #[command(subcommand)]
     command: Option<StatusCommand>,
     /// Read every file of the project and list those that are damaged. It changes nothing, and lets other work go first.
-    #[arg(long, conflicts_with = "command")]
+    #[arg(long)]
     check_files: bool,
 }
 
