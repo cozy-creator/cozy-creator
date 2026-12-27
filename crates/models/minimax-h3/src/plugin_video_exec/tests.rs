@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 
+use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, InferenceProfile};
 use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind};
@@ -20,6 +22,7 @@ use super::audio::{
     H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
 };
 use super::av_context::export_h3_av_context_sidecar;
+use super::composite::over_its_source;
 use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
@@ -158,7 +161,7 @@ fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
     })).unwrap();
     let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
     let mut decoded = H3DecodedMuxResult {
-        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_report: None,
+        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_warning: None, composite_report: None,
         video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
     };
     let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
@@ -201,6 +204,54 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     assert_eq!(said.matches("the source's sound couldn't be added: ").count(), 2, "{said}");
     assert!(said.contains("ffprobe failed on the source"), "{said}");
     assert!(!said.contains(dir.path().to_str().unwrap()), "{said}");
+}
+
+/// The edit is kept if it can't be laid over its source, and its take says why it isn't, or that most of the picture is the source again.
+#[test]
+fn an_edit_is_kept_and_says_what_became_of_it_over_its_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = |name: &str, size: &str, filter: &str| {
+        let out = dir.path().join(name);
+        let picture = format!("testsrc2=s={size}:r=24:d=1,lutrgb=r=60+val*0.35:g=60+val*0.35:b=60+val*0.35,{filter}");
+        assert!(std::process::Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", &picture]).arg(&out).status().unwrap().success());
+        out
+    };
+    let source = made("source.mp4", "320x192", "null");
+    let writer = Mp4StreamWriterConfig::new(dir.path().join("any.mp4"), 320, 192).with_fps(24).with_preset("ultrafast");
+    let over = |edit: &Path, source: &Path, mode| over_its_source(edit.to_path_buf(), source, mode, &writer, None);
+
+    let darker = made("darker.mp4", "320x192", "lutrgb=r=val*0.8:g=val*0.8:b=val*0.8");
+    let (path, report, said) = over(&darker, &source, VideoCompositeMode::Auto);
+    assert!(path != darker && !report.bypassed && report.mean_edited_fraction < 0.5, "{report:?}");
+    let again = format!("about {:.0}% of the picture is the source video again. ", (1.0 - report.mean_edited_fraction) * 100.0);
+    assert!(said.as_deref().is_some_and(|said| said.starts_with(&again)), "{said:?}, not {again:?}");
+
+    let other_shape = made("tall.mp4", "192x320", "null");
+    let (path, report, said) = over(&other_shape, &source, VideoCompositeMode::Auto);
+    assert_eq!((path, report.bypassed), (other_shape.clone(), true));
+    assert_eq!(said.as_deref(), Some("the edit isn't laid over the source video, as the two have different shapes"));
+
+    let broken = dir.path().join("broken.mp4");
+    fs::write(&broken, b"no video").unwrap();
+    let log = dir.path().join("log");
+    let to_log = tracing_subscriber::fmt().with_writer(Arc::new(fs::File::create(&log).unwrap())).finish();
+    let (path, report, said) = tracing::subscriber::with_default(to_log, || {
+        over(&darker, &source, VideoCompositeMode::On);
+        over(&other_shape, &source, VideoCompositeMode::Auto);
+        over(&darker, &broken, VideoCompositeMode::On)
+    });
+    assert_eq!(path, darker);
+    assert_eq!(Mp4Reader::probe(&path).unwrap().frame_count, Some(24));
+    assert_eq!(said.as_deref(), Some("the edit couldn't be laid over the source video, so it's here as H3 made it"));
+    let (why, folder) = (report.bypass_reason.unwrap(), dir.path().to_str().unwrap());
+    assert!(why.contains("the source") && !why.contains(folder), "{why}");
+    // Its log lines name no file, and no number of a video.
+    let lines = fs::read_to_string(&log).unwrap();
+    let said: Vec<_> = lines.lines().filter_map(|line| line.split_once("minimax_h3::plugin_video_exec::composite: ")).map(|(_, said)| said).collect();
+    assert_eq!(said, [
+        "an edit is laid over its source", "an edit isn't laid over its source, as it doesn't suit it",
+        "an edit couldn't be laid over its source (media runtime error)",
+    ], "{lines}");
 }
 
 #[test]

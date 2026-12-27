@@ -17,6 +17,7 @@
 mod adapters;
 mod audio;
 mod av_context;
+mod composite;
 mod pause_packet;
 mod step_rows;
 mod upscale;
@@ -38,9 +39,7 @@ use strassen_media::fit::{FrameFit, cover_within_aspect};
 use strassen_media::mux::{Mp4Probe, Mp4Reader, Mp4StreamWriterConfig, Mp4WriteSummary, mux_rgb8_mp4_bytes};
 use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::slice_stereo_audio_for_frame_range;
-use strassen_media::video_composite::{
-    VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
-};
+use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::{
     DistributedMp4Sink, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
     decode_tiled_distributed_to_mp4,
@@ -60,6 +59,7 @@ use self::av_context::{
     H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
     finish_context_video_on_request, read_media_raw_bytes,
 };
+use self::composite::{left_out, over_its_source};
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
@@ -1001,6 +1001,7 @@ pub(super) struct H3DecodedMuxResult {
     pub(super) num_frames: u32,
     pub(super) seams: Vec<u32>,
     pub(super) sound_warning: Option<String>,
+    pub(super) composite_warning: Option<String>,
     pub(super) composite_report: Option<VideoCompositeReport>,
     pub(super) video_ncthw_f32: Vec<f32>,
     pub(super) f_lat: usize,
@@ -2108,74 +2109,24 @@ async fn decode_and_mux_h3_video_audio(
         req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
     }
 
-    // Phase 1 layered VFX compositing (xs-293): runs strictly on rank 0 after multi-GPU
-    // tiled decode completes and before source-audio muxing, preserving exact audio & timestamps.
-    let (composited_or_raw_mp4_path, composite_report) = if eff_req.composite
-        != VideoCompositeMode::Off
-        && post_meta.splice.is_none()
-        && deliver_start_frame == 0
-        && let Some(MediaSource::Staged(ref source_plate_path)) = eff_req.guide_video
-    {
-        req.progress(1, 1, "decoding");
-        req.stage("compositing");
-        let comp_out_path = work_dir.join("minimax-h3-composited.mp4");
-        let mut comp_cfg = match eff_req.composite {
-            VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
-            VideoCompositeMode::On => VideoCompositeConfig::forced(),
-            VideoCompositeMode::Off => unreachable!(),
-        };
-        comp_cfg.source_alignment = VideoSourceAlignment::CoverCrop;
-        let report = composite_video_files(
-            source_plate_path,
-            &raw_mp4_path,
-            &comp_out_path,
-            &comp_cfg,
-            Some(&mp4_cfg),
-            audio_slice,
-        )
-        .map_err(|e| invalid_op("composite_video_files", e))?;
-        if report.bypassed {
-            tracing::info!(
-                mode = eff_req.composite.as_wire_str(),
-                reason = report.bypass_reason.as_deref().unwrap_or("bypassed"),
-                frames = report.frames_processed,
-                median_changed_pct = format_args!("{:.1}", report.median_changed_fraction * 100.0),
-                median_global_de = format_args!("{:.1}", report.median_global_lab_shift),
-                median_edge_corr = format_args!("{:.2}", report.median_edge_corr),
-                elapsed_ms = report.elapsed_ms,
-                "MiniMax-H3 video VFX composite auto-bypassed; delivering generated video untouched"
-            );
-            (raw_mp4_path, Some(report))
-        } else {
-            tracing::info!(
-                mode = eff_req.composite.as_wire_str(),
-                src_w = report.input_src_dims.0,
-                src_h = report.input_src_dims.1,
-                gen_w = report.input_gen_dims.0,
-                gen_h = report.input_gen_dims.1,
-                out_w = report.output_dims.0,
-                out_h = report.output_dims.1,
-                frames = report.frames_processed,
-                mean_edited_pct = format_args!("{:.1}", report.mean_edited_fraction * 100.0),
-                ring_dl = format_args!("{:.2}", report.mean_ring_lab_shift[0]),
-                ring_da = format_args!("{:.2}", report.mean_ring_lab_shift[1]),
-                ring_db = format_args!("{:.2}", report.mean_ring_lab_shift[2]),
-                peak_chunk_mib = format_args!("{:.1}", report.peak_frame_chunk_bytes as f64 / (1024.0 * 1024.0)),
-                elapsed_ms = report.elapsed_ms,
-                "MiniMax-H3 video VFX composite completed at native source resolution"
-            );
-            (comp_out_path, Some(report))
+    // On rank 0, once all cards have decoded and before the source's sound is added (xs-293).
+    let (edited_mp4_path, composite_report, composite_warning) = match (eff_req.composite, &eff_req.guide_video) {
+        (VideoCompositeMode::Off, _) => (raw_mp4_path, None, None),
+        (mode, Some(MediaSource::Staged(source))) if post_meta.splice.is_none() && deliver_start_frame == 0 => {
+            req.progress(1, 1, "decoding");
+            req.stage("compositing");
+            let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
+            (path, Some(report), warning)
         }
-    } else {
-        (raw_mp4_path, None)
+        _ => (raw_mp4_path, None, Some(left_out("only a part of it was made"))),
     };
 
     let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
         Some(source) if eff_req.preserves_source_audio() => {
             let seconds = f64::from(delivered_video_frames) / f64::from(H3_FPS);
-            with_source_sound(composited_or_raw_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
+            with_source_sound(edited_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
         }
-        _ => (composited_or_raw_mp4_path, None),
+        _ => (edited_mp4_path, None),
     };
 
     let (mp4_path, video, seams) = match post_meta.splice {
@@ -2210,6 +2161,7 @@ async fn decode_and_mux_h3_video_audio(
         video,
         seams,
         sound_warning,
+        composite_warning,
         composite_report,
         video_ncthw_f32,
         f_lat,
@@ -2626,6 +2578,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
 
                         let mut out_warnings = local.h3_req.warnings.clone();
                         out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        out_warnings.extend(decoded.composite_warning);
                         out_warnings.extend(decoded.sound_warning);
 
                         Ok(MinimaxH3ExecOutput {

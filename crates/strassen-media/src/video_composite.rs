@@ -195,11 +195,11 @@ impl VideoCompositeConfig {
 }
 
 /// Summary report returned by all Phase 1 video composite entrypoints.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VideoCompositeReport {
     /// `true` when compositing was bypassed (generated video left 100% untouched).
     pub bypassed: bool,
-    /// Human-readable auto-bypass explanation when `bypassed == true`.
+    /// Why, as the end of a sentence for a person: "the edit isn't laid over the source video, as …".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bypass_reason: Option<String>,
     /// Number of video frames analyzed (and composited when `!bypassed`).
@@ -423,18 +423,13 @@ fn check_pre_guards(geom: &CompositeGeometry, cfg: &VideoCompositeConfig) -> Opt
     let src_ar = geom.src_w as f64 / geom.src_h as f64;
     let gen_ar = geom.gen_w as f64 / geom.gen_h as f64;
     if (src_ar / gen_ar - 1.0).abs() > cfg.ratio_tolerance {
-        return Some(format!(
-            "framing aspect ratio changed (src {src_ar:.3} vs gen {gen_ar:.3})"
-        ));
+        return Some("the two have different shapes".into());
     }
     let gen_to_src_scale = ((geom.gen_w as f64 * geom.gen_h as f64)
         / (geom.src_w as f64 * geom.src_h as f64))
         .sqrt();
     if gen_to_src_scale > cfg.max_upscale_to_gen {
-        return Some(format!(
-            "source video ({}x{}) is much smaller than generated video ({}x{})",
-            geom.src_w, geom.src_h, geom.gen_w, geom.gen_h
-        ));
+        return Some("the source is much smaller than the edit".into());
     }
     None
 }
@@ -1301,42 +1296,21 @@ fn evaluate_clip_bypass(
 
     let bypass_reason = if !cfg.auto_bypass {
         None
-    } else if med_changed > cfg.global_changed_fraction {
-        Some(format!(
-            "global edit changed {:.0}% of frame (threshold {:.0}%)",
-            med_changed * 100.0,
-            cfg.global_changed_fraction * 100.0
-        ))
-    } else if mean_edited_fraction > cfg.max_edited_matte_fraction {
-        Some(format!(
-            "feathered edit matte covered {:.0}% of frame (threshold {:.0}%)",
-            mean_edited_fraction * 100.0,
-            cfg.max_edited_matte_fraction * 100.0
-        ))
+    } else if med_changed > cfg.global_changed_fraction || mean_edited_fraction > cfg.max_edited_matte_fraction {
+        Some("most of the picture changed".to_owned())
     } else if med_still < cfg.min_still_fraction {
-        Some(format!(
-            "insufficient still background ({:.0}% < {:.0}%)",
-            med_still * 100.0,
-            cfg.min_still_fraction * 100.0
-        ))
+        Some("too little of the picture stayed as it was".to_owned())
     } else if med_global_de > cfg.global_relight_delta_e
         || med_global_chroma > cfg.global_relight_chroma
+        || med_still_half > cfg.max_still_half_residual_de
     {
-        Some(format!(
-            "global relight detected (ΔE={med_global_de:.1}, Δchroma={med_global_chroma:.1})"
-        ))
-    } else if med_still_half > cfg.max_still_half_residual_de {
-        Some(format!(
-            "whole-frame relight or style shift detected (still-half residual ΔE={med_still_half:.1})"
-        ))
+        Some("the light or colour of the whole picture changed".to_owned())
     } else if med_src_energy > 0.015
         && med_edge_corr < cfg.min_edge_corr
         && (med_changed > 0.30
             || (med_still_energy > 0.015 && med_still_edge_corr < cfg.min_edge_corr))
     {
-        Some(format!(
-            "camera framing or geometry alignment failed (edge_corr={med_edge_corr:.2})"
-        ))
+        Some("the camera or the framing changed".to_owned())
     } else {
         None
     };
@@ -1908,7 +1882,7 @@ pub fn composite_video_files(
     if expected_gen_frames == 0 || orig_times.is_empty() {
         return Ok(VideoCompositeReport {
             bypassed: true,
-            bypass_reason: Some("source or generated video has 0 frames".into()),
+            bypass_reason: Some("there are no frames to compare".into()),
             frames_processed: 0,
             input_src_dims: orig_dims,
             input_gen_dims: gen_dims,
@@ -2030,7 +2004,7 @@ pub fn composite_video_files(
     if num_frames == 0 {
         return Ok(VideoCompositeReport {
             bypassed: true,
-            bypass_reason: Some("decoded 0 aligned frame pairs".into()),
+            bypass_reason: Some("there are no frames to compare".into()),
             frames_processed: 0,
             input_src_dims: orig_dims,
             input_gen_dims: gen_dims,
