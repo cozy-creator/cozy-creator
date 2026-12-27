@@ -425,7 +425,9 @@ fn what_a_person_gives_outlives_a_power_loss_at_any_moment() {
                 let at = format!("flush {moment}, log cut at {end}, unsure files gone: {gone}");
                 wrong.extend(photo.iter().chain(&answer).filter(|sha256| !whole.contains(*sha256)).map(|sha256| format!("{at}: a version names {sha256}, which isn't there")));
                 let told = |what: &str| moment >= watched.told[what];
-                let asked = format!("{lock:?}{walk:?}").contains(QUESTION);
+                // Till a model has it, a question is in the snapshot of its ask.
+                let snapshots: Vec<_> = walk.walk.asks.iter().filter_map(|ask| film.asked(ask).ok()).collect();
+                let asked = format!("{lock:?}{walk:?}{snapshots:?}").contains(QUESTION);
                 wrong.extend([(told("dropped in") && photo.is_empty(), "the picture is lost"), (told("sent") && !asked, "the message is lost"), (told("answered") && answer.is_empty(), "the answer is lost")]
                     .into_iter().filter(|(lost, _)| *lost).map(|(_, what)| format!("{at}: {what}")));
                 drop((lock, walk, film));
