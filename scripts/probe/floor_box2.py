@@ -12,21 +12,22 @@ page.goto(p.cozy("open", "--json").json()["url"]); page.locator(".canvas-root").
 def shot(name): page.wait_for_timeout(700); page.screenshot(path=str(SHOTS / f"{name}.png")); say("picture", name)
 words = lambda: " | ".join(w for w in note.first.inner_text().split("\n") if w.strip()) if note.count() else "no notice"
 face = lambda: page.inner_text("body").replace("\n", " ")[:260]
-vol.leave(95); g = h.popen("model", "install", OTHER, "--on", "local", "--json"); page.goto(base + "/nodes/boat"); t = time.time()
 act = lambda: [(a.get("display_label") or a["subject"], a["bytes_done"], a["bytes_total"]) for a in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or []]
-while time.time() - t < 40 and not any(done > 5e8 for _, done, _ in act()): time.sleep(.5)
-say("the other download:", act()); q = h.popen("render", "boat", cwd=p.dir); seen = []
-while time.time() - t < 150 and g.poll() is None:
-    now = words()
-    if not seen or now != seen[-1]: seen.append(now); say("boat says:", now, "|", face()); "other downloads" in now and shot(f"a-other-download-{len(seen)}")
-    page.wait_for_timeout(500)
-say("the other download ended", g.poll(), f"after {time.time() - t:.0f} s, {vol.free():.1f} GB free"); t = time.time()
-while time.time() - t < 45 and note.count(): page.wait_for_timeout(300)
-say(f"boat goes on after {time.time() - t:.0f} s:", words(), act()); shot("a-goes-on"); check("it waits for the other download, says so, and goes on after it", any("other downloads are taking the space" in s for s in seen) and not note.count(), seen)
-p.cozy("run", "cancel", (p.runs() or [{}])[0].get("name") or "1", "-y"); q.poll() is None and q.kill(); h.cozy("model", "uninstall", OTHER, "-y")
-o = h.cozy("model", "install", QWEN4, "--on", "local", "--json", timeout=1500); say(QWEN4, o.code, "" if o.code == 0 else said(o)); [h.cozy("model", "uninstall", m, "-y") for m in held(h) if m != QWEN4]; say("held:", {k: v["total_bytes"] for k, v in held(h).items()})
+vol.leave(200); o = h.cozy("model", "install", QWEN4, "--on", "local", "--json", timeout=1500); say(QWEN4, o.code, "" if o.code == 0 else said(o)); say("held:", {k: v["total_bytes"] for k, v in held(h).items()})
 vol.leave(58); page.goto(base + "/nodes/pier"); q = h.popen("render", "pier", cwd=p.dir)
 try: note.wait_for(timeout=50000)
 except Exception as e: say("no notice:", str(e)[:200], face())
-say("pier says:", words()); shot("b-only-its-own"); check("Qwen4, which rewrites its prompt, isn't offered, and it says so", "ones it needs itself (Qwen4" in words() and not page.locator(".no-room .heldrow").count(), words()); say("the terminal:", re.sub(r"\s+", " ", q.stdout.read1(4000).decode() if hasattr(q.stdout, "read1") else "")[:600] if False else "")
+say("pier says:", words()); shot("b-only-its-own"); check("Qwen4, which rewrites its prompt, isn't offered, and it says so", "ones it needs itself (Qwen4" in words() and not page.locator(".no-room .heldrow").count(), words())
+page.get_by_role("button", name="Cancel").first.click(); page.wait_for_timeout(1500); q.poll() is None and q.kill()
+o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({"gull": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": "a gull over the harbour"}}}), text=True, capture_output=True)
+vol.leave(90); page.goto(base + "/nodes/boat"); g = h.popen("render", "gull", cwd=p.dir); t = time.time()
+while time.time() - t < 60 and not any(done > 3e8 for _, done, _ in act()): time.sleep(.4)
+say("the other render's download:", act()); q = h.popen("render", "boat", cwd=p.dir); seen = []; t = time.time()
+while time.time() - t < 150 and (not seen or note.count()):
+    now = words()
+    if note.count() and (not seen or now != seen[-1]): seen.append(now); say("boat says:", now, "|", face()); "other downloads" in now and shot(f"a-other-download-{len(seen)}")
+    page.wait_for_timeout(400)
+say(f"boat goes on {time.time() - t:.0f} s after it was asked:", words(), act(), f"{vol.free():.1f} GB free"); shot("a-goes-on"); check("it waits for the other download, says so, and goes on after it", any("other downloads are taking the space" in s for s in seen) and not note.count(), seen)
+for r in p.runs() or []: r["status"] in ("queued", "in_progress") and p.cozy("run", "cancel", r["name"], "-y")
+g.poll() is None and g.kill()
 say("5xx:", bad, "console:", errors[:5]); page.close(); chrome.close(); pw.stop(); q.poll() is None and q.kill(); h.kill(); finish()
