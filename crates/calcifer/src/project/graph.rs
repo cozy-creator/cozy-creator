@@ -1,13 +1,8 @@
 //! What reads what, over any assets: names, `<mentions>`, and topological order.
 use std::{cmp::Reverse, collections::BinaryHeap};
 
+pub(crate) use needs::labels::name_key;
 use serde_json::Value;
-
-/// How a name matches a mention: any case, with `_` and `-` alike. Space folds with them, so a lock from before names lost theirs
-/// still finds its versions.
-pub(crate) fn name_key(name: &str) -> String {
-    name.replace(['_', '-'], " ").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
-}
 
 fn in_a_name(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-')

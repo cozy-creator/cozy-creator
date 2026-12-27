@@ -387,6 +387,7 @@ fn validate_request_obj(
         }
     }
     validate_envelope_fields(&schema, obj)?;
+    needs::labels::settle(&schema, obj);
     let staged = build_staged_set(inputs);
     for field in &schema.fields {
         if let Some(val) = obj.get_mut(&field.name) {

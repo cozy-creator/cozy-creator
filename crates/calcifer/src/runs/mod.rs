@@ -2723,7 +2723,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
         up(&api, dir.path(), "rental");
-        let mut nodes = json!({"Shot": {"kind": "image", (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
+        let kind = if tool.starts_with("minimax-h3/") { "video" } else { "image" };
+        let mut nodes = json!({"Shot": {"kind": kind, (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
         for (name, bytes, file) in pictures() {
             super::files::hold_in(&api, &id, &bytes).unwrap();
             nodes[name] = json!({"kind": "image", "takes": [{"file": file}]});
@@ -2794,10 +2795,11 @@ pub(crate) mod tests {
     fn a_runs_labels_stand_for_the_order_it_gives() {
         deep(async {
             let klein = "flux.3-klein/image";
-            // The second one's names look like labels.
+            // The second one's names look like labels, and the third one's are the labels.
             for (tool, prompt, words) in [
                 (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
                 ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
+                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "<mara> stands on <STAGE>."),
             ] {
                 let first = sent(tool, &prompt, true).await["prompt"].take();
                 assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");
