@@ -237,6 +237,8 @@ On a tool with one required video `plate`, use `<Edit:Video1>` in the prompt to 
 
 A weightless entrypoint can stage an image with `hints.stage_image` during resolved preparation. A successful child hands back image handles and Engine grants. The parent can pass a handle's `staged_ref()` to a sibling by digest, open verified PNG or lossless WebP bytes, or return a typed record with named top-level image fields and ordinary metadata. A path in result JSON never authorizes a read. Inline bytes and mapped slabs remain shared, while spilled files are read on demand.
 
+- **Media & author-surface retirement (`cr-660` Decision B1):** Superseded `cr-434` media and pre-`cozy-plugin-spec` facade types (`VideoWriter`/`VideoReader`/`video_append`, `TensorArtifact`/`TensorSpace`, `Canvas`, `Prompt`, `Mask`, `Outcome`/`ErrorInfo`, `CallId`, `Enhance`, `Text`, `AudioSpec`, `PixelSpec`/`AlphaMode`, `offer_preview`, and dead `ArtifactStore`/`Request`/`OperationRegistry` wrappers) are retired. Live authoring primitives—`PixelRange`, `HostImage` (`Mask8`/float formats), `OperationOutputKind::Text`, `Image`/`Video`/`Audio`/`HostMedia`/`SidecarArtifactSpec`/`EncodedVideoOutput`/`Artifact`/`Bounded`/`VideoSpool`/`preview`, `RationalFps`, and `cozy:package@0.3.0` / child-grant invariants—remain intact.
+
 ### 2.3 `strassen::toolkit` & CUDA graph replay
 
 [`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) holds shared diffusion math and noise:
