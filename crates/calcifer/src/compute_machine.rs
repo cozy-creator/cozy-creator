@@ -918,6 +918,8 @@ pub(crate) mod tests {
     pub(crate) struct Told {
         pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
+        /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
+        pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
     }
 
     impl Told {
@@ -1197,6 +1199,11 @@ pub(crate) mod tests {
             range: (u64, u64),
             rev: u64,
         ) -> BoxFuture<'a, Result<Output, MachineError>> {
+            if let Some((length, sent)) = self.told.sends.lock().unwrap().pop_front() {
+                let body = futures_util::stream::unfold(sent, |mut sent| async move { sent.recv().await.map(|bytes| (Ok(bytes), sent)) });
+                let sent = Output { rev: rev.max(1), length, range: (0, length), media_type: "application/octet-stream".into(), body: Box::pin(body) };
+                return Box::pin(async move { Ok(sent) });
+            }
             let payload = bytes::Bytes::from_static(b"output-bytes");
             let length = payload.len() as u64;
             let end = if range.1 > range.0 { range.1.min(length) } else { length };

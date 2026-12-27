@@ -63,6 +63,8 @@ mod migrate_tests;
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]
+mod brought_tests;
+#[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
@@ -1031,14 +1033,14 @@ impl Holding {
         match lock.matching(&hex).as_slice() {
             [] => Ok(None),
             [file] => {
-                let Some(at) = folder.path(&file.path) else {
-                    return Ok(None);
-                };
-                if file.stays() && !folder.file_exists(&file.path) {
+                let mut path = file.path.clone();
+                if file.stays() && !folder.file_exists(&path) {
                     let fetched = self.calcifer.bring(&file.sha256, &file.machine).await;
                     fetched.map_err(|why| Error::new(Kind::Unavailable, "file_on_a_machine", format!("{written} is on {}, and Cozy couldn't download it: {}.", file.machine, inner(&why.to_string()))))?;
+                    // What its name ends in is known as it lands.
+                    if let Some(landed) = folder.lock()?.files.get(&file.sha256) { path.clone_from(&landed.path); }
                 }
-                Ok(Some(at))
+                Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
         }
@@ -1207,6 +1209,13 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
+}
+
+/// Whether the file `sha256` is here in `project`.
+pub(crate) fn has_file(project: &FsPath, sha256: &str) -> bool {
+    let Ok(physical) = vault::resolve_path(project) else { return false };
+    let folder = Folder::at(&physical);
+    folder.lock().is_ok_and(|lock| lock.files.get(sha256).is_some_and(|file| folder.file_exists(&file.path)))
 }
 
 /// The files the lock of the project at `root` says stay on `local` and its folder lacks (cl-1003): what the legacy cut holds in this

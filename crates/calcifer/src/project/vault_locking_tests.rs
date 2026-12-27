@@ -455,7 +455,7 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
 }
 
 /// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
-async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
+pub(in crate::project) async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
     if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
