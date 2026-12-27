@@ -1171,10 +1171,7 @@ impl AuthorSession {
             if bytes > limit {
                 return None;
             }
-            let deficit = budget
-                .used_bytes()
-                .saturating_add(bytes)
-                .saturating_sub(limit);
+            let deficit = bytes.saturating_sub(budget.remaining_bytes());
             if deficit == 0 {
                 return self.tensor_store().reserve_snapshot(bytes);
             }
@@ -1677,7 +1674,8 @@ impl AuthorSession {
 
     /// Those that this session left, or an earlier one with the same weights.
     fn take_saved_chats(&mut self) {
-        if saved_chats::is_empty() {
+        // Nor can one rank have a chat that the others don't.
+        if saved_chats::is_empty() || self.backend.process_group().is_some() {
             return;
         }
         let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else { return };
@@ -3102,21 +3100,18 @@ mod tests {
         }
     }
 
-    /// Nor that of a chat whose model isn't on the card, which a later point takes.
+    /// Nor that of a chat whose model isn't on the card. A later point takes it, whether it leaves alone or with its model.
     #[test]
     fn an_earlier_point_takes_no_place_of_another_models_chat() {
         static KEPT: std::sync::Mutex<Option<varena::PinnedHostReservation>> = std::sync::Mutex::new(None);
-        for is_earlier in [true, false] {
+        for (is_earlier, its_model_leaves) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut session, _, [saved, ..], ram) = two_saved_chats(1);
-            *KEPT.lock().unwrap() = ram.try_reserve(BLOCK as usize);
-            ram.gives_way(varena::Spare {
-                bytes: || KEPT.lock().unwrap().as_ref().map_or(0, |kept| kept.bytes()),
-                free: |_| KEPT.lock().unwrap().take().map_or(0, |kept| kept.bytes()),
-            });
+            *KEPT.lock().unwrap() = ram.try_reserve_spare(BLOCK as usize, false);
+            ram.gives_way(|_| KEPT.lock().unwrap().take().map_or(0, |kept| kept.bytes()));
             let store = session.backend_mut().tensor_store_and_engine_mut().0;
             store.set_earlier_points(is_earlier.then_some(saved.id()).into_iter().collect());
-            assert_eq!(store.evict_to_host_ram_cpu(&saved).is_err(), is_earlier);
-            assert_eq!(KEPT.lock().unwrap().is_some(), is_earlier);
+            let stays = if its_model_leaves { session.backend_mut().take_to_ram(&saved).is_none() } else { store.evict_to_host_ram_cpu(&saved).is_err() };
+            assert_eq!((stays, KEPT.lock().unwrap().is_some()), (is_earlier, is_earlier), "{its_model_leaves}");
         }
     }
 

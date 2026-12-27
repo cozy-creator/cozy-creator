@@ -2662,10 +2662,56 @@ fn loaded(dir: &std::path::Path, last: f32) -> Arc<CheckpointWeightStore> {
     Arc::new(CheckpointWeightStore::from_checkpoint("m", checkpoint, "m").unwrap())
 }
 
+/// Chats without their model are the whole process's.
+static LEAVES_CHATS: Mutex<()> = Mutex::new(());
+
+/// Of the chats in RAM the one used longest ago goes first, also once it was back with its model.
+#[test]
+fn a_chat_that_came_back_is_no_newer_than_it_was() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 3.0);
+    // The next question of a chat. How much of it was known.
+    let asks = |session: &mut AuthorSession, ids: &mut Vec<u32>| {
+        let mut prompt = Tokens::from_ids(ids);
+        prompt.turn_boundaries = vec![ids.len() - 2];
+        let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:order:chat".into()));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap()
+        });
+        ids.extend(said.tokens);
+        ids.extend([7, 3]);
+        said.usage.cached
+    };
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let [mut oldest, mut older, mut last] = [2, 3, 5].map(|first| vec![first, 9, 4, 11, 6, 13, 8, 15, 10]);
+        for chat in [&mut oldest, &mut older, &mut last] {
+            assert_eq!(asks(&mut session, chat), 0);
+        }
+        // Another model needs a byte more than there is.
+        let some_leave = |session: &mut AuthorSession| {
+            session.reclaim_idle_storage(session.backend().idle_scratch_bytes() + 1);
+            assert!(saved_chats_bytes() > 0);
+        };
+        some_leave(&mut session);
+        assert!(asks(&mut session, &mut last) >= 7);
+        assert_eq!(saved_chats_bytes(), 0, "all are back");
+        some_leave(&mut session);
+        assert!(drop_saved_chats(1) > 0);
+        assert_eq!([&mut older, &mut oldest].map(|chat| asks(&mut session, chat) >= 7), [true, false]);
+        drop(session);
+        forget_saved_chats("order");
+    }
+}
+
 /// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
 /// chat's project and those weights, until that project is locked or RAM is short.
 #[test]
 fn a_saved_chat_outlives_its_model() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let (_, names) = weights();
     let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);

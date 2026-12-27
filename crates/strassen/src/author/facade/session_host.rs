@@ -2618,8 +2618,10 @@ impl RequestHost for SessionRequestHost<'_> {
             MemoryPhase::Inspect => 1,
             MemoryPhase::NeedsRam { bytes } => {
                 let short = varena::live_host_shortage(bytes);
-                let gave = if short > 0 { self.session.backend().give_ram(short) } else { 0 };
-                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
+                // Chats of models that aren't on the card first: nothing that runs is slower without them.
+                let chats = if short > 0 { crate::author::saved_chats::drop_saved_chats(short as usize) as u64 } else { 0 };
+                let gave = if short > chats { self.session.backend().give_ram(short - chats) } else { 0 };
+                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, chats_mib = chats >> 20, gave_mib = gave >> 20, "RAM is needed; saved chats and weights with a LoRA worked in go for what is short");
                 1
             }
             MemoryPhase::MayGoInParts(yes) => {

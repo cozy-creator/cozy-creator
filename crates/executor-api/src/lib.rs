@@ -268,7 +268,7 @@ pub enum Command {
     GiveBackRam(GiveBackRam),
     /// Evict all in-memory transient caches (Tier-0 stage memo, pre-encode cache, queued
     /// project-scoped preparations) associated with an encrypted/private project when that
-    /// project locks or closes (`cl-1416` / RB-3).
+    /// project locks or closes (`cl-1416` / RB-3). They go at once, and what the call that runs still has goes after it, with the reply.
     ForgetProject(ForgetProject),
     /// Ask the gang's rank-0 worker to mint an NCCL unique ID (`ncclGetUniqueId`, Owner decision
     /// D2 2026-12-18). Keeps `Engine::NodeScheduler` 100% zero-CUDA / zero-libnccl.
