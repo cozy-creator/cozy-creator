@@ -570,7 +570,8 @@ fn parse_typed_prompt_references(
         }
         let source = MediaSource::from_staged_media(&format!("prompt.references.{idx}.file"), &r.media);
         let mut prompt_ref = PromptReference::new(name, prompt_kind)
-            .with_description(r.description.as_deref().unwrap_or("").trim().to_owned());
+            .with_description(r.description.as_deref().unwrap_or("").trim().to_owned())
+            .with_returns(ref_kind == RefKind::Image && r.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case("returns")));
         if ref_kind == RefKind::Video {
             prompt_ref = prompt_ref.with_use_audio(r.use_audio);
         } else if ref_kind == RefKind::Audio

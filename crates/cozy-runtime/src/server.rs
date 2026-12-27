@@ -9281,14 +9281,16 @@ fn write_plugin_spool_outputs(
             let mut doc = document.clone();
             let mut outputs = Vec::with_capacity(images.len());
             for (idx, (name, image)) in images.iter().enumerate() {
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"));
-                }
+                // `image`, or `frames[2]` in a list.
+                let place = format!("/{}", name.replace('[', "/").replace(']', ""));
+                let named = !name.is_empty() && place[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/');
+                let place = doc.pointer_mut(&place).filter(|_| named)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"))?;
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
                 let media_type = image.artifact.format.media_type();
                 let size = image.bytes.len() as u64;
                 let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &image.bytes)?;
-                doc[name.as_str()] = json!({
+                *place = json!({
                     "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
                     "width": image.artifact.width, "height": image.artifact.height,
                     "digest": format!("sha256:{}", hex_digest(&image.bytes)), "length": size,

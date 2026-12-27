@@ -956,6 +956,8 @@ pub(crate) mod tests {
                 gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 queue: Some(vec![]),
+                files_memory_bytes: Some(1 << 30),
+                swap: Some(v1::Swap::Off),
                 ..Default::default()
             }
         }

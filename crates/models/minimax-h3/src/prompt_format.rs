@@ -21,6 +21,15 @@ pub const I2VA_ALIGNMENT_INSTRUCTION: &str = crate::assets::I2VA_ALIGNMENT_INSTR
 
 pub const KEEP_LOOK_RETENTION: &str = "fully_preserved - keep the look shown in the reference.";
 
+/// What a picture of who comes back gives the take, and what's kept of it: upstream's own way to take the looks from a picture and what they do
+/// from elsewhere ("whose appearance comes from <Picture 1> and whose walking motion comes from <Video 1>", ref guide). Shown as any other
+/// reference, they come back in the pose of the picture, and with a cut.
+const RETURNS_SOMEBODY: (&str, &str) = (
+    "the person whose appearance comes from {slot} and whose pose and actions come from [Shot 1]",
+    "fully_preserved - the person's identity, face, hair and clothing are retained, with the pose and actions newly set by [Shot 1].",
+);
+const RETURNS_PLACE: (&str, &str) = ("the place in {slot}", "fully_preserved - the place's walls, furniture and larger things are retained.");
+
 const REF2VA_SECTIONS: [&str; 6] = [
     "subject_definitions",
     "summary",
@@ -121,6 +130,9 @@ pub struct PromptReference {
     pub source_index: Option<usize>,
     #[serde(default)]
     pub voice_owner: Option<String>,
+    /// A picture out of the take that's going on: whom it shows comes back into it. It gives their looks and nothing of what they do.
+    #[serde(default)]
+    pub returns: bool,
 }
 
 impl PromptReference {
@@ -133,6 +145,7 @@ impl PromptReference {
             has_voice: false,
             source_index: None,
             voice_owner: None,
+            returns: false,
         }
     }
 
@@ -141,6 +154,7 @@ impl PromptReference {
     pub fn with_voice(mut self, has_voice: bool) -> Self { self.has_voice = has_voice; self }
     pub fn with_source_index(mut self, index: usize) -> Self { self.source_index = Some(index); self }
     pub fn with_voice_owner(mut self, owner: impl Into<String>) -> Self { self.voice_owner = Some(owner.into()); self }
+    pub fn with_returns(mut self, returns: bool) -> Self { self.returns = returns; self }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,7 +586,8 @@ pub fn segment_call(
 
     let (mut definitions, mut retention, mut tasks) = (Vec::new(), Vec::new(), BTreeSet::new());
     if editing { tasks.insert("video editing"); }
-    if options.continues { tasks.insert("video continuation"); }
+    // With a picture of who comes back it's told that it makes them, not that it goes on from them.
+    if options.continues && !used.iter().any(|r| r.returns) { tasks.insert("video continuation"); }
     if options.keyframes { tasks.insert("keyframe completion"); }
     if used.iter().any(|r| !matches!(r.kind, K::Audio | K::AnchorVideo)) {
         tasks.insert("reference generation");
@@ -597,6 +612,17 @@ pub fn segment_call(
             definitions.push(format!("{} is the synchronized audio track of {slot}.", slot_of(&r.name, "audio")));
         }
         if own.contains(&(r.name.clone(), r.kind.slot_kind())) {
+            continue;
+        }
+        if r.returns {
+            let place = r.kind == K::Background;
+            let (looks, keeps) = if place { RETURNS_PLACE } else { RETURNS_SOMEBODY };
+            let described = r.description.trim().trim_end_matches('.');
+            let colon = if described.is_empty() { "" } else { ": " };
+            definitions.push(format!("<{}> is {}{colon}{described}.", r.name, looks.replace("{slot}", &slot)));
+            if !retained.contains(&(r.name.clone(), "picture")) {
+                retention.push(format!("<{}> (appears in [Shot 1]): {keeps}", r.name));
+            }
             continue;
         }
         let mut def = if let Some(ref owner) = r.voice_owner {
@@ -662,8 +688,14 @@ pub fn segment_call(
         }
     }
 
+    let back: Vec<String> = used.iter().filter(|r| r.returns && r.kind != K::Background).map(|r| format!("<{}>", r.name)).collect();
+    let goes_on = match back.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!(" The take goes on, and {one} comes back into the picture."),
+        Some((last, others)) => format!(" The take goes on, and {} and {last} come back into the picture.", others.join(", ")),
+    };
     // `overall_soundscape: N/A` asks for silence (base guide §4.6), so it is never added.
-    let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]") };
+    let summary_add = if summary.is_some() { String::new() } else { format!("[{tag}]{goes_on}") };
     let (defs, rets) = (definitions.join("\n"), retention.join("\n"));
     let prompt = fill_sections(
         &work,
@@ -700,6 +732,7 @@ impl RefIndex {
                     has_voice: false,
                     source_index: r.source_index,
                     voice_owner: Some(r.name.clone()),
+                    returns: false,
                 });
             }
         }

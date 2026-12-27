@@ -378,8 +378,8 @@ struct Asked {
 }
 
 impl Asked {
-    /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(mut self) -> Result<Value, Error> {
+    /// Awaits its run's end; an error if it failed.
+    async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
@@ -420,14 +420,14 @@ impl Asked {
                 said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
             ));
         }
-        Ok(self.run.result.unwrap_or(Value::Null))
+        Ok(self.run)
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
     async fn complete(self) -> Result<ChatCompletion, Error> {
-        let result = self.result_value().await?;
-        let raw_text = extract_qwen_result_text(Some(&result)).unwrap_or_default();
-        let finish_reason = extract_qwen_finish_reason(Some(&result));
+        let result = self.ended().await?.result;
+        let raw_text = extract_qwen_result_text(result.as_ref()).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(result.as_ref());
         Ok(ChatCompletion {
             raw_text,
             finish_reason,
@@ -709,6 +709,16 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
+    Ok(run_call(api, place, target, input).await?.result.unwrap_or(Value::Null))
+}
+
+/// `run_json_call`, answered by its run, which has files too.
+pub(crate) async fn run_call(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+) -> Result<Run, Error> {
     let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
@@ -736,7 +746,7 @@ pub(crate) async fn run_json_call(
             turn,
         )
         .await?;
-        asked.result_value().await
+        asked.ended().await
     }
     .await;
     // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.

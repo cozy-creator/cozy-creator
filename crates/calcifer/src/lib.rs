@@ -3042,10 +3042,73 @@ impl Calcifer {
         Ok(changed)
     }
 
+    /// What `work` comes to, while `run` stays queued. None: it doesn't.
+    async fn while_queued<T>(&self, run: &RunRow, wake: &Notify, work: impl Future<Output = T>) -> store::Result<Option<T>> {
+        let mut work = std::pin::pin!(work);
+        loop {
+            tokio::select! {
+                came = &mut work => return Ok(Some(came)),
+                () = wake.notified() => {
+                    let now = self.with_run_store(run.id.as_str(), |store| store.run(run.id.as_str()))?;
+                    if now.is_none_or(|now| now.state != State::Queued) { return Ok(None) }
+                }
+            }
+        }
+    }
+
+    /// Asks `target` on `machine`, where the next go of `run` goes, what that go needs. None: `run` is to be looked at again; an error says
+    /// why there's no answer.
+    async fn asked_first(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify, target: &str, input: serde_json::Map<String, serde_json::Value>) -> store::Result<Option<Result<::api::calcifer::Run, String>>> {
+        let Some(api) = self.api() else {
+            wake.notified().await;
+            return Ok(None);
+        };
+        let place = crate::enhance::Place {
+            project: Some(run.owner.clone()).filter(|owner| !owner.is_empty()),
+            on: vec![On::Machine(machine.to_owned())],
+            placed: !run.pinned,
+            hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+            priority: run.spec.priority.max(v1::Priority::Normal),
+            ..Default::default()
+        };
+        let Some(answered) = self.while_queued(run, wake, vlm::run_call(&api, place, target, input)).await? else { return Ok(None) };
+        let error = match answered {
+            Ok(ended) => return Ok(Some(Ok(ended))),
+            Err(error) => error,
+        };
+        // Only Calcifer's stop.
+        if *api.stop_signal().borrow() {
+            wake.notified().await;
+            return Ok(None);
+        }
+        if let Some(why) = api.machines.gone(machine) {
+            self.requeue(&run.id, &why, true);
+            return Ok(None);
+        }
+        Ok(Some(Err(error.into_message())))
+    }
+
+    /// The file of `run`'s output `name`, item `index`, if it's here and is `digest`.
+    fn output_file(&self, run: &RunId, name: &str, index: u32, digest: &str) -> store::Result<Option<PathBuf>> {
+        let landed = self.with_run_store(run.as_str(), |store| store.output(run.as_str(), name, index))?;
+        let path = landed.filter(|item| item.digest == digest && item.exported_rev == Some(item.rev)).and_then(|item| item.path);
+        Ok(path.and_then(|path| project::vault::resolve_path(&path).ok()).filter(|path| path.is_file()))
+    }
+
+    /// Waits until all that `run` made is here, or doesn't come.
+    async fn all_here(&self, run: &RunId) {
+        loop {
+            let mut tail = self.subscribe();
+            let owed = self.with_run_store(run.as_str(), |store| store.outputs_to_export(run.as_str()));
+            if owed.is_ok_and(|owed| owed.is_empty()) { return }
+            Self::moved(&mut tail, run).await;
+        }
+    }
+
     /// Writes the next go of `run`, one of several (`runs::Prompt::goes`), for `machine`, where it goes: it goes on from the film so far.
     /// False: there's nothing to be written.
     async fn write_go(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
-        use ::api::calcifer::goes::{Divided, LATENTS, Left};
+        use ::api::calcifer::goes::{Divided, DIVIDER, FINDER, FOUND, LATENTS, Left, Still};
         let id = &run.id;
         let mut prompt = self.prompt(run)?;
         let Some(goes) = prompt.goes.as_deref_mut().filter(|goes| goes.waits(run.attempt)) else { return Ok(false) };
@@ -3054,10 +3117,7 @@ impl Calcifer {
         let (mut given, mut latents) = (vec![], false);
         if let Some(made) = goes.made.last().cloned() {
             let mut here = |name: &str, index: u32, left: &Left| -> store::Result<bool> {
-                let landed = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), name, index))?;
-                let path = landed.filter(|item| item.digest == left.digest && item.exported_rev == Some(item.rev)).and_then(|item| item.path);
-                let path = path.and_then(|path| project::vault::resolve_path(&path).ok()).filter(|path| path.is_file());
-                Ok(match (path, left.digest.parse()) {
+                Ok(match (self.output_file(id, name, index, &left.digest)?, left.digest.parse()) {
                     (Some(path), Ok(digest)) => {
                         given.push(StagedInput { path, digest, length: left.length });
                         true
@@ -3083,31 +3143,10 @@ impl Calcifer {
             }
         }
         if goes.divide {
-            let Some(api) = self.api() else {
-                wake.notified().await;
-                return Ok(true);
-            };
             self.waiting(id, format!("waiting for its description to be divided into {} segments", goes.count()));
-            let place = crate::enhance::Place {
-                project: Some(run.owner.clone()).filter(|owner| !owner.is_empty()),
-                on: vec![On::Machine(machine.to_owned())],
-                placed: !run.pinned,
-                hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
-                priority: run.spec.priority.max(v1::Priority::Normal),
-                ..Default::default()
-            };
-            let mut dividing = Box::pin(vlm::run_json_call(&api, place, ::api::calcifer::goes::DIVIDER, goes.asks()));
-            let answered = loop {
-                tokio::select! {
-                    answered = &mut dividing => break answered,
-                    () = wake.notified() => {
-                        let now = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
-                        if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
-                    }
-                }
-            };
+            let Some(answered) = Box::pin(self.asked_first(run, machine, wake, DIVIDER, goes.asks())).await? else { return Ok(true) };
             let undivided = match answered {
-                Ok(answer) => match serde_json::from_value::<Divided>(answer) {
+                Ok(answer) => match serde_json::from_value::<Divided>(answer.result.unwrap_or_default()) {
                     Ok(divided) => {
                         for message in divided.warnings.clone() {
                             let said = ::api::calcifer::Warning { code: "shot_words".into(), message };
@@ -3118,18 +3157,7 @@ impl Calcifer {
                     }
                     Err(e) => Some(format!("its answer can't be read: {e}")),
                 },
-                // Only Calcifer's stop.
-                Err(_) if *api.stop_signal().borrow() => {
-                    wake.notified().await;
-                    return Ok(true);
-                }
-                Err(e) => match api.machines.gone(machine) {
-                    Some(why) => {
-                        self.requeue(id, &why, true);
-                        return Ok(true);
-                    }
-                    None => Some(e.into_message()),
-                },
+                Err(why) => Some(why),
             };
             // Undivided, everything it describes would happen again in each segment.
             if let Some(why) = undivided {
@@ -3140,15 +3168,45 @@ impl Calcifer {
                 return Ok(true);
             }
         }
+        // Whoever comes back into the picture in it is shown to its model, out of the film so far.
+        let file = |still: &Still| self.output_file(&still.run, FOUND, still.index, &still.file.digest);
+        for still in goes.stills() {
+            if file(&still)?.is_none() { goes.look_again(); }
+        }
+        if let Some(asks) = goes.looks_for() {
+            self.waiting(id, format!("looking for {} in the film so far, for {}", goes.looked_for(), goes.said()));
+            let Some(answered) = Box::pin(self.asked_first(run, machine, wake, FINDER, asks)).await? else { return Ok(true) };
+            let mut stills = vec![];
+            if let Ok(finder) = &answered {
+                if self.while_queued(run, wake, self.all_here(&finder.id)).await?.is_none() { return Ok(true) }
+                for (whom, still) in Still::of(finder) {
+                    if file(&still)?.is_some() { stills.push((whom, still)); }
+                }
+            }
+            goes.found(stills);
+            let missing = goes.looked_for();
+            if !missing.is_empty() {
+                let why = answered.err().map(|why| format!(" ({})", why.trim_end_matches('.'))).unwrap_or_default();
+                let message = format!("No picture of {missing} was found in the film so far{why}: in {}, they may look different.", goes.said());
+                let events = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &::api::calcifer::Warning { code: "shot_still".into(), message }))?;
+                self.publish(id, events);
+            }
+        }
+        for still in goes.stills() {
+            if let (Some(path), Ok(digest)) = (file(&still)?, still.file.digest.parse()) {
+                given.push(StagedInput { path, digest, length: still.file.length });
+            }
+        }
         let attempt = run.attempt + u32::from(goes.made.last().is_some_and(|made| made.attempt == run.attempt));
         goes.ready = attempt;
         let (payload, files, _) = goes.go(latents);
         let said = goes.said();
         prompt.asked.typed = crate::enhance::typed_words(goes.asked(), &payload);
-        // What its machine alone holds of its request, it holds for every go; what an earlier go went on from, this one doesn't read.
+        // What its machine alone holds of its request, it holds for every go; what an earlier go went on from and was shown, this one doesn't read.
         let here = |digest: &Digest| run.inputs.iter().any(|(had, _)| had == digest);
         let held: Vec<Digest> = goes.files().iter().filter_map(|file| file.digest.parse().ok()).filter(|digest| !here(digest)).collect();
-        let carried = |had: &str| run.spec.inputs.iter().any(|input| input.digest == had && goes.carries(&input.field)) && !files.iter().any(|file| file.digest == had);
+        let reads = |files: &[v1::InputFile], had: &str| files.iter().any(|file| file.digest == had);
+        let carried = |had: &str| reads(&run.spec.inputs, had) && !reads(goes.files(), had) && !reads(&files, had);
         let stale: Vec<(Digest, u64)> = run.inputs.iter().filter(|(had, _)| carried(&had.to_string())).copied().collect();
         let mut spec = run.spec.clone();
         (spec.payload, spec.inputs) = (Some(runs::bind::json_object(&payload)), files);
