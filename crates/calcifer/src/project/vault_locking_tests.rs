@@ -563,6 +563,24 @@ async fn a_lock_waits_for_no_machine() {
     }
 }
 
+/// A render that was just being sent as its project locks says that the lock ended it, as those in line do, and its box hasn't failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_being_sent_as_its_project_locks_says_so() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "sending", "one");
+    clocks_off(&vault.root);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    mark_closing(&mut entered(&held(&vault.root).unwrap()));
+    let mut first = None;
+    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
+    assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
+    assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
+}
+
 /// Who tells of a change may have to wait for the project's session, which a lock has. What the lock tells of itself with is free meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telling_of_a_change_holds_nothing_a_lock_needs() {

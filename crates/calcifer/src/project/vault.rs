@@ -4231,7 +4231,7 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
     let all = [super::format::ALL.to_owned()];
-    let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
+    let why = if locks { super::BY_LOCK } else { "the project was moved to the trash" };
     for project in open() {
         let cancelled = super::cancelled(api, &project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);

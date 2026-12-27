@@ -763,6 +763,8 @@ impl Projects {
 
 /// A run that a person canceled: no version, and no failure of its asset.
 const CANCELED: &str = "version_canceled";
+/// Why a render made nothing that a lock ended.
+const BY_LOCK: &str = "the project was locked";
 /// A box was renamed as something landed in it (`Walk::gone_since`).
 const RENAMED: &str = "asset_renamed";
 /// How long what was heard of a package stands before a read asks again, in the background.
@@ -7394,16 +7396,19 @@ impl Walk {
     }
 
     /// What failed of `name`, by `run` if it is of one: said now, kept for whoever reads it later, never sent again this walk; what does not read
-    /// it goes on. Canceling is said, and isn't a failure of the asset, nor is that its project locks. Its take is gone with it: nothing of a
-    /// failed take is kept (cl-1070).
+    /// it goes on. Canceling is said, and isn't a failure of the asset. Its take is gone with it: nothing of a failed take is kept (cl-1070).
+    /// One that was just being sent as its project locks ends as the others do that the lock ends (`cancelled`).
     fn failed_of(&self, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: Error, first: &mut Option<Error>) {
+        if error.code == "project_locked" && vault::hidden(&self.project.root) {
+            let why = Some(format!("{name}: {BY_LOCK}"));
+            return keep_job(self.folder(), self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::Canceled, why, ..Job::default() }));
+        }
         {
             let mut missed = self.missed.lock().expect("missed lock");
             missed.failed += 1;
             missed.names.insert(name.to_owned());
         }
-        let locks = error.code == "project_locked" && vault::hidden(&self.project.root);
-        if error.code != CANCELED && !locks {
+        if error.code != CANCELED {
             let failed = Failed { inputs, error: error.clone(), run };
             // A box deleted meanwhile gets no new row, which would stand in the way of its undo.
             let kept = self.folder().act(|| match self.gone(name) {
