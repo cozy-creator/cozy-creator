@@ -892,12 +892,12 @@ impl Document {
         Ok(purged)
     }
 
-    /// The name and the fields of box `id`, also of one that is deleted.
     #[cfg(test)]
     pub(super) fn record_in(&self, namespace: &str, id: &str) -> Option<Value> {
         root_records(&self.projection, namespace)?.get(id).map(|record| (**record).clone())
     }
 
+    /// The name and the fields of box `id`, also of one that is deleted.
     pub(super) fn record_of(&self, id: &str) -> Option<(String, Map<String, Value>)> {
         let held = root_records(&self.projection, "boxes")?.get(id)?;
         Some((text(held, "name"), object(held, "fields")?.iter().map(|(key, value)| (key.clone(), read_field(key, value.clone()))).collect()))
@@ -1469,7 +1469,8 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
     normalize_orders(&mut next, "boxes", after.written.boxes.iter().map(|held| &held.id));
     let (id, name) = identity.unwrap_or_else(|| (super::new_key(), String::new()));
     set_value(&mut next, "schema", FORMAT.into());
-    set_value(&mut next, "identity", json!({"id":id,"name":name}));
+    let named = over(root_value(&next, "identity"), |was| Some(json!({"id":was["id"],"name":was["name"]})), json!({"id":id,"name":name}));
+    set_value(&mut next, "identity", named);
     next
 }
 

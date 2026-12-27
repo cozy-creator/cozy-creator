@@ -25,6 +25,11 @@ use crate::{compaction, rentals::RenderOrder};
 
 const NEW: &str = "from_a_newer_cozy";
 const BOX: &str = "lantern";
+/// Words that a save takes from somewhere else, or that this test's writes: what stood there goes, known or not.
+const WRITTEN_ANEW: [&str; 9] = [
+    "document.assets.*.held_media[]", "document.assets.*.name", "document.assets.*.versions.*.file_exts.*", "document.boxes.*.fields.prompt", "document.head_order[]",
+    "document.history.*.record.uid", "document.identity.name", "lock_files.record.ext", "walk.record.walk.messages[].text",
+];
 /// Rows made of the document's, which each commit writes with it.
 const OF_THE_DOCUMENT: [&str; 7] = ["head", "boxes", "fields", "canvas", "ops", "crdt_document", "crdt_changes"];
 
@@ -195,9 +200,18 @@ struct Visit {
     found: BTreeMap<String, usize>,
 }
 
+/// A word a field can be called. What somebody named has another sign in it in `full`.
+fn plain(key: &str) -> bool {
+    key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
 /// An object whose keys are names somebody gave, not fields.
 fn names(map: &Map<String, Value>) -> bool {
-    map.keys().any(|key| key != NEW && !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    map.keys().any(|key| !plain(key))
+}
+
+fn step(key: &str) -> &str {
+    if plain(key) { key } else { "*" }
 }
 
 fn inner(text: &str) -> Option<Value> {
@@ -221,7 +235,7 @@ impl Visit {
             return;
         }
         for (key, value) in map.iter_mut().filter(|(key, _)| *key != NEW) {
-            self.value(value, &format!("{place}.{}", if named { "*" } else { key }));
+            self.value(value, &format!("{place}.{}", step(key)));
         }
     }
 
@@ -262,7 +276,7 @@ impl Visit {
             return;
         }
         for key in keys {
-            let at = match &key { automerge::Prop::Seq(_) => format!("{place}[]"), automerge::Prop::Map(key) if key == NEW => continue, automerge::Prop::Map(_) if named => format!("{place}.*"), automerge::Prop::Map(key) => format!("{place}.{key}") };
+            let at = match &key { automerge::Prop::Seq(_) => format!("{place}[]"), automerge::Prop::Map(key) if key == NEW => continue, automerge::Prop::Map(key) => format!("{place}.{}", step(key)) };
             let Some((value, id)) = doc.get(object, key.clone()).unwrap() else { continue };
             let was = match value {
                 AmValue::Object(ObjType::Text) => doc.text(&id).unwrap(),
@@ -376,8 +390,14 @@ async fn at_each_place(way: Way) -> (usize, Vec<String>) {
         assert_eq!(was.keys().collect::<Vec<_>>(), [place], "it's put in at one place");
         match opened_and_saved(way, temp.path(), &dir).await {
             Err(why) => wrong.push(format!("{place} | {why}")),
-            Ok(()) if !visit(way, None, &dir).found.contains_key(place) => wrong.push(format!("{place} | lost as it's saved")),
-            Ok(()) => {}
+            Ok(()) => {
+                let found = visit(way, None, &dir).found;
+                // A part of the walk that can't be read is kept whole beside it.
+                let aside = place.starts_with("walk.") && found.keys().any(|at| at.starts_with("meta."));
+                if !found.contains_key(place) && !aside && !(way == Way::Word && WRITTEN_ANEW.contains(&place.as_str())) {
+                    wrong.push(format!("{place} | lost as it's saved"));
+                }
+            }
         }
     }
     (places.len(), wrong)

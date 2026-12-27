@@ -1118,8 +1118,9 @@ pub(crate) fn commit(conn: &mut Connection, at: &Path, before: &Stored, after: &
     // Rows that weren't what `before` holds (its read decoded the document) are written whole with it, not by what changed.
     let kept = rows_kept(&tx, at)?.filter(|_| before.rows_held);
     let mut ops = doc.ops()?;
-    ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !extra.ops.iter().any(|next| next.uid == row.uid));
-    ops.extend(extra.ops.iter().cloned());
+    let written: Vec<OpRow> = extra.ops.iter().map(|next| ops.iter().find(|was| was.uid == next.uid).map_or_else(|| next.clone(), |was| super::history::over(was, next))).collect();
+    ops.retain(|row| !extra.ops_gone.iter().any(|(uid, _)| uid == &row.uid) && !written.iter().any(|next| next.uid == row.uid));
+    ops.extend(written);
     doc.packages = extra.packages.clone();
     doc.update_stored(before, after, &ops)?;
     if !extra.beside.is_empty() {
