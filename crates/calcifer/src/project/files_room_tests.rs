@@ -20,15 +20,15 @@ pub(super) fn stage(root: &std::path::Path, room: u64) -> (Arc<Api>, Arc<Project
     let api = build_test_api(root);
     let vault = open_test_vault(&api, root, "room", "a passphrase");
     let project = api.projects.open(&api, &vault.root).unwrap();
-    let key = api.machines.hubs.home().owner_key();
-    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
-    std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
     rental(&api, "rental", 1, Some(room));
     (api, project, vault)
 }
 
 /// A ready rental called `name`, the `n`th, with `room` for a run's files. None: it's still starting, and says nothing of what it can take.
-fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
+pub(super) fn rental(api: &Api, name: &str, n: u8, room: Option<u64>) {
+    let key = api.machines.hubs.home().owner_key();
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, v1::capability::MlDsa65Keypair::from_seed(&[77; 32]).unwrap().to_pkcs8_pem().unwrap().as_bytes()).unwrap();
     let endpoint = Endpoint { worker_id: api::ids::Digest::from_bytes([n; 32]).to_string(), address: "127.0.0.1:9".into(), addresses: vec![], pin: [n; 32] };
     api.calcifer.maintenance_store().put_machine(&MachineRow {
         name: name.into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(), rental_id: None, endpoint: Some(endpoint),

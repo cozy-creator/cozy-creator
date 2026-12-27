@@ -44,12 +44,13 @@ pub struct CropInput {
     pub height: u32,
 }
 
+/// Each is made for every request.
 const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallSpec {
     CallSpec {
         package,
         function,
         accelerator: Some(gpu),
-        needs: None,
+        needs: Some("true"),
         gpus: &[],
         models: &[],
     }

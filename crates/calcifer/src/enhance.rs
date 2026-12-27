@@ -531,22 +531,24 @@ impl PromptFor<'_> {
             .media
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
-        let (checkpoint_override, loras_override, official_label) =
+        // The official one's checkpoint is sent by its name, and by the part of it that's read, chosen or not: its machine would find
+        // the same, and a quote reads it here.
+        let (checkpoint_override, official_checkpoint, loras_override, official_label) =
             if mode == EnhancerMode::Official
                 && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(self.package, self.interface, self.entrypoint)
             {
-                let ckpt_ov = cfg
-                    .slots_for(has_images)
-                    .iter()
-                    .find_map(|leaf| slot_override_ref(self.made, leaf));
+                let slots = || cfg.slots_for(has_images).iter().filter_map(|leaf| self.callable.models.iter().find(|slot| slot.param.eq_ignore_ascii_case(leaf)));
+                let of = |checkpoint: &str, slot: &::api::interface::Slot| ::api::model_ref::with_components(checkpoint, &slot.components);
+                let ckpt_ov = slots().find_map(|slot| Some(of(&slot_override_ref(self.made, &slot.param)?, slot)));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
                     cfg.label.clone()
                 };
-                (ckpt_ov, Vec::new(), Some(label))
+                let own = slots().find_map(|slot| Some(of(slot.default.as_deref().map(str::trim).filter(|model| !model.is_empty())?, slot)));
+                (ckpt_ov, own, Vec::new(), Some(label))
             } else {
-                (None, Vec::new(), None)
+                (None, None, Vec::new(), None)
             };
 
         let explicit_owned;
@@ -581,7 +583,7 @@ impl PromptFor<'_> {
             pkg_mode,
             &target_model,
             guide_override,
-            checkpoint_override,
+            checkpoint_override.or(official_checkpoint),
             loras_override,
             &inferable_params,
         );
