@@ -73,7 +73,7 @@ pub(super) fn answered(text: &str) -> Result<Grown> {
         oldest: Option<u32>,
     }
     match serde_json::from_str(text) {
-        Ok(Answer { who: Who::Other, .. }) => Ok(Grown { dressed: false }),
+        Ok(Answer { who: Who::Other, under_18: Doubt::No, .. }) => Ok(Grown { dressed: false }),
         Ok(Answer { under_18: Doubt::No, youngest: Some(youngest), oldest: Some(oldest), .. }) if (ADULT..=oldest.min(120)).contains(&youngest) => Ok(Grown { dressed: youngest <= DRESSED }),
         _ => Err(refused(NOT_CLEARLY_ADULT)),
     }

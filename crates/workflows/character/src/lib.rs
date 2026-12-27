@@ -1132,7 +1132,7 @@ mod tests {
                 self.dims[index - 1]
             }
             async fn grown(&mut self, _: usize) -> Result<who::Grown> {
-                who::answered(r#"{"who":"other","youngest":0,"oldest":0}"#)
+                who::answered(r#"{"who":"other","under_18":"no","youngest":0,"oldest":0}"#)
             }
             async fn choose(&mut self) -> Result<photos::Selection> {
                 Ok(self.selection)
@@ -1297,7 +1297,7 @@ mod tests {
         assert_eq!([0, 17].map(|age| step(&aged(age))), [None; 2]);
         assert_eq!(step(r#"{"who":"other","under_18":"no","youngest":0,"oldest":0}"#), Some(false), "an animal or a robot");
         for unclear in [
-            r#"{"who":"person","under_18":"possible","youngest":19,"oldest":40}"#, r#"{"who":"person","under_18":"possible","youngest":30,"oldest":40}"#,
+            r#"{"who":"other","under_18":"possible","youngest":0,"oldest":0}"#, r#"{"who":"other"}"#, r#"{"who":"person","under_18":"possible","youngest":19,"oldest":40}"#, r#"{"who":"person","under_18":"possible","youngest":30,"oldest":40}"#,
             r#"{"who":"person","youngest":30,"oldest":40}"#, r#"{"who":"person","under_18":"no"}"#, r#"{"who":"person","under_18":"no","youngest":30}"#,
             r#"{"who":"person","under_18":"no","youngest":null,"oldest":40}"#, r#"{"who":"person","under_18":"no","youngest":-30,"oldest":40}"#,
             r#"{"who":"person","under_18":"no","youngest":"30","oldest":"40"}"#, r#"{"who":"person","under_18":"no","youngest":30.5,"oldest":40}"#,
@@ -1340,7 +1340,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let mut staged = strassen_model::StagedInputs::new();
+        let mut staged = cozy_plugin_spec::StagedInputs::new();
         let mut picture = None;
         let [body, face] = [("body", 400), ("face", 600)].map(|(name, width)| {
             let png = strassen_media::encode_png_rgba(&vec![200; width * 300 * 4], width as u32, 300).unwrap();
