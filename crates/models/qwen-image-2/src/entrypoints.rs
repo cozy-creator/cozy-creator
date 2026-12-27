@@ -1663,13 +1663,14 @@ fn build_qwen2_layout(
     is_staged: bool,
 ) -> strassen_model::Result<(Qwen2ResolvedLayout, ImageDitPrepareSummary)> {
     validate_megapixels(f.megapixels)?;
-    // It draws a person once for each picture of them, unless the prompt gives each person a place (cm-016).
-    f.body_sheets = join_character_sheets(&mut f.prompt);
+    // In a picture made new it draws a person once for each picture of them, unless the prompt gives each person a place (cm-016).
+    // An edit gets a Character's two sheets as they are: from joined ones it mixes two Characters up with Turbo.
+    let edited = |r: &PromptReference| r.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case("edit"));
+    if !f.upscale && f.edit_frame.is_none() && !f.prompt.references.iter().any(edited) {
+        f.body_sheets = join_character_sheets(&mut f.prompt);
+    }
     let (prompt_text, mut references, edit) =
         take_edit_references(std::mem::take(&mut f.prompt), "Qwen-Image 2.1", QWEN2_MAX_REFERENCES)?;
-    if let Some(edit) = edit {
-        f.body_sheets[..=edit].rotate_right(1);
-    }
     let mut upscale_source_prepended = false;
     if f.upscale && let Some(img) = f.init_image.take() {
         if references.len() > QWEN2_UPSCALE_MAX_EXTRA_REFERENCES {
@@ -1678,7 +1679,6 @@ fn build_qwen2_layout(
             )));
         }
         references.insert(0, img);
-        f.body_sheets.insert(0, None);
         upscale_source_prepended = true;
     }
 
@@ -3213,68 +3213,78 @@ mod tests {
         assert_eq!(req.expected_hidden_dim, Some(3584));
     }
 
-    /// A Character's two sheets go in as one picture, and the prompt's tags follow (cm-016), as Calcifer's binder sends them.
-    #[test]
-    fn a_character_is_one_picture_and_the_prompt_counts_it_once() {
-        use cozy_plugin_spec::ResolvedStagedMedia;
+    fn sheet(who: &str, which: &str, file: &str) -> serde_json::Value {
+        json!({
+            "key": format!("{who} {which}"), "type": "image", "file": file, "asset_type": "character",
+            "role": "reference", "description": "", "metadata": {"character_id": who, "look_id": "default", "take_id": "t", "sheet": which}
+        })
+    }
 
+    fn plain(id: &str, role: &str) -> serde_json::Value {
+        json!({"key": id, "type": "image", "file": id, "role": role})
+    }
+
+    /// What the model gets of a request as Calcifer's binder sends it: the layout, each reference's file with its body sheet's, and how many the run's record names.
+    fn asked(entrypoint: &str, mut ask: serde_json::Value, text: &str, references: Vec<serde_json::Value>) -> (Qwen2ResolvedLayout, Vec<(&'static str, Option<&'static str>)>, usize) {
+        const FILES: [(&str, u32, u32); 6] =
+            [("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368), ("eve-coat", 3520, 2368), ("jay-face", 2048, 1024), ("bag", 800, 800)];
         let mut staged = StagedInputs::default();
-        for (n, (id, w, h)) in [
-            ("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368), ("eve-coat", 3520, 2368), ("jay-face", 2048, 1024), ("bag", 800, 800),
-        ].into_iter().enumerate() {
-            let mut item = ResolvedStagedMedia::from_path(id, MediaKind::Image, format!("/virtual/{id}.png").into());
+        for (n, (id, w, h)) in FILES.into_iter().enumerate() {
+            let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(id, MediaKind::Image, format!("/virtual/{id}.png").into());
             (item.width, item.height, item.sha256) = (Some(w), Some(h), Some(format!("{:064x}", n + 1)));
             staged.insert(item);
         }
-        let sheet = |who: &str, which: &str, file: &str| {
-            json!({
-                "key": format!("{who} {which}"), "type": "image", "file": file, "asset_type": "character",
-                "role": "reference", "description": "", "metadata": {"character_id": who, "look_id": "default", "take_id": "t", "sheet": which}
-            })
-        };
-        let plain = |id: &str, role: &str| json!({"key": id, "type": "image", "file": id, "role": role});
-        let layout = |entrypoint: &str, mut ask: serde_json::Value, text: &str, references: Vec<serde_json::Value>| {
-            ask["prompt"] = json!({"text": text, "references": references});
-            let hints = package().prepare_invocation(entrypoint, ask, &PrepareMeta::default(), Some(&staged)).unwrap();
-            let layout = hints.prepared_state::<Qwen2ResolvedLayout>().unwrap().clone();
-            let sheets: Vec<_> = layout.references.iter().map(|r| {
-                let file = |digest: &str| ["scene", "eve-face", "eve-body", "eve-coat", "jay-face", "bag"][usize::from_str_radix(&digest[digest.len() - 2..], 16).unwrap() - 1];
-                (file(&r.digest), r.body_sheet.as_ref().map(|body| file(&body.digest)))
-            }).collect();
-            (layout, sheets, hints.output_meta.references.len())
-        };
-        let image = json!({"aspect_ratio": "16:9", "megapixels": 2.0});
+        ask["prompt"] = json!({"text": text, "references": references});
+        let hints = package().prepare_invocation(entrypoint, ask, &PrepareMeta::default(), Some(&staged)).unwrap();
+        let layout = Qwen2ResolvedLayout::clone(&hints.prepared_state::<Qwen2ResolvedLayout>().unwrap());
+        let file = |digest: &str| FILES[usize::from_str_radix(&digest[digest.len() - 2..], 16).unwrap() - 1].0;
+        let files = layout.references.iter().map(|r| (file(&r.digest), r.body_sheet.as_ref().map(|body| file(&body.digest)))).collect();
+        (layout, files, hints.output_meta.references.len())
+    }
 
+    /// In a picture made new, a Character's two sheets go in as one picture, and the prompt's tags follow (cm-016).
+    #[test]
+    fn a_character_is_one_picture_and_the_prompt_counts_it_once() {
         // Eve 2 is a copy of Eve in another Look: they share the file of the face sheet, and the plain picture is that file too.
-        let (got, sheets, recorded) = layout(
-            "image", image.clone(),
-            "Picture 4 people in <image1>: Eve (<image2>, <image3>), Eve 2 (<image4>, <image5>), Jay (<image6>), <image7>, and <image8> in a picture 3 metres wide.",
+        let (got, files, recorded) = asked(
+            "image", json!({"aspect_ratio": "16:9", "megapixels": 2.0}),
+            "Picture 4 people: Eve (<image1>, <image2>), Eve 2 (<image3>, <image4>), Jay (<image5>), <image6>, and <image7> in a picture 3 metres wide.",
             vec![
-                plain("scene", "edit"), sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body"), sheet("eve2", "face", "eve-face"),
-                sheet("eve2", "body", "eve-coat"), sheet("jay", "face", "jay-face"), plain("eve-face", "reference"), plain("bag", "reference"),
+                sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body"), sheet("eve2", "face", "eve-face"), sheet("eve2", "body", "eve-coat"),
+                sheet("jay", "face", "jay-face"), plain("eve-face", "reference"), plain("bag", "reference"),
             ],
         );
         assert_eq!(
             got.effective_prompt,
-            "Picture 4 people in <image1>: Eve (<image2>, <image2>), Eve 2 (<image3>, <image3>), Jay (<image4>), <image5>, and <image6> in a picture 3 metres wide."
+            "Picture 4 people: Eve (<image1>, <image1>), Eve 2 (<image2>, <image2>), Jay (<image3>), <image4>, and <image5> in a picture 3 metres wide."
         );
-        assert_eq!(
-            sheets,
-            [("scene", None), ("eve-face", Some("eve-body")), ("eve-face", Some("eve-coat")), ("jay-face", None), ("eve-face", None), ("bag", None)]
-        );
-        assert_eq!(recorded, 8, "the run's record names every sheet");
-        let eve = &got.references[1];
+        assert_eq!(files, [("eve-face", Some("eve-body")), ("eve-face", Some("eve-coat")), ("jay-face", None), ("eve-face", None), ("bag", None)]);
+        assert_eq!(recorded, 7, "the run's record names every sheet");
+        let eve = &got.references[0];
         assert_eq!((eve.src_width, eve.src_height), (1024 + 381, 1024));
         assert!((900_000..1_200_000).contains(&(eve.prep_width * eve.prep_height)), "{eve:?}");
+    }
 
+    /// Where a picture is edited, extended or upscaled, the model gets the same as if nobody had said that two pictures are a Character's sheets.
+    #[test]
+    fn an_edit_gets_a_characters_two_sheets_as_they_are() {
         let eve = || vec![sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body")];
-        let (got, sheets, _) = layout("image", image, "Put <image1> (<image2>) into <image3>.", [eve(), vec![plain("scene", "edit")]].concat());
-        assert_eq!(got.effective_prompt, "Put <image2> (<image2>) into <image1>.");
-        assert_eq!(sheets, [("scene", None), ("eve-face", Some("eve-body"))]);
-
-        let (got, sheets, _) = layout("upscale", json!({"image": "scene", "megapixels": 4.0}), "It shows <image1> (<image2>).", eve());
-        assert!(got.effective_prompt.ends_with("It shows <image2> (<image2>)."), "{}", got.effective_prompt);
-        assert_eq!(sheets, [("scene", None), ("eve-face", Some("eve-body"))]);
+        let image = json!({"aspect_ratio": "16:9", "megapixels": 2.0});
+        let framed = json!({"aspect_ratio": "16:9", "megapixels": 2.0, "edit_frame": {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}});
+        for (entrypoint, ask, text, references) in [
+            ("image", image.clone(), "In <image1> is Eve (<image2>, <image3>).", [vec![plain("scene", "edit")], eve()].concat()),
+            ("image", image, "Put <image1> (<image2>) into <image3>.", [eve(), vec![plain("scene", "edit")]].concat()),
+            ("image", framed, "In <image1> is Eve (<image2>, <image3>).", [vec![plain("scene", "edit")], eve()].concat()),
+            ("upscale", json!({"image": "scene", "megapixels": 4.0}), "It shows <image1> (<image2>).", eve()),
+        ] {
+            let mut unsaid = references.clone();
+            for reference in &mut unsaid {
+                reference.as_object_mut().unwrap().remove("metadata");
+            }
+            let (got, files, recorded) = asked(entrypoint, ask.clone(), text, references);
+            assert_eq!(files, [("scene", None), ("eve-face", None), ("eve-body", None)], "{text}");
+            assert_eq!((got, files, recorded), asked(entrypoint, ask, text, unsaid), "{text}");
+        }
     }
 
     #[test]
