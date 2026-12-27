@@ -97,7 +97,9 @@ ModelTarget: TypeAlias = Literal[
     "qwen4/caption",
     "qwen4/quantize",
     "qwen4/write",
+    "relayvsr/quantize",
     "relayvsr/upscale",
+    "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
 ]
@@ -144,7 +146,9 @@ QWEN4_ASK: Final[Literal["qwen4/ask"]] = "qwen4/ask"
 QWEN4_CAPTION: Final[Literal["qwen4/caption"]] = "qwen4/caption"
 QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
+RELAYVSR_QUANTIZE: Final[Literal["relayvsr/quantize"]] = "relayvsr/quantize"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
+SEEDVR2_QUANTIZE: Final[Literal["seedvr2/quantize"]] = "seedvr2/quantize"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
 
@@ -191,7 +195,9 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN4_CAPTION,
     QWEN4_QUANTIZE,
     QWEN4_WRITE,
+    RELAYVSR_QUANTIZE,
     RELAYVSR_UPSCALE,
+    SEEDVR2_QUANTIZE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
 )
@@ -659,6 +665,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("qwen-4",),
     },
+    RELAYVSR_QUANTIZE: {
+        "target": RELAYVSR_QUANTIZE,
+        "package": "relayvsr",
+        "function": "quantize",
+        "title": "RelayVSR",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("relay-vsr",),
+    },
     RELAYVSR_UPSCALE: {
         "target": RELAYVSR_UPSCALE,
         "package": "relayvsr",
@@ -669,6 +686,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "video",
         "internal": False,
         "aliases": ("relay-vsr",),
+    },
+    SEEDVR2_QUANTIZE: {
+        "target": SEEDVR2_QUANTIZE,
+        "package": "seedvr2",
+        "function": "quantize",
+        "title": "SeedVR2 7B",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
     },
     SEEDVR2_UPSCALE: {
         "target": SEEDVR2_UPSCALE,
@@ -1538,6 +1566,15 @@ class Qwen4WriteRequest(TypedDict, total=False):
     draft_policy: str | None
 
 
+class RelayvsrQuantizeRequest(TypedDict, total=False):
+    """Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
+
+
 class RelayvsrUpscaleRequest(TypedDict, total=False):
     """Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`."""
 
@@ -1546,6 +1583,15 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     seed: int
     aspect_ratio: str | None
     window_size: int
+
+
+class Seedvr2QuantizeRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
 
 
 class Seedvr2UpscaleRequest(TypedDict, total=False):
@@ -3051,6 +3097,39 @@ class RelayvsrModels:
     def __init__(self, client: CozyClient) -> None:
         self._client = client
 
+    def quantize(
+        self,
+        request: RelayvsrQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `relayvsr/quantize`."""
+        return self._client.run(
+            RELAYVSR_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
     def upscale(
         self,
         request: RelayvsrUpscaleRequest,
@@ -3090,6 +3169,39 @@ class Seedvr2Models:
 
     def __init__(self, client: CozyClient) -> None:
         self._client = client
+
+    def quantize(
+        self,
+        request: Seedvr2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/quantize`."""
+        return self._client.run(
+            SEEDVR2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
 
     def upscale(
         self,
@@ -3329,12 +3441,16 @@ __all__: list[str] = [
     "QwenImage2Models",
     "QwenImage2QuantizeRequest",
     "QwenImage2UpscaleRequest",
+    "RELAYVSR_QUANTIZE",
     "RELAYVSR_UPSCALE",
     "RelayvsrModels",
+    "RelayvsrQuantizeRequest",
     "RelayvsrUpscaleRequest",
+    "SEEDVR2_QUANTIZE",
     "SEEDVR2_UPSCALE",
     "SEEDVR2_UPSCALE_IMAGE",
     "Seedvr2Models",
+    "Seedvr2QuantizeRequest",
     "Seedvr2UpscaleImageRequest",
     "Seedvr2UpscaleRequest",
     "create_models",

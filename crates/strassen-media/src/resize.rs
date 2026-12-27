@@ -444,6 +444,87 @@ pub fn resize_bilinear_rgb8(
     ))
 }
 
+/// Antialiased separable bilinear resize over `num_planes` contiguous `[in_h, in_w]` `f32` planes
+/// (matching Pillow `Image.Resampling.BILINEAR` — exact 2-tap bilinear on upscales and widened
+/// antialiased triangle filter on downscales to avoid aliasing/jaggies on soft alpha mattes).
+pub fn resize_bilinear_planes_f32(
+    src: &[f32],
+    num_planes: usize,
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Result<Vec<f32>> {
+    let in_hw = in_h
+        .checked_mul(in_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 in_hw overflow".into()))?;
+    let expected = num_planes
+        .checked_mul(in_hw)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 input overflow".into()))?;
+    let tmp_plane = in_h
+        .checked_mul(out_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 tmp overflow".into()))?;
+    let out_hw = out_h
+        .checked_mul(out_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 out_hw overflow".into()))?;
+    let out_len = num_planes
+        .checked_mul(out_hw)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_planes_f32 output overflow".into()))?;
+    if num_planes == 0 || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 || src.len() != expected
+    {
+        return Err(MediaError::Geometry(format!(
+            "resize_bilinear_planes_f32 invalid shape: len={} for {num_planes}x{in_h}x{in_w} -> {out_h}x{out_w}",
+            src.len()
+        )));
+    }
+    if in_h == out_h && in_w == out_w {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_bilinear_axis_weights(in_w, out_w);
+    let wy = build_bilinear_axis_weights(in_h, out_h);
+
+    let mut out = vec![0.0_f32; out_len];
+    let mut horiz = vec![0.0_f64; tmp_plane];
+    for p in 0..num_planes {
+        let s_plane = &src[p * in_hw..(p + 1) * in_hw];
+        horiz
+            .par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(r, drow)| {
+                let srow = &s_plane[r * in_w..(r + 1) * in_w];
+                for (c, out_px) in drow.iter_mut().enumerate().take(out_w) {
+                    let start = wx.starts[c];
+                    let count = wx.counts[c];
+                    let w_off = wx.offsets[c];
+                    let mut acc = 0.0_f64;
+                    for k in 0..count {
+                        acc += f64::from(srow[start + k]) * wx.weights[w_off + k];
+                    }
+                    *out_px = acc;
+                }
+            });
+
+        let o_plane = &mut out[p * out_hw..(p + 1) * out_hw];
+        o_plane
+            .par_chunks_mut(out_w)
+            .enumerate()
+            .for_each(|(r, drow)| {
+                let start = wy.starts[r];
+                let count = wy.counts[r];
+                let w_off = wy.offsets[r];
+                for (c, out_px) in drow.iter_mut().enumerate().take(out_w) {
+                    let mut acc = 0.0_f64;
+                    for k in 0..count {
+                        acc += horiz[(start + k) * out_w + c] * wy.weights[w_off + k];
+                    }
+                    *out_px = acc as f32;
+                }
+            });
+    }
+    Ok(out)
+}
+
 /// Bilinear interpolation over `num_planes` contiguous `[in_h, in_w]` `f32` planes
 /// (matching PyTorch `F.interpolate(..., mode="bilinear", align_corners=...)`).
 pub fn bilinear_interpolate_planes_f32(
@@ -2181,5 +2262,30 @@ mod tests {
                 "Plane Lanczos3 mismatch for {sw}x{sh}->{dw}x{dh}"
             );
         }
+    }
+
+    #[test]
+    fn resize_bilinear_planes_f32_antialiases_high_freq_downscale_and_preserves_constants() {
+        // 64x64 1px alternating stripes downscaled 4x to 16x16: antialiased bilinear must average
+        // smoothly to ~0.5 instead of aliasing to 0.0 or 1.0 like un-antialiased 2-tap bilinear.
+        let mut stripes = vec![0.0_f32; 64 * 64];
+        for y in 0..64 {
+            for x in 0..64 {
+                stripes[y * 64 + x] = if (x + y) % 2 == 0 { 1.0 } else { 0.0 };
+            }
+        }
+        let down = resize_bilinear_planes_f32(&stripes, 1, 64, 64, 16, 16).unwrap();
+        assert_eq!(down.len(), 16 * 16);
+        for (i, &v) in down.iter().enumerate() {
+            assert!(
+                (v - 0.5).abs() < 0.08,
+                "antialiased bilinear downscale aliased at pixel {i}: got {v}"
+            );
+        }
+
+        // Upscaling a constant plane preserves value exactly.
+        let constant = vec![0.37_f32; 8 * 8];
+        let up = resize_bilinear_planes_f32(&constant, 1, 8, 8, 25, 31).unwrap();
+        assert!(up.iter().all(|&v| (v - 0.37).abs() < 1e-6));
     }
 }

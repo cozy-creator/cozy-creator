@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;
 
 use crate::config::{FRAME_STRIDE, RelayVsrConfig, WAN_LQ_UNSHUFFLE_FACTOR};
@@ -444,7 +444,7 @@ async fn make_keyframe_condition<'r>(
     let noise_vals = rng.next_gaussian_vec(batch * cfg.wan.in_channels * lh * lw);
     let noise = req
         .import(
-            HostTensor::from_f32_as(&noise_vals, [batch, cfg.wan.in_channels, lh, lw], dtype)?
+            HostTensor::from_f32(&noise_vals, [batch, cfg.wan.in_channels, lh, lw])?
                 .with_layout(Layout::Nchw),
         )
         .await?;
@@ -547,7 +547,6 @@ where
         src_h,
         options.resolution,
         options.aspect_ratio,
-        CanvasOrientation::AutoRotate,
     )
     .map_err(|e| AuthorError::Strassen(Error::Config(e.to_string())))?;
     if fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted {

@@ -9,7 +9,7 @@ use strassen::SmArch;
 use strassen::author::CheckpointWeightStore;
 use strassen::engine::Engine;
 use strassen::prelude::*;
-use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
 use strassen_media::image::RgbImage;
 use strassen_model::{HostAuthorSession, LocalRunHarness};
 
@@ -23,25 +23,11 @@ use crate::wan_vsr::{
 #[test]
 fn output_sizes_and_ring_storage_policy_invariants() {
     assert_eq!(
-        fit_video_canvas(
-            480,
-            270,
-            ResolutionTier::R1080p,
-            None,
-            CanvasOrientation::AutoRotate
-        )
-        .unwrap(),
+        fit_video_canvas(480, 270, ResolutionTier::R1080p, None).unwrap(),
         ((1920, 1080), (1920, 1080))
     );
     assert_eq!(
-        fit_video_canvas(
-            480,
-            480,
-            ResolutionTier::R1080p,
-            Some((16, 9)),
-            CanvasOrientation::AutoRotate
-        )
-        .unwrap(),
+        fit_video_canvas(480, 480, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
         ((1080, 1080), (1920, 1080))
     );
     let cfg = RelayVsrConfig::default();
@@ -655,4 +641,148 @@ fn non_square_padded_input_edge_replicate_and_letterbox_crop_bit_exact() {
     assert_letterboxed(&hwc_f32_img, &expected_f32_px, "CropBicubicHwc F32");
     assert_letterboxed(&nchw_bf16_img, &expected_bf16_px, "CropOnlyNchw BF16");
     assert_letterboxed(&nchw_f32_img, &expected_f32_px, "CropOnlyNchw F32");
+}
+
+#[test]
+fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120() {
+    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightSlot, derive_manifest_from_graph};
+    use strassen::exec::{
+        ExecTarget, HardwareBudget, WeightEncoding, bind_cuda_plan, compile_plan_ladder_prepared,
+    };
+
+    use crate::config::WanVsrConfig;
+    use crate::wan_vsr::{
+        wan_block_ops, wan_input_embed_ops, wan_output_head_ops, wan_static_prompt_ops,
+    };
+
+    // Tiny WanVSR matching all real layers (time_embedder, time_proj, text_embedder, scale_shift_table,
+    // patch_embedding, lq_proj, block attn1/attn2/ffn, proj_out, FP32 noise - velocity).
+    let cfg = WanVsrConfig {
+        dim: 64,
+        num_heads: 2,
+        head_dim: 32,
+        ffn_dim: 128,
+        num_layers: 1,
+        in_channels: 8,
+        out_channels: 8,
+        text_dim: 64,
+        text_tokens: 4,
+        freq_dim: 16,
+        patch_size: [1, 2, 2],
+        eps: 1e-6,
+        lq_proj_hidden_dim1: 32,
+        lq_proj_hidden_dim2: 64,
+        rope_spans: [12, 10, 10],
+        window_size: [4, 4],
+        ring_keyframes: 4,
+        temporal_rope_training_frames: 8,
+        fixed_timestep: 1000.0,
+    };
+    cfg.validate().unwrap();
+
+    // Verify dense_weight_dtype protects time_embedder, time_proj, and scale_shift_table in F32.
+    for f32_key in [
+        "condition_embedder.time_embedder.linear_1.weight",
+        "condition_embedder.time_embedder.linear_2.bias",
+        "condition_embedder.time_proj.weight",
+        "scale_shift_table",
+        "blocks.0.scale_shift_table",
+    ] {
+        assert_eq!(WanVsrConfig::dense_weight_dtype(f32_key), DType::F32, "{f32_key}");
+    }
+    for bf16_key in [
+        "blocks.0.attn1.to_q.weight",
+        "blocks.0.ffn.net.0.proj.weight",
+        "condition_embedder.text_embedder.linear_1.weight",
+        "proj_out.weight",
+    ] {
+        assert_eq!(WanVsrConfig::dense_weight_dtype(bf16_key), DType::Bf16, "{bf16_key}");
+    }
+
+    let (batch, lh, lw, ph, pw) = (1usize, 4usize, 4usize, 2usize, 2usize);
+    let seq = ph * pw;
+    let static_inputs = [(
+        "steps",
+        TensorDesc::contiguous(vec![1, 1, cfg.freq_dim], DType::F32),
+    )];
+    let step_inputs = [
+        ("upsampled", TensorDesc::new(vec![batch, 3, lh * 16, lw * 16], DType::Bf16, Layout::Nchw)),
+        ("noise", TensorDesc::new(vec![batch, cfg.in_channels, lh, lw], DType::F32, Layout::Nchw)),
+        ("out_mod2", TensorDesc::contiguous(vec![1, 2, cfg.dim], DType::F32)),
+        ("mod6", TensorDesc::contiguous(vec![1, 6, cfg.dim], DType::F32)),
+        ("cross_k", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cross_v", TensorDesc::new(vec![batch, cfg.text_tokens, cfg.num_heads, cfg.head_dim], DType::Bf16, Layout::Bshd)),
+        ("cos", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![seq, cfg.head_dim / 2], DType::F32)),
+    ];
+
+    // Probe both graphs to build exact metadata matching `WanVsrConfig::dense_weight_dtype`.
+    let probe_static = Ops::record_multi(&static_inputs, &ProbeWeightResolver, |ops, xs| {
+        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
+    })
+    .expect("probe static prompt graph");
+    let probe_step = Ops::record(&step_inputs, &ProbeWeightResolver, |ops, xs| {
+        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
+        let (x, _, _) = wan_block_ops(
+            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
+        )?;
+        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
+    })
+    .expect("probe step graph");
+
+    let mut resolver = MemoryWeightResolver::new().with_strict_slots(true);
+    for graph in [&probe_static, &probe_step] {
+        let manifest = derive_manifest_from_graph(graph, |_| false).unwrap();
+        for w in manifest.weights {
+            let enc = match WanVsrConfig::dense_weight_dtype(&w.key) {
+                DType::F32 => WeightEncoding::F32,
+                _ => WeightEncoding::Bf16,
+            };
+            let shape = if matches!(w.key.as_str(), "lq_proj.norm1.weight" | "lq_proj.norm2.weight")
+            {
+                vec![w.shape[0], 1, 1]
+            } else {
+                w.shape.as_slice().to_vec()
+            };
+            let _ = resolver.insert_shaped(WeightSlot::DEFAULT, w.key, shape, enc);
+        }
+    }
+
+    let g_static = Ops::record_multi(&static_inputs, &resolver, |ops, xs| {
+        wan_static_prompt_ops(ops, xs[0], &cfg, batch, DType::Bf16)
+    })
+    .expect("record static prompt graph with FP32 time_embedder/scale_shift_table");
+    // Outputs: [out_mod2 (F32), ck (BF16), cv (BF16), mod6 (F32)].
+    assert_eq!(g_static.value_desc(g_static.outputs[0]).unwrap().dtype, DType::F32);
+    assert_eq!(g_static.value_desc(g_static.outputs[3]).unwrap().dtype, DType::F32);
+
+    let g_step = Ops::record(&step_inputs, &resolver, |ops, xs| {
+        let x = wan_input_embed_ops(ops, xs[0], xs[1], &cfg, batch, lh, lw, ph, pw)?;
+        let (x, _, _) = wan_block_ops(
+            ops, 0, x, xs[3], xs[4], xs[5], &[], 1, 0, xs[6], xs[7], xs[6], xs[7], &cfg, batch, ph, pw,
+        )?;
+        wan_output_head_ops(ops, x, xs[2], xs[1], &cfg, batch, lh, lw, ph, pw)
+    })
+    .expect("record WanVSR step graph with FP32 mod6/out_mod2 and FP32 noise-velocity");
+    assert_eq!(g_step.value_desc(g_step.outputs[0]).unwrap().dtype, DType::Bf16);
+
+    let budget = HardwareBudget {
+        usable_vram_bytes: 1 << 30,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    };
+    for (label, g) in [("wan_static_fp32", &g_static), ("wan_step_fp32", &g_step)] {
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(g, target, &budget, |_, _| Ok(4 << 20))
+                .unwrap_or_else(|e| panic!("plan {label} on {target}: {e}"));
+            let plans = ladder.plans().unwrap();
+            assert!(!plans.is_empty());
+            for plan in plans {
+                bind_cuda_plan(g, plan)
+                    .unwrap_or_else(|e| panic!("bind {label} on {target}: {e}"));
+            }
+        }
+    }
 }

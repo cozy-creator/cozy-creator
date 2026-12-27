@@ -1,6 +1,7 @@
 //! RelayVSR configuration, upfront validation, and `cozytensors/2` config deserialization.
 
 use serde::{Deserialize, Serialize};
+use strassen::prelude::DType;
 use strassen::{Error, Result};
 use tensorfs::format::{Component, V2_REQUIRED_ERROR};
 
@@ -177,6 +178,22 @@ impl WanVsrConfig {
             .and_then(|v| v.checked_mul(self.patch_size[1]))
             .and_then(|v| v.checked_mul(self.patch_size[2]))
             .ok_or_else(|| Error::Config("WanVsrConfig proj_out_dim overflow".into()))
+    }
+
+    /// Target dense-float dtype for mounting `WanVSR` checkpoint tensors: keeps
+    /// `condition_embedder.time_embedder.*`, `condition_embedder.time_proj.*`, and all
+    /// `scale_shift_table` parameters in `DType::F32` (matching upstream `kopperx/RelayVSR`
+    /// `_keep_in_fp32_modules`), and remaining dense transformer weights in `DType::Bf16`.
+    pub fn dense_weight_dtype(key: &str) -> DType {
+        if key.starts_with("condition_embedder.time_embedder.")
+            || key.starts_with("condition_embedder.time_proj.")
+            || key == "scale_shift_table"
+            || key.ends_with(".scale_shift_table")
+        {
+            DType::F32
+        } else {
+            DType::Bf16
+        }
     }
 
     /// Deserialize and validate [`WanVsrConfig`] from a `cozytensors/2` component's canonical

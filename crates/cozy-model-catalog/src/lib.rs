@@ -770,7 +770,7 @@ mod tests {
             quantize_count >= 8,
             "expected at least 8 built-in quantize entrypoints, found {quantize_count}"
         );
-        for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein"] {
+        for flagship in ["_/qwen-image-2", "_/p-h3-image", "_/minimax-h3-image", "_/qwen4", "_/flux.3-klein", "_/seedvr2", "_/relayvsr"] {
             let spec = find_spec(flagship).expect("flagship spec");
             let caps = spec.entrypoint_capabilities("quantize");
             assert!(caps.ephemeral_outputs, "{flagship}/quantize must be ephemeral");
@@ -996,5 +996,188 @@ mod tests {
         .expect("orbit must accept quality=full and loop_mode=bridged");
         assert_eq!(orbit_bridged_full.quality, models::minimax_h3::H3Quality::Full);
         assert_eq!(orbit_bridged_full.loop_mode, models::orbit::OrbitLoopMode::Bridged);
+    }
+
+    #[test]
+    fn seedvr2_and_relayvsr_recipes_restrict_quantization_to_transformer_block_linears() {
+        // SeedVR2 upscale_image keeps "adain" color correction default.
+        let img_in = models::seedvr2::UpscaleImageInput::from_wire_value(json!({
+            "image": "sha256:abc123"
+        }))
+        .expect("seedvr2 upscale_image defaults");
+        assert_eq!(img_in.color_correction, "adain");
+
+        // Minimal fnmatch-compatible glob matcher (`*`, `[...]`) matching `tensorfs_tools::quantize::glob_match`.
+        fn glob_match(pat: &str, text: &str) -> bool {
+            let p: Vec<char> = pat.chars().collect();
+            let t: Vec<char> = text.chars().collect();
+            fn rec(p: &[char], t: &[char]) -> bool {
+                if p.is_empty() {
+                    return t.is_empty();
+                }
+                if p[0] == '*' {
+                    return rec(&p[1..], t) || (!t.is_empty() && rec(p, &t[1..]));
+                }
+                if t.is_empty() {
+                    return false;
+                }
+                if p[0] == '['
+                    && let Some(end) = p[1..].iter().position(|&c| c == ']')
+                {
+                    let cls = &p[1..1 + end];
+                    return cls.contains(&t[0]) && rec(&p[2 + end..], &t[1..]);
+                }
+                p[0] == t[0] && rec(&p[1..], &t[1..])
+            }
+            rec(&p, &t)
+        }
+        let matches_recipe = |r: &cozy_plugin_spec::RecipeSpec, comp: &str, key: &str| {
+            r.plan.components.contains(&comp)
+                && r.plan
+                    .include
+                    .iter()
+                    .any(|pat| glob_match(pat, &format!("{comp}.{key}")))
+        };
+
+        // Canonical sorted compact JSON SHA-256 fingerprint of each emitted recipe `plan`.
+        fn canonical_json_value(v: &serde_json::Value) -> serde_json::Value {
+            match v {
+                serde_json::Value::Object(map) => {
+                    let sorted: std::collections::BTreeMap<String, serde_json::Value> = map
+                        .iter()
+                        .map(|(k, val)| (k.clone(), canonical_json_value(val)))
+                        .collect();
+                    serde_json::Value::Object(sorted.into_iter().collect())
+                }
+                serde_json::Value::Array(arr) => {
+                    serde_json::Value::Array(arr.iter().map(canonical_json_value).collect())
+                }
+                other => other.clone(),
+            }
+        }
+        fn plan_sha256(plan: &serde_json::Value) -> String {
+            let canonical = serde_json::to_string(&canonical_json_value(plan))
+                .expect("serialize canonical recipe plan");
+            let digest = aws_lc_rs::digest::digest(
+                &aws_lc_rs::digest::SHA256,
+                canonical.as_bytes(),
+            );
+            let mut hex = String::with_capacity("sha256:".len() + 64);
+            hex.push_str("sha256:");
+            for b in digest.as_ref() {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{b:02x}");
+            }
+            hex
+        }
+        for spec in [&models::seedvr2::SPEC, &models::relayvsr::SPEC] {
+            let doc = spec.to_package_manifest_json();
+            let recipes = doc["recipes"].as_array().expect("manifest recipes array");
+            assert_eq!(recipes.len(), spec.recipes.len());
+            for (raw, recipe) in recipes.iter().zip(spec.recipes.iter()) {
+                let expected = plan_sha256(&raw["plan"]);
+                assert_eq!(
+                    recipe.fingerprint, expected,
+                    "{} recipe `{}` fingerprint must match canonical sha256(plan)",
+                    spec.id, recipe.name
+                );
+                assert_eq!(
+                    raw["fingerprint"].as_str(),
+                    Some(expected.as_str()),
+                    "{} manifest recipe `{}` fingerprint must match canonical sha256(plan)",
+                    spec.id,
+                    recipe.name
+                );
+            }
+        }
+
+        // SeedVR2: ONLY `dit` block attention & MLP linear weights are quantized.
+        assert_eq!(models::seedvr2::SPEC.recipes.len(), 2);
+        for recipe in models::seedvr2::SPEC.recipes {
+            assert_eq!(recipe.plan.components, ["dit"]);
+            for included in [
+                "blocks.0.attn.proj_qkv.vid.weight",
+                "blocks.0.attn.proj_qkv.txt.weight",
+                "blocks.35.attn.proj_out.vid.weight",
+                "blocks.35.attn.proj_out.txt.weight",
+                "blocks.12.mlp.vid.proj_in.weight",
+                "blocks.12.mlp.vid.proj_out.weight",
+                "blocks.12.mlp.txt.proj_in.weight",
+                "blocks.12.mlp.txt.proj_out.weight",
+            ] {
+                assert!(
+                    matches_recipe(recipe, "dit", included),
+                    "seedvr2/{} must include dit.{included}",
+                    recipe.name
+                );
+            }
+            for (comp, protected) in [
+                ("vae", "encoder.conv_in.weight"),
+                ("vae", "decoder.mid_block.attentions.0.to_q.weight"),
+                ("conditioning", "positive"),
+                ("dit", "emb_in.proj_in.weight"),
+                ("dit", "emb_in.proj_out.weight"),
+                ("dit", "txt_in.weight"),
+                ("dit", "vid_in.proj.weight"),
+                ("dit", "vid_out.proj.weight"),
+                ("dit", "blocks.0.ada.vid.attn_scale"),
+                ("dit", "blocks.0.attn.norm_q.vid.weight"),
+                ("dit", "blocks.0.attn.proj_out.vid.bias"),
+                ("dit", "blocks.0.mlp.vid.proj_in.bias"),
+            ] {
+                assert!(
+                    !matches_recipe(recipe, comp, protected),
+                    "seedvr2/{} must NOT quantize {comp}.{protected}",
+                    recipe.name
+                );
+            }
+        }
+
+        // RelayVSR: ONLY `wan` block attn1/attn2 & ffn linear weights are quantized.
+        assert_eq!(models::relayvsr::SPEC.recipes.len(), 2);
+        for recipe in models::relayvsr::SPEC.recipes {
+            assert_eq!(recipe.plan.components, ["wan"]);
+            for included in [
+                "blocks.0.attn1.to_q.weight",
+                "blocks.0.attn1.to_k.weight",
+                "blocks.0.attn1.to_v.weight",
+                "blocks.0.attn1.to_out.0.weight",
+                "blocks.29.attn2.to_q.weight",
+                "blocks.29.attn2.to_k.weight",
+                "blocks.29.attn2.to_v.weight",
+                "blocks.29.attn2.to_out.0.weight",
+                "blocks.15.ffn.net.0.proj.weight",
+                "blocks.15.ffn.net.2.weight",
+            ] {
+                assert!(
+                    matches_recipe(recipe, "wan", included),
+                    "relayvsr/{} must include wan.{included}",
+                    recipe.name
+                );
+            }
+            for (comp, protected) in [
+                ("flash", "blocks.0.attn.to_q.weight"),
+                ("flash", "lr_encoder.0.weight"),
+                ("wan", "prompt_embeds"),
+                ("wan", "patch_embedding.weight"),
+                ("wan", "condition_embedder.time_embedder.linear_1.weight"),
+                ("wan", "condition_embedder.time_proj.weight"),
+                ("wan", "condition_embedder.text_embedder.linear_1.weight"),
+                ("wan", "lq_proj.conv1.weight"),
+                ("wan", "lq_proj.out_proj.weight"),
+                ("wan", "scale_shift_table"),
+                ("wan", "blocks.0.scale_shift_table"),
+                ("wan", "blocks.0.norm2.weight"),
+                ("wan", "blocks.0.attn1.norm_q.weight"),
+                ("wan", "blocks.0.attn1.to_q.bias"),
+                ("wan", "proj_out.weight"),
+            ] {
+                assert!(
+                    !matches_recipe(recipe, comp, protected),
+                    "relayvsr/{} must NOT quantize {comp}.{protected}",
+                    recipe.name
+                );
+            }
+        }
     }
 }
