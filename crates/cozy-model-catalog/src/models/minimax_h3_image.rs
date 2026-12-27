@@ -33,6 +33,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
             ("decode", &["vae_decoder"]),
             ("denoise", &["transformer"]),
         ],
+        archs: &[("transformer", &["cozy.minimax_h3_image.dit/1"])],
         lora_target: Some("transformer"),
         loras: Some(&["transformer"]),
         encoded_leaves: Some("accept"),

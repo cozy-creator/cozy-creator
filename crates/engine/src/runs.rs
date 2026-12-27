@@ -4060,7 +4060,7 @@ mod model_need_tests {
         let store = runs.publisher.store();
         let chunk = store.put_bytes(&[0u8; 2 * 4096]).unwrap();
         // Each part's tensors are in a chunk of its own.
-        let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
+        let hold_as = |arch: &str, name: &str, parts: &[(&str, &[(&str, u64, u64)])]| {
             let components = (0..).zip(parts).map(|(chunk, (part, tensors))| ComponentV2 {
                 component: Component {
                     name: (*part).into(),
@@ -4071,7 +4071,7 @@ mod model_need_tests {
                     }).collect(),
                     ..Default::default()
                 },
-                arch: "cozy.unrecognized/1".into(),
+                arch: arch.into(),
                 groups: [(0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 2 * 4096 })].into(),
                 tensor_groups: vec![0; tensors.len()],
             }).collect();
@@ -4079,11 +4079,14 @@ mod model_need_tests {
             let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
             crate::storage::set_local(store, name, &header, &BTreeMap::new(), "bf16").unwrap();
         };
+        let hold = |name: &str, parts: &[(&str, &[(&str, u64, u64)])]| hold_as("cozy.unrecognized/1", name, parts);
         let (trunk, other) = (("blocks.0.to_q.weight", 8, 8), ("conv.weight", 4, 4));
         hold("base", &[("transformer", &[trunk]), ("transformer_ref", &[trunk]), ("vae", &[other]), ("audio_vae", &[other])]);
         hold("other", &[("text_encoder", &[other]), ("fl2va_turbo", &[other]), ("ref2va_turbo", &[other])]);
         hold("single", &[("model", &[other])]);
-        hold("halves", &[("transformer", &[trunk]), ("vae_decoder", &[other]), ("vae_encoder", &[other])]);
+        hold_as("cozy.minimax_h3_image.dit/1", "h3-image-whole", &[("transformer", &[trunk]), ("vae", &[other])]);
+        hold_as("cozy.minimax_h3_image.dit/1", "h3-image-halves", &[("transformer", &[trunk]), ("vae_decoder", &[other]), ("vae_encoder", &[other])]);
+        hold_as("cozy.minimax_h3.dit/1", "h3-video", &[("transformer", &[trunk]), ("vae", &[other])]);
         for (name, rank) in [("look", 2), ("grain", 4)] {
             hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
         }
@@ -4705,22 +4708,28 @@ mod model_need_tests {
         assert_eq!(reads(named).unwrap(), ["transformer"]);
     }
 
-    /// MiniMax-H3-Image's `bf16-full` has its VAE in one part, its other lanes in two. A slot for a VAE alone takes no whole one unless it's named.
+    /// MiniMax-H3-Image's `bf16-full` has its VAE in one part, its other lanes in two. H3's video model has the same parts and is refused.
+    /// A slot for a VAE alone takes no whole one unless it's named.
     #[test]
     fn a_models_vae_is_read_whole_or_by_halves() {
         let dir = tempfile::tempdir().unwrap();
         let runs = local_package(dir.path(), "_/minimax-h3-image");
         let plan = |model: &str, vae: stored::ModelChoice| {
-            prepared(&runs, "generate", json!({}), &[local_choice("model", model, &[]), local_choice("text_encoder", "other", &[]), vae]).unwrap().0
+            let models = [local_choice("model", model, &[]), local_choice("text_encoder", "other", &[]), vae];
+            prepared(&runs, "generate", json!({}), &models).map(|(plan, _)| plan)
         };
+        let whole_vae = |components: Vec<String>| stored::ModelChoice { components, ..local_choice("vae", "h3-image-whole", &[]) };
         let read = |plan: &Plan, name: &str| plan.slots.iter().find(|slot| slot.binding.model_parameter_name == name).map(|slot| slot.binding.components.clone());
-        let whole = plan("base", local_choice("vae", "base", &[]));
+        let whole = plan("h3-image-whole", whole_vae(vec![])).unwrap();
         assert_eq!(read(&whole, "model").unwrap(), ["transformer", "vae"]);
         assert_eq!(read(&whole, "vae"), None);
-        assert!(whole.unbound["vae"].1.ends_with("To use another of its parts, name it, as in local/base:transformer"), "{:?}", whole.unbound);
-        let halves = plan("halves", stored::ModelChoice { components: vec!["vae".into()], ..local_choice("vae", "base", &[]) });
+        assert!(whole.unbound["vae"].1.contains("does not hold (it holds transformer, vae)"), "{:?}", whole.unbound);
+        let halves = plan("h3-image-halves", whole_vae(vec!["vae".into()])).unwrap();
         assert_eq!(read(&halves, "model").unwrap(), ["transformer", "vae_decoder"]);
         assert_eq!(read(&halves, "vae").unwrap(), ["vae"]);
+        let refused = plan("h3-video", whole_vae(vec![])).unwrap_err();
+        assert_eq!(refused.code, "model_arch_unsupported");
+        assert_eq!(refused.message, "local/h3-video in bf16 can't run: its transformer is of a kind that this version of Cozy can't run here. Take minimaxai/minimax-h3-image@0.1.1 instead");
     }
 
     /// A lane of a Hub's model that can't run is refused when its header is here, before its weights. A plain download only says so.
