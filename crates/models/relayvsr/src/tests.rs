@@ -855,7 +855,7 @@ fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
         let status = std::process::Command::new("ffmpeg")
             .args([
                 "-v", "error", "-y", "-f", "lavfi", "-i",
-                &format!("color=c=blue:s={size}:r=24:d=0.125"),
+                &format!("testsrc=s={size}:r=24:d=0.125"),
                 "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", pix_fmt,
             ])
             .arg(path)
