@@ -7970,9 +7970,6 @@ impl LiveExecBackend {
             DType::Fp16 => cv.group_norm_f16(
                 x_ptr, w_ptr, b_ptr, out_ptr, batch, channels, hw, *groups, eps.to_f32(), true, stream,
             ),
-            DType::F32 => cv.group_norm_f32(
-                x_ptr, w_ptr, b_ptr, out_ptr, batch, channels, hw, *groups, eps.to_f32(), true, stream,
-            ),
             dt => Err(Error::Unsupported(format!("CUDA GroupNorm+Silu on {dt}"))),
         }
         .map_err(|e| map_strassen_err(&node.name, 0, e))
@@ -8201,6 +8198,10 @@ fn resolve_cuda_input_ptr(
 ) -> Result<CuDevicePtr, ExecError> {
     if let Some(&direct) = state.direct_device_input_ptrs.get(&val_id) {
         return Ok(direct);
+    }
+    // A norm that went straight to 8 bits lies nowhere else. Its projections find it there by its number.
+    if slice.is_outside() && state.cached_quant_act.is_some_and(|cached| cached.x_val == val_id) {
+        return Ok(0);
     }
     arena
         .ptr_at(slice.offset as usize)
@@ -13567,10 +13568,7 @@ impl LiveExecBackend {
             if let Some(&scratch) = state.scratch_val_ptrs.get(val_id) {
                 return Ok(scratch);
             }
-            if let Some(&direct) = state.direct_device_input_ptrs.get(val_id) {
-                return Ok(direct);
-            }
-            ptr_of(slice)
+            resolve_cuda_input_ptr(state, arena, *val_id, slice, &node.name)
         };
 
         // Maintain activation quantization dedup cache: only `Linear`, `Reshape`, `Slice`
@@ -14046,19 +14044,6 @@ impl LiveExecBackend {
                         stream,
                     ),
                     DType::Fp16 => cv.group_norm_f16(
-                        x_ptr,
-                        w_ptr,
-                        b_ptr,
-                        out_ptr,
-                        batch,
-                        channels,
-                        hw,
-                        *groups,
-                        eps.to_f32(),
-                        false,
-                        stream,
-                    ),
-                    DType::F32 => cv.group_norm_f32(
                         x_ptr,
                         w_ptr,
                         b_ptr,
@@ -16158,48 +16143,8 @@ impl LiveExecBackend {
                 let out_ptr = ptr_of(&output_slices[0].1)?;
                 cuda.dtod_async(out_ptr, x_ptr, input_slices[0].1.len as usize)
                     .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                match x_desc.dtype {
-                    DType::Fp16 => cuda
-                        .ops()
-                        .vit_rope_nd_f16(
-                            out_ptr,
-                            None,
-                            cos_ptr,
-                            sin_ptr,
-                            batch,
-                            seq,
-                            0,
-                            heads,
-                            *head_dim as i32,
-                            rotary_dim as i32,
-                            seq_stride,
-                            0,
-                            *interleaved,
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    DType::F32 => cuda
-                        .ops()
-                        .vit_rope_nd_f32_bf16(
-                            out_ptr,
-                            None,
-                            cos_ptr,
-                            sin_ptr,
-                            batch,
-                            seq,
-                            0,
-                            heads,
-                            *head_dim as i32,
-                            rotary_dim as i32,
-                            seq_stride,
-                            0,
-                            *interleaved,
-                            true,
-                            stream,
-                        )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    DType::Bf16 if rotary_dim < *head_dim => cuda
-                        .ops()
+                if rotary_dim < *head_dim {
+                    cuda.ops()
                         .vit_rope_nd_f32_bf16(
                             out_ptr,
                             None,
@@ -16217,9 +16162,9 @@ impl LiveExecBackend {
                             false,
                             stream,
                         )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    DType::Bf16 => cuda
-                        .ops()
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                } else {
+                    cuda.ops()
                         .rope_4d_bf16(
                             out_ptr,
                             None,
@@ -16234,11 +16179,7 @@ impl LiveExecBackend {
                             *interleaved,
                             stream,
                         )
-                        .map_err(|e| map_strassen_err(&node.name, 0, e)),
-                    dt => Err(ExecError::Backend {
-                        context: node.name.clone(),
-                        detail: format!("CUDA RoPE unsupported dtype {dt}"),
-                    }),
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))
                 }
             }
             OpKind::QkNormRope {

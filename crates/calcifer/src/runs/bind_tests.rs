@@ -593,7 +593,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     .unwrap();
     assert!(bound_str.files.is_empty());
 
-    // 6. Orbit can use exactly one picture. Refuse a pair before it can lose its second sheet.
+    // 6. Orbit requires at least one picture and allows additional reference views.
     let orbit_iface = api::builtins::find("orbit").expect("orbit builtin").interface();
     let orbit_callable = orbit_iface.callables.iter().find(|c| c.name == "orbit").unwrap();
     let picture = |key: &str| json!({"key": key, "type": "image", "file": digest.to_string()});
@@ -602,11 +602,10 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     }))]);
     validate("_/orbit/orbit", None, orbit_callable, &mut single).unwrap();
     let mut pair = Map::from_iter([("prompt".into(), json!({
-        "text": "Turn around <person>", "references": [picture("face"), picture("body")]
+        "text": "Turn around <face> matching details from <body>",
+        "references": [picture("face"), picture("body")]
     }))]);
-    let err = validate("_/orbit/orbit", None, orbit_callable, &mut pair).unwrap_err();
-    assert_eq!(err.code, "request_payload_invalid");
-    assert!(err.message.contains("at most 1"), "{}", err.message);
+    validate("_/orbit/orbit", None, orbit_callable, &mut pair).unwrap();
 
     for bad in [
         vec![],

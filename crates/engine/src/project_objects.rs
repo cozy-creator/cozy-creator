@@ -5,6 +5,7 @@ use api::machine::LocalPrivateStorage;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use platform::durable::{sealed, Durable};
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     io,
     path::Path,
@@ -103,6 +104,11 @@ impl Records {
         Ok(Self { connection: Mutex::new(Some(connection)), durable, users: Mutex::default() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn durable(&self) -> &Durable {
+        &self.durable
+    }
+
     /// Leaves its file no room to grow, or gives it room again.
     #[cfg(test)]
     pub(crate) fn full(&self, full: bool) {
@@ -161,10 +167,25 @@ impl Records {
     }
 }
 
-/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns.
+thread_local! {
+    static UNWAITED: Cell<bool> = const { Cell::new(false) };
+}
+/// `work`, none of whose writes to a project's database is waited for here: the next one that is takes them to the disk too.
+pub(crate) fn unwaited<T>(work: impl FnOnce() -> T) -> T {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            UNWAITED.set(self.0);
+        }
+    }
+    let _before = Before(UNWAITED.replace(true));
+    work()
+}
+
+/// `work` on the project's database, under its verified scope. What it wrote is on disk when this returns, but for [`unwaited`].
 pub(crate) fn on<T>(scope: &LocalPrivateStorage, work: impl FnOnce(&mut Connection) -> io::Result<T>) -> io::Result<T> {
     let (done, wrote) = with(scope, |_, connection| work(connection))?;
-    if let Some((records, commit)) = wrote {
+    if let Some((records, commit)) = wrote.filter(|_| !UNWAITED.get()) {
         on_disk(&records, commit)?;
     }
     Ok(done)

@@ -759,7 +759,7 @@ pub(super) fn plan_analyzed_range(
         let Some(in_d) = graph.value_desc(node_gn.inputs[0]) else {
             continue;
         };
-        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16 | DType::F32) {
+        if !matches!(in_d.dtype, DType::Bf16 | DType::Fp16) {
             continue;
         }
         let gn_out = node_gn.outputs[0];
@@ -1048,7 +1048,7 @@ pub(super) fn plan_analyzed_range(
         let Some((node, _, ins, outs, _)) = get_compute(idx) else {
             continue;
         };
-        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.by_segment.contains(input)) {
+        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.unwritten.contains(input)) {
             continue;
         }
         let out_val = node.outputs[0];

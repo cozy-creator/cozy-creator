@@ -891,4 +891,60 @@ mod tests {
             .collect();
         assert_eq!(out_ids, ["int8", "w4a8"]);
     }
+
+    #[test]
+    fn ph3_canvas_policy_upsampler_and_orbit_multi_ref_quality_and_loop_mode_match_audit3() {
+        // Item 8: P-H3-Image CanvasPolicy matches actual 32 px grid / 256..=8192 / 16 MP spec.
+        assert_eq!(
+            models::p_h3_image::SPEC.canvas,
+            Some(cozy_plugin_spec::CanvasPolicy {
+                grid: 32,
+                min_side: 256,
+                max_side: 8192,
+                max_mp: 16.0,
+                default_mp: 4.0,
+            })
+        );
+
+        // Item 5: P-H3-Image native upsampler uses inline MediaHeaderPrefix + Ph3Upsampler validation.
+        let nr = models::p_h3_image::SPEC
+            .prompting
+            .native_rewriter
+            .expect("p-h3-image native rewriter");
+        assert_eq!(
+            nr.user_i2i,
+            cozy_plugin_spec::NativeUserFormat::MediaHeaderPrefix {
+                item_template: "<Picture {n}>: <__media__>",
+                draft_prefix: Some("Edit <Picture 1>. "),
+            }
+        );
+        assert_eq!(nr.unwrap, cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler);
+
+        // Items 1 & 3: Orbit allows multiple image references and exposes quality + loop_mode.
+        let orbit_default = models::orbit::OrbitInput::from_wire_value(json!({
+            "prompt": {
+                "text": "Turn around <hero> matching details from <back>",
+                "references": [
+                    { "key": "hero", "type": "image", "file": "sha256:1111" },
+                    { "key": "back", "type": "image", "file": "sha256:2222" }
+                ]
+            }
+        }))
+        .expect("orbit must accept multiple reference views");
+        assert_eq!(orbit_default.prompt.references.len(), 2);
+        assert_eq!(orbit_default.quality, models::minimax_h3::H3Quality::Standard);
+        assert_eq!(orbit_default.loop_mode, models::orbit::OrbitLoopMode::Pinned);
+
+        let orbit_bridged_full = models::orbit::OrbitInput::from_wire_value(json!({
+            "prompt": {
+                "text": "<hero>",
+                "references": [{ "key": "hero", "type": "image", "file": "sha256:1111" }]
+            },
+            "quality": "full",
+            "loop_mode": "bridged"
+        }))
+        .expect("orbit must accept quality=full and loop_mode=bridged");
+        assert_eq!(orbit_bridged_full.quality, models::minimax_h3::H3Quality::Full);
+        assert_eq!(orbit_bridged_full.loop_mode, models::orbit::OrbitLoopMode::Bridged);
+    }
 }

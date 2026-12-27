@@ -666,7 +666,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         )? {},
     };
 
-    // 6. Unpatchify -> 512×512 tiled 2D `H3ViTDecoder(Image2d)` + `CellEqualizer(16)` decode with typed OOM retry.
+    // 6. Unpatchify -> 256×256 tiled 2D `H3ViTDecoder(Image2d)` decode with 1× typed OOM retry.
     let latent_4d = unpatchify_h3_target_rows(&denoised_rows, target_lat_h, target_lat_w)?;
     let latent_shape = [1usize, cfg.dit.in_channels as usize, target_lat_h as usize, target_lat_w as usize];
     if req.tap_enabled() {
@@ -755,11 +755,11 @@ fn mount_h3_image_vae_and_meta(
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
         mount_h3_image_dit_trunk(store, primary_ck, &mut cfg.dit, pruned_layout.as_ref())?;
-    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, dec_ck, &dec_comp_name)
+    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, dec_ck, &dec_comp_name, false)
         .map_err(|e| ModelError::Weights(format!("mount 2D vae_decoder: {e}")))?;
     let vae_encoder_dtype = match encoder {
         Some((enc_ck, enc_comp)) => Some(
-            mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, enc_ck, &enc_comp)
+            mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, enc_ck, &enc_comp, false)
                 .map_err(|e| ModelError::Weights(format!("mount vae_encoder: {e}")))?,
         ),
         None => None,

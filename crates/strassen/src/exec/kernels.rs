@@ -585,7 +585,6 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     sidecar("layer_norm_f32", OpTag::LayerNorm, F32, EncodingMatch::DenseFloat, ZERO),
     sidecar("group_norm_bf16", OpTag::GroupNorm, BF16, EncodingMatch::DenseFloat, ZERO),
     sidecar("group_norm_f16", OpTag::GroupNorm, F16, EncodingMatch::DenseFloat, ZERO),
-    sidecar("group_norm_f32", OpTag::GroupNorm, F32, EncodingMatch::DenseFloat, ZERO),
     cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),

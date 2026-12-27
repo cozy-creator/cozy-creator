@@ -1192,9 +1192,13 @@ const PLANS: [(&str, &str); 3] = [("resolutions", "actor"), ("held_names", "name
 const IN_PROJECT: &str = "json_extract(record,'$.in_project') IS NOT NULL";
 
 impl Journal {
-    /// What its writes so far wait on to be on disk (`Durable::wait`).
+    /// What its writes so far wait on to be on disk (`Durable::wait`): those of a step that failed or that nobody waited for too.
     pub(crate) fn committed(&self) -> (std::sync::Arc<platform::durable::Durable>, u64) {
-        (self.durable.clone(), self.durable.committed())
+        (self.durable.clone(), self.durable.committed_at(self.changes()))
+    }
+    /// How many rows it wrote since it was opened.
+    pub(crate) fn changes(&self) -> u64 {
+        self.connection.total_changes()
     }
 
     pub(crate) fn open(root: &Path) -> io::Result<Self> {

@@ -26,7 +26,6 @@ pub mod aspect;
 #[cfg(feature = "ffmpeg")]
 pub mod async_mux;
 pub mod audio;
-pub mod cell_equalizer;
 pub mod color;
 pub mod edit_frame;
 pub mod edit_preserve;
@@ -78,11 +77,6 @@ pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, CanvasOrientation, ResolutionTier, bound_short_edge,
     fit_video_canvas, parse_aspect_pair, parse_reduced_aspect_ratio, picture_size,
     resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
-};
-pub use cell_equalizer::{
-    CELL_EQUALIZER_GAIN_BOUNDS, CELL_EQUALIZER_MEASURE_EVERY, CELL_EQUALIZER_MOST_TEXTURE,
-    CELL_EQUALIZER_OUTLIER, CELL_EQUALIZER_RADIUS, CELL_EQUALIZER_SIGMA, CellEqualizer,
-    denormalize_ncthw_to_rgb8_frames_equalized,
 };
 pub use color::{ColorCorrection, correct_frame_chw_f32};
 pub use edit_frame::{
@@ -182,8 +176,7 @@ pub use tiling::{
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_batched_tiles_f32_to_ncthw_f32,
-    stitch_tiles_f32, temporal_blend_weights,
+    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
