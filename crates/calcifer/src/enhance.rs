@@ -161,8 +161,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    /// `no_room`: none of its machines has the disk space for its rewriter.
-    Skipped { note: String, no_room: bool },
+    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended.
+    Skipped { note: String, no_room: bool, unsent: Option<Error> },
     Off,
 }
 
@@ -438,7 +438,11 @@ impl EnhancerService {
                 Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
                 // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
                 Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, no_room: fail.error.code == "machine_disk_full" }),
+                Err(fail) => Ok(EnhanceOutcome::Skipped {
+                    note: fail.note,
+                    no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
+                    unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
+                }),
             };
         }
     }
@@ -906,7 +910,7 @@ pub(crate) fn compile_bound_prompt(
     callable: &Callable,
     payload: &Map<String, Value>,
 ) -> Option<CanonicalPrompt> {
-    let references = payload.get(binder::primary_prompt_field(callable)?).map(binder::references_of).unwrap_or_default();
+    let references = payload.get(binder::primary_prompt_field(callable)?).map(needs::labels::references).unwrap_or_default();
     let given = |asset: &str, role: Option<&str>| references.iter().any(|one| {
         one.get("file").and_then(Value::as_str) == Some(asset) && role.is_none_or(|role| one.get("role").and_then(Value::as_str) == Some(role))
     });
@@ -950,12 +954,12 @@ fn canonical(
         Type::Prompt(spec) => Some(spec),
         _ => None,
     });
-    let references = binder::references_of(written);
+    let references = needs::labels::references(written);
     let mut media: Vec<CanonicalMedia> = references.iter().enumerate().map(|(idx, one)| {
         let said = |at: &str| one.get(at).and_then(Value::as_str);
         let key = said("key").unwrap_or_default();
         let label = match spec {
-            Some(spec) => binder::render_label(spec, &callable.request, &request, &references, idx, key, false),
+            Some(spec) => needs::labels::render(spec, &callable.request, &request, &references, idx, key, false),
             None if key.is_empty() => String::new(),
             None => format!("<{key}>"),
         };

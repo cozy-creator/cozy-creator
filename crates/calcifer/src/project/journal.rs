@@ -35,6 +35,8 @@ pub(crate) struct OpenProject {
 impl OpenProject {
     pub(crate) fn owner(&self) -> Option<RunOwner> { Some(RunOwner { project: self.project.upgrade()?, controller: self.controller.clone() }) }
     pub(crate) fn is(&self, owner: &RunOwner) -> bool { std::ptr::eq(self.project.as_ptr(), Arc::as_ptr(&owner.project)) }
+    /// Whether it's open, and not as `owner` has it. Never holds it: its last holder closes it.
+    pub(crate) fn another(&self, owner: &RunOwner) -> bool { self.project.strong_count() > 0 && !self.is(owner) }
 }
 
 impl RunOwner {

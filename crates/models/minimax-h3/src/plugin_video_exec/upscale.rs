@@ -3,16 +3,14 @@
 //! and distributed tiled Video VAE decode.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::AttentionPolicy;
 use strassen::prelude::*;
 use strassen::{Error, Result};
-use strassen_media::mux::{
-    Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriterConfig, VideoColorRange,
-};
-use strassen_media::resize::cover_crop_region;
+use strassen_media::fit::{FrameFit, fit_resampled_rgb8_frames};
+use strassen_media::mux::{Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriterConfig, VideoColorRange};
 use strassen_media::video::center_crop_rgb8_frames;
 use strassen_model::load_safetensors_5d_latents_f32;
 use strassen_model::tiled_vae::DistributedMp4Sink;
@@ -22,8 +20,8 @@ use super::audio::encode_audio_condition_on_request;
 use super::av_context::read_media_raw_bytes;
 use super::{
     H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
-    MinimaxH3ExecOutput, VAE_ENCODER_SLOT, decode_h3_video_tiled_to_mp4,
-    encode_h3_qwen3vl_on_request, invalid_op, log_step_tokens, resolve_adaln_source_on_request,
+    MinimaxH3ExecOutput, decode_h3_video_tiled_to_mp4, encode_h3_qwen3vl_on_request,
+    encode_visual_condition_on_request, invalid_op, log_step_tokens, resolve_adaln_source_on_request,
 };
 use crate::continuation::AVContext;
 use crate::plugin_video_req::{MediaSource, MinimaxH3UpscaleRequest, h3_upscale_sparse_schedule};
@@ -35,12 +33,8 @@ use crate::upscale::{
     blend_temporal_windows, forward_latent_resizer_3d,
 };
 use crate::video_vae::decoder::Rgb8FrameChunk;
-use crate::video_vae::encoder::{
-    encode_h3_vae_clip_f32, finish_h3_vae_condition_from_clip_moments,
-};
 use crate::video_vae::tiling::{
-    CONDITION_POSTERIOR_SEED, H3_VIDEO_LATENTS_MEAN, TemporalEncodePlan, h3_video_latent_stats,
-    normalize_rgb8_frames_to_ncthw,
+    H3_VIDEO_LATENTS_MEAN, h3_video_latent_stats, normalize_rgb8_frames_to_ncthw,
 };
 use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,
@@ -110,6 +104,7 @@ fn pixel_frames_for_latent_frames(latent_frames: usize) -> u32 {
     ((latent_frames - 2).div_ceil(5) as u32) * 17 + 5
 }
 
+/// What an upscale has to know of its video before it reads it, and the sound.
 struct UpscaleSourceVideo {
     path: PathBuf,
     orig_width: u32,
@@ -120,64 +115,65 @@ struct UpscaleSourceVideo {
     audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
-/// Probe source video metadata and optional stereo audio without decoding RGB frames into RAM
-/// (avoids ~27–32 GiB RAM allocations on 30–60 s clips, `cr-710`).
+fn unreadable(path: &Path, why: impl std::fmt::Display) -> Error {
+    Error::Config(format!("minimax-h3/upscale can't read the video {}: {why}", path.display()))
+}
+
 fn probe_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
     match src {
         MediaSource::Ref { field, value } => Err(Error::Config(format!(
             "input_not_staged: field `{field}` reference `{value}` was not staged"
         ))),
         MediaSource::Staged(path) => {
-            let (probe, times) = Mp4Reader::probe_frame_times(path).map_err(|e| {
-                Error::Config(format!(
-                    "minimax-h3/upscale video probe {} failed: {e}",
-                    path.display()
-                ))
-            })?;
-            let orig_frames = if !times.is_empty() {
-                times.len()
-            } else {
-                probe.frame_count.unwrap_or(0) as usize
-            };
-            if orig_frames == 0 || probe.width == 0 || probe.height == 0 {
-                return Err(Error::Config(format!(
-                    "minimax-h3/upscale video {} has no readable frames ({}x{}, frames={orig_frames})",
-                    path.display(),
-                    probe.width,
-                    probe.height
-                )));
+            let (probe, times) = Mp4Reader::probe_frame_times(path).map_err(|e| unreadable(path, e))?;
+            if times.is_empty() || probe.width == 0 || probe.height == 0 {
+                return Err(unreadable(path, format!("no frames in it ({}x{})", probe.width, probe.height)));
             }
-            let fps = if probe.fps_num > 0 && probe.fps_den > 0 {
-                (probe.fps_num, probe.fps_den)
-            } else {
-                (H3_FPS, 1)
-            };
-            let audio_stereo = if probe.has_audio {
-                let aud =
-                    Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                        .map_err(|e| {
-                            Error::Config(format!(
-                                "minimax-h3/upscale audio decode {} failed: {e}",
-                                path.display()
-                            ))
-                        })?;
-                (!aud.left.is_empty() && !aud.right.is_empty()).then_some((aud.left, aud.right))
-            } else {
-                None
-            };
+            let sound = probe.has_audio.then(|| Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)).transpose();
+            let sound = sound.map_err(|e| unreadable(path, e))?.filter(|sound| !sound.left.is_empty());
+            let fps = if probe.fps_num > 0 && probe.fps_den > 0 { (probe.fps_num, probe.fps_den) } else { (H3_FPS, 1) };
             Ok(UpscaleSourceVideo {
                 path: path.clone(),
                 orig_width: probe.width,
                 orig_height: probe.height,
-                orig_frames,
+                orig_frames: times.len(),
                 fps,
                 color_range: probe.color_range,
-                audio_stereo,
+                audio_stereo: sound.map(|sound| (sound.left, sound.right)),
             })
         }
         _ => Err(Error::Config(
             "minimax-h3/upscale `video` must be a video file path, asset_ref, or inline video".into(),
         )),
+    }
+}
+
+/// The video's frames at the draft's size, read as they're asked for: only those of the clip that is encoded are ever there.
+struct DraftFrames {
+    reader: Mp4FrameStreamReader,
+    /// One of the video's, and the last one that was read. It stays where the video ends before the draft does.
+    frame: Vec<u8>,
+    draft: (u32, u32),
+}
+
+impl DraftFrames {
+    fn open(src: &UpscaleSourceVideo, (height, width): (u32, u32)) -> Result<Self> {
+        let reader = Mp4FrameStreamReader::open(&src.path, None, None, None).map_err(|e| unreadable(&src.path, e))?;
+        Ok(Self { reader, frame: Vec::new(), draft: (width, height) })
+    }
+
+    /// The next `count` frames as `[1, 3, count, H, W]`.
+    fn next(&mut self, count: usize) -> crate::Result<Vec<f32>> {
+        let size = (self.reader.width(), self.reader.height());
+        let mut fitted = Vec::with_capacity(count * self.draft.0 as usize * self.draft.1 as usize * 3);
+        for _ in 0..count {
+            let mut next = Vec::with_capacity(self.frame.len());
+            if self.reader.read_next_frame_into(&mut next)? {
+                self.frame = next;
+            }
+            fitted.extend(fit_resampled_rgb8_frames(&self.frame, 1, &[0], size, self.draft, FrameFit::Cover)?);
+        }
+        normalize_rgb8_frames_to_ncthw(&fitted, count, self.draft.1 as usize, self.draft.0 as usize)
     }
 }
 
@@ -253,8 +249,7 @@ async fn run_latent_resizer_pass_on_request(
     Ok((out_shape, out_vals))
 }
 
-/// Stream source video in bounded 17-frame clips via [`Mp4FrameStreamReader`] directly into the
-/// H3 Video VAE encoder so peak host RAM stays O(17 frames) regardless of clip duration (`cr-710`).
+/// The draft's latents, read and encoded a clip of 17 frames at a time, however long the video is.
 async fn encode_upscale_draft_video_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -264,100 +259,18 @@ async fn encode_upscale_draft_video_on_request(
     let (draft_h, draft_w) = draft_hw;
     let aligned_frames = align_num_frames(src.orig_frames.max(1) as u32)
         .map_err(|e| invalid_op("align_num_frames", e))? as usize;
-    let plan = TemporalEncodePlan::build(
-        aligned_frames,
-        meta.video_enc_cfg.clip_length,
-        meta.video_enc_cfg.token_drop,
-    )
-    .map_err(|e| invalid_op("TemporalEncodePlan::build", e))?;
-    let crop = cover_crop_region(
-        src.orig_width as usize,
-        src.orig_height as usize,
-        draft_w as usize,
-        draft_h as usize,
-    )
-    .map_err(|e| invalid_op("cover_crop_region", e))?;
-    let mut reader = Mp4FrameStreamReader::open(
-        &src.path,
-        Some(crop),
-        Some((draft_w, draft_h)),
-        Some("lanczos+accurate_rnd+full_chroma_int"),
-    )
-    .map_err(|e| invalid_op("Mp4FrameStreamReader::open", e))?;
-
-    let frame_bytes = (draft_w as usize) * (draft_h as usize) * 3;
-    let clip_len = if plan.single_frame { 1 } else { plan.clip_length };
-    let mut clip_rgb = Vec::with_capacity(clip_len * frame_bytes);
-    let mut frame_buf = Vec::with_capacity(frame_bytes);
-    let mut last_frame = Vec::new();
-    let mut eof = false;
-    let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(plan.num_clips);
-
-    req.stage("encoding_draft");
-    for c in 0..plan.num_clips {
-        req.check_cancelled()?;
-        clip_rgb.clear();
-        for _ in 0..clip_len {
-            if !eof {
-                if reader
-                    .read_next_frame_into(&mut frame_buf)
-                    .map_err(|e| invalid_op("Mp4FrameStreamReader::read_next_frame_into", e))?
-                {
-                    if frame_buf.len() != frame_bytes {
-                        return Err(invalid_op(
-                            "encode_upscale_draft_video",
-                            format!(
-                                "streamed draft frame len {} != expected {frame_bytes} ({draft_w}x{draft_h}x3)",
-                                frame_buf.len()
-                            ),
-                        ));
-                    }
-                    last_frame.clear();
-                    last_frame.extend_from_slice(&frame_buf);
-                    clip_rgb.extend_from_slice(&frame_buf);
-                    continue;
-                }
-                eof = true;
-            }
-            if last_frame.is_empty() {
-                return Err(invalid_op(
-                    "encode_upscale_draft_video",
-                    "source video decoded 0 frames",
-                ));
-            }
-            clip_rgb.extend_from_slice(&last_frame);
-        }
-        let ncthw = normalize_rgb8_frames_to_ncthw(
-            &clip_rgb,
-            clip_len,
-            draft_h as usize,
-            draft_w as usize,
-        )
-        .map_err(|e| invalid_op("normalize_rgb8_frames_to_ncthw", e))?;
-        let (m, msh) = encode_h3_vae_clip_f32(
-            req,
-            VAE_ENCODER_SLOT,
-            &meta.video_enc_cfg,
-            &ncthw,
-            [1, 3, clip_len, draft_h as usize, draft_w as usize],
-            meta.video_enc_dtype,
-            true,
-        )
-        .await
-        .map_err(|e| e.into_author_error("h3_vae_encode_draft_clip"))?;
-        clip_moments.push((m, msh.to_vec()));
-        req.progress(c + 1, plan.num_clips, "encoding_draft");
-    }
-    drop(reader);
-    let token_drop = if plan.single_frame { 0 } else { plan.token_drop };
-    let (z, z_shape) = finish_h3_vae_condition_from_clip_moments(
+    let mut frames = DraftFrames::open(src, draft_hw)?;
+    encode_visual_condition_on_request(
+        req,
         &meta.video_enc_cfg,
-        clip_moments,
-        token_drop,
-        Some(CONDITION_POSTERIOR_SEED),
+        meta.video_enc_dtype,
+        &mut |_, count| frames.next(count).map_err(|e| e.into_author_error("frames of the draft")),
+        aligned_frames,
+        draft_h,
+        draft_w,
+        "encoding_draft",
     )
-    .map_err(|e| e.into_author_error("h3_vae_finish_draft"))?;
-    Ok((z_shape, z))
+    .await
 }
 
 struct H3UpscaleLeaderLocal<'r> {
@@ -388,8 +301,7 @@ async fn prepare_h3_upscale_on_request<'r>(
             "this video is {}x{}, already {:?}: it comes back as it is",
             src.orig_width, src.orig_height, up_req.resolution
         ));
-        let mp4_bytes = fs::read(&src.path)
-            .map_err(|e| invalid_op("read_upscale_passthrough_mp4", e))?;
+        let mp4_bytes = fs::read(&src.path).map_err(|e| unreadable(&src.path, e))?;
         return Ok(LeaderPrep::ShortCircuit(MinimaxH3ExecOutput {
             mp4_bytes,
             has_audio: src.audio_stereo.is_some(),
@@ -564,6 +476,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
         return Err(invalid_op("execute_minimax_h3_upscale", format!("expected 2 plan tensors, got {}", dplan.tensors.len())));
     }
     let (silent_audio_rows, video_rows) = (dplan.tensors[0].to_f32()?, dplan.tensors[1].to_f32()?);
+    drop(dplan.tensors);
     let (is_leader, is_distributed) = (req.distributed().is_leader(), req.distributed().is_distributed());
     let hs_dev = req
         .distributed()
@@ -653,6 +566,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     }
     let refined_ncthw = unpatchify_video_latents(&video_rows, v_channels, latent_frames, target_lat_h, target_lat_w)
         .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
+    drop(video_rows);
 
     req.stage("decoding");
     let out_mp4_path = local.work_dir.join("minimax-h3-upscale.mp4");
@@ -747,4 +661,34 @@ pub async fn execute_minimax_h3_upscale_on_request<'r>(
         DistributedRun::Leader(out) => out,
         DistributedRun::FollowerDone => MinimaxH3ExecOutput::follower_completed(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use strassen_media::mux::mux_rgb8_mp4_bytes;
+    use strassen_media::video::decode_video_file_packed_rgb8_with_audio;
+
+    use super::*;
+
+    /// 20 frames for a draft of 22: the last one stays.
+    #[test]
+    fn a_draft_read_clip_by_clip_is_the_one_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.mp4");
+        let (width, height, frames) = (96usize, 64usize, 20usize);
+        let picture: Vec<u8> = (0..frames * height * width * 3).map(|i| ((i / 3 % width) * 2 + i / (3 * width * height) * 9 + i % 3 * 40) as u8).collect();
+        mux_rgb8_mp4_bytes(Mp4StreamWriterConfig::new(&path, width as u32, height as u32).with_fps(24), &picture, frames, None, true).unwrap();
+        let src = probe_upscale_source_video(&MediaSource::Staged(path.clone())).unwrap();
+        assert_eq!((src.orig_width, src.orig_height, src.orig_frames, src.fps), (96, 64, frames, (24, 1)));
+
+        let whole = decode_video_file_packed_rgb8_with_audio(&path, None).unwrap();
+        let shown: Vec<usize> = (0..22).map(|frame: usize| frame.min(frames - 1)).collect();
+        let draft = fit_resampled_rgb8_frames(&whole.data, frames, &shown, (96, 64), (32, 48), FrameFit::Cover).unwrap();
+        let mut by_clip = DraftFrames::open(&src, (48, 32)).unwrap();
+        for (from, count) in [(0, 17), (17, 5)] {
+            let frame = 32 * 48 * 3;
+            let expected = normalize_rgb8_frames_to_ncthw(&draft[from * frame..(from + count) * frame], count, 48, 32).unwrap();
+            assert!(by_clip.next(count).unwrap() == expected, "from frame {from} on");
+        }
+    }
 }

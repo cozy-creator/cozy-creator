@@ -459,7 +459,7 @@ impl InProcessHost {
                 ::api::machine::Broken { code: code.into(), message }
             });
             if let Some(broken) = &broken {
-                lifecycle.broken(&broken.message);
+                lifecycle.broken(broken.clone());
             }
             updates.set_sidecar_context(
                 grant.home.clone(),

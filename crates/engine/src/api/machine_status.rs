@@ -261,7 +261,8 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
         },
         boot_id: identity.authority.boot_id.clone(),
         workload_key: crate::hub::workload_key().thumbprint().into(),
-        receipt: identity.readiness.facts().unwrap_or_default(),
+        // A rental on which nothing can run is never ready, so its Hub doesn't accept it, and nobody pays for it (th-482).
+        receipt: identity.readiness.facts().filter(|_| identity.broken.is_none() || !identity.authority.rental).unwrap_or_default(),
         reach_addresses: identity.reach_addresses.read().unwrap().clone(),
         swap: Some(crate::sealed_vault::swap()),
         ..Default::default()
@@ -473,7 +474,7 @@ fn drives_display(uuid: &str) -> bool {
     platform::gpu::cached_display_active(uuid).unwrap_or(false)
 }
 
-/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and its memory: read once.
+/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and the memory it may use: read once.
 fn host() -> &'static (String, u64) {
     static HOST: std::sync::OnceLock<(String, u64)> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
@@ -491,7 +492,7 @@ fn host() -> &'static (String, u64) {
             (true, false) => String::new(),
         };
         let os: String = os.chars().filter(|c| c.is_ascii_alphanumeric() || " ._()+/-".contains(*c)).take(64).collect();
-        (os, u64::try_from(platform::contain::host_memory::total()).unwrap_or(0))
+        (os, platform::contain::host_memory::computer().unwrap_or(0))
     })
 }
 
@@ -616,12 +617,7 @@ fn picture(
             crate::machine::player::endpoint(bound, &identity.player, cert_der)
         }),
         engine_pid: std::process::id(),
-        broken: identity.broken.clone().or_else(|| {
-            lifecycle.broken_reason().map(|message| v1::Broken {
-                code: "gpu_driver_wedged".into(),
-                message,
-            })
-        }),
+        broken: identity.broken.clone().or_else(|| lifecycle.broken_reason()),
         queue: Some(queue),
         times: Some(times),
         link_bytes_per_s: link,

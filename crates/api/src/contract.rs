@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use crate::interface::{Callable, Constraints, Field, Interface, Struct, Type, Wire};
+use crate::interface::{Callable, Constraints, Field, GoesOn, Interface, Struct, Type, Wire};
 
 /// One concrete invocation: required terms bare, optional ones bracketed. A conversion reads its
 /// input model and the repository it writes first.
@@ -216,6 +216,9 @@ fn fields(
 ) {
     for field in fields {
         let _ = write!(out, "{indent}{}", signature(field));
+        if let Some(longest) = callable.goes_on.as_ref().filter(|on| request && on.length == field.name).and_then(GoesOn::longest) {
+            let _ = write!(out, " (in one go; up to {longest} in several)");
+        }
         let defaults = &callable.invocable.defaults;
         let default = defaults
             .get(&format!("{path}/{}", field.name))

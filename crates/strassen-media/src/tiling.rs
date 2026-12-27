@@ -1134,208 +1134,109 @@ fn f16_to_f32_lut() -> &'static [f32] {
     LUT.get_or_init(|| (0..65_536u32).map(|b| f16_bits_to_f32(b as u16)).collect())
 }
 
-/// Zero-copy single-pass Rayon spatial tile stitch directly from batched raw 16-bit (`BF16` or
-/// `FP16`) bytes (`[num_rows * num_cols, C, T, th, tw]` for 5D video or `[num_rows * num_cols, C, th, tw]`
-/// for 4D image) into a contiguous `f32` `[1, C, T, pix_h, pix_w]` / `[1, C, pix_h, pix_w]` buffer.
-///
-/// Mathematically identical to [`stitch_tiles_f32`] while eliminating `to_f32()`, per-tile
-/// `slice_axis_f32()`, and intermediate row/column `blend_f32()`/`concat_axis_f32()` allocations.
-pub fn stitch_batched_tiles_16bit_to_ncthw_f32(
-    raw_16bit: &[u8],
-    is_fp16: bool,
-    tile_batch_shape: &[usize],
-    num_rows: usize,
-    num_cols: usize,
-    height_overlaps: &[usize],
-    width_overlaps: &[usize],
-) -> Result<(Vec<f32>, Vec<usize>)> {
-    let ndim = tile_batch_shape.len();
-    if ndim != 4 && ndim != 5 {
-        return Err(MediaError::Geometry(format!(
-            "stitch_batched_tiles_16bit_to_ncthw_f32 expects 4D or 5D shape, got {tile_batch_shape:?}"
-        )));
-    }
-    if num_rows == 0 || num_cols == 0 {
-        return Err(MediaError::Geometry(format!(
-            "stitch_batched_tiles_16bit_to_ncthw_f32 requires positive grid dimensions, got {num_rows}x{num_cols}"
-        )));
-    }
-    let num_tiles = num_rows
-        .checked_mul(num_cols)
-        .ok_or_else(|| MediaError::Geometry("batched tile grid count overflow".into()))?;
-    if tile_batch_shape[0] != num_tiles {
-        return Err(MediaError::Geometry(format!(
-            "batched tile count {} != {num_rows}x{num_cols}",
-            tile_batch_shape[0]
-        )));
-    }
-    if height_overlaps.len() + 1 != num_rows || width_overlaps.len() + 1 != num_cols {
-        return Err(MediaError::Geometry(format!(
-            "stitch_batched_tiles_16bit_to_ncthw_f32 overlap counts ({}, {}) != ({}, {})",
-            height_overlaps.len(),
-            width_overlaps.len(),
-            num_rows - 1,
-            num_cols - 1
-        )));
-    }
-    let th = tile_batch_shape[ndim - 2];
-    let tw = tile_batch_shape[ndim - 1];
-    if th == 0 || tw == 0 {
-        return Err(MediaError::Geometry(format!(
-            "stitch_batched_tiles_16bit_to_ncthw_f32 requires positive tile spatial dims, got {th}x{tw}"
-        )));
-    }
-    let planes: usize = tile_batch_shape[1..ndim - 2]
-        .iter()
-        .copied()
-        .try_fold(1usize, |acc, d| acc.checked_mul(d))
-        .ok_or_else(|| MediaError::Geometry("batched tile plane count overflow".into()))?;
-    let tile_hw = th
-        .checked_mul(tw)
-        .ok_or_else(|| MediaError::Geometry("batched tile area overflow".into()))?;
-    let tile_stride = planes
-        .checked_mul(tile_hw)
-        .ok_or_else(|| MediaError::Geometry("batched tile stride overflow".into()))?;
-    let expected_bytes = num_tiles
-        .checked_mul(tile_stride)
-        .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| MediaError::Geometry("batched tile buffer byte length overflow".into()))?;
-    if raw_16bit.len() != expected_bytes {
-        return Err(MediaError::Geometry(format!(
-            "stitch_batched_tiles_16bit_to_ncthw_f32 buffer len {} != expected {expected_bytes}",
-            raw_16bit.len()
-        )));
-    }
+/// How the numbers of decoded tiles lie in their bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileNumbers {
+    Bf16,
+    F16,
+    F32,
+}
 
-    let f16_lut = is_fp16.then(f16_to_f32_lut);
-    let read_val = |elem_idx: usize| -> f32 {
-        let b = elem_idx * 2;
-        let bits = u16::from_le_bytes([raw_16bit[b], raw_16bit[b + 1]]);
-        match f16_lut {
-            Some(lut) => lut[bits as usize],
-            None => f32::from_bits(u32::from(bits) << 16),
+impl TileNumbers {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Bf16 | Self::F16 => 2,
+            Self::F32 => 4,
         }
-    };
+    }
 
-    let mut row_eff = Vec::with_capacity(num_rows);
-    let mut row_base = Vec::with_capacity(num_rows);
-    let mut pix_h = 0usize;
-    for r in 0..num_rows {
-        let trim = if r + 1 < num_rows { height_overlaps[r] } else { 0 };
-        if trim >= th {
+    /// The numbers in `bytes`.
+    pub fn read(self, bytes: &[u8]) -> Vec<f32> {
+        match self {
+            Self::Bf16 => bytes.as_chunks().0.iter().map(|&two| f32::from_bits(u32::from(u16::from_le_bytes(two)) << 16)).collect(),
+            Self::F16 => {
+                let lut = f16_to_f32_lut();
+                bytes.as_chunks().0.iter().map(|&two| lut[usize::from(u16::from_le_bytes(two))]).collect()
+            }
+            Self::F32 => bytes.as_chunks().0.iter().map(|&four| f32::from_le_bytes(four)).collect(),
+        }
+    }
+}
+
+/// The rows of pixels that one row of tiles adds to a picture or a clip, as [`stitch_tiles_f32`] makes them.
+#[derive(Debug, Clone, Copy)]
+pub struct TileRow<'a> {
+    /// `[columns, planes, height, width]`
+    pub tiles: &'a [u8],
+    pub numbers: TileNumbers,
+    pub planes: usize,
+    pub tile: (usize, usize),
+    /// The row of tiles above it, whose lowest rows of pixels lie under this one's first.
+    pub above: Option<(&'a [u8], usize)>,
+    /// So many of its lowest rows of pixels lie under the next row of tiles, which blends them.
+    pub below: usize,
+    pub width_overlaps: &'a [usize],
+}
+
+impl TileRow<'_> {
+    /// `[planes, rows, width]`
+    pub fn stitch(&self) -> Result<Vec<f32>> {
+        let read_u16 = |bytes: &[u8], at: usize| u16::from_le_bytes([bytes[2 * at], bytes[2 * at + 1]]);
+        match self.numbers {
+            TileNumbers::Bf16 => self.stitch_with(|bytes, at| f32::from_bits(u32::from(read_u16(bytes, at)) << 16)),
+            TileNumbers::F16 => {
+                let lut = f16_to_f32_lut();
+                self.stitch_with(|bytes, at| lut[usize::from(read_u16(bytes, at))])
+            }
+            TileNumbers::F32 => self.stitch_with(|bytes, at| f32::from_le_bytes([bytes[4 * at], bytes[4 * at + 1], bytes[4 * at + 2], bytes[4 * at + 3]])),
+        }
+    }
+
+    fn stitch_with(&self, read: impl Fn(&[u8], usize) -> f32 + Sync) -> Result<Vec<f32>> {
+        let (th, tw) = self.tile;
+        let columns = self.width_overlaps.len() + 1;
+        let hidden = self.above.map_or(0, |(_, rows)| rows);
+        let bytes = [columns, self.planes, th, tw, self.numbers.bytes()].iter().try_fold(1usize, |all, &n| all.checked_mul(n));
+        let fits = |tiles: &[u8]| Some(tiles.len()) == bytes;
+        if self.below >= th || hidden > th || self.width_overlaps.iter().any(|&overlap| overlap >= tw) || !fits(self.tiles) || self.above.is_some_and(|(above, _)| !fits(above)) {
             return Err(MediaError::Geometry(format!(
-                "height overlap {trim} >= tile height {th}"
+                "a row of {columns} tiles of {th}x{tw} with {} planes, {hidden} rows under the one above and {} under the next, doesn't fit its {} bytes",
+                self.planes,
+                self.below,
+                self.tiles.len()
             )));
         }
-        row_base.push(pix_h);
-        let eff = th - trim;
-        row_eff.push(eff);
-        pix_h += eff;
-    }
-
-    let mut col_eff = Vec::with_capacity(num_cols);
-    let mut col_base = Vec::with_capacity(num_cols);
-    let mut pix_w = 0usize;
-    for c in 0..num_cols {
-        let trim = if c + 1 < num_cols { width_overlaps[c] } else { 0 };
-        if trim >= tw {
-            return Err(MediaError::Geometry(format!(
-                "width overlap {trim} >= tile width {tw}"
-            )));
-        }
-        col_base.push(pix_w);
-        let eff = tw - trim;
-        col_eff.push(eff);
-        pix_w += eff;
-    }
-
-    let y_weights: Vec<(Vec<f32>, Vec<f32>)> = height_overlaps
-        .iter()
-        .map(|&ov| linear_blend_weights(ov))
-        .collect();
-    let x_weights: Vec<(Vec<f32>, Vec<f32>)> = width_overlaps
-        .iter()
-        .map(|&ov| linear_blend_weights(ov))
-        .collect();
-
-    let out_plane = pix_h * pix_w;
-    let mut out = vec![0.0f32; planes * out_plane];
-    out.par_chunks_mut(out_plane).enumerate().for_each(|(p, dst_plane)| {
-        let p_off = p * tile_hw;
-        for r in 0..num_rows {
-            let ov_y = if r > 0 { height_overlaps[r - 1] } else { 0 };
-            let y0_out = row_base[r];
-            for ly in 0..row_eff[r] {
-                let dst_row = &mut dst_plane[(y0_out + ly) * pix_w..(y0_out + ly + 1) * pix_w];
-                let blend_y = r > 0 && ly < ov_y;
-                let (wy_a, wy_b) = if blend_y {
-                    (y_weights[r - 1].0[ly], y_weights[r - 1].1[ly])
-                } else {
-                    (0.0, 1.0)
-                };
-                let prev_ly = if blend_y { th - ov_y + ly } else { 0 };
-                for c in 0..num_cols {
-                    let ov_x = if c > 0 { width_overlaps[c - 1] } else { 0 };
-                    let x0_out = col_base[c];
-                    let tile_cur_row = (r * num_cols + c) * tile_stride + p_off + ly * tw;
-                    let tile_up_row = if blend_y {
-                        ((r - 1) * num_cols + c) * tile_stride + p_off + prev_ly * tw
-                    } else {
-                        0
-                    };
-                    let tile_left_row = if c > 0 {
-                        (r * num_cols + (c - 1)) * tile_stride + p_off + ly * tw + (tw - ov_x)
-                    } else {
-                        0
-                    };
-                    let dst_seg = &mut dst_row[x0_out..x0_out + col_eff[c]];
-                    if !blend_y && c == 0 {
-                        for lx in 0..col_eff[c] {
-                            dst_seg[lx] = read_val(tile_cur_row + lx);
+        let shown: Vec<usize> = (0..columns).map(|c| tw - self.width_overlaps.get(c).copied().unwrap_or(0)).collect();
+        let (rows, width) = (th - self.below, shown.iter().sum::<usize>());
+        let down = linear_blend_weights(hidden);
+        let across: Vec<_> = self.width_overlaps.iter().map(|&overlap| linear_blend_weights(overlap)).collect();
+        let tile_stride = self.planes * th * tw;
+        let mut out = vec![0.0_f32; self.planes * rows * width];
+        out.par_chunks_mut(rows * width).enumerate().for_each(|(plane, out)| {
+            for (y, out) in out.chunks_exact_mut(width).enumerate() {
+                let at = |c: usize, y: usize| c * tile_stride + (plane * th + y) * tw;
+                let mut left = 0;
+                for c in 0..columns {
+                    let out = &mut out[left..left + shown[c]];
+                    left += shown[c];
+                    let here = at(c, y);
+                    match self.above.filter(|_| y < hidden) {
+                        Some((above, _)) => {
+                            let (up, a, b) = (at(c, th - hidden + y), down.0[y], down.1[y]);
+                            out.iter_mut().enumerate().for_each(|(x, out)| *out = read(above, up + x) * a + read(self.tiles, here + x) * b);
                         }
-                    } else if !blend_y {
-                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
-                        let ov_len = ov_x.min(col_eff[c]);
-                        for lx in 0..ov_len {
-                            let cur = read_val(tile_cur_row + lx);
-                            let left = read_val(tile_left_row + lx);
-                            dst_seg[lx] = left * wx_a[lx] + cur * wx_b[lx];
-                        }
-                        for lx in ov_len..col_eff[c] {
-                            dst_seg[lx] = read_val(tile_cur_row + lx);
-                        }
-                    } else if c == 0 {
-                        for lx in 0..col_eff[c] {
-                            let cur = read_val(tile_cur_row + lx);
-                            let up = read_val(tile_up_row + lx);
-                            dst_seg[lx] = up * wy_a + cur * wy_b;
-                        }
-                    } else {
-                        let (wx_a, wx_b) = (&x_weights[c - 1].0, &x_weights[c - 1].1);
-                        let ov_len = ov_x.min(col_eff[c]);
-                        for lx in 0..ov_len {
-                            let cur = read_val(tile_cur_row + lx);
-                            let up = read_val(tile_up_row + lx);
-                            let v = up * wy_a + cur * wy_b;
-                            let left = read_val(tile_left_row + lx);
-                            dst_seg[lx] = left * wx_a[lx] + v * wx_b[lx];
-                        }
-                        for lx in ov_len..col_eff[c] {
-                            let cur = read_val(tile_cur_row + lx);
-                            let up = read_val(tile_up_row + lx);
-                            dst_seg[lx] = up * wy_a + cur * wy_b;
-                        }
+                        None => out.iter_mut().enumerate().for_each(|(x, out)| *out = read(self.tiles, here + x)),
+                    }
+                    if c > 0 {
+                        let (overlap, (a, b)) = (self.width_overlaps[c - 1], &across[c - 1]);
+                        let before = at(c - 1, y) + tw - overlap;
+                        out.iter_mut().take(overlap).enumerate().for_each(|(x, out)| *out = read(self.tiles, before + x) * a[x] + *out * b[x]);
                     }
                 }
             }
-        }
-    });
-
-    let mut out_shape = tile_batch_shape.to_vec();
-    out_shape[0] = 1;
-    out_shape[ndim - 2] = pix_h;
-    out_shape[ndim - 1] = pix_w;
-    Ok((out, out_shape))
+        });
+        Ok(out)
+    }
 }
 
 // ============================================================================
@@ -1692,7 +1593,7 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Deterministic SplitMix64 + Box-Muller `N(0, 1)` generator bit-identical to
-/// `strassen_components::fixture::DeterministicNormalRng`.
+/// `strassen::noise::DeterministicNormalRng`.
 struct PosteriorNormalRng {
     state: u64,
     spare: Option<f64>,
@@ -1874,7 +1775,7 @@ mod tests {
     }
 
     #[test]
-    fn blend_f32_and_stitch_batched_16bit_match_stitch_tiles_f32_bit_exact() {
+    fn blend_f32_and_a_row_of_tiles_match_stitch_tiles_f32_bit_exact() {
         // Direct blend_f32 exact formula check
         let a = vec![10.0_f32, 20.0, 30.0, 40.0];
         let b = vec![1.0_f32, 2.0, 3.0, 4.0];
@@ -1885,68 +1786,45 @@ mod tests {
         assert_eq!(blended, vec![30.0, 21.0, 3.0, 4.0]);
         assert_eq!(blend_f32(&a, &[1, 4], &b, &[1, 4], 0, -1).unwrap().0, b);
 
-        // 5D video & 4D image parity between stitch_batched_tiles_16bit_to_ncthw_f32 and stitch_tiles_f32
-        let num_rows = 2usize;
-        let num_cols = 3usize;
-        let height_overlaps = [2usize];
-        let width_overlaps = [2usize, 3usize];
-        let th = 6usize;
-        let tw = 8usize;
-
-        for (shape, is_fp16) in [
-            (vec![num_rows * num_cols, 3, 2, th, tw], false),
-            (vec![num_rows * num_cols, 3, 2, th, tw], true),
-            (vec![num_rows * num_cols, 3, th, tw], false),
-            (vec![num_rows * num_cols, 3, th, tw], true),
-        ] {
-            let total_elems: usize = shape.iter().product();
-            let mut raw = Vec::with_capacity(total_elems * 2);
-            let mut decoded_all = Vec::with_capacity(total_elems);
-            for i in 0..total_elems {
-                let v = ((i as f32 * 0.137).sin()) * 1.75 - 0.25;
-                let bits: u16 = if is_fp16 {
-                    f32_to_f16_bits(v)
-                } else {
-                    (v.to_bits() >> 16) as u16
-                };
-                raw.extend_from_slice(&bits.to_le_bytes());
-                decoded_all.push(if is_fp16 {
-                    f16_bits_to_f32(bits)
-                } else {
-                    f32::from_bits(u32::from(bits) << 16)
-                });
-            }
-
-            let (fast, fast_sh) = stitch_batched_tiles_16bit_to_ncthw_f32(
-                &raw,
-                is_fp16,
-                &shape,
-                num_rows,
-                num_cols,
-                &height_overlaps,
-                &width_overlaps,
-            )
-            .unwrap();
-
-            let mut tile_grid = Vec::with_capacity(num_rows);
-            for r in 0..num_rows {
-                let mut row = Vec::with_capacity(num_cols);
-                for c in 0..num_cols {
-                    row.push(slice_axis_f32(&decoded_all, &shape, 0, r * num_cols + c, 1).unwrap());
+        // The middle row and column show less than what lies under the one before.
+        let (height_overlaps, width_overlaps) = ([4usize, 3], [5usize, 4]);
+        let (rows, columns, tile) = (3, 3, (6usize, 8usize));
+        for frames in [1usize, 2] {
+            for numbers in [TileNumbers::Bf16, TileNumbers::F16, TileNumbers::F32] {
+                let planes = 3 * frames;
+                let shape = [rows * columns, planes, tile.0, tile.1];
+                let (mut raw, mut values) = (Vec::new(), Vec::new());
+                for i in 0..shape.iter().product::<usize>() {
+                    let v = (i as f32 * 0.137).sin() * 1.75 - 0.25;
+                    let v = match numbers {
+                        TileNumbers::Bf16 => f32::from_bits(v.to_bits() & 0xFFFF_0000),
+                        TileNumbers::F16 => f16_bits_to_f32(f32_to_f16_bits(v)),
+                        TileNumbers::F32 => v,
+                    };
+                    match numbers {
+                        TileNumbers::Bf16 => raw.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes()),
+                        TileNumbers::F16 => raw.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes()),
+                        TileNumbers::F32 => raw.extend_from_slice(&v.to_le_bytes()),
+                    }
+                    values.push(v);
                 }
-                tile_grid.push(row);
-            }
-            let (ref_buf, ref_sh) =
-                stitch_tiles_f32(&tile_grid, &height_overlaps, &width_overlaps).unwrap();
-
-            assert_eq!(fast_sh, ref_sh);
-            assert_eq!(fast.len(), ref_buf.len());
-            for (idx, (&fv, &rv)) in fast.iter().zip(ref_buf.iter()).enumerate() {
-                assert_eq!(
-                    fv.to_bits(),
-                    rv.to_bits(),
-                    "bit mismatch at idx={idx} for shape={shape:?} is_fp16={is_fp16}: {fv} vs {rv}"
-                );
+                let tile_of = |r: usize, c: usize| slice_axis_f32(&values, &shape, 0, r * columns + c, 1).unwrap();
+                let grid: Vec<Vec<_>> = (0..rows).map(|r| (0..columns).map(|c| tile_of(r, c)).collect()).collect();
+                let (whole, whole_shape) = stitch_tiles_f32(&grid, &height_overlaps, &width_overlaps).unwrap();
+                let row_of = |r: usize| &raw[r * raw.len() / rows..(r + 1) * raw.len() / rows];
+                let mut top = 0;
+                for r in 0..rows {
+                    let above = r.checked_sub(1).map(|up| (row_of(up), height_overlaps[up]));
+                    let below = height_overlaps.get(r).copied().unwrap_or(0);
+                    let row = TileRow { tiles: row_of(r), numbers, planes, tile, above, below, width_overlaps: &width_overlaps };
+                    let (made, tall) = (row.stitch().unwrap(), tile.0 - below);
+                    let (expected, _) = slice_axis_f32(&whole, &whole_shape, 2, top, tall).unwrap();
+                    assert!(made.iter().map(|v| v.to_bits()).eq(expected.iter().map(|v| v.to_bits())), "{numbers:?}, {frames} frames, row {r}");
+                    top += tall;
+                }
+                assert_eq!(top, whole_shape[2]);
+                let short = TileRow { tiles: &raw[..1], numbers, planes, tile, above: None, below: 2, width_overlaps: &width_overlaps };
+                assert!(short.stitch().is_err());
             }
         }
     }

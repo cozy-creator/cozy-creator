@@ -47,7 +47,7 @@ use crate::pdd::AdalnTableLayout;
 use crate::runner::{
     H3AdalnSource, H3DitBlockSpec, H3PackRun, H3PackedSegment, H3Ref2VaStepSpec,
     PrecomputedAdalnTables, detect_outlier_key_blocks, forward_h3_ref2va_dit_velocities,
-    linear_auto_cast, load_h3_block_norm_weights_from_store,
+    load_h3_block_norm_weights_from_store,
 };
 use crate::video_vae::decoder::{H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
 use crate::{
@@ -657,11 +657,6 @@ pub(crate) fn build_h3_times_sampler(
     Ok(sampler)
 }
 
-#[inline]
-fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
-    if ops.dtype(v)? != target { ops.cast(v, target) } else { Ok(v) }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn h3_image_step_forward<'g>(
     ops: &Ops<'g>,
@@ -794,11 +789,11 @@ pub(crate) async fn sample_h3_image_dit<'r>(
             req.compute(&(refined_text, cond_dev.as_ref()), |ops, (txt_v, cv_opt)| {
                 let mut parts = Vec::with_capacity(2);
                 if params.text_len > 0 {
-                    parts.push(cast_if_needed(ops, txt_v, DType::Bf16)?);
+                    parts.push(ops.cast_if_needed(txt_v, DType::Bf16)?);
                 }
                 if let Some(cv) = cv_opt && params.cond_len > 0 {
-                    let c_h = linear_auto_cast(ops, "proj_in", cv, h_dim, BiasMode::Required)?;
-                    parts.push(cast_if_needed(ops, c_h, DType::Bf16)?);
+                    let c_h = ops.linear_bias_auto_cast("proj_in", cv, h_dim)?;
+                    parts.push(ops.cast_if_needed(c_h, DType::Bf16)?);
                 }
                 if parts.len() == 1 { Ok(parts[0]) } else { ops.concat(&parts, 0) }
             })

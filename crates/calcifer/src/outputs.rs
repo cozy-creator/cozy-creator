@@ -428,7 +428,7 @@ impl Calcifer {
         let mut pause = Pause::default();
         let mut wrong: HashMap<(String, u32, u64), u32> = HashMap::new();
         loop {
-            if self.waits_for_folder(id) { return; }
+            if self.waits_for_folder(id) { return self.export_ends(id, wake); }
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
@@ -544,6 +544,14 @@ impl Calcifer {
                 false => pause.reset(),
             }
         }
+    }
+
+    /// The run's exporter that `wake` wakes ends: the next `export` starts another. Not the one that took its place.
+    fn export_ends(&self, id: &RunId, wake: &Notify) {
+        let mut runs = lock(&self.exports.runs);
+        if !runs.get(id).is_some_and(|its| std::ptr::eq(Arc::as_ptr(its), wake)) { return; }
+        runs.remove(id);
+        lock(&self.exports.tasks).remove(id);
     }
 
     /// The run and its first `LANES` outputs to export; none ends the exporter, under the lock

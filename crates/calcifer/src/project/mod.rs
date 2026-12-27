@@ -134,7 +134,7 @@ use api::{
     machine as v1,
     calcifer::project::{
         Approve, Approved, Asked, Asset as Row, Cancel, Cancelled, Cut, File as Listing, Import, Imported, Job, JobState, Known, Machines as ProjectMachines, AppearanceKept as ProjectAppearance, Moved as ProjectMoved, Name as ProjectName, MainFile, Open, Opened,
-        NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
+        MissedRental, NoMachine, NoRoom, Orphan, Projects as Listed, Queued, QueuedNow, Reclaim, Reclaimed, Rename, Renamed, Rendered, Runs, Said, Standing as RowStanding, State as ProjectState, Unpin, Unpinned,
         TakeNow, Unused, VersionPrefix, Warning as ProjectWarning,
     },
 };
@@ -937,7 +937,7 @@ fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
 
 /// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
 fn went(api: &Api, ids: &[String]) {
-    for id in ids { left(api, id); }
+    for id in ids { left(api, id, None); }
     if let (Ok(Some(link)), Ok(runtime)) = (api.calcifer.link("local"), tokio::runtime::Handle::try_current()) {
         let ids = ids.to_vec();
         runtime.spawn(async move {
@@ -1590,8 +1590,9 @@ fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
 }
 
 /// Project `id` isn't where it was open any more: Calcifer stops following its runs (`retire_project`), and what opens it where it is now
-/// takes up what went on (`Projects::open`).
-pub(crate) fn left(api: &Api, id: &str) {
+/// takes up what went on (`Projects::open`). `from`: only if it wasn't opened anew since that opening of it.
+pub(crate) fn left(api: &Api, id: &str, from: Option<&RunOwner>) {
+    if from.is_some_and(|from| api.calcifer.open_elsewhere(from)) { return; }
     let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
     if api.calcifer.has_runs(id) || open.as_ref().is_some_and(|open| at_work(api, open)) {
         let moved = open.and_then(|open| Some((open.root.clone(), moved_to(api, &open)?)));
@@ -1600,7 +1601,7 @@ pub(crate) fn left(api: &Api, id: &str) {
         if moved.is_some() { *known = moved; }
     }
     crate::runs::files::leave(id, None);
-    api.calcifer.folder_moved(id);
+    api.calcifer.folder_moved(id, from);
 }
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
@@ -1610,7 +1611,7 @@ fn stop(api: &Api, open: &Arc<Project>) -> Result<(), Error> {
     let _one = open.stopping.lock().expect("stopping lock");
     let still = api.projects.open.lock().expect("projects lock").get(&open.id).is_some_and(|now| now.as_ptr() == Arc::as_ptr(open));
     if !still { return Ok(()); }
-    left(api, &open.id);
+    left(api, &open.id, None);
     open.stops();
     api.projects.lingering.lock().expect("lingering lock").retain(|_, held| !Arc::ptr_eq(&held.project, open));
     crate::events::release_project_readers(&open.id);
@@ -2020,6 +2021,8 @@ struct Walker {
     /// Jobs none of whose machines can run them, by key, with the offer that says why (`placement::unable`): no room on its disk for
     /// their weights (cl-1175), or no GPU (cl-1279). They wait for one that can or a rental, nothing of them sent or downloaded.
     unable: HashMap<String, HeldBack>,
+    /// What became of the rental that a job was to go to, if that never came up, by key: said on its box until it's sent (cl-1799).
+    missed: HashMap<String, MissedRental>,
     /// What the walk log last said of each machine not answering, by name: said again only when it changes.
     silent: HashMap<String, String>,
     /// The runs whose version's files were on their way that have arrived, by number: each arrives once, by whichever looks first.
@@ -3891,9 +3894,7 @@ async fn render_scoped(api: &Arc<Api>, id: &str, asked: Runs, how: Terms<'_>) ->
                     return Err(Refusal(Error::new(Kind::Usage, "quote_unagreed", said).next(format!("cozy render {names} --on {}", On::New(sku.clone())))));
                 };
                 let order = api.machines.render_order(&plan.ask.target.hub, sku, gpus, agreed).await;
-                let card = order.sku.replace(['-', '_'], " ").to_uppercase();
-                let count = order.gpus.filter(|gpus| *gpus > 1).map(|gpus| format!("{gpus}× ")).unwrap_or_default();
-                let message = format!("Renting {count}{card} for this render: it renders there once it's up.");
+                let message = format!("Renting {} for this render: it renders there once it's up.", crate::rentals::cards(&order.sku, order.gpus));
                 plan.lines.push(Said { level: NoteLevel::Info, message, names: vec![] });
                 plan.ask.order = Some(order);
             }
@@ -4495,9 +4496,11 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
                 line: placement::no_room_line(short, "render"), why, detail, ways: placement::no_room_ways(short, "render"),
                 short: if waits { String::new() } else { ::api::room::bytes(short.short_bytes) }, machine: short.machine.to_string(), models,
                 rewriter: short.roomless.as_ref().and_then(|disk| disk.spared()),
+                missed: walker.missed.get(&job.key).cloned(),
             }
         });
-        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
+        let missed = walker.missed.get(&job.key).map(|missed| format!("{} ", missed.line)).unwrap_or_default();
+        let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: format!("{missed}{}", placement::unable_line(offer, "render")) });
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
     };
@@ -6664,6 +6667,7 @@ impl Walk {
                 roomless.push(Told::Said { message, name: Some(unsent.asset.clone()) });
             }
             walker.unplanned.remove(&unsent.key);
+            walker.missed.remove(&unsent.key);
             walker.placed.insert(unsent.key.clone(), Placed { offers: placement.offers, soonest: chosen });
         }
         for unsent in unsent.iter().filter(|unsent| unsent.ready) {
@@ -6673,6 +6677,9 @@ impl Walk {
             }
         }
         walker.placed.retain(|key, _| kept(key));
+        // It goes as its job is sent, or with it.
+        let Walker { missed, graph, .. } = &mut *walker;
+        missed.retain(|key, _| graph.id(key).is_some_and(|id| !matches!(graph.jobs[id].state, walker::State::Ended(_))));
         walker.unplanned.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.foreseen.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
         walker.starts.retain(|key, _| unsent.iter().any(|unsent| unsent.key == *key));
@@ -6782,6 +6789,8 @@ impl Walk {
             Some(job) => placement::Job { on: self.wider(target), rewrite: Some(rewrite), ..job.clone() },
             None => return false,
         };
+        // Its rental may have ended since it was sent there.
+        job.on.retain(|on| !matches!(on, On::Machine(name) if api.machines.ended_here(name)));
         let now = now_ms();
         let pictures: Vec<_> = placement::pictures(&api, &placement::machines_of(std::slice::from_ref(&job)), false, now).await.into_iter().flatten().collect();
         if placement::rewrite_without_room(&job, &pictures, now).is_none() {
@@ -7344,7 +7353,7 @@ impl Walk {
     fn in_place(&self) -> Result<(), Error> {
         if self.project.in_place() { return Ok(()); }
         let (root, api) = (&self.project.root, self.host.api());
-        if !api.calcifer.open_elsewhere(&RunOwner::of(&self.project, &api.calcifer)) { left(&api, &self.project.id); }
+        left(&api, &self.project.id, Some(&RunOwner::of(&self.project, &api.calcifer)));
         Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
     }
 
@@ -7850,9 +7859,18 @@ impl Walk {
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { no_room: true, .. }) if self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await => {
-                                    self.project.walker.lock().expect("walker lock").again.insert(key.clone());
-                                    return Ok(());
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
+                                    let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
+                                    if let Some(mut unsent) = unsent {
+                                        // Why, and what can be done, stands under it.
+                                        unsent.remedy = Some(std::mem::replace(&mut unsent.message, "The prompt couldn't be rewritten.".into()));
+                                        return Err(unsent);
+                                    }
+                                    if waits {
+                                        self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                                        return Ok(());
+                                    }
+                                    enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
@@ -8126,6 +8144,16 @@ impl Walk {
         match &sent {
             // The summary it waited for saw the stop first.
             Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
+            // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended (cl-1799): it's still owed,
+            // has its turn again, and the next plan says what it waits for. As often as a new rental never comes, else a few times.
+            Err(error) if error.code == UNSENT && (error.metadata.is_some() || self.place_again(&key)) => {
+                let mut walker = self.project.walker.lock().expect("walker lock");
+                if let Some(missed) = error.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
+                    walker.missed.insert(key.clone(), missed);
+                }
+                walker.again.insert(key.clone());
+                return Ok(());
+            }
             Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
             Ok(()) => {}
         }
@@ -8365,7 +8393,12 @@ impl Walk {
         let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
-        if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
+        let mut called = package.callable(&renderer.function).zip(whole);
+        if let Some((callable, whole)) = called.as_mut().filter(|(callable, whole)| crate::runs::goes::picks_up(callable, whole)) {
+            crate::runs::goes::heard_on_in(&self.host.api().calcifer, Some(&self.project.id), callable, whole);
+            submit.spec.payload = Some(crate::runs::bind::json_object(whole));
+        }
+        if let Some(mut goes) = called.and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
             if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
@@ -8658,15 +8691,23 @@ impl Walk {
     }
 
     /// Whether take `key`, whose `run` its machine refused as its disk has no room for the models, is owed again (cl-1762): its quote had
-    /// counted less than the machine says now, so it waits for that much room as any other take without room does.
+    /// counted less than the machine says now, so it waits for that much room as any other take without room does. So is one that no machine
+    /// took (`taken_back`): its box says what became of the rental it was to go to.
     fn roomless(&self, key: &str, run: &Run) -> Result<bool, Error> {
-        let needs = run.reason.as_ref().map_or(0, |reason| reason.needs_bytes);
-        let Some(frame) = run.machine.as_deref().filter(|_| needs > 0 && run.started_at_ms.is_none()).and_then(|machine| self.host.api().machines.frame(machine)) else { return Ok(false) };
+        let Some(reason) = run.reason.as_ref().filter(|_| run.started_at_ms.is_none()) else { return Ok(false) };
         let Some(job) = self.folder().walk_now()?.pending.get(key).map(|pending| pending.job_of(key).to_owned()) else { return Ok(false) };
-        match self.project.walker.lock().expect("walker lock").quotables.get_mut(&job) {
-            Some(quoted) => quoted.disk = Some(v1::DiskNeeds { worker_id: frame.node.worker_id, models_bytes: frame.node.models_bytes, bytes: needs }),
-            // Without its quote it would only be sent there again.
-            None => return Ok(false),
+        if reason.code == UNSENT {
+            let missed = self.host.api().machines.never_came(run);
+            let mut walker = self.project.walker.lock().expect("walker lock");
+            match missed { Some(missed) => walker.missed.insert(job, missed), None => walker.missed.remove(&job) };
+        } else {
+            let needs = reason.needs_bytes;
+            let Some(frame) = run.machine.as_deref().filter(|_| needs > 0).and_then(|machine| self.host.api().machines.frame(machine)) else { return Ok(false) };
+            match self.project.walker.lock().expect("walker lock").quotables.get_mut(&job) {
+                Some(quoted) => quoted.disk = Some(v1::DiskNeeds { worker_id: frame.node.worker_id, models_bytes: frame.node.models_bytes, bytes: needs }),
+                // Without its quote it would only be sent there again.
+                None => return Ok(false),
+            }
         }
         let mut again = false;
         self.folder().update_walk(|walk| {
@@ -9484,15 +9525,33 @@ fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
     Map::from_iter([("models".to_owned(), Value::Object(models))])
 }
 
+/// Whether `row`, which none of its machines can run any more, goes back to whoever asked for it, as `UNSENT` (cl-1799): a render to its
+/// walk (`Walk::roomless`), and what a render asks on its way too, its prompt's rewrite or Auto's choice (`Walk::send`). Its box says why
+/// it waits and what can be done, as if it had never been sent. One that has made part of a long shot waits here, and goes on from there.
+pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> bool {
+    let made = || api.calcifer.prompt(row).map_or(true, |prompt| prompt.goes.is_some_and(|goes| !goes.made.is_empty()));
+    if row.started_at_ms.is_some() || made() {
+        return false;
+    }
+    let project = || api.projects.now_open().into_iter().find(|project| project.id == row.owner).filter(|project| *project.walking.lock().expect("walking lock"));
+    let sent = |walk: folder::WalkFile| walk.pending.values().any(|pending| pending.run == row.number && !pending.stopped);
+    crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id) || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
+}
+
+/// Why a run ends that goes back to whoever asked for it (`taken_back`).
+pub(crate) const UNSENT: &str = "render_unsent";
+
 /// Where a job of Calcifer's queue may go (cl-1132): via `placement::candidates`.
 pub(crate) fn queue_set(api: &Arc<Api>, row: &crate::store::RunRow) -> Result<Vec<On>, Error> {
     let project = row.project_root.is_some().then_some(row.owner.as_str());
     Ok(crate::placement::candidates(api, &crate::placement::Work::for_project(project))?.machines)
 }
 
-/// Why a job of Calcifer's queue went nowhere (`queued_on`): it waits for what can change, or no machine will ever take it.
+/// Why a job of Calcifer's queue went nowhere (`queued_on`): it waits for what can change, none of its machines can run it as they are, or
+/// no machine will ever take it.
 pub(crate) enum Unplaced {
     Waits(String),
+    Unable(String),
     Never(v1::Reason),
 }
 
@@ -9560,7 +9619,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
     match placement::soonest(&offers, now) {
         Some(soonest) => Ok(well_placed(api, &offers, soonest, read.as_ref(), function, now)),
         // None of its machines can run it (cl-1175, cl-1279): why, with the rental.
-        None if !offers.is_empty() && offers.iter().all(Offer::unable) => Err(Unplaced::Waits(placement::unable(&offers).map(|held| placement::unable_line(held, "run")).unwrap_or_default())),
+        None if !offers.is_empty() && offers.iter().all(Offer::unable) => Err(Unplaced::Unable(placement::unable(&offers).map(|held| placement::unable_line(held, "run")).unwrap_or_default())),
         None => {
             // Every machine that answered refuses the request itself (`origin: request`): the same answer for good, so it fails with it.
             let request: Vec<&v1::Reason> = offers.iter().filter_map(|offer| offer.refusal.as_ref().filter(|reason| reason.origin == "request")).collect();

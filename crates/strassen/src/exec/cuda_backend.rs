@@ -217,6 +217,11 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
+    /// Frees `bytes` of the RAM that weights take which can be made or read again, or as much as there is. Returns how much.
+    fn give_ram(&self, _bytes: u64) -> u64 {
+        0
+    }
+
     /// Whether this byte source serves canonical packed device layouts
     /// ([`WeightEncoding::quant_layout`]) for encoded weights (`Int8`, `Fp8`, `NvFp4`).
     /// Defaults to `false` so unverified legacy sources are refused before `Ready` (`review-5400-ulysses-kernels` S4).
@@ -2754,6 +2759,11 @@ impl LiveExecBackend {
     /// Atomically flush the attached [`CostProfileStore`] to disk (`Ok(())` when unbound/in-memory).
     pub fn flush_cost_profile(&self) -> std::io::Result<()> {
         self.cost_tracker.flush()
+    }
+
+    /// [`WeightByteSource::give_ram`] of this backend's weights.
+    pub(crate) fn give_ram(&self, bytes: u64) -> u64 {
+        self.weight_source.as_ref().map_or(0, |source| source.give_ram(bytes))
     }
 
     /// Publish a new source version. Rebind even the same provider after changing

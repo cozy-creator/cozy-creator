@@ -30,7 +30,7 @@ pub use tiling::{
     f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
     normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,
     sample_posterior_f32, slice_axis_f32, split_tiles, split_tiles_with,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    stitch_tiles_f32,
 };
 
 use crate::{MinimaxH3Error, Result};
@@ -126,7 +126,7 @@ mod tests {
     fn lifted_strassen_media_f16_and_posterior_match_fixture_bit_exact() {
         for bits in 0..=u16::MAX {
             let a = strassen_media::tiling::f16_bits_to_f32(bits);
-            let b = strassen_components::fixture::f16_bits_to_f32(bits);
+            let b = strassen::diffusion::f16_bits_to_f32(bits);
             assert_eq!(a.to_bits(), b.to_bits(), "f16_bits_to_f32 mismatch at 0x{bits:04x}");
         }
         for v in [
@@ -146,7 +146,7 @@ mod tests {
             f32::NAN,
         ] {
             let a = strassen_media::tiling::f32_to_f16_bits(v);
-            let b = strassen_components::fixture::f32_to_f16_bits(v);
+            let b = strassen::diffusion::f32_to_f16_bits(v);
             assert_eq!(a, b, "f32_to_f16_bits mismatch at {v:?}");
         }
 

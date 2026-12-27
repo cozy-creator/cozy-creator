@@ -2871,7 +2871,7 @@ impl Machines {
     /// What calls no function (a package's install or sync, a model's download, a warm set) has no finish to quote (cl-1244): it
     /// takes the first of its machines that takes work now (`placement::takes`), as the install of a run naming none does. A job
     /// every machine refuses for the request itself fails with that refusal, once.
-    async fn place_unplaced(self: &Arc<Self>) {
+    pub(crate) async fn place_unplaced(self: &Arc<Self>) {
         let unplaced = match self.calcifer.unplaced() {
             Ok(unplaced) => unplaced,
             Err(e) => return warn!("reading unplaced runs: {e}"),
@@ -2901,6 +2901,18 @@ impl Machines {
                 Ok(_) => continue,
                 Err(Unplaced::Waits(why)) => {
                     self.calcifer.waiting(&run.id, why);
+                    continue;
+                }
+                Err(Unplaced::Unable(why)) => {
+                    if !crate::project::taken_back(&api, &run) {
+                        self.calcifer.waiting(&run.id, why);
+                        continue;
+                    }
+                    let missed = self.calcifer.run_now(&run.id).and_then(|run| self.never_came(&run));
+                    let reason = wire::Reason { code: crate::project::UNSENT.into(), message: missed.map_or(why, |missed| missed.line), ..Default::default() };
+                    if let Err(e) = self.calcifer.fail(&run.id, reason) {
+                        warn!(run = %run.id, "{e}");
+                    }
                     continue;
                 }
                 Err(Unplaced::Never(reason)) => {

@@ -742,17 +742,13 @@ pub(super) fn keep_step<'r>(
         let text = session.history.ids();
         match *bound {
             Bound::HostTable(i) => {
-                let history_kinds = session.history.kinds();
-                let token_kinds = history_kinds.get(cursor..cursor + n).unwrap_or(&[]);
                 looked_up.push(gather_host_table_bytes(
                     host.weight_resolver(),
                     &session.role,
                     &recorded.host_table_specs[i].spec,
                     text,
-                    history_kinds,
                     cursor,
                     step.ids,
-                    token_kinds,
                     n,
                 )?)
             }

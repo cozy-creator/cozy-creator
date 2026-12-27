@@ -1829,7 +1829,7 @@ platform: string,
  */
 os_release?: string,
 /**
- * Host memory in bytes; 0 when unread.
+ * Memory the node may use in bytes: its host's, or less where a container's limit is; 0 when unread.
  */
 memory_bytes?: number, phase: NodePhase,
 /**
@@ -2031,6 +2031,19 @@ on: Array<On>, };
  * A person says that a message goes: on from `after`, or as a conversation of its own, as soon as nothing goes on there.
  */
 export type MessageSend = { after?: string | null, on: Array<On>, };
+
+/**
+ * A rental that ended before it ever came up, though nobody ended it (cl-1799).
+ */
+export type MissedRental = {
+/**
+ * `The new RTX A4000 didn't come up and cost nothing: no rtx-a4000 x1 is on sale from any provider.`
+ */
+line: string,
+/**
+ * The card it was ordered with, and how many: what another try orders. None: not known, or as many as its order's default.
+ */
+sku?: string | null, gpus?: number | null, };
 
 /**
  * A model repository the machine holds.
@@ -2323,7 +2336,11 @@ models?: Array<Removable>,
  * The model that rewrites its prompt, where the render can go sooner without it
  * (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
  */
-rewriter?: string | null, };
+rewriter?: string | null,
+/**
+ * The machine that was rented for it and never came up, until it's sent again.
+ */
+missed?: MissedRental | null, };
 
 /**
  * Lifecycle phase of a node.
@@ -4145,7 +4162,11 @@ takes?: Array<string> | null,
 /**
  * A number's and a shape's ends.
  */
-min?: number | null, max?: number | null, step?: number | null,
+min?: number | null, max?: number | null,
+/**
+ * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
+ */
+longest?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */
