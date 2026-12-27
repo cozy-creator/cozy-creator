@@ -1521,13 +1521,14 @@ impl BenchReportArgs {
 
         let summary = generate_report(&cache, &out_dir, &cfg, &scorers)?;
         println!(
-            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={}) kernel_groups={} kernel_runs={} alerts={} integrity_warnings={} evals_computed={} assets={}",
+            "Generated benchmark report at {} | fal_pairs={} reg_cases={} comfy_cells={} (wins={} losses={} two_sizes={}) kernel_groups={} kernel_runs={} alerts={} integrity_warnings={} evals_computed={} assets={}",
             summary.index_html.display(),
             summary.fal_pairs,
             summary.regression_cases,
             summary.comfy_cells,
             summary.comfy_speed_wins,
             summary.comfy_speed_losses,
+            summary.comfy_sizes_differ,
             summary.kernel_sweep_groups,
             summary.kernel_sweep_runs,
             summary.kernel_alerts,

@@ -581,7 +581,8 @@ fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
 /// - Preserves (and promotes when needed) ViT decoder residual-stream LayerScale (`scale1`/`scale2`),
 ///   normalization (`norm1`/`norm2`/`norm_out`), and boundary projection (`post_quant_conv`,
 ///   `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never downcasting `F32` norms or
-///   LayerScales to `BF16`/`F16`, `cr-666`).
+///   LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own type: 36 blocks over all of
+///   its frames in `F32` make decoding nearly half as long again, without a visible gain.
 /// - Aligns only tiny (`<= 262_144` elements) mismatched block biases and encoder tensors via a
 ///   single batched parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
@@ -589,6 +590,7 @@ pub fn mount_h3_vae_on_store(
     slot: &str,
     ck: Arc<Checkpoint>,
     comp_name: &str,
+    video: bool,
 ) -> Result<strassen::DType> {
     if !ck.header().is_v2() {
         return Err(Error::Weights(
@@ -661,7 +663,7 @@ pub fn mount_h3_vae_on_store(
         {
             return None;
         }
-        if !is_encoder_slot {
+        if !is_encoder_slot && !(video && meta.key.starts_with("decoder.transformer_blocks.")) {
             if is_h3_vit_decoder_f32_tensor(&meta.key) {
                 let paired_encoded = meta.key.strip_suffix(".bias").is_some_and(|stem| {
                     comp.tensors.iter().any(|t| {
@@ -800,7 +802,7 @@ mod tests {
         let ck = Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap());
 
         let ws = CheckpointWeightStore::new();
-        let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae").unwrap();
+        let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae", false).unwrap();
         assert_eq!(dec_dt, strassen::DType::Bf16);
 
         for f32_key in [
@@ -840,7 +842,18 @@ mod tests {
         );
 
         // Encoder slot must keep GroupNorm weights aligned to native BF16 (CUDA GroupNorm is half-only).
-        let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae").unwrap();
+        // A video's blocks work in their own type, and only what surrounds them in F32.
+        mount_h3_vae_on_store(&ws, "video_decoder", Arc::clone(&ck), "vae", true).unwrap();
+        for (key, encoding) in [
+            ("decoder.transformer_blocks.0.norm1.weight", WeightEncoding::Bf16),
+            ("decoder.transformer_blocks.0.scale2", WeightEncoding::Bf16),
+            ("decoder.norm_out.weight", WeightEncoding::F32),
+            ("decoder.proj_out.weight", WeightEncoding::F32),
+        ] {
+            assert_eq!(ws.resolve("video_decoder", key).unwrap().encoding, encoding, "{key}");
+        }
+
+        let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae", false).unwrap();
         assert_eq!(enc_dt, strassen::DType::Bf16);
         assert_eq!(
             ws.resolve("vae_encoder", "encoder.down_blocks.0.resnets.0.norm1.weight").unwrap().encoding,

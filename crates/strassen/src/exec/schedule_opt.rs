@@ -1048,7 +1048,7 @@ pub(super) fn plan_analyzed_range(
         let Some((node, _, ins, outs, _)) = get_compute(idx) else {
             continue;
         };
-        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.by_segment.contains(input)) {
+        if node.outputs.len() != 1 || outs.len() != 1 || node.inputs.iter().any(|input| graph.unwritten.contains(input)) {
             continue;
         }
         let out_val = node.outputs[0];

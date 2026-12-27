@@ -34,11 +34,15 @@ async fn node(api: &Arc<Api>, project: &Project) -> Value {
 }
 
 /// A rewrite of the box `shot` as it is now, saved as a render and the page save one.
-fn rewritten(project: &Project) {
+fn rewritten(project: &Project) { rewritten_from(project, |basis| basis) }
+
+/// The same, saved as written from what `saved` makes of the box's basis.
+fn rewritten_from(project: &Project, saved: impl Fn(String) -> String) {
     let (doc, lock) = (Doc::load(&project.folder).unwrap(), project.folder.lock().unwrap());
-    let basis = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
-    let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis: basis.clone(), rewriter: Some("qwen4".into()), ..Default::default() };
-    assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, basis.as_deref(), entry).unwrap());
+    let now = doc.stand(&lock)[doc.find("shot").unwrap()].basis.clone();
+    let basis = now.clone().map(saved);
+    let entry = format::EnhancedPrompt { prompt: Some(REWRITTEN.into()), active: true, basis, rewriter: Some("qwen4".into()), ..Default::default() };
+    assert!(vlm_routes::persist_enhanced_prompt(&project.folder, "shot", TOOL, now.as_deref(), entry).unwrap());
 }
 
 /// `cozy run show --full` of an encrypted project's ended run that nothing else has open: it has the words the person typed.
@@ -116,6 +120,29 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
                 assert!(target.contains("prompt-enhancer/enhance"), "{said}: {target}");
                 assert!(!payload.to_string().contains(REWRITTEN), "{said}: {payload}");
             }
+            api.down().await.unwrap();
+        }
+    });
+}
+
+/// A rewrite is written for a length and for sound or none. One written for silence isn't sent once the sound is on: another is asked for (cr-675).
+/// One that an earlier build saved doesn't say what it was written for, and still goes.
+#[test]
+fn a_rewrite_written_for_silence_isnt_sent_with_sound() {
+    deep(async {
+        for (sound, earlier, sent) in [(false, false, true), (true, false, false), (true, true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let (api, project, _) = stage(root.path()).await;
+            applied(&api, &project, json!({TOOL: {"prompt": WORDS, "generate_audio": false}, "rewriter": "qwen4"})).await;
+            rewritten_from(&project, |basis| if earlier { basis.split_once('+').unwrap().0.to_owned() } else { basis });
+            applied(&api, &project, json!({"rev": node(&api, &project).await["rev"], TOOL: {"generate_audio": sound}})).await;
+            let ask = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let said = format!("sound {sound}, saved by an earlier build {earlier}");
+            let ran = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await;
+            let (target, payload) = ran.unwrap_or_else(|_| panic!("no run was recorded: {said}"));
+            assert!(target.contains(if sent { TOOL } else { "prompt-enhancer/enhance" }), "{said}: {target}");
+            assert_eq!(payload.to_string().contains(REWRITTEN), sent, "{said}: {payload}");
             api.down().await.unwrap();
         }
     });

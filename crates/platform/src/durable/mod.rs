@@ -209,6 +209,20 @@ pub fn ordered(file: &File) -> io::Result<()> {
     sys::ordered(file)
 }
 
+/// Returns once `path`, a file or a folder with all in it, outlives a power loss as it is now: its bytes, its size, and the name it was
+/// given last. After `ordered` none of that is sure yet, and `soon` tells nobody when it is.
+pub fn for_good(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        for entry in fs::read_dir(path)? {
+            for_good(&entry?.path())?;
+        }
+    }
+    sys::for_good(path)?;
+    #[cfg(feature = "flush-watch")]
+    commits::told(path, u64::MAX);
+    Ok(())
+}
+
 /// Paces a bulk writer to the disk: each `Paced::WINDOW` it writes starts for the disk at once,
 /// and the one before it is waited for, so at most two of its windows are ever unwritten. ext4
 /// commits its journal with every file's data in it: unpaced, a download leaves gigabytes for any
@@ -526,6 +540,25 @@ fn create_new(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder that a run made is on the disk with every file in it, however deep.
+    #[cfg(feature = "flush-watch")]
+    #[test]
+    fn a_folder_is_there_for_good_with_all_in_it() {
+        static WHOLE: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+        Durable::watch(|path, _| WHOLE.lock().unwrap().push(path.to_owned()));
+        let dir = scratch_dir("for-good");
+        let made = ["a.txt", "deeper/b.txt", "deeper/still/c.txt"].map(|file| dir.join(file));
+        for file in &made {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"made").unwrap();
+        }
+        for_good(&dir).unwrap();
+        let whole = WHOLE.lock().unwrap().clone();
+        assert!(made.iter().chain([&dir]).all(|file| whole.contains(file)), "{whole:?}");
+        assert!(for_good(&dir.join("gone")).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn scratch_dir(label: &str) -> PathBuf {
         let n = TEMPS.fetch_add(1, Ordering::Relaxed);

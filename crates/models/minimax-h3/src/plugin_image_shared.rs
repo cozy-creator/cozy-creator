@@ -988,6 +988,7 @@ async fn sample_h3_image_dit_with_kv_cache<'r>(
             // Always keep `protected_prefix = p_len` so Sol sink
             // protection stays exact across both Capture and Reuse when sparse attention is on.
             protected_prefix: p_len,
+            sink_k_tokens: p_len,
             attn_policy: params.attn_policy.clone(),
             outlier_key_blocks: params.outlier_key_blocks.to_vec(),
             sequence_parallel: false,
@@ -1479,6 +1480,7 @@ pub(crate) async fn sample_h3_image_dit<'r>(
         total_steps: num_steps,
         global_seq_len: params.total_tokens,
         protected_prefix: static_len,
+        sink_k_tokens: static_len,
         attn_policy: params.attn_policy.clone(),
         outlier_key_blocks: params.outlier_key_blocks.to_vec(),
         sequence_parallel: false,
@@ -3080,6 +3082,7 @@ mod tests {
                         total_steps: 1,
                         global_seq_len: 5,
                         protected_prefix: 1,
+                        sink_k_tokens: 1,
                         attn_policy: AttentionPolicy::default(),
                         outlier_key_blocks: vec![false; cfg_c.num_layers],
                         sequence_parallel: false,
@@ -3542,6 +3545,7 @@ mod tests {
                             total_steps: H3_IMAGE_STEPS,
                             global_seq_len: 5,
                             protected_prefix: 3,
+                            sink_k_tokens: 3,
                             attn_policy: attn_policy.clone(),
                             outlier_key_blocks: vec![false, false],
                             sequence_parallel: false,

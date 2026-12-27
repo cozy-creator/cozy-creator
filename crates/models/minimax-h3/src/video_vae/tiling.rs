@@ -126,16 +126,3 @@ pub fn denormalize_ncthw_to_rgb8_frames(ncthw: &[f32], frames: usize, height: us
     media_tiling::denormalize_ncthw_to_rgb8_frames(ncthw, frames, height, width, PIXEL_MEAN, PIXEL_STD)
         .map_err(Into::into)
 }
-
-/// Fast Rayon 3×65,536 LUT conversion of contiguous ImageNet BF16 `[1, 3, T, H, W]` bytes to `RGB8`.
-pub fn denormalize_bf16_ncthw_bytes_to_rgb8_frames(
-    raw_bf16: &[u8],
-    frames: usize,
-    height: usize,
-    width: usize,
-) -> Result<Vec<u8>> {
-    media_tiling::denormalize_bf16_ncthw_bytes_to_rgb8_frames(
-        raw_bf16, frames, height, width, PIXEL_MEAN, PIXEL_STD,
-    )
-    .map_err(Into::into)
-}

@@ -639,11 +639,11 @@ fn a_left_log_waits_for_no_other_program() {
 fn a_step_that_wrote_nothing_waits_for_the_repair() {
     let project = Project::new();
     put(&project.writer, 6).unwrap();
-    let commit = project.durable.committed();
+    let commit = || project.durable.committed_at(project.writer.total_changes());
     project.refuses(&[ALL; 6]);
     for _ in 0..3 {
         let left = disk().as_ref().unwrap().log.refuses.len();
-        assert!(project.durable.wait(commit).is_err());
+        assert!(project.durable.wait(commit()).is_err());
         assert!(
             disk().as_ref().unwrap().log.refuses.len() < left,
             "the disk was asked"
@@ -652,9 +652,9 @@ fn a_step_that_wrote_nothing_waits_for_the_repair() {
     }
     project.refuses(&[]);
     let flushes = project.durable.sync_count();
-    project.durable.wait(commit).unwrap();
+    project.durable.wait(commit()).unwrap();
     assert_eq!(project.cut(), 6);
-    project.durable.wait(commit).unwrap();
+    project.durable.wait(commit()).unwrap();
     assert_eq!(project.durable.sync_count(), flushes + 1);
 }
 
@@ -720,6 +720,26 @@ fn a_checkpoint_flushes_what_another_saved() {
         copy_all(copies, "PASSIVE").unwrap();
         assert_eq!(project.cut(), 6);
     }
+}
+
+/// cr-571: a step that wrote nothing asks the disk again after a flush that failed, also for a log that no `Log` watches, as that of the
+/// engine's runs.
+#[test]
+fn a_step_that_wrote_nothing_asks_a_plain_log_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = Durable::for_path(dir.path().join("runs.db"), true);
+    let log = dir.path().join("runs.db-wal");
+    // Nothing can be flushed there.
+    fs::create_dir(&log).unwrap();
+    for _ in 0..2 {
+        assert!(durable.wait(durable.committed_at(7)).is_err());
+    }
+    fs::remove_dir(&log).unwrap();
+    fs::write(&log, "a save").unwrap();
+    for _ in 0..2 {
+        durable.wait(durable.committed_at(7)).unwrap();
+    }
+    assert_eq!((durable.sync_count(), durable.flushed_bytes()), (1, 6));
 }
 
 /// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,

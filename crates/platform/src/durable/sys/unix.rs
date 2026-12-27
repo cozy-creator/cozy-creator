@@ -229,6 +229,17 @@ pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `fsync`: `fdatasync` leaves out a name that the file was given since its bytes went to the disk. Linux' own file systems put that name
+/// on the disk with the file; elsewhere its folder is flushed too.
+pub(in crate::durable) fn for_good(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()?;
+    #[cfg(not(target_os = "linux"))]
+    if let Some(folder) = path.parent() {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
+}
+
 pub(in crate::durable) fn space(path: &Path) -> Result<Space> {
     let stat = rustix::fs::statvfs(path).map_err(io::Error::from)?;
     let unit = (stat.f_frsize as u64).max(1);

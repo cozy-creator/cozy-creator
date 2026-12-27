@@ -72,8 +72,8 @@ use crate::continuation::{
     RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
 use crate::orbit::{
-    ORBIT_GENERATED_FRAMES, OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json,
-    orbit_mp4_config, plan_bridged_loop, plan_pinned_loop,
+    ORBIT_GENERATED_FRAMES, OrbitBridgedLoopPlan, OrbitLoopMode, orbit_metadata_json,
+    orbit_mp4_config, plan_bridged_loop, plan_pinned_loop, splice_bridged_rgb8_frames,
 };
 use crate::pdd::{AdalnPrunedHostTables, Pdd8TurboOverlay, PddOutputHeads};
 use crate::plates::{H3_PLATE_STRIP_PREFIXES, H3AdapterKind, H3AdapterStack, PlateMode};
@@ -83,8 +83,9 @@ use crate::plugin::{
 use crate::plugin_video_req::{
     H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
     MinimaxH3PreparedRequest, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest, RetakeRequest,
-    build_orbit_h3_request, encoded_latent_frames, h3_regular_sparse_schedule,
-    h3_turbo_sparse_schedule, h3_upscale_sparse_schedule, prepare_orbit_plan,
+    build_orbit_bridge_h3_request, build_orbit_h3_request, encoded_latent_frames,
+    h3_regular_sparse_schedule, h3_turbo_sparse_schedule, h3_upscale_sparse_schedule,
+    prepare_orbit_plan,
 };
 use crate::prompt_format as h3_prompt;
 use crate::ref2va::{
@@ -586,6 +587,25 @@ pub(crate) struct H3RequestAdapterBundle {
     pub plate_adapter_receipt: Option<Value>,
 }
 
+/// Predicate returning `true` for every adapter kept during `OrbitLoopMode::Bridged`'s 5 s
+/// bridge shot (preserves PDD-8 Turbo and any caller LoRAs while stripping `orb360:*`).
+#[inline]
+pub(crate) fn is_orbit_bridge_kept_adapter(adapter: &strassen::adapter::LoraAdapter) -> bool {
+    !adapter.name.starts_with("orb360:") && adapter.name != "orb360"
+}
+
+/// Strip every `orb360:*` adapter from a [`LoraSet`] while preserving PDD-8 Turbo and caller LoRAs.
+#[cfg(test)]
+pub(crate) fn orbit_bridge_loras_without_orb360(turn_loras: &LoraSet) -> Arc<LoraSet> {
+    let mut out = LoraSet::empty();
+    for adapter in turn_loras.adapters() {
+        if is_orbit_bridge_kept_adapter(adapter) {
+            out.push(adapter.clone());
+        }
+    }
+    Arc::new(out)
+}
+
 /// Mount ALL MiniMax-H3 slots (`model`, `vae_encoder`, `vae_decoder`, optional `audio_vae`,
 /// optional `latent_upscaler`) onto ONE single unified [`CheckpointWeightStore`] at 0 bytes GPU
 /// VRAM (only CPU metadata & TensorFS slices are indexed at mount time).
@@ -620,10 +640,10 @@ pub(crate) fn mount_h3_video_slots(
         load_h3_block_norm_weights_from_store(store, "model", cfg.num_layers, cfg.hidden_size as usize);
 
     let video_enc_dtype =
-        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name)
+        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
             .map_err(|e| ModelError::Weights(format!("mount H3VaeEncoder: {e}")))?;
     let video_dec_dtype =
-        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name)
+        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
             .map_err(|e| ModelError::Weights(format!("mount H3ViTDecoder: {e}")))?;
     let has_decoder_proj_in = store.contains(VAE_DECODER_SLOT, "decoder.proj_in.weight");
     let video_dec_comp = vae_ck
@@ -841,6 +861,10 @@ pub(crate) fn resolve_h3_request_adapters(
             applied_names.push(loaded_orb.name.clone());
             loaded_orb.adapter.name = format!("orb360:{}", orb_ck.id().sha256);
             stack.push(loaded_orb);
+            // Keep `ResolvedRequestAdapters.loras` unshared (Arc refcount == 1) so
+            // `cozy-runtime::lora_slots::append_caller_loras` can push caller LoRAs via
+            // `Arc::get_mut`; Bridged pass 2 filters the live session stack via
+            // `Request::with_filtered_loras`.
             finish_h3_adapter_resolution(
                 fingerprint,
                 Arc::new(stack.into_lora_set()),
@@ -1406,13 +1430,21 @@ fn resolve_reference_image_short_edge(
     *candidates.last().unwrap_or(&256)
 }
 
+/// The rows of one denoise step, and into how many stretches they fall that are modulated alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StepRows {
+    pub fewest: usize,
+    pub most: usize,
+    pub stretches: usize,
+}
+
 impl MinimaxH3Request {
     /// The fewest and the most rows of one denoise step as [`Ref2VaPackedPlan`] lays them out, without decoding a picture
     /// or a video: how much of a clip is thinned out depends on what it shows. The prompt's
     /// own words are taken for 128; sound that is carried in, given as a reference or kept from a clip (80 rows a second)
     /// isn't counted, nor is a file that isn't there yet. `profile` is the one it runs in, which the request may pin beside
     /// its quality.
-    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<StepRows> {
         let geometry = |e: MinimaxH3Error| Error::Config(e.to_string());
         let redo = match &self.retake {
             Some(RetakeRequest { source_video: Some(source), .. }) => {
@@ -1424,6 +1456,8 @@ impl MinimaxH3Request {
         let pruning = clip_pruning(profile);
         let kept = |rows: usize| pruning.as_ref().map_or((rows, rows), |p| p.kept_range(rows));
         let mut may_stay = 0;
+        // The words, the sound and the video itself. A picture or a carried part comes with words of its own at most.
+        let mut stretches = 3;
 
         let plate = (self.guide_video.as_ref().filter(|_| self.retake.is_none()))
             .map(|guide| {
@@ -1442,6 +1476,7 @@ impl MinimaxH3Request {
             let (fewest, most) = kept(plate.guide_video_latents as usize * target.rows_per_frame);
             rows += fewest + plate.guide_audio_rows;
             may_stay += most - fewest;
+            stretches += 2;
         }
 
         let last = self.last_frame.is_some()
@@ -1453,6 +1488,7 @@ impl MinimaxH3Request {
             0
         };
         rows += keyframes * (target.rows_per_frame + seen);
+        stretches += 3 * keyframes + 2 * usize::from(self.continuation.is_some() || self.pickup.is_some()) + 2 * usize::from(redo.is_some());
 
         let taken = |frames: u32| encoded_latent_frames(frames) as usize * target.rows_per_frame;
         rows += match (&self.continuation, &redo, &self.pickup) {
@@ -1489,6 +1525,8 @@ impl MinimaxH3Request {
                     let clip = clip_canvas_size(probe.width, probe.height).map_err(geometry)?;
                     let latent_frames = encoded_latent_frames(frames as u32) as usize;
                     vision += reference_video_vision_tokens(clip.width, clip.height, frames, f64::from(H3_FPS));
+                    // The text encoder sees two frames for each second: each pair with its time in words before it.
+                    stretches += 2 + 2 * frames.div_ceil(12).div_ceil(2);
                     let (fewest, most) = kept(latent_frames * rows_of(clip.width, clip.height));
                     rows += fewest;
                     may_stay += most - fewest;
@@ -1505,8 +1543,9 @@ impl MinimaxH3Request {
             let (w, h) = resolve_reference_image_grid(w, h, short_edge)?;
             rows += rows_of(w, h);
             vision += reference_image_vision_tokens(w, h);
+            stretches += 3;
         }
-        Ok((rows + vision, rows + vision + may_stay))
+        Ok(StepRows { fewest: rows + vision, most: rows + vision + may_stay, stretches })
     }
 
     /// What a redo of a part of `source` renders.
@@ -1571,25 +1610,38 @@ struct RetakeWindow {
 impl MinimaxH3UpscaleRequest {
     /// Rows of one step, which computes one window of the video, and what upscaling its latents needs before that: they are
     /// upscaled whole.
-    pub(crate) fn needs(&self) -> Option<((usize, usize), u64)> {
+    pub(crate) fn needs(&self) -> Option<(StepRows, u64)> {
         let (probe, frames) = self.video.probe_video()?;
         let latent_frames = video_latent_num_frames(align_num_frames(frames as u32).ok()?).ok()?;
         let draft = resolve_upscale_draft_hw(probe.height, probe.width, self.resolution);
         let plan =
             Upscale2kPlan::build(latent_frames as usize, draft, self.resolution, self.strength, self.preset).ok()?;
-        let rows = plan.windows.iter().map(|window| (window.num_rows, window.num_rows)).max()?;
+        let rows = plan.windows.iter().map(|window| window.num_rows).max()?;
         let resizer = LatentResizer3DConfig::canonical();
         let latents = plan.upscale_passes_latent_hw.iter().map(|&hw| latent_resizer_bytes(&resizer, latent_frames as usize, hw)).max();
-        Some((rows, latents.unwrap_or(0)))
+        Some((StepRows { fewest: rows, most: rows, stretches: 3 }, latents.unwrap_or(0)))
     }
 }
 
 impl OrbitRequest {
-    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<(usize, usize)> {
+    pub(crate) fn step_rows(&self, profile: InferenceProfile) -> Result<StepRows> {
         let (w, h) = self.subject.probe_image_dimensions().unwrap_or((self.width, self.height));
         let pinned = self.loop_mode == OrbitLoopMode::Pinned;
         MinimaxH3Request::for_orbit(
-            "", Vec::new(), w, h, Vec::new(), self.width, self.height, ORBIT_GENERATED_FRAMES, self.seed, self.turbo, pinned,
+            "",
+            &self.subject_mention,
+            Vec::new(),
+            w,
+            h,
+            &self.extra_references,
+            Vec::new(),
+            self.width,
+            self.height,
+            ORBIT_GENERATED_FRAMES,
+            self.seed,
+            self.turbo,
+            pinned,
+            profile,
         )?
         .step_rows(profile)
     }
@@ -2066,10 +2118,10 @@ struct H3VideoDecodeState<'r, 'm, S> {
 async fn decode_h3_video_tiled_on_request<'r, S>(
     req: &mut Request<'r>,
     meta: &H3VideoSessionMeta,
-    rank0: Option<(&[f32], [usize; 5], H3Mp4<'_>)>,
+    rank0: Option<(&[f32], [usize; 5], Option<H3Mp4<'_>>)>,
     state: &mut S,
     mut on_reset: impl FnMut(&mut S),
-    mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
+    mut on_frames: impl FnMut(&mut S, Option<&mut Mp4StreamWriter>, Rgb8FrameChunk) -> crate::Result<()>,
 ) -> AuthorResult<usize> {
     let (rank0_plan, rank0_oom, z_denorm_owned, rank0_shape, mp4) = match rank0 {
         Some((z_host_f32, latent_shape, mp4)) => {
@@ -2086,7 +2138,7 @@ async fn decode_h3_video_tiled_on_request<'r, S>(
                     Some(oom),
                     Some(z_denorm),
                     Some(latent_shape),
-                    Some(mp4),
+                    mp4,
                 ),
                 Err(err) => {
                     if req.distributed().rank().is_distributed() {
@@ -2125,13 +2177,16 @@ async fn decode_h3_video_tiled_on_request<'r, S>(
             Ok(())
         },
         |st, chunk| {
-            if let Some((.., writer_slot)) = st.mp4.as_mut() {
-                let w = writer_slot
-                    .as_mut()
-                    .expect("mp4_writer initialized before streaming decode");
-                on_frames(st.user, w, chunk)
-                    .map_err(|e| e.into_author_error("h3_vit_video_decode"))?;
-            }
+            let writer_opt = st
+                .mp4
+                .as_mut()
+                .map(|(.., writer_slot)| {
+                    writer_slot
+                        .as_mut()
+                        .expect("mp4_writer initialized before streaming decode")
+                });
+            on_frames(st.user, writer_opt, chunk)
+                .map_err(|e| e.into_author_error("h3_vit_video_decode"))?;
             Ok(())
         },
         async |req, st, tiles, tile_shape| {
@@ -2163,7 +2218,7 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     expected_frames: usize,
     state: &mut S,
     on_reset: impl FnMut(&mut S),
-    on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
+    mut on_frames: impl FnMut(&mut S, &mut Mp4StreamWriter, Rgb8FrameChunk) -> crate::Result<()>,
 ) -> AuthorResult<Mp4WriteSummary> {
     let mut mp4_writer = match (|| {
         if !ffmpeg_available() {
@@ -2187,10 +2242,13 @@ async fn stream_decode_and_mux_h3_mp4<'r, S>(
     let _ = decode_h3_video_tiled_on_request(
         req,
         meta,
-        Some((z_host_f32, latent_shape, (mp4_cfg, audio, &mut mp4_writer))),
+        Some((z_host_f32, latent_shape, Some((mp4_cfg, audio, &mut mp4_writer)))),
         state,
         on_reset,
-        on_frames,
+        |st, writer_opt, chunk| {
+            let writer = writer_opt.expect("mp4_writer present in stream_decode_and_mux_h3_mp4");
+            on_frames(st, writer, chunk)
+        },
     )
     .await?;
     mp4_writer
@@ -2295,10 +2353,22 @@ fn extract_h3_audio_window_at_frame(
 // Standard MiniMax-H3 Live Execution (generate / edit / retake / segment / orbit)
 // ============================================================================
 
+/// Output representation requested from [`execute_minimax_h3_with_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H3VideoOutputMode {
+    /// Standard path: stream-decode directly into a BT.709 H.264(+AAC) MP4 container.
+    MuxMp4,
+    /// Raw RGB8 path (used by Orbit): skip intermediate MP4 encode/decode and AudioVAE decode,
+    /// returning raw decoded RGB8 frames for lossless trimming/splicing and one single final encode.
+    RawRgb8,
+}
+
 /// Completed MiniMax-H3 video output returned by internal executors before emitting onto `RunCtx`.
 #[derive(Default)]
 pub struct MinimaxH3ExecOutput {
     pub mp4_bytes: Vec<u8>,
+    /// Populated only in [`H3VideoOutputMode::RawRgb8`] (`num_frames * width * height * 3` bytes).
+    pub raw_rgb8_frames: Option<Vec<u8>>,
     pub has_audio: bool,
     pub audio_sample_rate: u32,
     pub width: u32,
@@ -2432,6 +2502,24 @@ struct H3DecodedMuxResult {
     w_lat: usize,
 }
 
+/// Step-boundary resume & yield policy for [`execute_minimax_h3_with_request`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct H3ResumePolicy {
+    pub allow_resume: bool,
+    pub allow_yield: bool,
+}
+
+impl H3ResumePolicy {
+    pub(crate) const RESUMABLE: Self = Self {
+        allow_resume: true,
+        allow_yield: true,
+    };
+    pub(crate) const NON_RESUMABLE: Self = Self {
+        allow_resume: false,
+        allow_yield: false,
+    };
+}
+
 /// Stage 1: Either restore a `cr-497` step-boundary resume checkpoint (skipping Stages 2–4)
 /// or decode public references, anchors, and retake plan on rank 0.
 fn prepare_or_resume_h3_inputs<'r>(
@@ -2439,8 +2527,11 @@ fn prepare_or_resume_h3_inputs<'r>(
     eff_req: &MinimaxH3Request,
     profile: InferenceProfile,
     text_dim: usize,
+    allow_resume: bool,
 ) -> AuthorResult<H3InputPreparation<'r>> {
-    if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    if allow_resume
+        && let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec())
+    {
         let (plan, schedule, hidden_states_bf16, start_step, post_meta_opt) =
             unpack_h3_step_checkpoint(&resume_bytes).map_err(|e| {
                 AuthorError::InvalidOp {
@@ -3908,6 +3999,112 @@ fn export_h3_av_context_sidecar(
     }
 }
 
+/// Stage 6 (raw RGB8 variant for Orbit): unpatchify video latents and tiled-decode directly
+/// into contiguous RGB8 frame bytes with ZERO intermediate H.264 encode/decode round-trip and
+/// ZERO AudioVAE decode.
+async fn decode_h3_video_raw_rgb8_frames(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    eff_req: &MinimaxH3Request,
+    denoise_out: &H3DenoiseOutput,
+    post_meta: &H3PostDenoiseMeta,
+) -> AuthorResult<(Vec<u8>, u32, u32, u32)> {
+    let v_channels = meta.model_cfg.in_channels as usize;
+    let effective_num_frames = post_meta.effective_num_frames;
+    let deliver_start_frame = post_meta.deliver_start_frame;
+    let deliver_end_frame = post_meta.deliver_end_frame;
+
+    let f_lat = video_latent_num_frames(effective_num_frames)
+        .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
+    let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
+    let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
+    let video_ncthw_f32 = unpatchify_video_latents(
+        &denoise_out.target_video_f32,
+        v_channels,
+        f_lat,
+        h_lat,
+        w_lat,
+    )
+    .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
+
+    let mem = req.memory_phase(MemoryPhase::Inspect);
+    if mem.vram_budget_bytes > 0 && mem.vram_budget_bytes <= H3_LOW_VRAM_BUDGET_BYTES {
+        let _ = req.memory_phase(MemoryPhase::PreDecode {
+            min_free_bytes: 0,
+            aggressive: true,
+        });
+    }
+
+    req.stage("decoding");
+    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
+    let expected_frames = deliver_end_frame.saturating_sub(deliver_start_frame);
+    let expected_bytes = expected_frames
+        .saturating_mul(eff_req.width as usize)
+        .saturating_mul(eff_req.height as usize)
+        .saturating_mul(3);
+    struct RawDecodeAcc {
+        seen_frames: usize,
+        kept_frames: usize,
+        width: u32,
+        height: u32,
+        rgb8: Vec<u8>,
+        tap_frame: Option<(usize, usize, Vec<f32>)>,
+    }
+    let mut acc = RawDecodeAcc {
+        seen_frames: 0,
+        kept_frames: 0,
+        width: eff_req.width,
+        height: eff_req.height,
+        rgb8: Vec::with_capacity(expected_bytes),
+        tap_frame: None,
+    };
+    let capture_tap = req.tap_enabled();
+    let _ = decode_h3_video_tiled_on_request(
+        req,
+        meta,
+        Some((&video_ncthw_f32, latent_shape, None)),
+        &mut acc,
+        |state| {
+            state.seen_frames = 0;
+            state.kept_frames = 0;
+            state.rgb8.clear();
+            state.tap_frame = None;
+        },
+        |state, _writer_opt, chunk| {
+            let chunk_start = state.seen_frames;
+            let chunk_end = chunk_start + chunk.num_frames;
+            state.seen_frames = chunk_end;
+            let keep_lo = chunk_start.max(deliver_start_frame);
+            let keep_hi = chunk_end.min(deliver_end_frame);
+            if keep_hi > keep_lo {
+                let rel_lo = keep_lo - chunk_start;
+                let rel_hi = keep_hi - chunk_start;
+                let frame_bytes = chunk.width * chunk.height * 3;
+                let slice = &chunk.data[rel_lo * frame_bytes..rel_hi * frame_bytes];
+                state.width = chunk.width as u32;
+                state.height = chunk.height as u32;
+                if capture_tap && state.tap_frame.is_none() && slice.len() >= frame_bytes {
+                    let f32_frame: Vec<f32> = slice[..frame_bytes]
+                        .iter()
+                        .map(|&b| f32::from(b) / 255.0)
+                        .collect();
+                    state.tap_frame = Some((chunk.height, chunk.width, f32_frame));
+                }
+                state.rgb8.extend_from_slice(slice);
+                state.kept_frames += rel_hi - rel_lo;
+            }
+            Ok(())
+        },
+    )
+    .await?;
+
+    if let Some((th, tw, frame_f32)) = acc.tap_frame {
+        req.tap_host_f32(TAP_VIDEO_FRAMES, None, vec![1, th, tw, 3], &frame_f32);
+    }
+    req.progress(1, 1, "decoding");
+    Ok((acc.rgb8, acc.width, acc.height, acc.kept_frames as u32))
+}
+
 /// Execute a standard MiniMax-H3 request (or Orbit's rank-0-prepared request) on ONE unified
 /// [`Request<'_>`] via [`Distributed::leader_prepare_then_run`]: rank 0 prepares inputs/plans and
 /// every rank executes the **same** denoise/pause/decode body.
@@ -3915,6 +4112,8 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
     req: &mut Request<'r>,
     turbo: bool,
     attention_backend: Option<AttentionBackend>,
+    output_mode: H3VideoOutputMode,
+    resume_policy: H3ResumePolicy,
     prepare_req: impl FnOnce() -> AuthorResult<Cow<'a, MinimaxH3Request>>,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
     req.check_cancelled()?;
@@ -3951,6 +4150,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &h3_req,
                     attn_policy.profile,
                     cfg.text_dim as usize,
+                    resume_policy.allow_resume,
                 )? {
                     H3InputPreparation::Resumed(state) => state,
                     H3InputPreparation::Fresh(fresh) => {
@@ -4065,7 +4265,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     meta.block_norm_weights.as_deref(),
                     is_leader,
                     start_step,
-                    true,
+                    resume_policy.allow_yield,
                 )
                 .await?
                 {
@@ -4135,58 +4335,96 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     }
                 }
 
-                // Stage 6: Decode 32 kHz stereo audio + canonical tiled video, mux MP4, splice retakes.
-                let decoded = decode_and_mux_h3_video_audio(
-                    req,
-                    &meta,
-                    &local.h3_req,
-                    &local.work_dir,
-                    &denoise_out,
-                    &local.post_meta,
-                )
-                .await?;
+                // Stage 6 & 7: either return raw RGB8 frames directly (Orbit single-pass path)
+                // or decode audio + video, mux MP4, splice retakes, and export AVContext sidecar.
+                match output_mode {
+                    H3VideoOutputMode::RawRgb8 => {
+                        let (raw_rgb8, width, height, num_frames) =
+                            decode_h3_video_raw_rgb8_frames(
+                                req,
+                                &meta,
+                                &local.h3_req,
+                                &denoise_out,
+                                &local.post_meta,
+                            )
+                            .await?;
+                        let mut out_warnings = local.h3_req.warnings.clone();
+                        out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        Ok(MinimaxH3ExecOutput {
+                            raw_rgb8_frames: Some(raw_rgb8),
+                            has_audio: false,
+                            width,
+                            height,
+                            num_frames,
+                            fps: (H3_FPS, 1),
+                            duration_s: f64::from(num_frames) / f64::from(H3_FPS),
+                            effective_prompt: local.h3_req.effective_prompt.clone(),
+                            plate_mode: local.h3_req.plate,
+                            plate_adapter: adapters.plate_adapter_receipt.clone(),
+                            turbo: local.h3_req.turbo,
+                            hear_source_audio: false,
+                            generate_audio: false,
+                            steps: schedule.num_evaluations(),
+                            seed: local.h3_req.seed,
+                            adapter_names: adapters.applied_names.clone(),
+                            warnings: out_warnings,
+                            ..Default::default()
+                        })
+                    }
+                    H3VideoOutputMode::MuxMp4 => {
+                        let decoded = decode_and_mux_h3_video_audio(
+                            req,
+                            &meta,
+                            &local.h3_req,
+                            &local.work_dir,
+                            &denoise_out,
+                            &local.post_meta,
+                        )
+                        .await?;
 
-                // Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar.
-                let (av_context_safetensors, av_context_provenance) = export_h3_av_context_sidecar(
-                    cfg,
-                    &local.h3_req,
-                    &adapters,
-                    &denoise_out,
-                    &decoded,
-                    &local.post_meta,
-                )?;
+                        let (av_context_safetensors, av_context_provenance) =
+                            export_h3_av_context_sidecar(
+                                cfg,
+                                &local.h3_req,
+                                &adapters,
+                                &denoise_out,
+                                &decoded,
+                                &local.post_meta,
+                            )?;
 
-                let mut out_warnings = local.h3_req.warnings.clone();
-                out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
-                out_warnings.extend(decoded.sound_warning);
+                        let mut out_warnings = local.h3_req.warnings.clone();
+                        out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        out_warnings.extend(decoded.sound_warning);
 
-                Ok(MinimaxH3ExecOutput {
-                    mp4_bytes: decoded.mp4_bytes,
-                    has_audio: decoded.video.has_audio,
-                    audio_sample_rate: decoded
-                        .video
-                        .audio_sample_rate
-                        .unwrap_or(H3_AUDIO_SAMPLING_RATE),
-                    width: decoded.video.width,
-                    height: decoded.video.height,
-                    num_frames: decoded.num_frames,
-                    fps: (decoded.video.fps_num, decoded.video.fps_den),
-                    duration_s: decoded.video.duration_secs.unwrap_or_default(),
-                    seams: decoded.seams,
-                    av_context_safetensors,
-                    av_context_provenance,
-                    effective_prompt: local.h3_req.effective_prompt.clone(),
-                    plate_mode: local.h3_req.plate,
-                    plate_adapter: adapters.plate_adapter_receipt.clone(),
-                    turbo: local.h3_req.turbo,
-                    hear_source_audio: local.h3_req.hear_source_audio,
-                    generate_audio: local.h3_req.generate_audio,
-                    steps: schedule.num_evaluations(),
-                    seed: local.h3_req.seed,
-                    adapter_names: adapters.applied_names.clone(),
-                    warnings: out_warnings,
-                    ..Default::default()
-                })
+                        Ok(MinimaxH3ExecOutput {
+                            mp4_bytes: decoded.mp4_bytes,
+                            has_audio: decoded.video.has_audio,
+                            audio_sample_rate: decoded
+                                .video
+                                .audio_sample_rate
+                                .unwrap_or(H3_AUDIO_SAMPLING_RATE),
+                            width: decoded.video.width,
+                            height: decoded.video.height,
+                            num_frames: decoded.num_frames,
+                            fps: (decoded.video.fps_num, decoded.video.fps_den),
+                            duration_s: decoded.video.duration_secs.unwrap_or_default(),
+                            seams: decoded.seams,
+                            av_context_safetensors,
+                            av_context_provenance,
+                            effective_prompt: local.h3_req.effective_prompt.clone(),
+                            plate_mode: local.h3_req.plate,
+                            plate_adapter: adapters.plate_adapter_receipt.clone(),
+                            turbo: local.h3_req.turbo,
+                            hear_source_audio: local.h3_req.hear_source_audio,
+                            generate_audio: local.h3_req.generate_audio,
+                            steps: schedule.num_evaluations(),
+                            seed: local.h3_req.seed,
+                            adapter_names: adapters.applied_names.clone(),
+                            warnings: out_warnings,
+                            ..Default::default()
+                        })
+                    }
+                }
             },
         )
         .await?;
@@ -4202,9 +4440,14 @@ pub async fn execute_minimax_h3_on_request(
     req: &mut Request<'_>,
     h3_req: &MinimaxH3Request,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
-    execute_minimax_h3_with_request(req, h3_req.turbo, h3_req.attention_backend, || {
-        Ok(Cow::Borrowed(h3_req))
-    })
+    execute_minimax_h3_with_request(
+        req,
+        h3_req.turbo,
+        h3_req.attention_backend,
+        H3VideoOutputMode::MuxMp4,
+        H3ResumePolicy::RESUMABLE,
+        || Ok(Cow::Borrowed(h3_req)),
+    )
     .await
 }
 
@@ -4902,6 +5145,12 @@ pub async fn execute_minimax_h3_upscale_on_request<'r>(
 // ============================================================================
 
 /// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`].
+///
+/// Decodes raw RGB8 frames directly (zero AudioVAE decode, zero intermediate MP4 round-trip),
+/// closes the 360° loop via either [`OrbitLoopMode::Pinned`] or [`OrbitLoopMode::Bridged`]
+/// (running the 5 s silent Ref2VA `[keyframe completion]` bridge shot without ORB360 LoRA and
+/// splicing cleanly onto `0..bridge_start_frame`), and performs ONE single all-intra H.264 encode
+/// (standard preset).
 pub async fn execute_orbit_on_request(
     req: &mut Request<'_>,
     orbit_req: &OrbitRequest,
@@ -4912,72 +5161,194 @@ pub async fn execute_orbit_on_request(
         .ok_or_else(|| {
             invalid_op("execute_orbit", "missing mounted H3VideoSessionMeta host resource")
         })?;
+    let effective_profile = req.inference_profile();
     let mut orbit_plan = None;
-    let h3_out = execute_minimax_h3_with_request(req, orbit_req.turbo, None, || {
-        let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
-        let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh)?;
-        orbit_plan = Some(plan);
-        Ok(Cow::Owned(h3_req))
-    })
+    let h3_out = execute_minimax_h3_with_request(
+        req,
+        orbit_req.turbo,
+        None,
+        H3VideoOutputMode::RawRgb8,
+        H3ResumePolicy::RESUMABLE,
+        || {
+            let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
+            let h3_req = build_orbit_h3_request(
+                orbit_req,
+                &plan,
+                &srgb,
+                sw,
+                sh,
+                Some(effective_profile),
+            )?;
+            orbit_plan = Some(plan);
+            Ok(Cow::Owned(h3_req))
+        },
+    )
     .await?;
-    if h3_out.follower_completed {
-        return Ok(Video::follower_noop());
-    }
+
+    let (width, height, loop_rgb8, loop_frame_count, seam_psnr_db, mut merged_warnings) =
+        match orbit_req.loop_mode {
+            OrbitLoopMode::Pinned => {
+                if h3_out.follower_completed {
+                    return Ok(Video::follower_noop());
+                }
+                let raw_rgb8 = h3_out.raw_rgb8_frames.ok_or_else(|| {
+                    invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
+                })?;
+                let (w, h) = (h3_out.width, h3_out.height);
+                let frame_bytes = (w as usize) * (h as usize) * 3;
+                let total_frames = (h3_out.num_frames as usize).min(raw_rgb8.len() / frame_bytes.max(1));
+                if total_frames < 2 {
+                    return Err(invalid_op(
+                        "orbit",
+                        format!("orbit expected >= 2 generated frames, got {total_frames}"),
+                    ));
+                }
+                let first_frame = &raw_rgb8[..frame_bytes];
+                let last_frame =
+                    &raw_rgb8[(total_frames - 1) * frame_bytes..total_frames * frame_bytes];
+                let pinned =
+                    plan_pinned_loop(total_frames, first_frame, last_frame, w as usize, h as usize)
+                        .map_err(|e| invalid_op("plan_pinned_loop", e))?;
+                let mut trimmed = raw_rgb8;
+                trimmed.truncate(pinned.keep_frames * frame_bytes);
+                (
+                    w,
+                    h,
+                    trimmed,
+                    pinned.keep_frames,
+                    pinned.seam_psnr_db,
+                    h3_out.warnings,
+                )
+            }
+            OrbitLoopMode::Bridged => {
+                struct BridgeLeaderState {
+                    width: u32,
+                    height: u32,
+                    turn_raw: Vec<u8>,
+                    turn_frames: usize,
+                    bridge_plan: OrbitBridgedLoopPlan,
+                    turn_warnings: Vec<String>,
+                }
+                // Defer ALL fallible rank-0 turn-frame checks & `plan_bridged_loop` into Pass 2's
+                // `prepare_req` closure (inside `leader_prepare_then_run`) so multi-GPU (`W > 1`)
+                // followers receive `LeaderPrepWire::LeaderFailed` instead of deadlocking!
+                let pass1_follower = h3_out.follower_completed;
+                let mut pass1_for_leader = (!pass1_follower).then_some(h3_out);
+
+                let (bridge_out, leader_bridge) = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async move |req| {
+                        let mut leader_bridge: Option<BridgeLeaderState> = None;
+                        let bridge_out = execute_minimax_h3_with_request(
+                            req,
+                            orbit_req.turbo,
+                            None,
+                            H3VideoOutputMode::RawRgb8,
+                            // Pass 2 must NOT re-consume Pass 1's resume checkpoint or yield
+                            // mid-bridge and discard Pass 1's already-decoded turn RGB8 frames.
+                            H3ResumePolicy::NON_RESUMABLE,
+                            || {
+                                let turn_out = pass1_for_leader.take().ok_or_else(|| {
+                                    invalid_op("execute_orbit_bridge", "missing rank-0 turn output")
+                                })?;
+                                let turn_raw = turn_out.raw_rgb8_frames.ok_or_else(|| {
+                                    invalid_op("execute_orbit", "missing raw RGB8 frames from orbit turn")
+                                })?;
+                                let (w, h) = (turn_out.width, turn_out.height);
+                                let frame_bytes = (w as usize) * (h as usize) * 3;
+                                let turn_frames = (turn_out.num_frames as usize)
+                                    .min(turn_raw.len() / frame_bytes.max(1));
+                                if turn_frames < 2 {
+                                    return Err(invalid_op(
+                                        "orbit",
+                                        format!(
+                                            "orbit expected >= 2 generated frames, got {turn_frames}"
+                                        ),
+                                    ));
+                                }
+                                let frame_slices: Vec<&[u8]> = (0..turn_frames)
+                                    .map(|i| &turn_raw[i * frame_bytes..(i + 1) * frame_bytes])
+                                    .collect();
+                                let bridge_plan =
+                                    plan_bridged_loop(&frame_slices, w as usize, h as usize)
+                                        .map_err(|e| invalid_op("plan_bridged_loop", e))?;
+                                let s = bridge_plan.bridge_start_frame;
+                                let start_frame_rgb =
+                                    turn_raw[s * frame_bytes..(s + 1) * frame_bytes].to_vec();
+                                let first_frame_rgb = turn_raw[..frame_bytes].to_vec();
+                                tracing::info!(
+                                    turn_frame = bridge_plan.turn_frame,
+                                    bridge_start_frame = bridge_plan.bridge_start_frame,
+                                    bridge_span_frames = bridge_plan.bridge_span_frames,
+                                    arc_degrees = bridge_plan.arc_degrees,
+                                    tail_psnr_db = format_args!("{:.2}", bridge_plan.tail_psnr_db),
+                                    "orbit bridged loop running 5s Ref2VA bridge shot without ORB360 LoRA"
+                                );
+                                let bridge_req = build_orbit_bridge_h3_request(
+                                    orbit_req,
+                                    &bridge_plan,
+                                    start_frame_rgb,
+                                    first_frame_rgb,
+                                    w,
+                                    h,
+                                    Some(effective_profile),
+                                )?;
+                                leader_bridge = Some(BridgeLeaderState {
+                                    width: w,
+                                    height: h,
+                                    turn_raw,
+                                    turn_frames,
+                                    bridge_plan,
+                                    turn_warnings: turn_out.warnings,
+                                });
+                                Ok(Cow::Owned(bridge_req))
+                            },
+                        )
+                        .await?;
+                        Ok((bridge_out, leader_bridge))
+                    })
+                    .await?;
+
+                if pass1_follower || bridge_out.follower_completed {
+                    return Ok(Video::follower_noop());
+                }
+                let st = leader_bridge.ok_or_else(|| {
+                    invalid_op("execute_orbit_bridge", "missing rank-0 bridge state after run")
+                })?;
+                let bridge_raw = bridge_out.raw_rgb8_frames.ok_or_else(|| {
+                    invalid_op("execute_orbit_bridge", "missing raw RGB8 frames from bridge shot")
+                })?;
+                let frame_bytes = (st.width as usize) * (st.height as usize) * 3;
+                let bridge_frames =
+                    (bridge_out.num_frames as usize).min(bridge_raw.len() / frame_bytes.max(1));
+                let (spliced, out_frames, seam_db) = splice_bridged_rgb8_frames(
+                    &st.turn_raw[..st.turn_frames * frame_bytes],
+                    st.turn_frames,
+                    &bridge_raw[..bridge_frames * frame_bytes],
+                    bridge_frames,
+                    st.width as usize,
+                    st.height as usize,
+                    &st.bridge_plan,
+                )
+                .map_err(|e| invalid_op("splice_bridged_rgb8_frames", e))?;
+                let mut warnings = st.turn_warnings;
+                warnings.extend(bridge_out.warnings);
+                (st.width, st.height, spliced, out_frames, seam_db, warnings)
+            }
+        };
+
+    // Deduplicate warnings while preserving insertion order (matching `list(dict.fromkeys(...))`).
+    let mut seen_warnings = std::collections::BTreeSet::new();
+    merged_warnings.retain(|w| seen_warnings.insert(w.clone()));
+
     let plan =
         orbit_plan.ok_or_else(|| invalid_op("execute_orbit", "missing rank-0 orbit plan"))?;
     let work_dir = strassen_model::resolve_work_dir(req)?;
 
-    let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
-    fs::write(&raw_mp4_path, &h3_out.mp4_bytes).map_err(|e| invalid_op("orbit_write_raw", e))?;
-    let probe = Mp4Reader::probe(&raw_mp4_path).map_err(|e| invalid_op("orbit_probe", e))?;
-    let decoded = Mp4Reader::read_video_frames_rgb8(&raw_mp4_path, 0, None)
-        .map_err(|e| invalid_op("orbit_read_frames", e))?;
-    let frame_bytes = (probe.width as usize) * (probe.height as usize) * 3;
-    let total_frames = decoded.frame_count.min(decoded.data.len() / frame_bytes.max(1));
-    if total_frames < 2 {
-        return Err(invalid_op(
-            "orbit",
-            format!("orbit expected >= 2 generated frames, got {total_frames}"),
-        ));
-    }
-    let first_frame = &decoded.data[..frame_bytes];
-    let last_frame = &decoded.data[(total_frames - 1) * frame_bytes..total_frames * frame_bytes];
-    let seam_psnr_db = compute_seam_psnr_db(
-        first_frame,
-        last_frame,
-        probe.width as usize,
-        probe.height as usize,
-    )
-    .map_err(|e| invalid_op("compute_seam_psnr_db", e))?;
-
-    let loop_frame_count = match orbit_req.loop_mode {
-        OrbitLoopMode::Pinned => {
-            let p = plan_pinned_loop(
-                total_frames,
-                first_frame,
-                last_frame,
-                probe.width as usize,
-                probe.height as usize,
-            )
-            .map_err(|e| invalid_op("plan_pinned_loop", e))?;
-            p.keep_frames
-        }
-        OrbitLoopMode::Bridged => {
-            let frame_slices: Vec<&[u8]> = (0..total_frames)
-                .map(|i| &decoded.data[i * frame_bytes..(i + 1) * frame_bytes])
-                .collect();
-            let b = plan_bridged_loop(&frame_slices, probe.width as usize, probe.height as usize)
-                .map_err(|e| invalid_op("plan_bridged_loop", e))?;
-            b.turn_frame.min(total_frames - 1).max(1)
-        }
-    };
-    let loop_bytes = &decoded.data[..loop_frame_count * frame_bytes];
-
     req.stage("muxing");
-    let orbit_cfg =
-        orbit_mp4_config(&work_dir.join("orbit_loop.mp4"), probe.width, probe.height)
-            .with_preset("ultrafast");
-    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, loop_bytes, loop_frame_count, None, false)
+    // ONE single clean all-intra H.264 encode (standard preset `"medium"`, NOT `"ultrafast"`,
+    // preserving GOP=1 / `-bf 0` and exact Orbit metadata JSON).
+    let orbit_cfg = orbit_mp4_config(&work_dir.join("orbit_loop.mp4"), width, height);
+    let mp4_bytes = mux_rgb8_mp4_bytes(orbit_cfg, &loop_rgb8, loop_frame_count, None, true)
         .map_err(|e| invalid_op("mux_rgb8_mp4_bytes", e))?;
     req.progress(1, 1, "muxing");
 
@@ -4990,11 +5361,12 @@ pub async fn execute_orbit_on_request(
         MinimaxH3ExecOutput {
             mp4_bytes,
             has_audio: false,
-            width: probe.width,
-            height: probe.height,
+            width,
+            height,
             num_frames: loop_frame_count as u32,
             fps: (24, 1),
             seed: orbit_req.seed,
+            warnings: merged_warnings,
             override_video_meta: Some(BTreeMap::from([
                 ("keyframe_interval".into(), json!(1)),
                 ("metadata".into(), orbit_meta.clone()),
@@ -5763,6 +6135,7 @@ mod tests {
             total_steps: 1,
             global_seq_len: 133_200,
             protected_prefix: 128,
+            sink_k_tokens: 128,
             attn_policy: policy,
             outlier_key_blocks: vec![false; 50],
             sequence_parallel: false,
@@ -5818,5 +6191,408 @@ mod tests {
             let sp = make_spec(upscale_window_step_attention_policy(&qual_base, step_idx, 3));
             assert_eq!(sp.block_attention_approx(10), Approx::Exact);
         }
+    }
+
+    #[test]
+    fn orbit_bridged_splice_drops_duplicate_endpoint_strips_orb360_lora_and_uses_standard_mp4_preset() {
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+
+        // 1. Bridged splice geometry: synthetic 362-frame turn where frame 356 best matches frame 0,
+        //    plus a 121-frame 5 s bridge starting at frame[326] and ending at frame[0].
+        let (w, h) = (16usize, 16usize);
+        let fb = w * h * 3;
+        let turn_frames = 362usize;
+        let mut turn_rgb = vec![0u8; turn_frames * fb];
+        for i in 0..turn_frames {
+            let val = if i == 0 || i == 356 {
+                200u8
+            } else {
+                ((i * 7) % 180) as u8
+            };
+            turn_rgb[i * fb..(i + 1) * fb].fill(val);
+        }
+        let slices: Vec<&[u8]> = (0..turn_frames)
+            .map(|i| &turn_rgb[i * fb..(i + 1) * fb])
+            .collect();
+        let plan = plan_bridged_loop(&slices, w, h).expect("plan bridged loop");
+        assert_eq!(plan.turn_frame, 356);
+        // round(356 / 12) = 30 -> start = 326, span = 30, arc = round(360 * 30 / 356) = 30
+        assert_eq!(plan.bridge_start_frame, 326);
+        assert_eq!(plan.bridge_span_frames, 30);
+        assert_eq!(plan.arc_degrees, 30);
+
+        let bridge_frames = 121usize;
+        let mut bridge_rgb = vec![0u8; bridge_frames * fb];
+        for j in 0..bridge_frames {
+            let val = if j == bridge_frames - 1 {
+                200u8 // matches frame 0!
+            } else {
+                (10 + j) as u8
+            };
+            bridge_rgb[j * fb..(j + 1) * fb].fill(val);
+        }
+
+        let (spliced, out_count, seam_psnr_db) = splice_bridged_rgb8_frames(
+            &turn_rgb,
+            turn_frames,
+            &bridge_rgb,
+            bridge_frames,
+            w,
+            h,
+            &plan,
+        )
+        .expect("splice bridged RGB8 frames");
+        assert_eq!(out_count, plan.turn_frame, "output frame count must equal turn_frame (start + span)");
+        assert_eq!(spliced.len(), out_count * fb);
+        // Prefix 0..bridge_start_frame comes verbatim from turn_rgb.
+        assert_eq!(
+            &spliced[..plan.bridge_start_frame * fb],
+            &turn_rgb[..plan.bridge_start_frame * fb]
+        );
+        // Bridge tail picks 0..span match `bridged_frame_picks` and drop duplicate endpoint frame 120.
+        let picks = crate::orbit::bridged_frame_picks(plan.bridge_span_frames, bridge_frames).unwrap();
+        assert!(
+            *picks.last().unwrap() < bridge_frames - 1,
+            "bridge splice must drop duplicate closing frame {} (last pick = {})",
+            bridge_frames - 1,
+            picks.last().unwrap()
+        );
+        for (offset, &pick) in picks.iter().enumerate() {
+            let dst_idx = plan.bridge_start_frame + offset;
+            assert_eq!(
+                &spliced[dst_idx * fb..(dst_idx + 1) * fb],
+                &bridge_rgb[pick * fb..(pick + 1) * fb]
+            );
+        }
+        assert_eq!(seam_psnr_db, 99.0, "exact closing frame match with frame 0 yields 99 dB PSNR");
+
+        // 2. ORB360 LoRA stripping for bridge shot: preserves PDD-8 Turbo AND caller LoRAs, removes orb360:*.
+        let mk_adapter = |name: &str| {
+            LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                1.0,
+                vec![LoraLayerDelta::new(
+                    "transformer_blocks.0.attn.to_q",
+                    4,
+                    4,
+                    1,
+                    1.0,
+                    vec![0.1; 4],
+                    vec![0.1; 4],
+                    None,
+                    LoraFormat::DiffusersLora,
+                )
+                .unwrap()],
+            )
+        };
+        let turn_loras = LoraSet::empty()
+            .with_adapter(mk_adapter("minimax-h3-pdd8-ref2va:abc123"))
+            .with_adapter(mk_adapter("orb360:deadbeef"))
+            .with_adapter(mk_adapter("caller:cafebabe:style"));
+        let bridge_loras = orbit_bridge_loras_without_orb360(&turn_loras);
+        let bridge_names: Vec<&str> = bridge_loras.adapters().iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            bridge_names,
+            vec!["minimax-h3-pdd8-ref2va:abc123", "caller:cafebabe:style"]
+        );
+
+        // 3. Single-pass Orbit MP4 config uses standard `"medium"` preset (NOT `"ultrafast"`),
+        //    GOP=1 all-intra, and exact Orbit metadata JSON.
+        let cfg = orbit_mp4_config("/tmp/orbit_single_pass.mp4", 768, 768);
+        assert_eq!(cfg.preset, "medium");
+        assert_eq!(cfg.keyframe_interval, Some(1));
+        assert_eq!(
+            cfg.metadata.get("comment").map(String::as_str),
+            Some(r#"{"orbit":{"degrees":360,"direction":"cw","loops":true}}"#)
+        );
+    }
+
+    #[test]
+    fn orbit_bridged_keeps_unshared_lora_set_preserves_caller_loras_and_skips_resume_on_pass2() {
+        use cozy_model_catalog::models::orbit::OrbitInput;
+        use cozy_plugin_spec::ModelInputs as _;
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        use strassen_model::{EntrypointPrepareHints, HostAuthorSession, InvokeMeta, LocalRunHarness};
+        use tensorfs::format::{
+            Body, COZY_ARCH_LORA, COZY_ARCH_MINIMAX_H3_DIT, ClassRef, Component, ComponentV2,
+            Config, Dtype, GROUP_PINNED_SHARED, GroupKind, GroupMeta, Header, Location, Metadata,
+            Tensor,
+        };
+        use tensorfs::store::Store;
+
+        use crate::plugin_video_req::prepare_orbit_request;
+
+        // 1. `resolve_h3_request_adapters` for Orbit MUST return an unshared `Arc<LoraSet>`
+        //    (strong_count == 1) so `cozy-runtime::lora_slots::append_caller_loras` (`Arc::get_mut`)
+        //    succeeds when a caller passes custom LoRAs.
+        let dir = tempfile::tempdir().unwrap();
+        let tfs_store = Store::shared(dir.path().join("store")).unwrap();
+        let make_ck = |name: &str, arch: &str, config: Value, tensors: &[(&str, &[u64])]| {
+            let config: Config = serde_json::from_value(config).unwrap();
+            let mut sorted: Vec<(&str, &[u64])> = tensors.to_vec();
+            sorted.sort_by(|a, b| a.0.cmp(b.0));
+            let (mut bytes, mut listed) = (Vec::new(), Vec::new());
+            for (key, shape) in sorted {
+                let length = 4 * shape.iter().product::<u64>();
+                let at = Location { chunk: 0, offset: bytes.len() as u64, length };
+                bytes.resize(bytes.len() + (length as usize).next_multiple_of(4096), 0u8);
+                listed.push(Tensor {
+                    key: key.into(),
+                    dtype: Dtype::F32,
+                    shape: shape.to_vec(),
+                    body: Body::Data(at),
+                });
+            }
+            let n_tensors = listed.len();
+            let comp = Component {
+                name: name.into(),
+                class: ClassRef::new("test", "1", name),
+                config,
+                tensors: listed,
+                ..Default::default()
+            };
+            let chunk = tfs_store.put_bytes(&bytes).unwrap();
+            let groups = BTreeMap::from([(
+                GROUP_PINNED_SHARED,
+                GroupMeta {
+                    kind: GroupKind::PinnedShared,
+                    aligned_bytes: chunk.length,
+                },
+            )]);
+            let hdr = Header::new_v2(
+                vec![chunk],
+                None,
+                vec![ComponentV2 {
+                    component: comp,
+                    arch: arch.into(),
+                    groups,
+                    tensor_groups: vec![GROUP_PINNED_SHARED; n_tensors],
+                }],
+                Metadata::new(),
+            )
+            .unwrap();
+            let id = tfs_store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+            Arc::new(tfs_store.checkpoint_by_digest(&id.sha256).unwrap())
+        };
+        let cfg_val = serde_json::to_value(MinimaxH3Config {
+            num_layers: 1,
+            hidden_size: 4,
+            attention_head_dim: 8,
+            num_attention_heads: 1,
+            rope_freq_dim: 1,
+            ..MinimaxH3Config::ref2va()
+        })
+        .unwrap();
+        let ref_trunk = make_ck(
+            "transformer_ref",
+            COZY_ARCH_MINIMAX_H3_DIT,
+            cfg_val,
+            &[("transformer_blocks.0.attn.to_q.weight", &[8, 4])],
+        );
+        let ref_turbo = make_ck(
+            "ref2va_turbo",
+            COZY_ARCH_LORA,
+            json!({}),
+            &[
+                ("proj_out.weight", &[8, 2, 4]),
+                ("proj_out.bias", &[8, 2]),
+                ("audio_proj_out.weight", &[8, 2, 4]),
+                ("audio_proj_out.bias", &[8, 2]),
+                ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+                ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+            ],
+        );
+        let orb_lora = make_ck(
+            "lora",
+            COZY_ARCH_LORA,
+            json!({}),
+            &[
+                ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+                ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+            ],
+        );
+        let mut wslots = WeightSlots::new();
+        wslots.insert_checkpoint("primary", ref_trunk, None);
+        wslots.insert_checkpoint("pdd8", ref_turbo, None);
+        wslots.insert_checkpoint("invoke_source.lora", orb_lora, None);
+        let orbit_in = OrbitInput::from_wire_value(json!({
+            "prompt": {
+                "text": "<hero>",
+                "references": [{ "key": "hero", "type": "image", "file": "sha256:hero" }]
+            },
+            "loop_mode": "bridged"
+        }))
+        .unwrap();
+        let prep = prepare_orbit_request(&orbit_in, (None, None)).unwrap();
+        let hints = EntrypointPrepareHints::typed("orbit").with_prepared_state(prep);
+        let mut resolved = resolve_h3_request_adapters(&hints, &wslots, None)
+            .expect("resolve orbit adapters")
+            .expect("fresh resolution");
+        assert_eq!(
+            Arc::strong_count(&resolved.loras),
+            1,
+            "ResolvedRequestAdapters.loras must have strong_count == 1 for append_caller_loras Arc::get_mut"
+        );
+        assert!(
+            Arc::get_mut(&mut resolved.loras).is_some(),
+            "Arc::get_mut on Orbit resolved LoraSet must succeed"
+        );
+
+        // 2. Live `Request::with_filtered_loras` / `swap_request_loras` strips ONLY `orb360:*`,
+        //    preserves both PDD-8 Turbo AND caller LoRAs during Pass 2, and unconditionally
+        //    restores the original 3-adapter stack on both `Ok` and `Err`.
+        let weight_store = Arc::new(CheckpointWeightStore::new());
+        weight_store
+            .insert_f32("model", "transformer_blocks.0.attn.to_q.weight", [4, 4], &[0.0f32; 16])
+            .unwrap();
+        let mk_ad = |name: &str| {
+            LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                1.0,
+                vec![LoraLayerDelta::new(
+                    "transformer_blocks.0.attn.to_q",
+                    4,
+                    4,
+                    1,
+                    1.0,
+                    vec![0.1; 4],
+                    vec![0.1; 4],
+                    None,
+                    LoraFormat::DiffusersLora,
+                )
+                .unwrap()],
+            )
+        };
+        let initial_set = Arc::new(
+            LoraSet::empty()
+                .with_adapter(mk_ad("minimax-h3-pdd8-ref2va:abc123"))
+                .with_adapter(mk_ad("orb360:deadbeef"))
+                .with_adapter(mk_ad("caller:cafebabe:style")),
+        );
+        let mut harness = LocalRunHarness::new();
+        let mut host = HostAuthorSession::open_cpu(
+            Arc::clone(&harness.engine),
+            Arc::clone(&weight_store),
+        )
+        .unwrap();
+        let mut env = harness
+            .env()
+            .with_loras(initial_set)
+            .with_invoke_meta(InvokeMeta {
+                resume_checkpoint: Some(Arc::from(vec![0xDE, 0xAD, 0xBE, 0xEF])),
+                ..Default::default()
+            });
+
+        let active_names = |store: &CheckpointWeightStore| -> Vec<String> {
+            store
+                .adapter_stack()
+                .into_iter()
+                .flat_map(|(_, ov)| {
+                    ov.loras
+                        .adapters()
+                        .iter()
+                        .map(|a| a.name.clone())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        };
+        let full_expected = vec![
+            "minimax-h3-pdd8-ref2va:abc123".to_owned(),
+            "orb360:deadbeef".to_owned(),
+            "caller:cafebabe:style".to_owned(),
+        ];
+        let bridge_expected = vec![
+            "minimax-h3-pdd8-ref2va:abc123".to_owned(),
+            "caller:cafebabe:style".to_owned(),
+        ];
+
+        let store_ref = Arc::clone(&weight_store);
+        let full_expected_inner = full_expected.clone();
+        let bridge_expected_inner = bridge_expected.clone();
+        host.run_request(&mut env, 1, move |req| {
+            Box::pin(async move {
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 2a. Ok path: strips orb360, keeps PDD-8 + caller LoRA, then restores full stack.
+                let seen_ok = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
+                        Ok(active_names(&store_ref))
+                    })
+                    .await
+                    .expect("with_filtered_loras Ok");
+                assert_eq!(seen_ok, bridge_expected_inner);
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 2b. Err path: restores full stack unconditionally even when bridge fails.
+                let mut seen_err_inner = Vec::new();
+                let err = req
+                    .with_filtered_loras(is_orbit_bridge_kept_adapter, async |_| {
+                        seen_err_inner = active_names(&store_ref);
+                        Err::<(), _>(invalid_op("synthetic_bridge_failure", "boom"))
+                    })
+                    .await
+                    .unwrap_err();
+                assert!(err.to_string().contains("boom"));
+                assert_eq!(seen_err_inner, bridge_expected_inner);
+                assert_eq!(active_names(&store_ref), full_expected_inner);
+
+                // 3. `H3ResumePolicy::NON_RESUMABLE` (`allow_resume = false, allow_yield = false`):
+                //    Pass 1 (`allow_resume = true`) attempts to unpack `req.resume_checkpoint()`,
+                //    while Pass 2 (`allow_resume = false`) ignores Pass 1's checkpoint and decodes fresh!
+                assert!(!H3ResumePolicy::NON_RESUMABLE.allow_resume);
+                assert!(!H3ResumePolicy::NON_RESUMABLE.allow_yield);
+                assert!(H3ResumePolicy::RESUMABLE.allow_resume);
+                assert!(H3ResumePolicy::RESUMABLE.allow_yield);
+
+                let bridge_req = MinimaxH3Request::for_orbit_bridge(
+                    &crate::orbit::build_orbit_bridge_prompt(30),
+                    vec![10u8; 64 * 64 * 3],
+                    vec![200u8; 64 * 64 * 3],
+                    64,
+                    64,
+                    5,
+                    99,
+                    true,
+                    InferenceProfile::Fast,
+                )
+                .unwrap();
+                let pass1_resume_err = prepare_or_resume_h3_inputs(
+                    req,
+                    &bridge_req,
+                    InferenceProfile::Fast,
+                    4,
+                    H3ResumePolicy::RESUMABLE.allow_resume,
+                )
+                .err()
+                .expect("allow_resume=true must read invalid resume_checkpoint bytes");
+                assert!(
+                    pass1_resume_err.to_string().contains("unpack_h3_step_checkpoint"),
+                    "unexpected error: {pass1_resume_err}"
+                );
+                let pass2_prep = prepare_or_resume_h3_inputs(
+                    req,
+                    &bridge_req,
+                    InferenceProfile::Fast,
+                    4,
+                    H3ResumePolicy::NON_RESUMABLE.allow_resume,
+                )
+                .expect("allow_resume=false must ignore Pass 1 resume_checkpoint and prepare fresh");
+                match pass2_prep {
+                    H3InputPreparation::Fresh(fresh) => {
+                        assert!(fresh.decoded_first.is_some());
+                        assert!(fresh.decoded_last.is_some());
+                        assert!(fresh.decoded_refs.is_empty());
+                    }
+                    H3InputPreparation::Resumed(_) => {
+                        panic!("Pass 2 with allow_resume=false must never enter Resumed state");
+                    }
+                }
+                Ok(())
+            })
+        })
+        .expect("HostAuthorSession run_request must succeed");
+        assert_eq!(active_names(&weight_store), full_expected);
     }
 }

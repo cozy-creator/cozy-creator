@@ -205,6 +205,11 @@ impl Log {
         (state.sure, state.end, state.before) = (index.end(), index.end(), index.sum);
     }
 
+    /// Up to where all is on the disk.
+    pub(super) fn sure(&self) -> u64 {
+        held(&self.state).sure
+    }
+
     /// How large its pages are.
     pub(super) fn page(&self) -> u64 {
         held(&self.state).page

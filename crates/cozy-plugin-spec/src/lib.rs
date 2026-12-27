@@ -12,6 +12,7 @@
 pub mod assets;
 mod error;
 mod output;
+pub mod ph3_upsampler;
 mod spec;
 mod traits;
 mod types;
