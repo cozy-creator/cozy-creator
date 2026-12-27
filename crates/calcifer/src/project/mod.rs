@@ -12,6 +12,7 @@ mod canvas;
 mod chat;
 mod chat_fit;
 mod check_files;
+pub(crate) use check_files::damaged_file;
 mod chat_line;
 mod chat_work;
 pub(crate) mod code;

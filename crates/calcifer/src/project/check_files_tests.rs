@@ -87,7 +87,9 @@ async fn a_damaged_input_ends_its_run() {
         };
         send(&sound, b"a sound one").await.unwrap();
         let ended = send(&broken, b"a broken one").await.unwrap_err();
-        assert!(matches!(&ended, crate::link::LinkError::Refused { code, .. } if code == "input_damaged"), "{ended:?}");
+        let crate::link::LinkError::Refused { code, message, remedy, next } = ended else { panic!("{ended:?}") };
+        assert_eq!((code.as_str(), remedy.as_deref()), ("input_damaged", Some("Render shot.2 again, or put a sound copy of the file in its place")));
+        assert!(message.starts_with("image can't be used: the file of shot.2 is damaged on this computer (files/") && next == ["cozy status --check-files"], "{message}");
     }
     off(api).await;
 }

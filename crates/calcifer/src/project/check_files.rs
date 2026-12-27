@@ -53,16 +53,30 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
     if wrong.is_empty() { return Ok(Json(done)); }
     let scope = crate::private_io::of_output(&landing(&project.root)).map_err(Refusal)?;
     for (sha256, why) in wrong {
-        let takes = lock.assets.values().flat_map(|asset| asset.on_record().filter(|version| version.kept().any(|file| *file == sha256)).map(|version| format!("{}.{}", asset.name, version.number)));
-        let runs = lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run));
-        let of = takes.chain(runs).collect();
         let made = api.calcifer.project_store(&project.id).and_then(|store| store.find_output_by_digest(&sha256)).map_err(Refusal::from)?;
         // This computer's machine has the same file under a second name, not another copy.
         let machine = match made.and_then(|(run, _)| run.machine).filter(|machine| machine != "local") {
             Some(machine) => crate::private_io::context(scope.clone(), Host::new(&api).fetchable(&sha256, &machine)).await.then_some(machine),
             None => None,
         };
-        done.damaged.push(DamagedFile { path: lock.files[&sha256].path.clone(), why, of, machine });
+        done.damaged.push(DamagedFile { path: lock.files[&sha256].path.clone(), why, of: used_by(&lock, &sha256), machine });
     }
     Ok(Json(done))
+}
+
+/// The takes the file `sha256` is of, `shot.3`, and the runs that left it here, `run 12`.
+fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
+    let of = |asset: &folder::Asset| asset.on_record().filter(|version| version.kept().any(|file| file == sha256)).map(|version| format!("{}.{}", asset.name, version.number)).collect::<Vec<_>>();
+    lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
+}
+
+/// Which file the one staged at `path` is, `sha256`, and what of its project it's of, if it's damaged. None: it isn't, or can't be read now.
+pub(crate) fn damaged_file(path: &FsPath, sha256: &str) -> Option<(String, Vec<String>)> {
+    if folder::hash(path).ok()? == sha256 { return None; }
+    let named = || {
+        let root = vault::logical(&source_project(path).ok()??);
+        let lock = Folder::at(&vault::resolve_path(&root).ok()?).lock().ok()?;
+        Some((lock.files.get(sha256)?.path.clone(), used_by(&lock, sha256)))
+    };
+    Some(named().unwrap_or_else(|| (path.display().to_string(), vec![])))
 }
