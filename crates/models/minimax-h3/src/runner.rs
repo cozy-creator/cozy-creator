@@ -20,6 +20,7 @@ use strassen::prelude::*;
 pub use strassen_model::canonical_f32_bits;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
+use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
@@ -2120,6 +2121,31 @@ impl PrecomputedAdalnTables {
         let stride = 6 * self.hidden_size;
         Ok(&self.block_rows_f32[layer_idx][compact * stride..(compact + 1) * stride])
     }
+
+    /// Add active per-block [`H3AdalnCurveStack`] deltas into every precomputed `(block, t, tag)` row (`cr-712`).
+    pub fn apply_adaln_curves(&mut self, curves: &H3AdalnCurveStack) -> Result<()> {
+        if curves.is_empty() {
+            return Ok(());
+        }
+        curves.validate_against_model(self.block_rows_f32.len(), self.hidden_size)?;
+        let mut idx_to_t = vec![0.0_f32; self.timestep_to_idx.len()];
+        for (&bits, &idx) in &self.timestep_to_idx {
+            idx_to_t[idx] = f32::from_bits(bits);
+        }
+        let stride = 6 * self.hidden_size;
+        for (block_idx, rows) in self.block_rows_f32.iter_mut().enumerate() {
+            for (&(t_idx, tag), &compact) in &self.pair_to_row {
+                let timestep = idx_to_t[t_idx];
+                if let Some(delta) = curves.eval_delta(block_idx, timestep, tag)? {
+                    let dst = &mut rows[compact * stride..(compact + 1) * stride];
+                    for (v, d) in dst.iter_mut().zip(delta.iter()) {
+                        *v += *d;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Source of per-step AdaLN modulation tensors: hoisted precomputed tables (`Full`) or
@@ -2131,6 +2157,20 @@ pub enum H3AdalnSource {
 }
 
 impl H3AdalnSource {
+    /// Apply active [`H3AdalnCurveStack`] deltas to either hoisted or pruned AdaLN tables (`cr-712`).
+    pub fn with_adaln_curves(self, curves: &H3AdalnCurveStack) -> Result<Self> {
+        if curves.is_empty() {
+            return Ok(self);
+        }
+        match self {
+            Self::Precomputed(mut pre) => {
+                pre.apply_adaln_curves(curves)?;
+                Ok(Self::Precomputed(pre))
+            }
+            Self::Tables(tbls) => Ok(Self::Tables(Arc::new(tbls.with_adaln_curves(curves)?))),
+        }
+    }
+
     /// Load pruned `norm_out.table` + `transformer_blocks.{i}.adaln_proj.table` directly out of
     /// a mounted [`CheckpointWeightStore`] slot (used by `AdalnPruned` image/video checkpoints).
     pub fn from_store_tables(

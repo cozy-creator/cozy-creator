@@ -20,10 +20,11 @@ use tensorfs::store::Checkpoint;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
 use crate::plates::{
-    H3AdapterKind, H3AdapterStack, H3LoadedAdapter, load_h3_adapter_from_checkpoint,
-    parse_h3_adapter_key,
+    H3AdalnCurveStack, H3AdapterKind, H3AdapterStack, H3LoadedAdapter, H3ResolvedAdapterStack,
+    is_h3_curve_tensor_key, load_h3_adapter_from_checkpoint, parse_h3_adapter_key,
+    select_h3_adapter_component,
 };
-use crate::{MinimaxH3Config, MinimaxH3Variant};
+use crate::{MinimaxH3Config, MinimaxH3Error, MinimaxH3Variant};
 
 /// Canonical MiniMax-H3 AdaLN projection tensor patterns skipped when a precomputed side-file
 /// AdaLN table (`tables/index.json` -> `adaln/{trunk}/default`) covers the requested schedule.
@@ -85,6 +86,7 @@ fn is_pdd8_overlay_tensor_key(key: &str) -> bool {
     ) || stripped.ends_with(".adaln_t_table")
         || stripped.ends_with(".adaln_proj.table")
         || parse_h3_adapter_key(stripped).is_some()
+        || is_h3_curve_tensor_key(stripped)
 }
 
 fn decode_adaln_tables(
@@ -337,11 +339,13 @@ pub fn load_base_adaln_tables_from_checkpoint(
     Ok(Some(Arc::new(tables)))
 }
 
-/// Loaded Open-H3-Regenerate-2K upscale overlay (`fl2va_regenerate` LoRA + baked LMS Sharp AdaLN tables).
+/// Loaded Open-H3-Regenerate-2K upscale overlay (`fl2va_regenerate` LoRA + baked LMS Sharp AdaLN
+/// tables or runtime AdaLN curves).
 #[derive(Clone)]
 pub struct LoadedUpscale2kOverlay {
     pub lora_set: Option<Arc<LoraSet>>,
     pub adaln_tables: Option<Arc<AdalnPrunedHostTables>>,
+    pub adaln_curves: Option<Arc<H3AdalnCurveStack>>,
     pub adapter_name: String,
 }
 
@@ -379,13 +383,13 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
                 .key
                 .strip_prefix("fl2va_regenerate.")
                 .unwrap_or(&tensor.key);
-            if parse_h3_adapter_key(stripped).is_some() {
+            if parse_h3_adapter_key(stripped).is_some() || is_h3_curve_tensor_key(stripped) {
                 has_lora_tensors = true;
             }
         }
     }
 
-    let lora_set = if has_lora_tensors {
+    let (lora_set, adaln_curves) = if has_lora_tensors {
         let loaded = load_h3_adapter_from_checkpoint(
             COMP_NAME,
             H3AdapterKind::Upscale2k,
@@ -394,12 +398,25 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
             1.0,
             None,
         )
-        .map_err(|e| Error::Config(format!("invalid Regenerate-2K LoRA: {e}")))?;
+        .map_err(|e| match e {
+            MinimaxH3Error::Strassen(Error::Unsupported(msg)) => Error::Unsupported(msg),
+            other => Error::Config(format!("invalid Regenerate-2K LoRA: {other}")),
+        })?;
         let mut stack = H3AdapterStack::new();
         stack.push(loaded);
-        Some(Arc::new(stack.into_lora_set()))
+        let H3ResolvedAdapterStack {
+            lora_set,
+            adaln_curves,
+        } = stack.into_parts();
+        // When this same `fl2va_regenerate` component already carries pre-baked `adaln_tables`,
+        // its own AdaLN curve deltas are already baked into those tables — do not re-emit them
+        // and double-apply `base + 2 * curve` (`cr-712`).
+        let curves = (table_prefix.is_none() && !adaln_curves.is_empty())
+            .then(|| Arc::new(adaln_curves));
+        let set = (!lora_set.is_empty()).then(|| Arc::new(lora_set));
+        (set, curves)
     } else {
-        None
+        (None, None)
     };
 
     let adaln_tables = if let Some(prefix) = table_prefix {
@@ -420,6 +437,7 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
     Ok(LoadedUpscale2kOverlay {
         lora_set,
         adaln_tables,
+        adaln_curves,
         adapter_name: COMP_NAME.to_owned(),
     })
 }
@@ -427,27 +445,13 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
 /// Stream-load an `orb360` LoRA TensorFS checkpoint (e.g. `matlowai/orb360@0.1.1`) directly
 /// without materializing an intermediate safetensors buffer.
 pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3LoadedAdapter> {
-    const PREFERRED_COMPONENTS: &[&str] = &[
-        "lora",
-        "orb360",
-        "adapter",
-        "transformer_ref",
-        "transformer",
-        "model",
-    ];
-    let comp = PREFERRED_COMPONENTS
-        .iter()
-        .find_map(|name| {
-            checkpoint
-                .component(name)
-                .ok()
-                .filter(|c| !c.tensors.is_empty())
-        })
+    let comp_name = select_h3_adapter_component(checkpoint)
         .or_else(|| {
             checkpoint
                 .components()
                 .iter()
                 .find(|c| !c.tensors.is_empty())
+                .map(|c| c.name.as_str())
         })
         .ok_or_else(|| {
             Error::Weights("orb360 LoRA checkpoint contains no tensor components".into())
@@ -456,11 +460,14 @@ pub fn load_orb360_lora_from_checkpoint(checkpoint: &Checkpoint) -> Result<H3Loa
         "orb360",
         H3AdapterKind::Orb360,
         checkpoint,
-        &comp.name,
+        comp_name,
         1.0,
         None,
     )
-    .map_err(|e| Error::Config(format!("invalid orb360 LoRA: {e}")))
+    .map_err(|e| match e {
+        MinimaxH3Error::Strassen(Error::Unsupported(msg)) => Error::Unsupported(msg),
+        other => Error::Config(format!("invalid orb360 LoRA: {other}")),
+    })
 }
 
 /// Content-addressed cache key for one `H3VaeEncoder::encode_condition` output.
