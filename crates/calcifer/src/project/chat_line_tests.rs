@@ -286,3 +286,33 @@ fn a_rename_reaches_the_line() {
         chat.down().await;
     });
 }
+
+/// What was pasted into a message stays told apart in line: once a box it mentions is renamed, once it's changed, and kept by a lock.
+#[test]
+fn what_was_pasted_is_told_apart_in_line() {
+    deep(async {
+        let chat = Chat::new(SMALL, 8_192).await;
+        super::chat_tests::make(&chat.api, &chat.project, json!({"name": "boat", "exact": true, "kind": "text", "fields": {"text": "a sloop"}})).await;
+        chat.post("runs", json!({"names": ["chat"], "on": ["rental"], "question": "HOLD Read this: Sell it.", "pasted": [[16, 24]]})).await;
+        let first = chat.row("chat").await.takes.pop().unwrap().id;
+        let pasted = async || chat.line().await.into_iter().map(|message| (message.text, message.pasted)).collect::<Vec<_>>();
+        let (one, two) = (new_key(), new_key());
+        chat.post("assets/chat/messages", json!({"take": one, "text": "About <boat>: Sell it. Is that fair?", "pasted": [[9, 17]], "after": first, "on": ["rental"]})).await;
+        chat.post("assets/chat/messages", json!({"take": two, "text": "Wait", "after": one, "on": ["rental"]})).await;
+        chat.post("rename", json!({"from": "boat", "to": "sloop_2"})).await;
+        let changed = json!({"text": "And this? Sell it.", "pasted": [[10, 18]]});
+        assert!(chat.http.patch(format!("{}/assets/chat/messages/{two}", chat.at)).json(&changed).send().await.unwrap().status().is_success());
+        let line = [("About <sloop_2>: Sell it. Is that fair?".to_owned(), vec![(9, 17)]), ("And this? Sell it.".to_owned(), vec![(10, 18)])];
+        assert_eq!(pasted().await, line);
+
+        super::chat_line::locked(&chat.api, &chat.project).unwrap();
+        assert_eq!(pasted().await, [&[("HOLD Read this: Sell it.".to_owned(), vec![(16, 24)])][..], &line].concat());
+        let kept = chat.line().await.remove(0).take;
+        chat.lets(false);
+        assert_eq!(chat.says_send(&kept, None).await, 200);
+        chat.till("all four answers", |chat| chat.model.heard().len() == 4 && chat.idle()).await;
+        let told = |asked: &Value| asked.to_string().contains(r"\nSell it.\n</pasted_text ");
+        assert!(chat.model.heard().iter().all(|heard| told(heard.all().last().unwrap())));
+        chat.down().await;
+    });
+}
