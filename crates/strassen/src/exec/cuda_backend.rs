@@ -1499,6 +1499,9 @@ pub struct LiveExecBackend {
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
     declined_captures: DeclinedCaptureCache,
+    /// varena's room when the driver lacked some and nothing could go for it.
+    #[cfg(feature = "cuda")]
+    nothing_to_give: Option<u64>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
     cost_tracker: RunCostTracker,
@@ -1655,6 +1658,8 @@ impl LiveExecBackend {
             #[cfg(feature = "cuda")]
             cuda_state,
             declined_captures: DeclinedCaptureCache::default(),
+            #[cfg(feature = "cuda")]
+            nothing_to_give: None,
             tensor_store: DeviceTensorStore::with_device_ordinal(device_ordinal),
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
@@ -3764,6 +3769,7 @@ impl LiveExecBackend {
         // capture that the very next block would immediately retire and destroy (`cr-612`).
         let effective_capture = capture_enabled && !evicted_during_prepare;
         if !effective_capture {
+            self.leave_driver_room(graph.fingerprint);
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self
@@ -3820,6 +3826,9 @@ impl LiveExecBackend {
                 }
             }
 
+            if replay_slot.is_none() {
+                self.leave_driver_room(graph.fingerprint);
+            }
             if let Some(slot_idx) = replay_slot {
                 super::cancel::check()?;
                 let cuda = self
@@ -3890,7 +3899,7 @@ impl LiveExecBackend {
                             .engine
                             .cuda_inner()
                             .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                        match cuda.begin_capture_segment(slot_lease.slot_idx) {
+                        match cuda.begin_capture_segment(slot_lease.slot_idx, true) {
                             Ok(guard) => Ok((slot_lease, guard)),
                             Err(err) => {
                                 self.engine.destroy_graph_slots(&[slot_lease]);
@@ -4244,6 +4253,32 @@ impl LiveExecBackend {
         })
     }
 
+    /// Before kernels are launched other than by a captured graph: leaves the driver what it needs for a first launch, also where
+    /// another program has taken it. Below half of that, graphs go one after the other, those of other steps first, and then idle
+    /// weights, until all of it is free. Where nothing came, it isn't tried again before varena's room changes.
+    #[cfg(feature = "cuda")]
+    fn leave_driver_room(&mut self, running: GraphFingerprint) {
+        let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) else { return };
+        let lacks = || varena::DRIVER_ROOM_BYTES.saturating_sub(pool.driver_room_bytes());
+        let missing = lacks();
+        if missing <= varena::DRIVER_ROOM_BYTES / 2 || self.nothing_to_give == Some(pool.room_epoch()) {
+            return;
+        }
+        let mut graphs = 0;
+        while lacks() > 0
+            && let Some(lease) = self.cuda_state.as_mut().and_then(|state| state.graphlets.take_one(running))
+        {
+            self.engine.destroy_graph_slots(&[lease]);
+            graphs += 1;
+        }
+        if lacks() > 0 {
+            let _ = pool.reclaim(lacks());
+        }
+        let still = lacks();
+        self.nothing_to_give = (still > 0).then(|| pool.room_epoch());
+        tracing::info!(missing_mib = missing >> 20, graphs, still_missing_mib = still >> 20, "made room for what the driver needs");
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn run_or_capture_graphlet(
@@ -4297,6 +4332,7 @@ impl LiveExecBackend {
             return Ok(());
         }
 
+        self.leave_driver_room(plan.graph_fingerprint);
         // L1: Remember declined graphlet captures per `(plan_layout_digest, seg_idx)` so a segment
         // that declined once is executed eagerly on subsequent steps without re-recording!
         if self.is_capture_declined(plan_layout_digest, Some(seg_idx)) {
@@ -4335,7 +4371,7 @@ impl LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("cuda_graphlet_begin", 0, e))?
-                .begin_capture_segment(lease.slot_idx)
+                .begin_capture_segment(lease.slot_idx, false)
             {
                 Ok(guard) => Ok((lease, guard)),
                 Err(err) => {

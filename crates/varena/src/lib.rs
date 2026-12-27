@@ -27,7 +27,7 @@ pub use host_cache::{
 /// `PrefixPinSummary`).
 pub mod regime;
 pub use regime::{
-    ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
+    DRIVER_ROOM_BYTES, ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
     PhysicalFloor, PinClass, PrefixPinSummary, RegimeDecision, RegimeInput, ResidencyPriority,
     check_physical_fit_against, measured_usable_vram_bytes, select_regime,
 };
