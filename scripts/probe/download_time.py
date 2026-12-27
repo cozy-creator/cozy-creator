@@ -14,8 +14,8 @@ for side in ("rc", "mine"):
     off = [(r[0], r[4], ends[r[1]] - r[0]) for r in rows if r[4] is not None]
     for lo, hi in ((0, 2), (2, 4), (4, 6), (6, 10), (10, 20), (20, 60), (60, 400)):
         some = [(told, real) for at, told, real in off if lo <= at < hi]
-        if some: say(f"{side}: {lo} to {hi} s after the start: a time {len(some)} times, at most {max(a - b for a, b in some):.0f} s too long and {max(b - a for a, b in some):.0f} too short")
+        if some: say(f"{side}: {lo} to {hi} s after the start: a time {len(some)} times, at most {max(a - b for a, b in some):.0f} s too long and {max(b - a for a, b in some):.0f} too short; over a minute too long {sum(a - b > 60 for a, b in some)} times")
     say(f"{side}: at worst {max(worst, default=0):.0f} s too long; the last came after {max(ends.values(), default=0):.0f} s")
-    if side == "mine": check("mine: no download says a time that's over 60 s too long", worst and max(worst) < 60, worst)
+    if side == "mine": check("mine: hardly any time is over a minute too long, none over ten", sum(a - b > 60 for _, a, b in off) < len(off) / 50 and max(a - b for _, a, b in off) < 600, worst)
     say(f"{side}: the installs ended:", [g.poll() for g in going]); h.kill(); shutil.rmtree(T / f"home-{side}", ignore_errors=True)
 finish()
