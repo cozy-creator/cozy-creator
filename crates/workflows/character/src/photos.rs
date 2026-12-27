@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 
-use super::{CROP, CropInput, CropRect, ask, invalid};
+use super::{
+    CROP, CropInput, CropRect, ask, invalid,
+    who::{self, Grown, Who, question},
+};
 use cozy_plugin_spec::StagedMedia;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strassen::prelude::*;
 
 pub(super) struct Views {
+    pub grown: Grown,
     pub head: Image,
     pub wide: String,
     pub neutral: Option<Image>,
@@ -15,7 +19,11 @@ pub(super) struct Views {
 
 const ONE_PERSON: &str = "Use photos of the same person with one clear foreground subject in each. Crop group photos before adding them.";
 const SELECT: &str = r#"Check every photo. Each must show one clear foreground person and all must show the same person. Ignore indistinct distant bystanders. If two people compete in a photo or identity is uncertain, set ambiguous to true. Otherwise choose the best clear face, the widest useful view for clothing and the clearest relaxed and smiling faces. Number photos from 1. Use 0 for missing expressions. Only JSON {"ambiguous":false,"face":1,"body":1,"neutral":0,"smile":1}."#;
-const LOCATE: &str = r#"Count prominent foreground people. If there is one, give a tight rectangle around the head including hair and chin but not shoulders. Otherwise use [0,0,0,0] and other. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile"}."#;
+const LOCATE: &str = concat!(
+    r#"Count prominent foreground people. If there is one, give a tight rectangle around the head including hair and chin but not shoulders. Otherwise use [0,0,0,0] and other. Use coordinates from 0 to 1000 relative to image width and height. Report the visible expression as neutral, smile or other. "#,
+    question!(),
+    r#" Only JSON {"people":1,"head":[xmin,ymin,xmax,ymax],"expression":"smile","who":"unsure"}."#
+);
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub(super) struct Selection {
@@ -31,6 +39,7 @@ pub(super) struct Head {
     pub(super) people: usize,
     pub(super) head: [f64; 4],
     pub(super) expression: String,
+    pub(super) who: Who,
 }
 
 // The vision model also knows a generic bbox_2d dialect. Constrain decoding
@@ -41,9 +50,10 @@ fn head_schema() -> Value {
         "properties":{
             "people":{"type":"integer","minimum":0},
             "head":{"type":"array","items":{"type":"integer","minimum":0,"maximum":1000},"minItems":4,"maxItems":4},
-            "expression":{"type":"string","enum":["neutral","smile","other"]}
+            "expression":{"type":"string","enum":["neutral","smile","other"]},
+            "who":who::schema()
         },
-        "required":["people","head","expression"],"additionalProperties":false
+        "required":["people","head","expression","who"],"additionalProperties":false
     })
 }
 
@@ -59,7 +69,7 @@ fn selection_schema(count: usize) -> Value {
     })
 }
 
-fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+pub(super) fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text)
         .map_err(|_| invalid("The vision model returned an incomplete photo analysis. Try again."))
 }
@@ -151,6 +161,7 @@ pub(super) fn crop_rect_for_head(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SelectedViews<C> {
+    pub(super) grown: Grown,
     pub(super) head: C,
     pub(super) body_index: usize,
     pub(super) neutral: Option<C>,
@@ -176,6 +187,19 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     if count == 0 {
         return Err(invalid(ONE_PERSON));
     }
+    // Each photo is looked at before anything is made from one, also those that aren't chosen then (`cl-1812`).
+    ops.stage("Checking the reference photos");
+    let mut grown = Err(invalid(ONE_PERSON));
+    let mut located = BTreeMap::new();
+    for index in 1..=count {
+        let found = ops.locate(index).await;
+        ops.check_cancelled()?;
+        if let Ok(head) = &found {
+            grown = Ok(head.who.grown()?);
+        }
+        located.insert(index, found);
+    }
+    let mut located = |index| located.remove(&index).unwrap_or_else(|| Err(invalid(ONE_PERSON)));
     let chosen = if count == 1 {
         Selection {
             ambiguous: false,
@@ -185,7 +209,6 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             smile: 0,
         }
     } else {
-        ops.stage("Checking the reference photos");
         ops.choose().await?
     };
     if chosen.ambiguous
@@ -203,8 +226,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     let mut smile: Option<O::Crop> = None;
 
     // 1. Mandatory primary face photo (`chosen.face`): locate + crop failures are fatal.
-    ops.stage("Locating the face");
-    let face_found = ops.locate(chosen.face).await?;
+    let face_found = located(chosen.face)?;
     located_people.insert(chosen.face, face_found.people);
     if face_found.people != 1 {
         return Err(invalid(ONE_PERSON));
@@ -233,11 +255,9 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             continue;
         }
         seen_expr.push(index);
-        ops.stage("Locating the face");
-        let found = match ops.locate(index).await {
+        let found = match located(index) {
             Ok(h) => h,
             Err(err) => {
-                ops.check_cancelled()?;
                 ops.warn(
                     "expression_photo",
                     format!(
@@ -301,10 +321,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     if chosen.body != chosen.face {
         let body_people = match located_people.get(&chosen.body).copied() {
             Some(n) => n,
-            None => {
-                ops.stage("Checking the body reference photo");
-                ops.locate(chosen.body).await?.people
-            }
+            None => located(chosen.body)?.people,
         };
         if body_people != 1 {
             return Err(invalid(ONE_PERSON));
@@ -312,6 +329,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     }
 
     Ok(SelectedViews {
+        grown: grown?,
         head,
         body_index: chosen.body,
         neutral,
@@ -400,6 +418,7 @@ pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views>
     };
     let selected = select_with(&mut ops, count).await?;
     Ok(Views {
+        grown: selected.grown,
         head: selected.head,
         wide: sources[selected.body_index - 1].staged_ref(),
         neutral: selected.neutral,

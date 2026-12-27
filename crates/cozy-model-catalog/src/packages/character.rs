@@ -69,7 +69,7 @@ const ENTRIES: &[EntrypointSpec] = &[
     entrypoint_spec::<LookInput>(OutputKind::Image)
         .with_module("character")
         .with_accelerator(false)
-        .with_calls(&[IMAGE, CROP])
+        .with_calls(&[ASK, IMAGE, CROP])
         .with_result_json(PICTURE),
     entrypoint_spec::<CropInput>(OutputKind::Image)
         .with_module("character")

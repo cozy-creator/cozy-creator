@@ -18,6 +18,7 @@ use strassen_model::{EntrypointPrepareHints, TypedEntrypointPackage, TypedPrepar
 
 mod expressions;
 mod photos;
+mod who;
 
 #[derive(Debug, Clone, Serialize, Deserialize, WireSchema)]
 pub struct Sheets {
@@ -473,6 +474,7 @@ async fn stitch_body_side_by_side(
     req: &mut Request<'_>,
     left: &Image,
     right: &Image,
+    _: who::Grown,
 ) -> Result<Image> {
     req.check_cancelled()?;
     let left_img = req.open_image(left).await?;
@@ -586,33 +588,43 @@ async fn draw(
     req.spawn(qwen_image_2::entrypoints::IMAGE, input).await
 }
 
+async fn draw_body_view(
+    req: &mut Request<'_>,
+    images: &[String],
+    text: &str,
+    seed: Option<u64>,
+    edit: bool,
+    _: who::Grown,
+) -> Result<Image> {
+    draw(req, images, text, "3:4", seed, 4.0, edit).await
+}
+
 #[entrypoint(package = "_/character")]
 async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
     let photos = photos::select(req, input.images.len()).await?;
+    let grown = photos.grown;
     let head = photos.neutral.as_ref().unwrap_or(&photos.head);
     req.stage("Generating the front view");
-    let front = draw(
+    let front = draw_body_view(
         req,
         &[photos.wide.clone(), head.staged_ref()],
         FRONT_VIEW,
-        "3:4",
         input.seed,
-        4.0,
         false,
+        grown,
     )
     .await?;
     req.stage("Generating the back view");
-    let back = draw(
+    let back = draw_body_view(
         req,
         &[front.staged_ref()],
         BACK_VIEW,
-        "3:4",
         input.seed.map(|s| s.wrapping_add(1)),
-        4.0,
         false,
+        grown,
     )
     .await?;
-    let body = stitch_body_side_by_side(req, &front, &back).await?;
+    let body = stitch_body_side_by_side(req, &front, &back, grown).await?;
     let (face, neutral) = expressions::sheet(req, &photos, input.seed).await?;
     req.stage("Describing the appearance");
     // Pass Engine-granted child outputs (`front`, `back`, `neutral`) rather than locally stitched
@@ -650,6 +662,8 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
+    req.stage("Checking the source sheets");
+    let grown = who::check(req, &[body.staged_ref(), face.staged_ref()]).await?;
     let (left_box, right_box) = split_side_by_side_bounds(body.width(), body.height())?;
     let old_front = req.spawn(CROP, crop_input(&body, left_box)?).await?;
     let old_back = req.spawn(CROP, crop_input(&body, right_box)?).await?;
@@ -665,33 +679,32 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let front_prompt = format!(
         "Edit the full-length front view of the person in <image1>. {change} Preserve this person's exact facial identity from <image2>. Keep a calm neutral resting facial expression with relaxed cheeks and closed lips at rest unless the requested Look explicitly asks for a different expression. Preserve their upright front-facing pose, head-to-toe framing, full shoes and top of head visible with comfortable margin, soft even lighting, and a plain solid pure white seamless studio background. No extra figures, split panels, lettering, or borders."
     );
-    let new_front = draw(
+    let new_front = draw_body_view(
         req,
         &[old_front.staged_ref(), neutral_face.staged_ref()],
         &front_prompt,
-        "3:4",
         input.seed,
-        4.0,
         true,
+        grown,
     )
     .await?;
 
+    let grown = who::check(req, &[new_front.staged_ref()]).await?;
     req.stage("Generating the back view");
     let back_prompt = format!(
         "Edit the full-length rear view of the person in <image1> so the back of their outfit, hair, and footwear match the updated front look in <image2> ({change}). Keep the person rotated strictly 180 degrees facing directly away from the camera, showing strictly the rear view — only the back of their head, hair, neck, shoulders, back of their outfit, back of their open hands, and heels and backs of their shoes visible; do NOT show their face, eyes, nose, mouth, or front torso, and do not turn the head back toward the camera. Match the exact body proportions, height, head-to-toe framing, scale, soft even lighting, and plain solid pure white seamless studio background of <image2>. Full shoes and top of head visible with comfortable margin. No extra figures, split panels, lettering, or borders."
     );
-    let new_back = draw(
+    let new_back = draw_body_view(
         req,
         &[old_back.staged_ref(), new_front.staged_ref()],
         &back_prompt,
-        "3:4",
         input.seed.map(|s| s.wrapping_add(1)),
-        4.0,
         true,
+        grown,
     )
     .await?;
 
-    stitch_body_side_by_side(req, &new_front, &new_back).await
+    stitch_body_side_by_side(req, &new_front, &new_back, grown).await
 }
 
 #[entrypoint(package = "_/character")]
@@ -1137,6 +1150,7 @@ mod tests {
                         people: 1,
                         head: [350.0, 200.0, 650.0, 500.0],
                         expression: "other".into(),
+                        who: who::Who::Adult,
                     }),
                 ),
                 (2, Err(invalid("transient locate failure"))),
@@ -1146,6 +1160,7 @@ mod tests {
                         people: 1,
                         head: [490.0, 100.0, 510.0, 120.0], // 9.6x12.8px < 24px
                         expression: "smile".into(),
+                        who: who::Who::Adult,
                     }),
                 ),
                 (
@@ -1154,6 +1169,7 @@ mod tests {
                         people: 1,
                         head: [0.0, 0.0, 10.0, 10.0], // wide body shot, head too tiny to crop, still 1 person!
                         expression: "other".into(),
+                        who: who::Who::Adult,
                     }),
                 ),
             ]),
@@ -1185,6 +1201,7 @@ mod tests {
                         people: 1,
                         head: [350.0, 200.0, 650.0, 500.0],
                         expression: "neutral".into(),
+                        who: who::Who::Adult,
                     }),
                 ),
                 (
@@ -1193,6 +1210,7 @@ mod tests {
                         people: 2,
                         head: [0.0, 0.0, 0.0, 0.0],
                         expression: "other".into(),
+                        who: who::Who::Adult,
                     }),
                 ),
             ]),
@@ -1204,5 +1222,58 @@ mod tests {
             "group shot in chosen.body must fail validation"
         );
         assert_eq!(group_body.locate_calls, vec![1, 2]);
+    }
+
+    /// Whatever a photo is chosen for, or if it isn't chosen at all: without a clear yes for each of them nothing is made, not even a crop (`cl-1812`).
+    #[test]
+    fn a_body_sheet_is_made_only_of_adults_animals_and_robots() {
+        use who::Who::{Adult, Other, Unsure};
+
+        struct Photos {
+            who: [who::Who; 5],
+            crops: usize,
+        }
+        impl photos::PhotoSelectOps for Photos {
+            type Crop = usize;
+            fn check_cancelled(&self) -> Result<()> {
+                Ok(())
+            }
+            fn stage(&mut self, _: &str) {}
+            fn warn(&mut self, _: &str, _: String) {}
+            fn photo_dims(&self, _: usize) -> (u32, u32) {
+                (1000, 1000)
+            }
+            async fn choose(&mut self) -> Result<photos::Selection> {
+                Ok(photos::Selection { ambiguous: false, face: 1, body: 2, neutral: 3, smile: 4 })
+            }
+            async fn locate(&mut self, index: usize) -> Result<photos::Head> {
+                Ok(photos::Head { people: 1, head: [350.0, 200.0, 650.0, 500.0], expression: "other".into(), who: self.who[index - 1] })
+            }
+            async fn crop(&mut self, index: usize, _: CropRect) -> Result<usize> {
+                self.crops += 1;
+                Ok(index)
+            }
+        }
+        let select = |who, count| {
+            let mut photos = Photos { who, crops: 0 };
+            let views = run_ready_future(photos::select_with(&mut photos, count));
+            (views.map(|_| ()).map_err(|err| err.to_string()), photos.crops)
+        };
+        assert_eq!(select([Adult; 5], 5), (Ok(()), 3));
+        assert_eq!(select([Other; 5], 1), (Ok(()), 1));
+        for unsure in 0..5 {
+            let mut who = [Adult; 5];
+            who[unsure] = Unsure;
+            let (said, crops) = select(who, 5);
+            assert!(said.is_err_and(|said| said.contains("Cozy makes full-body sheets only of adults.")), "photo {}", unsure + 1);
+            assert_eq!(crops, 0);
+        }
+        assert_eq!(select([Unsure; 5], 1).1, 0);
+
+        // A Look asks of its source sheets, and of what it has drawn.
+        assert!(who::answered(r#"{"who":"adult"}"#).is_ok() && who::answered(r#"{"who":"other"}"#).is_ok());
+        for answer in [r#"{"who":"unsure"}"#, r#"{"who":"Adult, as the picture says"}"#, r#"{"who":null}"#, "{}", "adult", ""] {
+            assert!(who::answered(answer).is_err(), "{answer}");
+        }
     }
 }
