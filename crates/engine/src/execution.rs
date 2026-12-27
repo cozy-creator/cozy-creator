@@ -4,7 +4,7 @@ use platform::durable::create_dir_below;
 use platform::process::Birth;
 use crate::{
     journal::{
-        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
+        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, Paused, ProgressSnapshot,
         ResultRecord, State, Waits,
     },
     run_table::{Record, What},
@@ -275,6 +275,8 @@ pub(crate) struct Engine {
     preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
+    /// The runs that are paused now (`observe_pause`). Held while what a run's calls do is put on its box (`calls_moved`).
+    paused: Mutex<HashSet<RunKey>>,
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
@@ -552,6 +554,7 @@ impl Engine {
             preparations: Mutex::new(HashMap::new()),
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
+            paused: Mutex::new(HashSet::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
@@ -3271,6 +3274,8 @@ impl Engine {
         drop(owned);
         pending_waiters.fire();
         self.notify_activity();
+        let root = self.root_of(&key);
+        let _ = self.calls_moved(root.clone());
         let engine = self.clone();
         let id = id.to_owned();
         let thread_id = id.clone();
@@ -3316,6 +3321,7 @@ impl Engine {
                     engine.texts.lock().unwrap().remove(&thread_key);
                     engine.run_stops.lock().unwrap().remove(&thread_key);
                     engine.over(&thread_key);
+                    let _ = engine.calls_moved(root);
                 });
             });
         if let Err(error) = launched {
@@ -3889,19 +3895,65 @@ impl Engine {
     /// weights queued and owned by no dispatcher yet, so a queued run is observed whoever owns it (cl-691: its bytes froze at their
     /// first value). An install it waits on meanwhile stays said (`observe_install`).
     pub(crate) fn observe_waits(&self, id: &str, waits: Option<Waits>) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.is_some_and(|held| held.paused)))
+        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.map(|held| held.paused).unwrap_or_default()))
     }
 
     /// The machine's install run `id` waits on while another job builds it (cl-1218): its item's id there and its package, shown
     /// over its own progress as a download it waits on is; `None` once it is built. Downloads it waits on meanwhile stay said.
     pub(crate) fn observe_install(&self, id: &str, install: Option<(&str, &str)>) -> io::Result<()> {
         let installs: Vec<(String, String)> = install.into_iter().map(|(on, package)| (on.to_owned(), package.to_owned())).collect();
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.is_some_and(|held| held.paused)))
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.map(|held| held.paused).unwrap_or_default()))
     }
 
     /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
+    /// So does the box of the run it was called for, once nothing of that goes on.
     pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused))
+        let key = self.run_key(id);
+        let root = self.root_of(&key);
+        let mut all = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if paused { all.insert(key) } else { all.remove(&key) };
+        drop(all);
+        self.say_paused(id, |held| Paused { itself: paused, ..held })?;
+        self.calls_moved(root)
+    }
+
+    fn say_paused(&self, id: &str, change: impl FnOnce(Paused) -> Paused) -> io::Result<()> {
+        self.waits(id, |held| {
+            let paused = change(held.map(|held| held.paused).unwrap_or_default());
+            Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused)
+        })
+    }
+
+    /// The run that call `key` was made for: its caller's caller and so on. None: it's no call.
+    fn root_of(&self, key: &RunKey) -> Option<RunKey> {
+        let root = self.run_table.get(key)?.invocation.root;
+        (!root.is_empty() && root != key.id).then(|| RunKey::new(key.scope.clone(), &root))
+    }
+
+    /// Something that was called for `root` pauses, goes on, begins or is over: its box says that it's paused while something of that is
+    /// and nothing goes on (cl-1729).
+    fn calls_moved(&self, root: Option<RunKey>) -> io::Result<()> {
+        let Some(root) = root else { return Ok(()) };
+        // One after the other, each after what moved: the last sees all of it.
+        let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let says = || self.progress.shown().get(&root).and_then(|held| held.waits.as_ref()).is_some_and(|(waits, _)| waits.paused.its_calls);
+        if paused.is_empty() && !says() {
+            return Ok(());
+        }
+        let its_calls = self.calls_of(&root, &paused).is_some_and(|(paused, goes_on)| paused && !goes_on);
+        self.say_paused(&root.id, |held| Paused { its_calls, ..held })
+    }
+
+    /// Of the calls of `run` that aren't over, whether one is paused and whether one goes on. One that waits for calls of its own is as
+    /// they are, and one in line is neither. None: it has none.
+    fn calls_of(&self, run: &RunKey, paused: &HashSet<RunKey>) -> Option<(bool, bool)> {
+        self.run_table.children_of(run).into_iter().map(|call| {
+            let key = RunKey::new(run.scope.clone(), &call.id);
+            self.calls_of(&key, paused).unwrap_or_else(|| {
+                let paused = paused.contains(&key);
+                (paused, !paused && matches!(call.state, State::Starting | State::Running))
+            })
+        }).reduce(|one, other| (one.0 || other.0, one.1 || other.1))
     }
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
@@ -7175,6 +7227,64 @@ pub(crate) mod tests {
         works();
         engine.observe_progress(id, 1, said.1.clone()).unwrap();
         assert_eq!(shown().0, 1);
+    }
+
+    /// cl-1729: a run's box says that it's paused while something it called is, and nothing it called goes on.
+    #[test]
+    fn a_run_says_it_is_paused_once_nothing_it_called_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        engine.with_journal(|j| { assert!(j.claim(&root.id, 0)?); j.register_process(&root.id, Birth::own()?)?; j.running(&root.id, None) }).unwrap();
+        // As a character says it: it has no count of its own.
+        let own = json!({"stage": "Generating the front view", "step_ms": 0.0}).to_string();
+        engine.observe_progress(&root.id, 1, own.clone()).unwrap();
+        // A call at work until its end is dropped.
+        let calls = |id: &str, caller: &str| {
+            let call = engine.accept_child("actor", id, "sha256:call", Invocation::default(), &engine.get(caller).unwrap(), None).unwrap().0.id;
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            assert!(engine.dispatch_managed(&call, 0, |_, _| Ok(()), move |engine, id, _| {
+                let _ = ends.recv();
+                engine.finish(&id, Outcome::Failed(crate::journal::Failure::machine("over", "It's over."))).map(drop)
+            }).unwrap());
+            engine.mark_running_output_phase_for_test(&call).unwrap();
+            (call, end)
+        };
+        let says = || engine.get(&root.id).unwrap().progress.unwrap();
+        let paused = |said: &str| said.contains(r#""stage":"paused""#);
+        let comes_to_paused = || {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !paused(&says()) {
+                assert!(Instant::now() < until, "{}", says());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let (one, one_ends) = calls("one", &root.id);
+        let (_, other_ends) = calls("other", &root.id);
+        engine.observe_pause(&one, true).unwrap();
+        assert_eq!(says(), own, "the other goes on");
+        drop(other_ends);
+        comes_to_paused();
+        let (third, third_ends) = calls("third", &root.id);
+        assert_eq!(says(), own, "the third has begun");
+        // The third waits for a call of its own, which is paused in turn.
+        let (deep, deep_ends) = calls("deep", &third);
+        engine.observe_pause(&deep, true).unwrap();
+        assert!(paused(&says()), "{}", says());
+        engine.observe_pause(&deep, false).unwrap();
+        assert_eq!(says(), own);
+        drop((deep_ends, third_ends));
+        comes_to_paused();
+        // What the run says of itself stays apart from its calls.
+        engine.observe_pause(&root.id, true).unwrap();
+        engine.observe_pause(&one, false).unwrap();
+        assert!(paused(&says()), "it's paused itself: {}", says());
+        engine.observe_pause(&root.id, false).unwrap();
+        assert_eq!(says(), own);
+        drop(one_ends);
     }
 
     /// cr-648: a call waits in line and says why from the first, and each thing it says has a number past the last, however many there are.

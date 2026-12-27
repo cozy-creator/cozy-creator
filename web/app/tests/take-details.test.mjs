@@ -125,6 +125,9 @@ describe("a take on its way says what it's doing (cr-586)", () => {
     assert.deepEqual(stageParts({ stage: "paused", completed: 4, total: 8, bytes_done: 0, bytes_total: 0 }), { words: "Paused,", count: "step 4 of 8" })
     const dot = (stage) => SAID[viewState({ asset: { standing: "making", rendering: 0.5 }, run: { machine: "local", progress: { stage } }, ui: {}, overlay: { kind: "none" }, render: { kind: "idle" } })]
     assert.deepEqual([dot("paused"), dot("denoising")], ["Paused", "Rendering"])
+    // A workflow whose picture is paused has no count of its own (cl-1729).
+    assert.deepEqual(now("paused", 0, 0), { phase: "Paused", share: undefined })
+    assert.deepEqual(stageParts({ stage: "paused", completed: 0, total: 0, bytes_done: 0, bytes_total: 0 }), { words: "Paused" })
   })
 })
 
