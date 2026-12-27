@@ -489,7 +489,23 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
 
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
-    assert_eq!(operated(api, vault, "lock", None).unwrap().vault.state, "locked");
+    let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));
+    assert_eq!(locked.unwrap().vault.state, "locked");
+    opened_again(api, vault);
+}
+
+/// `vault` locked as the longest it may be open is over, whatever goes on there, and opened again.
+pub(crate) async fn lapsed_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    clocks_off(&vault.root);
+    held(&vault.root).unwrap().lock().unwrap().timer = timer(DEFAULT_IDLE, 1);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (locks, root) = (api.clone(), vault.root.clone());
+    tokio::task::spawn_blocking(move || lapse(&locks, &root)).await.unwrap();
+    assert_eq!(status(&vault.root).state, "locked");
+    opened_again(api, vault);
+}
+
+fn opened_again(api: &Arc<Api>, vault: &TestVault) {
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);
@@ -545,6 +561,24 @@ async fn a_lock_waits_for_no_machine() {
         assert_eq!((ended.state, ended.reason.map(|reason| reason.message).as_deref()), (crate::store::State::Settled, Some("canceled: the project was locked")), "{name}");
         super::super::copied_tests::off(&api).await;
     }
+}
+
+/// A render that was just being sent as its project locks says that the lock ended it, as those in line do, and its box hasn't failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_being_sent_as_its_project_locks_says_so() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "sending", "one");
+    clocks_off(&vault.root);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    mark_closing(&mut entered(&held(&vault.root).unwrap()));
+    let mut first = None;
+    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
+    assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
+    assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
 }
 
 /// Who tells of a change may have to wait for the project's session, which a lock has. What the lock tells of itself with is free meanwhile.

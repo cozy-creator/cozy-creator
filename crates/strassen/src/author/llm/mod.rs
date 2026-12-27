@@ -118,6 +118,9 @@ use std::sync::{Arc, Mutex};
 use contract::{COPIES_INPUT, STATE_INPUT, pack_mrope_1d_slice, pack_mrope_planes};
 #[cfg(test)]
 #[allow(unused_imports)]
+use encode_text::pack_tapped_layers;
+#[cfg(test)]
+#[allow(unused_imports)]
 use generate::GeneratePhase;
 #[cfg(test)]
 #[allow(unused_imports)]

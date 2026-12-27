@@ -4,7 +4,7 @@
 use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
-use strassen_media::aspect::{ResolutionTier, fit_video_canvas};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32_masked};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, letterbox_rgb8, resize_lanczos3_rgb8};
@@ -283,7 +283,7 @@ where
     let src_w = frames[0].width;
     let src_h = frames[0].height;
     let ((fit_w, fit_h), (canvas_w, canvas_h)) =
-        fit_video_canvas(src_w, src_h, resolution, aspect_ratio).map_err(media_err)?;
+        fit_video_canvas_by_area(src_w, src_h, resolution, aspect_ratio).map_err(media_err)?;
 
     let mut warnings = Vec::new();
     let mut size = batch_size.unwrap_or(usize::MAX);

@@ -763,6 +763,8 @@ impl Projects {
 
 /// A run that a person canceled: no version, and no failure of its asset.
 const CANCELED: &str = "version_canceled";
+/// Why a render made nothing that a lock ended.
+const BY_LOCK: &str = "the project was locked";
 /// A box was renamed as something landed in it (`Walk::gone_since`).
 const RENAMED: &str = "asset_renamed";
 /// How long what was heard of a package stands before a read asks again, in the background.
@@ -4509,7 +4511,9 @@ async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String,
     let project = api.projects.get(&api, &id)?;
     let waiting: HashSet<String> = {
         let walker = project.walker.lock().expect("walker lock");
-        let short = |key: &String| walker.quotables.get(key).is_some_and(|quoted| quoted.rewrite.is_some()) || walker.unable.get(key).is_some_and(|held| held.offer.short_bytes > 0);
+        let quoted = |key: &String, is: &dyn Fn(&placement::Job) -> bool| walker.quotables.get(key).is_some_and(is);
+        // A shot whose words are to be divided can't go without: they'd be the same in each of its goes.
+        let short = |key: &String| !quoted(key, &|job| job.divider.is_some()) && (quoted(key, &|job| job.rewrite.is_some()) || walker.unable.get(key).is_some_and(|held| held.offer.short_bytes > 0));
         let waits = |job: &&walker::Job| name_key(&job.asset) == name_key(&name) && short(&job.key);
         walker.graph.jobs.iter().filter(waits).map(|job| job.key.clone()).collect()
     };
@@ -5187,6 +5191,11 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
     // One of several goes is quoted by its first.
     let several = package.callable(&renderer.function).zip(request.as_ref().and_then(Value::as_object)).and_then(|(callable, whole)| crate::runs::goes::of(&callable, whole, &[], false));
     let goes = several.as_ref().map_or(1, |goes| goes.count() as u32);
+    let box_of = asked.and_then(|(asking, name)| asking.doc.assets.get(asking.doc.find(name)?));
+    let divider = match several.as_ref().filter(|goes| box_of.is_none_or(|asset| divided_already(asset, goes).is_none())) {
+        Some(goes) => divider_of(host, dir, &on, hub, goes).await,
+        None => None,
+    };
     let request = several.map(|goes| Value::Object(goes.go(false).0)).or(request);
     let models = crate::stages::stage("models", fit::checkpoints(&api, hub, &package, &renderer.function, &made, request.as_ref())).await;
     // Its size and cost as its function's estimate reads its render's request (cl-1286); its made fields guessed where none is known.
@@ -5212,8 +5221,23 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], rewrite: None };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], rewrite: None, divider };
     Ok((job, package))
+}
+
+/// The words of `asset`'s shot as they're divided on its timeline, where that's into just these `goes`.
+fn divided_already(asset: &format::Asset, goes: &api::calcifer::goes::Goes) -> Option<api::calcifer::goes::Divided> {
+    video_timeline::divided(asset.video_timeline.as_ref()?, goes.ends())
+}
+
+/// `placement::Job::divider` of a shot made in `goes`.
+async fn divider_of(host: &Host, dir: &FsPath, on: &[On], hub: &str, goes: &api::calcifer::goes::Goes) -> Option<Arc<(String, Vec<v1::ModelRef>)>> {
+    let divider = api::calcifer::goes::DIVIDER;
+    let package = host.foreseen(hub, divider, dir, on).await.ok()?;
+    let function = divider.rsplit('/').next().unwrap_or_default();
+    let models = fit::checkpoints(&host.api(), hub, &package, function, &Map::new(), Some(&Value::Object(goes.asks()))).await;
+    let name = crate::display_label::human_model_label("", &models.first()?.model, None);
+    Some(Arc::new((name, models)))
 }
 
 /// What rewrites the prompt of `asset`'s render `take`: its own, its box's, else what Settings say.
@@ -6484,8 +6508,11 @@ impl Walk {
         for (at, job) in &jobs {
             let unsent = &unsent[*at];
             // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
-            let rewrite = placement::rewrite_without_room(job, &pictures, now);
-            let machines: Vec<usize> = job.on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
+            let (rewrite, on) = match job.divider.as_deref().filter(|_| unsent.rewriter != EnhancerMode::Off) {
+                Some(divider) => placement::divided_on(job, divider, &pictures, now),
+                None => (placement::rewrite_without_room(job, &pictures, now), job.on.clone()),
+            };
+            let machines: Vec<usize> = on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
             rewrites.push(rewrite);
             let mut priors = vec![];
             for &m in &machines {
@@ -6544,7 +6571,7 @@ impl Walk {
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
                 let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
-                    .map(|offer| placement::keeping(offer, &crate::enhance::rewriters(&unsent.rewriter, &unsent.with)));
+                    .map(|offer| placement::keeping(offer, &if job.goes > 1 { vec![] } else { crate::enhance::rewriters(&unsent.rewriter, &unsent.with) }));
                 if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
@@ -7387,7 +7414,12 @@ impl Walk {
 
     /// What failed of `name`, by `run` if it is of one: said now, kept for whoever reads it later, never sent again this walk; what does not read
     /// it goes on. Canceling is said, and isn't a failure of the asset. Its take is gone with it: nothing of a failed take is kept (cl-1070).
+    /// One that was just being sent as its project locks ends as the others do that the lock ends (`cancelled`).
     fn failed_of(&self, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: Error, first: &mut Option<Error>) {
+        if error.code == "project_locked" && vault::hidden(&self.project.root) {
+            let why = Some(format!("{name}: {BY_LOCK}"));
+            return keep_job(self.folder(), self.project.jobs.ended(Job { asset: name.to_owned(), state: JobState::Canceled, why, ..Job::default() }));
+        }
         {
             let mut missed = self.missed.lock().expect("missed lock");
             missed.failed += 1;
@@ -7409,13 +7441,16 @@ impl Walk {
     }
 
     /// Take `key` of render `ask` ended with `error` before it had a run: a chat's is listed as a failed run's is, so its question stays
-    /// and can be asked again.
+    /// and can be asked again. One that a lock has just kept in line stays there alone (`chat_line::locked`).
     fn keep_question(&self, ask: &Ask, key: &str, name: &str, inputs: Option<&str>, error: &Error) -> Result<(), Error> {
         let Some(take) = ask.takes.iter().find(|take| take.key == key) else { return Ok(()) };
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
         let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
+            return Ok(());
+        }
         let version = Version {
             id: key.to_owned(),
             number: take.number,
@@ -8333,7 +8368,7 @@ impl Walk {
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
         if let Some(mut goes) = package.callable(&renderer.function).zip(whole).and_then(|(callable, whole)| crate::runs::goes::of(&callable, &whole, &submit.spec.inputs, divide)) {
-            if let Some(divided) = asset.video_timeline.as_ref().and_then(|timeline| video_timeline::divided(timeline, goes.ends())) { goes.divided(divided); }
+            if let Some(divided) = divided_already(asset, &goes) { goes.divided(divided); }
             let (payload, files, _) = goes.go(false);
             (submit.spec.payload, submit.spec.inputs) = (Some(crate::runs::bind::json_object(&payload)), files);
             self.say(Told::Said { message: format!("{name}: made in {} segments, one after the other.", goes.count()), name: Some(name.clone()) });
@@ -9545,6 +9580,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         cost,
         preferred_machines: vec![],
         rewrite: None,
+        divider: None,
     };
     let (offers, said) = Box::pin(placement::offers(api, std::slice::from_ref(&job), true)).await;
     let offers = offers.into_iter().next().unwrap_or_default();
@@ -9590,7 +9626,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None, divider: None })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

@@ -240,11 +240,52 @@ fn a_render_whose_rental_never_came_waits_as_before() {
     });
 }
 
+/// A shot longer than H3 makes in one go needs Qwen4 as well, on its own machine, to divide its words. It waits for room for both together,
+/// says so, and can't go with its words as they are. One whose words are divided on its timeline needs no Qwen4, and goes meanwhile.
+#[test]
+fn a_long_shot_waits_for_room_for_what_divides_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for name in ["Long", "Cut"] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A cat walks for half a minute.", "duration_s": 30}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let segments: Vec<Value> = [0, 243, 481, 720].windows(2).map(|at| json!({"start": at[0], "end": at[1], "prompt": "It walks", "ends": "It stands"})).collect();
+        let shot = json!({"id": "a", "start": 0, "end": 720, "cut": true, "prompt": "A cat walks.", "same": {"look": "Anime"}, "segments": segments});
+        let timeline = json!({"fields": {"video_timeline": {"version": 1, "frames": 720, "fps": {"num": 24, "den": 1}, "generate": [shot]}}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Cut".into())), Ok(Bytes::from(timeline.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+
+        let waits = |room: u32| [format!("This needs 43 GB of models, Qwen4 among them, and rental has room for {room} GB.")];
+        renders(&api, &project, json!({"names": ["Long"], "on": ["rental"]})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(held(&project), waits(10));
+        let queued = super::queue(&project, &project.folder.walk_now().unwrap()).remove(0).no_room.unwrap();
+        assert!(queued.rewriter.is_none() && queued.detail.contains("would happen again in each of them"), "{queued:?}");
+        super::as_written(State(api.clone()), Path((project.id.clone(), "Long".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        // Room for Qwen4 alone isn't enough.
+        for (gb, room) in [(88, 38), (60, 10)] {
+            free(&api, gb);
+            soon(async { while held(&project) != waits(room) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        }
+
+        renders(&api, &project, json!({"names": ["Cut"], "on": ["rental"]})).await;
+        soon(plain_tests::first_run(&api, &project)).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.unwrap().divide);
+        assert_eq!((divides(1), held(&project).len()), (Some(false), 1));
+
+        free(&api, 93);
+        soon(async { while divides(2).is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!((divides(2), held(&project)), (Some(true), vec![]));
+        api.down().await.unwrap();
+    });
+}
+
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
-/// A project whose box `Shot` waits for Qwen4 on a rental with room for 10 GB. Its own model needs 6 GB there, and so does that of
-/// `Boat`, which nobody has rendered yet.
-async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+/// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
+async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
     let (api, project, _) = plain_tests::stage(root).await;
     rental(&api, "rental", 1, Some(1 << 40));
     let hub = api.machines.hubs.default_origin();
@@ -256,6 +297,12 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
         fit::weighs(&hub, own.default.as_deref().unwrap(), 6 * GB);
     }
     free(&api, 60);
+    (api, project)
+}
+
+/// `room_for_10`, whose box `Shot` waits for Qwen4. Nobody has rendered `Boat` yet.
+async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+    let (api, project) = room_for_10(root).await;
     makes(&api, &project, "Boat", "p-h3-image/generate").await;
     makes(&api, &project, "Shot", "minimax-h3/generate").await;
     project.folder.set_machines(&["rental".into()]).unwrap();

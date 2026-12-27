@@ -44,6 +44,17 @@ const RESERVE_INODES: u64 = 32;
 /// anything if the user has less than, say, 50GBs of free disc space on their hard drive"). A rental keeps only the reserve.
 pub(crate) const OWN_COMPUTER: u64 = 50_000_000_000;
 
+/// The models of a person's own computer's store share its disk with all that's theirs. A rental's disk is there for them. Whoever opens
+/// that store says so to it, Calcifer too while no engine runs.
+pub fn share(store: &crate::storage::Store) {
+    store.share_disk(OWN_COMPUTER, stays);
+}
+
+/// Whether `model` goes only at a person's word, also if only a guess brought it: Qwen4 and H3's, and one that's only on this computer.
+fn stays(model: &str) -> bool {
+    crate::storage::is_local(model) || api::builtins::stays(model)
+}
+
 /// One filesystem: its size and what is free on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Disk {

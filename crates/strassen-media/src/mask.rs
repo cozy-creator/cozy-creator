@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::image::{RgbImage, RgbaImage};
 use crate::resize::CropRegion;
+use crate::tiling::with_bounded_media_pool;
 use crate::{MediaError, Result};
 
 /// Default mask grow radius in pixels matching `packages/sdxl` (`_GROW = 16`).
@@ -557,7 +558,7 @@ pub struct AlphaMatte {
 impl AlphaMatte {
     /// Construct a validated [`AlphaMatte`] from `[H * W]` `f32` probabilities (clamped to `[0, 1]`,
     /// quantized via `round_ties_even`).
-    pub fn from_f32(width: usize, height: usize, alpha_f32: Vec<f32>) -> Result<Self> {
+    pub fn from_f32(width: usize, height: usize, mut alpha_f32: Vec<f32>) -> Result<Self> {
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| MediaError::Config("AlphaMatte dimension overflow".into()))?;
@@ -567,21 +568,14 @@ impl AlphaMatte {
                 alpha_f32.len()
             )));
         }
-        let mut clamped_f32 = Vec::with_capacity(pixels);
-        let mut alpha_u8 = Vec::with_capacity(pixels);
-        for v in alpha_f32 {
-            let c = if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            clamped_f32.push(c);
-            alpha_u8.push((c * 255.0).round_ties_even() as u8);
+        for a in &mut alpha_f32 {
+            *a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         }
+        let alpha_u8 = alpha_f32.iter().map(|&a| level(a)).collect();
         Ok(Self {
             width,
             height,
-            alpha_f32: clamped_f32,
+            alpha_f32,
             alpha_u8,
         })
     }
@@ -609,6 +603,12 @@ impl AlphaMatte {
     }
 }
 
+/// `(v * 255.0).round_ties_even()` for `v` in `0..=1`. From 2^23 on a float's last bits count whole numbers, so the sum rounds
+/// the same way, without a call for each pixel.
+fn level(v: f32) -> u8 {
+    (v * 255.0 + 8_388_608.0).to_bits() as u8
+}
+
 /// Build an RGBA8 cutout combining `image`'s RGB pixels with `alpha.alpha_u8`.
 pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbaImage> {
     image.validate()?;
@@ -623,10 +623,10 @@ pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<Rgb
     let out_bytes = pixels
         .checked_mul(4)
         .ok_or_else(|| MediaError::Config("composite_rgba_cutout output bytes overflow".into()))?;
-    let mut rgba = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        rgba.extend_from_slice(px);
-        rgba.push(alpha.alpha_u8[i]);
+    let mut rgba = vec![0; out_bytes];
+    let given = image.data.as_chunks::<3>().0.iter().zip(&alpha.alpha_u8);
+    for (out, (&[r, g, b], &a)) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(given) {
+        *out = [r, g, b, a];
     }
     RgbaImage::new(image.width, image.height, rgba)
 }
@@ -646,15 +646,18 @@ pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -
     let out_bytes = pixels
         .checked_mul(3)
         .ok_or_else(|| MediaError::Config("composite_on_rgb output bytes overflow".into()))?;
-    let mut out = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        let a = u32::from(alpha.alpha_u8[i]);
-        let inv_a = 255 - a;
-        for c in 0..3 {
-            let blended = (u32::from(px[c]) * a + u32::from(bg_rgb[c]) * inv_a + 127) / 255;
-            out.push(blended as u8);
+    let mut out = vec![0; out_bytes];
+    let rows = image.data.par_chunks(image.width * 3).zip(alpha.alpha_u8.par_chunks(image.width));
+    let blend = |(out, (image, alpha)): (&mut [u8], (&[u8], &[u8]))| {
+        let given = image.as_chunks::<3>().0.iter().zip(alpha);
+        for (out, (px, &a)) in out.as_chunks_mut::<3>().0.iter_mut().zip(given) {
+            let a = u16::from(a);
+            for c in 0..3 {
+                out[c] = ((u16::from(px[c]) * a + u16::from(bg_rgb[c]) * (255 - a) + 127) / 255) as u8;
+            }
         }
-    }
+    };
+    with_bounded_media_pool(1, || out.par_chunks_mut(image.width * 3).zip(rows).for_each(blend));
     RgbImage::new(image.width, image.height, out)
 }
 
@@ -663,148 +666,227 @@ pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbIma
     composite_on_rgb(image, alpha, [255, 255, 255])
 }
 
-/// Default coarse box-blur window width for [`refine_foreground_rgb`] (`ZhengPeng7/BiRefNet`
-/// `FB_blur_fusion_foreground_estimator_2`, `r = 90`).
-const DEFAULT_FOREGROUND_REFINE_RADIUS: usize = 90;
-/// Default fine refinement box-blur window width (`r = 6`).
-const DEFAULT_FOREGROUND_REFINE_FINE_RADIUS: usize = 6;
-/// Process images above ~8 MP in overlapping horizontal strips so 16–50 MP images stay bounded
-/// in host RAM instead of allocating 11 full-resolution `f32` planes at once.
-const FOREGROUND_REFINE_STRIP_THRESHOLD_PIXELS: usize = 8_000_000;
-/// Target core pixel budget per horizontal strip (~4 MP, clamped to `[256, 1024]` core rows).
-const FOREGROUND_REFINE_STRIP_TARGET_PIXELS: usize = 4_000_000;
+/// The two window widths of `FB_blur_fusion_foreground_estimator_2` (`ZhengPeng7/BiRefNet/image_proc.py`).
+const FOREGROUND_WINDOWS: [usize; 2] = [90, 6];
+/// Side of the squares that the cores share.
+const FOREGROUND_TILE: usize = 192;
+/// A pixel this close to `alpha == 1` keeps its bytes: the estimate is off by at most `2 * (1 - alpha)`, under half a level.
+const FOREGROUND_SOLID: f32 = 1.0 / 1024.0;
 
-/// In-place O(W·H) separable 1D box blur of a `[height * width]` plane with window width `ksize`
-/// (`cv2.blur` anchor semantics, exact `f64` prefix/sliding sums, `count_include_pad = false`),
-/// reusing caller-supplied `tmp` (`len == width * height`) and thread-local row prefix buffers to
-/// avoid per-row heap allocations and minimize peak host RAM.
-fn box_blur_plane_f32_ksize_in_place(
-    buf: &mut [f32],
-    tmp: &mut [f32],
-    width: usize,
-    height: usize,
-    ksize: usize,
-) {
-    if ksize <= 1 || width == 0 || height == 0 {
-        return;
-    }
-    let left = ksize / 2;
-    let right = (ksize - 1) - left;
-    let src: &[f32] = buf;
-    tmp.par_chunks_mut(width)
-        .enumerate()
-        .for_each_init(
-            || vec![0.0_f64; width + 1],
-            |prefix, (y, dst_row)| {
-                let row = y * width;
-                prefix[0] = 0.0;
-                for x in 0..width {
-                    prefix[x + 1] = prefix[x] + f64::from(src[row + x]);
-                }
-                for (x, slot) in dst_row.iter_mut().enumerate().take(width) {
-                    let lo = x.saturating_sub(left);
-                    let hi = x.saturating_add(right).min(width - 1);
-                    let count = (hi - lo + 1) as f64;
-                    *slot = ((prefix[hi + 1] - prefix[lo]) / count) as f32;
-                }
-            },
-        );
+/// The pixels `x0..x1` by `y0..y1` of a picture.
+#[derive(Clone, Copy)]
+struct Area {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
 
-    let mut col_sum = vec![0.0_f64; width];
-    let init_hi = right.min(height - 1);
-    for r in 0..=init_hi {
-        let row = &tmp[r * width..(r + 1) * width];
-        for (x, &v) in row.iter().enumerate() {
-            col_sum[x] += f64::from(v);
+impl Area {
+    /// This area and the `by` pixels around it that lie in a picture of `width` x `height`.
+    fn grown(self, by: usize, width: usize, height: usize) -> Self {
+        Self {
+            x0: self.x0.saturating_sub(by),
+            y0: self.y0.saturating_sub(by),
+            x1: (self.x1 + by).min(width),
+            y1: (self.y1 + by).min(height),
         }
     }
-    for y in 0..height {
-        let lo = y.saturating_sub(left);
-        let hi = y.saturating_add(right).min(height - 1);
-        if y > 0 {
-            let prev_lo = (y - 1).saturating_sub(left);
-            let prev_hi = (y - 1).saturating_add(right).min(height - 1);
-            if lo > prev_lo {
-                let row = &tmp[prev_lo * width..(prev_lo + 1) * width];
-                for (x, &v) in row.iter().enumerate() {
-                    col_sum[x] -= f64::from(v);
-                }
-            }
-            if hi > prev_hi {
-                let row = &tmp[hi * width..(hi + 1) * width];
-                for (x, &v) in row.iter().enumerate() {
-                    col_sum[x] += f64::from(v);
-                }
-            }
+
+    fn overlap(self, other: Self) -> Option<Self> {
+        let both = Self {
+            x0: self.x0.max(other.x0),
+            y0: self.y0.max(other.y0),
+            x1: self.x1.min(other.x1),
+            y1: self.y1.min(other.y1),
+        };
+        (both.x0 < both.x1 && both.y0 < both.y1).then_some(both)
+    }
+
+    /// The smallest area that holds both.
+    fn hull(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
         }
-        let inv_count = 1.0 / ((hi - lo + 1) as f64);
-        let dst_row = &mut buf[y * width..(y + 1) * width];
-        for (x, slot) in dst_row.iter_mut().enumerate() {
-            *slot = (col_sum[x] * inv_count) as f32;
+    }
+
+    /// The indices of its pixels in a picture of `width`, row by row.
+    fn rows(self, width: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (self.y0..self.y1).map(move |y| y * width + self.x0..y * width + self.x1)
+    }
+}
+
+/// The part of row `y` that lies in `part`, from a plane of `whole`.
+fn row_of(plane: &[f32], whole: Area, part: Area, y: usize) -> &[f32] {
+    let start = (y - whole.y0) * (whole.x1 - whole.x0) + part.x0 - whole.x0;
+    &plane[start..start + part.x1 - part.x0]
+}
+
+/// `byte / 255`.
+static LEVELS: [f32; 256] = {
+    let mut levels = [0.0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        levels[byte] = byte as f32 / 255.0;
+        byte += 1;
+    }
+    levels
+};
+
+#[derive(Default)]
+struct BoxBlur {
+    prefix: Vec<f64>,
+    rows: Vec<f32>,
+    sums: Vec<f64>,
+}
+
+impl BoxBlur {
+    /// The mean of the `ksize` x `ksize` window at each pixel of `to` (`cv2.blur`'s anchor), from `src`, the plane of `from`.
+    /// A window ends where `from` does, so `from` holds all that the windows reach in the picture.
+    fn run(&mut self, src: &[f32], from: Area, to: Area, ksize: usize, out: &mut Vec<f32>) {
+        let left = ksize / 2;
+        let right = ksize - 1 - left;
+        let (src_w, out_w) = (from.x1 - from.x0, to.x1 - to.x0);
+        let first = to.y0.saturating_sub(left).max(from.y0);
+        let last = (to.y1 + right).min(from.y1);
+        // Where no border cuts the window.
+        let (x0, x1) = (to.x0 - from.x0, to.x1 - from.x0);
+        let inner = x0.max(left).min(x1);
+        let inner = inner..src_w.saturating_sub(right).clamp(inner, x1);
+
+        self.prefix.resize(src_w + 1, 0.0);
+        self.rows.clear();
+        for row in src.chunks_exact(src_w).skip(first - from.y0).take(last - first) {
+            let mut sum = 0.0_f64;
+            for (upto, &v) in self.prefix[1..].iter_mut().zip(row) {
+                sum += f64::from(v);
+                *upto = sum;
+            }
+            let prefix = &self.prefix;
+            let clipped = |x: usize| {
+                let (lo, hi) = (x.saturating_sub(left), (x + right + 1).min(src_w));
+                ((prefix[hi] - prefix[lo]) * (1.0 / (hi - lo) as f64)) as f32
+            };
+            let inv_count = 1.0 / ksize as f64;
+            self.rows.extend((x0..inner.start).map(clipped));
+            let ends = &prefix[(inner.start + right + 1).min(src_w)..];
+            let starts = &prefix[inner.start.saturating_sub(left)..];
+            self.rows.extend(ends.iter().zip(starts).take(inner.len()).map(|(hi, lo)| ((hi - lo) * inv_count) as f32));
+            self.rows.extend((inner.end..x1).map(clipped));
+        }
+
+        self.sums.clear();
+        self.sums.resize(out_w, 0.0);
+        out.clear();
+        let (mut lo, mut hi) = (0, 0);
+        for y in to.y0 - first..to.y1 - first {
+            while lo < y.saturating_sub(left) {
+                for (sum, &v) in self.sums.iter_mut().zip(&self.rows[lo * out_w..]) {
+                    *sum -= f64::from(v);
+                }
+                lo += 1;
+            }
+            while hi < (y + right + 1).min(last - first) {
+                for (sum, &v) in self.sums.iter_mut().zip(&self.rows[hi * out_w..]) {
+                    *sum += f64::from(v);
+                }
+                hi += 1;
+            }
+            let inv_count = 1.0 / (hi - lo) as f64;
+            out.extend(self.sums.iter().map(|&sum| (sum * inv_count) as f32));
         }
     }
 }
 
-/// One in-place pass of `FB_blur_fusion_foreground_estimator` (`Photoroom/fast-foreground-estimation`
-/// / `ZhengPeng7/BiRefNet/image_proc.py`): updates `fg_planes` and `bg_planes` in-place to
-/// `(estimated_F_planes, blurred_B_planes)` while reusing `blur_a` and `tmp` scratch planes.
-#[allow(clippy::too_many_arguments)]
-fn fb_blur_fusion_pass_in_place(
-    img_planes: &[Vec<f32>; 3],
-    fg_planes: &mut [Vec<f32>; 3],
-    bg_planes: &mut [Vec<f32>; 3],
-    alpha: &[f32],
-    blur_a: &mut [f32],
-    tmp: &mut [f32],
-    width: usize,
-    height: usize,
-    ksize: usize,
-) {
-    const EPS: f32 = 1e-5;
-    let pixels = width * height;
-    for i in 0..pixels {
-        blur_a[i] = alpha[i].clamp(0.0, 1.0);
-    }
-    box_blur_plane_f32_ksize_in_place(blur_a, tmp, width, height, ksize);
+/// One core's planes for [`ForegroundScratch::refine`].
+#[derive(Default)]
+struct ForegroundScratch {
+    blur: BoxBlur,
+    image: [Vec<f32>; 3],
+    alpha: Vec<f32>,
+    weighted: Vec<f32>,
+    alpha_blurred: Vec<f32>,
+    fronts: [Vec<f32>; 3],
+    backs: [Vec<f32>; 3],
+    front: Vec<f32>,
+    back: Vec<f32>,
+}
 
-    for c in 0..3 {
-        let img = &img_planes[c];
-        let fa = &mut fg_planes[c];
-        let b1a = &mut bg_planes[c];
-        for i in 0..pixels {
-            let a = alpha[i].clamp(0.0, 1.0);
-            fa[i] *= a;
-            b1a[i] *= 1.0 - a;
+impl ForegroundScratch {
+    /// The foreground's RGB bytes at the pixels of `area`.
+    fn refine(&mut self, image: &RgbImage, alpha: &AlphaMatte, area: Area) -> Vec<u8> {
+        const EPS: f32 = 1e-5;
+        let (w, h) = (image.width, image.height);
+        let [coarse, fine] = FOREGROUND_WINDOWS;
+        let near = area.grown(fine / 2, w, h);
+        let all = near.grown(coarse / 2, w, h);
+
+        self.alpha.clear();
+        self.image.iter_mut().for_each(Vec::clear);
+        for row in all.rows(w) {
+            self.alpha.extend(alpha.alpha_f32[row.clone()].iter().map(|a| a.clamp(0.0, 1.0)));
+            let pixels = image.data[row.start * 3..row.end * 3].as_chunks::<3>().0;
+            for (c, plane) in self.image.iter_mut().enumerate() {
+                plane.extend(pixels.iter().map(|pixel| LEVELS[usize::from(pixel[c])]));
+            }
         }
-        box_blur_plane_f32_ksize_in_place(&mut fa[..pixels], tmp, width, height, ksize);
-        box_blur_plane_f32_ksize_in_place(&mut b1a[..pixels], tmp, width, height, ksize);
-        for i in 0..pixels {
-            let ba = blur_a[i].clamp(0.0, 1.0);
-            let bf = (fa[i].max(0.0) / (ba + EPS)).clamp(0.0, 1.0);
-            let bb = (b1a[i].max(0.0) / ((1.0 - ba) + EPS)).clamp(0.0, 1.0);
-            let a = alpha[i].clamp(0.0, 1.0);
-            let f_val = bf + a * (img[i] - a * bf - (1.0 - a) * bb);
-            fa[i] = f_val.clamp(0.0, 1.0);
-            b1a[i] = bb;
+        for c in 0..3 {
+            self.fronts[c].clone_from(&self.image[c]);
+            self.backs[c].clone_from(&self.image[c]);
         }
+
+        for (ksize, from, to) in [(coarse, all, near), (fine, near, area)] {
+            self.weighted.clear();
+            for y in from.y0..from.y1 {
+                self.weighted.extend_from_slice(row_of(&self.alpha, all, from, y));
+            }
+            self.blur.run(&self.weighted, from, to, ksize, &mut self.alpha_blurred);
+            for c in 0..3 {
+                self.weighted.clear();
+                for y in from.y0..from.y1 {
+                    let given = row_of(&self.fronts[c], from, from, y).iter().zip(row_of(&self.alpha, all, from, y));
+                    self.weighted.extend(given.map(|(&front, &a)| front * a));
+                }
+                self.blur.run(&self.weighted, from, to, ksize, &mut self.front);
+                self.weighted.clear();
+                for y in from.y0..from.y1 {
+                    let given = row_of(&self.backs[c], from, from, y).iter().zip(row_of(&self.alpha, all, from, y));
+                    self.weighted.extend(given.map(|(&back, &a)| back * (1.0 - a)));
+                }
+                self.blur.run(&self.weighted, from, to, ksize, &mut self.back);
+
+                let width = to.x1 - to.x0;
+                let rows = self.front.chunks_exact_mut(width).zip(self.back.chunks_exact_mut(width));
+                for (y, ((front, back), blurred)) in (to.y0..).zip(rows.zip(self.alpha_blurred.chunks_exact(width))) {
+                    let given = row_of(&self.image[c], all, to, y).iter().zip(row_of(&self.alpha, all, to, y)).zip(blurred);
+                    for ((f, b), ((&image, &a), &blurred)) in front.iter_mut().zip(back).zip(given) {
+                        let blurred = blurred.clamp(0.0, 1.0);
+                        let front = (f.max(0.0) / (blurred + EPS)).clamp(0.0, 1.0);
+                        let back = (b.max(0.0) / ((1.0 - blurred) + EPS)).clamp(0.0, 1.0);
+                        *f = (front + a * (image - a * front - (1.0 - a) * back)).clamp(0.0, 1.0);
+                        *b = back;
+                    }
+                }
+                std::mem::swap(&mut self.fronts[c], &mut self.front);
+                std::mem::swap(&mut self.backs[c], &mut self.back);
+            }
+        }
+
+        let mut out = vec![0; self.fronts[0].len() * 3];
+        for (c, plane) in self.fronts.iter().enumerate() {
+            for (pixel, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(plane) {
+                pixel[c] = level(v);
+            }
+        }
+        out
     }
 }
 
-/// Fast O(W·H) foreground color decontamination (`FB_blur_fusion_foreground_estimator_2`,
-/// matching `ZhengPeng7/BiRefNet/image_proc.py` / `Photoroom/fast-foreground-estimation`) with
-/// configurable coarse (`r1 = 90`) and fine (`r2 = 6`) separable box-blur passes.
-///
-/// Processes tall/high-resolution images in horizontal strips of `strip_height` core rows with
-/// vertical overlap `halo = coarse_radius + fine_radius` (>= `r1` = 90 px, exceeding the combined
-/// two-pass vertical support `r1/2 + r2/2`), producing exact parity with full-frame execution while
-/// keeping peak host RAM bounded on 16–50 MP images.
-fn refine_foreground_rgb_with_radii(
-    image: &RgbImage,
-    alpha: &AlphaMatte,
-    coarse_radius: usize,
-    fine_radius: usize,
-    strip_height: usize,
-) -> Result<RgbImage> {
+/// [`refine_foreground_rgb`] in squares of `side` pixels.
+fn refine_foreground_in_tiles(mut image: RgbImage, alpha: &AlphaMatte, side: usize) -> Result<RgbImage> {
     image.validate()?;
     alpha.validate()?;
     if image.width != alpha.width || image.height != alpha.height {
@@ -813,123 +895,53 @@ fn refine_foreground_rgb_with_radii(
             image.width, image.height, alpha.width, alpha.height
         )));
     }
-    let width = image.width;
-    let height = image.height;
-    let pixels = width * height;
-    let core_h = strip_height.max(1).min(height);
-    // Vertical overlap covering the full receptive field of Pass 1 (`coarse_radius`) followed by
-    // Pass 2 (`fine_radius`), guaranteeing zero seam error against full-frame execution.
-    let halo = coarse_radius.saturating_add(fine_radius);
-    let max_strip_h = core_h.saturating_add(halo.saturating_mul(2)).min(height);
-    let max_strip_pixels = width * max_strip_h;
-
-    let mut img_planes = [
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-    ];
-    let mut fg_planes = [
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-    ];
-    let mut bg_planes = [
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-        vec![0.0_f32; max_strip_pixels],
-    ];
-    let mut blur_a = vec![0.0_f32; max_strip_pixels];
-    let mut tmp = vec![0.0_f32; max_strip_pixels];
-    let mut out = vec![0u8; pixels * 3];
-
-    let mut y0 = 0usize;
-    while y0 < height {
-        let y1 = (y0 + core_h).min(height);
-        let src_y0 = y0.saturating_sub(halo);
-        let src_y1 = (y1 + halo).min(height);
-        let strip_h = src_y1 - src_y0;
-        let strip_pixels = width * strip_h;
-
-        let src_rgb = &image.data[src_y0 * width * 3..src_y1 * width * 3];
-        for (i, px) in src_rgb.as_chunks::<3>().0.iter().enumerate() {
-            let r = f32::from(px[0]) / 255.0;
-            let g = f32::from(px[1]) / 255.0;
-            let b = f32::from(px[2]) / 255.0;
-            img_planes[0][i] = r;
-            img_planes[1][i] = g;
-            img_planes[2][i] = b;
-            fg_planes[0][i] = r;
-            fg_planes[1][i] = g;
-            fg_planes[2][i] = b;
-            bg_planes[0][i] = r;
-            bg_planes[1][i] = g;
-            bg_planes[2][i] = b;
+    let (w, h) = (image.width, image.height);
+    let reach: usize = FOREGROUND_WINDOWS.iter().map(|ksize| ksize / 2).sum();
+    let tiles: Vec<Area> = (0..h)
+        .step_by(side)
+        .flat_map(|y0| (0..w).step_by(side).map(move |x0| (x0, y0)))
+        .map(|(x0, y0)| Area { x0, y0, x1: (x0 + side).min(w), y1: (y0 + side).min(h) })
+        .collect();
+    let soft = |i: usize| alpha.alpha_u8[i] != 0 && 1.0 - alpha.alpha_f32[i] >= FOREGROUND_SOLID;
+    let soft_part = |tile: &Area| {
+        let rows = tile.rows(w).enumerate().filter_map(|(y, mut row)| {
+            let (y, start) = (tile.y0 + y, row.start);
+            let first = row.find(|&i| soft(i))?;
+            let last = row.rfind(|&i| soft(i)).unwrap_or(first);
+            Some(Area { x0: tile.x0 + first - start, y0: y, x1: tile.x0 + last - start + 1, y1: y + 1 })
+        });
+        rows.reduce(Area::hull)
+    };
+    let refined: Vec<(Area, Vec<u8>)> = with_bounded_media_pool(1, || {
+        let reached: Vec<Area> = tiles.par_iter().filter_map(soft_part).map(|soft| soft.grown(reach, w, h)).collect();
+        tiles
+            .par_iter()
+            .filter_map(|&tile| reached.iter().filter_map(|area| area.overlap(tile)).reduce(Area::hull))
+            .map_init(ForegroundScratch::default, |scratch, area| (area, scratch.refine(&image, alpha, area)))
+            .collect()
+    });
+    let rows = image.data.par_chunks_mut(w * 3).zip(alpha.alpha_u8.par_chunks(w));
+    let blacken = |(row, levels): (&mut [u8], &[u8])| {
+        for (pixel, &level) in row.as_chunks_mut::<3>().0.iter_mut().zip(levels) {
+            *pixel = if level == 0 { [0; 3] } else { *pixel };
         }
-        let strip_alpha = &alpha.alpha_f32[src_y0 * width..src_y1 * width];
-
-        fb_blur_fusion_pass_in_place(
-            &img_planes,
-            &mut fg_planes,
-            &mut bg_planes,
-            strip_alpha,
-            &mut blur_a[..strip_pixels],
-            &mut tmp[..strip_pixels],
-            width,
-            strip_h,
-            coarse_radius,
-        );
-        fb_blur_fusion_pass_in_place(
-            &img_planes,
-            &mut fg_planes,
-            &mut bg_planes,
-            strip_alpha,
-            &mut blur_a[..strip_pixels],
-            &mut tmp[..strip_pixels],
-            width,
-            strip_h,
-            fine_radius,
-        );
-
-        let local_y0 = y0 - src_y0;
-        let local_y1 = y1 - src_y0;
-        let local_start = local_y0 * width;
-        let local_end = local_y1 * width;
-        let dst_slice = &mut out[y0 * width * 3..y1 * width * 3];
-        for (dst_px, i) in dst_slice.as_chunks_mut::<3>().0.iter_mut().zip(local_start..local_end) {
-            dst_px[0] = (fg_planes[0][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-            dst_px[1] = (fg_planes[1][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
-            dst_px[2] = (fg_planes[2][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+    };
+    with_bounded_media_pool(1, || rows.for_each(blacken));
+    for (area, rgb) in refined {
+        for (row, rgb) in area.rows(w).zip(rgb.chunks_exact((area.x1 - area.x0) * 3)) {
+            image.data[row.start * 3..row.end * 3].copy_from_slice(rgb);
         }
-
-        y0 = y1;
     }
-
-    RgbImage::new(width, height, out)
+    Ok(image)
 }
 
-/// Fast O(W·H) foreground color decontamination (`r = 90` followed by `r = 6` refine, matching
-/// `ZhengPeng7/BiRefNet/image_proc.py::refine_foreground`).
+/// The colors of the foreground alone, without what shines through from the background at hair, fur and glass
+/// (`FB_blur_fusion_foreground_estimator_2`, as in `ZhengPeng7/BiRefNet/image_proc.py::refine_foreground`).
 ///
-/// Removes background color spill from semi-transparent edges (hair, fur, glass) while leaving
-/// opaque (`alpha == 1.0`) interior pixels unchanged. Above ~8 MP, executes in overlapping
-/// horizontal strips to keep peak host RAM bounded.
-pub fn refine_foreground_rgb(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
-    let strip_height = if image
-        .width
-        .checked_mul(image.height)
-        .is_some_and(|px| px > FOREGROUND_REFINE_STRIP_THRESHOLD_PIXELS)
-    {
-        (FOREGROUND_REFINE_STRIP_TARGET_PIXELS / image.width.max(1)).clamp(256, 1024)
-    } else {
-        image.height.max(1)
-    };
-    refine_foreground_rgb_with_radii(
-        image,
-        alpha,
-        DEFAULT_FOREGROUND_REFINE_RADIUS,
-        DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
-        strip_height,
-    )
+/// Only what a soft pixel reaches through both blurs is computed, in squares side by side. Everywhere else a solid pixel keeps
+/// its bytes, as its estimate rounds to them, and an empty one is black: a transparent file holds nothing of the background.
+pub fn refine_foreground_rgb(image: RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
+    refine_foreground_in_tiles(image, alpha, FOREGROUND_TILE)
 }
 
 /// Dilate/bleed visible foreground RGB (`alpha > 0`) outward into fully transparent (`alpha == 0`)
@@ -1166,7 +1178,7 @@ mod tests {
             let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
 
             let raw_white = composite_on_white(&src, &matte).unwrap();
-            let refined = refine_foreground_rgb(&src, &matte).unwrap();
+            let refined = refine_foreground_rgb(src.clone(), &matte).unwrap();
             let refined_white = composite_on_white(&refined, &matte).unwrap();
 
             // Opaque foreground interior (`alpha == 1.0`) is preserved verbatim.
@@ -1203,67 +1215,63 @@ mod tests {
         }
     }
 
+    /// In squares or in one piece, every pixel that is seen has the same bytes, and so has every one near a soft edge. The
+    /// others are the same or black.
     #[test]
-    fn refine_foreground_striped_matches_full_frame_across_strip_seams() {
-        // Non-uniform colorful foreground over a dark/green gradient background with curved soft
-        // alpha edges crossing multiple horizontal strip boundaries (r1=90, r2=6).
-        let (w, h) = (128usize, 260usize);
-        let mut alpha_f32 = vec![0.0_f32; w * h];
-        let mut rgb = vec![0u8; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
-                let cx = x as f32 - 64.0;
-                let cy = (y as f32 - 130.0) * 0.6;
-                let dist = (cx * cx + cy * cy).sqrt();
-                let a = ((44.0 - dist) / 14.0).clamp(0.0, 1.0);
-                let fg = [
-                    (210.0 + (x as f32 * 0.3)).clamp(0.0, 255.0),
-                    (180.0 + (y as f32 * 0.25)).clamp(0.0, 255.0),
-                    (140.0 + ((x + y) as f32 * 0.2)).clamp(0.0, 255.0),
-                ];
-                let bg = [
-                    (15.0 + (y as f32 * 0.15)).clamp(0.0, 255.0),
-                    (90.0 + (x as f32 * 0.4)).clamp(0.0, 255.0),
-                    (20.0 + (y as f32 * 0.1)).clamp(0.0, 255.0),
-                ];
-                let idx = y * w + x;
-                alpha_f32[idx] = a;
-                for c in 0..3 {
-                    rgb[idx * 3 + c] = (a * fg[c] + (1.0 - a) * bg[c]).round() as u8;
+    fn refine_foreground_in_tiles_is_the_whole_picture() {
+        let (w, h) = (420usize, 300usize);
+        let noise = |i: usize| (i.wrapping_mul(2_654_435_761) >> 7) % 97;
+        let masks: [(&str, Box<dyn Fn(usize) -> f32>); 4] = [
+            // The network's background isn't quite 0.
+            ("round", Box::new(move |i| {
+                let distance = ((i % w) as f32 - 130.0).hypot((i / w) as f32 - 140.0);
+                ((80.0 - distance) / 9.0).clamp(1e-6, 1.0)
+            })),
+            ("hair", Box::new(move |i| if i % w > 330 && (i % w + i / w / 3).is_multiple_of(41) { 0.4 } else { 0.0 })),
+            // Level 255, and yet the estimate rounds to another byte.
+            ("nearly solid", Box::new(move |i| if i % w > 300 && (i % w).is_multiple_of(29) { 0.9982 } else { 1.0 })),
+            ("noise in a corner", Box::new(move |i| if i % w < 40 && i / w < 30 { noise(i) as f32 / 96.0 } else { 1.0 })),
+        ];
+        let reach = 48isize;
+        for (name, mask) in masks {
+            let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(mask).collect()).unwrap();
+            let blue = |i: usize| if (i % w).is_multiple_of(29) { 0 } else { 255 - noise(i * 3) };
+            let rgb = (0..w * h).flat_map(|i| [(noise(i) + i % w / 5) as u8, (i / w / 3) as u8, blue(i) as u8]);
+            let picture = RgbImage::new(w, h, rgb.collect()).unwrap();
+            let whole = refine_foreground_in_tiles(picture.clone(), &matte, w).unwrap();
+            let tiled = refine_foreground_rgb(picture.clone(), &matte).unwrap();
+            assert_ne!(whole.data, picture.data, "{name}: nothing to compare");
+
+            let soft = |x: isize, y: isize| {
+                x >= 0 && y >= 0 && x < w as isize && y < h as isize && {
+                    let level = matte.alpha_u8[y as usize * w + x as usize];
+                    level != 0 && level != 255
+                }
+            };
+            for i in 0..w * h {
+                let (x, y) = ((i % w) as isize, (i / w) as isize);
+                let seen = matte.alpha_u8[i] != 0;
+                if whole.data[i * 3..i * 3 + 3] != tiled.data[i * 3..i * 3 + 3] {
+                    let near = (y - reach..=y + reach).any(|y| (x - reach..=x + reach).any(|x| soft(x, y)));
+                    assert!(!seen && !near && tiled.data[i * 3..i * 3 + 3] == [0; 3], "{name}: pixel {x},{y}");
                 }
             }
         }
-        let src = RgbImage::new(w, h, rgb).unwrap();
-        let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
+    }
 
-        let full = refine_foreground_rgb_with_radii(
-            &src,
-            &matte,
-            DEFAULT_FOREGROUND_REFINE_RADIUS,
-            DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
-            h,
-        )
-        .unwrap();
-        let striped = refine_foreground_rgb_with_radii(
-            &src,
-            &matte,
-            DEFAULT_FOREGROUND_REFINE_RADIUS,
-            DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
-            48,
-        )
-        .unwrap();
-
-        let max_diff = full
-            .data
-            .iter()
-            .zip(striped.data.iter())
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_diff <= 1,
-            "striped refine_foreground_rgb diverged from full-frame by {max_diff} u8 levels (expected <= 1)"
-        );
+    #[test]
+    fn a_transparent_cutout_holds_nothing_of_the_background() {
+        let (w, h, background) = (600usize, 450usize, [200u8, 30, 90]);
+        let distance = |i: usize| ((i % w) as f32 - 90.0).hypot((i / w) as f32 - 100.0);
+        // The network's background isn't quite 0.
+        let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(|i| ((60.0 - distance(i)) / 6.0).clamp(1e-6, 1.0)).collect()).unwrap();
+        let rgb = (0..w * h).flat_map(|i| if distance(i) < 60.0 { [20, 180, 60] } else { background }).collect();
+        let cutout = refine_foreground_rgb(RgbImage::new(w, h, rgb).unwrap(), &matte).unwrap();
+        for (i, pixel) in cutout.data.as_chunks::<3>().0.iter().enumerate().filter(|&(i, _)| matte.alpha_u8[i] == 0) {
+            assert_ne!(*pixel, background, "pixel {},{}", i % w, i / w);
+            // Beyond the disc, both windows and a square.
+            assert!(distance(i) < 60.0 + 48.0 + 192.0 || *pixel == [0; 3], "pixel {},{}", i % w, i / w);
+        }
     }
 
     #[test]

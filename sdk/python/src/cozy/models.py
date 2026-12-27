@@ -64,6 +64,9 @@ ModelTarget: TypeAlias = Literal[
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
+    "ideogram-4-6/generate",
+    "ideogram-4-6/image",
+    "ideogram-4-6/quantize",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -113,6 +116,9 @@ FLUX_3_KLEIN_GENERATE_TURBO: Final[Literal["flux.3-klein/generate_turbo"]] = "fl
 FLUX_3_KLEIN_IMAGE: Final[Literal["flux.3-klein/image"]] = "flux.3-klein/image"
 FLUX_3_KLEIN_QUANTIZE: Final[Literal["flux.3-klein/quantize"]] = "flux.3-klein/quantize"
 FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/upscale"
+IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
+IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
+IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -162,6 +168,9 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     FLUX_3_KLEIN_IMAGE,
     FLUX_3_KLEIN_QUANTIZE,
     FLUX_3_KLEIN_UPSCALE,
+    IDEOGRAM_4_6_GENERATE,
+    IDEOGRAM_4_6_IMAGE,
+    IDEOGRAM_4_6_QUANTIZE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -301,6 +310,39 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("flux-3-klein", "flux3-klein"),
+    },
+    IDEOGRAM_4_6_GENERATE: {
+        "target": IDEOGRAM_4_6_GENERATE,
+        "package": "ideogram-4-6",
+        "function": "generate",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_IMAGE: {
+        "target": IDEOGRAM_4_6_IMAGE,
+        "package": "ideogram-4-6",
+        "function": "image",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_QUANTIZE: {
+        "target": IDEOGRAM_4_6_QUANTIZE,
+        "package": "ideogram-4-6",
+        "function": "quantize",
+        "title": "Ideogram 4.6",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
     },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
@@ -855,6 +897,52 @@ class Flux3KleinUpscaleRequest(TypedDict, total=False):
     megapixels: Literal[2, 4]
     denoise: float
     seed: int | None
+
+
+class Ideogram46GenerateEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46GenerateRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: float | None
+    seed: int | None
+    steps: int | None
+    edit_frame: None | Ideogram46GenerateEditFrame
+
+
+class Ideogram46ImageEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46ImageRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: Literal[1, 2, 4, 8, 16]
+    seed: int | None
+    edit_frame: None | Ideogram46ImageEditFrame
+
+
+class Ideogram46QuantizeRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
 
 
 class MinimaxH3EditRequest(TypedDict, total=False):
@@ -1922,6 +2010,112 @@ class Flux3KleinModels:
         """Invoke `flux.3-klein/upscale`."""
         return self._client.run(
             FLUX_3_KLEIN_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ideogram46Models:
+    """Typed endpoint helpers for `_/ideogram-4-6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ideogram46GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/generate`."""
+        return self._client.run(
+            IDEOGRAM_4_6_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Ideogram46ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/image`."""
+        return self._client.run(
+            IDEOGRAM_4_6_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Ideogram46QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/quantize`."""
+        return self._client.run(
+            IDEOGRAM_4_6_QUANTIZE,
             request,
             project=project,
             on=on,
@@ -3275,6 +3469,7 @@ class CozyModels:
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
         self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
+        self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3323,6 +3518,15 @@ __all__: list[str] = [
     "Flux3KleinModels",
     "Flux3KleinQuantizeRequest",
     "Flux3KleinUpscaleRequest",
+    "IDEOGRAM_4_6_GENERATE",
+    "IDEOGRAM_4_6_IMAGE",
+    "IDEOGRAM_4_6_QUANTIZE",
+    "Ideogram46GenerateEditFrame",
+    "Ideogram46GenerateRequest",
+    "Ideogram46ImageEditFrame",
+    "Ideogram46ImageRequest",
+    "Ideogram46Models",
+    "Ideogram46QuantizeRequest",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
