@@ -397,14 +397,19 @@ struct Lacking {
     path: PathBuf,
     name: String,
     held: v1::Ranges,
+    /// `path` is a run's own name for it (`stage`), no file of the project's or of a person's.
+    staged: bool,
 }
 
-/// Why no machine takes the file at `path`: it doesn't hold the bytes it was saved with. Asked again, the same ones would go again, for
-/// good. None: it does, or it can't be read now.
+/// What a run's input staged at `path` comes to that its machine didn't take. Damaged, the run ends: asked again, the same bytes would go again,
+/// for good. Put right from the project's file, it's sent again. None: it's sound, or that can't be told now.
 async fn damaged(digest: Digest, path: &Path, name: &str) -> Option<LinkError> {
-    let (path, name) = (path.to_owned(), name.to_owned());
-    let why = tokio::task::spawn_blocking(move || project::unless_sound(&name, &path, &digest)).await.ok()??;
-    Some(LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() })
+    let (path, input) = (path.to_owned(), name.to_owned());
+    match tokio::task::spawn_blocking(move || project::put_right(&input, &path, &digest)).await.ok()? {
+        Err(why) => Some(LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() }),
+        Ok(true) => Some(LinkError::Unanswered(format!("{name} was read from the project again"))),
+        Ok(false) => None,
+    }
 }
 
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).
@@ -4266,7 +4271,7 @@ impl Calcifer {
                     None => format!("sha256:{}", &hex[..12]),
                 };
                 let path = input_root.join(&hex);
-                Lacking { digest: *digest, length: *length, path, name, held }
+                Lacking { digest: *digest, length: *length, path, name, held, staged: true }
             })
             .collect();
         let transfer = source.then(|| {
@@ -4325,7 +4330,7 @@ impl Calcifer {
         let held = link.held_many(&digests).await.map_err(|e| e.to_string())?;
         let lacking: Vec<(&'a StagedInput, v1::Ranges)> = (inputs.iter().copied().zip(held)).filter(|(input, held)| !whole(held, input.length)).collect();
         let sent: Vec<Lacking> = (lacking.iter())
-            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone() })
+            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone(), staged: false })
             .collect();
         self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}).await.map_err(|e| e.to_string())?;
         Ok(lacking.into_iter().map(|(input, held)| (input, v1::held_bytes(&held))).collect())
@@ -4514,10 +4519,11 @@ impl Calcifer {
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
                 let asked_again = || LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name));
-                return Err(damaged(object.digest, &object.path, &object.name).await.unwrap_or_else(asked_again));
+                let damaged = if object.staged { damaged(object.digest, &object.path, &object.name).await } else { None };
+                return Err(damaged.unwrap_or_else(asked_again));
             }
         }
-        for Lacking { digest, length, path, name, held } in alone {
+        for Lacking { digest, length, path, name, held, staged } in alone {
             let key = (machine.to_owned(), digest);
             let turn = lock(&self.writing).entry(key.clone()).or_default().clone();
             let (mine, held) = match turn.0.try_lock() {
@@ -4562,7 +4568,7 @@ impl Calcifer {
                 }
             }
             let others = matches!(&written, Err(LinkError::Refused { code, .. }) if code == "object_digest_mismatch");
-            if others && let Some(damaged) = damaged(digest, &path, &name).await {
+            if staged && others && let Some(damaged) = damaged(digest, &path, &name).await {
                 return Err(damaged);
             }
             written?;

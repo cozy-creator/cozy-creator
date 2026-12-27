@@ -39,6 +39,11 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
                 }
                 Ok(Some(got)) if got == sha256 => None,
                 Ok(Some(_)) => Some("its bytes aren't the ones it was saved with".to_owned()),
+                // It went meanwhile, as an earlier version's does.
+                Err(_) if std::fs::symlink_metadata(&path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {
+                    done.after = Some(sha256);
+                    continue;
+                }
                 Err(error) => Some(format!("it can't be read: {}", inner(&error.message))),
             };
             done.files += 1;
@@ -74,9 +79,32 @@ fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
     lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
 }
 
-/// Why the file at `path`, saved as `sha256`, can't be what a run reads as `name`: it's damaged. None: it isn't, or can't be read now.
-pub(crate) fn unless_sound(name: &str, path: &FsPath, sha256: &Digest) -> Option<Error> {
-    (folder::hash(path).ok()? != sha256.to_string()).then(|| damaged(name, path, sha256))
+/// A run's input `name`, staged at `path` as `sha256`, that its machine didn't take. A damaged one goes, or every later run would read it, though
+/// the project's file was put right: it's made anew from that one if it's sound (true), else Err says that it's damaged. False: it's sound, or
+/// can't be told now, as a lock waits for the project.
+pub(crate) fn put_right(name: &str, path: &FsPath, sha256: &Digest) -> Result<bool, Error> {
+    let Ok(root) = source_project(path).map(|root| root.map(|root| vault::logical(&root))) else { return Ok(false) };
+    // Now or not at all: a lock that waits for the project waits for this run as well.
+    let read = root.as_ref().map(|root| vault::try_admit_root(root).ok().flatten());
+    if matches!(read, Some(None)) { return Ok(false); }
+    let stop = || root.as_ref().is_some_and(|root| vault::lock_waiting(root));
+    let sound = |at: &FsPath| folder::hash_unless(at, &stop).ok().flatten().map(|got| got == sha256.to_string());
+    if sound(path) != Some(false) { return Ok(false); }
+    let file = root.as_ref().and_then(|root| {
+        let folder = Folder::at(&vault::resolve_path(root).ok()?);
+        folder.path(&folder.lock().ok()?.files.get(&sha256.to_string())?.path)
+    });
+    let whole = file.as_ref().map(|file| sound(file));
+    if whole == Some(None) && file.as_ref().is_some_and(|file| file.exists()) { return Ok(false); }
+    let _ = std::fs::remove_file(path);
+    match (file, path.parent()) {
+        (Some(file), Some(inputs)) if whole == Some(Some(true)) => {
+            let length = std::fs::metadata(&file).map_or(0, |file| file.len());
+            let again = std::fs::hard_link(&file, path).is_ok() || crate::copy_checked(inputs, &crate::StagedInput { path: file, digest: *sha256, length }, path).is_ok();
+            Ok(again)
+        }
+        _ => Err(damaged(name, path, sha256)),
+    }
 }
 
 /// The file at `path`, saved as `sha256`, is damaged, so `name` of a run can't be read: which file of its project it is, of what, and what helps.

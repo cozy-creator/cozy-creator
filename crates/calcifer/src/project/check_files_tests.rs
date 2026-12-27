@@ -15,8 +15,14 @@ fn take(open: &Project, name: &str, number: u32, bytes: &[u8]) -> PathBuf {
     open.folder.path(&open.folder.lock().unwrap().files[&sha256].path).unwrap()
 }
 
-/// `bytes` in the place of the file at `path`, as nothing of Cozy's writes there.
+/// `bytes` written into the file at `path`, whatever its names, as nothing of Cozy's does.
 fn damage(path: &FsPath, bytes: &[u8]) {
+    platform::durable::set_mode(path, 0o600).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Another file in the place of the one at `path`.
+fn replace(path: &FsPath, bytes: &[u8]) {
     std::fs::remove_file(path).unwrap();
     std::fs::write(path, bytes).unwrap();
 }
@@ -70,7 +76,8 @@ async fn a_damaged_file_says_which_machine_may_still_have_it() {
     off(&away.api).await;
 }
 
-/// A run whose input is damaged ends, and its reason names the take: the file isn't sent again and again.
+/// A run whose input is damaged ends, and its reason names the take: the file isn't sent again and again. Once a sound copy is in its place, the
+/// next run goes, though it was staged before; and if only the staged one is damaged, a run puts it right by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_run_whose_input_is_damaged_ends() {
     let temp = tempfile::tempdir().unwrap();
@@ -79,23 +86,33 @@ async fn a_run_whose_input_is_damaged_ends() {
     let open = api.projects.open(&api, &root).unwrap();
     let bytes = vec![7; 300];
     let made = take(&open, "shot", 1, &bytes);
-    damage(&made, &[0; 300]);
     let digest = ::api::ids::Digest::of(&bytes);
     let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
-    // As `stage` leaves it: a second name of the project's file.
-    let staged = store.input_root().unwrap();
-    std::fs::create_dir_all(&staged).unwrap();
-    std::fs::hard_link(&made, staged.join(hex::encode(digest.bytes()))).unwrap();
+    let inputs = store.input_root().unwrap();
+    let stage = || crate::stage(&inputs, &v1::RunSpec::default(), &[crate::StagedInput { path: made.clone(), digest, length: 300 }], &[]).unwrap();
     vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
     // As every engine does, it takes small files together.
     let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..Default::default() };
     api.machines.stream_test_frame("away", v1::StatusFrame { node, ..Default::default() });
-    let run = asked_as(&api, &root, Some("away"), None, vec![(digest, 300)]);
-    drop(api.projects.store(&api, &open.id).await.unwrap());
-    let row = || store.run(run.as_str()).unwrap().unwrap();
-    until(|| row().state == crate::store::State::Settled).await;
-    let reason = row().reason.unwrap();
+    let run = async |state: crate::store::State| {
+        let objects = stage();
+        let run = asked_as(&api, &root, Some("away"), None, objects);
+        drop(api.projects.store(&api, &open.id).await.unwrap());
+        let row = || store.run(run.as_str()).unwrap().unwrap();
+        until(|| row().state == state).await;
+        row().reason.clone()
+    };
+    use crate::store::State::{Accepted, Settled};
+    stage();
+    damage(&made, &[0; 300]);
+    let reason = run(Settled).await.unwrap();
     assert!(reason.code == "input_damaged" && reason.message.contains("shot.1"), "{reason:?}");
+    replace(&made, &bytes);
+    run(Accepted).await;
+    let staged = inputs.join(hex::encode(digest.bytes()));
+    replace(&staged, &[0; 300]);
+    run(Accepted).await;
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
     drop(store);
     off(&api).await;
 }
@@ -127,11 +144,14 @@ async fn a_damaged_file_is_told_from_one_that_didnt_arrive() {
     let (sound, broken) = (take(&away.open, "shot", 1, b"a sound one"), take(&away.open, "shot", 2, b"a broken one"));
     damage(&broken, b"a br\0\0\0\0 one");
     let link = crate::link::Link::from_machine(Arc::new(crate::compute_machine::tests::FakeMachine::new("in-process://away")));
+    let inputs = RunOwner::of(&away.open, &api.calcifer).store().unwrap().input_root().unwrap();
     for capabilities in [vec![], vec![v1::node_cap::OBJECTS_BATCH.to_owned()]] {
         api.machines.stream_test_frame("away", v1::StatusFrame { node: v1::NodeStatus { capabilities, ..Default::default() }, ..Default::default() });
         let send = |path: &FsPath, bytes: &[u8]| {
             let digest = ::api::ids::Digest::of(bytes);
-            let object = crate::Lacking { digest, length: bytes.len() as u64, path: path.to_owned(), name: "image".into(), held: vec![] };
+            let length = bytes.len() as u64;
+            crate::stage(&inputs, &v1::RunSpec::default(), &[crate::StagedInput { path: path.to_owned(), digest, length }], &[]).unwrap();
+            let object = crate::Lacking { digest, length, path: inputs.join(hex::encode(digest.bytes())), name: "image".into(), held: vec![], staged: true };
             async { api.calcifer.lacking_to(&link, "away", vec![object], 1, crate::RUN, &|_| ()).await }
         };
         send(&sound, b"a sound one").await.unwrap();

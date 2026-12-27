@@ -129,20 +129,29 @@ async fn check_files(ctx: &Context, project: &str) -> Result<ExitCode, Error> {
     let line = crate::progress::Line::stderr(ctx.term.stderr, None, |line| format!("{} checking {}{} of {}  {}", line.spinner(), line.msg(), line.bytes(), line.total_bytes(), line.bytes_per_sec()));
     line.steady(std::time::Duration::from_millis(100));
     let (mut asked, mut files, mut bytes, mut damaged) = (CheckFiles::default(), 0, 0, Vec::<DamagedFile>::new());
-    loop {
-        let some: FilesChecked = client.get_query(&path, &asked).await.inspect_err(|_| line.finish_and_clear())?;
+    let ended = loop {
+        let some: FilesChecked = match client.get_query(&path, &asked).await {
+            Ok(some) => some,
+            Err(error) => break Some(error),
+        };
         if let Some(all) = some.all { line.set_length(all.bytes); }
         (files, bytes) = (files + some.files, bytes + some.bytes);
         damaged.extend(some.damaged);
         line.set_position(bytes);
         if !damaged.is_empty() { line.set_message(format!("({} damaged) ", damaged.len())); }
-        if some.done { break; }
+        if some.done { break None; }
         asked.after = some.after;
-    }
+    };
     line.finish_and_clear();
     let sound = damaged.is_empty();
-    output::view(ctx, &json!({ "files": files, "bytes": bytes, "damaged": damaged }), &["files", "bytes", "damaged"])?;
-    Ok(if sound { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+    // Broken off, it still says what it found: of so many files.
+    if ended.is_none() || !sound {
+        output::view(ctx, &json!({ "files": files, "bytes": bytes, "damaged": damaged }), &["files", "bytes", "damaged"])?;
+    }
+    match ended {
+        Some(error) => Err(error),
+        None => Ok(if sound { ExitCode::SUCCESS } else { ExitCode::FAILURE }),
+    }
 }
 
 async fn active_downloads(ctx: &Context, project_id: &str) -> Vec<serde_json::Value> {
