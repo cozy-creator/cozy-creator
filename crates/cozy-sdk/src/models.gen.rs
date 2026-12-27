@@ -59,7 +59,9 @@ pub const ALL_TARGETS: &[&str] = &[
     "qwen4/caption",
     "qwen4/quantize",
     "qwen4/write",
+    "relayvsr/quantize",
     "relayvsr/upscale",
+    "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
 ];
@@ -159,11 +161,13 @@ pub mod targets {
     /// Canonical endpoint targets for `_/relayvsr`.
     pub mod relayvsr {
         pub const PACKAGE: &str = "relayvsr";
+        pub const QUANTIZE: &str = "relayvsr/quantize";
         pub const UPSCALE: &str = "relayvsr/upscale";
     }
     /// Canonical endpoint targets for `_/seedvr2`.
     pub mod seedvr2 {
         pub const PACKAGE: &str = "seedvr2";
+        pub const QUANTIZE: &str = "seedvr2/quantize";
         pub const UPSCALE: &str = "seedvr2/upscale";
         pub const UPSCALE_IMAGE: &str = "seedvr2/upscale_image";
     }
@@ -1679,6 +1683,20 @@ impl ModelRequest for Qwen4WriteRequest {
     const TARGET: &'static str = "qwen4/write";
 }
 
+/// Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RelayvsrQuantizeRequest {
+    pub lane: String,
+    pub package: String,
+    pub release: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+}
+
+impl ModelRequest for RelayvsrQuantizeRequest {
+    const TARGET: &'static str = "relayvsr/quantize";
+}
+
 /// Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RelayvsrUpscaleRequest {
@@ -1695,6 +1713,20 @@ pub struct RelayvsrUpscaleRequest {
 
 impl ModelRequest for RelayvsrUpscaleRequest {
     const TARGET: &'static str = "relayvsr/upscale";
+}
+
+/// Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Seedvr2QuantizeRequest {
+    pub lane: String,
+    pub package: String,
+    pub release: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+}
+
+impl ModelRequest for Seedvr2QuantizeRequest {
+    const TARGET: &'static str = "seedvr2/quantize";
 }
 
 /// Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio.
@@ -2322,6 +2354,15 @@ pub struct RelayvsrModels<'a> {
 }
 
 impl<'a> RelayvsrModels<'a> {
+    /// Invoke `relayvsr/quantize`.
+    pub async fn quantize(&self, req: RelayvsrQuantizeRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `relayvsr/quantize` (for `CozyCtx::join_all` or memoized calls).
+    pub fn quantize_spec(&self, req: &RelayvsrQuantizeRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
     /// Invoke `relayvsr/upscale`.
     pub async fn upscale(&self, req: RelayvsrUpscaleRequest) -> Result<CallOutput, CozyError> {
         self.ctx.call_model(&req).await
@@ -2340,6 +2381,15 @@ pub struct Seedvr2Models<'a> {
 }
 
 impl<'a> Seedvr2Models<'a> {
+    /// Invoke `seedvr2/quantize`.
+    pub async fn quantize(&self, req: Seedvr2QuantizeRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `seedvr2/quantize` (for `CozyCtx::join_all` or memoized calls).
+    pub fn quantize_spec(&self, req: &Seedvr2QuantizeRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
     /// Invoke `seedvr2/upscale`.
     pub async fn upscale(&self, req: Seedvr2UpscaleRequest) -> Result<CallOutput, CozyError> {
         self.ctx.call_model(&req).await
