@@ -885,7 +885,8 @@ impl Calcifer {
         })?;
         let mut routes=lock(&self.run_owners);
         // One that was moved meanwhile and is open where it is now keeps its place, and one whose folder has gone is in nobody's way.
-        if !owner.in_place() && self.open_elsewhere(&owner) { return Err(StoreError::ProjectMoved); }
+        // Asked in this order: no folder is, unless it has another owner, as everybody waits for this lock and a drive may never answer.
+        if self.open_elsewhere(&owner) && !owner.in_place() { return Err(StoreError::ProjectMoved); }
         if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner)&&prior.in_place(),None=>true})) {
             return Err(StoreError::Protected("active_run_owner_ambiguous".into()));
         }
