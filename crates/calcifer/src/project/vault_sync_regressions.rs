@@ -435,7 +435,7 @@ async fn what_stays_on_a_machine_does_not_hold_up_a_rotation() {
     let (_, digest) = import(&f.a, MEDIA);
     let left = format!("sha256:{}", "c".repeat(64));
     edit(&f.a, |lock, _| {
-        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        lock.away(&left, "ended-rental", 9, "latents.safetensors", true);
         lock.joined_import("one", "image", [("image".into(), digest.clone()), ("latents".into(), left.clone())].into());
     });
     f.sync(&f.a).await;

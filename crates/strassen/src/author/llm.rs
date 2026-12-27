@@ -5030,8 +5030,7 @@ fn encode_media_spans_on_device(
             Media::Video { video, .. } => {
                 let spool = {
                     let store = store_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    let (_info, spool, _audio, _hb) = store.resolve_video(video)?;
-                    spool
+                    store.resolve_video(video)?
                 };
                 let pairs = piece_spans
                     .iter()

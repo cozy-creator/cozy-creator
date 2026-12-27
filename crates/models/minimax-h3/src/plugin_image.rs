@@ -912,6 +912,20 @@ mod tests {
         Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
     }
 
+    /// What the catalogue says of the canvas is what both image models do.
+    #[test]
+    fn the_catalogue_has_the_models_canvas() {
+        let h3 = MinimaxH3ImageConfig::canonical();
+        let ph3 = crate::p_h3_image::PH3ImageConfig::canonical();
+        for (spec, own) in [
+            (&MINIMAX_H3_IMAGE_SPEC, (h3.grid, h3.min_side, h3.max_side, h3.max_megapixels)),
+            (&cozy_model_catalog::models::p_h3_image::SPEC, (ph3.grid, ph3.min_side, ph3.max_side, ph3.max_megapixels)),
+        ] {
+            let said = spec.canvas.unwrap();
+            assert_eq!((said.grid, said.min_side, said.max_side, said.max_mp), own, "{}", spec.id);
+        }
+    }
+
     #[test]
     fn resolve_h3_image_vae_components_prefers_companion_slots_and_separates_warm_keys() {
         let dir = tempfile::tempdir().unwrap();

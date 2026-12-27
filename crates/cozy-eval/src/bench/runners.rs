@@ -858,22 +858,33 @@ impl CozyRunner {
     }
 
     fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
-        let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
-        if let Some(path) = dir {
-            cmd.current_dir(path);
-        }
-        let out = cmd.args(["run", "show", run_id, "--full", "--json"])
-            .output()
-            .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
-        if !out.status.success() {
-            return Err(EvalError::Runner(format!(
-                "cozy run show {run_id} exited {:?}",
-                out.status.code()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str::<Value>(stdout.trim()).map_err(EvalError::Json)
+        show_run(&self.cfg.cozy_bin, run_id, dir)
     }
+}
+
+/// A run's whole record, by its name, or by its number or id in the project of `dir`. One that didn't complete is an error.
+pub(super) fn show_run(cozy_bin: &Path, run: &str, dir: Option<&Path>) -> Result<Value> {
+    let mut cmd = cozy_cmd(cozy_bin);
+    if let Some(path) = dir {
+        cmd.current_dir(path);
+    }
+    let out = cmd
+        .args(["run", "show", run, "--full", "--json"])
+        .output()
+        .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said = serde_json::from_str::<Value>(stdout.trim());
+    if !out.status.success() {
+        // It says why on stdout, or gives the record of a run that failed or was canceled. That has the prompt in it, so it's never quoted.
+        let said = said.unwrap_or_default();
+        let why = match (said["error"]["message"].as_str(), said["status"].as_str()) {
+            (Some(why), _) => why.to_owned(),
+            (None, Some(status)) => format!("{status}: {}", said["reason"]["message"].as_str().unwrap_or_default()),
+            (None, None) => format!("exited {:?}. {}", out.status.code(), tail_chars(&String::from_utf8_lossy(&out.stderr), 300)),
+        };
+        return Err(EvalError::Runner(format!("cozy run show {run}: {}", why.trim_end_matches([' ', ':']))));
+    }
+    said.map_err(EvalError::Json)
 }
 
 fn receipt_steps(show: &Value) -> Option<u32> {
@@ -1062,12 +1073,11 @@ fn resolve_megapixels_value(
 
 /// `case` at the size that our arm makes of it: a model has a least and a most number of pixels, so it can be another than was asked for.
 pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCase {
-    // The grid of the models that have such a bound.
-    const GRID: f64 = 32.0;
     let mut case = case.clone();
     let target = model.cozy_target_for_case(&case);
     let callable = lookup_builtin_callable(target);
-    if let (Some(w), Some(h)) = (case.width, case.height)
+    let canvas = target.split('/').next().and_then(api::builtins::find).and_then(|b| b.spec.canvas);
+    if let (Some(w), Some(h), Some(canvas)) = (case.width, case.height, canvas)
         && let Some(sent) = callable
             .as_ref()
             .and_then(|c| resolve_megapixels_value(target, c.field("megapixels")?, w, h)?.as_f64())
@@ -1075,7 +1085,8 @@ pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCa
         let asked = f64::from(w) * f64::from(h) / strassen_media::BINARY_MEGAPIXEL;
         // It's sent in hundredths.
         if (sent - asked).abs() > 0.01 {
-            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / GRID).round().max(1.0) * GRID) as u32;
+            let grid = f64::from(canvas.grid);
+            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / grid).round().max(1.0) * grid) as u32;
             (case.width, case.height) = (Some(side(w)), Some(side(h)));
         }
     }

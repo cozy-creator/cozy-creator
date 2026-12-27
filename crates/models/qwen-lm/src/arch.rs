@@ -7,7 +7,7 @@
 
 use serde_json::Value as Json;
 use strassen::author::{CheckpointWeightStore, WeightResolver};
-use strassen::prelude::Lm;
+use strassen::llm::prelude::Lm;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use strassen_model::native_llm::{
@@ -745,7 +745,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use strassen::prelude::Reasoning;
+    use strassen::llm::prelude::Reasoning;
     use strassen_model::native_llm::{
         MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
     };

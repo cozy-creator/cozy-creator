@@ -355,6 +355,7 @@ impl InProcessHost {
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
+            store.leave_free_of_models(lifecycle.models_leave());
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
@@ -1585,6 +1586,7 @@ impl InProcessMachine {
                     None => refused,
                 });
             }
+            runs.service.let_go_of(&model);
             let result = runs
                 .service
                 .engine

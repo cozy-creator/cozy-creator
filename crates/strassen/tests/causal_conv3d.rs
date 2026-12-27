@@ -47,7 +47,7 @@ impl Case {
 
     fn fused<'p>(self, net: &Net<'p>, x: Value<'p>, sum: Option<Value<'p>>) -> AuthorResult<Value<'p>> {
         let norm = self.norm.then_some(PreNorm { name: "norm", groups: GROUPS, eps: EPS });
-        net.causal_conv3d("conv", x, self.out, self.kernel, self.stride, self.edges, norm, sum)
+        net.causal_conv3d("conv", x, self.out, self.kernel, self.stride, self.kernel[0] - 1, self.edges, norm, sum)
     }
 
     /// The same, one op at a time.
@@ -145,5 +145,28 @@ fn causal_conv3d_binds_to_the_cards_kernels() {
                 }
             }
         }
+    }
+}
+
+/// An input that begins with its own frames ahead and has its own edges is only convolved, in any number of channels.
+#[test]
+fn an_input_with_its_own_padding_is_only_convolved() {
+    let store = Arc::new(CheckpointWeightStore::new());
+    for (seed, key, shape) in [(1, "conv.weight", vec![8, 3, 3, 3, 3]), (2, "conv.bias", vec![8])] {
+        store.insert_f32("model", key, shape.clone(), &numbers(shape.iter().product(), seed)).unwrap();
+    }
+    let net = HostNet::new(Engine::cpu(SmArch::Sm89), store, OperationId::new("test", "causal_conv3d"));
+    let x = HostTensor::from_f32(&numbers(5 * 6 * 7 * 3, 7), vec![1, 5, 6, 7, 3]).unwrap();
+    let (out, _) = net
+        .run(&[("x", &x)], None, |net, v| {
+            let apart = net.permute(v[0], &[0, 4, 1, 2, 3])?;
+            let apart = net.conv3d_grouped("conv", apart, 8, [3, 3, 3], [1, 1, 1], [0, 0, 0], 1, BiasMode::Required)?;
+            let fused = net.causal_conv3d("conv", v[0], 8, [3, 3, 3], [1, 1, 1], 0, [0; 4], None, None)?;
+            Ok(vec![fused, net.permute(apart, &[0, 2, 3, 4, 1])?])
+        })
+        .unwrap();
+    assert_eq!(out[0].shape(), [1, 3, 4, 5, 8]);
+    for (a, b) in out[0].to_f32().unwrap().iter().zip(out[1].to_f32().unwrap()) {
+        assert!((a - b).abs() <= 1e-4 * b.abs().max(1.0), "{a} against {b}");
     }
 }

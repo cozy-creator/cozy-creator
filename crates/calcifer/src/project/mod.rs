@@ -10,7 +10,10 @@ mod apply;
 mod assets;
 mod canvas;
 mod chat;
+mod chat_asked;
 mod chat_fit;
+mod check_files;
+pub(crate) use check_files::put_right;
 mod chat_line;
 mod chat_work;
 pub(crate) mod code;
@@ -65,6 +68,8 @@ mod chat_tests;
 #[cfg(test)]
 mod brought_tests;
 #[cfg(test)]
+mod check_files_tests;
+#[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
@@ -113,6 +118,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
+use ::api::canonical_prompt::EnhancerMode;
 use api::{
     calcifer::{AskedPrompt, Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
@@ -387,6 +393,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/nodes", get(nodes::read))
         .route("/v1/projects/{id}/apply", post(apply::apply))
         .route("/v1/projects/{id}/integrity", get(integrity))
+        .route("/v1/projects/{id}/check-files", get(check_files::check))
         .route("/v1/projects/{id}/history", get(history::list))
         .route("/v1/projects/{id}/history/undo", post(history::undo))
         .route("/v1/projects/{id}/history/redo", post(history::redo))
@@ -1046,6 +1053,16 @@ impl Holding {
         }
     }
 
+    /// That file and its hash, remembered in `memo`, for `field` of a run: a damaged one isn't taken.
+    pub(crate) async fn sound_file(&self, field: &str, written: &str, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Some(path) = self.file(written).await? else { return Ok(None) };
+        let digest = api::digests::of(memo, &path)?;
+        match api::digests::named_for(&path).filter(|saved| *saved != digest) {
+            Some(saved) => Err(check_files::damaged(field, &path, &saved)),
+            None => Ok(Some((path, digest))),
+        }
+    }
+
     /// `cozy run`'s written fields bound as Render binds a box's: mentions read this project's boxes, then the run's own references
     /// (`inline`, each with its file here), ranges are cut here, and `pickup.` terms are the gesture. Answers the call, the files it
     /// names, each where the call reads it (a box's `video.file`, cl-1183): the run's own (`given`, as attached), the project's (fetched
@@ -1207,9 +1224,9 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 }
 
 /// An output its machine keeps, in its project's lock.
-pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
+pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
-    Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
+    Folder::at(&physical).stays(sha256, machine, length, name).map_err(|e| e.into_message())
 }
 
 /// Whether the file `sha256` is here in `project`.
@@ -1824,6 +1841,8 @@ struct Unsent {
     needs: Vec<usize>,
     ready: bool,
     priority: v1::Priority,
+    /// What rewrites its prompt.
+    rewriter: EnhancerMode,
 }
 
 /// Where a job whose turn is next goes: what each of its machines would do with it, and where the plan placed it.
@@ -1907,6 +1926,9 @@ struct HeldBack {
 
 impl HeldBack {
     fn line(&self) -> String { placement::unable_line(&self.offer, "render") }
+
+    /// What its box shows of it: its line, and what can be removed for it.
+    fn shows(&self) -> (String, Option<&[api::calcifer::project::Removable]>) { (self.line(), self.offer.roomless.as_ref().map(|disk| &*disk.models)) }
 }
 
 impl Walker {
@@ -2988,7 +3010,7 @@ fn questions(project: &Project, walk: &folder::WalkFile) -> HashMap<String, (api
         let (Some(next), Some(doc)) = (&take.chat, project.read_for(ask)) else { continue };
         let Some(i) = doc.find(&take.asset) else { continue };
         let words = doc.authoring_fields(i).get(&next.field).and_then(Value::as_str).unwrap_or_default().to_owned();
-        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.returned.clone()), next.after.clone()));
+        asked.insert(take.key.clone(), (chat::question(&doc, &lock, words, next.pasted.clone(), next.returned.clone()), next.after.clone()));
     }
     asked
 }
@@ -4025,7 +4047,7 @@ async fn planned(api: &Arc<Api>, id: &str, asked: Runs, how: &Terms<'_>) -> Resu
                 let after = pickup.as_ref().map(|pickup| chat::answer(&lock, &name, &pickup.take)).transpose().map_err(Refusal)?;
                 chat::returns(&name, after, &asked.returned).map_err(Refusal)?;
                 let said = asked.question.as_deref().is_some_and(|question| !question.trim().is_empty());
-                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
+                Some(chat::Next { field, after: after.map(|answer| answer.id.clone()), asks: said, waited: asks.is_some(), pasted: asked.pasted.clone(), returned: asked.returned.clone(), again: how.goes_on == Some(true), refused: None })
             }
             None => None,
         };
@@ -4249,7 +4271,9 @@ async fn retry(
             held.by_id(after).ok_or_else(|| chat::deleted(&held.name))
         }).transpose().map_err(Refusal)?;
         let pickup = after.map(|after| api::calcifer::project::Pickup { take: format!("<{}.{}>", held.name, after.number), out_frame: 0 });
-        let (question, returned) = version.and_then(chat::asked).map(|asked| (asked.text, asked.returned)).unzip();
+        let asked = version.and_then(chat::asked);
+        let pasted = asked.as_ref().map(|asked| asked.pasted.clone()).unwrap_or_default();
+        let (question, returned) = asked.map(|asked| (asked.text, asked.returned)).unzip();
         // One that went on by itself is asked as it was.
         let goes_on = turn.filter(|turn| turn.after.is_some() && turn.returned.is_empty() && !turn.asks()).map(|turn| turn.again);
         let character_look = version.and_then(|v| v.fields.as_ref()?.get("character_look")?.as_str()).map(str::to_owned);
@@ -4259,7 +4283,7 @@ async fn retry(
         }
         // Its own: another take of its box may have failed since, with another.
         let seeds = version.and_then(|version| version.seed).into_iter().collect();
-        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
+        let asked = Runs { character_look, video_span: None, names: vec![held.name.clone()], n: 1, on: vec![], hub: String::new(), approve: false, join: false, pickup, question, pasted, returned: returned.unwrap_or_default(), seeds, takes: vec![], gpus: None, agreed: None, rewriter: None, no_enhance: false };
         return Ok((StatusCode::ACCEPTED, Json(render_scoped(&api, &id, asked, Terms { goes_on, ..Terms::default() }).await?)).into_response());
     }
     if row.kind != RunKind::Call {
@@ -4305,7 +4329,15 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
-        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
+        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| {
+            let (why, detail) = placement::no_room_why(short);
+            let models = short.roomless.as_ref().map(|disk| disk.models.clone()).unwrap_or_default();
+            let waits = short.roomless.as_ref().is_some_and(|disk| disk.waits);
+            NoRoom {
+                line: placement::no_room_line(short, "render"), why, detail, ways: placement::no_room_ways(short, "render"),
+                short: if waits { String::new() } else { ::api::room::bytes(short.short_bytes) }, machine: short.machine.to_string(), models,
+            }
+        });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
@@ -5008,8 +5040,17 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
+}
+
+/// What rewrites the prompt of `asset`'s render `take`: its own, its box's, else what Settings say.
+fn rewriter_of(take: Option<&folder::Take>, asset: &format::Asset, by_settings: &EnhancerMode) -> EnhancerMode {
+    if take.is_some_and(|take| take.no_enhance) || asset.kind == format::TEXT {
+        return EnhancerMode::Off;
+    }
+    let chosen = take.and_then(|take| take.rewriter.as_deref()).or(asset.rewriter.as_deref());
+    chosen.and_then(EnhancerMode::parse_lenient).unwrap_or_else(|| by_settings.clone())
 }
 
 /// `placement::Job::files_bytes` of a run of an encrypted project: `function` of `package` with `request`, whose files are `read` (the
@@ -6129,6 +6170,7 @@ impl Walk {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let dir = self.folder().dir.display().to_string();
         let named = crate::prefetch::named(&self.folder().dir);
+        let by_settings = self.host.api().machines.prompt_enhancer();
         let (unsent, ends, foreseen, going) = {
             let walker = self.project.walker.lock().expect("walker lock");
             let graph = &walker.graph;
@@ -6143,7 +6185,8 @@ impl Walk {
                         return None;
                     }
                     let ask = walk.walk.asks.iter().find(|ask| ask.id == job.ask)?;
-                    let priority = ask.takes.iter().find(|take| take.key == job.key).map(folder::Take::priority).unwrap_or_default();
+                    let take = ask.takes.iter().find(|take| take.key == job.key);
+                    let priority = take.map(folder::Take::priority).unwrap_or_default();
                     let target = ask.goes(&job.key);
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
@@ -6151,7 +6194,7 @@ impl Walk {
                     if api::calcifer::tool::is_auto(&with) {
                         return None;
                     }
-                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority })
+                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
                 .take(plan::PLANNED)
                 .collect();
@@ -6296,17 +6339,19 @@ impl Walk {
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
                 if let Some(offer) = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))) {
+                    let offer = &placement::keeping(offer, &crate::enhance::rewriters(&unsent.rewriter, &unsent.with));
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     let held = HeldBack { offer: offer.clone(), on: job.on.clone(), said: unsent.ready || said_already };
-                    rooms |= was.is_none_or(|was| was.line() != held.line());
+                    rooms |= was.is_none_or(|was| was.shows() != held.shows());
                     if unsent.ready {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
                             }
-                            roomless.push(Told::Warning { message: format!("{}: {}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
+                            let ways = if held.offer.short_bytes > 0 { placement::ways_out(&held.offer, now_ms()) } else { String::new() };
+                            roomless.push(Told::Warning { message: format!("{}: {}{ways}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
                         }
                     }
                     walker.unable.insert(unsent.key.clone(), held);
@@ -7099,7 +7144,7 @@ impl Walk {
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
-        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
         let version = Version {
             id: key.to_owned(),
             number: take.number,
@@ -7364,14 +7409,7 @@ impl Walk {
             let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
             let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
             let api = self.host.api();
-            let enhancer_mode = if take_no_enhance || asset.kind == format::TEXT {
-                ::api::canonical_prompt::EnhancerMode::Off
-            } else if let Some(raw) = take_rewriter.or(asset.rewriter.as_deref()) {
-                ::api::canonical_prompt::EnhancerMode::parse_lenient(raw)
-                    .unwrap_or_else(|| api.machines.prompt_enhancer())
-            } else {
-                api.machines.prompt_enhancer()
-            };
+            let enhancer_mode = rewriter_of(next.take.as_ref(), asset, &api.machines.prompt_enhancer());
             let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
             let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
             let model_key = if is_auto {
@@ -7517,12 +7555,22 @@ impl Walk {
                 None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
             });
             let refused = next.take.as_ref().and_then(|take| take.chat.as_ref()?.refused.clone());
-            // One key is one run: a question its model refused is asked again under another.
-            let under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
+            // One key is one run: a question its model refused is asked again under another, and so is what found no room on its machine.
+            let mut under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
+            if let Some(times @ 1..) = next.take.as_ref().map(|take| take.roomless) {
+                under = format!("{under}-room-{times}");
+            }
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
             let (pickup, answered) = if chat.is_some() { (None, pickup) } else { (pickup, None) };
+            // What its person didn't write is told apart from what they did.
+            let pasted = next.take.as_ref().and_then(|take| take.chat.as_ref()).map_or(&[][..], |asked| &asked.pasted);
+            let marked = chat.and_then(|prompt| Some((prompt, chat::marked(&self.project.id, doc, i, prompt, pasted, &reserved)?)));
+            let mut fields = std::borrow::Cow::Borrowed(&fields);
+            if let Some((prompt, marked)) = &marked {
+                fields.to_mut().insert((*prompt).to_owned(), marked.text.clone().into());
+            }
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             let inferred_params = std::mem::take(&mut bound.inferred_params);
@@ -7551,6 +7599,9 @@ impl Walk {
             } else { None };
             self.cut(&mut bound, lock).await.map_err(|why| cannot(&name, why))?;
             let (mut input, mut warnings, unused) = (bound.payload, bound.warnings, bound.unused);
+            if let Some((prompt, marked)) = &marked {
+                marked.say(prompt, &mut input);
+            }
             let turn = match chat {
                 Some(prompt) => {
                     let asked = next.take.as_ref().and_then(|take| take.chat.as_ref());
@@ -7562,7 +7613,8 @@ impl Walk {
                     let returned = asked.map_or(&[][..], |asked| &asked.returned);
                     let (mut turn, view) = chat::turn(self.folder(), &now, &name, prompt, &input, after, returned)?;
                     turn.again = asked.is_some_and(|asked| asked.again);
-                    turn.functions = functions::offered(&name, &mut input, turn.asks())?;
+                    turn.pasted = pasted.to_vec();
+                    turn.functions = functions::offered(&mut input, &maker.accepts, turn.asks());
                     if turn.asks() {
                         let told = functions::told(self.folder(), &turn.functions)?;
                         chat::tells(&now, &name, prompt, &mut input, &mut turn, told);
@@ -8265,6 +8317,28 @@ impl Walk {
         Ok(again)
     }
 
+    /// Whether take `key`, whose `run` its machine refused as its disk has no room for the models, is owed again (cl-1762): its quote had
+    /// counted less than the machine says now, so it waits for that much room as any other take without room does.
+    fn roomless(&self, key: &str, run: &Run) -> Result<bool, Error> {
+        let needs = run.reason.as_ref().map_or(0, |reason| reason.needs_bytes);
+        let Some(frame) = run.machine.as_deref().filter(|_| needs > 0 && run.started_at_ms.is_none()).and_then(|machine| self.host.api().machines.frame(machine)) else { return Ok(false) };
+        let Some(job) = self.folder().walk_now()?.pending.get(key).map(|pending| pending.job_of(key).to_owned()) else { return Ok(false) };
+        match self.project.walker.lock().expect("walker lock").quotables.get_mut(&job) {
+            Some(quoted) => quoted.disk = Some(v1::DiskNeeds { worker_id: frame.node.worker_id, models_bytes: frame.node.models_bytes, bytes: needs }),
+            // Without its quote it would only be sent there again.
+            None => return Ok(false),
+        }
+        let mut again = false;
+        self.folder().update_walk(|walk| {
+            let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
+            let Some(take) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && owed.contains(&pending.ask)).and_then(|pending| pending.take.as_mut()) else { return };
+            take.roomless += 1;
+            again = true;
+            walk.owe_again(key);
+        })?;
+        Ok(again)
+    }
+
     /// The run sent under `key`, once it ended on its machine, into the project: its outputs listed as its asset's newest version in
     /// the lock, kept as files once they land, and read on its machine by their hashes until then. A run that did not complete is
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
@@ -8288,7 +8362,7 @@ impl Walk {
                 self.not_sent(&name);
                 return Ok(None);
             }
-            if self.refused(key, run)? {
+            if self.refused(key, run)? || self.roomless(key, run)? {
                 return Ok(None);
             }
             self.missed.lock().expect("missed lock").names.insert(name.clone());
@@ -8393,7 +8467,7 @@ impl Walk {
             // What stays on its machine is listed with who holds it, and no file.
             if output.stays && output.path.as_ref().is_none_or(|path| !path.is_file()) {
                 if let (Some(sha256), Some(machine)) = (&output.sha256, &run.machine) {
-                    away.push((sha256.to_string(), machine.clone(), output.length, None));
+                    away.push((sha256.to_string(), machine.clone(), output.length, crate::outputs::file_name(run.number, &output.name, output.index, &output.media_type), false));
                     stayed.insert(file, sha256.to_string());
                 }
                 continue;
@@ -8405,7 +8479,7 @@ impl Walk {
                 None if !output.is_checkpoint() && !output.stays && output.export_error.is_none() && output.media_type != api::tree::MEDIA => {
                     let (Some(sha256), Some(machine)) = (&output.sha256, &run.machine) else { continue };
                     let name = crate::outputs::file_name(run.number, &output.name, output.index, &output.media_type);
-                    away.push((sha256.to_string(), machine.clone(), output.length, Some(name)));
+                    away.push((sha256.to_string(), machine.clone(), output.length, name, true));
                     coming = true;
                     sha256.to_string()
                 }
@@ -8471,7 +8545,7 @@ impl Walk {
             if let Some(sum) = chat_fit::Sum::due(lock, &pending, listed, run) {
                 lock.walk.sums.insert(id.clone(), sum);
             }
-            away.iter().for_each(|(sha256, machine, length, name)| lock.away(sha256, machine, *length, name.as_deref()));
+            away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming));
             if let (Some(row), Some(coming)) = (lock.walk.runs.get_mut(&run.number), on_its_way(number)) {
                 *row = Some(coming);
             }
@@ -9125,6 +9199,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             (Some(read), true) => files_bytes(read, function, &payload, row.spec.inputs.iter().map(|input| (input.media_type.as_str(), input.length))),
             _ => 0,
         },
+        disk: None,
         gpu,
         priority: row.spec.priority,
         on: set.to_vec(),
@@ -9177,7 +9252,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
@@ -9348,6 +9423,7 @@ mod audit_tests {
                 origin: "runtime".into(),
                 detail: "traceback line 1".into(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let err = failed_run_error("shot_1", &run, false);
@@ -9372,6 +9448,7 @@ mod audit_tests {
                 origin: "runtime".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let oom_err = failed_run_error("shot_2", &oom_run, false);
@@ -9386,6 +9463,7 @@ mod audit_tests {
                 origin: "machine".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let lost_err = failed_run_error("shot_3", &lost_run, true);
@@ -9401,6 +9479,7 @@ mod audit_tests {
                 origin: "request".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let canceled_err = failed_run_error("shot_4", &canceled_run, false);
@@ -9480,6 +9559,7 @@ mod audit_tests {
             fits: true,
             refusal: None,
             short_bytes: 0,
+            roomless: None,
             width: 1,
             start_at_ms: Some(start),
             finish_at_ms: Some(finish),

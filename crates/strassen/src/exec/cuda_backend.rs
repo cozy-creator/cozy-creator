@@ -9057,6 +9057,7 @@ fn causal_conv3d_reference(
     y_shape: &[usize],
     [kt, kh, kw]: [usize; 3],
     [st, sh, sw]: [usize; 3],
+    front: usize,
     [left, _, top, _]: [usize; 4],
 ) -> Vec<f32> {
     let (&[_, t, h, w, c], &[n, t_out, h_out, w_out, k]) = (x_shape, y_shape) else { unreachable!("bound as [N, T, H, W, C]") };
@@ -9073,7 +9074,7 @@ fn causal_conv3d_reference(
         let (n, to) = (at / t_out, at % t_out);
         let mut sum = 0.0f64;
         for (tk, hk, wk) in (0..kt).flat_map(|t| (0..kh).flat_map(move |h| (0..kw).map(move |w| (t, h, w)))) {
-            let Some(ti) = (to * st + tk).checked_sub(kt - 1) else { continue };
+            let Some(ti) = (to * st + tk).checked_sub(front) else { continue };
             let pixel = (((n * t + ti) * h + mirror(ho * sh + hk, top, h)) * w + mirror(wo * sw + wk, left, w)) * c;
             for ci in 0..c {
                 sum += f64::from(x[pixel + ci]) * f64::from(weight[(((k * c + ci) * kt + tk) * kh + hk) * kw + wk]);
@@ -11498,13 +11499,14 @@ impl CausalConvPlan {
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
+        front: usize,
         edges: [usize; 4],
         groups: Option<usize>,
     ) -> Option<Self> {
         let &[n, t, h, w, c] = x.shape.as_slice() else { return None };
         let [left, right, top, bottom] = edges;
-        let taps = if t == 1 { 1 } else { kernel[0] };
-        let front = taps - 1;
+        let taps = if t == 1 && front + 1 == kernel[0] { 1 } else { kernel[0] };
+        let front = if taps == 1 { 0 } else { front };
         let input = [n, t + front, h + top + bottom, w + left + right, c];
         let reads_x = groups.is_none() && front == 0 && edges == [0; 4];
         let stats = match groups {
@@ -12709,10 +12711,10 @@ impl LiveExecBackend {
             }
             (
                 "cudnn_conv3d_workspace_bytes",
-                OpKind::CausalConv3d { out_channels, kernel, stride, edges, norm, .. },
+                OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, .. },
             ) => {
                 let x = input(0, 5)?;
-                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *edges, norm.as_ref().map(|norm| norm.groups))
+                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
                     .map(|plan| plan.bytes() as u64)
                     .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
             }
@@ -17234,12 +17236,12 @@ impl LiveExecBackend {
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::CausalConv3d { out_channels, kernel, stride, edges, norm, weight, bias, .. } => {
+            OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, weight, bias, .. } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
                 let ops = cuda.ops();
                 let run = |node: &OpNode| -> Result<(), ExecError> {
                     let failed = |e| map_strassen_err(&node.name, 0, e);
-                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *edges, norm.as_ref().map(|norm| norm.groups))
+                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
                         .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
                     let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
@@ -25708,7 +25710,7 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
                 let weights = |w: &WeightRef| -> Result<Vec<f32>, ExecError> {
                     let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?;
@@ -25740,7 +25742,7 @@ impl LiveExecBackend {
                         }
                     }
                 }
-                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *edges);
+                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *front, *edges);
                 if let Some(bias) = bias {
                     let bias = weights(bias)?;
                     out.chunks_exact_mut(*out_channels).for_each(|pixel| pixel.iter_mut().zip(&bias).for_each(|(v, b)| *v += b));

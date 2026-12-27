@@ -397,6 +397,16 @@ struct Lacking {
     path: PathBuf,
     name: String,
     held: v1::Ranges,
+    /// `path` is a run's own name for it (`stage`), no file of the project's or of a person's.
+    staged: bool,
+}
+
+/// [`project::put_right`] for a run's input `name`, staged at `path`. A damaged one ends its run: asked again, the same bytes would go again,
+/// for good.
+async fn put_right(digest: Digest, path: &Path, name: &str) -> Result<bool, LinkError> {
+    let (path, name) = (path.to_owned(), name.to_owned());
+    let right = tokio::task::spawn_blocking(move || project::put_right(&name, &path, &digest)).await.unwrap_or(Ok(false));
+    right.map_err(|why| LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() })
 }
 
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).
@@ -4215,8 +4225,9 @@ impl Calcifer {
                 .is_some_and(|frame| frame.node.has_capability(v1::node_cap::CARRIED_OBJECTS));
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
+            // One that's damaged goes with the others, which says so (`damaged`).
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
-                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| data.len() as u64 == length),
+                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| Digest::of(data) == digest),
                 false => None,
             };
             match read {
@@ -4257,9 +4268,13 @@ impl Calcifer {
                     None => format!("sha256:{}", &hex[..12]),
                 };
                 let path = input_root.join(&hex);
-                Lacking { digest: *digest, length: *length, path, name, held }
+                Lacking { digest: *digest, length: *length, path, name, held, staged: true }
             })
             .collect();
+        // Gone, as another run found it damaged: made anew, or this one ends too. Nothing else would say so: a batch only breaks off.
+        for object in &lacking {
+            if !object.path.exists() { put_right(object.digest, &object.path, &object.name).await?; }
+        }
         let transfer = source.then(|| {
             let bytes: u64 = lacking.iter().map(|item| item.length.saturating_sub(v1::held_bytes(&item.held))).sum();
             (bytes, Instant::now())
@@ -4316,7 +4331,7 @@ impl Calcifer {
         let held = link.held_many(&digests).await.map_err(|e| e.to_string())?;
         let lacking: Vec<(&'a StagedInput, v1::Ranges)> = (inputs.iter().copied().zip(held)).filter(|(input, held)| !whole(held, input.length)).collect();
         let sent: Vec<Lacking> = (lacking.iter())
-            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone() })
+            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone(), staged: false })
             .collect();
         self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}).await.map_err(|e| e.to_string())?;
         Ok(lacking.into_iter().map(|(input, held)| (input, v1::held_bytes(&held))).collect())
@@ -4504,10 +4519,11 @@ impl Calcifer {
             let landed = link.write_many(sent, carry.background).await?;
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
+                if object.staged { put_right(object.digest, &object.path, &object.name).await?; }
                 return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
             }
         }
-        for Lacking { digest, length, path, name, held } in alone {
+        for Lacking { digest, length, path, name, held, staged } in alone {
             let key = (machine.to_owned(), digest);
             let turn = lock(&self.writing).entry(key.clone()).or_default().clone();
             let (mine, held) = match turn.0.try_lock() {
@@ -4550,6 +4566,10 @@ impl Calcifer {
                 if Arc::strong_count(&turn) <= 2 {
                     writing.remove(&key);
                 }
+            }
+            let others = matches!(&written, Err(LinkError::Refused { code, .. }) if code == "object_digest_mismatch");
+            if staged && others && put_right(digest, &path, &name).await? {
+                return Err(LinkError::Unanswered(format!("{name} is read from the project again")));
             }
             written?;
         }

@@ -1638,15 +1638,16 @@ pub fn causal_conv3d_shape(
     out_channels: usize,
     kernel: [usize; 3],
     stride: [usize; 3],
+    front: usize,
     [left, right, top, bottom]: [usize; 4],
 ) -> Option<Vec<usize>> {
     let &[n, t, h, w, _] = x else { return None };
     // A mirrored edge needs a pixel beyond the outermost one.
-    if left.max(right) >= w || top.max(bottom) >= h || kernel[0] == 0 {
+    if left.max(right) >= w || top.max(bottom) >= h {
         return None;
     }
     let dim = |padded: usize, k: usize, s: usize| Some(padded.checked_sub(k)?.checked_div(s)? + 1);
-    let t = dim(t + kernel[0] - 1, kernel[0], stride[0])?;
+    let t = dim(front + t, kernel[0], stride[0])?;
     Some(vec![n, t, dim(h + top + bottom, kernel[1], stride[1])?, dim(w + left + right, kernel[2], stride[2])?, out_channels])
 }
 
@@ -1786,6 +1787,8 @@ pub enum OpKind {
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
+        /// Zero frames ahead of the first one; 0 if the input begins with what the kernel needs there.
+        front: usize,
         /// Mirrored pixels to the left, right, top and bottom.
         edges: [usize; 4],
         norm: Option<FrameNorm>,
@@ -3072,10 +3075,10 @@ impl CanonicalHasher {
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
                 self.write_usize(*in_channels);
                 self.write_usize(*out_channels);
-                for &v in kernel.iter().chain(stride).chain(edges) {
+                for &v in kernel.iter().chain(stride).chain([front]).chain(edges) {
                     self.write_usize(v);
                 }
                 match norm {

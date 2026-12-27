@@ -13,6 +13,7 @@ import { offsetIn, placeAtOffset, read, selectOffsets, selectionOffsets, type Pl
 import { clampedSelectionPoint, dragScrollVelocity, findScrollContainer, wheelDeltaPx } from "./dragSelectScroll"
 import { Thumb } from "./Media"
 import { nameKey } from "./names"
+import type { Pasted } from "./pasted"
 import { angleOf, baseOf, degrees, FPS, framesIn, isEditMention, mentionRoleOf, normalizeAngleMention, rangeOf, ranged, rawBaseOf, retext, slotFieldKey, stripRolePrefix, timecode } from "./ranges"
 import { chipWords, isEditPlate, mentionsIn, slotDisplayLabel, slotFieldFor, withMentions } from "./text"
 import { paintTriggers, takesWords, typedIn, unpaint, useTriggers } from "./triggers"
@@ -33,6 +34,8 @@ interface Snapshot {
   open: TextSpan | null
   anchor: number
   focus: number
+  /** What of it was pasted, as it was when it last stood here. */
+  pasted?: Pasted
 }
 
 type EditKind = "insert" | "delete" | "other"
@@ -444,6 +447,7 @@ export function MentionText({
   thumbs = true,
   literal = false,
   enterSubmits = false,
+  pasted,
   onDraft,
   onSave,
   onBlur,
@@ -466,7 +470,9 @@ export function MentionText({
   literal?: boolean
   /** Enter submits, and Shift+Enter is a new line: a chat's message. */
   enterSubmits?: boolean
-  onDraft: (text: string) => void
+  /** What of its words was pasted now, for who keeps that: Undo and Redo hand it back with the words it was of. */
+  pasted?: () => Pasted | undefined
+  onDraft: (text: string, pasted?: Pasted) => void
   onSave: () => void
   onBlur?: () => void
   onSubmit?: () => void
@@ -483,6 +489,8 @@ export function MentionText({
   const composingRef = useRef(false)
   const scopeRef = useRef(`${asset}\u0000${place}\u0000${literal}`)
   const historyRef = useRef<HistoryState>({ entries: [], index: -1, lastEditAt: 0, lastEditKind: null })
+  const pastedRef = useRef(pasted)
+  pastedRef.current = pasted
   const [menu, setMenu] = useState<Menu | null>(null)
   const names = useSignal(store.names)
   // What its tool can't use here, as Calcifer said it: struck through, never sent.
@@ -514,6 +522,8 @@ export function MentionText({
         return
       }
       const current = history.entries[history.index]
+      // Asked before the change is told on.
+      current.pasted = pastedRef.current?.()
       if (current.text === text && sameSpan(current.open, clonedOpen)) {
         current.anchor = anchor
         current.focus = focus
@@ -631,13 +641,13 @@ export function MentionText({
     }
   }, [])
 
-  const emit = useCallback(() => {
+  const emit = useCallback((pasted?: Pasted) => {
     const el = box.current
     if (!el) return
     const text = read(el)
     // Chromium leaves a trailing `<br>` after clearing multi-line contentEditable text, hiding `:empty::before` placeholders.
     if (!text && el.childNodes.length) el.replaceChildren()
-    onDraft(text)
+    onDraft(text, pasted)
   }, [onDraft])
 
   const applySnapshot = useCallback(
@@ -662,7 +672,7 @@ export function MentionText({
       } else {
         caret.current = null
       }
-      emit()
+      emit(snap.pasted)
       paint()
     },
     [asset, emit, literal, missing, paint, store, unused],
@@ -671,6 +681,7 @@ export function MentionText({
   const undo = useCallback(() => {
     const history = historyRef.current
     if (history.index <= 0) return
+    history.entries[history.index].pasted = pastedRef.current?.()
     history.index -= 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])
@@ -679,6 +690,7 @@ export function MentionText({
   const redo = useCallback(() => {
     const history = historyRef.current
     if (history.index < 0 || history.index >= history.entries.length - 1) return
+    history.entries[history.index].pasted = pastedRef.current?.()
     history.index += 1
     history.lastEditKind = null
     applySnapshot(history.entries[history.index])

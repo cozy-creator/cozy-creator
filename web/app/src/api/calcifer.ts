@@ -599,7 +599,7 @@ memo_basis?: string, };
  */
 export type Called = { id: string, name: string, arguments: string,
 /**
- * One of Cozy's functions, which the box lists by name (cl-1486).
+ * One of Cozy's functions (cl-1486).
  */
 own?: boolean,
 /**
@@ -1041,8 +1041,8 @@ export type FoundPackage = { package: string, latest_release: string | null, cre
 updated_at?: string | null, };
 
 /**
- * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
- * name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+ * `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
+ * can call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
  */
 export type Function = { name: string, description: string,
 /**
@@ -1731,6 +1731,10 @@ disk_models_bytes: number, disk_environments_bytes: number, disk_runtime_bytes: 
  */
 disk_room_bytes: number,
 /**
+ * What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
+ */
+disk_leaves_bytes: number,
+/**
  * The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
  * has room.
  */
@@ -1959,7 +1963,11 @@ basis?: string, };
 /**
  * `PATCH /v1/projects/{id}/assets/{name}/messages/{take}`: changes a message in line, or sends it, answered as `MessageSay` is.
  */
-export type MessageChange = { text?: string | null, send?: MessageSend | null, };
+export type MessageChange = { text?: string | null,
+/**
+ * What of `text` was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>, send?: MessageSend | null, };
 
 /**
  * A message in line in a chat (cl-1743): it's asked by itself once the answer before it is done.
@@ -1969,6 +1977,10 @@ export type MessageNow = {
  * The take that will answer it. A cancel of that take takes it back.
  */
 take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>,
 /**
  * `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
  */
@@ -1994,6 +2006,10 @@ export type MessageSay = {
  * The id its asker makes for the take that will answer it (`Runs::takes`).
  */
 take: string, text: string,
+/**
+ * What of it was pasted, as `Runs::pasted`.
+ */
+pasted?: Array<[number, number]>,
 /**
  * The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
  */
@@ -2260,18 +2276,41 @@ needs: string,
 line: string, };
 
 /**
- * A render waiting because none of its machines has room on its disk for its models (cl-1175).
+ * A render waiting because none of its machines has room on its disk for its models (cl-1175). It goes on by itself once there's room,
+ * or another machine that can run it.
  */
 export type NoRoom = {
 /**
- * What it lacks, once: `This computer needs 671MB more disk space for its models: free that much and it renders here, or render it on a
- * new rental.`
+ * What it lacks and what can be done, once: `This needs 37 GB of models, and this computer has room for 12 GB. 62 GB is free, and Cozy
+ * leaves 50 GB free. Free 25 GB more and it renders here, or render it on a new rental.`
  */
 line: string,
 /**
- * What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `671MB`.
+ * Its first sentence alone, what it lacks.
  */
-short: string, };
+why: string,
+/**
+ * Its second, why there's no more room.
+ */
+detail: string,
+/**
+ * Then what can be done, but for the models to remove.
+ */
+ways: string,
+/**
+ * What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `25 GB`. Empty: only
+ * other downloads are taking the space.
+ */
+short: string,
+/**
+ * The machine whose disk it is.
+ */
+machine: string,
+/**
+ * The models a person can remove from it for this one (`POST /v1/machines/{name}/models/remove`), least recently used first: none it
+ * reads itself, and none that's only there (cl-1762). Empty on a disk too small for it even when empty.
+ */
+models?: Array<Removable>, };
 
 /**
  * Lifecycle phase of a node.
@@ -2874,6 +2913,10 @@ export type Question = { text: string,
  */
 cut?: boolean, files?: Array<string>,
 /**
+ * What of its text was pasted (`Runs::pasted`).
+ */
+pasted?: Array<[number, number]>,
+/**
  * What the calls of the answer it goes on from returned.
  */
 returned?: Array<Returned>, };
@@ -3015,7 +3058,11 @@ detail?: string,
 /**
  * The exact commands to run next, when a refusal leaves one; at most two.
  */
-next?: Array<string>, };
+next?: Array<string>,
+/**
+ * With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+ */
+needs_bytes?: number, };
 
 /**
  * Why a run binds and runs the release it does.
@@ -3026,6 +3073,32 @@ export type ReleaseFrom = "asked" | "installed" | "latest" | "local" | "source";
  * Whether a version is available publicly or only to authorized model owners.
  */
 export type ReleaseVisibility = "public" | "private";
+
+/**
+ * A model a person can remove to make room: what goes with it, and when a run last read it (Unix ms; 0: not known).
+ */
+export type Removable = { repository: string,
+/**
+ * Its name for people: `FLUX.3 Klein`.
+ */
+label: string, bytes: number,
+/**
+ * `bytes` as the line says bytes: `24 GB`.
+ */
+size: string, used_ms: number, };
+
+/**
+ * Local removal leaves active readers and content shared with other models intact.
+ */
+export type RemovedModel = { model: string, removed: boolean,
+/**
+ * Bytes removed from cache object paths, not a measurement of freed filesystem blocks.
+ */
+cache_bytes_removed: number,
+/**
+ * Candidate bytes kept because they are in use, shared, or could not safely be removed.
+ */
+retained_bytes: number, };
 
 /**
  * A rename done: `from`, `to`, and how many versions it kept.
@@ -3559,6 +3632,11 @@ pickup?: Pickup | null,
  * What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
  */
 question?: string | null,
+/**
+ * What of `question` was pasted, each part as `[from, to)`: its model is told that it's no word of the person's. Counted in characters,
+ * a `<…>` as one, so that it still holds once a box it mentions is renamed.
+ */
+pasted?: Array<[number, number]>,
 /**
  * Prepare one Character Look in the project walker using this stable Look id.
  */
@@ -4229,7 +4307,11 @@ key: string, fields: { [key in string]: JsonValue }, };
 /**
  * When a history entry was undone, and by whom.
  */
-export type Undone = { at_ms: number, by: By, };
+export type Undone = { at_ms: number, by: By,
+/**
+ * The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
+ */
+except?: Array<string>, };
 
 /**
  * `DELETE /v1/packages/installed/{org}/{name}`: confirmation of an uninstalled `.wasm` package.

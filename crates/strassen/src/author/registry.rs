@@ -21,9 +21,7 @@ use serde_json::{Map, Value, json};
 
 use crate::author::child::Operation;
 use crate::author::facade::Request;
-use crate::author::media::{
-    Audio, Bounded, Canvas, Image, Mask, Outcome, Prompt, TensorArtifact, Text, Video,
-};
+use crate::author::media::{Audio, Bounded, Image, Video};
 use crate::author::needs::Needs;
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::OperationId;
@@ -178,8 +176,6 @@ pub enum OperationOutputKind {
     Video,
     Audio,
     Text,
-    Mask,
-    Tensor,
     Json,
     Structured,
 }
@@ -192,8 +188,6 @@ impl OperationOutputKind {
             Self::Video => Some("video"),
             Self::Audio => Some("audio"),
             Self::Text => Some("text"),
-            Self::Mask => Some("mask"),
-            Self::Tensor => Some("tensor"),
             Self::Json | Self::Structured => None,
         }
     }
@@ -205,8 +199,6 @@ impl OperationOutputKind {
             Self::Video => "video",
             Self::Audio => "audio",
             Self::Text => "text",
-            Self::Mask => "mask",
-            Self::Tensor => "tensor",
             Self::Json => "json",
             Self::Structured => "structured",
         }
@@ -445,29 +437,6 @@ impl OperationRegistry {
             .collect()
     }
 
-    /// Emit a `cozy.package/1`-shaped manifest JSON object for all operations registered under `package`.
-    pub fn describe_package_json(&self, package: &str) -> Option<Value> {
-        let funcs: Vec<Value> = self
-            .entries
-            .iter()
-            .filter(|((pkg, _), _)| pkg == package)
-            .map(|(_, reg)| (reg.descriptor)().to_package_function_json())
-            .collect();
-        if funcs.is_empty() {
-            return None;
-        }
-        let canonical_pkg = if package.contains('/') {
-            package.to_owned()
-        } else {
-            format!("_/{package}")
-        };
-        Some(json!({
-            "format": cozy_plugin_spec::PACKAGE_FORMAT,
-            "package": canonical_pkg,
-            "functions": funcs,
-        }))
-    }
-
     /// Emit a `cozy.describe/1` JSON document covering every package registered in this registry.
     pub fn describe_document_json(&self) -> Value {
         let mut by_pkg: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
@@ -675,7 +644,7 @@ impl OperationRegistry {
 // ============================================================================
 
 /// Exact wire schema trait for all representable non-`ModelInputs` I/O types (primitives, media
-/// handles, bounded/unbounded containers, outcomes, and `#[derive(WireSchema)]` records).
+/// handles, bounded/unbounded containers, and `#[derive(WireSchema)]` records).
 pub trait WireSchema {
     /// Canonical JSON wire schema independent of Rust struct spellings.
     fn wire_schema_json() -> Value;
@@ -771,22 +740,6 @@ impl WireSchema for Image {
         }]
     }
 }
-impl WireSchema for Mask {
-    fn wire_schema_json() -> Value {
-        json!({ "asset": "mask" })
-    }
-    fn wire_output_kind() -> OperationOutputKind {
-        OperationOutputKind::Mask
-    }
-    fn wire_media_roles() -> Vec<MediaRoleSpec> {
-        vec![MediaRoleSpec {
-            field: "input".into(),
-            kind: MediaKind::Image,
-            is_list: false,
-            required: true,
-        }]
-    }
-}
 impl WireSchema for Video {
     fn wire_schema_json() -> Value {
         json!({ "asset": "video" })
@@ -816,46 +769,6 @@ impl WireSchema for Audio {
             kind: MediaKind::Audio,
             is_list: false,
             required: true,
-        }]
-    }
-}
-impl WireSchema for Text {
-    fn wire_schema_json() -> Value {
-        json!({ "asset": "text" })
-    }
-    fn wire_output_kind() -> OperationOutputKind {
-        OperationOutputKind::Text
-    }
-}
-impl WireSchema for TensorArtifact {
-    fn wire_schema_json() -> Value {
-        json!({ "asset": "tensor" })
-    }
-    fn wire_output_kind() -> OperationOutputKind {
-        OperationOutputKind::Tensor
-    }
-}
-impl WireSchema for Canvas {
-    fn wire_schema_json() -> Value {
-        json!({
-            "kind": "record",
-            "fields": [
-                { "name": "width", "schema": { "type": "uint", "bits": 32 } },
-                { "name": "height", "schema": { "type": "uint", "bits": 32 } }
-            ]
-        })
-    }
-}
-impl WireSchema for Prompt {
-    fn wire_schema_json() -> Value {
-        json!({ "prompt": { "kinds": ["image"], "enhance": true } })
-    }
-    fn wire_media_roles() -> Vec<MediaRoleSpec> {
-        vec![MediaRoleSpec {
-            field: "references".into(),
-            kind: MediaKind::Image,
-            is_list: true,
-            required: false,
         }]
     }
 }
@@ -923,14 +836,6 @@ impl<T: WireSchema, const N: usize> WireSchema for Bounded<T, N> {
                 r
             })
             .collect()
-    }
-}
-impl<T: WireSchema> WireSchema for Outcome<T> {
-    fn wire_schema_json() -> Value {
-        json!({ "outcome": T::wire_schema_json() })
-    }
-    fn wire_output_selector() -> Option<&'static str> {
-        T::wire_output_selector()
     }
 }
 impl<A: WireSchema, B: WireSchema> WireSchema for (A, B) {

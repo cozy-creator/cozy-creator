@@ -943,7 +943,7 @@ pub(crate) mod tests {
                 return v1::StatusFrame { node, ..Default::default() };
             }
             v1::StatusFrame {
-                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..node },
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..node },
                 gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 queue: Some(vec![]),
@@ -951,6 +951,9 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// As a machine finds it: it hashes what it's sent.
+    fn damaged(digest: &Digest, path: &Path) -> bool { std::fs::read(path).is_ok_and(|bytes| Digest::of(&bytes) != *digest) }
 
     impl ComputeMachine for FakeMachine {
         fn identity(&self) -> String {
@@ -1174,19 +1177,23 @@ pub(crate) mod tests {
         }
 
         fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, _background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
-            let ranges = objects.into_iter().map(|(_, length, _)| vec![(0, length)]).collect();
+            let ranges = objects.into_iter().map(|(digest, length, path)| if damaged(&digest, &path) { vec![] } else { vec![(0, length)] }).collect();
             Box::pin(async move { Ok(ranges) })
         }
 
         fn write_object<'a>(
             &'a self,
-            _digest: &'a Digest,
+            digest: &'a Digest,
             length: u64,
-            _path: &'a Path,
+            path: &'a Path,
             _held: v1::Ranges,
             _options: WriteOptions,
             progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
         ) -> BoxFuture<'a, Result<(), LinkError>> {
+            if damaged(digest, path) {
+                let refused = LinkError::Refused { code: "object_digest_mismatch".into(), message: "not that object".into(), remedy: None, next: vec![] };
+                return Box::pin(async { Err(refused) });
+            }
             progress(length, None);
             Box::pin(async { Ok(()) })
         }

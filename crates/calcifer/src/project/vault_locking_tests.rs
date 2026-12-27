@@ -547,6 +547,31 @@ async fn a_lock_waits_for_no_machine() {
     }
 }
 
+/// A save that begins as its project closes has nothing open there and waits for a turn it doesn't get: it keeps no project from closing. In
+/// one that isn't closing it's work to wait for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_save_that_begins_as_a_project_closes_doesn_t_keep_it_open() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "a-late-save", "one");
+    clocks_off(&vault.root);
+    let (run, _, driving) = insert_active_here_run(&api, &vault);
+    let owner = super::super::RunOwner::of(&api.projects.open(&api, &vault.root).unwrap(), &api.calcifer);
+    owner.store().unwrap().settle(run.as_str(), &api::machine::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+    drop(driving);
+    tokio::task::block_in_place(|| {
+        // Queued behind this turn, not refused, so it's there for as long as the turn is.
+        let turn = transition(&api, &vault.root, Closing::Stays, Instant::now() + LOCK_DRAIN).unwrap();
+        api.calcifer.export(&run);
+        assert_eq!(forget_with(&api, &vault.root, &turn, false).err().map(|busy| busy.code.to_string()).as_deref(), Some("project_busy"));
+        mark_closing(&mut entered(&held(&vault.root).unwrap()));
+        assert!(saving(&api, &vault.root).is_none());
+        forget_with(&api, &vault.root, &turn, false).unwrap();
+        assert!(api.calcifer.exporting_into(&vault.id).is_some());
+    });
+}
+
 /// A lock that this computer's machine can't hear of yet is told to it later, by the project's id: when it answers again, though the
 /// lock was noted by a Cozy that kept no id; and at once if only the view is gone.
 #[cfg(target_os = "linux")]

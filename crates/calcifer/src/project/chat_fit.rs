@@ -99,14 +99,16 @@ pub(super) enum How<'a> {
     /// `waited`: someone waits for the answer. The question's place is among the runs sent with it, which don't wait for a summary.
     Question { waited: bool, member: &'a host::Member },
     Ahead,
+    /// Not a summary: something else the model is asked beside the conversation, which the chat waits for (`chat_asked`).
+    Beside,
 }
 
 /// One of a package's functions as a chat calls it.
-struct Model {
-    package: Package,
+pub(super) struct Model {
+    pub package: Package,
     made: Map<String, Value>,
-    prompt: String,
-    input: Map<String, Value>,
+    pub prompt: String,
+    pub input: Map<String, Value>,
     /// It's the question's own, so its machine was chosen for it.
     own: bool,
 }
@@ -328,7 +330,7 @@ impl Walk {
     }
 
     /// The call of its model that gave chat `asking`'s answer `last`, without a question. Its box may have another model by now.
-    async fn answered(&self, asking: &Asking<'_>, last: &Version) -> Result<Model, Error> {
+    pub(super) async fn answered(&self, asking: &Asking<'_>, last: &Version) -> Result<Model, Error> {
         let Asking { key, name, doc, i, stand, lock, target, .. } = *asking;
         let tool = last.tool.clone().unwrap_or_default();
         let gone = |why: &str| {
@@ -350,13 +352,13 @@ impl Walk {
         let gone_files = BTreeSet::new();
         let call = binder::Call { name, tool: &tool, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone_files, pickup: None, inline: &[], enhanced: None };
         let mut input = binder::bind(&call)?.payload;
-        functions::offered(name, &mut input, true)?;
+        functions::offered(&mut input, &maker.accepts, true);
         Ok(Model { package, made, prompt, input, own: false })
     }
 
     /// `input` answered by `model`, in a run of its own: its result. The same asked again is the same run, for another take of a question or
     /// after a restart, unless that one came to nothing.
-    async fn summed(&self, asking: &Asking<'_>, model: &Model, input: Map<String, Value>) -> Result<Value, Error> {
+    pub(super) async fn summed(&self, asking: &Asking<'_>, model: &Model, input: Map<String, Value>) -> Result<Value, Error> {
         let Asking { key, name, target, stands, how, .. } = *asking;
         let maker = model.package.maker()?.ok_or_else(|| Error::new(Kind::NotFound, compaction::FAILED, "its model isn't there"))?;
         let digest = hex::encode(Sha256::digest(json!([maker.target(), model.made, input]).to_string()));
@@ -396,7 +398,7 @@ impl Walk {
                 continue;
             }
             let ended = match how {
-                How::Question { .. } => self.host.ended(&run.id).await?,
+                How::Question { .. } | How::Beside => self.host.ended(&run.id).await?,
                 How::Ahead => match self.out_of_the_way(asking, &run).await? {
                     Some(ended) => ended,
                     None => continue,

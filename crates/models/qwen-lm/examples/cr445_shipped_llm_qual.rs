@@ -38,10 +38,11 @@ use strassen::author::{
 use strassen::engine::EngineConfig;
 use strassen::exec::expert_slots::SlotLayers;
 use strassen::exec::{CudaExecBackend, LiveBackendConfig};
-use strassen::prelude::{
-    Chat, DraftPolicy, GenerateOptions, Generated, Lm, Part, Reasoning, Request, Sampling, Stream, Turn,
+use strassen::llm::prelude::{
+    Chat, DraftPolicy, GenerateOptions, Generated, Lm, Part, Reasoning, Sampling, Stream, Turn,
     UserPart,
 };
+use strassen::prelude::Request;
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
 use strassen_model::author_host::build_engine_budget;

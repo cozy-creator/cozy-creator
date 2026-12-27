@@ -450,8 +450,13 @@ async fn offers(api: &Api, hub: &str) -> Vec<Offer> {
     if let Some((_, held)) = OFFERS.lock().expect("offers lock").get(hub).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
     }
-    let Ok(Ok(listed)) = tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await else { return offers_now(hub) };
-    let offers: Vec<Offer> = (listed.rental_skus.iter())
+    let listed = match tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await {
+        Ok(Ok(listed)) => listed.rental_skus,
+        // Rentals are paused: no card is for rent.
+        Ok(Err(refused)) if refused.code == "rental.paused" => vec![],
+        _ => return offers_now(hub),
+    };
+    let offers: Vec<Offer> = (listed.iter())
         .filter_map(|sku| {
             let one = sku.widths.iter().find(|width| width.accelerator_count == 1)?;
             Some(Offer { card: card(&sku.accelerator_model), usd_micros_per_hour: one.price_usd_micros_per_hour })

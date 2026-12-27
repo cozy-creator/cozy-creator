@@ -1023,6 +1023,9 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// How often a machine refused its run as its disk had no room for the models (cl-1762).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roomless: u32,
 }
 
 impl Take {
@@ -1290,16 +1293,14 @@ impl Lock {
         self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.files().next().is_some())
     }
 
-    /// `sha256` is on `machine`, and not here: for good, or with `name`, on its way here as the file that makes.
-    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: Option<&str>) {
-        let path = file_of(sha256, Path::new(name.unwrap_or_default()));
+    /// `sha256` is on `machine`, and not here: for good, or `coming`. `name` is the file it lands as: what reads it goes by that name, and has
+    /// it fetched by it.
+    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: &str, coming: bool) {
+        let path = file_of(sha256, Path::new(name));
         let ext = path.rsplit_once('.').map(|(_, ext)| format!(".{ext}")).unwrap_or_default();
         let held = self.files.entry(sha256.to_owned()).or_default();
-        if name.is_none() || !held.stays() {
-            (held.machine, held.length) = (machine.to_owned(), length);
-            if name.is_some() {
-                held.ext = ext;
-            }
+        if !coming || !held.stays() {
+            (held.machine, held.length, held.ext) = (machine.to_owned(), length, ext);
         }
         // Whole as `fill` makes a row: a reader bound before the next fill finds its hash and where it lands (cl-815).
         held.sha256 = sha256.to_owned();
@@ -3180,9 +3181,7 @@ impl Folder {
                 match earlier {
                     Some(at) => {
                         let next = RunFile { id: rows[at].id.clone(), ..made.clone() };
-                        let earlier = std::mem::replace(&mut rows[at], next).sha256;
-                        // The same file once more, as its first landing was cut off: it stays.
-                        *old.borrow_mut() = Vec::from_iter(Some(earlier).filter(|earlier| earlier != digest));
+                        *old.borrow_mut() = vec![std::mem::replace(&mut rows[at], next).sha256];
                     }
                     None => rows.push(made.clone()),
                 }
@@ -3241,8 +3240,8 @@ impl Folder {
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
-    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64) -> Result<(), Error> {
-        self.update_lock(|lock| lock.away(sha256, machine, length, None))
+    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
+        self.update_lock(|lock| lock.away(sha256, machine, length, name, false))
     }
 
     /// The file `sha256` as the project has it, here or kept by a machine: nothing need come for it.
@@ -3717,13 +3716,15 @@ impl Folder {
         len
     }
 
-    /// Deletes those of `sha256s` nothing in the lock names any more: a tool's old version, free to make again.
+    /// Deletes those of `sha256s` nothing in the lock names any more, nor any run on its way that landed them: a tool's old version, free to make
+    /// again.
     /// Live-set check and DB update happen atomically inside `self.act()`, and disk unlinks run strictly after commit.
     pub(crate) fn drop_unused(&self, sha256s: &[String]) -> Result<(), Error> {
         let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
         let paths: Vec<(String, PathBuf)> = self.act(|| {
             let lock = self.lock()?;
             let mut named = lock.recorded();
+            named.extend(lock.walk.landing.iter().map(|row| row.sha256.clone()));
             if sha256s.iter().any(|digest| !named.contains(digest)) {
                 super::media_refs::retain(&super::Doc::load(self)?, &lock, &mut named);
             }
@@ -4035,23 +4036,30 @@ pub(super) fn sealed(path: &Path) {
 /// Hashes a regular file without following symlinks.
 pub(super) fn hash_regular(path: &Path) -> Result<String, Error> {
     let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
+}
+
+/// [`hash_regular`], given up as `stop` says so: None.
+pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
+    let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path, stop)
 }
 
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }
 
-fn hash_reader(file: &mut std::fs::File, path: &Path) -> Result<String, Error> {
+fn hash_reader(file: &mut std::fs::File, path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
-    loop {
+    while !stop() {
         match file.read(&mut buffer).map_err(|e| io_at(path, e))? {
-            0 => return Ok(format!("sha256:{}", hex::encode(hasher.finalize()))),
+            0 => return Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize())))),
             n => hasher.update(&buffer[..n]),
         }
     }
+    Ok(None)
 }
 
 fn io(error: platform::Error) -> Error {
@@ -4294,7 +4302,7 @@ mod audit_tests {
         folder.update_lock(|lock| {
             lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
         }).unwrap();
-        folder.stays(&sha, "m1", 20).unwrap();
+        folder.stays(&sha, "m1", 20, "text.txt").unwrap();
         let copied = |to: &str| {
             let to = dir.path().join(to);
             rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
@@ -4305,6 +4313,30 @@ mod audit_tests {
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));
+    }
+
+    /// Two runs made the same bytes. One lands its next revision, and what it replaces stays, as the other is still on its way with it.
+    #[test]
+    fn a_file_that_a_run_on_its_way_landed_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        folder.update_walk(|walk| walk.walk.runs.extend([(7, None), (8, None)])).unwrap();
+        let lands = |run: u64, said: &str| {
+            let landed = dir.path().join("landed.txt");
+            std::fs::write(&landed, said).unwrap();
+            let sha256 = hash(&landed).unwrap();
+            let made = RunFile { run, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
+            let (path, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
+            assert!(unlisted.is_none());
+            path.unwrap()
+        };
+        let both = lands(7, "the same bytes");
+        assert_eq!(lands(8, "the same bytes"), both);
+        let next = lands(7, "the next revision");
+        assert!(both.exists() && next.exists());
+        // Only the last to let go of it takes it along.
+        lands(8, "another revision");
+        assert!(!both.exists() && next.exists());
     }
 
     #[test]

@@ -564,6 +564,7 @@ impl Machines {
                     code: "update_unapplied".into(),
                     message: format!("{name} updated, but Cozy couldn't verify its status: {error}"),
                     origin: "machine".into(), detail: String::new(), next: Vec::new(),
+                    ..Default::default()
                 });
                 return outcome;
             }
