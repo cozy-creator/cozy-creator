@@ -15,9 +15,7 @@ face = lambda: page.inner_text("body").replace("\n", " ")[:260]
 act = lambda: [(a.get("display_label") or a["subject"], a["bytes_done"], a["bytes_total"]) for a in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or []]
 o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({"gull": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": "a gull over the harbour"}}}), text=True, capture_output=True)
 vol.leave(95); page.goto(base + "/nodes/boat"); g = h.popen("render", "gull", cwd=p.dir); t = time.time()
-left = lambda: sum(q.get("bytes_left", 0) for q in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("queue") or [])
-while time.time() - t < 60 and not (left() > 1e9 and sum(done for _, done, _ in act()) > 1.2e9): time.sleep(.3)
-say("in its queue:", json.dumps((h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("queue"))[:700])
+while time.time() - t < 60 and sum(done for _, done, _ in act()) < 3e9: time.sleep(.2)
 say("the other render's download:", act()); q = h.popen("render", "boat", cwd=p.dir); seen = []; t = time.time()
 while time.time() - t < 150 and (not seen or note.count()):
     now = words()
