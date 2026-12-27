@@ -80,7 +80,8 @@ pub fn respell(prompt: &mut Value) {
     }
 }
 
-/// The references of `prompt`, in order. They're a list, or a map by key whose values may be just the file.
+/// The references of `prompt`, in order. They're a list, or a map by key whose values may be just the file. What kind that is, its reader
+/// finds out.
 pub fn references(prompt: &Value) -> Vec<Value> {
     match prompt.get("references") {
         Some(Value::Array(items)) => items.clone(),
@@ -90,16 +91,16 @@ pub fn references(prompt: &Value) -> Vec<Value> {
                 one.entry("key").or_insert_with(|| json!(key));
                 Some(Value::Object(one))
             }
-            Value::String(file) if !file.trim().is_empty() => Some(json!({"key": key, "file": file.trim(), "role": "reference", "type": "image"})),
+            Value::String(file) if !file.trim().is_empty() => Some(json!({"key": key, "file": file.trim()})),
             _ => None,
         }).collect(),
         _ => vec![],
     }
 }
 
-/// Where `prompt`'s words name one of its references (`<hero>`, `<edit:hero>`), its label goes, and the edited one comes first. Words that
-/// hold a label already are for the order given, so that stays. A model without labels reads the names itself. Answers the names written
-/// as edited: a model edits one.
+/// Where `prompt`'s words name one of its references (`<hero>`, `<edit:hero>`), its label goes, and the edited one comes first. A label that
+/// is the name itself has it as first typed, as from a box. Words that hold a label already are for the order given, so that stays. A model
+/// without labels reads the names itself. Answers the names written as edited: a model edits one.
 pub fn label(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut Value) -> Vec<String> {
     let mut edited = vec![];
     let Some(text) = prompt.get("text").and_then(Value::as_str).filter(|_| !spec.labels.is_empty()).map(str::to_owned) else { return edited };
@@ -109,6 +110,7 @@ pub fn label(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut V
 
     // The words between the names, each with the key of the reference named after it.
     let mut parts: Vec<(&str, String)> = vec![];
+    let mut names = HashMap::new();
     let (mut from, mut at) = (0, 0);
     while let Some(open) = text[at..].find('<').map(|n| at + n) {
         at = open + 1;
@@ -118,14 +120,17 @@ pub fn label(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut V
             continue;
         }
         let edits = inner.split_once(':').filter(|(role, _)| role.eq_ignore_ascii_case("edit")).map(|(_, name)| name);
-        let wanted = name_key(edits.unwrap_or(inner));
+        let typed = edits.unwrap_or(inner);
+        let wanted = name_key(typed);
         let is_it = |one: &&mut Value| one.get("key").and_then(Value::as_str).is_some_and(|key| name_key(key) == wanted);
         let Some(one) = references.iter_mut().find(is_it) else { continue };
         if edits.is_some() {
             one["role"] = json!("edit");
             edited.push(inner.to_owned());
         }
-        parts.push((&text[from..open], one["key"].as_str().unwrap_or_default().to_owned()));
+        let key = one["key"].as_str().unwrap_or_default().to_owned();
+        names.entry(key.clone()).or_insert_with(|| typed.to_owned());
+        parts.push((&text[from..open], key));
         (from, at) = (close + 1, close + 1);
     }
     if parts.is_empty() {
@@ -134,7 +139,7 @@ pub fn label(spec: &PromptSpec, schema: &Struct, request: &Value, prompt: &mut V
     if !ordered {
         promote_edit(spec, &mut references);
     }
-    let labels = labels(spec, schema, request, &references, &HashMap::new(), false);
+    let labels = labels(spec, schema, request, &references, &names, false);
     let mut words: String = parts.iter().map(|(before, key)| format!("{before}{}", labels[key])).collect();
     words.push_str(&text[from..]);
     if spec.renders_description() {
@@ -225,4 +230,27 @@ pub fn collapse_inline_spaces(text: &str) -> String {
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// MiniMax-H3's video tools and Orbit know a picture by its name. It stays as typed, only `edit:` goes.
+    #[test]
+    fn a_name_that_is_the_label_stays_as_typed() {
+        let schema: Struct = serde_json::from_value(json!({"fields": [{"name": "prompt", "wire": "required", "type": {"prompt": {
+            "kinds": ["image", "video"], "labels": [{"as": "<{name}>"}], "promote_edit_to_front": true
+        }}}]})).unwrap();
+        let mut sent = json!({"prompt": {
+            "text": "<clip> opens on <edit:RED-boat>.", "references": {"Clip": "sha256:aa", "Red_Boat": {"file": "sha256:bb"}}
+        }});
+        for _ in 0..2 {
+            settle(&schema, sent.as_object_mut().unwrap());
+            assert_eq!(sent["prompt"], json!({
+                "text": "<clip> opens on <RED-boat>.",
+                "references": [{"key": "Red_Boat", "file": "sha256:bb", "role": "edit"}, {"key": "Clip", "file": "sha256:aa"}]
+            }));
+        }
+    }
 }

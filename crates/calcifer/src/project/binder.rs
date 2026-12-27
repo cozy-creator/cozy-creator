@@ -2426,6 +2426,15 @@ pub(crate) fn canonical_media_key(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a box sends, which the machine's own labelling (`needs::labels::settle`) must leave as it is.
+    fn bind(call: &Call) -> Result<Bound, Error> {
+        let bound = super::bind(call)?;
+        let mut again = bound.payload.clone();
+        needs::labels::settle(&call.callable.request, &mut again);
+        assert_eq!(again, bound.payload);
+        Ok(bound)
+    }
     use super::super::folder::Folder;
     use super::super::format::State as AssetState;
     use super::super::written::{Boxed, Written};
@@ -2697,6 +2706,7 @@ mod tests {
         assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
+        assert_eq!(run("<plate> at dusk", None, BTreeSet::new()).unwrap().payload["prompt"]["text"], "<plate> at dusk");
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
         let face = run("<Face:Bob>", None, BTreeSet::from([hash('d')])).unwrap();
