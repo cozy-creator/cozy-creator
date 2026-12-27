@@ -299,8 +299,45 @@ fn is_ideogram_json_prompt(obj: &Map<String, Value>) -> bool {
     let is_i2i = obj
         .get("instruction_caption")
         .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty());
+        .is_some_and(|m| {
+            m.get("high_level_instruction")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        });
     is_t2i || is_i2i
+}
+
+/// Whether `obj` is a valid standalone or nested Ideogram JSON prompt object (never a
+/// structured `{"prompt": ..., "params": ...}` wrapper or arbitrary non-schema object).
+fn is_valid_json_prompt_object(obj: &Map<String, Value>) -> bool {
+    !obj.contains_key("prompt") && !obj.contains_key("params") && is_ideogram_json_prompt(obj)
+}
+
+fn missing_prompt_err(allow_object_prompt: bool) -> &'static str {
+    if allow_object_prompt {
+        "enhancer returned a JSON object without a valid JSON prompt object under \"prompt\""
+    } else {
+        "enhancer returned a JSON object without a non-empty string \"prompt\""
+    }
+}
+
+fn is_valid_structured_prompt_value(val: &Value, allow_object_prompt: bool) -> bool {
+    match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            if allow_object_prompt
+                && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+            {
+                return is_valid_json_prompt_object(&obj);
+            }
+            true
+        }
+        Value::Object(obj) => allow_object_prompt && is_valid_json_prompt_object(obj),
+        _ => false,
+    }
 }
 
 fn extract_structured_reply_fields(
@@ -309,21 +346,14 @@ fn extract_structured_reply_fields(
     allow_object_prompt: bool,
 ) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
     let prompt = match reply.get("prompt") {
-        Some(Value::String(s)) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err("enhancer returned a JSON object without a non-empty string \"prompt\"");
-            }
-            trimmed.to_owned()
-        }
-        Some(Value::Object(obj))
-            if !obj.is_empty() && (allow_object_prompt || is_ideogram_json_prompt(obj)) =>
-        {
-            serde_json::to_string(obj)
-                .map_err(|_| "enhancer returned an unserializable JSON object \"prompt\"")?
-        }
+        Some(val) if is_valid_structured_prompt_value(val, allow_object_prompt) => match val {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Object(obj) => serde_json::to_string(obj)
+                .map_err(|_| "enhancer returned an unserializable JSON object \"prompt\"")?,
+            _ => unreachable!("validated by is_valid_structured_prompt_value"),
+        },
         _ => {
-            return Err("enhancer returned a JSON object without a non-empty string \"prompt\"");
+            return Err(missing_prompt_err(allow_object_prompt));
         }
     };
     let params = (reply
@@ -344,31 +374,33 @@ fn extract_last_structured_envelope(
     allow_object_prompt: bool,
 ) -> Option<Map<String, Value>> {
     let mut best = None;
-    for (idx, ch) in text.char_indices() {
-        if ch != '{' {
-            continue;
-        }
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find('{') {
+        let idx = cursor + rel;
         let mut de = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
-        if let Some(Ok(Value::Object(map))) = de.next()
-            && map.get("params").is_some_and(Value::is_object)
-            && match map.get("prompt") {
-                Some(Value::String(s)) => !s.trim().is_empty(),
-                Some(Value::Object(obj)) => {
-                    !obj.is_empty() && (allow_object_prompt || is_ideogram_json_prompt(obj))
-                }
-                _ => false,
+        if let Some(Ok(Value::Object(map))) = de.next() {
+            let consumed = de.byte_offset();
+            if map.get("params").is_some_and(Value::is_object)
+                && map
+                    .get("prompt")
+                    .is_some_and(|v| is_valid_structured_prompt_value(v, allow_object_prompt))
+            {
+                best = Some(map);
             }
-        {
-            best = Some(map);
+            // Skip past the entire parsed top-level JSON object so nested objects inside
+            // malformed or double-wrapped envelopes can never be extracted as standalone replies.
+            cursor = idx + consumed.max(1);
+        } else {
+            cursor = idx + 1;
         }
     }
     best
 }
 
 /// The prompt and the sanitized `params` of a structured reply. Tries strict full-string JSON
-/// first (accepting bare Ideogram JSON prompt objects with empty `params`, as well as envelopes
-/// whose `"prompt"` is a non-empty string or JSON prompt object), then falls back to scanning for
-/// a prose-wrapped valid structured envelope (`{"prompt": ..., "params": {...}}`). Plain text
+/// first (accepting bare Ideogram JSON prompt objects with empty `params` and object `"prompt"`
+/// fields strictly when `allow_object_prompt` is enabled), then falls back to scanning for a
+/// prose-wrapped valid structured envelope (`{"prompt": ..., "params": {...}}`). Plain text
 /// without any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so
 /// raw malformed JSON never leaks into diffusion models and stray `{"prompt": "..."}` quotes
 /// inside prose sentences are never fished out as prompts.
@@ -380,10 +412,7 @@ fn parse_qwen4_structured_reply(
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
     if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) {
-        if !reply.contains_key("prompt")
-            && !reply.contains_key("params")
-            && is_ideogram_json_prompt(&reply)
-        {
+        if allow_object_prompt && is_valid_json_prompt_object(&reply) {
             let compact = serde_json::to_string(&reply)
                 .map_err(|_| "enhancer returned an unserializable JSON prompt object")?;
             return Ok((compact, BTreeMap::new()));
@@ -1903,13 +1932,72 @@ N/A";
         assert_eq!(serde_json::from_str::<Value>(&i2i_out.prompt).unwrap(), i2i_obj);
         assert!(i2i_out.params.is_empty());
 
-        // 4. Empty JSON object under `"prompt"` is still rejected cleanly.
-        let (empty_err, _) = run_enhance_with_mock(
+        // 4. Ideogram rejects empty, wrong-schema, double-wrapped (bare and prose-wrapped), and
+        //    incomplete I2I objects missing `high_level_instruction`.
+        for bad_ideogram in [
+            r#"{"prompt":{},"params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":{"high_level_description":""},"params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":{"summary":"A neon poster."},"params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":{"prompt":"A neon poster.","params":{}},"params":{"aspect_ratio":"16:9"}}"#,
+            r#"Here it is: {"prompt":{"prompt":"A neon poster.","params":{}},"params":{"aspect_ratio":"16:9"}}"#,
+            r#"{"prompt":{"instruction_caption":{"content_change_instructions":[]}},"params":{}}"#,
+            r#"{"instruction_caption":{"high_level_instruction":"   ","content_change_instructions":[]}}"#,
+        ] {
+            let (err, _) = run_enhance_with_mock(
+                req_t2i.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [bad_ideogram], "finish_reason": "stop" }),
+            );
+            assert!(err.is_err(), "malformed Ideogram JSON must be rejected: {bad_ideogram}");
+        }
+
+        // 5. Non-JSON models (`qwen-image-2/image`) strictly reject both bare and nested Ideogram JSON.
+        let req_non_json = json!({
+            "prompt": "a wide poster reading OPEN in red neon",
+            "target_model": "qwen-image-2/image",
+            "inferable_params": inferable,
+        });
+        for ideogram_reply in [t2i_obj.to_string(), envelope.clone()] {
+            let (err, _) = run_enhance_with_mock(
+                req_non_json.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [ideogram_reply], "finish_reason": "stop" }),
+            );
+            assert!(err.is_err(), "non-JSON target must reject Ideogram JSON object reply");
+        }
+
+        // 6. Retry on Ideogram JSON-dialect target sends `ONCE_MORE_STRUCTURED_JSON` with matching
+        //    object-prompt reason (never contradicting with "non-empty string") and succeeds on Attempt 2.
+        let (retry_ok, retry_calls) = run_enhance_with_mock(
             req_t2i,
             StagedInputs::new(),
             dir.path().to_path_buf(),
-            json!({ "texts": [r#"{"prompt":{},"params":{"aspect_ratio":"16:9"}}"#], "finish_reason": "stop" }),
+            json!({
+                "texts": [r#"{"prompt":{"summary":"wrong schema"},"params":{}}"#],
+                "finish_reason": "stop",
+                "again": { "texts": [envelope], "finish_reason": "stop" }
+            }),
         );
-        assert!(empty_err.is_err(), "empty object prompt must be rejected");
+        let retry_out: EnhanceOutput =
+            serde_json::from_value(retry_ok.expect("Ideogram JSON retry must succeed on Attempt 2"))
+                .unwrap();
+        assert_eq!(retry_calls.len(), 2);
+        assert!(retry_out.prompt.starts_with(r#"{"high_level_description":"#));
+        assert_eq!(retry_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        let retry_sys = retry_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(
+            retry_sys.contains(ONCE_MORE_STRUCTURED_JSON),
+            "JSON-dialect retry must use ONCE_MORE_STRUCTURED_JSON: {retry_sys}"
+        );
+        assert!(
+            retry_sys.contains(r#"Reason: enhancer returned a JSON object without a valid JSON prompt object under "prompt"."#),
+            "JSON-dialect retry must carry object-prompt reason: {retry_sys}"
+        );
+        assert!(
+            !retry_sys.contains("non-empty string"),
+            "JSON-dialect retry must not contradict itself with 'non-empty string': {retry_sys}"
+        );
     }
 }

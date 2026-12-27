@@ -406,7 +406,7 @@ pub fn prepare_conditioned_edit_frame_rgb_with_fill(
     };
     let cond_rgb = if cond_dims == canvas_dims {
         full.rgb
-    } else if outpaint_mask.is_some() || !aspect_ratio_mismatches(cw, ch, cond_dims.0, cond_dims.1) {
+    } else if outpaint_mask.is_some() {
         resize_lanczos3_rgb8(
             &full.rgb,
             cw as usize,
@@ -472,7 +472,7 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
     };
     let (vlm_rgb, vae_rgba) = if cond_dims == canvas_dims {
         (full_rgb.rgb, full_rgba)
-    } else if outpaint_mask.is_some() || !aspect_ratio_mismatches(cw, ch, cond_dims.0, cond_dims.1) {
+    } else if outpaint_mask.is_some() {
         (
             resize_lanczos3_rgb8(
                 &full_rgb.rgb,
