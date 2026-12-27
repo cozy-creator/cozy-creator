@@ -765,6 +765,7 @@ pub fn load_from_mode(
     };
     warnings.extend(env::ignored_env_warnings(environment, role, |name| {
         (mode == LoadMode::Cli && name == HOME_ENV)
+            || env::RUNTIME_HYGIENE_ENV.contains(&name)
             || env_map.iter().any(|(var, _)| *var == name)
     }));
     Ok(Loaded {
