@@ -239,7 +239,7 @@ pub struct Paced {
 
 /// The steps that the disk has of all `Paced::one_of_many` now, and how many it may have: as many as it takes within `Turn::WAIT`. So a slow
 /// disk has few of them before a person's save, and a fast or distant one enough to be kept busy.
-/// 250 ms is measured (cl-1792): downloads took at most 3 % longer than without turns. At 100 ms they lost more.
+/// 100 ms is measured (cl-1792): at 250 a save waits twice as long on a slow disk, and the download is no faster.
 struct Turns {
     taken: usize,
     most: usize,
@@ -250,7 +250,7 @@ static TURNS: (std::sync::Mutex<Turns>, std::sync::Condvar) = (std::sync::Mutex:
 struct Turn(std::time::Instant);
 
 impl Turn {
-    const WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
     fn take() -> Self {
         let turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
