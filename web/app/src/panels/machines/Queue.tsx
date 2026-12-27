@@ -2,15 +2,18 @@ import { useQuery } from "@tanstack/react-query"
 import { useEffect, useRef } from "react"
 import { Link, useLocation } from "react-router-dom"
 import type { ClientRun, LiveRun, Machine, MachineStatus, Operation, Run } from "../../api/calcifer"
+import { moving } from "../../api/moving"
 import { projectQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import { useProjectId, useProjectReadable, useTo } from "../../app/project"
 import { Icon } from "../../ui/Icon"
+import { useSignal } from "../../ui/signal"
 import { Bar, Section, useNow } from "../common"
 import { ago, diskBytes, ordinal, shown } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
+import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, onlyBrings, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf, withFiles } from "./activity"
 import { fetchAgain, stillGone } from "./removals"
+import { Stop } from "./Stop"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
@@ -63,7 +66,10 @@ function OperationRow({ operation, boxes }: { operation: Operation; boxes: Map<n
         <Icon name={mark === "install" ? "package" : mark} />
       </span>
       <b title={fetchesWords(operation)}>{operationName(operation, boxes)}</b>
-      <span className="kind">{word}</span>
+      <span className="row-end">
+        <span className="kind">{word}</span>
+        <Stop operation={operation} />
+      </span>
       {fraction !== undefined && <Bar fraction={fraction} />}
       {said && <span className="said">{said}</span>}
     </li>
@@ -189,7 +195,8 @@ function RemovedRow({ machine, operation }: { machine: string; operation: Operat
 
 /** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): segmented by GPU
  *  (per-GPU, combined when a multi-GPU job spans them, plus general queue for non-GPU-specific jobs; Owner decision 2026-12-23). */
-export function Queue({ machine, status }: { machine: Machine; status?: MachineStatus }) {
+export function Queue({ machine: listed, status }: { machine: Machine; status?: MachineStatus }) {
+  const machine = withFiles(listed, useSignal(moving))
   const { client, stream } = useConnection()
   const to = useTo()
   const project = useProjectId()

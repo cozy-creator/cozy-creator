@@ -4533,7 +4533,8 @@ p.warn.slow {
   margin: 0 1px;
   opacity: 0.5;
 }
-.activity .doing .row-cancel {
+.activity .doing .row-cancel,
+.qrow .row-cancel {
   width: 28px;
   height: 28px;
   padding: 0;
@@ -4551,7 +4552,9 @@ p.warn.slow {
   transition: background 120ms ease, color 120ms ease;
 }
 .activity .doing .row-cancel:hover,
-.activity .doing .row-cancel:focus-visible {
+.activity .doing .row-cancel:focus-visible,
+.qrow .row-cancel:hover,
+.qrow .row-cancel:focus-visible {
   background: color-mix(in srgb, var(--bad) 16%, transparent);
   color: var(--bad);
 }

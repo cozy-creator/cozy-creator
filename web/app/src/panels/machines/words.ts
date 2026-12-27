@@ -25,6 +25,9 @@ export const gpusWords = (machine: Machine) => {
   return `${many(rental.gpus)}${rental.accelerator}`
 }
 
+/** Whether `machine` downloads something to start with, whose row says how far that is. */
+export const fetchesToStart = (machine: Machine) => (machine.operations ?? []).some((operation) => operation.kind === "download")
+
 /** Its state in a word or two, with why where that's known: `Ready`, `Starting up (pulling the image)`, `Ending (vast stopped
  *  it)`. A rental is up, ending or ended, never offline in between (Paul 11-17). */
 export function stateWords(machine: Machine, now: number): string {
@@ -32,7 +35,7 @@ export function stateWords(machine: Machine, now: number): string {
   const unverified = machine.unverified ? " (may be out of date)" : ""
   switch (machine.state) {
     case "booting":
-      return `Starting up${machine.boot ? ` (${machine.boot})` : ""}${unverified}`
+      return `Starting up${machine.boot && !fetchesToStart(machine) ? ` (${machine.boot})` : ""}${unverified}`
     case "ready": {
       const since = machine.rental?.unreachable_since_ms
       if (since) return `The Hub hasn't reached it for ${span((now - since) / 1000)}${unverified}`

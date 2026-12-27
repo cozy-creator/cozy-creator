@@ -1888,7 +1888,7 @@ pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply
             // after a semantic refusal. A legacy direct path still uses the
             // existing import path to identify its kind.
             false if source.starts_with("sha256:") => held_field(folder, source),
-            false => super::keep_file(folder, source).await.map(|file| {
+            false => super::keep_for(api, project, source).await.map(|file| {
                 let field = file.field;
                 kept.insert(source.clone(), file);
                 field
@@ -1978,7 +1978,7 @@ pub(super) async fn worked(api: &Arc<Api>, project: &Arc<Project>, asked: &Apply
     }
     for source in &sources {
         if !kept.contains_key(source) {
-            let file = super::keep_file(folder, source).await.map_err(|Refusal(why)| why)?;
+            let file = super::keep_for(api, project, source).await.map_err(|Refusal(why)| why)?;
             if fields.get(source).copied() != Some(file.field) {
                 return Err(Error::new(Kind::Conflict, RACED, "An imported file changed type while applying updates. Try again."));
             }

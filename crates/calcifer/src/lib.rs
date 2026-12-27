@@ -3310,8 +3310,8 @@ impl Calcifer {
                         tokio::select! {
                             up = &mut up => break up,
                             Ok(()) = downloads.changed() => {
-                                if let Some(words) = downloads.borrow_and_update().clone() {
-                                    self.waiting(id, format!("this computer's machine is {words}"));
+                                if let Some(files) = downloads.borrow_and_update().clone() {
+                                    self.waiting(id, format!("this computer's machine is {files}"));
                                 }
                             }
                         }
