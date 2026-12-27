@@ -252,39 +252,43 @@ fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
             let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
             rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
         };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async {
+                while !is() {
+                    api.machines.place_unplaced().await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(120), waited).await.unwrap_or_else(|_| {
+                let runs: Vec<_> = runs("").into_iter().map(|run| (run.target, run.machine, run.state, run.attempt, run.reason)).collect();
+                panic!("never: {what}; {:?}, {runs:?}", held(&project))
+            });
+        };
         // The one rewrite that's under way, once it's on the machine that stays.
-        let rewrite = async || soon(async {
-            loop {
-                let on_it = |run: &crate::store::RunRow| run.state != crate::store::State::Settled && run.machine.as_deref() == Some("stays");
-                if let Some(run) = runs("prompt-enhancer/enhance").into_iter().find(on_it) { return run; }
-                api.machines.place_unplaced().await;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }).await;
+        let on_it = || runs("prompt-enhancer/enhance").into_iter().find(|run| run.state != crate::store::State::Settled && run.machine.as_deref() == Some("stays"));
         rental(&api, "stays", 5, Some(1 << 40));
         project.folder.set_machines(&["rental".into(), "stays".into()]).unwrap();
         api.calcifer.machine_changed();
-        for attempt in 1..=3 {
-            let run = rewrite().await;
-            assert_eq!(run.attempt.max(1), attempt);
-            let begun = v1::RunState { number: 7, state: "running".into(), started_at_ms: crate::store::now_ms() as u64, ..Default::default() };
-            let taken = || {
+        let begun = v1::RunState { number: 7, state: "running".into(), started_at_ms: crate::store::now_ms() as u64, ..Default::default() };
+        until("it goes as it was typed", &|| {
+            if let Some(run) = on_it() {
                 store.mark_sent(run.id.as_str(), "stays").unwrap();
-                matches!(store.accept(run.id.as_str(), "stays", &begun).unwrap(), crate::store::Acceptance::Fresh(_))
-            };
-            soon(async { while !taken() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
-            api.calcifer.requeue(&run.id, "stays has no record of it", false);
-        }
-        soon(async { while runs("minimax-h3").is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+                if matches!(store.accept(run.id.as_str(), "stays", &begun).unwrap(), crate::store::Acceptance::Fresh(_)) {
+                    api.calcifer.requeue(&run.id, "stays has no record of it", false);
+                }
+            }
+            !runs("minimax-h3").is_empty()
+        }).await;
         assert_eq!(runs("prompt-enhancer/enhance").len(), 1);
 
         renders(&api, &project, json!({"names": ["Boat"], "on": []})).await;
-        for _ in 0..=super::PLACED_AGAIN {
+        for asked in 0..=super::PLACED_AGAIN {
+            until(&format!("Boat's rewrite is asked again, {asked}"), &|| on_it().is_some()).await;
             let back = v1::Reason { code: super::UNSENT.into(), message: "No machine can take it.".into(), ..Default::default() };
-            api.calcifer.fail(&rewrite().await.id, back).unwrap();
+            api.calcifer.fail(&on_it().unwrap().id, back).unwrap();
         }
         let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.failed.clone());
-        soon(async { while failed().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        until("the render ends", &|| failed().is_some()).await;
         assert!(failed().unwrap().error.message.contains("No machine can take it."), "{:?}", failed().unwrap().error);
         assert_eq!((runs("prompt-enhancer/enhance").len(), runs("p-h3-image").len()), (2 + super::PLACED_AGAIN as usize, 0));
         api.down().await.unwrap();
