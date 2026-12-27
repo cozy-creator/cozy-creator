@@ -103,7 +103,7 @@ pub use crate::llm_entrypoint::{
 pub use crate::llm_worker::{
     Heard, LlmWorkerJob, LlmWorkerOutcome, WorkerLlmHost, WorkerReclaimReport,
 };
-pub use crate::error::{ModelError, Result};
+pub use crate::error::{ModelError, Result, __config_err, media_err};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
     InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
@@ -116,8 +116,10 @@ pub use crate::geometry::{
     should_apply_in_place_edit_snapback,
 };
 pub use crate::staged_media::{
+    ProbedVideoUpscaleSource, VideoUpscaleMuxConfig, VideoUpscalePrepare, VideoUpscaleSource,
     decode_staged_video_rgb8, decode_video_range_resampled_rgb8, emit_mp4_video,
-    parse_sha256_bytes, probe_video_resampled_frame_count, resolve_work_dir, staged_media_digest,
+    parse_sha256_bytes, probe_video_resampled_frame_count, probe_video_upscale_prepare,
+    resolve_work_dir, run_streaming_video_mp4, staged_media_digest,
 };
 pub use crate::prepare::{
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitRequestInput, ImageDitResolvedLayout,
@@ -154,6 +156,7 @@ pub use crate::weights::{
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
     detect_outlier_qk_norm_layers, load_checkpoint_tokenizer, mount_encoded_conv3d_on_store,
+    parse_v2_component_config,
     permute_5d_conv3d_cl_to_cf, prefetch_checkpoint_needs,
     serialize_component_tensors_to_safetensors, should_permute_5d_conv3d_cl_to_cf,
 };
