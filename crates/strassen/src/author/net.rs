@@ -5177,7 +5177,6 @@ impl<'p> Net<'p> {
         select_blocks: Option<Value<'p>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
-        right_pad_queries: bool,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -5320,7 +5319,6 @@ impl<'p> Net<'p> {
                 has_scatter_pos,
                 select_block_size: eff_select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],
