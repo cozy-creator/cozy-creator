@@ -3,6 +3,7 @@ use std::sync::Weak;
 
 use serde::{Deserialize, Serialize};
 
+use crate::author::saved_chats;
 use crate::author::text::TokenKind;
 use crate::exec::tensor_store::DeviceTensorId;
 
@@ -244,7 +245,6 @@ pub(crate) struct CachedPrefixEntry {
 /// device-resident KV & coupled recurrent prefixes (NEVER logits!).
 pub(crate) struct LlmPrefixCache {
     max_entries: usize,
-    access_seq: u64,
     pub(super) entries: Vec<CachedPrefixEntry>,
 }
 
@@ -275,6 +275,12 @@ impl CachedPrefixEntry {
 
     pub(super) fn bytes(&self) -> u64 {
         bytes_of([self])
+    }
+
+    /// Up to which token nobody writes into its rows. Other conversations begin with the system turn too: they'd get the room of the
+    /// one that wrote on behind it.
+    pub(crate) fn saves(&self) -> usize {
+        if self.is_system { usize::MAX } else { self.consumed }
     }
 }
 
@@ -315,7 +321,6 @@ impl LlmPrefixCache {
     pub(crate) fn new(max_entries: usize) -> Self {
         Self {
             max_entries,
-            access_seq: 0,
             entries: Vec::new(),
         }
     }
@@ -354,8 +359,7 @@ impl LlmPrefixCache {
         if best_lcp == 0 {
             return None;
         }
-        self.access_seq = self.access_seq.wrapping_add(1);
-        self.entries[idx].last_used_seq = self.access_seq;
+        self.entries[idx].last_used_seq = saved_chats::now();
         let mut state = self.entries[idx].state.clone();
         // The head can't be cut back: what it reads next is the target's row of the last token.
         if best_lcp < self.entries[idx].consumed {
@@ -405,8 +409,7 @@ impl LlmPrefixCache {
             Self::entry_release_ids(entry, &mut to_release);
             return to_release;
         }
-        self.access_seq = self.access_seq.wrapping_add(1);
-        entry.last_used_seq = self.access_seq;
+        entry.last_used_seq = saved_chats::now();
 
         if let Some(pos) = self.entries.iter().position(|e| {
             e.authority_scope == entry.authority_scope
@@ -479,6 +482,44 @@ impl LlmPrefixCache {
             Self::entry_release_ids(lost, &mut to_release);
         }
         to_release
+    }
+
+    /// Drops the entries that `which` says, and returns their tensors for release.
+    pub(crate) fn drop_those(&mut self, which: impl Fn(&CachedPrefixEntry) -> bool) -> Vec<DeviceTensorId> {
+        let mut to_release = Vec::new();
+        self.entries.extract_if(.., |entry| which(entry)).for_each(|entry| Self::entry_release_ids(entry, &mut to_release));
+        to_release
+    }
+
+    /// Takes entries, the longest unused first and with each those that share its rows, until they free `bytes`. `frees`: how many
+    /// one of their tensors does; `None` if somebody else needs it, and then its entries stay. The longest unused is the first.
+    pub(crate) fn take_until(&mut self, bytes: u64, frees: impl Fn(&DeviceTensorId) -> Option<u64>) -> Vec<CachedPrefixEntry> {
+        self.entries.sort_by_key(|entry| entry.last_used_seq);
+        let ids = |entry: &CachedPrefixEntry| entry.state.values().map(DeviceTensorId::id).collect::<BTreeSet<u64>>();
+        let (mut rest, mut taken, mut freed) = (std::mem::take(&mut self.entries), Vec::new(), 0);
+        while freed < bytes && !rest.is_empty() {
+            let mut together = vec![rest.remove(0)];
+            let mut shared = ids(&together[0]);
+            loop {
+                let more: Vec<_> = rest.extract_if(.., |entry| !ids(entry).is_disjoint(&shared)).collect();
+                if more.is_empty() {
+                    break;
+                }
+                shared.extend(more.iter().flat_map(ids));
+                together.extend(more);
+            }
+            let each: BTreeMap<_, _> = together.iter().flat_map(|entry| entry.state.values()).map(|tensor| (tensor.id(), frees(tensor))).collect();
+            match each.into_values().sum::<Option<u64>>() {
+                Some(more) => {
+                    freed += more;
+                    taken.extend(together);
+                }
+                None => self.entries.extend(together),
+            }
+        }
+        self.entries.extend(rest);
+        taken.sort_by_key(|entry| entry.last_used_seq);
+        taken
     }
 
     /// Drain all entries and return their retained `DeviceTensorId`s for release.
