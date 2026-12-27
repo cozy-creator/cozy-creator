@@ -1838,12 +1838,11 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_and_qwen3_5_recipes_quantize_packed_moe_and_protect_sensitive_and_shared_experts() {
+    fn qwen4_and_qwen3_5_recipes_quantize_packed_moe_and_protect_sensitive_weights() {
         // cr-672 [P1-4]: Verify `is_llm_arch_tag` covers Qwen4, `_/qwen4` exposes canonical
-        // `q8_0`/`q4_k` recipes that quantize rank-3 packed MoE experts while keeping shared
-        // experts at `ggml.q8_0` and leaving `hc_*`, `indexer.*`, `ple_*`, `per_layer_token_embd`,
-        // `ssm_beta`/`ssm_alpha`/`ssm_ba`, `token_embd`, `output`/`lm_head` plain; and verify
-        // `_/qwen3.5` covers `model.mtp.*` and protects shared experts at `ggml.q8_0`.
+        // `_/qwen3.5`'s `q8_0`/`q4_k` recipes, and that these quantize rank-3 packed MoE experts and
+        // leave `hc_*`, `indexer.*`, `ple_*`, `per_layer_token_embd`, `ssm_beta`/`ssm_alpha`/`ssm_ba`,
+        // `token_embd`, `output`/`lm_head` and the draft head plain.
         for tag in [
             "qwen4",
             "qwen4exp",
@@ -1949,10 +1948,7 @@ mod tests {
 
         for pkg in ["qwen4", "qwen3.5"] {
             let iface = api::builtins::find(pkg).unwrap().interface_value();
-            for (lane, exp_moe, exp_shexp, exp_mtp_ffn) in [
-                ("q8_0", "ggml.q8_0", "ggml.q8_0", "ggml.q8_0"),
-                ("q4_k", "ggml.q4_k", "ggml.q8_0", "ggml.q4_k"),
-            ] {
+            for (lane, exp_moe) in [("q8_0", "ggml.q8_0"), ("q4_k", "ggml.q4_k")] {
                 let req = QuantizeRequest {
                     lane: lane.into(),
                     package: format!("_/{pkg}"),
@@ -1995,17 +1991,18 @@ mod tests {
                 assert_eq!(scheme_of("blk.0.ffn_gate_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.0.ffn_up_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.0.ffn_down_exps.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
-                assert_eq!(scheme_of("blk.0.ffn_gate_shexp.weight").as_deref(), Some(exp_shexp), "{pkg} {lane}");
-                assert_eq!(scheme_of("blk.0.ffn_up_shexp.weight").as_deref(), Some(exp_shexp), "{pkg} {lane}");
-                assert_eq!(scheme_of("blk.0.ffn_down_shexp.weight").as_deref(), Some(exp_shexp), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_gate_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_up_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
+                assert_eq!(scheme_of("blk.0.ffn_down_shexp.weight").as_deref(), Some(exp_moe), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.0.attn_qkv.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.0.ssm_out.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.3.attn_q.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
                 assert_eq!(scheme_of("blk.3.attn_output.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
-                assert_eq!(scheme_of("mtp.attn_q.weight").as_deref(), Some("ggml.q8_0"), "{pkg} {lane}");
-                assert_eq!(scheme_of("mtp.ffn_up.weight").as_deref(), Some(exp_mtp_ffn), "{pkg} {lane}");
-                assert_eq!(scheme_of("mtp.ffn_up_shexp.weight").as_deref(), Some(exp_shexp), "{pkg} {lane}");
                 for protected in [
+                    // How many drafts are taken with a coarser draft head hasn't been measured.
+                    "mtp.attn_q.weight",
+                    "mtp.ffn_up.weight",
+                    "mtp.ffn_up_shexp.weight",
                     "token_embd.weight",
                     "output.weight",
                     "lm_head.weight",
