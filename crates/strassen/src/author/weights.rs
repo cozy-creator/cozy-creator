@@ -2049,6 +2049,11 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 }
 
 impl WeightByteSource for CheckpointWeightStore {
+    fn give_ram(&self, bytes: u64) -> u64 {
+        let cache = Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()).baked_cache);
+        cache.give_ram(bytes)
+    }
+
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
         !encoding.is_dense()
     }

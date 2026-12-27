@@ -2620,6 +2620,12 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::NeedsRam { bytes } => {
+                let short = varena::live_host_shortage(bytes);
+                let gave = if short > 0 { self.session.backend().give_ram(short) } else { 0 };
+                tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,

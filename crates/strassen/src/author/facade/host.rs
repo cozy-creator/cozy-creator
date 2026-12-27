@@ -151,6 +151,9 @@ pub enum MemoryPhase {
         min_free_bytes: u64,
         aggressive: bool,
     },
+    /// So many bytes of RAM are needed from here on. If the machine hasn't as many, weights with a LoRA worked in go for them as far as
+    /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
+    NeedsRam { bytes: u64 },
 }
 
 /// Host memory snapshot returned by [`Request::memory_phase`].

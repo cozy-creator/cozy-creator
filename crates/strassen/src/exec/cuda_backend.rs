@@ -217,6 +217,11 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
+    /// Frees `bytes` of the RAM that weights take which can be made or read again, or as much as there is. Returns how much.
+    fn give_ram(&self, _bytes: u64) -> u64 {
+        0
+    }
+
     /// Whether this byte source serves canonical packed device layouts
     /// ([`WeightEncoding::quant_layout`]) for encoded weights (`Int8`, `Fp8`, `NvFp4`).
     /// Defaults to `false` so unverified legacy sources are refused before `Ready` (`review-5400-ulysses-kernels` S4).
@@ -2756,6 +2761,11 @@ impl LiveExecBackend {
 
     /// Publish a new source version. Rebind even the same provider after changing
     /// its contents. Explicitly registered weights continue to take precedence.
+    /// [`WeightByteSource::give_ram`] of this backend's weights.
+    pub(crate) fn give_ram(&self, bytes: u64) -> u64 {
+        self.weight_source.as_ref().map_or(0, |source| source.give_ram(bytes))
+    }
+
     pub fn bind_weight_source(&mut self, source: Arc<dyn WeightByteSource>) {
         let _ = self.invalidate_weight_bindings_scoped(None, None);
         self.weight_source = Some(source);
