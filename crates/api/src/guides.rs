@@ -475,6 +475,7 @@ fn canonical_lineage_id(raw: &str) -> Option<&'static str> {
     match normalize_family_key(raw).as_str() {
         "qwen-image-2" | "qwen-image2" | "qwen-image" => Some("qwen-image-2"),
         "flux-3-klein" | "flux.3-klein" | "flux3-klein" => Some("flux-3-klein"),
+        "ideogram-4-6" | "ideogram-4.6" | "ideogram46" => Some("ideogram-4-6"),
         "minimax-h3-image" => Some("minimax-h3-image"),
         "p-h3-image" | "ph3-image" => Some("p-h3-image"),
         "minimax-h3" | "minimaxh3" | "h3" => Some("minimax-h3"),
@@ -529,6 +530,7 @@ mod tests {
             ("p-h3-image/image", p_h3),
             ("flux.3-klein/image", include_str!("../../models/flux-3-klein/PROMPT_GUIDE.md")),
             ("qwen-image-2", include_str!("../../models/qwen-image-2/PROMPT_GUIDE.md")),
+            ("ideogram-4.6/image", include_str!("../../models/ideogram-4-6/PROMPT_GUIDE.md")),
         ] {
             assert_eq!(for_writing(asked).unwrap().prompting.rules, own.trim(), "{asked}");
         }
