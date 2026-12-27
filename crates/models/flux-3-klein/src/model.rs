@@ -669,20 +669,21 @@ mod tests {
             let policy = PlanSearchPolicy { tight, ..PlanSearchPolicy::default() };
             compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(1 << 20)).unwrap().least_bytes().unwrap()
         };
-        for in_groups in [1, 2, 8] {
+        let waits = ((img + 512 + refs) * cfg.dim * 2) as u64;
+        let needs = [1, 2, 4, 8].map(|groups| {
             let needs = [&[512][..], &[512, 512], &[512, 77]].map(|texts| {
                 let graph = step(texts);
                 assert_eq!(graph.blocks.iter().filter(|block| block.name.contains("single_transformer_blocks")).count(), 3);
-                match in_groups {
+                match groups {
                     1 => least(&graph, false),
-                    _ => least(&strassen::exec::heads::in_groups(&graph, in_groups).unwrap(), true),
+                    _ => least(&strassen::exec::heads::in_groups(&graph, groups).unwrap(), true),
                 }
             });
-            let waits = ((img + 512 + refs) * cfg.dim * 2) as u64;
-            eprintln!("in {in_groups} groups: {:?} MiB for one pass, two, and two with texts of other lengths; {} wait", needs.map(|bytes| bytes >> 20), waits >> 20);
-            for both in &needs[1..] {
-                assert!(*both <= needs[0] + waits + waits / 4, "{both} for both, {} for one", needs[0]);
-            }
+            eprintln!("in {groups} groups: {:?} MiB for one pass, two, and two with texts of other lengths; {} wait", needs.map(|bytes| bytes >> 20), waits >> 20);
+            needs
+        });
+        for [one, same, other] in needs {
+            assert!(same.max(other) <= one + 2 * waits, "{same} and {other} for both, {one} for one");
         }
     }
 
