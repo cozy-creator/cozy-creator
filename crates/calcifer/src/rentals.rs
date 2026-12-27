@@ -2199,7 +2199,11 @@ fn boot_phase(rental: &types::Rental) -> Option<String> {
         });
     }
     let words: Vec<&str> = [
-        Some(pending.unwrap_or(if rental.state == "pending_acquisition" { "looking for a free one" } else { rental.state.as_str() })),
+        Some(pending.unwrap_or(match rental.state.as_str() {
+            "pending_acquisition" => "looking for a free one",
+            "acquiring" => "its provider is starting it",
+            state => state,
+        })),
         boot.and_then(|b| b.phase.as_deref()),
         boot.and_then(|b| b.activity.as_deref()),
     ]
