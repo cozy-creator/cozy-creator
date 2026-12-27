@@ -543,9 +543,16 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
 
 /// The parts of `grant`'s model its slot reads: those the run `asked` for (`model:part`), else those the package declares, else all.
 /// A text encoder's slot also takes a model that is only a `model`, as a single file (a GGUF) is imported.
+/// A model's own VAE may be whole (`vae`) where the package declares half of it, as the lanes of one model differ in that (cr-695).
 fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) -> io::Result<Vec<String>> {
     let held = &grant.components;
-    let wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    let mut wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    // Not for a slot that reads only a VAE: any model's would do for it, and fail once it's downloaded.
+    if asked.is_empty() && wanted.len() > 1 && held.iter().any(|part| part == "vae") {
+        for half in wanted.iter_mut().filter(|part| matches!(part.as_str(), "vae_decoder" | "vae_encoder") && !held.contains(part)) {
+            *half = "vae".to_owned();
+        }
+    }
     let missing: Vec<&str> = wanted.iter().filter(|part| !held.contains(part)).map(String::as_str).collect();
     if missing.is_empty() && !held.is_empty() {
         return Ok(held.iter().filter(|part| wanted.is_empty() || wanted.contains(part)).cloned().collect());

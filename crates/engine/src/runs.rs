@@ -4083,6 +4083,7 @@ mod model_need_tests {
         hold("base", &[("transformer", &[trunk]), ("transformer_ref", &[trunk]), ("vae", &[other]), ("audio_vae", &[other])]);
         hold("other", &[("text_encoder", &[other]), ("fl2va_turbo", &[other]), ("ref2va_turbo", &[other])]);
         hold("single", &[("model", &[other])]);
+        hold("halves", &[("transformer", &[trunk]), ("vae_decoder", &[other]), ("vae_encoder", &[other])]);
         for (name, rank) in [("look", 2), ("grain", 4)] {
             hold(name, &[("transformer", &[("blocks.0.to_q.lora_A.weight", rank, 8), ("blocks.0.to_q.lora_B.weight", 8, rank)])]);
         }
@@ -4702,6 +4703,24 @@ mod model_need_tests {
         assert!(refused.ends_with("(it holds transformer). To use another of its parts, name it, as in local/look:transformer"), "{refused}");
         let named = stored::ModelChoice { components: vec!["transformer".into()], ..local_choice("text_encoder", "look", &[]) };
         assert_eq!(reads(named).unwrap(), ["transformer"]);
+    }
+
+    /// MiniMax-H3-Image's `bf16-full` has its VAE in one part, its other lanes in two. A slot for a VAE alone takes no whole one unless it's named.
+    #[test]
+    fn a_models_vae_is_read_whole_or_by_halves() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3-image");
+        let plan = |model: &str, vae: stored::ModelChoice| {
+            prepared(&runs, "generate", json!({}), &[local_choice("model", model, &[]), local_choice("text_encoder", "other", &[]), vae]).unwrap().0
+        };
+        let read = |plan: &Plan, name: &str| plan.slots.iter().find(|slot| slot.binding.model_parameter_name == name).map(|slot| slot.binding.components.clone());
+        let whole = plan("base", local_choice("vae", "base", &[]));
+        assert_eq!(read(&whole, "model").unwrap(), ["transformer", "vae"]);
+        assert_eq!(read(&whole, "vae"), None);
+        assert!(whole.unbound["vae"].1.ends_with("To use another of its parts, name it, as in local/base:transformer"), "{:?}", whole.unbound);
+        let halves = plan("halves", stored::ModelChoice { components: vec!["vae".into()], ..local_choice("vae", "base", &[]) });
+        assert_eq!(read(&halves, "model").unwrap(), ["transformer", "vae_decoder"]);
+        assert_eq!(read(&halves, "vae").unwrap(), ["vae"]);
     }
 
     /// A lane of a Hub's model that can't run is refused when its header is here, before its weights. A plain download only says so.
