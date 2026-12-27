@@ -84,9 +84,6 @@ pub struct EngineConfig {
     pub sidecar_path: Option<PathBuf>,
     pub vram_budget_bytes: Option<u64>,
     pub shared_gpu: bool,
-    /// Opt-in GPU memory sanitization on free/reclaim (`var-052`).
-    /// Also enabled when `COZY_ZERO_VRAM_ON_FREE=1|true` is set in the environment.
-    pub zero_vram_on_free: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
 }
@@ -99,7 +96,6 @@ impl Default for EngineConfig {
             sidecar_path: None,
             vram_budget_bytes: None,
             shared_gpu: false,
-            zero_vram_on_free: false,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
         }
@@ -142,12 +138,6 @@ impl EngineConfig {
     /// yielding idle VRAM on shared desktop GPUs.
     pub fn with_shared_gpu(mut self, shared: bool) -> Self {
         self.shared_gpu = shared;
-        self
-    }
-
-    /// Opt into asynchronous zero-on-free GPU memory sanitization (`var-052`).
-    pub fn with_zero_vram_on_free(mut self, enabled: bool) -> Self {
-        self.zero_vram_on_free = enabled;
         self
     }
 
@@ -514,18 +504,14 @@ impl Engine {
         };
 
         let shared = config.shared_gpu || default_shared_gpu();
-        let zero_vram_on_free = config.zero_vram_on_free || varena::zero_vram_on_free_from_env();
         let limit = match config.vram_budget_bytes {
             Some(limit) => Some(usize::try_from(limit).map_err(|_| {
                 Error::Config(format!("vram_budget_bytes {limit} exceeds usize"))
             })?),
             None => None,
         };
-        let varena_device = varena::GpuMemoryManager::open_with_config(
-            config.device,
-            varena::MemoryManagerConfig::default().with_zero_vram_on_free(zero_vram_on_free),
-        )
-        .map_err(map_varena_err)?;
+        let varena_device =
+            varena::GpuMemoryManager::open(config.device).map_err(map_varena_err)?;
         varena_device.set_shared(shared);
         varena_device.set_vram_cap(limit);
         let varena_owner = varena_device.register_owner("strassen-engine");
@@ -856,81 +842,6 @@ impl Engine {
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
                 let _ = metal.ctx.sync();
-            }
-        }
-    }
-
-    /// Returns `true` if opt-in GPU memory zero-on-free sanitization is active on this engine's
-    /// device (`var-052`). Always `false` on CPU and Metal engines.
-    #[inline]
-    pub fn is_zero_vram_on_free(&self) -> bool {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(cuda) = &self.backend {
-            return cuda.varena_device.is_zero_vram_on_free();
-        }
-        false
-    }
-
-    /// Returns `true` if this engine is currently capturing a CUDA Graph on its compute stream.
-    #[cfg(feature = "cuda")]
-    #[inline]
-    pub(crate) fn is_capturing(&self) -> bool {
-        matches!(&self.backend, EngineBackend::Cuda(cuda) if cuda.capturing.load(Ordering::Acquire))
-    }
-
-    /// Zero-fill and release all cached free/reclaimable VRAM on this engine's device (`var-052`):
-    /// zeroes the shared cuBLAS workspace after synchronizing streams, then delegates to
-    /// [`varena::GpuMemoryManager::scrub_free_vram`] to zero and unmap idle scratch arenas,
-    /// cached pool blocks, pending retirements, and unpinned weight slabs.
-    ///
-    /// Safe no-op returning zero [`varena::ScrubStats`] on CPU and Metal engines.
-    pub fn scrub_free_vram(&self) -> Result<varena::ScrubStats> {
-        match &self.backend {
-            EngineBackend::Cpu => Ok(varena::ScrubStats::default()),
-            #[cfg(feature = "cuda")]
-            EngineBackend::Cuda(cuda) => {
-                if cuda.capturing.load(Ordering::Acquire)
-                    || cuda.varena_device.is_any_stream_capturing_or_pending()
-                {
-                    return Err(map_varena_err(varena::Error::CaptureMap {
-                        requested_bytes: 0,
-                    }));
-                }
-                let ws_bytes = {
-                    let _exec = cuda.lock_exec_stream();
-                    // Re-check capture state after acquiring `exec_stream_lock` to close any
-                    // capture-start race before touching `compute_stream` (`var-052` P1-8).
-                    if cuda.capturing.load(Ordering::Acquire)
-                        || cuda.varena_device.is_any_stream_capturing_or_pending()
-                    {
-                        return Err(map_varena_err(varena::Error::CaptureMap {
-                            requested_bytes: 0,
-                        }));
-                    }
-                    let _ctx = cuda.driver.push_context(cuda.context)?;
-                    cuda.sync_compute_stream()?;
-                    cuda.driver.synchronize_stream(cuda.copy_stream)?;
-                    let bytes = cuda.cublas_workspace.bytes();
-                    if bytes > 0 {
-                        cuda.cublas_workspace.zero_async(cuda.compute_stream)?;
-                        cuda.sync_compute_stream()?;
-                    }
-                    bytes
-                };
-                let mut stats = cuda
-                    .varena_device
-                    .scrub_free_vram()
-                    .map_err(map_varena_err)?;
-                if ws_bytes > 0 {
-                    stats.bytes_zeroed = stats.bytes_zeroed.saturating_add(ws_bytes);
-                    stats.ranges_zeroed = stats.ranges_zeroed.saturating_add(1);
-                }
-                Ok(stats)
-            }
-            #[cfg(feature = "metal")]
-            EngineBackend::Metal(metal) => {
-                let _ = metal.ctx.sync();
-                Ok(varena::ScrubStats::default())
             }
         }
     }
@@ -3080,14 +2991,9 @@ mod tests {
         assert!(ProcessGroup::gather_bytes_ragged_cpu(&[&[1, 2]], &[1, 0], 2).is_err());
         assert!(ProcessGroup::gather_bytes_ragged_cpu(&[&[1]], &[1], 2).is_err());
 
-        // EngineConfig::with_shared_gpu + with_zero_vram_on_free + process-wide default_shared_gpu
+        // EngineConfig::with_shared_gpu + process-wide default_shared_gpu
         let cfg = EngineConfig::new().with_shared_gpu(true);
         assert!(cfg.shared_gpu);
-        assert!(!cfg.zero_vram_on_free);
-        assert!(cfg.with_zero_vram_on_free(true).zero_vram_on_free);
-        let cpu_eng = Engine::cpu(SmArch::Sm120);
-        assert!(!cpu_eng.is_zero_vram_on_free());
-        assert_eq!(cpu_eng.scrub_free_vram().unwrap(), varena::ScrubStats::default());
         assert!(!default_shared_gpu());
         set_default_shared_gpu(true);
         assert!(default_shared_gpu());

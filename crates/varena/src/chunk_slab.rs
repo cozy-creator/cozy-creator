@@ -140,14 +140,6 @@ pub struct PhysicalVmmSlab<H: Copy + Eq + Send + Sync + 'static> {
     /// this fence (or wait until it completes) before reading the physical slab.
     fill_fence: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     fill_wait: (Mutex<()>, Condvar),
-    /// Number of aliases currently unmapping this slab without zeroing (updated strictly under
-    /// `pool.slabs` lock so `Arc::strong_count(slab) - unmap_claimed` equals active non-evicting
-    /// holders).
-    unmap_claimed: AtomicUsize,
-    /// Latched `true` under `pool.slabs` lock if any evicting alias requested zero-before-unmap
-    /// (e.g. via `scrub_free_vram` or `zero_vram_on_free`), ensuring the final evicting alias
-    /// zeroes physical memory even if its own call had `want_zero == false`.
-    scrub_requested: AtomicBool,
     released: AtomicBool,
     fallback_release: FallbackReleaser<H>,
     pool: Weak<ChunkSlabPoolInner<H>>,
@@ -164,13 +156,6 @@ impl<H: Copy + Eq + Send + Sync + 'static> PhysicalVmmSlab<H> {
     #[inline]
     pub fn handle(&self) -> H {
         self.handle
-    }
-
-    /// Returns `true` if any evicting alias has latched a zero-before-unmap scrub request on this
-    /// shared physical slab (`var-052`).
-    #[inline]
-    pub fn is_scrub_requested(&self) -> bool {
-        self.scrub_requested.load(Ordering::Acquire)
     }
 
     /// Physical byte size of this slab (rounded to VMM allocation granularity on CUDA).
@@ -467,8 +452,6 @@ impl<H: Copy + Eq + Send + Sync + 'static> ChunkSlabPool<H> {
             fill_state: AtomicU8::new(SlabFillState::Empty as u8),
             fill_fence: Mutex::new(None),
             fill_wait: (Mutex::new(()), Condvar::new()),
-            unmap_claimed: AtomicUsize::new(0),
-            scrub_requested: AtomicBool::new(false),
             released: AtomicBool::new(false),
             fallback_release,
             pool: Arc::downgrade(&self.inner),
@@ -536,72 +519,6 @@ impl<H: Copy + Eq + Send + Sync + 'static> ChunkSlabPool<H> {
         }
         res?;
         Ok(bytes)
-    }
-
-    /// Begin evicting one mapping of a shared [`PhysicalVmmSlab`] with caller zeroing intent
-    /// `want_zero` (coordinating concurrent `scrub_free_vram(force_zero=true)` and non-zeroing
-    /// `reclaim(should_zero=false)` evictors under `pool.slabs` lock, `var-052`).
-    ///
-    /// Returns `(must_zero, claimed_evict)`:
-    /// - When `claimed_evict == false`: this caller is the unique final non-evicting holder and
-    ///   the `Weak` cache entry has been removed so no concurrent caller can alias the slab again.
-    ///   If `must_zero == true` (either `want_zero` or a peer evictor latched `scrub_requested`),
-    ///   the caller MUST zero physical memory via its still-mapped VA and synchronize before
-    ///   unmapping, then drop `slab` normally.
-    /// - When `claimed_evict == true`: another non-evicting holder or concurrent evictor remains
-    ///   (`unmap_claimed` was incremented and `scrub_requested` latched if `want_zero`). The
-    ///   caller MUST NOT zero the slab and MUST pass `slab` to [`Self::finish_shared_evict`]
-    ///   after unmapping its VA.
-    pub fn begin_shared_evict(
-        &self,
-        slab: &Arc<PhysicalVmmSlab<H>>,
-        want_zero: bool,
-    ) -> (bool, bool) {
-        let mut map = self.inner.slabs.lock().unwrap_or_else(|e| e.into_inner());
-        if want_zero {
-            slab.scrub_requested.store(true, Ordering::Release);
-        }
-        let claimed = slab.unmap_claimed.load(Ordering::Acquire);
-        let remaining = Arc::strong_count(slab).saturating_sub(claimed);
-        if remaining > 1 {
-            slab.unmap_claimed.store(claimed + 1, Ordering::Release);
-            return (false, true);
-        }
-        let this_weak = Arc::downgrade(slab);
-        if let Some(existing) = map.get(&slab.sha256)
-            && Weak::ptr_eq(existing, &this_weak)
-        {
-            map.remove(&slab.sha256);
-        }
-        let must_zero = want_zero || slab.scrub_requested.load(Ordering::Acquire);
-        (must_zero, false)
-    }
-
-    /// Complete eviction of a non-zeroing alias whose [`Self::begin_shared_evict`] returned
-    /// `claimed_evict == true`. Atomically decrements `unmap_claimed` and unwraps `slab` via
-    /// `Arc::into_inner` under `pool.slabs` lock, then drops any final `PhysicalVmmSlab` strictly
-    /// OUTSIDE the pool lock so `PhysicalVmmSlab::drop` can never self-deadlock on `pool.slabs`.
-    /// Returns `true` if this call released the final physical handle.
-    pub fn finish_shared_evict(&self, slab: Arc<PhysicalVmmSlab<H>>) -> bool {
-        let sha = slab.sha256;
-        let this_weak = Arc::downgrade(&slab);
-        let unwrapped = {
-            let mut map = self.inner.slabs.lock().unwrap_or_else(|e| e.into_inner());
-            let prev = slab.unmap_claimed.load(Ordering::Acquire);
-            slab.unmap_claimed
-                .store(prev.saturating_sub(1), Ordering::Release);
-            let unwrapped = Arc::into_inner(slab);
-            if unwrapped.is_some()
-                && let Some(existing) = map.get(&sha)
-                && Weak::ptr_eq(existing, &this_weak)
-            {
-                map.remove(&sha);
-            }
-            unwrapped
-        };
-        let released = unwrapped.is_some();
-        drop(unwrapped);
-        released
     }
 }
 
