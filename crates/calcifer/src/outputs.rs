@@ -1409,7 +1409,7 @@ async fn resume_file_from_vault_objects(
             gate,
         )
         .await?;
-        match check(&part, item.length, &item.digest, gate).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(Some(part)),
             Err(Failure::Wrong(_)) if in_place > 0 => {
                 remove(&journal);
@@ -1464,7 +1464,7 @@ async fn resume_tree_from_vault_objects(
         gate,
     )
     .await?;
-    check(&manifest, item.length, &item.digest, gate).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1506,7 +1506,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest, gate).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1522,7 +1522,7 @@ async fn resume_tree_from_vault_objects(
             gate,
         )
         .await?;
-        check(&file, length, &digest, gate).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(Some(stage))
@@ -1623,7 +1623,7 @@ async fn fetch_file(
             elapsed_ms = prepare_began.elapsed().as_secs_f64() * 1000.0); }
         moved.store(in_place, Ordering::Relaxed);
         fetch(link, target, item.rev, &held, item.length, &part, Some(&journal), moved, gate).await?;
-        match check(&part, item.length, &item.digest, gate).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(part),
             // What was in place before (an earlier attempt's, the revision this one extends) was
             // not this revision's: read whole once more.
@@ -1720,7 +1720,8 @@ async fn fetch_file_single_shot(
 
     drop(file);
     let check_began = Instant::now();
-    if let Err(failure) = check(part, item.length, &item.digest, gate).await {
+    let read = batch(gate).await.map_err(Failure::Again)?;
+    if let Err(failure) = check(part, item.length, &item.digest, read).await {
         remove(part);
         return Err(failure);
     }
@@ -1768,7 +1769,7 @@ async fn fetch_tree(
     prepared.await.map_err(unwritable)?;
     drop(preparing);
     fetch(link, target, item.rev, &[], item.length, &manifest, None, moved, gate).await?;
-    check(&manifest, item.length, &item.digest, gate).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1808,7 +1809,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest, gate).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1816,7 +1817,7 @@ async fn fetch_tree(
             ..target.clone()
         };
         fetch(link, &member, item.rev, &[], length, &file, None, moved, gate).await?;
-        check(&file, length, &digest, gate).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(stage)
@@ -1895,15 +1896,14 @@ fn unstored(path: &Path, error: std::io::Error) -> Failure {
     Failure::Unstored(error.to_string())
 }
 
-/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
-async fn check(path: &Path, length: u64, digest: &str, gate: &Option<crate::project::RunOwner>) -> Result<(), Failure> {
+/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is. `read` is held until the file is
+/// closed, though whoever asked goes meanwhile.
+async fn check(path: &Path, length: u64, digest: &str, read: Option<crate::project::vault::Read>) -> Result<(), Failure> {
     let private = private_path(path);
-    let read = batch(gate).await.map_err(Failure::Again)?;
     let (path, digest) = (path.to_owned(), digest.to_owned());
     let reported_path = path.clone();
     let queued = Instant::now();
     let checked = blocking(move || {
-        // Its project's read for as long as the file is open, though whoever asked goes meanwhile.
         let _read = read;
         let blocking_queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
         let hash_began = Instant::now();
@@ -2276,7 +2276,7 @@ mod security_tests {
         )
         .await
         .expect("resume from vault objects succeeds");
-        super::check(&part, payload.len() as u64, &digest, &None)
+        super::check(&part, payload.len() as u64, &digest, None)
             .await
             .expect("resumed bytes match SHA-256");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
@@ -2322,7 +2322,7 @@ mod security_tests {
         )
         .await
         .expect("multi-part resume succeeds");
-        super::check(&part2, combined.len() as u64, &whole_digest, &None)
+        super::check(&part2, combined.len() as u64, &whole_digest, None)
             .await
             .expect("multi-part bytes match SHA-256");
         assert_eq!(std::fs::read(&part2).unwrap(), combined);
