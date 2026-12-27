@@ -1293,7 +1293,11 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
     // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
-    let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    let mut whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    if let Some(whole) = whole.as_mut().filter(|whole| goes::picks_up(callable, whole)) {
+        goes::heard_on_in(&api.calcifer, submit.project.as_deref(), callable, whole);
+        submit.spec.payload = Some(bind::json_object(whole));
+    }
     if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
         if ask.project.is_none() && purpose == For::Run {
             let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
