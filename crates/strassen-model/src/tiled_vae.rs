@@ -11,8 +11,7 @@
 //!   `Distributed::broadcast_plan`, `Drop`-safe background Rayon stitching bounded by
 //!   `with_bounded_media_pool`, and direct P2P `send_bytes` / `recv_bytes` (`<= 64 MiB` chunks).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -1462,14 +1461,12 @@ where
 }
 
 // ============================================================================
-// 5. Atomic Distributed Tiled VAE Decode -> MP4 Sink
+// 5. Distributed Tiled VAE Decode -> MP4 Sink
 // ============================================================================
-
-static STAGING_MP4_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Rank-0 MP4 streaming sink configuration for [`decode_tiled_distributed_to_mp4`].
 pub struct DistributedMp4Sink<'a> {
-    /// Final MP4 destination path, published atomically via rename only after verified mux finish.
+    /// Its `output_path` lies in a folder of the run's own: a file there is overwritten, and gone if the run fails.
     pub mp4_cfg: Mp4StreamWriterConfig,
     /// Optional stereo F32 PCM (`(left, right)`) aligned to `[deliver_start_frame..deliver_end_frame)`.
     pub audio: Option<(&'a [f32], &'a [f32])>,
@@ -1502,107 +1499,36 @@ impl<'a> DistributedMp4Sink<'a> {
     }
 }
 
-/// RAII guard unlinking a private staging MP4 file on drop unless disarmed after atomic rename.
-struct StagingMp4Guard {
-    path: Option<PathBuf>,
-}
+/// Deletes an MP4 that never got finished.
+struct UnfinishedMp4(Option<PathBuf>);
 
-impl StagingMp4Guard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("StagingMp4Guard active")
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for StagingMp4Guard {
+impl Drop for UnfinishedMp4 {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
+        if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-fn make_staging_mp4_path(final_path: &Path, nonce: u64, attempt: usize) -> PathBuf {
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
-        .unwrap_or("video");
-    let pid = std::process::id();
-    parent.join(format!(".{stem}.part-{pid}-{nonce}-{attempt}.mp4"))
+fn start_mp4(cfg: &Mp4StreamWriterConfig, audio: Option<(&[f32], &[f32])>) -> AuthorResult<Mp4StreamWriter> {
+    let path = &cfg.output_path;
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Err(tiled_err("decode_tiled_distributed_to_mp4", format!("the MP4 needs a file to go to, not {path:?}")));
+    }
+    Mp4StreamWriter::start(cfg.clone(), audio).map_err(|e| tiled_err("Mp4StreamWriter::start", e))
 }
 
-fn validate_final_mp4_path(final_path: &Path) -> AuthorResult<()> {
-    if final_path.as_os_str().is_empty() {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            "MP4 output path must not be empty",
-        ));
-    }
-    if final_path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            "MP4 output path contains NUL byte",
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(final_path) {
-        if meta.file_type().is_symlink() {
-            return Err(tiled_err(
-                "decode_tiled_distributed_to_mp4",
-                format!("refusing to publish MP4 to symlink {}", final_path.display()),
-            ));
-        }
-        if meta.file_type().is_dir() {
-            return Err(tiled_err(
-                "decode_tiled_distributed_to_mp4",
-                format!(
-                    "refusing to publish MP4 to existing directory {}",
-                    final_path.display()
-                ),
-            ));
-        }
-    }
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            format!("MP4 output parent directory {} does not exist", parent.display()),
-        ));
-    }
-    Ok(())
-}
-
-/// Active rank-0 streaming MP4 state.
-///
-/// Field drop order is load-bearing: `writer` MUST drop before `staging_guard` so `ffmpeg` exits
-/// and closes its file handle before the staging `.part-*.mp4` file is unlinked.
+/// Active rank-0 streaming MP4 state. `writer` drops before `unfinished`, so that ffmpeg has ended when its file goes.
 struct ActiveMp4Sink<'a> {
-    final_output_path: PathBuf,
     mp4_cfg: Mp4StreamWriterConfig,
     audio: Option<(&'a [f32], &'a [f32])>,
     deliver_start_u32: u32,
     deliver_end_u32: u32,
     sample_frames_u32: u32,
     expected_delivered: usize,
-    nonce: u64,
-    attempt: usize,
     slicer: DeliveredFrameSlicer,
     writer: Option<Mp4StreamWriter>,
-    staging_guard: Option<StagingMp4Guard>,
+    unfinished: UnfinishedMp4,
 }
 
 impl<'a> ActiveMp4Sink<'a> {
@@ -1632,30 +1558,18 @@ impl<'a> ActiveMp4Sink<'a> {
         let sample_frames_u32 = u32::try_from(sample_frames).map_err(|_| {
             tiled_err("decode_tiled_distributed_to_mp4", "sample_frames overflows u32")
         })?;
-        let final_output_path = sink.mp4_cfg.output_path.clone();
-        validate_final_mp4_path(&final_output_path)?;
-
-        let nonce = STAGING_MP4_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = make_staging_mp4_path(&final_output_path, nonce, 0);
-        let mut staging_cfg = sink.mp4_cfg.clone();
-        staging_cfg.output_path = staging_path.clone();
-        let staging_guard = StagingMp4Guard::new(staging_path);
-        let writer = Mp4StreamWriter::start(staging_cfg, sink.audio)
-            .map_err(|e| tiled_err("Mp4StreamWriter::start", e))?;
+        let writer = start_mp4(&sink.mp4_cfg, sink.audio)?;
 
         Ok(Self {
-            final_output_path,
+            unfinished: UnfinishedMp4(Some(sink.mp4_cfg.output_path.clone())),
             mp4_cfg: sink.mp4_cfg,
             audio: sink.audio,
             deliver_start_u32,
             deliver_end_u32,
             sample_frames_u32,
             expected_delivered: deliver_end - deliver_start,
-            nonce,
-            attempt: 0,
             slicer: DeliveredFrameSlicer::new(deliver_start_u32, deliver_end_u32, sample_frames_u32),
             writer: Some(writer),
-            staging_guard: Some(staging_guard),
         })
     }
 
@@ -1665,22 +1579,13 @@ impl<'a> ActiveMp4Sink<'a> {
             self.deliver_end_u32,
             self.sample_frames_u32,
         );
-        // Drop previous writer (stopping ffmpeg) BEFORE unlinking the previous staging file.
+        // The ffmpeg before has to end first: the next one writes to the same file.
         drop(self.writer.take());
-        drop(self.staging_guard.take());
-        self.attempt += 1;
-        let staging_path = make_staging_mp4_path(&self.final_output_path, self.nonce, self.attempt);
-        let mut staging_cfg = self.mp4_cfg.clone();
-        staging_cfg.output_path = staging_path.clone();
-        let staging_guard = StagingMp4Guard::new(staging_path);
-        let writer = Mp4StreamWriter::start(staging_cfg, self.audio)
-            .map_err(|e| tiled_err("Mp4StreamWriter::start", format!("retry failed: {e}")))?;
-        self.writer = Some(writer);
-        self.staging_guard = Some(staging_guard);
+        self.writer = Some(start_mp4(&self.mp4_cfg, self.audio)?);
         Ok(())
     }
 
-    fn finish_and_publish(mut self) -> AuthorResult<Mp4WriteSummary> {
+    fn finish(mut self) -> AuthorResult<Mp4WriteSummary> {
         let delivered = self
             .slicer
             .finish()
@@ -1691,42 +1596,24 @@ impl<'a> ActiveMp4Sink<'a> {
                 format!("delivered {delivered} frames != expected {}", self.expected_delivered),
             ));
         }
-        let mut summary = self
+        let summary = self
             .writer
             .take()
             .expect("Mp4StreamWriter active on finish")
             .finish_verified(self.expected_delivered)
             .map_err(|e| tiled_err("Mp4StreamWriter::finish_verified", e))?;
-        validate_final_mp4_path(&self.final_output_path)?;
-        let mut guard = self
-            .staging_guard
-            .take()
-            .expect("StagingMp4Guard active on finish");
-        std::fs::rename(guard.path(), &self.final_output_path).map_err(|e| {
-            tiled_err(
-                "atomic_publish_mp4",
-                format!(
-                    "rename {} -> {} failed: {e}",
-                    guard.path().display(),
-                    self.final_output_path.display()
-                ),
-            )
-        })?;
-        guard.disarm();
-        summary.output_path = self.final_output_path;
+        self.unfinished.0 = None;
         Ok(summary)
     }
 }
 
-/// Distributed temporal+spatial tiled VAE decode streaming directly into an atomically published
-/// BT.709 H.264/AAC MP4 sink on rank 0 (and returning `Ok(None)` on followers).
+/// Distributed temporal+spatial tiled VAE decode streaming directly into a BT.709 H.264/AAC MP4 on rank 0 (and returning
+/// `Ok(None)` on followers).
 ///
-/// Validates frame range, ffmpeg availability, and output parent upfront (signalling
-/// `all_true(false)` on distributed rank-0 error so followers never hang), runs `Mp4StreamWriter`
-/// on the request thread to preserve `Sign::of_this_run()` progress accounting, resets slicer +
-/// staging MP4 atomically on any collective rank-0/follower OOM retry, and publishes
-/// `mp4_cfg.output_path` via atomic `fs::rename` ONLY after `slicer.finish()` and
-/// `writer.finish_verified()` both succeed.
+/// Validates frame range, ffmpeg availability, and output path upfront (signalling `all_true(false)` on distributed rank-0
+/// error so followers never hang), runs `Mp4StreamWriter` on the request thread to preserve `Sign::of_this_run()` progress
+/// accounting, and starts slicer and MP4 anew on any collective rank-0/follower OOM retry. The file is deleted unless
+/// `slicer.finish()` and `writer.finish_verified()` both succeed.
 #[allow(clippy::too_many_arguments)]
 pub async fn decode_tiled_distributed_to_mp4<'r, 'm, S, F>(
     req: &mut Request<'r>,
@@ -1861,7 +1748,7 @@ where
     .await?;
 
     match mp4_state.mp4.take() {
-        Some(mp4) => Ok(Some(mp4.finish_and_publish()?)),
+        Some(mp4) => Ok(Some(mp4.finish()?)),
         None => Ok(None),
     }
 }
@@ -1869,6 +1756,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
@@ -2403,7 +2291,7 @@ mod tests {
     }
 
     #[test]
-    fn distributed_mp4_sink_recovers_from_follower_oom_rejects_empty_and_publishes_atomically() {
+    fn distributed_mp4_sink_recovers_from_follower_oom_rejects_empty_and_leaves_no_unfinished_file() {
         use strassen_media::mux::{Mp4AudioConfig, Mp4Reader};
 
         if !ffmpeg_available() {
@@ -2441,7 +2329,7 @@ mod tests {
         };
 
         // (a) W=2 follower OOM triggers collective retry resetting slicer & MP4 writer with exact
-        //     non-duplicate sliced frame count, audio, and 0 leftover staging `.part-*` files.
+        //     non-duplicate sliced frame count and audio.
         let dir_ok = tempfile::tempdir().unwrap();
         let out_ok = dir_ok.path().join("ok.mp4");
         let (deliver_start, deliver_end) = (5usize, total_frames - 4);
@@ -2509,7 +2397,7 @@ mod tests {
         assert_eq!(list_dir_entries(dir_ok.path()), vec!["ok.mp4".to_owned()]);
 
         // (b) Zero-delivered-frame and out-of-range windows fail fast on W=2 without hanging
-        //     followers and without creating output or staging files.
+        //     followers and without creating a file.
         for (s, e) in [(0usize, 0usize), (10, 10), (0, total_frames + 1)] {
             let dir_bad = tempfile::tempdir().unwrap();
             let out_bad = dir_bad.path().join("bad.mp4");
@@ -2540,11 +2428,10 @@ mod tests {
             assert!(list_dir_entries(dir_bad.path()).is_empty());
         }
 
-        // (c) Zero partial file published at `output_path` (and 0 leftover `.part-*` files) on
-        //     OOM exhaustion, cancellation, or chunk-transform failure.
+        // (c) The unfinished file is gone after OOM exhaustion, cancellation, or chunk-transform failure.
         for fail_mode in ["oom_exhausted", "cancelled", "chunk_err"] {
             let dir_fail = tempfile::tempdir().unwrap();
-            let out_fail = dir_fail.path().join("never_published.mp4");
+            let out_fail = dir_fail.path().join("never_finished.mp4");
             let oom_0 = TiledVaeOomPolicy { max_retries: 0, ..oom };
             let (fail_res, _, _, _) = run_gang(2, |rank, req| {
                 let sink = DistributedMp4Sink::new(
@@ -2591,18 +2478,14 @@ mod tests {
             });
             assert!(fail_res[0].is_err(), "{fail_mode} must fail on rank 0");
             assert!(
-                !out_fail.exists(),
-                "{fail_mode} must never publish final output_path"
-            );
-            assert!(
                 list_dir_entries(dir_fail.path()).is_empty(),
-                "{fail_mode} must leave 0 staging files behind, found {:?}",
+                "{fail_mode} must leave nothing behind, found {:?}",
                 list_dir_entries(dir_fail.path())
             );
         }
 
         // (d) Upfront path hardening: empty path and existing directory fail fast on W=2 before
-        //     any GPU decode and without hanging followers or leaving staging files.
+        //     any GPU decode and without hanging followers.
         let dir_path_check = tempfile::tempdir().unwrap();
         for bad_path in [PathBuf::new(), dir_path_check.path().to_path_buf()] {
             let (path_res, path_bus, _, _) = run_gang(2, |rank, req| {
@@ -2634,7 +2517,7 @@ mod tests {
         // (e) W=2 P2P drain safety: rank-0 sink error during peer 1's slice (`deliver_start_frame`
         //     past rank 0's 17-frame window, hitting both peer 1's seam at 17 and RGB8 at 22) must
         //     still drain ALL of peer 1's deterministic P2P sends so peer 1 finishes cleanly with
-        //     0 leftover queue items, 0 partial output, and 0 leaked `.part-*` staging files.
+        //     0 leftover queue items and no unfinished file.
         for deliver_start in [17usize, 22usize] {
             let dir_drain = tempfile::tempdir().unwrap();
             let out_drain = dir_drain.path().join("peer1_sink_err.mp4");
@@ -2688,10 +2571,9 @@ mod tests {
                     .all(VecDeque::is_empty),
                 "rank 0 must drain every peer-1 P2P send cleanly with 0 leftover queue items"
             );
-            assert!(!out_drain.exists());
             assert!(
                 list_dir_entries(dir_drain.path()).is_empty(),
-                "must leave 0 staging files behind, found {:?}",
+                "must leave nothing behind, found {:?}",
                 list_dir_entries(dir_drain.path())
             );
         }
