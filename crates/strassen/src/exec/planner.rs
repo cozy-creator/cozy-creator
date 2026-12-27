@@ -2345,19 +2345,26 @@ fn build_compiled_plan(
     let mut segment_opts = Vec::new();
     if arena.target != ExecTarget::CpuRef && tiles.is_none() {
         let analysis = ScheduleAnalysis::new(graph, &schedule);
+        // Merged, a step can round otherwise by a last bit, and which ones a plan can merge depends on its room. A text that's
+        // read once merges none, so an encoder makes the same states whatever else is on the card.
+        let reads_once = graph.reads_once();
         for seg in partition_schedule_slice_into_segments(graph, &schedule, &arena.kernel_choices) {
             if let ScheduleSegment::ComputeRun {
                 start_op, end_op, ..
             } = seg
             {
-                let opt = plan_analyzed_range(
-                    &analysis,
-                    mode,
-                    start_op,
-                    end_op,
-                    quant_act_scratch_bytes,
-                    decode_scratch_vmm.is_some(),
-                );
+                let opt = if reads_once {
+                    ScheduleOptPlan::default()
+                } else {
+                    plan_analyzed_range(
+                        &analysis,
+                        mode,
+                        start_op,
+                        end_op,
+                        quant_act_scratch_bytes,
+                        decode_scratch_vmm.is_some(),
+                    )
+                };
                 segment_opts.push(SegmentOptEntry {
                     start_op,
                     end_op,

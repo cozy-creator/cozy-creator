@@ -636,6 +636,8 @@ fn join_copy(
 }
 
 #[cfg(test)]
+mod encoder_tests;
+#[cfg(test)]
 mod rebind_tests;
 #[cfg(test)]
 mod travel_tests;
