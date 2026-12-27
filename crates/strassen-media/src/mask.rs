@@ -717,123 +717,168 @@ impl Area {
     }
 }
 
-/// What is blurred of a pixel: alpha, the foreground times alpha, the background times the rest, and a zero that fills the
-/// eight lanes.
-type Weighted = [f32; 8];
-
-fn weigh(alpha: f32, front: [f32; 3], back: [f32; 3]) -> Weighted {
-    let rest = 1.0 - alpha;
-    let ([fr, fg, fb], [br, bg, bb]) = (front, back);
-    [alpha, fr * alpha, fg * alpha, fb * alpha, br * rest, bg * rest, bb * rest, 0.0]
+/// The part of row `y` that lies in `part`, from a plane of `whole`.
+fn row_of(plane: &[f32], whole: Area, part: Area, y: usize) -> &[f32] {
+    let start = (y - whole.y0) * (whole.x1 - whole.x0) + part.x0 - whole.x0;
+    &plane[start..start + part.x1 - part.x0]
 }
 
-/// The foreground and the background at a pixel, from what surrounds it.
-fn estimate(image: [f32; 3], alpha: f32, blurred: &Weighted) -> ([f32; 3], [f32; 3]) {
-    const EPS: f32 = 1e-5;
-    let near = blurred[0].clamp(0.0, 1.0);
-    let (mut front, mut back) = ([0.0; 3], [0.0; 3]);
-    for c in 0..3 {
-        let f = (blurred[1 + c].max(0.0) / (near + EPS)).clamp(0.0, 1.0);
-        let b = (blurred[4 + c].max(0.0) / ((1.0 - near) + EPS)).clamp(0.0, 1.0);
-        front[c] = (f + alpha * (image[c] - alpha * f - (1.0 - alpha) * b)).clamp(0.0, 1.0);
-        back[c] = b;
+/// `byte / 255`.
+const LEVELS: [f32; 256] = {
+    let mut levels = [0.0; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        levels[byte] = byte as f32 / 255.0;
+        byte += 1;
     }
-    (front, back)
-}
+    levels
+};
 
-/// One core's room for [`ForegroundScratch::refine`].
 #[derive(Default)]
-struct ForegroundScratch {
-    weighted: Vec<Weighted>,
-    blurred: Vec<Weighted>,
-    prefix: Vec<[f64; 8]>,
-    rows: Vec<Weighted>,
-    sums: Vec<[f64; 8]>,
+struct BoxBlur {
+    prefix: Vec<f64>,
+    rows: Vec<f32>,
+    sums: Vec<f64>,
 }
 
-impl ForegroundScratch {
-    /// `blurred`: the mean of the `ksize` x `ksize` window at each pixel of `to` (`cv2.blur`'s anchor), from `weighted`, the
-    /// pixels of `from`. A window ends where `from` does, so `from` holds all that the windows reach in the picture.
-    fn blur(&mut self, from: Area, to: Area, ksize: usize) {
+impl BoxBlur {
+    /// The mean of the `ksize` x `ksize` window at each pixel of `to` (`cv2.blur`'s anchor), from `src`, the plane of `from`.
+    /// A window ends where `from` does, so `from` holds all that the windows reach in the picture.
+    fn run(&mut self, src: &[f32], from: Area, to: Area, ksize: usize, out: &mut Vec<f32>) {
         let left = ksize / 2;
         let right = ksize - 1 - left;
         let (src_w, out_w) = (from.x1 - from.x0, to.x1 - to.x0);
         let first = to.y0.saturating_sub(left).max(from.y0);
         let last = (to.y1 + right).min(from.y1);
+        // Where no border cuts the window.
+        let (x0, x1) = (to.x0 - from.x0, to.x1 - from.x0);
+        let inner = x0.max(left).min(x1);
+        let inner = inner..src_w.saturating_sub(right).clamp(inner, x1);
 
+        self.prefix.resize(src_w + 1, 0.0);
         self.rows.clear();
-        for row in self.weighted.chunks_exact(src_w).skip(first - from.y0).take(last - first) {
-            self.prefix.clear();
-            let mut sum = [0.0_f64; 8];
-            self.prefix.push(sum);
-            for pixel in row {
-                for (sum, &v) in sum.iter_mut().zip(pixel) {
-                    *sum += f64::from(v);
-                }
-                self.prefix.push(sum);
+        for row in src.chunks_exact(src_w).skip(first - from.y0).take(last - first) {
+            let mut sum = 0.0_f64;
+            for (upto, &v) in self.prefix[1..].iter_mut().zip(row) {
+                sum += f64::from(v);
+                *upto = sum;
             }
-            for x in to.x0 - from.x0..to.x1 - from.x0 {
-                let lo = x.saturating_sub(left);
-                let hi = (x + right + 1).min(src_w);
-                let inv_count = 1.0 / (hi - lo) as f64;
-                let (before, upto) = (&self.prefix[lo], &self.prefix[hi]);
-                self.rows.push(std::array::from_fn(|k| ((upto[k] - before[k]) * inv_count) as f32));
-            }
+            let prefix = &self.prefix;
+            let clipped = |x: usize| {
+                let (lo, hi) = (x.saturating_sub(left), (x + right + 1).min(src_w));
+                ((prefix[hi] - prefix[lo]) * (1.0 / (hi - lo) as f64)) as f32
+            };
+            let inv_count = 1.0 / ksize as f64;
+            self.rows.extend((x0..inner.start).map(clipped));
+            let ends = &prefix[(inner.start + right + 1).min(src_w)..];
+            let starts = &prefix[inner.start.saturating_sub(left)..];
+            self.rows.extend(ends.iter().zip(starts).take(inner.len()).map(|(hi, lo)| ((hi - lo) * inv_count) as f32));
+            self.rows.extend((inner.end..x1).map(clipped));
         }
 
         self.sums.clear();
-        self.sums.resize(out_w, [0.0; 8]);
-        self.blurred.clear();
+        self.sums.resize(out_w, 0.0);
+        out.clear();
         let (mut lo, mut hi) = (0, 0);
         for y in to.y0 - first..to.y1 - first {
             while lo < y.saturating_sub(left) {
-                for (sums, row) in self.sums.iter_mut().zip(&self.rows[lo * out_w..]) {
-                    for (sum, &v) in sums.iter_mut().zip(row) {
-                        *sum -= f64::from(v);
-                    }
+                for (sum, &v) in self.sums.iter_mut().zip(&self.rows[lo * out_w..]) {
+                    *sum -= f64::from(v);
                 }
                 lo += 1;
             }
             while hi < (y + right + 1).min(last - first) {
-                for (sums, row) in self.sums.iter_mut().zip(&self.rows[hi * out_w..]) {
-                    for (sum, &v) in sums.iter_mut().zip(row) {
-                        *sum += f64::from(v);
-                    }
+                for (sum, &v) in self.sums.iter_mut().zip(&self.rows[hi * out_w..]) {
+                    *sum += f64::from(v);
                 }
                 hi += 1;
             }
             let inv_count = 1.0 / (hi - lo) as f64;
-            self.blurred.extend(self.sums.iter().map(|sums| sums.map(|sum| (sum * inv_count) as f32)));
+            out.extend(self.sums.iter().map(|&sum| (sum * inv_count) as f32));
         }
     }
+}
 
+/// One core's planes for [`ForegroundScratch::refine`].
+#[derive(Default)]
+struct ForegroundScratch {
+    blur: BoxBlur,
+    image: [Vec<f32>; 3],
+    alpha: Vec<f32>,
+    weighted: Vec<f32>,
+    alpha_blurred: Vec<f32>,
+    fronts: [Vec<f32>; 3],
+    backs: [Vec<f32>; 3],
+    front: Vec<f32>,
+    back: Vec<f32>,
+}
+
+impl ForegroundScratch {
     /// The foreground's RGB bytes at the pixels of `area`.
     fn refine(&mut self, image: &RgbImage, alpha: &AlphaMatte, area: Area) -> Vec<u8> {
+        const EPS: f32 = 1e-5;
         let (w, h) = (image.width, image.height);
-        let color = |i: usize| [0, 1, 2].map(|c| f32::from(image.data[i * 3 + c]) / 255.0);
-        let matte = |i: usize| alpha.alpha_f32[i].clamp(0.0, 1.0);
         let [coarse, fine] = FOREGROUND_WINDOWS;
         let near = area.grown(fine / 2, w, h);
-        let from = near.grown(coarse / 2, w, h);
+        let all = near.grown(coarse / 2, w, h);
 
-        self.weighted.clear();
-        for row in from.rows(w) {
-            self.weighted.extend(row.map(|i| weigh(matte(i), color(i), color(i))));
+        self.alpha.clear();
+        self.image.iter_mut().for_each(Vec::clear);
+        for row in all.rows(w) {
+            self.alpha.extend(alpha.alpha_f32[row.clone()].iter().map(|a| a.clamp(0.0, 1.0)));
+            let pixels = image.data[row.start * 3..row.end * 3].as_chunks::<3>().0;
+            for (c, plane) in self.image.iter_mut().enumerate() {
+                plane.extend(pixels.iter().map(|pixel| LEVELS[usize::from(pixel[c])]));
+            }
         }
-        self.blur(from, near, coarse);
-        self.weighted.clear();
-        for (row, blurred) in near.rows(w).zip(self.blurred.chunks_exact(near.x1 - near.x0)) {
-            self.weighted.extend(row.zip(blurred).map(|(i, blurred)| {
-                let (front, back) = estimate(color(i), matte(i), blurred);
-                weigh(matte(i), front, back)
-            }));
+        for c in 0..3 {
+            self.fronts[c].clone_from(&self.image[c]);
+            self.backs[c].clone_from(&self.image[c]);
         }
-        self.blur(near, area, fine);
-        let mut out = Vec::with_capacity(self.blurred.len() * 3);
-        for (row, blurred) in area.rows(w).zip(self.blurred.chunks_exact(area.x1 - area.x0)) {
-            for (i, blurred) in row.zip(blurred) {
-                let (front, _) = estimate(color(i), matte(i), blurred);
-                out.extend(front.map(|v| (v * 255.0).round_ties_even() as u8));
+
+        for (ksize, from, to) in [(coarse, all, near), (fine, near, area)] {
+            self.weighted.clear();
+            for y in from.y0..from.y1 {
+                self.weighted.extend_from_slice(row_of(&self.alpha, all, from, y));
+            }
+            self.blur.run(&self.weighted, from, to, ksize, &mut self.alpha_blurred);
+            for c in 0..3 {
+                self.weighted.clear();
+                for y in from.y0..from.y1 {
+                    let given = row_of(&self.fronts[c], from, from, y).iter().zip(row_of(&self.alpha, all, from, y));
+                    self.weighted.extend(given.map(|(&front, &a)| front * a));
+                }
+                self.blur.run(&self.weighted, from, to, ksize, &mut self.front);
+                self.weighted.clear();
+                for y in from.y0..from.y1 {
+                    let given = row_of(&self.backs[c], from, from, y).iter().zip(row_of(&self.alpha, all, from, y));
+                    self.weighted.extend(given.map(|(&back, &a)| back * (1.0 - a)));
+                }
+                self.blur.run(&self.weighted, from, to, ksize, &mut self.back);
+
+                let width = to.x1 - to.x0;
+                let rows = self.front.chunks_exact_mut(width).zip(self.back.chunks_exact_mut(width));
+                for (y, ((front, back), blurred)) in (to.y0..).zip(rows.zip(self.alpha_blurred.chunks_exact(width))) {
+                    let given = row_of(&self.image[c], all, to, y).iter().zip(row_of(&self.alpha, all, to, y)).zip(blurred);
+                    for ((f, b), ((&image, &a), &blurred)) in front.iter_mut().zip(back).zip(given) {
+                        let blurred = blurred.clamp(0.0, 1.0);
+                        let front = (f.max(0.0) / (blurred + EPS)).clamp(0.0, 1.0);
+                        let back = (b.max(0.0) / ((1.0 - blurred) + EPS)).clamp(0.0, 1.0);
+                        *f = (front + a * (image - a * front - (1.0 - a) * back)).clamp(0.0, 1.0);
+                        *b = back;
+                    }
+                }
+                std::mem::swap(&mut self.fronts[c], &mut self.front);
+                std::mem::swap(&mut self.backs[c], &mut self.back);
+            }
+        }
+
+        // Up here a float's last bits count whole numbers, so the sum rounds as `round_ties_even` does, without its call.
+        let byte = |v: f32| (v * 255.0 + 8_388_608.0).to_bits() as u8;
+        let mut out = vec![0; self.fronts[0].len() * 3];
+        for (c, plane) in self.fronts.iter().enumerate() {
+            for (pixel, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(plane) {
+                pixel[c] = byte(v);
             }
         }
         out
