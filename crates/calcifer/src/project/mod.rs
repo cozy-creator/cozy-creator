@@ -937,7 +937,7 @@ fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
 
 /// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
 fn went(api: &Api, ids: &[String]) {
-    for id in ids { left(api, id); }
+    for id in ids { left(api, id, None); }
     if let (Ok(Some(link)), Ok(runtime)) = (api.calcifer.link("local"), tokio::runtime::Handle::try_current()) {
         let ids = ids.to_vec();
         runtime.spawn(async move {
@@ -1590,8 +1590,9 @@ fn moved_to(api: &Api, open: &Project) -> Option<PathBuf> {
 }
 
 /// Project `id` isn't where it was open any more: Calcifer stops following its runs (`retire_project`), and what opens it where it is now
-/// takes up what went on (`Projects::open`).
-pub(crate) fn left(api: &Api, id: &str) {
+/// takes up what went on (`Projects::open`). `from`: only if it wasn't opened anew since that opening of it.
+pub(crate) fn left(api: &Api, id: &str, from: Option<&RunOwner>) {
+    if from.is_some_and(|from| api.calcifer.open_elsewhere(from)) { return; }
     let open = api.projects.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade);
     if api.calcifer.has_runs(id) || open.as_ref().is_some_and(|open| at_work(api, open)) {
         let moved = open.and_then(|open| Some((open.root.clone(), moved_to(api, &open)?)));
@@ -1600,7 +1601,7 @@ pub(crate) fn left(api: &Api, id: &str) {
         if moved.is_some() { *known = moved; }
     }
     crate::runs::files::leave(id, None);
-    api.calcifer.folder_moved(id);
+    api.calcifer.folder_moved(id, from);
 }
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
@@ -1610,7 +1611,7 @@ fn stop(api: &Api, open: &Arc<Project>) -> Result<(), Error> {
     let _one = open.stopping.lock().expect("stopping lock");
     let still = api.projects.open.lock().expect("projects lock").get(&open.id).is_some_and(|now| now.as_ptr() == Arc::as_ptr(open));
     if !still { return Ok(()); }
-    left(api, &open.id);
+    left(api, &open.id, None);
     open.stops();
     api.projects.lingering.lock().expect("lingering lock").retain(|_, held| !Arc::ptr_eq(&held.project, open));
     crate::events::release_project_readers(&open.id);
@@ -7344,7 +7345,7 @@ impl Walk {
     fn in_place(&self) -> Result<(), Error> {
         if self.project.in_place() { return Ok(()); }
         let (root, api) = (&self.project.root, self.host.api());
-        if !api.calcifer.open_elsewhere(&RunOwner::of(&self.project, &api.calcifer)) { left(&api, &self.project.id); }
+        left(&api, &self.project.id, Some(&RunOwner::of(&self.project, &api.calcifer)));
         Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
     }
 

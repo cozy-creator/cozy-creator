@@ -907,6 +907,7 @@ impl Calcifer {
         if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner)&&prior.in_place(),None=>true})) {
             return Err(StoreError::Protected("active_run_owner_ambiguous".into()));
         }
+        let late=ids.iter().filter(|id|routes.get(*id).is_some_and(|prior|prior.as_ref().is_some_and(|prior|!prior.same_view(&owner)))).cloned().collect();
         let fresh={
             let mut owners=lock(&self.project_owners);
             let fresh=!owners.get(owner.project_id()).is_some_and(|open|open.attached&&open.is(&owner));
@@ -915,6 +916,8 @@ impl Calcifer {
         };
         routes.extend(ids.into_iter().map(|id|(id,Some(owner.clone()))));
         drop(routes);
+        // What still follows them for the folder that's gone would end there, and nobody would follow them here: this opening does it anew.
+        self.stop_following(&late);
         // Driver/export admission is idempotent.
         // Only what is routed: a run being recorded is driven by its submitter, one not yet owned once a later attach routes it.
         // None of it goes on before what its last lock ended is written down (`end_unrecorded`).
@@ -951,9 +954,9 @@ impl Calcifer {
         lock(&self.project_owners).get(id).and_then(project::OpenProject::owner)
     }
 
-    /// Whether `owner`'s project is open in another folder now, and there: it was moved from `owner`'s.
+    /// Whether `owner`'s project was opened anew since. Asks no folder.
     pub(crate) fn open_elsewhere(&self, owner: &project::RunOwner) -> bool {
-        self.owner_of(owner.project_id()).is_some_and(|now| !now.same_view(owner) && now.in_place())
+        lock(&self.project_owners).get(owner.project_id()).is_some_and(|now| now.another(owner))
     }
 
     /// The projects open now.
@@ -965,10 +968,9 @@ impl Calcifer {
     fn owners(&self) -> Vec<project::RunOwner> {
         let (live, gone): (Vec<_>, Vec<_>) = self.live_owners().into_iter().partition(project::RunOwner::in_place);
         for owner in gone {
-            if self.open_elsewhere(&owner) { continue; }
             match self.api.get().and_then(Weak::upgrade) {
-                Some(api) => project::left(&api, owner.project_id()),
-                None => self.retire_project(owner.project_id()),
+                Some(api) => project::left(&api, owner.project_id(), Some(&owner)),
+                None => { self.retire(owner.project_id(), Some(&owner), |_| ()); }
             }
         }
         live
@@ -1335,16 +1337,15 @@ impl Calcifer {
     }
 
 
-    /// `project`'s folder isn't where its runs began (`moved_from_under`): it's let go (`retire_project`). Whoever follows one of them
+    /// `project`'s folder isn't where its runs began (`moved_from_under`): it's let go (`retire`). Whoever follows one of them
     /// hears what it waits for, said last: the driver that goes on with it takes that back (`scope_there`).
-    pub(crate) fn folder_moved(&self, project: &str) {
-        let (now, runs) = (store::now_ms(), self.routed(project));
-        let driven: Vec<RunId> = {
-            let drivers = lock(&self.drivers);
-            runs.iter().filter(|id| drivers.contains_key(*id)).cloned().collect()
-        };
-        lock(&self.left_behind).extend(runs.into_iter().map(|id| (id, now)));
-        self.retire_project(project);
+    pub(crate) fn folder_moved(&self, project: &str, from: Option<&project::RunOwner>) {
+        let (now, mut driven) = (store::now_ms(), vec![]);
+        self.retire(project, from, |ids| {
+            let runs: Vec<RunId> = ids.iter().filter_map(|id| RunId::try_from(id.clone()).ok()).collect();
+            driven = { let drivers = lock(&self.drivers); runs.iter().filter(|id| drivers.contains_key(*id)).cloned().collect() };
+            lock(&self.left_behind).extend(runs.into_iter().map(|id| (id, now)));
+        });
         for id in &driven { self.waiting(id, LET_GO.into()); }
     }
 
@@ -1363,10 +1364,8 @@ impl Calcifer {
     fn waits_for_folder(&self, id: &RunId) -> bool {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
         let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
-        // Open where it is now already: nothing is taken from there.
-        if self.open_elsewhere(&owner) { return true; }
         let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
-        project::left(&api, owner.project_id());
+        project::left(&api, owner.project_id(), Some(&owner));
         true
     }
 
@@ -1387,17 +1386,42 @@ impl Calcifer {
 
     /// `project` is let go: its runs' routes go, and what drives and exports them here stops where it stands, as at `close`. Their machines
     /// go on with them, and the project's next open takes them up (`attach_project`).
-    pub(crate) fn retire_project(&self, project: &str) {
-        let ids:HashSet<_>=lock(&self.run_owners).iter().filter_map(|(id,owner)|owner.as_ref().filter(|owner|owner.project_id()==project).map(|_|id.clone())).collect();
-        lock(&self.run_owners).retain(|id,_|!ids.contains(id));
-        lock(&self.project_owners).remove(project);
+    pub(crate) fn retire_project(&self, project: &str) { self.retire(project, None, |_| ()); }
+
+    /// `retire_project`, but not if the project was opened anew since `from`, whose folder is gone. `leaving` hears its runs before anybody
+    /// can take them up.
+    fn retire(&self, project: &str, from: Option<&project::RunOwner>, leaving: impl FnOnce(&HashSet<String>)) {
+        let ids = {
+            let mut routes=lock(&self.run_owners);
+            {
+                let mut owners=lock(&self.project_owners);
+                if from.is_some_and(|from|owners.get(project).is_some_and(|now|now.another(from))) { return; }
+                owners.remove(project);
+            }
+            let ids:HashSet<_>=routes.iter().filter_map(|(id,owner)|owner.as_ref().filter(|owner|owner.project_id()==project).map(|_|id.clone())).collect();
+            leaving(&ids);
+            routes.retain(|id,_|!ids.contains(id));
+            self.stop_driving(&ids);
+            ids
+        };
         lock(&self.live).retain(|id,_|!ids.contains(id.as_str()));
+        // Not under `run_owners`: `next_exports` reads a journal with its lock held, and everybody would wait for a drive that doesn't answer.
         self.retire_exports(&ids);
-        lock(&self.drivers).retain(|id,driver| { if ids.contains(id.as_str()) { driver.task.abort(); false } else { true } });
         lock(&self.warm).clear();
         for behind in lock(&self.behind).values_mut() { behind.retain(|id,_|!ids.contains(id)); }
         crate::project::purge::forget(&self.store, project);
         if let Some(api) = self.api() { api.enhancer.forget(project); }
+    }
+
+    fn stop_driving(&self, ids: &HashSet<String>) {
+        lock(&self.drivers).retain(|id,driver| { if ids.contains(id.as_str()) { driver.task.abort(); false } else { true } });
+    }
+
+    /// What drives and exports runs `ids` stops where it stands.
+    fn stop_following(&self, ids: &HashSet<String>) {
+        if ids.is_empty() { return; }
+        self.stop_driving(ids);
+        self.retire_exports(ids);
     }
 
     /// Existing accepted work can settle after viewing closes. This never
