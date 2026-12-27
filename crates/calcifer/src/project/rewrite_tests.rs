@@ -233,16 +233,20 @@ fn a_picture_approved_by_its_hash_is_on_the_disk() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = stage(root.path()).await;
-        landed(&project, "Frame", 1, "c");
+        landed(&project, "Performer", 2, "c");
         let (path, hash) = (format!("files/{}.png", "c".repeat(64)), "c".repeat(64));
         let at = project.folder.dir.join(&path);
-        let approve = async || super::approve(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"name": "Frame", "version": hash}).to_string()))).await;
+        let approve = async || super::approve(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"name": "Performer", "version": hash}).to_string()))).await;
         project.folder.unsure().insert(path);
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
         // Nothing is refused to root.
-        if std::fs::File::open(&at).is_err() { assert!(approve().await.is_err()); }
+        if std::fs::File::open(&at).is_err() {
+            let refused = approve().await.map(drop).unwrap_err().0;
+            assert!(refused.message.contains("Permission denied"), "{refused:?}");
+        }
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(approve().await.is_ok() && project.folder.unsure().is_empty());
+        assert_eq!(approve().await.map_err(|refused| refused.0).unwrap().number, 2);
+        assert!(project.folder.unsure().is_empty());
         api.down().await.unwrap();
     });
 }
