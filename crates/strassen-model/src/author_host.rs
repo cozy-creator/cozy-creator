@@ -2030,7 +2030,8 @@ impl HostAuthorSession {
 
             let clean_exit = out.is_ok() || matches!(out, Err(AuthorError::Paused { .. }));
             if clean_exit {
-                sess_guard.settle_request_keep_warm();
+                // It ends with another stage than the next one starts with, which would have to give its memory back first.
+                sess_guard.settle_request_keep_warm(false);
             } else {
                 sess_guard.drain_ephemeral_keep_pinned();
             }

@@ -59,6 +59,12 @@ pub(super) struct PinnedWeightCache<V> {
     target_step: Option<u64>,
 }
 
+/// Whether a weight belongs to a model that `plan` reads, without being named there.
+fn beside<W>(plan: &BTreeMap<WeightKey, W>) -> impl Fn(&WeightKey) -> bool {
+    let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
+    move |key| slots.contains(key.0.as_str()) && !plan.contains_key(key)
+}
+
 /// When a model's weights (those of a slot) were read.
 #[derive(Default)]
 struct ModelReads {
@@ -105,9 +111,8 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
 
     /// Bytes of the weights that `plan` doesn't name, of the models it reads.
     pub(super) fn bytes_beside<W>(&self, plan: &BTreeMap<WeightKey, W>) -> u64 {
-        let slots: BTreeSet<&str> = plan.keys().map(|(slot, _)| slot.as_str()).collect();
-        let beside = self.entries.iter().filter(|(key, _)| slots.contains(key.0.as_str()) && !plan.contains_key(*key));
-        beside.map(|(_, e)| e.bytes).sum()
+        let beside = beside(plan);
+        self.entries.iter().filter(|(key, _)| beside(key)).map(|(_, e)| e.bytes).sum()
     }
 
     pub(super) fn insert(&mut self, key: WeightKey, buf: V, bytes: u64) {
@@ -261,6 +266,23 @@ impl<V: PinnedAllocation> PinnedWeightCache<V> {
             }
         }
         removed
+    }
+
+    /// [`Self::idle_victims`] for a step whose plan leaves room for the weights that only other steps of its model read: of
+    /// its model those leave first that it `reads` itself, as it copies them in.
+    pub(super) fn idle_victims_for<W>(
+        &self,
+        target: u64,
+        reads: Option<&BTreeMap<WeightKey, W>>,
+        stays: impl Fn(&WeightKey) -> bool,
+    ) -> BTreeSet<WeightKey> {
+        let Some(reads) = reads else { return self.idle_victims(target, stays) };
+        let beside = beside(reads);
+        let mut victims = self.idle_victims(target, |key| stays(key) || beside(key));
+        let freed: u64 = victims.iter().map(|key| self.entries[key].bytes).sum();
+        let more = self.idle_victims(target.saturating_sub(freed), |key| stays(key) || victims.contains(key));
+        victims.extend(more);
+        victims
     }
 
     pub(super) fn clear(&mut self) {
@@ -568,6 +590,29 @@ mod tests {
         }
     }
 
+    /// By size alone the output matrix left for a prompt's larger step, and with it blocks that the last step loaded again.
+    #[test]
+    fn what_only_other_steps_read_leaves_after_what_the_step_copies_in() {
+        let mut cache = PinnedWeightCache::new();
+        let key = |slot: &str, name: &str| (slot.to_owned(), name.to_owned());
+        let weights = [("picture", "c", 1), ("chat", "a", 2), ("chat", "b", 2), ("chat", "matrix", 5), ("chat", "stays", 9)];
+        for (slot, name, bytes) in weights {
+            cache.insert(key(slot, name), Arc::new(()), bytes);
+        }
+        for step in [&weights[..1], &weights[1..], &weights[4..]] {
+            cache.begin_step();
+            assert!(step.iter().all(|&(slot, name, _)| cache.read(&key(slot, name))));
+        }
+        let reads = ["a", "b", "stays"].map(|name| (key("chat", name), ())).into();
+        let leave = |target, reads: Option<&BTreeMap<_, ()>>| -> Vec<String> {
+            let victims = cache.idle_victims_for(target, reads, |key| key.1 == "stays");
+            victims.into_iter().map(|(_, name)| name).collect()
+        };
+        assert_eq!(leave(5, None), ["matrix", "c"]);
+        assert_eq!(leave(5, Some(&reads)), ["a", "b", "c"]);
+        assert_eq!(leave(6, Some(&reads)), ["a", "b", "matrix", "c"]);
+    }
+
     #[test]
     fn other_models_weights_leave_first_then_those_passed_over_then_the_block_just_read() {
         let mut card = Card::new(8);
@@ -749,6 +794,35 @@ mod tests {
         assert_eq!((be.resident_pinned_weight_count(), be.stats().pinned_bytes_uploaded_total), (3, loaded));
         be.config.oom_limit_bytes = Some(least);
         run(&mut be).unwrap();
+    }
+
+    /// Once a request that ended near the limit threw away what it had worked with, and the next one made it again. Fails if that
+    /// comes back, or if whoever lacks room gets weights before it.
+    #[test]
+    fn what_a_request_worked_with_stays_until_somebody_lacks_room() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        be.set_retain_pinned_within_budget(true);
+        for b in 0..3 {
+            be.insert_weight_f32("model", format!("a.{b}"), &vec![1.0; 256]);
+        }
+        let (g, ladder, inputs) = three_layers("model", "a", 16);
+        be.config.oom_limit_bytes = Some(ladder.primary().unwrap().peak_total_vram_bytes);
+        let request = |be: &mut LiveExecBackend| {
+            OomStepDownRunner::run(&g, &ladder, be, &inputs).unwrap();
+            be.settle_request_keep_warm(true);
+            (be.stats().total_device_allocations, be.stats().pinned_bytes_uploaded_total)
+        };
+        let first = request(&mut be);
+        assert_eq!(request(&mut be), first, "the second one has it all");
+        let worked_with = be.idle_scratch_bytes();
+        assert!(worked_with > 0);
+        be.reclaim_idle_storage(worked_with);
+        assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
+
+        // The next one of an image model starts with another stage.
+        OomStepDownRunner::run(&g, &ladder, &mut be, &inputs).unwrap();
+        be.settle_request_keep_warm(false);
+        assert_eq!((be.idle_scratch_bytes(), be.resident_pinned_weight_count()), (0, 3));
     }
 
     /// The GPU in a step, and RAM where a tensor should have gone there before it.
