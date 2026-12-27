@@ -897,7 +897,7 @@ export class Client {
 
   /** Asset `name`'s renders that wait for room for their prompt's rewriter go with the prompt as it was written (cl-1762). */
   async asWritten(id: string, name: string, once?: AbortSignal): Promise<void> {
-    await this.send(`${asset(id, name)}/as-written`, { method: "POST" }, { once })
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */

@@ -4479,7 +4479,6 @@ async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String,
     };
     let takes = |walk: &mut folder::Owed| walk.asks.iter_mut().flat_map(|ask| &mut ask.takes).filter(|take| waiting.contains(&take.key)).for_each(|take| take.no_enhance = true);
     project.folder.update_walk(|walk| takes(&mut walk.walk)).map_err(Refusal)?;
-    project.walker.lock().expect("walker lock").quotables.iter_mut().filter(|(key, _)| waiting.contains(*key)).for_each(|(_, quoted)| quoted.rewrite = None);
     project.asked.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
@@ -6376,6 +6375,12 @@ impl Walk {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let pending: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
             walker.quotables.retain(|key, _| pending.contains(key.as_str()) || kept(key));
+            // A rewrite refused for want of room holds its render only while the same is to rewrite it.
+            for unsent in &unsent {
+                if let Some(quoted) = walker.quotables.get_mut(&unsent.key) {
+                    quoted.rewrite = quoted.rewrite.take().filter(|rewrite| rewrite.mode == unsent.rewriter);
+                }
+            }
             walker.quotables.clone()
         };
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
@@ -6430,10 +6435,13 @@ impl Walk {
         // What each function never ran on a machine is timed by its release's benchmarks there (cl-1024).
         placement::benched(&api, jobs.iter().map(|(_, job)| job).chain(ahead.iter().map(|(_, job)| job)), pictures.iter_mut());
         let position: HashMap<usize, usize> = jobs.iter().enumerate().map(|(at, (unsent_at, _))| (unsent[*unsent_at].id, at)).collect();
-        let mut planned = vec![];
+        let (mut planned, mut rewrites) = (vec![], vec![]);
         for (at, job) in &jobs {
             let unsent = &unsent[*at];
-            let machines: Vec<usize> = job.on.iter().filter_map(|on| plan::index(&pictures, on)).collect();
+            // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
+            let rewrite = placement::rewrite_without_room(job, &pictures, now);
+            let machines: Vec<usize> = job.on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
+            rewrites.push(rewrite);
             let mut priors = vec![];
             for &m in &machines {
                 priors.push(placement::prior(&api, &pictures[m], job).await);
@@ -6463,9 +6471,8 @@ impl Walk {
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
         let mut walker = self.project.walker.lock().expect("walker lock");
-        for ((at, job), placement) in jobs.iter().zip(placed) {
+        for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
-            let rewrite = placement::rewrite_without_room(job, &pictures, now);
             // It may go elsewhere now: what held it back is no longer so (cl-1676).
             if walker.unable.get(&unsent.key).is_some_and(|held| held.on != job.on) {
                 walker.unable.remove(&unsent.key);
@@ -6478,7 +6485,7 @@ impl Walk {
                     crate::private_io::diagnose(&self.folder().dir, || format!("{} waits; fetched ahead on {on}, {how}: {}", unsent.key, said(&placement.offers)));
                 }
             };
-            let Some((_, chosen)) = placement.chosen.filter(|_| rewrite.is_none()) else {
+            let Some((_, chosen)) = placement.chosen else {
                 walker.placed.remove(&unsent.key);
                 walker.starts.remove(&unsent.key);
                 // A waiting job none of its machines was planned for goes where a ready one would at its turn: the first of them that can
@@ -6502,7 +6509,7 @@ impl Walk {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
-                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
                             }
                             let ways = if held.offer.short_bytes > 0 { placement::ways_out(&held.offer, now_ms()) } else { String::new() };
                             roomless.push(Told::Warning { message: format!("{}: {}{ways}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
@@ -6560,7 +6567,7 @@ impl Walk {
                 crate::private_io::diagnose(&self.folder().dir, || format!("{} goes to {}: {quoted}", unsent.key, chosen.machine));
             }
             // Elsewhere for a disk without room for it, as its machines quote it now or as it waited for room: said in a line, once.
-            let short = placement::roomless(&placement.offers).or(was_held.as_ref().filter(|held| held.short_bytes > 0)).filter(|short| short.machine != chosen.machine);
+            let short = placement::roomless(&placement.offers).or(was_held.as_ref().filter(|held| held.short_bytes > 0 && !held.roomless.as_ref().is_some_and(|disk| disk.rewriter.is_some()))).filter(|short| short.machine != chosen.machine);
             if let Some(short) = short.filter(|_| was_held.is_some() || walker.placed.get(&unsent.key).is_none_or(|was| was.soonest.machine != chosen.machine)) {
                 let message = format!("{}: {}", unsent.asset, placement::elsewhere_line(short, &chosen.machine, "render"));
                 roomless.push(Told::Said { message, name: Some(unsent.asset.clone()) });
@@ -6663,7 +6670,7 @@ impl Walk {
 
     /// Whether job `key` waits for room for `rewriting`, its prompt's rewrite, which was just refused for want of it: by the plan's own
     /// quote, which it's then held by until a machine has it (`placement::rewrite_without_room`).
-    async fn rewrite_waits(&self, key: &str, target: &Target, rewriting: Option<crate::enhance::Rewriting>) -> bool {
+    async fn rewrite_waits(&self, key: &str, target: &Target, mode: &EnhancerMode, rewriting: Option<crate::enhance::Rewriting>) -> bool {
         let Some(rewriting) = rewriting else { return false };
         let api = self.host.api();
         let hub = crate::runs::hub(&api, &target.hub);
@@ -6676,8 +6683,9 @@ impl Walk {
         };
         let named = package.estimated(function);
         let rewrite = placement::Job { key: format!("{key}-rewrite"), target: named.clone(), function: named, models, ..Default::default() };
+        let rewrite = placement::Rewrite { mode: mode.clone(), rewriter, job: Arc::new(rewrite) };
         let mut job = match self.project.walker.lock().expect("walker lock").quotables.get(key) {
-            Some(job) => placement::Job { on: self.wider(target), rewrite: Some((rewriter, Arc::new(rewrite))), ..job.clone() },
+            Some(job) => placement::Job { on: self.wider(target), rewrite: Some(rewrite), ..job.clone() },
             None => return false,
         };
         let now = now_ms();
@@ -7740,7 +7748,7 @@ impl Walk {
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { no_room: true, .. }) if self.rewrite_waits(&key, &target, prompt().rewriting()).await => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { no_room: true, .. }) if self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await => {
                                     self.project.walker.lock().expect("walker lock").again.insert(key.clone());
                                     return Ok(());
                                 }

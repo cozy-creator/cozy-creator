@@ -15,6 +15,7 @@ use std::{
 use api::{
     room,
     calcifer::{MachineEstimate, On, project::Removable},
+    canonical_prompt::EnhancerMode,
     error::{Error, Kind},
     estimate::References,
     hub::cards,
@@ -338,8 +339,18 @@ pub(crate) struct Job {
     pub cost: Option<Arc<::needs::Cost>>,
     /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
     pub preferred_machines: Vec<String>,
-    /// Its prompt's rewrite, once that was refused for want of room, and its rewriter's name (`rewrite_without_room`).
-    pub rewrite: Option<(String, Arc<Job>)>,
+    /// Its prompt's rewrite, once that was refused for want of room (`rewrite_without_room`).
+    pub rewrite: Option<Rewrite>,
+}
+
+/// A render's rewrite of its prompt, as its machines are quoted it.
+#[derive(Clone, Debug)]
+pub(crate) struct Rewrite {
+    /// What was to rewrite it then: in Settings that can change while the render waits.
+    pub mode: EnhancerMode,
+    /// That model's or function's name.
+    pub rewriter: String,
+    pub job: Arc<Job>,
 }
 
 /// When one machine would run one job, on this computer's clock.
@@ -1247,13 +1258,13 @@ pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
 /// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own
 /// models have none. Those aren't offered for removal, as it needs them right after. None: it can, or nothing says it can't.
 pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Option<Offer> {
-    let (rewriter, rewrite) = job.rewrite.as_ref()?;
+    let rewrite = job.rewrite.as_ref()?;
     let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
-    let offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(rewrite, Prior::default())], now)).collect();
+    let offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&rewrite.job, Prior::default())], now)).collect();
     let mut short = roomless(&offers).filter(|_| offers.iter().all(Offer::unable))?.clone();
     if let Some(disk) = short.roomless.as_mut().map(Arc::make_mut) {
         disk.keep(job.models.iter().map(|read| read.model.as_str()));
-        disk.rewriter = Some(rewriter.clone());
+        disk.rewriter = Some(rewrite.rewriter.clone());
     }
     Some(short)
 }

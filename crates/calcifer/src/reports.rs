@@ -115,6 +115,12 @@ impl Machines {
         lock(&self.reports.prompt_enhancer).clone()
     }
 
+    /// Prompts are rewritten with `mode` from now on. A render that waits for room for another rewriter goes on (cl-1762).
+    fn rewrites_with(&self, mode: EnhancerMode) {
+        *lock(&self.reports.prompt_enhancer) = mode;
+        self.calcifer.machine_changed();
+    }
+
     pub(crate) fn settings(&self) -> Settings {
         let (dev, use_ssh) = *lock(&self.dev_ssh);
         let send_performance_data = self.reports.send.load(Ordering::Relaxed);
@@ -165,7 +171,7 @@ impl Machines {
         )?;
         if let Some(mode) = next_enhancer {
             config::set_prompt_enhancer(&self.home, &mode)?;
-            *lock(&self.reports.prompt_enhancer) = mode;
+            self.rewrites_with(mode);
         }
         self.reports.send.store(settings.send_performance_data, Ordering::Relaxed);
         *lock(&self.dev_ssh) = (settings.dev, settings.use_ssh);
@@ -191,8 +197,7 @@ impl Machines {
                 applied_live = true;
             }
             "calcifer.prompt_enhancer" => {
-                let mode = parsed.calcifer.prompt_enhancer.unwrap_or_default();
-                *lock(&self.reports.prompt_enhancer) = mode;
+                self.rewrites_with(parsed.calcifer.prompt_enhancer.unwrap_or_default());
                 applied_live = true;
             }
             "dev" | "calcifer.use_ssh" => {
