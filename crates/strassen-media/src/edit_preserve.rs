@@ -4224,9 +4224,10 @@ mod tests {
                     // Localized dark edited subject (`core`).
                     dit_pixels.extend_from_slice(&[30, 30, 30]);
                 } else if d <= 36.0 {
-                    // Soft darkening cast shadow (-18 u8, ~6.6 ΔE < changed=10.0) across the
-                    // outer feather ring (`d in 29..=31` has `m_high == 0, m_low > 0`).
-                    let o = (182 + pore / 2) as u8;
+                    // Soft darkening cast shadow (-22 u8, ~8.0 ΔE: strictly inside [6.0, 10.0) on
+                    // every pore pixel so `lab_shift` skips it while 2-band outer feather ring
+                    // `d in 28.5..=31.0` (`m_high == 0, m_low > 0`) transfers the negative residual).
+                    let o = (178 + pore) as u8;
                     dit_pixels.extend_from_slice(&[o, o, o]);
                 } else {
                     dit_pixels.extend_from_slice(&[s, s, s]);
