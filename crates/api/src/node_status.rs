@@ -156,7 +156,7 @@ pub struct NodeStatus {
     /// Distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty when unread.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub os_release: String,
-    /// Host memory in bytes; 0 when unread.
+    /// Memory the node may use in bytes: its host's, or less where a container's limit is; 0 when unread.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub memory_bytes: u64,
     pub phase: NodePhase,

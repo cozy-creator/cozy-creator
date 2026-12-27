@@ -1825,7 +1825,7 @@ platform: string,
  */
 os_release?: string,
 /**
- * Host memory in bytes; 0 when unread.
+ * Memory the node may use in bytes: its host's, or less where a container's limit is; 0 when unread.
  */
 memory_bytes?: number, phase: NodePhase,
 /**
