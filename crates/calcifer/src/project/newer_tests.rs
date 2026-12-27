@@ -26,8 +26,8 @@ use crate::{compaction, rentals::RenderOrder};
 const NEW: &str = "from_a_newer_cozy";
 const BOX: &str = "lantern";
 /// Words that a save takes from somewhere else, or that this test's writes: what stood there goes, known or not.
-const WRITTEN_ANEW: [&str; 9] = [
-    "document.assets.*.held_media[]", "document.assets.*.name", "document.assets.*.versions.*.file_exts.*", "document.boxes.*.fields.prompt", "document.head_order[]",
+const WRITTEN_ANEW: [&str; 10] = [
+    "document.assets.*.held_media[]", "document.assets.*.name", "document.assets.*.versions.*.file_exts.*", "document.boxes.*.fields.prompt", "document.boxes.*.field_order[]", "document.head_order[]",
     "document.history.*.record.uid", "document.identity.name", "lock_files.record.ext", "walk.record.walk.messages[].text",
 ];
 /// Rows made of the document's, which each commit writes with it.
