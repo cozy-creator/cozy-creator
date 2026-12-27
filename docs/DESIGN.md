@@ -894,15 +894,15 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 
 #### F. The precision of the picture VAEs (`cr-709`, `cr-702`)
 
-FP16 keeps three bits more than BF16, so a decoded picture is nearer to F32, and overflows above 65,504. Each FP16 VAE therefore has a second slot, `<slot>_bf16`, which costs nothing until it's read: a result that isn't finite, or a convolution cuDNN doesn't take in FP16, runs again there (`vae::in_fp16_or_bf16`; SeedVR2 does it for each tile). The FP16 weights are converted once when the VAE is mounted and kept (`CheckpointWeightStore::convert_slot`). FP16 `Conv2d` runs on cuDNN in the workspace its plan has for it (`cudnn_conv2d_f16_planned`) and has no other kernel. Measured on an RTX PRO 4500, `sm120`, from one portrait, one cut-out and one blank picture:
+FP16 keeps three bits more than BF16, so a decoded picture is nearer to F32, and overflows above 65,504. Each FP16 VAE therefore has a second slot, `<slot>_bf16`, which costs nothing until it's read: a result that isn't finite, or a 2D convolution cuDNN doesn't take in FP16, runs again there (`vae::in_fp16_or_bf16`). SeedVR2, whose convolutions are 3D, does so for each tile, and only for a result that isn't finite. The FP16 weights are converted once when the VAE is mounted and kept (`CheckpointWeightStore::convert_slot`). FP16 `Conv2d` runs on cuDNN in the workspace its plan has for it (`cudnn_conv2d_f16_planned`) and has no other kernel. Measured on an RTX PRO 4500, `sm120`, from one portrait, one cut-out and one blank picture:
 
 | VAE | here | its makers | decoded, against F32 (BF16, FP16) | highest value (encoder, decoder) |
 |---|---|---|---|---|
 | `AutoencoderKLFlux2`, FLUX.3 Klein | FP16 | F32 (BFL `flux-3-image-klein` `bfc8889a44`, `src/flux3/pipeline.py:54`; Diffusers `flux3.md:26`) | 61.8 dB, 79.1 dB | 282, 324 |
 | the same, Ideogram 4.6 | FP16 | BF16 (`ideogram4.6` `8d4685de27`, `run_inference.py:277`; Diffusers `pipeline_ideogram4_6.py:66`) | as above | as above |
-| `AutoencoderKLQwenImage21`, `texture-fix-vae@0.3.0` | FP16 | BF16 (Diffusers `qwenimage.md`) | opaque 54.9 dB, 73.4 dB; RGBA 47.5 dB, 60.6 dB | 48, 56; `qwen-image-2.1@0.1.0` overflows on transparent pictures |
+| `AutoencoderKLQwenImage21`, `texture-fix-vae@0.3.0` | FP16 | BF16 (Diffusers `qwenimage21.md:26`) | opaque 54.9 dB, 73.4 dB; RGBA 47.5 dB, 60.6 dB | 48, 56; `qwen-image-2.1@0.1.0` overflows on transparent pictures |
 | SeedVR2's `CausalVideoVAE` | FP16, as before | BF16 | 60.2 dB, 79.1 dB | 5,864, 16,318: four times below the limit |
-| H3's picture decoder (H3-Image, P-H3-Image) | the weights' type; the sum from block to block, `norm1/2` and `scale1/2` in F32 (`cr-666`) | the same (Diffusers `autoencoder_kl_minimax_h3_image.py:400`) | | |
+| H3's picture decoder (H3-Image, P-H3-Image) | the weights' type; the sum from block to block, `norm1/2` and `scale1/2` in F32 (`cr-666`) | H3-Image the same (Diffusers `autoencoder_kl_minimax_h3_image.py:527`); P-H3-Image only the encoder, `quant_conv` and `proj_out` in F32 (`autoencoder_kl_p_image_oss.py:509`) | | |
 
 ---
 
