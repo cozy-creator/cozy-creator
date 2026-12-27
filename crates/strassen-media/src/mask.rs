@@ -667,7 +667,7 @@ pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbIma
 /// The two window widths of `FB_blur_fusion_foreground_estimator_2` (`ZhengPeng7/BiRefNet/image_proc.py`).
 const FOREGROUND_WINDOWS: [usize; 2] = [90, 6];
 /// Side of the squares that the cores share.
-const FOREGROUND_TILE: usize = 128;
+const FOREGROUND_TILE: usize = 192;
 /// A pixel this close to `alpha == 1` keeps its bytes: the estimate is off by at most `2 * (1 - alpha)`, under half a level.
 const FOREGROUND_SOLID: f32 = 1.0 / 1024.0;
 
@@ -724,7 +724,7 @@ fn row_of(plane: &[f32], whole: Area, part: Area, y: usize) -> &[f32] {
 }
 
 /// `byte / 255`.
-const LEVELS: [f32; 256] = {
+static LEVELS: [f32; 256] = {
     let mut levels = [0.0; 256];
     let mut byte = 0;
     while byte < 256 {
