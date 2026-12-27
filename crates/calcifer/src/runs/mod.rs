@@ -2959,7 +2959,7 @@ pub(crate) mod tests {
                     let (kept, ..) = landed(of_landing(&row.out_dir).unwrap(), &made, &out.join("by-hand.mp4")).unwrap();
                     assert_eq!(there(), "film 1", "{step}, {boxed}");
                     if step == "in the record" {
-                        let recorded = shot.store().exported(shot.run.as_str(), &film.name, 0, film.rev, &kept, Default::default()).unwrap();
+                        let recorded = shot.store().exported(shot.run.as_str(), &film.name, 0, film.rev, &kept.unwrap(), Default::default()).unwrap();
                         shot.api.calcifer.publish(&shot.run, recorded.unwrap().0);
                         assert_eq!(there(), "film 2");
                     }
@@ -2997,6 +2997,39 @@ pub(crate) mod tests {
                 assert!(tidy.await.is_ok(), "{step}, {lost}, {boxed}: {:?}", held());
                 shot.api.down().await.unwrap();
             }
+        });
+    }
+
+    /// Whoever reads the film so far, while the next one takes its place, has it until they're done.
+    #[test]
+    fn a_film_that_is_read_stays_until_it_was_read() {
+        use crate::{project::vault::resolve_path, store::RunJournal as _};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun(dir.path(), false).await;
+            shot.makes(1, &shot.sent(1, 1).await, &[]);
+            shot.makes(2, &shot.sent(2, 2).await, &["video"]);
+            shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
+            let row = shot.row();
+            let film = shot.store().output(shot.run.as_str(), ::api::calcifer::goes::FILM, 0).unwrap().unwrap();
+            let (staged, dest) = (dir.path().join("by-hand.staged"), dir.path().join("by-hand.mp4"));
+            std::fs::write(&staged, "film 2").unwrap();
+            // As `outputs::serve` does it: the row first, then its file.
+            let (begins, begun) = std::sync::mpsc::channel();
+            let read = std::thread::scope(|threads| {
+                let reader = threads.spawn(|| shot.api.calcifer.exports.settled(&(shot.run.clone(), "video".to_owned(), 0), || {
+                    let named = shot.store().output(shot.run.as_str(), "video", 0).unwrap().unwrap().path.unwrap();
+                    begins.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    std::fs::read_to_string(resolve_path(&named).unwrap())
+                }));
+                begun.recv().unwrap();
+                shot.api.calcifer.lands(&row, &film, &staged, &dest);
+                reader.join().unwrap()
+            });
+            assert_eq!(read.unwrap(), "film 1");
+            shot.here("video", 0, "film 2").await;
+            shot.api.down().await.unwrap();
         });
     }
 

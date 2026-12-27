@@ -159,7 +159,7 @@ impl Exports {
     }
 
     /// `read` of `key`'s row and its file, while neither is replaced.
-    fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
+    pub(crate) fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
         let replacing = lock(&self.replacing);
         let _none_begins = self.replaced.wait_while(replacing, |replacing| replacing.contains(key)).unwrap_or_else(|e| e.into_inner());
         read()
@@ -966,7 +966,8 @@ impl Calcifer {
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
             // The first time no row names a file of it yet, so nobody can read the wrong one. One output lands once at a time (`Coming`).
-            let _replacing = item.exported_rev.map(|_| self.exports.replace((run.id.clone(), item.name.clone(), item.index)));
+            // A go's film has none, but takes the place of the one before it.
+            let _replacing = (item.exported_rev.is_some() || item.name == FILM).then(|| self.exports.replace((run.id.clone(), called(&item.name).to_owned(), item.index)));
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
                 // A directory is not replaced by a rename: the old one moves aside first.
