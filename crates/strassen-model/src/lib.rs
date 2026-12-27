@@ -38,8 +38,9 @@ pub use crate::adapters::{
     encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
     load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
     load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
-    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora, read_pdd_plan,
-    safetensors_read_i32, validate_lora_adapter_against_component, validate_lora_against_component,
+    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora,
+    read_checkpoint_component_alphas, read_pdd_plan, safetensors_read_i32,
+    validate_lora_adapter_against_component, validate_lora_against_component,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,

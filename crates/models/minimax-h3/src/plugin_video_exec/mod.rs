@@ -76,7 +76,7 @@ use crate::continuation::{
 };
 use crate::orbit::{compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config};
 use crate::pdd::AdalnPrunedHostTables;
-use crate::plates::PlateMode;
+use crate::plates::{H3AdalnCurveStack, PlateMode};
 use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
@@ -145,16 +145,24 @@ pub(crate) const H3_LATENTS_OUTPUT: &str = "latents";
 // ============================================================================
 
 /// Resolve per-step AdaLN modulation source on `&mut Request<'_>` (`Tables` if pruned/side-file,
-/// else `.reusable()` hoisted `PrecomputedAdalnTables`!).
+/// else `.reusable()` hoisted `PrecomputedAdalnTables`!), applying any active runtime
+/// [`H3AdalnCurveStack`] deltas (`cr-712`).
 pub(super) async fn resolve_adaln_source_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
     tables: Option<Arc<AdalnPrunedHostTables>>,
+    adaln_curves: Option<&H3AdalnCurveStack>,
     plan: &Ref2VaPackedPlan,
     schedule: &H3DualSchedule,
 ) -> AuthorResult<H3AdalnSource> {
     if let Some(tables) = tables {
-        return Ok(H3AdalnSource::Tables(tables));
+        let src = H3AdalnSource::Tables(tables);
+        return match adaln_curves {
+            Some(curves) if !curves.is_empty() => src
+                .with_adaln_curves(curves)
+                .map_err(|e| invalid_op("resolve_adaln_source", e)),
+            _ => Ok(src),
+        };
     }
     if meta.model_cfg.modulation == MinimaxH3Modulation::AdalnPruned {
         return Err(invalid_op(
@@ -196,7 +204,7 @@ pub(super) async fn resolve_adaln_source_on_request(
         .collect();
     // `PrecomputedAdalnTables::compute_on_request` keeps `sinusoid -> linear_1 -> silu -> linear_2 -> silu`
     // in strict F32 and casts `temb` to `DType::Bf16` only after the final `silu` (`cr-669`).
-    let tables = PrecomputedAdalnTables::compute_on_request(
+    let mut tables = PrecomputedAdalnTables::compute_on_request(
         req,
         "model",
         &meta.model_cfg,
@@ -205,6 +213,13 @@ pub(super) async fn resolve_adaln_source_on_request(
         DType::Bf16,
     )
     .await?;
+    if let Some(curves) = adaln_curves
+        && !curves.is_empty()
+    {
+        tables
+            .apply_adaln_curves(curves)
+            .map_err(|e| invalid_op("resolve_adaln_source", e))?;
+    }
     Ok(H3AdalnSource::Precomputed(tables))
 }
 
@@ -2402,6 +2417,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     req,
                     &meta,
                     adapters.adaln_tables.clone(),
+                    adapters.adaln_curves.as_deref(),
                     &plan,
                     &schedule,
                 )

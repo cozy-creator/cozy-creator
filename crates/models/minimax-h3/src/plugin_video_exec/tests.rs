@@ -17,7 +17,9 @@ use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{ModelError, WeightSlots};
 
-use super::adapters::{BoundH3Plate, H3RequestAdapterBundle, resolve_h3_request_adapters};
+use super::adapters::{
+    BoundH3Plate, H3RequestAdapterBundle, finish_h3_adapter_resolution, resolve_h3_request_adapters,
+};
 use super::audio::{
     H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
 };
@@ -653,13 +655,259 @@ fn bound_h3_plate_push_strips_plate_prefixes_for_tensors_and_module_alphas() {
     };
     let mut stack = H3AdapterStack::new();
     bound.push(&mut stack).expect("plate prefixes must strip cleanly and match transformer_ref");
-    let set = stack.into_lora_set();
+    let set = stack.into_lora_set().unwrap();
     let dq = set.deltas_for("transformer_blocks.0.attn.to_q");
     let dk = set.deltas_for("transformer_blocks.0.attn.to_k");
     assert_eq!(dq.len(), 1);
     assert_eq!(dk.len(), 1);
     assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
     assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
+}
+
+#[test]
+fn bound_h3_plate_push_loads_comfyui_kohya_fused_qkv_swiglu_and_handles_curves_lokr_and_self_suppression() {
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+
+    use crate::checkpoints::load_upscale_2k_overlay_from_checkpoint;
+    use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, MODALITY_VIDEO_TAG};
+    use crate::plates::{H3AdapterKind, load_h3_adapter_safetensors};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+    let make_t = |key: &str, dtype: Dtype, shape: Vec<u64>, offset: u64, length: u64| Tensor {
+        key: key.into(),
+        dtype,
+        shape,
+        body: Body::Data(Location { chunk: 0, offset, length }),
+    };
+    let build_f32_ck = |comp_name: &str, tensors_spec: &[(&str, Vec<u64>, Vec<f32>)]| {
+        let mut blob = Vec::new();
+        let mut tf_tensors = Vec::with_capacity(tensors_spec.len());
+        for (key, shape, vals) in tensors_spec {
+            let aligned = blob.len().next_multiple_of(4096);
+            blob.resize(aligned, 0);
+            let offset = blob.len() as u64;
+            for v in vals {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            tf_tensors.push(make_t(key, Dtype::F32, shape.clone(), offset, (vals.len() * 4) as u64));
+        }
+        let chunk = store.put_bytes(&blob).unwrap();
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: Config::new(),
+            tensors: tf_tensors,
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        let id = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        store.checkpoint_by_digest(&id.sha256).unwrap()
+    };
+
+    let primary_bytes = vec![0u8; 4096 * 5];
+    let primary_chunk = store.put_bytes(&primary_bytes).unwrap();
+    let primary_comp = Component {
+        name: "transformer_ref".into(),
+        class: ClassRef::new("cozy", "1", "MiniMaxH3Transformer3DModel"),
+        config: Config::new(),
+        tensors: vec![
+            make_t("transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![2, 2], 0, 8),
+            make_t("transformer_blocks.0.attn.to_k.weight", Dtype::BF16, vec![2, 2], 4096, 8),
+            make_t("transformer_blocks.0.attn.to_v.weight", Dtype::BF16, vec![2, 2], 4096 * 2, 8),
+            make_t("transformer_blocks.0.ff.net.0.proj.weight", Dtype::BF16, vec![4, 2], 4096 * 3, 16),
+            make_t("transformer_blocks.0.ff.net.2.weight", Dtype::BF16, vec![2, 4], 4096 * 4, 16),
+        ],
+        ..Default::default()
+    };
+    let primary_hdr = Header::new(vec![primary_chunk], None, vec![primary_comp], Metadata::new()).unwrap();
+    let primary_id = store.put_bytes(&primary_hdr.to_cbor().unwrap()).unwrap();
+    let primary_ck = store.checkpoint_by_digest(&primary_id.sha256).unwrap();
+
+    // 1. Unconverted ComfyUI (`diffusion_model.blocks.0.attn.qkv_proj`, `mlp.fc1`) +
+    //    Kohya (`lora_unet_blocks_0_mlp_fc2`) plate checkpoint.
+    let plate_ck = build_f32_ck(
+        "lora",
+        &[
+            ("diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", vec![1, 2], vec![1.0, 2.0]),
+            (
+                "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight",
+                vec![6, 1],
+                vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            ),
+            ("diffusion_model.blocks.0.mlp.fc1.lora_A.weight", vec![1, 2], vec![1.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc1.lora_B.weight", vec![4, 1], vec![1.0, 2.0, 3.0, 4.0]),
+            ("lora_unet_blocks_0_mlp_fc2.lora_down.weight", vec![1, 4], vec![1.0, 0.0, 0.0, 1.0]),
+            ("lora_unet_blocks_0_mlp_fc2.lora_up.weight", vec![2, 1], vec![7.0, 8.0]),
+        ],
+    );
+    let bound = BoundH3Plate {
+        mode: PlateMode::CharacterSwap,
+        checkpoint: &plate_ck,
+        primary: &primary_ck,
+    };
+    let mut stack = H3AdapterStack::new();
+    bound
+        .push(&mut stack)
+        .expect("ComfyUI/Kohya fused qkv_proj, mlp.fc1, and lora_unet_ plate must load cleanly");
+    let set = stack.into_lora_set().unwrap();
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_q")[0].up, [10.0, 20.0].as_slice());
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_k")[0].up, [30.0, 40.0].as_slice());
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_v")[0].up, [50.0, 60.0].as_slice());
+    // SwiGLU half-swap: [1, 2, 3, 4] -> [3, 4, 1, 2].
+    assert_eq!(
+        set.deltas_for("transformer_blocks.0.ff.net.0.proj")[0].up,
+        [3.0, 4.0, 1.0, 2.0].as_slice()
+    );
+    assert_eq!(set.deltas_for("transformer_blocks.0.ff.net.2")[0].up, [7.0, 8.0].as_slice());
+
+    // 2. LoKr plate & LoKr-only Regenerate-2K checkpoints must fail loudly with `Error::Unsupported`.
+    let lokr_plate_ck = build_f32_ck(
+        "lora",
+        &[
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w1.weight", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w2.weight", vec![1, 2], vec![2.0, 3.0]),
+        ],
+    );
+    let mut lokr_stack = H3AdapterStack::new();
+    let lokr_plate_err = BoundH3Plate {
+        mode: PlateMode::VfxEdit,
+        checkpoint: &lokr_plate_ck,
+        primary: &primary_ck,
+    }
+    .push(&mut lokr_stack)
+    .unwrap_err();
+    assert!(
+        matches!(lokr_plate_err, strassen::Error::Unsupported(_))
+            && lokr_plate_err.to_string().contains("LoKr"),
+        "expected Unsupported LoKr plate error, got {lokr_plate_err:?}"
+    );
+
+    let mut small_cfg = MinimaxH3Config::fl2va();
+    small_cfg.num_layers = 1;
+    small_cfg.hidden_size = 2;
+    let layout = AdalnTableLayout::new(vec![0.0_f32], vec![(0, MODALITY_VIDEO_TAG)]).unwrap();
+
+    let lokr_reg_ck = build_f32_ck(
+        "fl2va_regenerate",
+        &[
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w1.weight", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w2.weight", vec![1, 2], vec![2.0, 3.0]),
+        ],
+    );
+    let lokr_reg_err = load_upscale_2k_overlay_from_checkpoint(&lokr_reg_ck, &small_cfg, &layout)
+        .err()
+        .expect("LoKr-only fl2va_regenerate must fail loudly, never silently return None");
+    assert!(
+        matches!(lokr_reg_err, strassen::Error::Unsupported(_))
+            && lokr_reg_err.to_string().contains("LoKr"),
+        "expected Unsupported LoKr upscale error, got {lokr_reg_err:?}"
+    );
+
+    // 3. Same-overlay self-curve suppression in `load_upscale_2k_overlay_from_checkpoint`:
+    //    when `fl2va_regenerate` carries pre-baked `norm_out.table` + `adaln_proj.table` AND
+    //    its own `adaln_curve`, curves must NOT be re-emitted (`base + 2 * curve`).
+    let self_baked_reg_ck = build_f32_ck(
+        "fl2va_regenerate",
+        &[
+            ("norm_out.table", vec![1, 2, 2], vec![0.0; 4]),
+            ("transformer_blocks.0.adaln_proj.table", vec![1, 6, 2], vec![11.0; 12]),
+            ("transformer_blocks.0.adaln_curve.table", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("transformer_blocks.0.adaln_curve.lora_A.weight", vec![1, 2], vec![1.0, 0.0]),
+            ("transformer_blocks.0.adaln_curve.lora_B.weight", vec![36, 1], vec![2.0; 36]),
+        ],
+    );
+    let reg_ov =
+        load_upscale_2k_overlay_from_checkpoint(&self_baked_reg_ck, &small_cfg, &layout).unwrap();
+    assert!(reg_ov.adaln_tables.is_some());
+    assert!(
+        reg_ov.adaln_curves.is_none(),
+        "self-baked fl2va_regenerate overlay must suppress its own adaln_curves"
+    );
+
+    // 4. `PrecomputedAdalnTables::apply_adaln_curves` vs `AdalnPrunedHostTables::with_adaln_curves`
+    //    parity & `finish_h3_adapter_resolution` baking curves once into `AdalnPrunedHostTables`.
+    let curve_bytes = strassen_model::encode_f32_safetensors(
+        &BTreeMap::new(),
+        &[
+            ("adaln_t_table", &[2, 2][..], &[1.0f32, 0.0, 0.0, 1.0][..]),
+            ("blocks.0.adaln_proj.linear.lora_A.weight", &[1, 2][..], &[1.0f32, 0.0][..]),
+            ("blocks.0.adaln_proj.linear.lora_B.weight", &[36, 1][..], &[2.0f32; 36][..]),
+        ],
+        1 << 20,
+    )
+    .unwrap();
+    let curve_loaded =
+        load_h3_adapter_safetensors("curve_only", H3AdapterKind::User, &curve_bytes, 0.5).unwrap();
+    let mut curve_stack = H3AdapterStack::new();
+    curve_stack.push(curve_loaded);
+    let curve_parts = curve_stack.into_parts();
+    assert!(curve_parts.has_adaln_curves());
+
+    let base_tables = Arc::new(
+        AdalnPrunedHostTables::new(layout, 2, vec![0.0; 4], vec![vec![10.0; 12]]).unwrap(),
+    );
+    let curves_arc = Arc::new(curve_parts.adaln_curves);
+    let parity_layout = AdalnTableLayout::new(
+        vec![0.0_f32, 0.25_f32, 1.0_f32],
+        vec![(0, 0), (1, 1), (2, 2)],
+    )
+    .unwrap();
+    let parity_base_rows = vec![10.0_f32; 3 * 12];
+    let pruned_parity = AdalnPrunedHostTables::new(
+        parity_layout,
+        2,
+        vec![0.0; 3 * 4],
+        vec![parity_base_rows.clone()],
+    )
+    .unwrap()
+    .with_adaln_curves(&curves_arc)
+    .unwrap();
+    let mut precomputed_parity = crate::runner::PrecomputedAdalnTables {
+        hidden_size: 2,
+        timestep_to_idx: BTreeMap::from([
+            (crate::runner::canonical_f32_bits(0.0), 0),
+            (crate::runner::canonical_f32_bits(0.25), 1),
+            (crate::runner::canonical_f32_bits(1.0), 2),
+        ]),
+        norm_out_f32: vec![0.0; 3 * 4],
+        pair_to_row: BTreeMap::from([((0, 0), 0), ((1, 1), 1), ((2, 2), 2)]),
+        block_rows_f32: vec![parity_base_rows],
+    };
+    precomputed_parity.apply_adaln_curves(&curves_arc).unwrap();
+    for (t, tag) in [(0.0_f32, 0u8), (0.25, 1), (1.0, 2)] {
+        assert_eq!(
+            precomputed_parity.lookup_block_row(0, t, tag).unwrap(),
+            pruned_parity.lookup_block_row(0, t, tag).unwrap(),
+            "PrecomputedAdalnTables and AdalnPrunedHostTables curve parity mismatch at t={t}, tag={tag}"
+        );
+    }
+
+    let resolved = finish_h3_adapter_resolution(
+        vec!["curve_test".into()],
+        Arc::new(curve_parts.lora_set),
+        Some(curves_arc),
+        H3RequestAdapterBundle {
+            adaln_tables: Some(base_tables),
+            ..Default::default()
+        },
+        &small_cfg,
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]
+        .downcast_ref::<H3RequestAdapterBundle>()
+        .unwrap();
+    // Curve delta = 0.5 * (2.0 * 1.0) = +1.0 added onto base 10.0 -> 11.0!
+    assert!(bundle.adaln_curves.is_none(), "baked curves must not be double-applied");
+    let baked_row = bundle
+        .adaln_tables
+        .as_ref()
+        .unwrap()
+        .lookup_block_row(0, 0.0, MODALITY_VIDEO_TAG)
+        .unwrap();
+    assert!(baked_row.iter().all(|&v| (v - 11.0).abs() < 1e-6), "got {baked_row:?}");
 }
 
 #[test]

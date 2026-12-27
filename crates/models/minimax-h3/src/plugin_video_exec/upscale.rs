@@ -447,7 +447,15 @@ async fn run_upscale_denoise_pass<'r>(
     packed_plan.video_latents = video_latents;
     packed_plan.audio_latents = audio_latents;
     packed_plan.build_timestep_plan(schedule).map_err(|e| invalid_op("build_timestep_plan", e))?;
-    let adaln_src = resolve_adaln_source_on_request(req, meta, adapters.adaln_tables.clone(), packed_plan, schedule).await?;
+    let adaln_src = resolve_adaln_source_on_request(
+        req,
+        meta,
+        adapters.adaln_tables.clone(),
+        adapters.adaln_curves.as_deref(),
+        packed_plan,
+        schedule,
+    )
+    .await?;
     let out = denoise_h3_ref2va_on_request(
         req, &meta.model_cfg, packed_plan, schedule, H3TextCondInput::Device(hs_dev), None,
         &adaln_src, attn_policy, &meta.outlier_key_blocks, meta.block_norm_weights.as_deref(),
