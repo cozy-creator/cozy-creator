@@ -31,7 +31,8 @@ struct Took {
     /// When it ran, in ms.
     at: std::ops::Range<f64>,
     looks_first: bool,
-    empty_card: bool,
+    /// Only a record says it.
+    empty_card: Option<bool>,
     /// In their order.
     stages: Vec<Stage>,
     ran: f64,
@@ -152,7 +153,7 @@ impl Took {
         }
         if let Some(held) = ms(&measured["memory"]["driver"][0], "before_bytes") {
             took.looks_first |= held < EMPTY_CARD_BYTES;
-            took.empty_card = held < EMPTY_CARD_BYTES;
+            took.empty_card = Some(held < EMPTY_CARD_BYTES);
         }
         for (what, value) in [("the card's power limit", &measured["memory"]["driver"][0]["power_limit_w"]), ("the memory limit", &measured["memory_limit_bytes"])] {
             if !value.is_null() {
@@ -191,7 +192,7 @@ impl Took {
         of.extend(run["gpu_width"].as_u64().map(|gpus| ("how many GPUs", gpus.to_string())));
         of.extend((!steps.is_empty()).then(|| ("the number of steps", steps.join(", "))));
         of.extend((!sizes.is_empty()).then(|| ("the picture's size", sizes.join(", "))));
-        Some(Self { of, waited: ((started - created) / 1000.0).max(0.0), downloaded, machine: run["machine"].as_str().map(str::to_owned), at: started..started + ran * 1000.0, looks_first: lead > QUICK_S, empty_card: false, stages, ran })
+        Some(Self { of, waited: ((started - created) / 1000.0).max(0.0), downloaded, machine: run["machine"].as_str().map(str::to_owned), at: started..started + ran * 1000.0, looks_first: lead > QUICK_S, empty_card: None, stages, ran })
     }
 
     fn stage(&self, name: &str) -> Option<&Stage> {
@@ -231,7 +232,8 @@ impl Side {
         let warmth: Vec<Warmth> = runs
             .iter()
             .map(|run| {
-                if follows(run) && !run.empty_card {
+                // Its machine can have been restarted since the one before it.
+                if follows(run) && !run.empty_card.unwrap_or(run.looks_first) {
                     Warmth::Warm
                 } else if run.looks_first {
                     Warmth::LooksFirst
@@ -331,14 +333,7 @@ fn rows(before: &Side, after: &Side) -> Vec<Row> {
     ];
     for name in names {
         let judged = if [LOADING, DOWNLOADING].contains(&name) { Judged::Never } else if first.contains(&name) { Judged::Often } else { Judged::Work };
-        let mut whole = row(name, judged, &|run| run.stage(name).map(|stage| stage.secs));
-        // One side doesn't have it at all.
-        for (secs, side) in [(&mut whole.before, before), (&mut whole.after, after)] {
-            if secs.is_empty() {
-                secs.resize(side.runs.len(), 0.0);
-            }
-        }
-        rows.push(whole);
+        rows.push(row(name, judged, &|run| Some(run.stage(name).map_or(0.0, |stage| stage.secs))));
         let steps = |side: &Side| side.runs.iter().find_map(|run| run.stage(name)?.all_steps()).map(<[f64]>::len);
         if let (Some(count), Some(_)) = (steps(before), steps(after)) {
             rows.push(row("  its first step", Judged::Often, &|run| run.stage(name)?.all_steps()?.first().copied()));
@@ -410,10 +405,11 @@ fn said(before: &Side, after: &Side) -> String {
         let _ = writeln!(out, "Left out: {left_out} that may have had models to load.");
     }
     let unjudged = "and not the first stage, the first step or the whole, where a model may have been read in again";
+    let more = format!("For more give as many runs on one side as on the other: two, or {} for 5 % and under a memory limit, where the second isn't settled yet.", ENOUGH + 1);
     if before.warmth.min(after.warmth) < Warmth::Warm {
-        let _ = writeln!(out, "A run is warm if another one given for its side ran before it on its machine. Without that a stage is judged beyond 25 % and 1.5 s (3 s if it looks like a first run), the steps after the first beyond 10 % and 0.5 s, no longer time on the side that's less warm, {unjudged}. Give two runs a side for more, or {} for 5 %.", ENOUGH + 1);
+        let _ = writeln!(out, "A run is warm if another one given for its side ran before it on its machine. Without that a stage is judged beyond 25 % and 1.5 s (3 s if it looks like a first run), the steps after the first beyond 10 % and 0.5 s, no longer time on the side that's less warm, {unjudged}. {more}");
     } else if before.runs.len().min(after.runs.len()) < ENOUGH {
-        let _ = writeln!(out, "With fewer than {ENOUGH} warm runs a side only differences beyond 10 % and half a second are judged, {unjudged}.");
+        let _ = writeln!(out, "With fewer than {ENOUGH} warm runs a side only differences beyond 10 % and half a second are judged, {unjudged}. {more}");
     }
     out
 }
@@ -466,15 +462,19 @@ mod tests {
     /// and on another card two pictures 2.3 and 5.0 s.
     #[test]
     fn what_first_runs_differ_in_is_no_verdict() {
-        let first = |prompt: f64, pictures: f64, decoder: f64| {
+        let first = |hour: f64, prompt: f64, pictures: f64, decoder: f64| {
             let (steps, a, b, c) = ([20.1, 6.9, 6.9, 6.9], 3.5 + prompt, 3.5 + prompt + pictures, 3.5 + prompt + pictures + 68.0);
-            printed("RTX 5090", 0.0, c + decoder, &[(0.1, "loading minimax-h3 (61.3GB) on GPU 0"), (3.5, "encoding prompt"), (a, "encoding reference images"), (b, "denoising"), (c, "decoding")], &[("denoising", &steps)])
+            printed_at(hour, "RTX 5090", 0.0, c + decoder, &[(0.1, "loading minimax-h3 (61.3GB) on GPU 0"), (3.5, "encoding prompt"), (a, "encoding reference images"), (b, "denoising"), (c, "decoding")], &[("denoising", &steps)])
         };
-        let (before, after) = (side(&[first(3.8, 2.3, 11.8)]), side(&[first(9.9, 5.0, 9.7)]));
+        let (before, after) = (side(&[first(0.0, 3.8, 2.3, 11.8)]), side(&[first(1.0, 9.9, 5.0, 9.7)]));
         let text = said(&before, &after);
         assert!(text.contains("No stage is clearly slower or faster.") && text.contains("its 3 more steps"), "{text}");
+        // Two programs tried in turn, their machine restarted for each: the second runs are first runs too.
+        let (twice, others) = ([0.0, 2.0].map(|hour| first(hour, 3.8, 2.3, 11.8)), [1.0, 3.0].map(|hour| first(hour, 9.9, 5.0, 9.7)));
+        let text = said(&side(&twice), &side(&others));
+        assert!(text.contains("No stage is clearly slower or faster.") && text.contains("before: 2 runs, not warm by the look of it"), "{text}");
         // A decoder that takes half as long again shows even so.
-        let text = said(&before, &side(&[first(3.8, 2.3, 18.8)]));
+        let text = said(&before, &side(&[first(1.0, 3.8, 2.3, 18.8)]));
         assert!(text.contains("Slower: decoding."), "{text}");
     }
 
@@ -558,7 +558,7 @@ mod tests {
             let mut run = record(450, 1);
             run["measurements"]["memory"]["driver"][0]["before_bytes"] = json!(held);
             let took = Took::of_record(&run).unwrap();
-            assert_eq!((took.empty_card, took.looks_first), (empty, empty));
+            assert_eq!((took.empty_card, took.looks_first), (Some(empty), empty));
         }
         let one = |watts, seed| Side::of(vec![Took::of_record(&record(watts, seed)).unwrap()]);
         let text = said(&one(450, 1), &one(450, 2));
