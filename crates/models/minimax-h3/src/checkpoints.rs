@@ -576,15 +576,18 @@ fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
 }
 
 /// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim
-/// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion, returning
-/// the native activation [`strassen::DType`] matching its stored ViT/CNN block weights:
-/// - Preserves (and promotes when needed) ViT decoder residual-stream LayerScale (`scale1`/`scale2`),
-///   normalization (`norm1`/`norm2`/`norm_out`), and boundary projection (`post_quant_conv`,
-///   `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never downcasting `F32` norms or
-///   LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own type: 36 blocks over all of
-///   its frames in `F32` make decoding nearly half as long again, without a visible gain.
-/// - Aligns only tiny (`<= 262_144` elements) mismatched block biases and encoder tensors via a
-///   single batched parallel `read_targets_host` call.
+/// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion on decoder
+/// blocks, returning the native activation [`strassen::DType`]:
+/// - On encoder slots (`slot.contains("encoder")`): the whole encoder and `quant_conv` in `F16`, whatever the checkpoint
+///   holds. That's 54 to 64 dB from upstream's `F32`, where the VAE itself loses about 38, and `BF16` is 13 to 17 dB
+///   further away (`cr-685`).
+/// - On decoder slots: preserves (and promotes when needed) ViT decoder residual-stream LayerScale
+///   (`scale1`/`scale2`), normalization (`norm1`/`norm2`/`norm_out`), and boundary projection
+///   (`post_quant_conv`, `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never
+///   downcasting `F32` norms or LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own
+///   type: 36 blocks over all of its frames in `F32` make decoding nearly half as long again, without a visible gain.
+/// - Aligns only tiny (`<= 262_144` elements) mismatched decoder block biases via a single batched
+///   parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -612,37 +615,28 @@ pub fn mount_h3_vae_on_store(
                 && (t.key.starts_with("encoder.") || t.key.starts_with("quant_conv.")))
                 && matches!(t.body, tensorfs::format::Body::Encoded { .. })
         });
-    let native = if has_encoded {
+    let native = if is_encoder_slot {
+        strassen::DType::Fp16
+    } else if has_encoded {
         strassen::DType::Bf16
     } else {
-        let probe = if is_encoder_slot {
-            comp.tensors
-                .iter()
-                .find(|t| t.key == "encoder.down_blocks.0.resnets.0.conv1.weight")
-                .or_else(|| comp.tensors.iter().find(|t| t.key == "encoder.conv_in.weight"))
-                .or_else(|| {
-                    comp.tensors
-                        .iter()
-                        .find(|t| t.key.starts_with("encoder.") && t.key.ends_with(".weight"))
+        let probe = comp
+            .tensors
+            .iter()
+            .find(|t| t.key == "decoder.transformer_blocks.0.attn.to_q.weight")
+            .or_else(|| {
+                comp.tensors.iter().find(|t| {
+                    t.key.starts_with("decoder.transformer_blocks.")
+                        && t.key.ends_with(".attn.to_q.weight")
                 })
-        } else {
-            comp.tensors
-                .iter()
-                .find(|t| t.key == "decoder.transformer_blocks.0.attn.to_q.weight")
-                .or_else(|| {
-                    comp.tensors.iter().find(|t| {
-                        t.key.starts_with("decoder.transformer_blocks.")
-                            && t.key.ends_with(".attn.to_q.weight")
-                    })
-                })
-                .or_else(|| comp.tensors.iter().find(|t| t.key == "decoder.proj_in.weight"))
-                .or_else(|| comp.tensors.iter().find(|t| t.key == "post_quant_conv.weight"))
-                .or_else(|| {
-                    comp.tensors
-                        .iter()
-                        .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
-                })
-        };
+            })
+            .or_else(|| comp.tensors.iter().find(|t| t.key == "decoder.proj_in.weight"))
+            .or_else(|| comp.tensors.iter().find(|t| t.key == "post_quant_conv.weight"))
+            .or_else(|| {
+                comp.tensors
+                    .iter()
+                    .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
+            });
         match probe.map(|t| &t.dtype) {
             Some(tensorfs::format::Dtype::F32) => strassen::DType::F32,
             Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
@@ -663,7 +657,10 @@ pub fn mount_h3_vae_on_store(
         {
             return None;
         }
-        if !is_encoder_slot && !(video && meta.key.starts_with("decoder.transformer_blocks.")) {
+        if is_encoder_slot {
+            return (meta.dtype != want_tfs).then(|| want_tfs.clone());
+        }
+        if !(video && meta.key.starts_with("decoder.transformer_blocks.")) {
             if is_h3_vit_decoder_f32_tensor(&meta.key) {
                 let paired_encoded = meta.key.strip_suffix(".bias").is_some_and(|stem| {
                     comp.tensors.iter().any(|t| {
@@ -853,11 +850,11 @@ mod tests {
             assert_eq!(ws.resolve("video_decoder", key).unwrap().encoding, encoding, "{key}");
         }
 
+        // The encoder is in FP16 throughout, whatever the checkpoint holds.
         let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae", false).unwrap();
-        assert_eq!(enc_dt, strassen::DType::Bf16);
-        assert_eq!(
-            ws.resolve("vae_encoder", "encoder.down_blocks.0.resnets.0.norm1.weight").unwrap().encoding,
-            WeightEncoding::Bf16
-        );
+        assert_eq!(enc_dt, strassen::DType::Fp16);
+        for key in ["encoder.down_blocks.0.resnets.0.conv1.weight", "encoder.down_blocks.0.resnets.0.norm1.weight"] {
+            assert_eq!(ws.resolve("vae_encoder", key).unwrap().encoding, WeightEncoding::F16, "{key}");
+        }
     }
 }

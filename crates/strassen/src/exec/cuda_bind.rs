@@ -69,6 +69,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cudnn_conv3d_bf16_ex" | "conv3d_bf16" => (OpTag::Conv3d, BF16),
         "cudnn_conv3d_f16_ex" | "conv3d_f16" => (OpTag::Conv3d, FP16),
         "cudnn_conv3d_f32_ex" | "conv3d_f32" => (OpTag::Conv3d, F32),
+        "cudnn_conv3d_ndhwc_bf16" => (OpTag::CausalConv3d, BF16),
+        "cudnn_conv3d_ndhwc_f16" => (OpTag::CausalConv3d, FP16),
         "cuda_backend::elementwise" => (OpTag::Elementwise, DENSE),
         "cuda_backend::quick_gelu" => (OpTag::QuickGelu, DENSE),
         "cuda_backend::expand" => (OpTag::Expand, ANY),
@@ -1323,6 +1325,31 @@ fn check_operands(
             )?;
             let per_out = in_channels * kernel[0] * kernel[1] * kernel[2];
             check_weight(weight, x.dtype, out_channels * per_out)?;
+            check_weights(&[bias.as_ref()], x.dtype, *out_channels)
+        }
+        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+            ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
+                format!("causal_conv3d takes 1 or 2 inputs and gives 1 output, got {} and {}", ins.len(), outs.len())
+            })?;
+            let (x, y) = (ins[0], outs[0]);
+            let expect = crate::exec::graph::causal_conv3d_shape(&x.shape, *out_channels, *kernel, *stride, *edges);
+            ensure(
+                x.layout == Layout::Contiguous && x.shape.last() == Some(in_channels) && x.dtype == y.dtype && expect.as_ref() == Some(&y.shape),
+                || format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape),
+            )?;
+            if let Some(sum) = ins.get(1) {
+                same(sum, y, "causal_conv3d's second input")?;
+            }
+            ensure(in_channels.is_multiple_of(8) || norm.is_none() && *edges == [0; 4] && kernel[0] == 1, || {
+                format!("{in_channels} channels can't be padded with channels last: not a multiple of 8")
+            })?;
+            if let Some(norm) = norm {
+                ensure(norm.groups > 0 && in_channels.is_multiple_of(norm.groups), || {
+                    format!("{in_channels} channels do not split into {} groups", norm.groups)
+                })?;
+                check_weights(&[Some(&norm.weight), Some(&norm.bias)], x.dtype, *in_channels)?;
+            }
+            check_weight(weight, x.dtype, out_channels * in_channels * kernel.iter().product::<usize>())?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
         OpKind::Elementwise(ElementwiseOp::ScaleBy) => {
