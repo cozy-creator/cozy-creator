@@ -1327,12 +1327,12 @@ fn check_operands(
             check_weight(weight, x.dtype, out_channels * per_out)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
-        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
             ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
                 format!("causal_conv3d takes 1 or 2 inputs and gives 1 output, got {} and {}", ins.len(), outs.len())
             })?;
             let (x, y) = (ins[0], outs[0]);
-            let expect = crate::exec::graph::causal_conv3d_shape(&x.shape, *out_channels, *kernel, *stride, *edges);
+            let expect = crate::exec::graph::causal_conv3d_shape(&x.shape, *out_channels, *kernel, *stride, *front, *edges);
             ensure(
                 x.layout == Layout::Contiguous && x.shape.last() == Some(in_channels) && x.dtype == y.dtype && expect.as_ref() == Some(&y.shape),
                 || format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape),
@@ -1340,7 +1340,7 @@ fn check_operands(
             if let Some(sum) = ins.get(1) {
                 same(sum, y, "causal_conv3d's second input")?;
             }
-            ensure(in_channels.is_multiple_of(8) || norm.is_none() && *edges == [0; 4] && kernel[0] == 1, || {
+            ensure(in_channels.is_multiple_of(8) || norm.is_none() && *edges == [0; 4] && *front == 0, || {
                 format!("{in_channels} channels can't be padded with channels last: not a multiple of 8")
             })?;
             if let Some(norm) = norm {
