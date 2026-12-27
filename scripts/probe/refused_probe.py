@@ -4,7 +4,7 @@ for function in about["functions"]:
     fields = function["request"]["fields"]
     if function["name"] == "ask": continue
     for turn in (field["type"]["list"] for field in fields if field["name"] == "messages"): turn["fields"] += [optional("calls", CALLS, default=[]), optional("call", "str", default="")]
-    fields += [optional("tools", MAP)]; function["result"]["fields"] += [optional("items", {"union": [{"list": {"map": {"key": "str", "value": "any"}}}, "null"]})]
+    fields += [optional("tools", MAP), optional("schema", MAP)]; function["result"]["fields"] += [optional("items", {"union": [{"list": {"map": {"key": "str", "value": "any"}}}, "null"]})]
 (d/"interface.json").write_text(json.dumps(about))
 p = Project(h, "plain", True); installed(p); env = h.env() | {"PATH": f"{Path(h.binary).parent}:{os.environ['PATH']}"}; OUT = T / "refused-out"
 def script(name, *args):
