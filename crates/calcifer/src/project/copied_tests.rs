@@ -1387,8 +1387,8 @@ async fn a_late_open_doesnt_bring_a_moved_projects_old_folder_back() {
     off(&api).await;
 }
 
-/// An open that's still at it finds its project where it was moved meanwhile, by hand or by a rename in Cozy: it doesn't take itself for a copy
-/// of that one, whose id and whose runs under way stay as they are.
+/// An open that has read which project it has finds it where it was moved meanwhile, by hand or by a rename in Cozy: it doesn't take itself for a
+/// copy of that one, whose id and whose runs under way stay as they are.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
     for in_cozy in [false, true] {
@@ -1398,17 +1398,21 @@ async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
         let api = computer(temp.path());
         let going = asked(&api, &was).await;
         until(|| api.projects.now_open().is_empty()).await;
-        // As `Projects::open` goes, stopped before it asks which project it has.
         let place = Place::of(&was);
         let late = tokio::task::block_in_place(|| Folder::open_with(&was, api.machines.hubs.home(), |folder| {
             // As a load that brings something up to date leaves it.
             folder.update_lock(|_| ())?;
+            // As `identify_loaded` goes, stopped once it has read this.
+            let (kept, code, keys, review) = (folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?);
             match in_cozy {
                 true => drop(vault::relocate(&api, &was, &vault::Relocation::Rename(now.clone()))?),
                 false => std::fs::rename(&was, &now).unwrap(),
             }
             assert_eq!(api.projects.open(&api, &now)?.id, id);
-            identify_loaded(&api, folder, &place).map(drop)
+            identify_with(&api, &was, kept, code, keys, review, &|| place.still(), |keep| match keep {
+                Keep::Identity { id, name, code } => folder.set_identity(id, name, code),
+                Keep::Key { key, fresh } => folder.set_key_now(key, fresh).map(drop),
+            }).map(drop)
         }));
         let opened = api.projects.open(&api, &now).unwrap().id.clone();
         // What a machine has of a project that's nowhere goes as the machine starts.
@@ -1461,9 +1465,13 @@ async fn a_project_moved_again_and_again_stays_known() {
         std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { indexed(&api).unwrap(); })
     }).chain((0..2).map(|_| {
         let (api, over) = (api.clone(), over.clone());
-        std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { let _ = private_upload_root(&api, "moved-often"); })
+        let runtime = tokio::runtime::Handle::current();
+        std::thread::spawn(move || {
+            let _runtime = runtime.enter();
+            while !over.load(std::sync::atomic::Ordering::Relaxed) { let _ = private_upload_root(&api, "moved-often"); }
+        })
     })).collect();
-    let going = asked_of(&api, &at, None);
+    let going = asked(&api, &at).await;
     let mut lost = vec![];
     for round in 0..40 {
         let next = temp.path().join(format!("moved_{round}"));
