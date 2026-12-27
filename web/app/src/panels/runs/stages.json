@@ -4,6 +4,8 @@
   "stages": [
     { "match": "denoise", "says": "Denoising", "phase": "working", "counts": "step" },
     { "match": "denoising", "says": "Denoising", "phase": "working", "counts": "step" },
+    { "match": "denoising a short turn first", "says": "A short turn first", "phase": "working", "counts": "step" },
+    { "match": "denoising the long turn", "says": "Then the long one", "phase": "working", "counts": "step" },
     { "match": "paused", "says": "Paused", "phase": "paused", "counts": "step" },
     { "match": "generating image", "says": "Rendering the image", "phase": "working", "counts": "step" },
     { "match": "generate", "says": "Rendering the image", "phase": "working", "counts": "step" },

@@ -32,6 +32,11 @@ pub const ORBIT_DURATION_S: u32 = H3_ORB360_DURATION_S;
 pub const ORBIT_GENERATED_FRAMES: u32 = H3_ORB360_ALIGNED_FRAMES;
 /// Final emitted looping frame count (`362 - 1 = 361`; last frame duplicates frame 0 and is dropped).
 pub const ORBIT_LOOP_FRAMES: u32 = ORBIT_GENERATED_FRAMES - 1;
+/// The turn of 5 s that Orbit makes first. ORB360 was trained on up to 124 frames and keeps to one turn there; over 15 s it turned a
+/// portrait round twice (cr-700).
+pub const ORBIT_SHORT_FRAMES: u32 = 124;
+/// Into how many parts the way round is divided: the long turn is held to the short one between every two of them.
+const ORBIT_PARTS: u32 = 8;
 /// Every frame is an I-frame (`GOP = 1`) so interactive scrubbers jump to any angle immediately.
 pub const ORBIT_KEYFRAME_INTERVAL: u32 = 1;
 /// Thumbnail dimensions used for seam PSNR (`96 × 54` greyscale, matching `loopcut.py`).
@@ -141,10 +146,12 @@ pub fn extract_orbit_extra_words(prompt: &str) -> String {
     }
 }
 
-/// Build the exact 6-section `ORB360_CW` trained caption matching `packages/orbit/orbit/__init__.py::caption`:
+/// Build the 6-section `ORB360_CW` caption, in the form the LoRA was trained with:
 /// `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:` (with the
 /// 4 azimuth milestones and frozen-scene directive), `overall_soundscape:\nN/A`, and
 /// `non_diegetic_music:\nN/A`.
+///
+/// A real scene's words name no weather, ground or plants: H3 sees the picture, and draws what the words name into it.
 pub fn build_orbit_caption(
     subject: &str,
     extra_words: &str,
@@ -186,17 +193,15 @@ pub fn build_orbit_caption(
         }
         OrbitBackdrop::Scene => {
             let where_clause = "in the real environment shown in <Picture 1>".to_owned();
-            let kept_clause = "its environment, weather and light".to_owned();
+            let kept_clause = "its environment and light".to_owned();
             let scene = format!(
-                "The shot begins from <Picture 1>, with its exact environment, ground, background, \
-                 weather and light. The camera performs exactly one smooth clockwise 360-degree orbit \
-                 around the completely stationary {s}, at constant radius, constant elevation, constant \
-                 focal length, constant speed, and constant framing, ending at the starting viewpoint. \
-                 The subject remains perfectly rigid and stationary. The surrounding real scene stays in \
-                 place in the world and is revealed consistently as the camera circles, continuing the \
-                 same location, terrain and sky seen in <Picture 1>. Everything in the scene is frozen in \
-                 time: falling snow, rain, dust and particles hang motionless in mid-air; fur, hair, \
-                 feathers, grass, leaves, water and clouds do not move."
+                "The shot begins from <Picture 1>, with its exact environment, background and light. \
+                 The camera performs exactly one smooth clockwise 360-degree orbit around the completely \
+                 stationary {s}, at constant radius, constant elevation, constant focal length, constant \
+                 speed, and constant framing, ending at the starting viewpoint. The subject remains \
+                 perfectly rigid and stationary. The surrounding real scene stays in place in the world \
+                 and is revealed consistently as the camera circles, continuing the same location seen in \
+                 <Picture 1>. Everything in the scene is frozen in time."
             );
             (where_clause, kept_clause, scene)
         }
@@ -302,6 +307,67 @@ pub fn compute_seam_psnr_db(
 }
 
 // ============================================================================
+// Holding the long turn to the short one
+// ============================================================================
+
+/// The frames of the short turn that the long one is held to, each with its frame there. Of a short turn that went counter-clockwise they
+/// are taken backwards: the scene is frozen, so that is the clockwise turn.
+pub fn orbit_holds(clockwise: bool) -> impl Iterator<Item = (u32, u32)> {
+    let at = |frames: u32, part: u32| ((frames - 1) * part + ORBIT_PARTS / 2) / ORBIT_PARTS;
+    (1..ORBIT_PARTS).map(move |part| {
+        (at(ORBIT_SHORT_FRAMES, if clockwise { part } else { ORBIT_PARTS - part }), at(ORBIT_GENERATED_FRAMES, part))
+    })
+}
+
+/// [`turn_direction`] of a turn that went counter-clockwise. Of the five short turns looked at, four were at 0.65 and more, and the one that did at -0.75 (cr-700).
+pub const ORBIT_COUNTER_CLOCKWISE: f64 = -0.3;
+
+/// Which way the camera went round in `frames` (RGB8): up to 1 clockwise as seen from above, down to -1 the other way, about 0 where it
+/// can't be told. Clockwise, what's behind the subject moves to the left and its near side to the right, so both are asked.
+pub fn turn_direction(frames: &[u8], width: usize, height: usize) -> f64 {
+    const COLUMNS: usize = 128;
+    const MOST: isize = 14;
+    // The mean brightness of each column of a band, given in twentieths of the height.
+    let columns = |frame: &[u8], from: usize, to: usize| {
+        let (mut sums, mut counts) = ([0.0f64; COLUMNS], [0.0f64; COLUMNS]);
+        for y in (height * from / 20..height * to / 20).step_by(4) {
+            for (x, rgb) in frame[y * width * 3..(y + 1) * width * 3].chunks_exact(3).enumerate() {
+                sums[x * COLUMNS / width] += 0.299 * f64::from(rgb[0]) + 0.587 * f64::from(rgb[1]) + 0.114 * f64::from(rgb[2]);
+                counts[x * COLUMNS / width] += 1.0;
+            }
+        }
+        std::array::from_fn::<f64, COLUMNS, _>(|c| sums[c] / counts[c].max(1.0))
+    };
+    // How far `span` of the columns moved from one frame to the next, and how clearly.
+    let moved = |a: &[f64; COLUMNS], b: &[f64; COLUMNS], span: std::ops::Range<isize>| {
+        let differs = |by: isize| {
+            let at = span.start.max(span.start - by)..span.end.min(span.end - by);
+            let n = (at.end - at.start) as f64;
+            let mean = |of: &[f64; COLUMNS], by: isize| at.clone().map(|x| of[(x + by) as usize]).sum::<f64>() / n;
+            let (ma, mb) = (mean(a, 0), mean(b, by));
+            at.clone().map(|x| (a[x as usize] - ma - b[(x + by) as usize] + mb).powi(2)).sum::<f64>() / n
+        };
+        let all: Vec<(isize, f64)> = (-MOST..=MOST).map(|by| (by, differs(by))).collect();
+        let (by, least) = all.iter().copied().min_by(|x, y| x.1.total_cmp(&y.1)).unwrap_or((0, 0.0));
+        let most = all.iter().map(|x| x.1).fold(0.0, f64::max);
+        (by, if most > 0.05 { 1.0 - least / most } else { 0.0 })
+    };
+    let sway = |from: usize, to: usize, spans: &[std::ops::Range<isize>]| {
+        let bands: Vec<_> = frames.chunks_exact((width * height * 3).max(1)).map(|frame| columns(frame, from, to)).collect();
+        let (mut left, mut right) = (0.0, 0.0);
+        for (pair, span) in bands.windows(2).flat_map(|pair| spans.iter().map(move |span| (pair, span))) {
+            match moved(&pair[0], &pair[1], span.clone()) {
+                (by, clear) if by < 0 => left += clear,
+                (by, clear) if by > 0 => right += clear,
+                _ => {}
+            }
+        }
+        if left + right > 0.0 { (right - left) / (right + left) } else { 0.0 }
+    };
+    (sway(3, 12, &[45..83]) - sway(0, 9, &[0..38, 90..128])) / 2.0
+}
+
+// ============================================================================
 // Silent GOP=1 MP4 Metadata JSON & End-to-End Orbit Orchestration Plan
 // ============================================================================
 
@@ -370,6 +436,8 @@ pub struct OrbitOrchestrationPlan {
     pub milestones: [OrbitMilestone; 4],
     /// Exact 6-section `ORB360_CW` prompt passed to H3 `Ref2VA`.
     pub caption: String,
+    /// The same for the short turn, with its times.
+    pub short_caption: String,
     /// Exact MP4 container metadata JSON (`{"orbit": {"degrees": 360, "direction": "cw", "loops": true}}`).
     pub metadata_json: serde_json::Value,
     /// Always `1` (all-intra GOP=1 for instant canvas angle scrubbing).
@@ -391,6 +459,7 @@ pub fn plan_orbit_turn(
     let extra_words = extract_orbit_extra_words(prompt);
     let milestones = orbit_milestones(ORBIT_GENERATED_FRAMES)?;
     let caption = build_orbit_caption(subject_mention, &extra_words, ORBIT_GENERATED_FRAMES, backdrop)?;
+    let short_caption = build_orbit_caption(subject_mention, &extra_words, ORBIT_SHORT_FRAMES, backdrop)?;
     let orb360 = Orb360Spec::default();
     Ok(OrbitOrchestrationPlan {
         trunk: MinimaxH3Variant::Ref2va,
@@ -402,6 +471,7 @@ pub fn plan_orbit_turn(
         loop_frames: ORBIT_LOOP_FRAMES,
         milestones,
         caption,
+        short_caption,
         metadata_json: orbit_metadata_json(),
         keyframe_interval: ORBIT_KEYFRAME_INTERVAL,
         silent: true,
@@ -411,6 +481,25 @@ pub fn plan_orbit_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A wall with stripes behind a subject with others: turned round either way, and standing still.
+    #[test]
+    fn a_turns_direction_is_told_from_what_moves_which_way() {
+        let (w, h) = (256usize, 160usize);
+        let turn = |wall: isize, subject: isize| -> Vec<u8> {
+            (0..12isize).flat_map(|n| (0..w * h).flat_map(move |i| {
+                let (x, inside) = ((i % w) as isize, (90..166).contains(&(i % w)));
+                let phase = x - n * if inside { subject } else { wall };
+                let value = (120.0 + 70.0 * (phase as f64 / if inside { 7.0 } else { 11.0 }).sin() + 30.0 * (phase as f64 / 3.7).sin()) as u8;
+                [value; 3]
+            })).collect()
+        };
+        assert!(turn_direction(&turn(-6, 4), w, h) > 0.6);
+        assert!(turn_direction(&turn(6, -4), w, h) < -0.6);
+        assert_eq!(turn_direction(&turn(0, 0), w, h), 0.0);
+        assert_eq!(orbit_holds(true).collect::<Vec<_>>(), [(15, 45), (31, 90), (46, 135), (62, 181), (77, 226), (92, 271), (108, 316)]);
+        assert_eq!(orbit_holds(false).map(|(short, _)| short).collect::<Vec<_>>(), [108, 92, 77, 62, 46, 31, 15]);
+    }
 
     #[test]
     fn orbit_backdrop_seam_psnr_and_plan_delegate_with_exact_semantics() {
@@ -427,5 +516,13 @@ mod tests {
         assert_eq!((plan.backdrop, plan.generated_frames, plan.loop_frames), (OrbitBackdrop::White, 362, 361));
         assert!(plan.caption.contains(ORBIT_TRIGGER));
     }
-}
 
+    /// H3 grew snow and grass in a railway hall whose caption named them.
+    #[test]
+    fn a_real_scenes_caption_names_nothing_that_its_picture_may_not_show() {
+        let caption = build_orbit_caption("man", "", ORBIT_GENERATED_FRAMES, OrbitBackdrop::Scene).unwrap();
+        for word in ["snow", "rain", "dust", "grass", "leaves", "water", "clouds", "weather", "terrain", "sky", "ground", "fur", "feathers"] {
+            assert!(!caption.split(|c: char| !c.is_alphabetic()).any(|said| said == word), "{word}: {caption}");
+        }
+    }
+}

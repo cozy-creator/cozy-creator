@@ -79,15 +79,18 @@ use crate::continuation::{
     AUDIO_TICKS, AUDIO_TICKS_PER_S, AVContext, CONTEXT_FRAMES, Carry, ContinuationPlan,
     RETAKE_SUFFIX_FRAMES, Rational, RetakePlan, align_context_rows, unprotect_carried,
 };
-use crate::orbit::{compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config};
+use crate::orbit::{
+    ORBIT_COUNTER_CLOCKWISE, OrbitOrchestrationPlan, compute_seam_psnr_db, orbit_holds, orbit_metadata_json, orbit_mp4_config,
+    turn_direction,
+};
 use crate::pdd::AdalnPrunedHostTables;
 use crate::plates::{H3AdalnCurveStack, PlateMode};
 use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
 use crate::plugin_video_req::{
-    H3GuideWindow, H3ReferenceInput, MediaSource, MinimaxH3Request, OrbitRequest,
-    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule,
+    H3GuideWindow, H3ReferenceInput, MediaSource, MinimaxH3Request, OrbitRequest, OrbitTurn, PinnedPicture,
+    build_orbit_h3_request, h3_regular_sparse_schedule, h3_turbo_sparse_schedule, orbit_steps,
     prepare_orbit_plan,
 };
 use crate::ref2va::{
@@ -972,8 +975,7 @@ struct RetakeDeliveryInfo {
 
 struct H3FreshDecodedInputs {
     decoded_refs: Vec<DecodedRefMedia>,
-    decoded_first: Option<TextEncodeRgbImage>,
-    decoded_last: Option<TextEncodeRgbImage>,
+    decoded_keyframes: Vec<(KeyframeAnchor, TextEncodeRgbImage)>,
     staged_retake: Option<H3StagedRetake>,
 }
 
@@ -1055,8 +1057,9 @@ fn prepare_or_resume_h3_inputs<'r>(
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
     profile: InferenceProfile,
+    resumes: bool,
 ) -> AuthorResult<H3InputPreparation<'r>> {
-    if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    if let Some(resume_bytes) = req.resume_checkpoint().filter(|_| resumes).map(|b| b.to_vec()) {
         let ckpt = unpack_h3_step_checkpoint(&resume_bytes, cfg, eff_req)?;
         let post_meta = ckpt.post_meta.unwrap_or_else(|| H3PostDenoiseMeta {
             effective_num_frames: ckpt.plan.num_frames,
@@ -1094,14 +1097,9 @@ fn prepare_or_resume_h3_inputs<'r>(
         default_reference_image_short_edge(profile),
         locked_audio_window,
     )?;
-    let decoded_first = match eff_req.first_frame.as_ref() {
-        Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
-        None => None,
-    };
-    let decoded_last = match eff_req.last_frame.as_ref() {
-        Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
-        None => None,
-    };
+    let decoded_keyframes = eff_req.keyframes.iter()
+        .map(|pinned| Ok((pinned.at, decode_and_resize_image(&pinned.picture, eff_req.width, eff_req.height)?)))
+        .collect::<AuthorResult<Vec<_>>>()?;
 
     // Validate retake window / RetakePlan metadata with 0 decoded frames; defer bounded range
     // decode to Stage 3 so take frames are never held across Stage 2 Qwen3-VL text encoding.
@@ -1126,8 +1124,7 @@ fn prepare_or_resume_h3_inputs<'r>(
 
     Ok(H3InputPreparation::Fresh(H3FreshDecodedInputs {
         decoded_refs,
-        decoded_first,
-        decoded_last,
+        decoded_keyframes,
         staged_retake,
     }))
 }
@@ -1142,12 +1139,7 @@ async fn encode_h3_prompt_conditioning<'r>(
 ) -> AuthorResult<H3EncodedPrompt<'r>> {
     let mut fl2va_anchors: Vec<&TextEncodeRgbImage> = Vec::new();
     if eff_req.qwen3vl_mode_str() == "fl2va" {
-        if let Some(ref img) = fresh.decoded_first {
-            fl2va_anchors.push(img);
-        }
-        if let Some(ref img) = fresh.decoded_last {
-            fl2va_anchors.push(img);
-        }
+        fl2va_anchors.extend(fresh.decoded_keyframes.iter().map(|(_, picture)| picture));
     }
 
     let (hidden, token_tags) = encode_h3_qwen3vl_on_request(
@@ -1220,8 +1212,7 @@ async fn prepare_and_encode_h3_conditions(
 
     let H3FreshDecodedInputs {
         decoded_refs,
-        decoded_first,
-        mut decoded_last,
+        mut decoded_keyframes,
         staged_retake,
     } = fresh;
 
@@ -1279,9 +1270,10 @@ async fn prepare_and_encode_h3_conditions(
                 sample_frames,
             } = staged.window;
             let usable_continuation = continuation_ctx.filter(|ctx| ctx.video.is_some());
+            let own_end = decoded_keyframes.iter().any(|(at, _)| *at == KeyframeAnchor::Last);
             let need_source_video = usable_continuation.is_none()
                 || plan.suffix
-                || (decoded_last.is_none() && plan.last_frame_anchor.is_some());
+                || (!own_end && plan.last_frame_anchor.is_some());
             let (carried, suffix) = if need_source_video {
                 let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
                 let source_to = (plan.end + suffix_frames) as usize;
@@ -1295,19 +1287,19 @@ async fn prepare_and_encode_h3_conditions(
                     source_to - source_from,
                 )?;
                 let fb = (source.width as usize) * (source.height as usize) * 3;
-                if decoded_last.is_none()
+                if !own_end
                     && let Some(anchor_f) = plan.last_frame_anchor
                     && source.num_frames > 0
                 {
                     let idx = (anchor_f as usize)
                         .saturating_sub(1 + source_from)
                         .min(source.num_frames - 1);
-                    decoded_last = Some(TextEncodeRgbImage::new(
+                    decoded_keyframes.push((KeyframeAnchor::Last, TextEncodeRgbImage::new(
                         source.width,
                         source.height,
                         source.rgb_frames[idx * fb..(idx + 1) * fb].to_vec(),
                         None,
-                    ));
+                    )));
                 }
                 let carried = if let Some(ctx) = usable_continuation {
                     Some(ctx)
@@ -1768,19 +1760,12 @@ async fn prepare_and_encode_h3_conditions(
         None
     };
 
-    // 5. First / last keyframe anchors (consumed by value and dropped immediately).
+    // 5. Pinned pictures (consumed by value and dropped immediately).
     let mut owned_anchors: Vec<([usize; 5], Vec<f32>, KeyframeAnchor)> = Vec::new();
-    if let Some(img) = decoded_first {
+    for (at, img) in decoded_keyframes {
         let (shape, lat) =
             encode_visual_condition_memoized(req, meta, &img.rgb, 1, img.height, img.width).await?;
-        drop(img);
-        owned_anchors.push((shape, lat, KeyframeAnchor::First));
-    }
-    if let Some(img) = decoded_last {
-        let (shape, lat) =
-            encode_visual_condition_memoized(req, meta, &img.rgb, 1, img.height, img.width).await?;
-        drop(img);
-        owned_anchors.push((shape, lat, KeyframeAnchor::Last));
+        owned_anchors.push((shape, lat, at));
     }
 
     let memo_stats_after = meta
@@ -2641,6 +2626,8 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
     turbo: bool,
     attention_backend: Option<AttentionBackend>,
     output_mode: H3VideoOutputMode,
+    // What its steps are called, and whether a run that was paused goes on in this video.
+    (steps_stage, resumes): (&'static str, bool),
     prepare_req: impl FnOnce() -> AuthorResult<Cow<'a, MinimaxH3Request>>,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
     req.check_cancelled()?;
@@ -2677,6 +2664,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     cfg,
                     &h3_req,
                     attn_policy.profile,
+                    resumes,
                 )? {
                     H3InputPreparation::Resumed(state) => state,
                     H3InputPreparation::Fresh(fresh) => {
@@ -2767,7 +2755,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                 )
                 .await?;
                 if is_leader {
-                    req.stage("denoising");
+                    req.stage(steps_stage);
                 }
                 let text_cond = match hs_dev.as_ref() {
                     Some(dev) => H3TextCondInput::Device(dev),
@@ -2790,7 +2778,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &attn_policy,
                     &meta.outlier_key_blocks,
                     meta.block_norm_weights.as_deref(),
-                    is_leader,
+                    is_leader.then_some(steps_stage),
                     start_step,
                     true,
                 )
@@ -2876,7 +2864,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     }
                 }
 
-                // Stage 6 & 7: either return raw RGB8 frames directly (Orbit single-pass path)
+                // Stage 6 & 7: either return raw RGB8 frames directly (Orbit's turns)
                 // or decode audio + video, mux MP4, splice retakes, and export AVContext sidecar.
                 match output_mode {
                     H3VideoOutputMode::RawRgb8 => {
@@ -2989,6 +2977,7 @@ pub async fn execute_minimax_h3_on_request(
         h3_req.turbo,
         h3_req.attention_backend,
         H3VideoOutputMode::MuxMp4,
+        ("denoising", true),
         || Ok(Cow::Borrowed(h3_req)),
     )
     .await
@@ -3091,6 +3080,50 @@ pub fn emit_minimax_h3_video_on_request(
 
 /// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`]: one H3 turn that begins and ends on its
 /// picture. Its frames are encoded once, each a keyframe, and its sound is never decoded.
+/// One of the two turns, `resumes` if the run was paused in it.
+async fn make_orbit_turn(
+    req: &mut Request<'_>,
+    orbit_req: &OrbitRequest,
+    turn: OrbitTurn,
+    resumes: bool,
+    holds: Vec<PinnedPicture>,
+) -> AuthorResult<(MinimaxH3ExecOutput, Option<OrbitOrchestrationPlan>)> {
+    let mut orbit_plan = None;
+    let made = execute_minimax_h3_with_request(
+        req,
+        orbit_req.turbo,
+        None,
+        H3VideoOutputMode::RawRgb8,
+        (turn.stage(), resumes),
+        || {
+            let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
+            let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh, turn, holds)?;
+            orbit_plan = Some(plan);
+            Ok(Cow::Owned(h3_req))
+        },
+    )
+    .await?;
+    Ok((made, orbit_plan))
+}
+
+/// The frames of the short turn that the long one is held to; none on a follower, which has no picture.
+fn orbit_holds_of(short: &MinimaxH3ExecOutput) -> AuthorResult<Vec<PinnedPicture>> {
+    let Some(frames) = &short.raw_rgb8_frames else { return Ok(Vec::new()) };
+    let (width, height) = (short.width as usize, short.height as usize);
+    let direction = turn_direction(frames, width, height);
+    tracing::info!(direction = format_args!("{direction:.2}"), "Orbit's short turn");
+    let picture = |frame: u32| frames.chunks_exact((width * height * 3).max(1)).nth(frame as usize)
+        .ok_or_else(|| invalid_op("orbit", format!("the short turn has no frame {frame}")));
+    orbit_holds(direction > ORBIT_COUNTER_CLOCKWISE)
+        .map(|(in_short, in_long)| Ok(PinnedPicture {
+            at: KeyframeAnchor::At(in_long),
+            picture: MediaSource::InlineRgb { width: short.width, height: short.height, rgb: picture(in_short)?.to_vec() },
+        }))
+        .collect()
+}
+
+/// Orbit makes a short turn first, as long as its LoRA was trained on, and then the long one, held to the short one's frames on its way.
+/// By itself the long one turns round twice, or swings back half way (cr-700).
 pub async fn execute_orbit_on_request(
     req: &mut Request<'_>,
     orbit_req: &OrbitRequest,
@@ -3101,20 +3134,17 @@ pub async fn execute_orbit_on_request(
         .ok_or_else(|| {
             invalid_op("execute_orbit", "missing mounted H3VideoSessionMeta host resource")
         })?;
-    let mut orbit_plan = None;
-    let h3_out = execute_minimax_h3_with_request(
-        req,
-        orbit_req.turbo,
-        None,
-        H3VideoOutputMode::RawRgb8,
-        || {
-            let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
-            let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh)?;
-            orbit_plan = Some(plan);
-            Ok(Cow::Owned(h3_req))
-        },
-    )
-    .await?;
+    // The turn a paused run goes on in. What the long one was held to is in its rows, so the short one isn't made again.
+    let paused_in = req.resume_checkpoint()
+        .map(|raw| pause_packet::paused_video_frames(raw, orbit_steps(orbit_req.turbo), orbit_req.turbo))
+        .transpose()?;
+    let holds = if paused_in == Some(OrbitTurn::Long.frames()) {
+        Vec::new()
+    } else {
+        let (short, _) = make_orbit_turn(req, orbit_req, OrbitTurn::Short, paused_in.is_some(), Vec::new()).await?;
+        orbit_holds_of(&short)?
+    };
+    let (h3_out, orbit_plan) = make_orbit_turn(req, orbit_req, OrbitTurn::Long, paused_in == Some(OrbitTurn::Long.frames()), holds).await?;
     if h3_out.follower_completed {
         return Ok(Video::follower_noop());
     }

@@ -371,7 +371,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "generate",
         "title": "MiniMax H3",
-        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+        "summary": "One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -977,6 +977,11 @@ class MinimaxH3Fl2vaSegmentRequest(TypedDict, total=False):
     latents: bool
 
 
+class MinimaxH3GenerateKeyframesItem(TypedDict, total=False):
+    image: MediaInput
+    at_s: float
+
+
 class MinimaxH3GeneratePickupTake(TypedDict, total=False):
     latents: None | MediaInput
     own: bool
@@ -988,13 +993,14 @@ class MinimaxH3GeneratePickup(TypedDict, total=False):
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
+    """Request payload for `minimax-h3/generate`: One continuous shot with sound, up to 15 seconds in one go and longer in several: a single prompt with optional audio, image, and video references, duration, optional first and last frame and pictures at moments between them, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
 
     prompt: PromptInput
     duration_s: float
     aspect_ratio: str | None
     first_frame: MediaInput | None
     last_frame: MediaInput | None
+    keyframes: Sequence[MinimaxH3GenerateKeyframesItem]
     turbo: bool
     hear_source_audio: bool
     generate_audio: bool
@@ -3542,6 +3548,7 @@ __all__: list[str] = [
     "MediaInput",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
+    "MinimaxH3GenerateKeyframesItem",
     "MinimaxH3GeneratePickup",
     "MinimaxH3GeneratePickupTake",
     "MinimaxH3GenerateRequest",

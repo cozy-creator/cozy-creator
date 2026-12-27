@@ -1388,7 +1388,7 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         attn_policy,
         outlier_key_blocks,
         block_norm_weights,
-        report_steps,
+        report_steps.then_some("denoising"),
         0,
         false,
     )
@@ -1421,7 +1421,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
     block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
-    report_steps: bool,
+    report_as: Option<&'static str>,
     start_step: usize,
     resumable: bool,
 ) -> AuthorResult<H3DenoiseOutcome> {
@@ -1646,7 +1646,7 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     let mut sampler = MultiStreamSampler::new(streams)?
         .with_step_regimes(regimes)?
         .with_step_window(step_lo, num_steps)?
-        .with_progress_stage(report_steps.then_some("denoising"))
+        .with_progress_stage(report_as)
         .with_tensor_table("adaln", adaln_rows)?
         .with_tensor_table("norm_out", norm_rows)?;
 
@@ -3077,7 +3077,7 @@ mod tests {
                         ap,
                         ol,
                         *nw_opt,
-                        true,
+                        Some("denoising"),
                         0,
                         true,
                     )
@@ -3198,7 +3198,7 @@ mod tests {
                             ap,
                             ol,
                             *nw_opt,
-                            true,
+                            Some("denoising"),
                             0,
                             true,
                         )

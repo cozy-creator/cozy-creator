@@ -282,6 +282,12 @@ pub(super) fn pack_h3_step_checkpoint(
 ///
 /// Legacy unframed `BinaryPacketWriter` blobs fail closed inside [`StepCheckpointReader::open`]
 /// with `Err(AuthorError::InvalidOp { .. })` — callers must NEVER silently restart fresh.
+/// How many frames the video has that was paused, of the two that an Orbit makes.
+pub(super) fn paused_video_frames(raw: &[u8], steps: usize, turbo: bool) -> AuthorResult<u32> {
+    let steps = H3DualSchedule::build(steps, turbo).map_err(|e| invalid_op("minimax-h3-video::paused_video_frames", e))?.num_evaluations();
+    Ok(StepCheckpointReader::<H3VideoResumeMeta>::open(raw, H3_VIDEO_CHECKPOINT_KIND, steps)?.meta.plan_hdr.num_frames)
+}
+
 pub(super) fn unpack_h3_step_checkpoint(
     raw: &[u8],
     cfg: &MinimaxH3Config,

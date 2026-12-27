@@ -742,6 +742,9 @@ pub struct GoesOn {
     pub length: String,
     /// The field that takes the take it goes on from.
     pub pickup: String,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    #[serde(default)]
+    pub alone: Vec<String>,
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,

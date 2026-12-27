@@ -1,7 +1,7 @@
 //! Built-in model specification for `_/orbit`.
 
 use cozy_plugin_spec::{
-    AspectRatio, CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
+    AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptInput,
     PromptingSpec, RuntimeKind, SlotKind, SlotSpec, ToolRole, entrypoint_spec,
 };
 
@@ -48,6 +48,8 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[entrypoint_spec::<OrbitInput>(OutputKin
     .with_step_yieldable(true)
     .with_tool("Orbit", "video")
     .with_role(ToolRole::Orbit)
+    // Both its turns: 124 frames and 362, each in 8 steps. So a run from before it made two isn't one like it.
+    .with_estimate(EstimateSpec { size: &[("frames", "486.0"), ("steps", "16.0")], ms: "measured(machine).warm_ms" })
     .with_result_json(VIDEO_WARNINGS_OPT_RESULT_JSON)
     .with_calls(ORBIT_CALLS)];
 
