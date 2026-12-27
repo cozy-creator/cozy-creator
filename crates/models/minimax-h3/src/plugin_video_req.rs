@@ -1005,11 +1005,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     } else if let Some(call_prompt) = call_prompt_opt {
         h3_prompt::encoder_prompt(false, &call_prompt)
     } else {
-        let cont_prompt = h3_prompt::ref2va_continuation_prompt(
-            &plan.prompt,
-            plan.first_frame.is_some() || plan.last_frame.is_some(),
-        );
-        h3_prompt::encoder_prompt(false, &cont_prompt)
+        h3_prompt::encoder_prompt(false, &h3_prompt::normalize_prompt_headers(&plan.prompt))
     };
     let has_active_public_audio = references.iter().any(|r| {
         r.kind == RefKind::Audio && !r.lends_voice || r.kind == RefKind::Video && r.has_audio == Some(true)
@@ -2906,8 +2902,8 @@ mod tests {
     }
 
     #[test]
-    fn reference_free_pickup_continuation_and_retake_emit_ref2va_video_continuation_headers() {
-        // 1. Reference-free 60s T2V segment 2 (pickup with `GoesOnSpec.words` IMD format).
+    fn without_references_a_pickup_and_a_retake_are_told_only_what_was_written() {
+        // A long shot's second segment, in `GoesOnSpec.words`.
         let pickup_input = GenerateInput::from_wire_value(json!({
             "prompt": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. The train enters a tunnel.\noverall_soundscape: Wheels clacking.\nnon_diegetic_music: N/A",
             "duration_s": 12.0,
@@ -2920,14 +2916,12 @@ mod tests {
             panic!("expected Standard");
         };
         assert_eq!(pickup_req.target_trunk(), MinimaxH3Variant::Ref2va);
-        assert!(
-            pickup_req.effective_prompt.starts_with("summary:\n[video continuation]\n\ndetailed_description:\n"),
-            "pickup Ref2VA prompt missing summary:[video continuation]: {}",
-            pickup_req.effective_prompt
+        assert_eq!(
+            pickup_req.effective_prompt,
+            "detailed_description:\n[Shot 1] The same take goes on without a cut. The train enters a tunnel.\noverall_soundscape: Wheels clacking.\nnon_diegetic_music: N/A"
         );
-        assert!(!pickup_req.effective_prompt.contains("integrated_multimodal_description"));
 
-        // 2. Reference-free pickup with `last_frame` (e.g. 60s shot final segment 5) -> `+ keyframe completion`.
+        // Its last one, which ends on a picture.
         let seg5_input = GenerateInput::from_wire_value(json!({
             "prompt": "The train emerges into sunlight.",
             "duration_s": 12.0,
@@ -2940,13 +2934,8 @@ mod tests {
         else {
             panic!("expected Standard");
         };
-        assert!(
-            seg5_req.effective_prompt.starts_with("summary:\n[video continuation + keyframe completion]\n\ndetailed_description:\nThe train emerges into sunlight."),
-            "segment 5 Ref2VA prompt missing keyframe completion tag: {}",
-            seg5_req.effective_prompt
-        );
+        assert_eq!(seg5_req.effective_prompt, "The train emerges into sunlight.\n\nnon_diegetic_music:\nN/A");
 
-        // 3. Reference-free retake -> Ref2VA `summary:\n[video continuation]` + `detailed_description:`.
         let retake_input = RetakeInput::from_wire_value(json!({
             "video": "take_vid",
             "start_s": 2.0,
@@ -2960,11 +2949,7 @@ mod tests {
             panic!("expected Standard");
         };
         assert_eq!(retake_req.target_trunk(), MinimaxH3Variant::Ref2va);
-        assert!(
-            retake_req.effective_prompt.starts_with("summary:\n[video continuation]\n\ndetailed_description:\nShe pauses and looks up at the clock tower."),
-            "reference-free retake prompt missing video continuation header: {}",
-            retake_req.effective_prompt
-        );
+        assert_eq!(retake_req.effective_prompt, "She pauses and looks up at the clock tower.\n\nnon_diegetic_music:\nN/A");
     }
 
     #[test]
