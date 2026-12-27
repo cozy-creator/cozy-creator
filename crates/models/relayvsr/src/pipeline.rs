@@ -594,8 +594,7 @@ where
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
-    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?
-        .with_spill_parent(strassen_model::resolve_work_dir(req).ok());
+    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?;
     let mut flash_rope_cache = FlashRopeCache::new();
     let mut rng = DeterministicNoiseRng::new(options.seed);
     let mut keyframes_generated = 0usize;

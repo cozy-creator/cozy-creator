@@ -5,8 +5,8 @@
 //! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
-//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
-//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
+//! - Exposes declarative [`TypedEntrypointPackage`], [`child_call`], [`HostAuthorSession`],
+//!   [`InvocationEnv`], [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,6 +14,7 @@
 pub mod adapters;
 pub mod author_host;
 pub mod boundary;
+pub mod child_call;
 pub mod ctx;
 pub mod diffusion;
 pub mod entrypoint_pkg;
@@ -47,10 +48,9 @@ pub use crate::author_host::{
     VramHighWaterMonitor,
 };
 pub use crate::ctx::{
-    BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, ExecOutcome, InvocationEnv, InvokeMeta, LocalRunHarness, NoopProgressSink,
-    PreviewFrame, RecordingProgressSink, RunArtifactMeta, RunProgressSink, UlyssesContext,
-    VramReliever,
+    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, ExecOutcome, InvocationEnv,
+    InvokeMeta, LocalRunHarness, NoopProgressSink, PreviewFrame, RecordingProgressSink,
+    RunArtifactMeta, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
@@ -77,12 +77,11 @@ pub use crate::boundary::{
     TypedPrepareCtx, decode_boundary_request, resolve_boundary_staged,
 };
 pub use crate::entrypoint_pkg::{
-    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
-    PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
-    SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, resolve_vae_checkpoint_component,
-    slot_config_extractor, vae_slot_mount,
+    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints,
+    EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn, PrepareMeta,
+    ResolveRequestAdaptersFn, ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind,
+    StagedMediaRegistration, StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn,
+    WarmSessionKeySpec, resolve_vae_checkpoint_component, slot_config_extractor, vae_slot_mount,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -107,9 +106,11 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_in_place_edit_snapback_rgb8,
-    apply_in_place_edit_snapback_rgba8, apply_primary_edit_frame_rgb, author_edit_frame,
-    load_full_res_edit_snapback_source, patch_token_count,
+    InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
+    apply_in_place_edit_snapback_rgb8, apply_in_place_edit_snapback_rgba8,
+    apply_primary_edit_frame_rgb, author_edit_frame, catalog_edit_frame, crop_rgba8_box,
+    load_full_res_edit_snapback_source, maybe_apply_in_place_edit_snapback_rgb8,
+    maybe_apply_in_place_edit_snapback_rgba8, patch_token_count,
     prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
     prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
     should_apply_in_place_edit_snapback,
@@ -126,7 +127,8 @@ pub use crate::prepare::{
 };
 pub use crate::step_checkpoint::{
     FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
+    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
+    validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
@@ -134,9 +136,9 @@ pub use crate::text_encoder::{
 };
 pub use crate::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    DistributedMp4Sink, SpatialBlendMode, TiledVaeEncodePlan, TiledVaeOomPolicy, TiledVaePlan,
+    DistributedMp4Sink, FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, TiledVaeOomPolicy, TiledVaePlan,
     decode_spatial_tiled_with_oom_retry, decode_tiled_distributed, decode_tiled_distributed_to_mp4,
-    encode_causal_3d_tiled, feather_1d, probe_and_prepare_vram, stitch_host_tiles,
+    encode_causal_3d_tiled, feather_1d, frames_of_whole, probe_and_prepare_vram,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
@@ -151,9 +153,9 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, mount_encoded_conv3d_on_store, permute_5d_conv3d_cl_to_cf,
-    prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
-    should_permute_5d_conv3d_cl_to_cf,
+    detect_outlier_qk_norm_layers, load_checkpoint_tokenizer, mount_encoded_conv3d_on_store,
+    permute_5d_conv3d_cl_to_cf, prefetch_checkpoint_needs,
+    serialize_component_tensors_to_safetensors, should_permute_5d_conv3d_cl_to_cf,
 };
 
 #[cfg(test)]
@@ -225,7 +227,7 @@ mod tests {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
         title: "Dummy Standalone Entrypoint Package",
-        summary: "Proves #[entrypoint] + EntrypointPackage executes with ZERO cozy-runtime dependency",
+        summary: "Proves #[entrypoint] + TypedEntrypointPackage executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,
         family: "dummy-standalone",
         application: "dummy:app",
@@ -269,23 +271,8 @@ mod tests {
 
     #[test]
     fn standalone_entrypoint_package_runs_with_yield_gate_and_raii_artifact_cleanup() {
-        let pkg = EntrypointPackage {
-            spec: &DUMMY_SPEC,
-            companion_specs: &[],
-            companion_slots: &[],
-            entrypoints: &[&GENERATE_REGISTRATION],
-            workload: None,
-            resolve_alias: None,
-            wire_fields: None,
-            prepare: |_ep, payload, _meta, _staged| {
-                let norm = normalize_request_for_spec(&DUMMY_SPEC, "generate", payload)?;
-                Ok(EntrypointPrepareHints::new("generate", norm))
-            },
-            mount_plan: None,
-            validate_before_load: None,
-            is_excluded_adapter_slot: None,
-            resolve_request_adapters: None,
-        };
+        let pkg = TypedEntrypointPackage::new(&DUMMY_SPEC)
+            .with_default_entrypoint(&GENERATE_REGISTRATION);
         let registry = pkg.build_registry().unwrap();
         let gate = StepYieldGate::new_arc();
         let handle = gate.request_yield();
@@ -398,6 +385,8 @@ mod tests {
         assert!(env.is_ulysses_follower());
         assert_eq!((env.ulysses_world_size(), env.ulysses_rank()), (2, 1));
         assert!(env.process_group().is_some());
+
+        use crate::ctx::{BinaryPacketReader, BinaryPacketWriter};
 
         let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
         let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];

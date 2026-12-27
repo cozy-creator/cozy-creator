@@ -1,7 +1,7 @@
 //! Pure `#[entrypoint]` `cozy-runtime` package host (`Owner decision 2026-12-22`, `cr-434`, `cr-444`).
 //!
 //! Every built-in model package
-//! registers an [`EntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
+//! registers a [`TypedEntrypointPackage`] + `#[entrypoint]` [`OperationRegistration`]s and executes
 //! exclusively through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 
 #![forbid(unsafe_code)]
@@ -30,8 +30,8 @@ use strassen::{
 use strassen_model::{
     EmittedImage, EmittedSidecar, EmittedVideo, EntrypointPrepareHints, ExecOutcome,
     HostAuthorSession, InvocationEnv, ModelError, PrepareMeta as PluginPrepareMeta,
-    PreparedBoundaryState, RegisteredPackage, RunProgressSink, SupportedPolicies,
-    TextEncoderService, UlyssesContext, VramReliever, detect_component_quant_lane,
+    PreparedBoundaryState, RunProgressSink, SupportedPolicies, TextEncoderService,
+    TypedEntrypointPackage, UlyssesContext, VramReliever, detect_component_quant_lane,
     validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{
@@ -95,11 +95,11 @@ fn normalize_lookup_key(raw: &str) -> String {
 }
 
 /// Registry mapping canonical [`ModelSpec::id`], `spec.family`, short family slugs, and aliases
-/// to declarative [`EntrypointPackage`]s alongside the single [`strassen::author::OperationRegistry`]
-/// (`Owner decision 2026-12-22`, `cr-444` Spec #1).
+/// to declarative [`TypedEntrypointPackage`]s alongside the single
+/// [`strassen::author::OperationRegistry`] (`Owner decision 2026-12-22`, `cr-444` Spec #1).
 #[derive(Default)]
 pub struct PluginRegistry {
-    by_canonical_id: BTreeMap<&'static str, Arc<RegisteredPackage>>,
+    by_canonical_id: BTreeMap<&'static str, Arc<TypedEntrypointPackage>>,
     lookup: BTreeMap<String, &'static str>,
     operations: Arc<strassen::author::OperationRegistry>,
 }
@@ -154,21 +154,20 @@ impl PluginRegistry {
         reg
     }
 
-    /// Register a declarative typed (`TypedEntrypointPackage`) or legacy raw (`EntrypointPackage`)
-    /// package, automatically registering every one of its `#[entrypoint]` operations into
-    /// [`Self::operations`].
+    /// Register a declarative typed [`TypedEntrypointPackage`], automatically registering every
+    /// one of its `#[entrypoint]` operations into [`Self::operations`].
     pub fn register_package(
         &mut self,
-        package: impl Into<RegisteredPackage>,
+        package: TypedEntrypointPackage,
     ) -> std::result::Result<(), PluginHostError> {
-        self.register_arc(Arc::new(package.into()))
+        self.register_arc(Arc::new(package))
     }
 
-    /// Register an [`Arc<RegisteredPackage>`], refusing duplicate canonical IDs or alias
+    /// Register an [`Arc<TypedEntrypointPackage>`], refusing duplicate canonical IDs or alias
     /// collisions loudly.
     pub fn register_arc(
         &mut self,
-        package: Arc<RegisteredPackage>,
+        package: Arc<TypedEntrypointPackage>,
     ) -> std::result::Result<(), PluginHostError> {
         let spec = package.spec();
         if self.by_canonical_id.contains_key(spec.id) {
@@ -254,7 +253,7 @@ impl PluginRegistry {
 
     /// Resolve a registered package by canonical `id`, `family` slug, short name (without `_/`),
     /// or alias.
-    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<RegisteredPackage>> {
+    pub fn resolve(&self, id_or_alias: &str) -> Option<&Arc<TypedEntrypointPackage>> {
         let q = id_or_alias.trim();
         if q.is_empty() {
             return None;
@@ -273,7 +272,7 @@ impl PluginRegistry {
         &self,
         id_or_family: &str,
         application: &str,
-    ) -> Option<&Arc<RegisteredPackage>> {
+    ) -> Option<&Arc<TypedEntrypointPackage>> {
         // Old bindings carry only the shared family plus the application name.
         // An explicit package id always wins over a stale application hint.
         if id_or_family.trim().eq_ignore_ascii_case("llm")
@@ -1177,18 +1176,11 @@ impl<'a> IpcRunProgressSink<'a> {
 
 impl RunProgressSink for IpcRunProgressSink<'_> {
     fn on_stage(&mut self, stage: &str) {
-        self.stage = stage.to_owned();
-        self.last_at = Instant::now();
-        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
-            return;
-        }
-        if let Err(err) = send_stage_frame(&mut self.writer, &self.request_id, stage) {
-            self.cancel.store(true, Ordering::Release);
-            self.io_error = Some(err);
-        }
+        self.on_stage_with_phase(stage, None);
     }
 
     fn on_stage_with_phase(&mut self, stage: &str, phase: Option<&str>) {
+        tracing::info!(stage, heap_mib = platform::heap::held() >> 20, "what the run holds in RAM as a stage begins, pinned memory aside");
         self.stage = stage.to_owned();
         self.last_at = Instant::now();
         if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
@@ -1377,12 +1369,9 @@ pub fn staged_inputs_from_invoke(
 pub struct PreparedPluginCall {
     pub plugin_id: &'static str,
     pub entrypoint: String,
-    /// Retained ONLY for legacy raw-JSON packages (`minimax-h3` until Track C); `Value::Null`
-    /// for typed `cr-455` packages whose decoded `ModelInputs` lives in `boundary_state`.
-    pub raw_payload: Value,
     /// Live decoded typed input carried from `PrepareRequest` -> `Invoke` so staged resolution
     /// mutates `ModelInputs` in-place with ZERO JSON re-parsing (`cr-455`).
-    pub boundary_state: Option<PreparedBoundaryState>,
+    pub boundary_state: PreparedBoundaryState,
     pub prepare_meta: PluginPrepareMeta,
     pub hints: EntrypointPrepareHints,
     pub profile: InferenceProfile,
@@ -1416,7 +1405,7 @@ pub(crate) fn model_error_to_strassen(err: ModelError) -> Error {
     }
 }
 
-/// Pure `#[entrypoint]` runtime host dispatching registered [`EntrypointPackage`]s directly
+/// Pure `#[entrypoint]` runtime host dispatching registered [`TypedEntrypointPackage`]s directly
 /// through [`HostAuthorSession::run_entrypoint`] + [`OperationRegistry`].
 #[derive(Debug, Default)]
 pub struct PluginHost {
@@ -1443,7 +1432,7 @@ impl PluginHost {
     }
 
     /// Resolve a registered package by canonical ID, family slug, short name, or alias.
-    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<RegisteredPackage>> {
+    pub fn resolve(&self, id_or_family: &str) -> Option<Arc<TypedEntrypointPackage>> {
         self.registry.resolve(id_or_family).cloned()
     }
 
@@ -1549,13 +1538,8 @@ impl PluginHost {
             profile: crate::pinned_profile(obj)?,
         };
         let (boundary_state, mut hints) = pkg
-            .begin_prepare(effective_entrypoint, sanitized.clone(), &prepare_meta)
+            .begin_prepare(effective_entrypoint, sanitized, &prepare_meta)
             .map_err(|e| e.to_string())?;
-        let raw_payload = if boundary_state.is_some() {
-            Value::Null
-        } else {
-            sanitized
-        };
         let (profile, attention_backend) =
             crate::parse_inference_profile_and_attention_with_default(obj, hints.default_profile)?;
         if pkg.workload() == Some(ModelWorkload::ImageDit) {
@@ -1573,7 +1557,6 @@ impl PluginHost {
         Ok(PreparedPluginCall {
             plugin_id: spec.id,
             entrypoint: effective_entrypoint.to_owned(),
-            raw_payload,
             boundary_state,
             prepare_meta,
             hints,
@@ -1588,7 +1571,7 @@ impl PluginHost {
     /// Resolve staged media ONCE after `Invoke.inputs` arrive so BOTH VRAM admission
     /// (`call.geometry`) AND `#[entrypoint]` execution (`call.hints.prepared_resources`,
     /// `call.hints.staged_media`) read the exact same immutable resolved geometry with ZERO JSON
-    /// re-parsing for typed packages (`cr-455`)!
+    /// re-parsing (`cr-455`)!
     pub fn resolve_prepared_inputs(
         &self,
         id_or_family: &str,
@@ -1601,15 +1584,7 @@ impl PluginHost {
             )));
         };
         let staged = staged_inputs_from_invoke(invoke_inputs);
-        let res = match call.boundary_state.as_mut() {
-            Some(state) => pkg.resolve_staged_prepare(state, &staged),
-            None => pkg.prepare_invocation(
-                &call.entrypoint,
-                call.raw_payload.clone(),
-                &call.prepare_meta,
-                Some(&staged),
-            ),
-        };
+        let res = pkg.resolve_staged_prepare(&mut call.boundary_state, &staged);
         let resolved_hints = match res {
             Ok(h) => h,
             Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia { field, id, .. })) => {

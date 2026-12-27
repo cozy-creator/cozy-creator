@@ -201,8 +201,7 @@ impl KvCacheConfig {
     }
 
     /// Standard diffusion prefix KV cache configuration (`PerHead`, `seq_axis = 1`, disk spill
-    /// enabled, 2 rotating staging slots) paired with [`crate::author::Request::place_kv_cache`]
-    /// (`cr-595` / `cr-612`).
+    /// enabled, 2 rotating staging slots) for causal conditioning prefix caching (`cr-612`).
     pub fn for_diffusion_prefix(
         num_layers: usize,
         storage_dtype: KvStorageDType,

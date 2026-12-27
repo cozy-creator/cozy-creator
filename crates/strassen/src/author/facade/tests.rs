@@ -25,57 +25,31 @@ mod step_sync_tests {
     }
 
     #[test]
-    fn room_is_made_once_and_only_where_all_of_it_fits() {
-        let resolver = MemoryWeightResolver::new();
-        // On a card of 8 GiB.
-        let ask = |free: u64, wanted: u64| {
-            let mut asked = Vec::new();
-            let mut session = test_session();
-            let mut host = SessionRequestHost::new(&mut session)
-                .with_resolver(&resolver)
-                .with_speculative_vram_headroom_bytes(Some(free))
-                .with_relieve_vram_cb(|bytes, hard| asked.push((bytes, hard)));
-            let x = TensorDesc::contiguous([512, 512], DType::F32);
-            let room = with_request(&mut host, |req| req.room_beside(&[("x", x)], wanted, |ops, v| ops.add(v[0], v[0])));
-            drop(host);
-            (room.unwrap(), asked)
-        };
-        let (free, asked) = ask(8 << 30, 512 << 20);
-        assert!(free.on_card > 512 << 20 && free.now == free.on_card && asked.is_empty(), "{free:?}, {asked:?}");
-        let (full, asked) = ask(100 << 20, 512 << 20);
-        assert_eq!((full.on_card, full.in_ram), (free.on_card, free.in_ram), "what is free now doesn't count");
-        assert!(full.now < 100 << 20 && matches!(asked[..], [(bytes, false)] if bytes > 512 << 20), "{full:?}, {asked:?}");
-        assert_eq!(ask(100 << 20, 8 << 30), (full, vec![]), "nothing leaves for what the card can't have");
-    }
-
-    #[test]
-    fn only_the_weights_a_computation_reads_count_as_there() {
+    fn slot_weight_bytes_sums_mounted_weights_and_rejects_unmounted_slot() {
         let store = crate::author::CheckpointWeightStore::new();
-        for key in ["steps.weight", "decoder.weight"] {
-            store.insert_f32("model", key, [64, 64], &[1.0; 4096]).unwrap();
-        }
+        store.insert_f32("model", "a.weight", [64, 64], &[1.0; 4096]).unwrap();
+        store.insert_bf16("model", "b.weight", [32, 64], &[1.0; 2048]).unwrap();
+        store.insert_f32("vae", "dec.weight", [16, 16], &[1.0; 256]).unwrap();
+        // Overriding `a.weight` replaces its byte footprint without double counting.
+        store.insert_bf16("model", "a.weight", [64, 64], &[1.0; 4096]).unwrap();
         let mut session = test_session();
-        session.backend_mut().set_retain_pinned_within_budget(true);
         session.rebind_weights(Arc::new(store));
-        let mut asked = Vec::new();
-        let mut host = SessionRequestHost::new(&mut session)
-            .with_speculative_vram_headroom_bytes(Some(0))
-            .with_relieve_vram_cb(|bytes, _| asked.push(bytes));
+        let mut host = SessionRequestHost::new(&mut session);
         with_request(&mut host, |req| {
-            for key in ["steps", "decoder"] {
-                let ask = |req: &mut Request<'_>| {
-                    let x = TensorDesc::contiguous([1, 64], DType::F32);
-                    assert!(req.room_beside(&[("x", x)], 0, |ops, v| ops.linear("steps", v[0], 64)).unwrap().on_card > 0);
-                };
-                ask(req);
-                let x = block_on(req.import(HostTensor::from_f32(&[1.0; 64], [1, 64]).unwrap())).unwrap();
-                block_on(req.compute(&x, |ops, v| ops.linear(key, v, 64))).unwrap();
-                ask(req);
-            }
+            assert_eq!(req.slot_weight_bytes("model").unwrap(), 4096 * 2 + 2048 * 2);
+            assert_eq!(req.slot_weight_bytes("vae").unwrap(), 256 * 4);
+            assert!(req.slot_weight_bytes("missing").is_err());
         });
-        drop(host);
-        let [none, steps, still_steps, both] = asked[..] else { panic!("{asked:?}") };
-        assert_eq!((none - steps, steps, both), (4 * 4096, still_steps, steps), "the decoder's weights aren't the steps'");
+
+        let mut mem = MemoryWeightResolver::new();
+        mem.insert_f32("model", "w0", [8, 8]).unwrap();
+        mem.insert_bf16("model", "w1", [8, 8]).unwrap();
+        let mut session2 = test_session();
+        let mut host2 = SessionRequestHost::new(&mut session2).with_resolver(&mem);
+        with_request(&mut host2, |req| {
+            assert_eq!(req.slot_weight_bytes("model").unwrap(), 64 * 4 + 64 * 2);
+            assert!(req.slot_weight_bytes("other").is_err());
+        });
     }
 
     #[test]

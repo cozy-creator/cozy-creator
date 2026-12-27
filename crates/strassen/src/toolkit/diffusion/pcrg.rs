@@ -84,13 +84,11 @@ pub struct PcrgPruneConfig {
     /// from mistaking global camera motion for static VAE noise.
     #[serde(default)]
     pub max_auto_threshold: f32,
-    /// Optional 2D spatial tile edge length for Sol-block-coherent whole-tile pruning & tile-major
-    /// ordering in [`prune_static_video_tokens_2d`] (`cr-623`).
-    /// - `0` or `1` (default on [`Self::default`]): per-patch row-major behavior (100% backwards
-    ///   compatible).
-    /// - `8` (default on [`Self::adaptive`]): whole `8×8` (64-token) 2D tiles aligned to Sol's
-    ///   `block_size = 64` so retained tokens form razor-sharp single-frame `128×128 px` key blocks
-    ///   without ragged block-mean smearing.
+    /// Edge length of the 2D tiles that [`prune_static_video_tokens_2d`] keeps or drops whole:
+    /// - `0` or `1` (default on [`Self::default`]): each patch by itself.
+    /// - `8` (default on [`Self::adaptive`]): `8×8` patches.
+    ///
+    /// The kept tokens stay in their original order either way.
     #[serde(default)]
     pub tile_size: usize,
     /// Normalized sRGB temporal delta threshold in `[0.0, 1.0]` used when a [`PcrgRgbVideoGuide`]
@@ -180,13 +178,12 @@ impl Default for PcrgPruneConfig {
 }
 
 impl PcrgPruneConfig {
-    /// Content-adaptive, VAE-scale-invariant, Sol-block-coherent 2D `8×8` tile PCRG profile
+    /// Content-adaptive, VAE-scale-invariant 2D `8×8` tile PCRG profile
     /// (`cr-623`): self-calibrates its background spatial baseline (`p30`) and static temporal
     /// jitter floor (`1.85 * p15`, clamped to `[0.06, 0.58]`) in latent mode or uses clean
     /// `[0, 1]` sRGB pixel scoring when paired with [`PcrgRgbVideoGuide`], scores whole `8×8`
     /// tiles via upper-tail detail-weighted motion so any face/hand/wardrobe corner keeps all 64
-    /// patches intact, and emits retained tiles in contiguous tile-major order for Sol
-    /// `block_size = 64`.
+    /// patches intact.
     pub fn adaptive() -> Self {
         Self {
             anchor_every_frames: 8,
@@ -572,13 +569,6 @@ impl PcrgRgbVideoGuide {
 pub struct PcrgPruneResult {
     /// Row-major mask of length `num_frames * patches_per_frame` (`true` = keep token).
     pub keep_mask: Vec<bool>,
-    /// Retained row-major token indices in optimal attention packing order:
-    /// - Strictly ascending row-major order on 1D or `tile_size <= 1`.
-    /// - Contiguous tile-major `(t, ty, tx, ly, lx)` order (full `tile_size × tile_size` tiles
-    ///   first so Sol 64-token blocks stay phase-aligned across frames, followed by partial edge
-    ///   tiles) when `tile_size > 1` on the 2D path.
-    #[serde(default)]
-    pub kept_order: Vec<usize>,
     /// Total input conditioning tokens (`num_frames * patches_per_frame`).
     pub total_tokens: usize,
     /// Number of retained tokens (`keep_mask.iter().filter(|&&k| k).count()`).
@@ -622,16 +612,6 @@ impl PcrgPruneResult {
             .enumerate()
             .filter_map(|(idx, &keep)| keep.then_some(idx))
             .collect()
-    }
-
-    /// Collect retained token indices in Sol-coherent packing order (tile-major `(t, ty, tx, ly, lx)`
-    /// when `tile_size > 1`, or strictly ascending row-major order when `tile_size <= 1` / 1D).
-    pub fn kept_indices_ordered(&self) -> Vec<usize> {
-        if self.kept_order.len() == self.kept_tokens {
-            self.kept_order.clone()
-        } else {
-            self.kept_indices()
-        }
     }
 }
 
@@ -1029,7 +1009,7 @@ pub fn prune_static_video_tokens_2d(
 /// **last kept** frame and spatial detail weighting run in clean, VAE-agnostic `[0.0, 1.0]` sRGB
 /// space (immune to unit-variance 3D Video VAE temporal jitter) while still force-keeping any
 /// patch or tile with non-finite latent or guide values and preserving identical whole-tile
-/// `tile_size × tile_size` coherence, full-tiles-first Sol `kept_order`, anchors, first/last
+/// `tile_size × tile_size` coherence, anchors, first/last
 /// frame policies, `protected_patches`, and `min_keep_ratio` / `max_keep_ratio` bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn prune_static_video_tokens_2d_with_rgb_guide(
@@ -1207,7 +1187,6 @@ fn prune_static_video_tokens_inner(
     if cfg.require_rgb_guide && !rgb_guided {
         return Ok(PcrgPruneResult {
             keep_mask: vec![true; total_tokens],
-            kept_order: (0..total_tokens).collect(),
             total_tokens,
             kept_tokens: total_tokens,
             pruned_tokens: 0,
@@ -1224,7 +1203,6 @@ fn prune_static_video_tokens_inner(
     if total_tokens == 0 {
         return Ok(PcrgPruneResult {
             keep_mask: Vec::new(),
-            kept_order: Vec::new(),
             total_tokens: 0,
             kept_tokens: 0,
             pruned_tokens: 0,
@@ -1311,10 +1289,10 @@ fn prune_static_video_tokens_inner(
     // against the last emitted token rather than `t - 1`.
     let mut last_kept_frame: Vec<usize> = vec![0; patches_per_frame];
 
-    let kept_order = if let Some((frame_h, frame_w)) = frame_hw
+    if let Some((frame_h, frame_w)) = frame_hw
         && cfg.tile_size > 1
     {
-        // Sol-block-coherent 2D whole-tile pruning (`cr-623`): evaluate and keep/drop whole
+        // 2D whole-tile pruning (`cr-623`): evaluate and keep/drop whole
         // `tile_size × tile_size` tiles (zero fragmented tiles!), using upper-tail
         // `cfg.tile_score_quantile` detail-weighted motion inside each tile so any small
         // face/hand/wardrobe corner retains all patches in its tile while static background tiles
@@ -1535,41 +1513,6 @@ fn prune_static_video_tokens_inner(
                 kept_tokens += tile.len;
             }
         }
-
-        // Emit retained tokens in contiguous tile-major `(t, ty, tx, ly, lx)` order: ALL full
-        // `tile_size × tile_size` tiles first (preventing edge-strip phase drift across Sol
-        // 64-token blocks on non-multiple frame widths like 24×42), followed by partial edge tiles.
-        let mut order = Vec::with_capacity(kept_tokens);
-        let mut edge_order = Vec::new();
-        for t in 0..num_frames {
-            let frame_base = t * patches_per_frame;
-            for ty in 0..tiles_y {
-                let y0 = ty * tile_size;
-                let y1 = (y0 + tile_size).min(frame_h);
-                for tx in 0..tiles_x {
-                    let x0 = tx * tile_size;
-                    let x1 = (x0 + tile_size).min(frame_w);
-                    let first_idx = frame_base + y0 * frame_w + x0;
-                    if !keep_mask[first_idx] {
-                        continue;
-                    }
-                    let tile_len = (y1 - y0) * (x1 - x0);
-                    let dst = if tile_len == full_tile_area {
-                        &mut order
-                    } else {
-                        &mut edge_order
-                    };
-                    for y in y0..y1 {
-                        let row_base = frame_base + y * frame_w;
-                        for x in x0..x1 {
-                            dst.push(row_base + x);
-                        }
-                    }
-                }
-            }
-        }
-        order.extend(edge_order);
-        order
     } else {
         let mut pruned_candidates: Vec<(usize, f64)> = Vec::new();
         let mut optional_kept: Vec<(usize, f64)> = Vec::new();
@@ -1708,20 +1651,13 @@ fn prune_static_video_tokens_inner(
                 kept_tokens += 1;
             }
         }
-
-        keep_mask
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &k)| k.then_some(idx))
-            .collect()
-    };
+    }
 
     let pruned_tokens = total_tokens - kept_tokens;
     let kept_ratio = (kept_tokens as f64 / total_tokens as f64) as f32;
 
     Ok(PcrgPruneResult {
         keep_mask,
-        kept_order,
         total_tokens,
         kept_tokens,
         pruned_tokens,
@@ -2127,7 +2063,7 @@ mod tests {
 
     #[test]
     fn adaptive_2d_keeps_high_detail_subtle_motion_while_pruning_flat_background() {
-        // Same 16-frame 8x16 clip (two 8x8 Sol-aligned tiles side-by-side) containing BOTH:
+        // Same 16-frame 8x16 clip (two 8x8 tiles side-by-side) containing BOTH:
         // - Left 8x8 tile (`x < 8`): flat studio wall (`p85` sits strictly inside `x < 7`)
         // - Right 8x8 tile (`x >= 8`): high-detail checkerboard face/plaid
         // BOTH regions receive IDENTICAL subtle temporal motion (`delta = 0.025 < base 0.06`) on
@@ -2605,20 +2541,8 @@ mod tests {
             }
         }
 
-        // Verify every retained 64-token chunk in `kept_indices_ordered()` is ONE exact 8x8 tile.
-        let ordered = res.kept_indices_ordered();
-        assert_eq!(ordered.len(), res.kept_tokens);
-        assert!(ordered.len().is_multiple_of(64));
-        for chunk in ordered.as_chunks::<64>().0 {
-            let t0 = chunk[0] / (h * w);
-            let p0 = chunk[0] % (h * w);
-            let ty0 = (p0 / w) / 8;
-            let tx0 = (p0 % w) / 8;
-            for (k, &idx) in chunk.iter().enumerate() {
-                let expected = t0 * (h * w) + (ty0 * 8 + k / 8) * w + (tx0 * 8 + k % 8);
-                assert_eq!(idx, expected, "8x8 tile must be strictly contiguous in tile-major order");
-            }
-        }
+        // What is kept stays in its original order.
+        assert!(res.kept_indices().is_sorted());
 
         // 2. Whole-tile `max_keep_ratio` and `min_keep_ratio` enforcement never shred a tile.
         let cfg_max = PcrgPruneConfig {
@@ -2627,7 +2551,7 @@ mod tests {
         };
         let r_max = prune_static_video_tokens_2d(&latents, frames, h, w, dim, None, &cfg_max).unwrap();
         assert_eq!(r_max.kept_tokens, 8 * 64);
-        assert_eq!(r_max.kept_indices_ordered().len(), 8 * 64);
+        assert_eq!(r_max.kept_indices().len(), 8 * 64);
 
         let cfg_min = PcrgPruneConfig {
             min_keep_ratio: 0.75, // 75% of 1024 = 768 -> promotes 2 whole tiles from 10 to 12 tiles!
@@ -2636,38 +2560,22 @@ mod tests {
         let r_min = prune_static_video_tokens_2d(&latents, frames, h, w, dim, None, &cfg_min).unwrap();
         assert_eq!(r_min.kept_tokens, 12 * 64);
 
-        // 3. Real MiniMax-H3 1344x768 grid (`24x42` = 15 full 8x8 tiles + 3 right-edge 8x2 tiles/frame):
-        //    ALL full 64-token tiles stay strictly phase-aligned ahead of partial edge tiles!
+        // 3. MiniMax-H3's 1344x768 grid (`24x42`, so the right edge has 8x2 tiles): with every token
+        //    kept, the order is the clip's own.
         let (nf, h768, w768) = (3usize, 24usize, 42usize);
         let lat_768 = vec![1.0_f32; nf * h768 * w768 * 2];
         let cfg_all = PcrgPruneConfig {
-            anchor_every_frames: 1, // keep all 3 frames -> 45 full tiles (2880 tok) + 9 edge tiles (144 tok)
+            anchor_every_frames: 1,
             tile_size: 8,
             ..Default::default()
         };
         let r_768 =
             prune_static_video_tokens_2d(&lat_768, nf, h768, w768, 2, None, &cfg_all).unwrap();
-        let ord_768 = r_768.kept_indices_ordered();
-        assert_eq!(ord_768.len(), nf * h768 * w768);
-        let full_tokens = nf * 15 * 64;
-        for chunk in ord_768[..full_tokens].chunks_exact(64) {
-            let t0 = chunk[0] / (h768 * w768);
-            let p0 = chunk[0] % (h768 * w768);
-            let (ty0, tx0) = ((p0 / w768) / 8, (p0 % w768) / 8);
-            assert!(tx0 < 5, "full-tile prefix must contain strictly full 8x8 tiles");
-            for (k, &idx) in chunk.iter().enumerate() {
-                let expected = t0 * (h768 * w768) + (ty0 * 8 + k / 8) * w768 + (tx0 * 8 + k % 8);
-                assert_eq!(idx, expected);
-            }
-        }
-        for &idx in &ord_768[full_tokens..] {
-            let x = (idx % (h768 * w768)) % w768;
-            assert!(x >= 40, "trailing edge-tile suffix must contain strictly x in 40..42");
-        }
+        assert_eq!(r_768.kept_indices(), (0..nf * h768 * w768).collect::<Vec<_>>());
     }
 
     #[test]
-    fn rgb_guided_8x8_tile_prunes_noisy_vae_static_bg_while_keeping_moving_fg_and_sol_order() {
+    fn rgb_guided_8x8_tile_prunes_noisy_vae_static_bg_while_keeping_moving_fg() {
         // Synthetic 3D-VAE jitter `delta ≈ 0.50` across ALL frames & patches (which defeats
         // latent-space PCRG), paired with clean RGB pixels on a `16×24` patch grid (`2×3 = 6` full
         // `8×8` Sol tiles per frame; `64×96` pixels -> `4×4` pixels per patch):
@@ -2793,21 +2701,6 @@ mod tests {
             bg_pruned > 0.75,
             "static background tiles under 0.50 VAE jitter must prune >75% (only anchors kept), got {bg_pruned:.3}"
         );
-
-        // Verify exact Sol 64-token tile-major contiguity in `kept_indices_ordered()`.
-        let ordered = res.kept_indices_ordered();
-        assert_eq!(ordered.len(), res.kept_tokens);
-        assert!(ordered.len().is_multiple_of(64));
-        for chunk in ordered.as_chunks::<64>().0 {
-            let t0 = chunk[0] / (frame_h * frame_w);
-            let p0 = chunk[0] % (frame_h * frame_w);
-            let (ty0, tx0) = ((p0 / frame_w) / 8, (p0 % frame_w) / 8);
-            for (k, &idx) in chunk.iter().enumerate() {
-                let expected =
-                    t0 * (frame_h * frame_w) + (ty0 * 8 + k / 8) * frame_w + (tx0 * 8 + k % 8);
-                assert_eq!(idx, expected);
-            }
-        }
     }
 
     #[test]
@@ -3138,7 +3031,6 @@ mod tests {
             assert!((noop.kept_ratio - 1.0).abs() < 1e-6);
             assert!(!noop.rgb_guided);
             assert_eq!(noop.keep_mask, vec![true; 6 * 64]);
-            assert_eq!(noop.kept_order, (0..(6 * 64)).collect::<Vec<_>>());
         }
     }
 }

@@ -539,7 +539,7 @@ impl Store {
             if free >= need {
                 break;
             }
-            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), is_guess(lane), room_for) {
+            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), lane.used, is_guess(lane), room_for) {
                 continue;
             }
             let mut bytes = 0;
@@ -555,6 +555,18 @@ impl Store {
         }
         if free < need && need != u64::MAX && !guessed_only {
             return Ok(none);
+        }
+        // One that frees next to nothing, as another that stays has its weights too (a newer release), would go for nothing.
+        if room_for == For::Model {
+            let mut going: HashMap<&str, usize> = HashMap::new();
+            plan.iter().flat_map(|(lane, _)| lane.digests.iter().copied()).for_each(|digest| *going.entry(digest).or_default() += 1);
+            plan.retain(|(lane, bytes)| {
+                let for_nothing = *bytes < need / 20 && free - bytes >= need && lane.digests.iter().all(|digest| going[digest] == 1);
+                if for_nothing {
+                    free -= bytes;
+                }
+                !for_nothing
+            });
         }
         let mut dropped_lanes = vec![];
         for (lane, bytes) in &plan {

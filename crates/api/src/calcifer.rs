@@ -1805,6 +1805,9 @@ pub struct MachineStatus {
     /// What it does for this controller's runs besides their own work, each once however many wait on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity: Vec<Operation>,
+    /// What it did that took a moment and is over, newest first: a model removed for another (cl-1762).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub finished: Vec<Operation>,
     /// When its GPUs are free of the runs it holds, on this computer's clock to 10 s, as placement's quotes count them
     /// (`api::estimate::busy_ms`, cl-1107); none: none holds or waits for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1891,6 +1894,8 @@ pub enum OperationKind {
     Download,
     /// A package is installed on a machine.
     Install,
+    /// A model went by itself to make room for another: over at once, so it's in `MachineStatus::finished`, and its `bytes_done` were freed.
+    Remove,
     /// A run's result comes here from its machine, once the run has ended.
     Result,
     /// Files go to a machine ahead of the run that will read them.
@@ -1915,6 +1920,7 @@ impl OperationKind {
         match kind {
             "download" => Self::Download,
             "install" => Self::Install,
+            "remove" => Self::Remove,
             _ => Self::Other,
         }
     }
@@ -1925,6 +1931,7 @@ impl std::fmt::Display for OperationKind {
         f.write_str(match self {
             Self::Download => "download",
             Self::Install => "install",
+            Self::Remove => "removal",
             Self::Result => "result",
             Self::Send => "upload",
             Self::Encrypt => "encryption",
@@ -1952,6 +1959,9 @@ pub struct Operation {
     pub release: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<String>,
+    /// Of a model that was removed: which lane of its release went, and comes again if it's wanted back.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lane: String,
     /// Where it is, in words.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stage: String,
@@ -1970,6 +1980,12 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_s: Option<i64>,
     pub started_at_ms: i64,
+    /// When it was over (`MachineStatus::finished`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
+    /// When a run last read the model that was removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_ms: Option<i64>,
     /// The runs waiting on it, by number: this computer's own runs, or those of `project`.
     #[serde(default)]
     pub runs: Vec<u64>,

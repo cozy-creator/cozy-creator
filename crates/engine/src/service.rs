@@ -729,9 +729,9 @@ impl Service {
     /// those executors hold open too (an idle one ended, a busy one's idle construction let go
     /// first), never one in use. What it evicted is the
     /// run's warning. Refused, with the sizes and what would hold it, only when even all of that
-    /// would not fit; a disk it cannot measure is said and not judged. On a person's own computer no model goes for another
-    /// unasked: what nobody chose goes, and else it's refused with what the person can do (cl-1762). `cut`: what of it the disk has already,
-    /// by downloads of these that were cut. They go on where they were, unless they have to make room with the rest.
+    /// would not fit; a disk it cannot measure is said and not judged. On a person's own computer only what nobody chose and
+    /// old models go (`Store::make_room_for_model`), and else it's refused with what the person can do (cl-1762). `cut`: what of it the disk
+    /// has already, by downloads of these that were cut. They go on where they were, unless they have to make room with the rest.
     pub(crate) fn room_for(&self, run: &str, missing: u64, cut: u64) -> Result<(), String> {
         let Some(store) = self.store().filter(|_| missing > 0) else {
             return Ok(());
@@ -763,15 +763,24 @@ impl Service {
         crate::ahead::make_way();
         let beyond = crate::reclaim::measure(store.root()).map_or(0, |disk| crate::reclaim::beyond_reserve(&store, &disk));
         self.sweep(missing.saturating_add(beyond), false);
-        if store.models_leave() > 0 {
-            match store.make_room_for_model(missing) {
-                Ok(made) if !made.evicted.is_empty() => {
-                    let each: Vec<String> = made.evicted.iter().map(|e| format!("{} ({})", e.name, ::api::room::bytes(e.bytes))).collect();
-                    warn(format!("Cozy removed {} to make room for this render's models: fetched ahead, and nothing had used it yet.", each.join(", ")));
+        let made = |made: tensorfs::store::Result<tensorfs::store::Collected>, short: u64, how: &str| match made {
+            Ok(made) if !made.evicted.is_empty() => {
+                // On a rental models come and go all the time.
+                if store.models_leave() > 0 {
+                    let caller = self.engine.run_name(run);
+                    made.evicted.iter().filter(|gone| gone.name.contains('/')).for_each(|gone| crate::activity::removed(gone, caller.sent_as()));
                 }
-                Ok(_) => {}
-                Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
+                let each: Vec<String> = made.evicted.iter()
+                    .map(|e| format!("{} ({}, unused for {})", e.name, ::api::room::bytes(e.bytes), crate::reclaim::unused(e.idle)))
+                    .collect();
+                warn(format!("The disk was {} short for this render's models, so Cozy removed {}{how}.", ::api::room::bytes(short), each.join(", ")));
             }
+            Ok(_) => {}
+            Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
+        };
+        if store.models_leave() > 0 {
+            let short = missing.saturating_sub(free().unwrap_or(missing));
+            made(store.make_room_for_model(missing), short, "");
             return match free().unwrap_or(0) {
                 free if free >= missing => Ok(()),
                 _ => {
@@ -831,17 +840,8 @@ impl Service {
             size(evictable), crate::reclaim::usage().map_or_else(|| "none yet".to_owned(), |usage| size(usage.reclaimable)));
         let ended = self.free_executor_holds(&store, missing);
         let writer = self.store_writer.lock().unwrap().clone();
-        match crate::reclaim::make_room_via_writer(&store, writer.as_ref(), missing) {
-            Ok(made) if !made.evicted.is_empty() => {
-                let each: Vec<String> = made.evicted.iter()
-                    .map(|e| format!("{} ({}, unused for {})", e.name, size(e.bytes), api::calcifer::clock(e.idle.as_millis() as i64)))
-                    .collect();
-                let idle = if ended.is_empty() { "" } else { ", after the processes that had them open let them go" };
-                warn(format!("The disk was {} short for this render's models, so Cozy removed {}{idle}.", size(short), each.join(", ")));
-            }
-            Ok(_) => {}
-            Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
-        }
+        let idle = if ended.is_empty() { "" } else { ", after the processes that had them open let them go" };
+        made(crate::reclaim::make_room_via_writer(&store, writer.as_ref(), missing), short, idle);
         Ok(())
     }
 
@@ -1618,7 +1618,7 @@ mod tests {
         const OLD: u64 = 99_000_000_001;
         let dir = tempfile::tempdir().unwrap();
         let store = crate::storage::open(&dir.path().join("store")).unwrap();
-        store.share_disk(1 << 60, |_| true);
+        store.share_disk(1 << 60, std::time::Duration::MAX, |_| true);
         let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
         *service.publisher.lock().unwrap() = Some(crate::published::Publisher::new(crate::origin::Machine::new(store, None).unwrap()));
         crate::reclaim::measured(crate::reclaim::Usage { reclaimable: OLD, ..Default::default() });

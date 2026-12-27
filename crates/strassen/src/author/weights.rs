@@ -568,6 +568,52 @@ enum EntrySource {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PhysicalWeightKey {
+    Inline(usize),
+    RawLocation(usize, u64, u64, u64),
+    PackedEncoded(usize, u64, u64, u64, usize),
+    FileSlice(usize, u64, usize),
+}
+
+impl EntrySource {
+    fn physical_key(&self) -> PhysicalWeightKey {
+        match self {
+            Self::Inline(b) => PhysicalWeightKey::Inline(Arc::as_ptr(b) as usize),
+            Self::RawLocation {
+                checkpoint,
+                location,
+            } => PhysicalWeightKey::RawLocation(
+                Arc::as_ptr(checkpoint) as usize,
+                location.chunk,
+                location.offset,
+                location.length,
+            ),
+            Self::PackedEncoded {
+                checkpoint,
+                parts,
+                total_bytes,
+            } => {
+                let first = parts.first().map(|p| p.location).unwrap_or_default();
+                PhysicalWeightKey::PackedEncoded(
+                    Arc::as_ptr(checkpoint) as usize,
+                    first.chunk,
+                    first.offset,
+                    first.length,
+                    *total_bytes,
+                )
+            }
+            Self::FileSlice {
+                file,
+                offset,
+                length,
+                ..
+            } => PhysicalWeightKey::FileSlice(Arc::as_ptr(file) as usize, *offset, *length),
+            Self::CastDense { inner, .. } => inner.physical_key(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct WeightEntry {
     meta: WeightMeta,
@@ -1228,6 +1274,63 @@ impl CheckpointWeightStore {
         Ok(self)
     }
 
+    /// Convert each dense-float weight of `slot` that `should_convert` to `encoding`, by up to eight threads, and keep it: for
+    /// weights that go to the card again and again. A slot that's rarely read takes [`Self::mount_cast_slot`], which converts at
+    /// each load and keeps nothing.
+    pub fn convert_slot(
+        &self,
+        slot: &str,
+        encoding: WeightEncoding,
+        should_convert: impl Fn(&str) -> bool,
+    ) -> AuthorResult<&Self> {
+        let held: Vec<(String, WeightEntry)> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.slots.contains(slot) {
+                return Err(AuthorError::UnknownSlot { slot: slot.to_owned() });
+            }
+            let keys: BTreeSet<&String> = (st.entries.keys().chain(st.overrides.keys()))
+                .filter(|(s, _)| s == slot)
+                .map(|(_, key)| key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| Some((key.clone(), st.get(slot, key)?.clone())))
+                .filter(|(key, entry)| {
+                    let from = entry.meta.encoding;
+                    from != encoding && dense_float_elem_bytes(from).is_some() && should_convert(key)
+                })
+                .collect()
+        };
+        let convert = |(key, entry): &(String, WeightEntry)| -> AuthorResult<Vec<u8>> {
+            let (source, from) = match &entry.source {
+                EntrySource::CastDense { inner, src_encoding, .. } => (inner.as_ref(), *src_encoding),
+                source => (source, entry.meta.encoding),
+            };
+            Ok(cast_dense_float_bytes(load_raw_source(source, key)?, from, encoding, key)?)
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(held.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let converted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        std::iter::from_fn(|| held.get(next.fetch_add(1, Ordering::Relaxed)))
+                            .map(|weight| Ok((weight, convert(weight)?)))
+                            .collect::<AuthorResult<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect::<AuthorResult<Vec<_>>>()
+        })?;
+        for ((key, entry), bytes) in converted.into_iter().flatten() {
+            let meta = WeightMeta { bytes: bytes.len() as u64, encoding, shape: entry.meta.shape.clone() };
+            self.insert_entry(slot.to_owned(), key.clone(), meta, bytes)?;
+        }
+        Ok(self)
+    }
+
     /// Mount a lazy dense-float (`F32`/`F16`/`Bf16`) cast view of `src_slot` under `dst_slot`.
     ///
     /// For every tensor in `src_slot` where `should_cast(&key)` returns `true` and the weight is
@@ -1478,8 +1581,10 @@ impl CheckpointWeightStore {
         bytes: Vec<u8>,
     ) -> AuthorResult<&Self> {
         let meta = WeightMeta::new(bytes.len() as u64, encoding).with_shape(shape);
-        let slot = slot.into();
-        let key = key.into();
+        self.insert_entry(slot.into(), key.into(), meta, bytes)
+    }
+
+    fn insert_entry(&self, slot: String, key: String, meta: WeightMeta, bytes: Vec<u8>) -> AuthorResult<&Self> {
         let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(slot.clone());
@@ -2001,6 +2106,64 @@ impl WeightResolver for CheckpointWeightStore {
         }
         bytes.into_iter().max_by_key(|&(_, bytes)| bytes).map(|(encoding, _)| encoding)
     }
+    fn slot_weight_bytes(&self, slot: &str) -> Option<u64> {
+        let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+        let mut shadowed_physical = BTreeSet::new();
+        for key @ (s, _) in st.overrides.keys() {
+            if s != slot {
+                continue;
+            }
+            if let Some(entry) = st.entries.get(key) {
+                shadowed_physical.insert(entry.source.physical_key());
+                if let EntrySource::PackedEncoded {
+                    checkpoint, parts, ..
+                } = &entry.source
+                {
+                    let ck_ptr = Arc::as_ptr(checkpoint) as usize;
+                    for p in parts {
+                        shadowed_physical.insert(PhysicalWeightKey::RawLocation(
+                            ck_ptr,
+                            p.location.chunk,
+                            p.location.offset,
+                            p.location.length,
+                        ));
+                    }
+                }
+            }
+        }
+        let mounted = st.entries.iter().filter(|(key, entry)| {
+            key.0 == slot
+                && !st.overrides.contains_key(*key)
+                && !shadowed_physical.contains(&entry.source.physical_key())
+        });
+        let overrides = st.overrides.iter().filter(|((s, _), _)| s == slot);
+        let mut seen = BTreeSet::new();
+        for (_, entry) in overrides.clone().chain(mounted.clone()) {
+            if let EntrySource::PackedEncoded {
+                checkpoint, parts, ..
+            } = &entry.source
+            {
+                let ck_ptr = Arc::as_ptr(checkpoint) as usize;
+                for p in parts {
+                    seen.insert(PhysicalWeightKey::RawLocation(
+                        ck_ptr,
+                        p.location.chunk,
+                        p.location.offset,
+                        p.location.length,
+                    ));
+                }
+            }
+        }
+        let mut found = false;
+        let mut total = 0u64;
+        for (_, entry) in overrides.chain(mounted) {
+            found = true;
+            if seen.insert(entry.source.physical_key()) {
+                total = total.saturating_add(entry.meta.bytes);
+            }
+        }
+        (found || st.slots.contains(slot)).then_some(total)
+    }
     fn has_slot(&self, slot: &str) -> bool {
         !self.strict_slots
             || self
@@ -2214,6 +2377,9 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
     fn encoding(&self, slot: &str) -> Option<WeightEncoding> {
         (**self).encoding(slot)
     }
+    fn slot_weight_bytes(&self, slot: &str) -> Option<u64> {
+        (**self).slot_weight_bytes(slot)
+    }
     fn has_slot(&self, slot: &str) -> bool {
         (**self).has_slot(slot)
     }
@@ -2237,6 +2403,11 @@ impl WeightResolver for Arc<CheckpointWeightStore> {
 }
 
 impl WeightByteSource for CheckpointWeightStore {
+    fn give_ram(&self, bytes: u64) -> u64 {
+        let cache = Arc::clone(&self.state.read().unwrap_or_else(|e| e.into_inner()).baked_cache);
+        cache.give_ram(bytes)
+    }
+
     fn serves_packed_encoding(&self, encoding: WeightEncoding) -> bool {
         !encoding.is_dense()
     }
@@ -4748,6 +4919,19 @@ mod tests {
         store.insert_f32("vae", "decoder.conv_in.weight", [4], &vals).unwrap();
         store.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
 
+        // A slot converted once keeps its weights, and gives a view made before it the checkpoint's own.
+        let kept = CheckpointWeightStore::new();
+        kept.insert_f32("vae", "decoder.conv_in.weight", [2, 2], &vals).unwrap();
+        kept.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+        kept.mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |k| !k.starts_with("bn.")).unwrap();
+        kept.convert_slot("vae", WeightEncoding::F16, |k| !k.starts_with("bn.")).unwrap();
+        let converted = kept.resolve("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!((converted.encoding, converted.bytes, converted.shape), (WeightEncoding::F16, 8, Some(vec![2, 2])));
+        assert_eq!(kept.read_f32("vae", "decoder.conv_in.weight").unwrap()[0], vals[0]);
+        assert_eq!(kept.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(kept.read_f32("vae_bf16", "decoder.conv_in.weight").unwrap()[2], 99_840.0);
+        assert!(kept.convert_slot("other", WeightEncoding::F16, |_| true).is_err());
+
         // Cast primary slot in-place F32 -> F16 (excluding `bn.*`), then build BF16 fallback from it.
         // Because `mount_cast_slot` unwraps `CastDense`, the BF16 fallback casts directly from raw F32
         // and recovers `100_000.0` cleanly instead of seeing F16's `+Inf`!
@@ -4779,5 +4963,166 @@ mod tests {
         assert_eq!(store.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
         assert_eq!(store.resolve("vae_bf16", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
         assert_eq!(store.read_f32("vae_bf16", "bn.running_mean").unwrap(), vals);
+    }
+
+    #[test]
+    fn slot_weight_bytes_deduplicates_aliases_packed_companions_and_shadowed_overrides() {
+        use tensorfs::format::{
+            ALIGN, Body as TBody, Component, ComponentV2, Encoding, GROUP_PINNED_SHARED,
+            GlobalScale, GroupKind, GroupMeta, Header, Location, NibbleOrder, Part, ScaleLayout,
+            Tensor as TTensor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+        let raw_chunk = vec![0u8; 64 * 1024];
+        let chunk_ref = store.put_bytes(&raw_chunk).unwrap();
+        let mk_part = |role: &str, dtype: CozyDtype, shape: &[u64], offset: u64| Part {
+            role: role.into(),
+            dtype: dtype.clone(),
+            shape: shape.into(),
+            chunk: 0,
+            offset,
+            length: dtype.byte_len(shape).unwrap(),
+        };
+
+        // 1. Multi-alias raw F32 tensor (`blocks.0.base_layer.weight` -> alias `blocks.0.weight`
+        //    + custom key-map alias `alias.blocks.0.weight`), 4x4 F32 = 64 B.
+        let raw_f32_bytes = 4 * 4 * 4u64;
+        // 2. `int8.convrot` PackedEncoded tensor + `.scale` companion (`a.weight` + `a.weight.scale`).
+        let p_i8_w = mk_part("weight", CozyDtype::I8, &[4, 256], ALIGN);
+        let p_i8_s = mk_part("scale", CozyDtype::F32, &[4], 2 * ALIGN);
+        // 3. `nvfp4` PackedEncoded tensor + `.scale` and `.scale_2` companions (`c.weight` + companions).
+        let p_fp4_w = mk_part("weight", CozyDtype::F4, &[16, 256], 3 * ALIGN);
+        let p_fp4_s = mk_part("scale", CozyDtype::F8_E4M3, &[16, 16], 4 * ALIGN);
+        let p_fp4_s2 = mk_part("scale_2", CozyDtype::F32, &[1], 5 * ALIGN);
+
+        let tensors = vec![
+            TTensor {
+                key: "blocks.0.base_layer.weight".into(),
+                dtype: CozyDtype::F32,
+                shape: vec![4, 4],
+                body: TBody::Data(Location {
+                    chunk: 0,
+                    offset: 0,
+                    length: raw_f32_bytes,
+                }),
+            },
+            TTensor {
+                key: "a.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![4, 256],
+                body: TBody::Encoded {
+                    encoding: Encoding::int8_convrot(256),
+                    parts: vec![p_i8_w, p_i8_s],
+                },
+            },
+            TTensor {
+                key: "c.weight".into(),
+                dtype: CozyDtype::BF16,
+                shape: vec![16, 256],
+                body: TBody::Encoded {
+                    encoding: Encoding::nvfp4(
+                        GlobalScale::Multiply,
+                        NibbleOrder::LowFirst,
+                        ScaleLayout::RowMajor,
+                    ),
+                    parts: vec![p_fp4_w, p_fp4_s, p_fp4_s2],
+                },
+            },
+        ];
+        let comp = Component {
+            name: "model".into(),
+            tensors,
+            ..Default::default()
+        };
+        let groups = BTreeMap::from([(
+            GROUP_PINNED_SHARED,
+            GroupMeta {
+                kind: GroupKind::PinnedShared,
+                aligned_bytes: chunk_ref.length,
+            },
+        )]);
+        let hdr = Header::new_v2(
+            vec![chunk_ref],
+            None,
+            vec![ComponentV2 {
+                component: comp,
+                arch: "cozy.test.dedup/1".into(),
+                groups,
+                tensor_groups: vec![GROUP_PINNED_SHARED; 3],
+            }],
+            Metadata::new(),
+        )
+        .unwrap();
+        let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint(&href).unwrap());
+
+        let ws = CheckpointWeightStore::new();
+        ws.mount(
+            CheckpointMount::new("model", ck, "model").with_key_map(|k| {
+                if k == "blocks.0.weight" {
+                    Some("alias.blocks.0.weight".into())
+                } else if k == "a.weight" {
+                    Some("alias.a.weight".into())
+                } else {
+                    None
+                }
+            }),
+        )
+        .unwrap();
+
+        // Sanity-check that aliases AND companion `.scale`/`.scale_2` entries are genuinely mounted.
+        assert!(ws.contains("model", "blocks.0.base_layer.weight"));
+        assert!(ws.contains("model", "blocks.0.weight"));
+        assert!(ws.contains("model", "alias.blocks.0.weight"));
+        assert!(ws.contains("model", "a.weight"));
+        assert!(ws.contains("model", "alias.a.weight"));
+        assert!(ws.contains("model", "a.weight.scale"));
+        assert!(ws.contains("model", "alias.a.weight.scale"));
+        assert!(ws.contains("model", "c.weight"));
+        assert!(ws.contains("model", "c.weight.scale"));
+        assert!(ws.contains("model", "c.weight.scale_2"));
+
+        let a_bytes = ws.resolve("model", "a.weight").unwrap().bytes;
+        let c_bytes = ws.resolve("model", "c.weight").unwrap().bytes;
+
+        // (a) Multi-alias keys + (b) PackedEncoded `.scale`/`.scale_2` companions counted ONCE.
+        assert_eq!(
+            ws.slot_weight_bytes("model"),
+            Some(raw_f32_bytes + a_bytes + c_bytes),
+            "aliases and PackedEncoded scale/scale_2 companions must not be double-counted"
+        );
+
+        // (b2) Lazy `CastDense` slot (`mount_cast_slot`) also deduplicates aliased keys and reports cast bytes.
+        ws.mount_cast_slot("model_f16", "model", WeightEncoding::F16, |_| true)
+            .unwrap();
+        assert_eq!(
+            ws.slot_weight_bytes("model_f16"),
+            Some(raw_f32_bytes / 2 + a_bytes + c_bytes),
+            "CastDense slot must deduplicate aliases and count cast bytes"
+        );
+
+        // (c) Overriding ONE alias (`blocks.0.weight` F32 64 B -> BF16 32 B) must shadow sibling
+        //     aliases (`blocks.0.base_layer.weight`, `alias.blocks.0.weight`) cleanly!
+        let override_bf16_bytes = 4 * 4 * 2u64;
+        ws.insert_bf16("model", "blocks.0.weight", [4, 4], &[1.0; 16])
+            .unwrap();
+        assert_eq!(
+            ws.slot_weight_bytes("model"),
+            Some(override_bf16_bytes + a_bytes + c_bytes),
+            "override on one alias must shadow sibling mounted aliases"
+        );
+
+        // (d) Overriding a PackedEncoded tensor (`c.weight`) must shadow its `.scale` & `.scale_2`
+        //     companions as well as the packed main entry!
+        let c_override_bytes = 16 * 256 * 2u64;
+        ws.insert_bf16("model", "c.weight", [16, 256], &vec![0.5; 16 * 256])
+            .unwrap();
+        assert_eq!(
+            ws.slot_weight_bytes("model"),
+            Some(override_bf16_bytes + a_bytes + c_override_bytes),
+            "override on PackedEncoded weight must shadow its mounted scale/scale_2 companions"
+        );
     }
 }

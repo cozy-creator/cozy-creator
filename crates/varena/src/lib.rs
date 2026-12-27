@@ -19,7 +19,7 @@ pub mod host_cache;
 pub use host_cache::{
     PinnedHostBudget, PinnedHostReservation, compute_host_cache_limit_bytes,
     detect_total_host_ram_bytes, global_pinned_host_budget, host_admission_allows,
-    live_host_admission_allows, live_host_ram_suffices, most_pinned_bytes, most_pinned_host_bytes,
+    live_host_admission_allows, live_host_ram_suffices, live_host_shortage, most_pinned_bytes, most_pinned_host_bytes,
 };
 
 /// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
@@ -35,13 +35,6 @@ pub use regime::{
 /// External VRAM reclaim hook registry (`HookPriority::{ZeroCost, WarmCache, LastResort}`).
 pub mod hooks;
 pub use hooks::{FnReclaimHook, HookGuard, HookPriority, ReclaimHook};
-
-/// Opt-in GPU memory sanitization configuration and scrub reporting (`var-052`).
-pub mod scrub;
-pub use scrub::{
-    ENV_ZERO_VRAM_ON_FREE, MemoryManagerConfig, ScrubStats, parse_zero_vram_on_free_env,
-    zero_vram_on_free_from_env,
-};
 
 /// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`).
 #[cfg(feature = "metal")]

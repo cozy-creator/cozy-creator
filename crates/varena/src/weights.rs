@@ -51,11 +51,6 @@ impl PhysicalSlab {
             Self::Owned { bytes, .. } => *bytes,
         }
     }
-
-    #[inline]
-    pub(crate) fn is_scrub_requested(&self) -> bool {
-        matches!(self, Self::Shared(s) if s.is_scrub_requested())
-    }
 }
 
 /// Data source supplying bytes for a [`WeightRegion`] and optional D2H capture before eviction.
@@ -1309,44 +1304,6 @@ impl WeightRegion {
         }
     }
 
-    /// Zero a slab before unmapping when `should_zero` is enabled (or a concurrent shared-slab
-    /// evictor latched `scrub_requested`) and this region holds the unique remaining non-evicting
-    /// reference to the physical backing (`var-052`).
-    ///
-    /// Returns `Ok((zeroed_bytes, ranges_zeroed, claimed_shared_evict))` where
-    /// `claimed_shared_evict == true` means a shared slab had another live alias or concurrent
-    /// evictor (not zeroed here) and must be finalized via `ChunkSlabPool::finish_shared_evict`
-    /// after `unmap`.
-    fn maybe_zero_slab_before_unmap(
-        &self,
-        va: u64,
-        slab: &PhysicalSlab,
-        stream: u64,
-        should_zero: bool,
-        existing_vmm_guard: Option<&crate::manager::StreamVmmOpGuard<'_>>,
-    ) -> Result<(usize, usize, bool)> {
-        let bytes = slab.bytes();
-        let (must_zero, claimed_shared_evict) = match slab {
-            PhysicalSlab::Owned { .. } => (should_zero, false),
-            PhysicalSlab::Shared(arc) => self
-                .manager
-                .chunk_slab_pool()
-                .begin_shared_evict(arc, should_zero),
-        };
-        if !must_zero {
-            return Ok((0, 0, claimed_shared_evict));
-        }
-        self.manager.check_not_poisoned()?;
-        let _zero_guard = if existing_vmm_guard.is_none() {
-            Some(self.manager.begin_stream_vmm_op(stream, 0)?)
-        } else {
-            None
-        };
-        self.backend.memset_async(va, 0, bytes, stream)?;
-        self.backend.stream_synchronize(stream)?;
-        Ok((bytes, 1, false))
-    }
-
     pub(crate) fn abort_fill_state(&self) {
         let old_slabs: Vec<PhysicalSlab> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1363,84 +1320,19 @@ impl WeightRegion {
                 return;
             }
         };
-        if old_slabs.is_empty() {
-            self.fill_done.notify_all();
-            return;
-        }
-        if self.manager.is_poisoned() {
-            // Fail closed when manager is poisoned: never unmap potentially dirty slabs.
-            std::mem::forget(old_slabs);
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.quarantined = true;
-            self.fill_done.notify_all();
-            return;
-        }
-        let should_zero = self.manager.is_zero_vram_on_free();
-        let needs_stream0_zero =
-            should_zero || old_slabs.iter().any(PhysicalSlab::is_scrub_requested);
-        let vmm_guard = if needs_stream0_zero {
-            let Some(guard) = self.manager.begin_stream_vmm_op(0, 0).ok() else {
-                // Stream 0 zeroing is required while another stream is capturing: never inject
-                // memset onto stream 0 during capture.
-                std::mem::forget(old_slabs);
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.quarantined = true;
-                self.fill_done.notify_all();
-                return;
-            };
-            Some(guard)
-        } else {
-            None
-        };
-        let mut any_failed = false;
         let mut va = self.base_va;
         for slab in old_slabs {
             let bytes = slab.bytes();
-            let claimed_shared_evict = match self.maybe_zero_slab_before_unmap(
-                va,
-                &slab,
-                0,
-                should_zero,
-                vmm_guard.as_ref(),
-            ) {
-                Ok((_, _, claimed)) => claimed,
-                Err(err) => {
-                    self.manager.mark_poisoned(&err);
-                    std::mem::forget(slab);
-                    any_failed = true;
-                    va = va.saturating_add(bytes as u64);
-                    continue;
-                }
-            };
             if let Err(err) = self.backend.unmap(va, bytes) {
                 self.manager.mark_poisoned(&err);
-                std::mem::forget(slab);
-                any_failed = true;
                 va = va.saturating_add(bytes as u64);
                 continue;
             }
             va = va.saturating_add(bytes as u64);
-            match slab {
-                PhysicalSlab::Owned { handle, bytes } => {
-                    if let Err(err) = self.backend.release_physical(handle) {
-                        self.manager.mark_poisoned(&err);
-                        any_failed = true;
-                    }
-                    self.manager.account_weight_sub(bytes);
-                }
-                PhysicalSlab::Shared(arc) => {
-                    if claimed_shared_evict {
-                        let _ = self.manager.chunk_slab_pool().finish_shared_evict(arc);
-                    } else {
-                        drop(arc);
-                    }
-                }
+            if let PhysicalSlab::Owned { handle, bytes } = slab {
+                let _ = self.backend.release_physical(handle);
+                self.manager.account_weight_sub(bytes);
             }
-        }
-        drop(vmm_guard);
-        if any_failed {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.quarantined = true;
         }
         self.fill_done.notify_all();
     }
@@ -1665,26 +1557,10 @@ impl WeightRegion {
     /// Transitions through `evicting = true` before releasing `inner` lock and sets
     /// `RegionState::Unmapped` ONLY AFTER off-lock `backend.unmap` completes, preventing any
     /// concurrent `use_on` from mapping onto a still-mapped virtual address.
-    #[allow(dead_code)]
     pub(crate) fn unmap_if_unpinned_and_clear(&self) -> usize {
-        self.unmap_if_unpinned_and_clear_on_stream(0, false).0
-    }
-
-    /// Stream-scoped variant of [`Self::unmap_if_unpinned_and_clear`] with optional forced
-    /// zero-before-unmap (used by `reclaim()` and `scrub_free_vram()`).
-    ///
-    /// Returns `(freed_physical_bytes, zeroed_bytes, ranges_zeroed, evicted_region)`.
-    pub(crate) fn unmap_if_unpinned_and_clear_on_stream(
-        &self,
-        stream: u64,
-        force_zero: bool,
-    ) -> (usize, usize, usize, bool) {
-        if self.is_nccl_registered() || self.manager.is_poisoned() {
-            return (0, 0, 0, false);
+        if self.is_nccl_registered() {
+            return 0;
         }
-        let Ok(vmm_guard) = self.manager.begin_stream_vmm_op(stream, 0) else {
-            return (0, 0, 0, false);
-        };
         let slabs: Vec<PhysicalSlab> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let prod_pending = inner
@@ -1700,43 +1576,19 @@ impl WeightRegion {
                 || !inner.consumer_events.is_empty()
                 || !inner.deferred_consumer_streams.is_empty()
                 || prod_pending
-                || self.manager.is_poisoned()
             {
-                return (0, 0, 0, false);
+                return 0;
             }
             inner.producer_fences.clear();
             inner.evicting = true;
             inner.prefetched_unused = false;
             std::mem::take(&mut inner.slabs)
         };
-        let should_zero = force_zero || self.manager.is_zero_vram_on_free();
         let mut freed = 0usize;
-        let mut zeroed = 0usize;
-        let mut ranges_zeroed = 0usize;
         let mut unmap_failed = false;
         let mut va = self.base_va;
         for slab in slabs {
             let bytes = slab.bytes();
-            let claimed_shared_evict = match self.maybe_zero_slab_before_unmap(
-                va,
-                &slab,
-                stream,
-                should_zero,
-                Some(&vmm_guard),
-            ) {
-                    Ok((z_bytes, z_ranges, claimed)) => {
-                        zeroed = zeroed.saturating_add(z_bytes);
-                        ranges_zeroed = ranges_zeroed.saturating_add(z_ranges);
-                        claimed
-                    }
-                    Err(err) => {
-                        self.manager.mark_poisoned(&err);
-                        std::mem::forget(slab);
-                        unmap_failed = true;
-                        va = va.saturating_add(bytes as u64);
-                        continue;
-                    }
-                };
             if let Err(err) = self.backend.unmap(va, bytes) {
                 self.manager.mark_poisoned(&err);
                 // Keep still-mapped slab handle alive so physical backing is never freed while mapped.
@@ -1748,23 +1600,16 @@ impl WeightRegion {
             va = va.saturating_add(bytes as u64);
             match slab {
                 PhysicalSlab::Owned { handle, bytes } => {
-                    if let Err(err) = self.backend.release_physical(handle) {
-                        self.manager.mark_poisoned(&err);
-                        unmap_failed = true;
-                    }
+                    let _ = self.backend.release_physical(handle);
                     self.manager.account_weight_sub(bytes);
                     freed = freed.saturating_add(bytes);
                 }
                 PhysicalSlab::Shared(arc) => {
-                    if claimed_shared_evict {
-                        if self.manager.chunk_slab_pool().finish_shared_evict(arc) {
-                            freed = freed.saturating_add(bytes);
-                        }
-                    } else if Arc::into_inner(arc).is_some() {
-                        // Atomic sole-owner drop: only credit freed physical bytes if this was the
-                        // final strong reference (`var-052` P1-7).
+                    // Only credit freed physical bytes if this was the last alias!
+                    if Arc::strong_count(&arc) == 1 {
                         freed = freed.saturating_add(bytes);
                     }
+                    drop(arc);
                 }
             }
         }
@@ -1778,16 +1623,16 @@ impl WeightRegion {
             }
             self.fill_done.notify_all();
         }
-        (freed, zeroed, ranges_zeroed, !unmap_failed)
+        freed
     }
 }
 
 impl Drop for WeightRegion {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if inner.quarantined || self.manager.is_poisoned() {
-            // Quarantined or poisoned region: leak host staging resources & physical slabs and
-            // skip `free_va` rather than unmapping under an unknown/faulted GPU transfer.
+        if inner.quarantined {
+            // Quarantined region: leak host staging resources & physical slabs rather than
+            // freeing memory under an unknown/faulted GPU transfer.
             let leaked_res = std::mem::take(&mut inner.quarantined_resources);
             std::mem::forget(leaked_res);
             let leaked_slabs = std::mem::take(&mut inner.slabs);
@@ -1797,37 +1642,15 @@ impl Drop for WeightRegion {
             inner.producer_fences.clear();
             return;
         }
-        // Synchronize and destroy any remaining consumer events, deferred consumer streams, and
-        // producer fences before zeroing or unmapping (`var-052` P0-4).
+        // Synchronize and destroy any remaining consumer events before unmapping.
         let mut sync_failed = false;
         for ev in inner.consumer_events.drain(..) {
-            if let Err(err) = ev.sync() {
-                self.manager.mark_poisoned(&err);
+            if ev.sync().is_err() {
                 sync_failed = true;
-            }
-        }
-        for s in inner.deferred_consumer_streams.drain(..) {
-            if self.manager.is_stream_capturing_live(s) {
-                sync_failed = true;
-                continue;
-            }
-            match self.backend.record_event(s) {
-                Ok(ev) => {
-                    if let Err(err) = self.backend.sync_event(ev) {
-                        self.manager.mark_poisoned(&err);
-                        sync_failed = true;
-                    }
-                    let _ = self.backend.destroy_event(ev);
-                }
-                Err(err) => {
-                    self.manager.mark_poisoned(&err);
-                    sync_failed = true;
-                }
             }
         }
         for fence in inner.producer_fences.drain(..) {
-            if let Err(err) = fence.sync_off_lock() {
-                self.manager.mark_poisoned(&err);
+            if fence.sync_off_lock().is_err() {
                 sync_failed = true;
             }
         }
@@ -1836,75 +1659,22 @@ impl Drop for WeightRegion {
             std::mem::forget(leaked_slabs);
             return;
         }
-        let slabs = std::mem::take(&mut inner.slabs);
-        inner.state = RegionState::Unmapped;
-        if slabs.is_empty() {
-            let _ = self.backend.free_va(self.base_va, self.rounded_bytes);
-            return;
-        }
-        let should_zero = self.manager.is_zero_vram_on_free();
-        let needs_stream0_zero =
-            should_zero || slabs.iter().any(PhysicalSlab::is_scrub_requested);
-        let vmm_guard = if needs_stream0_zero {
-            let Some(guard) = self.manager.begin_stream_vmm_op(0, 0).ok() else {
-                // Stream 0 zeroing is required while another stream is capturing: never inject
-                // memset onto stream 0 during capture.
-                std::mem::forget(slabs);
-                return;
-            };
-            Some(guard)
-        } else {
-            None
-        };
-        let mut any_failed = false;
         let mut va = self.base_va;
-        for slab in slabs {
+        for slab in inner.slabs.drain(..) {
             let bytes = slab.bytes();
-            let claimed_shared_evict = match self.maybe_zero_slab_before_unmap(
-                va,
-                &slab,
-                0,
-                should_zero,
-                vmm_guard.as_ref(),
-            ) {
-                    Ok((_, _, claimed)) => claimed,
-                    Err(err) => {
-                        self.manager.mark_poisoned(&err);
-                        std::mem::forget(slab);
-                        any_failed = true;
-                        va = va.saturating_add(bytes as u64);
-                        continue;
-                    }
-                };
-            if let Err(err) = self.backend.unmap(va, bytes) {
-                self.manager.mark_poisoned(&err);
+            if self.backend.unmap(va, bytes).is_err() {
                 std::mem::forget(slab);
-                any_failed = true;
                 va = va.saturating_add(bytes as u64);
                 continue;
             }
             va = va.saturating_add(bytes as u64);
-            match slab {
-                PhysicalSlab::Owned { handle, bytes } => {
-                    if let Err(err) = self.backend.release_physical(handle) {
-                        self.manager.mark_poisoned(&err);
-                        any_failed = true;
-                    }
-                    self.manager.account_weight_sub(bytes);
-                }
-                PhysicalSlab::Shared(arc) => {
-                    if claimed_shared_evict {
-                        let _ = self.manager.chunk_slab_pool().finish_shared_evict(arc);
-                    } else {
-                        drop(arc);
-                    }
-                }
+            if let PhysicalSlab::Owned { handle, bytes } = slab {
+                let _ = self.backend.release_physical(handle);
+                self.manager.account_weight_sub(bytes);
             }
         }
-        drop(vmm_guard);
-        if !any_failed {
-            let _ = self.backend.free_va(self.base_va, self.rounded_bytes);
-        }
+        inner.state = RegionState::Unmapped;
+        let _ = self.backend.free_va(self.base_va, self.rounded_bytes);
     }
 }
 
@@ -2109,11 +1879,8 @@ impl Fill {
 impl Drop for Fill {
     fn drop(&mut self) {
         if !self.committed {
-            // Release our extra `Arc<PhysicalVmmSlab>` references BEFORE `abort_fill_state` so
-            // sole-owner aborted shared slabs observe `remaining == 1` and get zeroed (`var-052`).
-            for s in self.claimed_shared.drain(..) {
+            for s in &self.claimed_shared {
                 s.abort_fill();
-                drop(s);
             }
             self.region.abort_fill_state();
         }
@@ -2278,11 +2045,8 @@ impl FillSession {
                 let _ = res.retire();
             }
         }
-        // Release our extra `Arc<PhysicalVmmSlab>` references BEFORE `abort_fill_state` so
-        // sole-owner aborted shared slabs observe `remaining == 1` and get zeroed (`var-052`).
-        for s in self.claimed_shared.drain(..) {
+        for s in &self.claimed_shared {
             s.abort_fill();
-            drop(s);
         }
         self.region.abort_fill_state();
         Ok(FillTicket { published: false })

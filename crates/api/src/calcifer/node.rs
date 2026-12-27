@@ -388,7 +388,7 @@ pub fn field_schema(field: &ToolField) -> Value {
         FieldType::Number => {
             let mut number = json!({"type": nullable(if field.integer { "integer" } else { "number" })});
             if let Some(min) = field.min { number["minimum"] = json!(min); }
-            if let Some(max) = field.max { number["maximum"] = json!(max); }
+            if let Some(max) = field.longest.or(field.max) { number["maximum"] = json!(max); }
             if let Some(step) = field.step.filter(|step| *step > 0.0) { number["multipleOf"] = json!(step); }
             number
         }
@@ -674,7 +674,7 @@ pub fn words(field: &ToolField) -> String {
         FieldType::Toggle => format!("true or false{}{}", if field.auto { ", or null for the tool's choice" } else { "" }, default(&default_value)),
         FieldType::Number => {
             let number = |n: f64| if n.fract() == 0.0 { format!("{n:.0}") } else { n.to_string() };
-            let range = match (field.min, field.max) {
+            let range = match (field.min, field.longest.or(field.max)) {
                 (Some(min), Some(max)) => format!("{}-{}", number(min), number(max)),
                 _ => "a number".to_owned(),
             };

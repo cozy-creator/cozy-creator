@@ -127,6 +127,11 @@ impl AuthorError {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
     }
 
+    /// Whether the card has no kernel for a shape in the type asked for. Another type may have one.
+    pub fn is_declined(&self) -> bool {
+        matches!(self, Self::Plan(PlanError::KernelDeclined { .. }) | Self::Exec(ExecError::Plan(PlanError::KernelDeclined { .. })))
+    }
+
     /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
     pub(crate) fn outgrew_memory(&self) -> bool {
         match self.out_of_memory() {
@@ -269,6 +274,11 @@ pub trait WeightResolver {
 
     /// The precision of the weights in `slot`: the encoding that holds most of their bytes, if that's known.
     fn encoding(&self, _slot: &str) -> Option<WeightEncoding> {
+        None
+    }
+
+    /// Total encoded device byte footprint of all weights mounted in `slot`, if known.
+    fn slot_weight_bytes(&self, _slot: &str) -> Option<u64> {
         None
     }
 
@@ -415,6 +425,18 @@ impl WeightResolver for MemoryWeightResolver {
 
     fn has_slot(&self, slot: &str) -> bool {
         !self.strict_slots || self.slots.contains(slot)
+    }
+
+    fn slot_weight_bytes(&self, slot: &str) -> Option<u64> {
+        let mut found = false;
+        let mut total = 0u64;
+        for ((s, _), meta) in &self.weights {
+            if s == slot {
+                found = true;
+                total = total.saturating_add(meta.bytes);
+            }
+        }
+        (found || self.slots.contains(slot)).then_some(total)
     }
 }
 

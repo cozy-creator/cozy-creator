@@ -1929,7 +1929,7 @@ components:
         platform: {type: string, description: os/arch}
         protocol_version: {type: integer, format: int32, minimum: 0, description: 'Shared status protocol version (`NODE_PROTOCOL_VERSION`); absent or 0 from older nodes.'}
         os_release: {type: string, description: 'Its distribution and kernel major.minor (Ubuntu 24.04 (6.8)); absent when unread.'}
-        memory_bytes: {type: integer, format: int64, minimum: 0, description: Its host's memory; absent when unread.}
+        memory_bytes: {type: integer, format: int64, minimum: 0, description: 'The memory it may use: its host''s, or less where a container''s limit is; absent when unread.'}
         receipt:
           type: string
           format: byte

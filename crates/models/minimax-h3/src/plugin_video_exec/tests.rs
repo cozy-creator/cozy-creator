@@ -32,7 +32,7 @@ use super::upscale::upscale_window_step_attention_policy;
 use super::{
     DecodedRefMedia, H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor,
     decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
-    resolve_pickup_locked_audio_pcm, resolve_video_source_grid, should_build_white_margin_guide,
+    locked_sound, resolve_pickup_locked_audio_pcm, resolve_video_source_grid, should_build_white_margin_guide,
     slice_h3_delivered_audio, ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
@@ -118,6 +118,67 @@ fn a_pickup_hears_its_sound_from_the_first_delivered_frame_on() {
         assert!(silence < 800 && (heard_at - first as f64 / 24.0).abs() < 1.0 / 32_000.0, "{frames}: {heard_at}");
     }
     assert_eq!(ticks_before(0), (0, 0));
+}
+
+/// After a take of 5 s: a new line begins with the new part, a song that the take has already goes on where it is, and a sound of the take's
+/// that's over by then says so. H3 hears it, and the video gets it, at the same place.
+#[test]
+fn a_new_sound_begins_with_the_part_and_the_takes_own_goes_on() {
+    use cozy_plugin_spec::ModelInputs as _;
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let rate = f64::from(H3_AUDIO_SAMPLING_RATE);
+    // It rises from 200 Hz: every moment of it sounds like no other.
+    let sweep = |t: f64| if t < 0.0 { 0.0 } else { 0.4 * (std::f64::consts::TAU * (200.0 * t + 100.0 * t * t)).sin() };
+    let made = |name: &str, args: &[&str]| {
+        let path = dir.path().join(name);
+        assert!(std::process::Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-f", "lavfi", "-i"]).args(args).arg(&path).status().unwrap().success());
+        path
+    };
+    let sound = |name: &str, seconds: u32| made(name, &[&format!("aevalsrc='0.4*sin(2*PI*(200*t+100*t*t))|0.4*sin(2*PI*(200*t+100*t*t))':s=32000:d={seconds}"), "-c:a", "pcm_f32le"]);
+    let (line, song) = (sound("line.wav", 3), sound("song.wav", 12));
+    let part = made("part.mp4", &["testsrc2=s=160x96:r=24:d=5", "-pix_fmt", "yuv420p"]);
+
+    let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "She sings on."}})).unwrap();
+    let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else { panic!() };
+    (req.hear_source_audio, req.generate_audio) = (true, false);
+    req.pickup = Some(PickupRequest { take_video: None, start_s: 5.0, carry_frames: 22, carry_audio: true, joined: true });
+    let (first_delivered, head) = (first_delivered_frame(&req, Carry::new(22, true).unwrap(), false, None), 22);
+    // The sound, where in the take it began, and where in it the new part begins: before 0 there's silence.
+    for (source, began_s, at) in [(&line, None, Some(0.0)), (&song, Some(0.0), Some(5.0)), (&song, Some(2.0), Some(3.0)), (&song, Some(5.0), Some(0.0)), (&line, Some(0.0), None)] {
+        req.references = vec![H3ReferenceInput {
+            kind: RefKind::Audio, source: MediaSource::Staged(source.clone()), has_audio: Some(true), lends_voice: false, is_edit: false, preserve_white_margin: false, began_s,
+        }];
+        let goes_on_at = req.sound_goes_on_at();
+        // Before a new sound, H3 hears the take's own.
+        assert_eq!(req.replaces_carried_sound(), goes_on_at.is_some(), "{began_s:?}");
+        let window = (goes_on_at.map_or(0.0, |at| locked_audio_clip_window(at, head).0), 15.0);
+        let decoded = decode_all_reference_media(&req.references, None, 160, 96, 512, Some(window)).unwrap();
+        let (tick, heard, _) = locked_sound(&req.references[0], &decoded[0], goes_on_at, first_delivered, head, 124).unwrap().unwrap();
+        let offset = locked_audio_deliver_offset_s(goes_on_at, head, first_delivered);
+        let (video, warning) = with_source_sound(part.clone(), source, offset, 5.0, true, &BTreeMap::new());
+        let got = strassen_media::video::decode_audio_file_stereo_f32_range(&video, H3_AUDIO_SAMPLING_RATE, None, Some(5.0)).map_or_else(|_| vec![], |(left, _)| left);
+        let Some(at) = at else {
+            assert_eq!(warning.as_deref(), Some(super::audio::SOUND_OVER));
+            assert!(heard.iter().chain(&got).all(|sample| sample.abs() < 1e-3));
+            continue;
+        };
+        assert_eq!(warning, None, "{began_s:?}");
+        // From the first delivered frame on, both have the same, to half a sample.
+        let begins = if goes_on_at.is_some() { at - 1.0 / 24.0 } else { 0.0 };
+        let from = first_delivered as f64 / 24.0 - tick as f64 / 40.0;
+        for n in (0..2 * 32_000).step_by(97) {
+            let (t, h) = (n as f64 / rate, (from * rate).round() as usize + n);
+            let want = sweep(begins + t);
+            assert!((f64::from(heard[h]) - want).abs() < 0.08, "heard, {began_s:?} at {t}: {} for {want}", heard[h]);
+            assert!((f64::from(got[n]) - want).abs() < 0.08, "delivered, {began_s:?} at {t}: {} for {want}", got[n]);
+        }
+    }
+    // Without a pickup, as in a retake, a locked sound is the only one.
+    req.pickup = None;
+    assert!(req.replaces_carried_sound());
 }
 
 #[test]
@@ -1155,6 +1216,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             lends_voice: false,
             is_edit: true,
             preserve_white_margin: false,
+            began_s: None,
         },
         H3ReferenceInput {
             kind: RefKind::Image,
@@ -1163,6 +1225,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             lends_voice: false,
             is_edit: false,
             preserve_white_margin: false,
+            began_s: None,
         },
         H3ReferenceInput {
             kind: RefKind::Video,
@@ -1171,6 +1234,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             lends_voice: false,
             is_edit: false,
             preserve_white_margin: false,
+            began_s: None,
         },
     ];
 
@@ -1212,14 +1276,14 @@ fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
         carry_audio: true,
         joined: true,
     };
-    let (clip_start_s, lead_pad) = locked_audio_clip_window(&pick_joined, 22);
+    let (clip_start_s, lead_pad) = locked_audio_clip_window(pick_joined.start_s, 22);
     assert_eq!(lead_pad, 0);
     assert!((clip_start_s - (272.0 / 24.0)).abs() < 1e-9);
     // Delivered mux offset backs up by 1 frame (splice overlap) from `start_s`: `(293/24) s`.
-    let deliver_off_joined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 21);
+    let deliver_off_joined = locked_audio_deliver_offset_s(Some(pick_joined.start_s), 22, 21);
     assert!((deliver_off_joined - (293.0 / 24.0)).abs() < 1e-9);
     // Unjoined pickup delivers starting right at `start_s = 294/24 s`.
-    let deliver_off_unjoined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 22);
+    let deliver_off_unjoined = locked_audio_deliver_offset_s(Some(pick_joined.start_s), 22, 22);
     assert!((deliver_off_unjoined - (294.0 / 24.0)).abs() < 1e-9);
     // Non-pickup starts at 0.0 s.
     assert_eq!(locked_audio_deliver_offset_s(None, 0, 0), 0.0);
@@ -1231,7 +1295,7 @@ fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
         carry_audio: true,
         joined: true,
     };
-    let (early_start, early_pad) = locked_audio_clip_window(&pick_early, 22);
+    let (early_start, early_pad) = locked_audio_clip_window(pick_early.start_s, 22);
     assert_eq!(early_start, 0.0);
     assert_eq!(early_pad, 16_000); // 12/24 s * 32_000 = 16_000 samples
 
@@ -1256,6 +1320,7 @@ fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
             lends_voice: false,
             is_edit: false,
             preserve_white_margin: false,
+            began_s: None,
         },
         H3ReferenceInput {
             kind: RefKind::Audio,
@@ -1264,6 +1329,7 @@ fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
             lends_voice: true,
             is_edit: false,
             preserve_white_margin: false,
+            began_s: None,
         },
     ];
     let decoded = decode_all_reference_media(&refs, None, 1344, 768, 512, Some((12.0, 5.0))).unwrap();
@@ -1463,6 +1529,7 @@ fn locked_video_ref_pickup_audio_seeks_to_pickup_window_and_matches_delivery_off
         lends_voice: false,
         is_edit: false,
         preserve_white_margin: false,
+        began_s: None,
     };
     // Stage 1 decoded `<Video 1>` starting at `0:00` (silent opening second).
     let dr = DecodedRefMedia {
@@ -1484,7 +1551,7 @@ fn locked_video_ref_pickup_audio_seeks_to_pickup_window_and_matches_delivery_off
         carry_audio: true,
         joined: true,
     };
-    let (pcm_l, pcm_r) = resolve_pickup_locked_audio_pcm(&input, &dr, &pick, 22, 39)
+    let (pcm_l, pcm_r) = resolve_pickup_locked_audio_pcm(&input, &dr, pick.start_s, 22, 39)
         .unwrap()
         .expect("locked <Video 1> on pickup must resolve stereo PCM");
     assert_eq!(pcm_l.len(), pcm_r.len());
@@ -1495,7 +1562,7 @@ fn locked_video_ref_pickup_audio_seeks_to_pickup_window_and_matches_delivery_off
         "locked <Video 1> Stage 3 pickup audio must seek to ~1.58s tone instead of restarting at 0:00 (got rms={rms})"
     );
     // Stage 6 delivery offset matches `pickup.start_s - 1/24` cleanly.
-    let deliver_off = locked_audio_deliver_offset_s(Some(&pick), 22, 21);
+    let deliver_off = locked_audio_deliver_offset_s(Some(pick.start_s), 22, 21);
     assert!((deliver_off - (2.5 - 1.0 / 24.0)).abs() < 1e-6);
 }
 
@@ -1593,6 +1660,7 @@ fn white_margin_guide_skips_preserve_white_margin_orbit_refs() {
         lends_voice: false,
         is_edit: false,
         preserve_white_margin: false,
+        began_s: None,
     };
     assert!(should_build_white_margin_guide(true, &base_ref));
     assert!(!should_build_white_margin_guide(false, &base_ref));

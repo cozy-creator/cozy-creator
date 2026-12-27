@@ -217,6 +217,11 @@ pub trait WeightByteSource: Send + Sync {
         Ok(None)
     }
 
+    /// Frees `bytes` of the RAM that weights take which can be made or read again, or as much as there is. Returns how much.
+    fn give_ram(&self, _bytes: u64) -> u64 {
+        0
+    }
+
     /// Whether this byte source serves canonical packed device layouts
     /// ([`WeightEncoding::quant_layout`]) for encoded weights (`Int8`, `Fp8`, `NvFp4`).
     /// Defaults to `false` so unverified legacy sources are refused before `Ready` (`review-5400-ulysses-kernels` S4).
@@ -2754,6 +2759,11 @@ impl LiveExecBackend {
     /// Atomically flush the attached [`CostProfileStore`] to disk (`Ok(())` when unbound/in-memory).
     pub fn flush_cost_profile(&self) -> std::io::Result<()> {
         self.cost_tracker.flush()
+    }
+
+    /// [`WeightByteSource::give_ram`] of this backend's weights.
+    pub(crate) fn give_ram(&self, bytes: u64) -> u64 {
+        self.weight_source.as_ref().map_or(0, |source| source.give_ram(bytes))
     }
 
     /// Publish a new source version. Rebind even the same provider after changing
@@ -9094,8 +9104,8 @@ fn causal_pad3d_reference(x: &[f32], x_shape: &[usize], [n, t, h, w, c]: [usize;
     // One pixel beyond an edge is the second one inside it, or nothing.
     let inside = |at: usize, before: usize, size: usize| {
         let mirrored = at.abs_diff(before);
-        let mirrored = if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored };
-        (padding.mirror || (before..before + size).contains(&at)).then_some(mirrored)
+        (padding.mirror || (before..before + size).contains(&at))
+            .then(|| if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored })
     };
     let mut out = Vec::with_capacity(n * t * h * w * c);
     for at in 0..n * t * h * w {
@@ -11292,24 +11302,6 @@ impl LiveExecBackend {
         }
     }
 
-    /// Retire this backend's idle ephemeral scratch/staging buffers and scrub all cached free
-    /// VRAM on its engine (`var-052`). Fails closed without retiring scratch if CUDA Graph
-    /// capture is active.
-    pub fn scrub_free_vram(&mut self) -> crate::Result<varena::ScrubStats> {
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda()
-            && (self.engine.is_capturing()
-                || varena::GpuMemoryManager::get(self.engine.device_ordinal())
-                    .is_some_and(|mgr| mgr.is_any_stream_capturing_or_pending()))
-        {
-            return Err(crate::cuda_ffi::map_varena_err(varena::Error::CaptureMap {
-                requested_bytes: 0,
-            }));
-        }
-        self.reclaim_idle_scratch(usize::MAX);
-        self.engine.scrub_free_vram()
-    }
-
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {
         #[cfg(feature = "cuda")]
         let cuda_victims = if self.engine.is_cuda() && target != usize::MAX {
@@ -12793,9 +12785,11 @@ impl LiveExecBackend {
                     *stride,
                     *padding,
                 );
-                f16_conv2d_workspace_bytes(cudnn)
-                    .map(|b| b as u64)
-                    .ok_or_else(|| Error::Unsupported("cuDNN f16 conv2d declined".into()))
+                let bytes = f16_conv2d_workspace_bytes(cudnn).ok_or_else(|| PlanError::KernelDeclined {
+                    kernel_id: choice.kernel_id.clone(),
+                    node_name: node.name.clone(),
+                })?;
+                Ok(bytes as u64)
             }
             (
                 "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
@@ -17125,9 +17119,9 @@ impl LiveExecBackend {
                             .conv2d_f16_cudnn_bytes(
                                 batch, c_in, h_in, w_in, c_out, *kernel, *stride, *padding,
                             )
-                            .ok_or_else(|| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: "cuDNN FP16 Conv2d declined shape".to_owned(),
+                            .ok_or_else(|| PlanError::KernelDeclined {
+                                kernel_id: "cudnn_conv2d_f16_ex".to_owned(),
+                                node_name: node.name.clone(),
                             })?;
                         let (scratch_span, ws_span) =
                             f16_conv2d_cudnn_spans(need, len).ok_or_else(|| ExecError::Backend {

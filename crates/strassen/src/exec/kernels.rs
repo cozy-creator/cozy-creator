@@ -369,6 +369,9 @@ pub enum PlanError {
         kernel_id: String,
         query: String,
     },
+    /// The kernel's library doesn't take these shapes on this card, and the type has no other kernel.
+    #[error("'{kernel_id}' declines the shapes of '{node_name}'")]
+    KernelDeclined { kernel_id: String, node_name: String },
     #[error("checked arithmetic overflow in {context}")]
     ArithmeticOverflow { context: String },
     #[error("invalid alignment {align} (must be non-zero power of two)")]

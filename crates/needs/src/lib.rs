@@ -16,6 +16,7 @@
 
 mod estimate;
 mod expr;
+pub mod labels;
 pub use estimate::{Card, Cost, Declared, Estimated, OUTPUTS};
 pub use expr::{MAX_ALLOC_BYTES, MAX_STEPS};
 

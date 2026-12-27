@@ -20,12 +20,7 @@ use crate::model_need::{AnswerDemux, DeliveredAnswer, FrameSink, sink_of_request
 
 /// Default bounded in-flight child call ceiling per `cozy-runtime` IPC session.
 pub const DEFAULT_IPC_MAX_IN_FLIGHT_CHILDREN: usize = 64;
-/// Explicit internal envelope marker distinguishing pre-wrapped serving envelopes from arbitrary
-/// typed operation inputs that happen to contain a `"payload"` field (`review-5400-author` S9).
-pub const SERVING_ENVELOPE_MARKER: &str = "__cozy_serving_envelope__";
-/// Optional saved-file list carried inside a [`SERVING_ENVELOPE_MARKER`] envelope and lifted onto
-/// `executor_api::ChildCall.saved` so weightless parents can pass derived files to child calls.
-pub const SERVING_SAVED_KEY: &str = "__cozy_saved__";
+pub use strassen_model::child_call::{SERVING_ENVELOPE_MARKER, SERVING_SAVED_KEY};
 
 /// Parsed engine acknowledgment of `Request::GpuRelease` (`cr-444` Spec #5 / `review-5400-author` S4).
 #[derive(Debug, Clone, PartialEq, Eq)]
