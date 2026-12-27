@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 
 use crate::author::child::{CancelToken, Child, Operation, spawn_via_dispatcher};
 use crate::author::host_tensor::HostTensor;
-use crate::author::kv_cache::{KvCache, KvCacheNeeds, KvResidencyPolicy};
+use crate::author::kv_cache::KvCache;
 use crate::author::llm::{
     Chat, GenerateOptions, Generating, Lm, Session, Tokens, execute_encode_text,
     render_chat_template, start_generate,
@@ -40,7 +40,7 @@ use super::state::{
 };
 use super::{
     AttentionPolicyRequest, Bindings, Brand, Distributed, HandleRecord, LaneState, MemoryPhase,
-    MemorySnapshot, NEXT_REQUEST_NONCE, PREPARED_STATE_RESOURCE_KEY, RequestHost, RoomBeside,
+    MemorySnapshot, NEXT_REQUEST_NONCE, PREPARED_STATE_RESOURCE_KEY, RequestHost,
     SessionRequestHost, SharedHost, Tensor, YieldCheck,
 };
 
@@ -393,6 +393,21 @@ impl<'r> Request<'r> {
             .resolve(resolved_slot, key)
             .ok()
             .map(|meta| meta.encoding)
+    }
+
+    /// Query the total encoded device byte footprint of all weights mounted in `slot`
+    /// (deduplicating aliased logical keys that share the same physical tensor).
+    pub fn slot_weight_bytes(&self, slot: &str) -> AuthorResult<u64> {
+        self.check_cancelled()?;
+        let h = self.host.borrow();
+        h.weight_resolver()
+            .slot_weight_bytes(slot)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "Request::slot_weight_bytes".into(),
+                detail: format!(
+                    "weight slot '{slot}' is not mounted or does not report slot bytes"
+                ),
+            })
     }
 
     /// Attach structured JSON output metadata to the active request receipt.
@@ -772,32 +787,6 @@ impl<'r> Request<'r> {
             Ok(out)
         })();
         Pending::ready(res)
-    }
-
-    /// Where a cache goes that the steps `f` read: on the card if there's room for all of it now, otherwise in RAM, and `None` if it's better
-    /// to have none. The same model, inputs and machine always have one or never.
-    pub fn place_kv_cache<F>(&mut self, inputs: &[(&str, TensorDesc)], needs: KvCacheNeeds, f: F) -> AuthorResult<Option<KvResidencyPolicy>>
-    where
-        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
-    {
-        let room = self.room_beside(inputs, needs.beside + needs.all(), f)?;
-        let place = needs.place(room);
-        let used = match place {
-            Some(KvResidencyPolicy::ForceVram) => "used, on the card",
-            Some(_) => "used, in RAM",
-            None => "not used: there's too little room for it",
-        };
-        tracing::info!(?room, ?needs, "the K/V cache is {used}");
-        Ok(place)
-    }
-
-    pub(super) fn room_beside<F>(&mut self, inputs: &[(&str, TensorDesc)], wanted: u64, f: F) -> AuthorResult<RoomBeside>
-    where
-        F: for<'g> FnOnce(&Ops<'g>, &[Value<'g>]) -> AuthorResult<Value<'g>>,
-    {
-        let mut host = self.host.borrow_mut();
-        let graph = Ops::record_with_slot(host.default_weight_slot(), inputs, host.weight_resolver(), f)?;
-        host.room_beside(&graph, wanted)
     }
 
     /// Create a request-scoped 3-tier KV cache (`VRAM` → pinned `HostRamTier` → ephemeral

@@ -1,5 +1,5 @@
 //! Shared image sizing and placement. Keep model-specific presets in the plugin.
-use cozy_plugin_spec::AspectRatio;
+use cozy_plugin_spec::{AspectRatio, EditFrame as CatalogEditFrame};
 use strassen_media::aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair,
 };
@@ -111,6 +111,45 @@ pub fn resolve_image_overrides(
         .into_iter()
         .collect();
     Ok(((sw, sh), adjustments))
+}
+
+/// Convert a wire-level catalog [`CatalogEditFrame`] into a media [`EditFrame`].
+#[inline]
+pub fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
+    EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
+}
+
+/// Optionally crop packed RGBA8 pixels to `(left, top, crop_w, crop_h)`, returning the input
+/// buffer untouched (zero copy) when `crop_box` is `None`, covers the full frame, or is invalid.
+pub fn crop_rgba8_box(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    crop_box: Option<(u32, u32, u32, u32)>,
+) -> (Vec<u8>, u32, u32) {
+    match crop_box {
+        Some((l, t, cw, ch))
+            if cw > 0
+                && ch > 0
+                && l.checked_add(cw).is_some_and(|r| r <= width)
+                && t.checked_add(ch).is_some_and(|b| b <= height)
+                && !(l == 0 && t == 0 && cw == width && ch == height)
+                && (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .is_some_and(|len| rgba.len() >= len) =>
+        {
+            let (sw, lu, tu, cwu, chu) =
+                (width as usize, l as usize, t as usize, cw as usize, ch as usize);
+            let mut out = Vec::with_capacity(cwu * chu * 4);
+            for y in tu..(tu + chu) {
+                let start = (y * sw + lu) * 4;
+                out.extend_from_slice(&rgba[start..start + cwu * 4]);
+            }
+            (out, cw, ch)
+        }
+        _ => (rgba, width, height),
+    }
 }
 
 pub fn validated_edit_frame(frame: Option<EditFrame>) -> Result<Option<EditFrame>> {
@@ -528,6 +567,71 @@ pub fn apply_in_place_edit_snapback_rgba8(
     Ok(snapped)
 }
 
+/// Parameters controlling automatic drift-less localized edit snapback (`cr-667`).
+#[derive(Debug, Clone, Copy)]
+pub struct InPlaceEditSnapback<'a> {
+    pub has_edit_target: bool,
+    pub upscale: bool,
+    pub interior_preserve: bool,
+    pub edit_frame: Option<EditFrame>,
+    pub primary_ref_artifact_id: Option<&'a str>,
+    pub model_label: &'a str,
+}
+
+/// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
+/// snapback (`cr-667`) to decoded RGB8 pixels when eligible, returning `output_rgb` untouched
+/// otherwise.
+pub async fn maybe_apply_in_place_edit_snapback_rgb8(
+    req: &mut strassen::prelude::Request<'_>,
+    output_rgb: Vec<u8>,
+    width: u32,
+    height: u32,
+    snapback: InPlaceEditSnapback<'_>,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let Some(primary_ref_id) = snapback.primary_ref_artifact_id else {
+        return Ok(output_rgb);
+    };
+    if !should_apply_in_place_edit_snapback(
+        snapback.has_edit_target,
+        snapback.upscale,
+        snapback.interior_preserve,
+        snapback.edit_frame,
+        true,
+    ) {
+        return Ok(output_rgb);
+    }
+    let op = format!("{}::edit_snapback", snapback.model_label);
+    let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
+    apply_in_place_edit_snapback_rgb8(&src, output_rgb, width, height, snapback.model_label)
+}
+
+/// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
+/// snapback (`cr-667`) to decoded RGBA8 pixels when eligible, returning `output_rgba` untouched
+/// otherwise.
+pub async fn maybe_apply_in_place_edit_snapback_rgba8(
+    req: &mut strassen::prelude::Request<'_>,
+    output_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    snapback: InPlaceEditSnapback<'_>,
+) -> strassen::prelude::Result<Vec<u8>> {
+    let Some(primary_ref_id) = snapback.primary_ref_artifact_id else {
+        return Ok(output_rgba);
+    };
+    if !should_apply_in_place_edit_snapback(
+        snapback.has_edit_target,
+        snapback.upscale,
+        snapback.interior_preserve,
+        snapback.edit_frame,
+        true,
+    ) {
+        return Ok(output_rgba);
+    }
+    let op = format!("{}::edit_snapback", snapback.model_label);
+    let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
+    apply_in_place_edit_snapback_rgba8(&src, output_rgba, width, height, snapback.model_label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,5 +759,26 @@ mod tests {
         assert!(!should_apply_in_place_edit_snapback(true, false, true, Some(outpaint.with_preserve_interior(true)), true));
         assert!(!should_apply_in_place_edit_snapback(true, false, false, Some(outpaint), true));
         assert!(!should_apply_in_place_edit_snapback(true, false, false, None, false));
+    }
+
+    #[test]
+    fn catalog_edit_frame_and_crop_rgba8_box_handle_valid_and_boundary_cases() {
+        let cf = CatalogEditFrame { x: -0.25, y: 0.1, w: 1.5, h: 0.8, preserve_interior: true };
+        assert_eq!(catalog_edit_frame(&cf), EditFrame::rect(-0.25, 0.1, 1.5, 0.8).with_preserve_interior(true));
+
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x, y, 99, 255]);
+            }
+        }
+        assert_eq!(crop_rgba8_box(rgba.clone(), 4, 4, None), (rgba.clone(), 4, 4));
+        assert_eq!(crop_rgba8_box(rgba.clone(), 4, 4, Some((0, 0, 4, 4))), (rgba.clone(), 4, 4));
+        assert_eq!(crop_rgba8_box(rgba.clone(), 4, 4, Some((3, 0, 2, 1))), (rgba.clone(), 4, 4));
+        assert_eq!(crop_rgba8_box(rgba.clone(), 4, 4, Some((u32::MAX, 0, 1, 1))), (rgba.clone(), 4, 4));
+        let (cropped, cw, ch) = crop_rgba8_box(rgba, 4, 4, Some((1, 2, 2, 2)));
+        assert_eq!((cw, ch), (2, 2));
+        assert_eq!(&cropped[0..4], &[1, 2, 99, 255]);
+        assert_eq!(&cropped[12..16], &[2, 3, 99, 255]);
     }
 }

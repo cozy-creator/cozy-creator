@@ -635,6 +635,28 @@ impl ImageFormat {
     }
 }
 
+/// Normalized `[0, 1]` crop/outpaint rectangle for localized in-place editing (`<edit:name>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    /// Workflow (1) Pure Outpainting flag (Owner decision 2026-12-25 / `cr-584`):
+    /// when `true` on a single-image outpaint, strictly preserve the source overlap interior and
+    /// only extend outpaint margins. Defaults to `false` (Workflow (2): edit freely across the
+    /// expanded canvas with zero interior locking).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_interior: bool,
+}
+
+impl EditFrame {
+    #[inline]
+    pub const fn to_rect(&self) -> [f64; 4] {
+        [self.x, self.y, self.w, self.h]
+    }
+}
+
 /// Reusable canvas sizing input struct (`width`, `height`, `aspect_ratio`, `megapixels`).
 ///
 /// Can be embedded directly with `#[cozy(flatten)]` inside any `#[derive(ModelInputs)]` struct.
