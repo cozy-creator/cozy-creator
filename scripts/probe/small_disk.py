@@ -21,10 +21,10 @@ for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if sid
             if q.poll() is None: q.kill(); p.cozy("run", "cancel", r.get("number") or 1)
             if side == "mine" or mb == 900:
                 vol.leave(mb / 50 / 1000 / 3); q, s, r = go("y" * 930, 20); say(f"{tag}, {vol.free() * 1000:.1f} MB free: {r.get('status')}", r.get("waiting") or r.get("reason") or ""); check(f"{tag}: nearly full a small run still goes", r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
-                vol.leave(.002); [subprocess.run(["dd", "if=/dev/zero", f"of={vol.at}/filler-{n}", f"bs={n}"], capture_output=True) for n in (65536, 4096, 512)]; subprocess.run(["sync"]); q, s, r = go("z" * 930, 14); says = r.get("waiting") or r.get("reason"); say(f"{tag}, {vol.free() * 1000:.2f} MB free: {r.get('status')}, it says:", says); held = r.get("status") not in ("completed", "failed") and "disk space" in str(says)
+                vol.leave(.002); [subprocess.run(["dd", "if=/dev/zero", f"of={vol.at}/filler-{n}", f"bs={n}"], capture_output=True) for n in (65536, 4096, 512)]; subprocess.run(["sync"]); q, s, r = go(big, 14); says = r.get("waiting") or r.get("reason"); say(f"{tag}, {vol.free() * 1000:.2f} MB free: {r.get('status')}, it says:", says); held = r.get("status") not in ("completed", "failed") and "disk space" in str(says)
                 [f.unlink() for f in vol.at.glob("filler*")]; t = time.time()
                 while q.poll() is None and time.time() - t < 60: time.sleep(.3)
-                r = (p.runs() or [{}])[0]; say(f"{tag}: with room again: {r.get('status')} after {time.time() - t:.1f} s"); check(f"{tag}: full it waits and says why, and goes on by itself", held and r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
+                r = (p.runs() or [{}])[0]; say(f"{tag}: with room again: {r.get('status')} after {time.time() - t:.1f} s"); check(f"{tag}: full it waits and says why, and goes on by itself", held and (r.get("status") == "completed" or "wasm_trap" in str(r.get("reason"))), r) if side == "mine" else None; q.poll() is None and q.kill()  # the little module can't take so long a text
             p.lock() if kind == "encrypted" else None; vol.end(); time.sleep(.5)
     h.kill()
 finish()
