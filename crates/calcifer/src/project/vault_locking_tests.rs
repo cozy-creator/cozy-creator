@@ -487,6 +487,9 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
     super::super::RunOwner::of(&project, &api.calcifer).store().unwrap().run(run.as_str()).unwrap().unwrap()
 }
 
+/// Why `vault` wouldn't lock by itself now, idle.
+pub(crate) fn kept_open_by(api: &Arc<Api>, vault: &TestVault) -> Option<&'static str> { at_work(api, &vault.root).map(|work| work.why) }
+
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
     let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));

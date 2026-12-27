@@ -1552,6 +1552,59 @@ async fn a_moved_projects_run_is_followed_on() {
     off(&api).await;
 }
 
+/// What a run had made is saved where its project is open now, once, though what saved it for the old folder has just ended there.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_projects_result_is_saved_once() { saved_once(false).await; }
+
+/// The same of an encrypted project. What has ended doesn't keep it from locking by itself.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_encrypted_projects_result_is_saved_once() { saved_once(true).await; }
+
+#[cfg(target_os = "linux")]
+async fn saved_once(encrypted: bool) {
+    use vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, kept_open_by, locked_and_opened, open_test_vault};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let (api, before) = (computer(temp.path()), computer(&temp.path().join("before")));
+    let vault = encrypted.then(|| open_test_vault(&api, temp.path(), "result", "one"));
+    // An opening of the project in a folder that's gone, and the project open where it is now.
+    let was = project(&temp.path().join("film"), vault.as_ref().map_or("saved-once", |vault| &vault.id));
+    let late = RunOwner::of(&before.projects.open(&before, &was).unwrap(), &api.calcifer);
+    let now = vault.as_ref().map_or_else(|| temp.path().join("moved"), |vault| vault.root.clone());
+    if encrypted { std::fs::remove_dir_all(&was).unwrap() } else { std::fs::rename(&was, &now).unwrap() }
+    clocks_off(&now);
+    let open = api.projects.open(&api, &now).unwrap();
+    let said = "what the run made";
+    put(&working(&api, &now).await.unwrap().1, said).await;
+    api.machines.reach("local").await.unwrap();
+    let id = taken(&api, &now, None);
+    let store = || RunOwner::of(&api.projects.open(&api, &now).unwrap(), &api.calcifer).store().unwrap();
+    store().settle(id.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![made(0, said)], ..Default::default() }, 1).unwrap();
+    let landed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for _ in 0..2 { let landed = landed.clone(); crate::lock(&crate::outputs::LISTED).push((id.clone(), Box::new(move || { landed.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }))); }
+    crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(late.clone()));
+    api.calcifer.export(&id);
+    for _ in 0..200 { if !api.calcifer.exporting(&id) { break; } tokio::time::sleep(std::time::Duration::from_millis(5)).await; }
+    assert_eq!(vault.as_ref().and_then(|vault| kept_open_by(&api, vault)), None);
+    drop(api.projects.store(&api, &open.id).await.unwrap());
+    until(|| store().outputs_to_export(id.as_str()).unwrap().is_empty() && !api.calcifer.exporting(&id)).await;
+    drop(api.projects.store(&api, &open.id).await.unwrap());
+    assert_eq!((kept(&now), landed.load(std::sync::atomic::Ordering::Relaxed)), (vec![said.to_owned()], 1));
+    crate::lock(&crate::outputs::LISTED).retain(|(run, _)| *run != id);
+    drop(open);
+    if let Some(vault) = &vault {
+        assert_eq!(kept_open_by(&api, vault), None);
+        tokio::task::block_in_place(|| locked_and_opened(&api, vault));
+        assert_eq!(kept(&now), [said]);
+    }
+    drop(late);
+    before.machines.close();
+    before.calcifer.close();
+    off(&api).await;
+}
+
 /// The same with looks and opens by its id that go on all the while, from other threads, and a run on a machine that never answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_moved_again_and_again_stays_known() {
