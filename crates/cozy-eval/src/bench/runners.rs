@@ -10,8 +10,8 @@
 //!   availability probe, pre-rent announcement, graceful `"unavailable"` handling, background
 //!   `cozy machine keepalive` thread, and guaranteed RAII `Drop` teardown (`cozy machine end <pod> -y`).
 //! - [`ComfyRunner`]: probes ComfyUI git SHA + `custom_nodes` + `comfy_kitchen` + `torch` via
-//!   `cozy machine ssh` FIRST, skips execution on cache hit, and retries `--lowvram` / `--novram`
-//!   on OOM for 12–16 GiB GPUs.
+//!   `cozy machine ssh` FIRST, skips execution on cache hit, and tries its low-memory settings
+//!   under a memory limit and where a 12–16 GiB GPU runs out.
 
 use std::collections::BTreeMap;
 use std::fs;

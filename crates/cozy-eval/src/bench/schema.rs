@@ -35,7 +35,7 @@ pub struct GpuProfile {
     pub rent_candidates: &'static [&'static str],
     /// Whether this GPU natively supports FP8 tensor-core paths (`sm_89+`).
     pub supports_fp8: bool,
-    /// Whether ComfyUI should retry with `--lowvram` / `--novram` on VRAM OOM (12–16 GiB cards).
+    /// Whether ComfyUI is tried with its low-memory settings where VRAM runs out (12–16 GiB cards).
     pub lowvram_retry: bool,
     /// Whether this SKU is part of the mandatory 7-GPU release qualification matrix.
     pub in_target_matrix: bool,
