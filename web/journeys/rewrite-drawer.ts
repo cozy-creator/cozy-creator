@@ -1,13 +1,14 @@
 import { expect, type Page, test } from "@playwright/test"
-import { createScratchProject, filed, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
+import { createScratchProject, filed, IMAGE_TOOL, PageHealthGuard, runCozy, type ScratchProjectHandle, StepScreenshots, VIDEO_EDIT_TOOL, VIDEO_TOOL } from "./harness"
 import { buildVideoShotYaml } from "./video-verify"
 
 const OUTDATED = "Something the last rewrite was written from has changed. A render asks for a new one."
+const OTHER_IMAGE_TOOL = "qwen-image-2/image"
 const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten once it is."
 
 /** The box `shot` in Focus with its rewrite drawer open, and the rewriter's part played here: an answer is saved on the box as the
- *  server saves it, by the basis the box has now, so nothing runs on a machine. */
-async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
+ *  server saves it, for the model and by the basis the box has now, so nothing runs on a machine. `Rewrite 3` answers the third request. */
+async function open(page: Page, scratch: ScratchProjectHandle) {
   const asked: Array<Record<string, unknown>> = []
   const state = { hold: false }
   let box = ""
@@ -15,14 +16,17 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
   await page.route(/\/v1\/projects\/[^/]+\/focus/, (route) => route.fulfill({ status: 204 }))
   await page.route(/\/v1\/projects\/[^/]+\/assets\/[^/]+\/enhance$/, async (route) => {
-    asked.push(route.request().postDataJSON())
+    const ask = route.request().postDataJSON()
+    asked.push(ask)
     box = route.request().url().replace(/\/enhance$/, "")
     const n = asked.length
     if (state.hold) return
     const read = await page.evaluate(async (url) => (await fetch(url)).json(), box)
-    const basis = read.asset?.basis ?? read.basis
-    expect(basis).toBeTruthy()
-    await patch({ enhanced: { [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6" } } })
+    const { basis, tool, fields } = read.asset ?? read
+    expect(basis && tool).toBeTruthy()
+    // One that stands is answered as it is, unless it's to be written anew.
+    if (!ask.force && fields?.enhanced?.[tool]?.basis === basis) return route.fulfill({ json: { status: "cached", model_key: tool } })
+    await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6" } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
   await page.goto(`${scratch.url}/nodes/shot`)
@@ -33,7 +37,11 @@ async function open(page: Page, scratch: ScratchProjectHandle, tool: string) {
   const refresh = drawer.getByRole("button", { name: "Refresh" })
   const skip = drawer.getByRole("checkbox", { name: "Send my prompt as I wrote it" })
   await drawer.locator(".enhanced-drawer-toggle").click()
-  return { asked, state, patch, url: () => box, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
+  const model = async (tool: string) => {
+    await focus.getByRole("button", { name: /^Model: / }).click()
+    await focus.locator(`[data-tool-option="${tool}"]`).click()
+  }
+  return { asked, state, patch, model, url: () => box, drawer, prompt, words, refresh, skip, badge: drawer.locator(".enhanced-drawer-badge") }
 }
 
 const saved = (scratch: ScratchProjectHandle) => runCozy(["get", "shot"], scratch.projectDir)
@@ -44,7 +52,7 @@ test("a rewrite is only read, and one box can skip it", async ({ page }, info) =
   const scratch = createScratchProject("rewrite")
   try {
     runCozy(["apply", "-f", "-"], scratch.projectDir, buildVideoShotYaml("shot", VIDEO_TOOL, "", 12345).yaml)
-    const { asked, state, patch, drawer, prompt, words, refresh, skip, badge } = await open(page, scratch, VIDEO_TOOL)
+    const { asked, state, patch, drawer, prompt, words, refresh, skip, badge } = await open(page, scratch)
     await prompt.click()
     await page.keyboard.type("A red lighthouse at noon.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
@@ -111,7 +119,7 @@ test("a change of the guide video, its range, the edit mode, the length or the s
   try {
     const clips = filed(scratch, "Turn", "video", "testsrc=size=832x480:rate=24") + filed(scratch, "Walk", "video", "testsrc2=size=832x480:rate=24")
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${clips}shot:\n  kind: video\n  ${VIDEO_EDIT_TOOL}:\n    prompt: ""\n    plate: <Turn>\n    edit: motion_transfer\n`)
-    const { asked, patch, url, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_EDIT_TOOL)
+    const { asked, patch, url, drawer, prompt, words, refresh } = await open(page, scratch)
     await prompt.click()
     await page.keyboard.type("A man turns on a dark street.")
     await expect(words).toHaveText(/^Rewrite \d+\./)
@@ -143,13 +151,64 @@ test("a change of the guide video, its range, the edit mode, the length or the s
   }
 })
 
+test("each model has a rewrite of its own", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("rewrite-models", info)
+  const scratch = createScratchProject("rewrite_models")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `shot:\n  kind: image\n  ${IMAGE_TOOL}:\n    prompt: ""\n`)
+    const { asked, state, model, drawer, prompt, words, refresh, badge } = await open(page, scratch)
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse at noon.")
+    await expect(words).toHaveText(/^Rewrite \d+\./)
+    const first = await words.innerText()
+
+    // Another model: its own rewrite is asked for with nothing pressed, and the first one's isn't shown for it.
+    await model(OTHER_IMAGE_TOOL)
+    await expect(words).not.toHaveText(first)
+    await expect(words).toHaveText(/^Rewrite \d+\./)
+    expect(asked.at(-1)).toEqual({ speculative: true, force: false })
+    const second = await words.innerText()
+    await shots.snap(page, "other-model")
+
+    // Back: the first one's is there again as it was, and both are kept.
+    await model(IMAGE_TOOL)
+    await expect(words).toHaveText(first)
+    await page.waitForTimeout(3000)
+    await expect(words).toHaveText(first)
+    const text = saved(scratch)
+    expect(text).toContain(first)
+    expect(text).toContain(second)
+
+    // Changed while a rewrite is on its way: that one is let go, and Refresh works for the model chosen now.
+    state.hold = true
+    await refresh.click()
+    await expect(badge).toHaveText("Enhancing…")
+    state.hold = false
+    await model(OTHER_IMAGE_TOOL)
+    await expect(words).toHaveText(second)
+    await expect(refresh).toBeEnabled()
+    await page.waitForTimeout(3000)
+    const before = asked.length
+    await refresh.click()
+    await expect(words).toHaveText(new RegExp(`^Rewrite ${before + 1}\\.`))
+    await model(IMAGE_TOOL)
+    await expect(words).toHaveText(first)
+    await shots.snap(page, "back")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
 test("a prompt that mentions a box that isn't made waits for it", async ({ page }, info) => {
   const health = new PageHealthGuard(page)
   const shots = new StepScreenshots("rewrite-waits", info)
   const scratch = createScratchProject("rewrite_waits")
   try {
     runCozy(["apply", "-f", "-"], scratch.projectDir, `Performer:\n  kind: image\nshot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: "<Performer> walks along a beach."\n`)
-    const { asked, drawer, prompt, words, refresh } = await open(page, scratch, VIDEO_TOOL)
+    const { asked, drawer, prompt, words, refresh } = await open(page, scratch)
     await expect(drawer).toContainText(WAITS)
     await expect(refresh).toBeDisabled()
     await prompt.click()

@@ -10,13 +10,14 @@ use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{
-    CanvasOrientation, ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio, picture_size,
+    ResolutionTier, fit_video_canvas_by_area, parse_reduced_aspect_ratio, picture_size,
 };
 use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::color::ColorCorrection;
 use strassen_media::image::{
     RgbImage, merge_rgb8_and_alpha_to_rgba8, split_rgba8_to_rgb_and_alpha,
 };
+use strassen_media::mask::bleed_foreground_rgb_into_transparent;
 use strassen_media::mux::Mp4Reader;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::{
@@ -33,7 +34,9 @@ use crate::config::{
     SeedVr2VaeConfig, VAE_COMPONENT_NAME,
 };
 use crate::dit::dit_precompute_static;
-use crate::pipeline::{RestoreOptions, restore_window, upscale_video_frames};
+use crate::pipeline::{
+    RestoreOptions, restore_window_with_alpha_mask, upscale_video_frames,
+};
 
 const INPUT_IMAGE_ARTIFACT_ID: &str = "input_image";
 
@@ -91,14 +94,9 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     }
     let src_w = decoded.frames[0].width;
     let src_h = decoded.frames[0].height;
-    let (_, (canvas_w, canvas_h)) = fit_video_canvas(
-        src_w,
-        src_h,
-        plan.resolution,
-        plan.aspect_ratio,
-        CanvasOrientation::FixedLandscape,
-    )
-    .map_err(media_author_err)?;
+    let (_, (canvas_w, canvas_h)) =
+        fit_video_canvas_by_area(src_w, src_h, plan.resolution, plan.aspect_ratio)
+            .map_err(media_author_err)?;
 
     let work_dir = resolve_work_dir(req)?;
     let mp4_path = work_dir.join("seedvr2_out.mp4");
@@ -191,31 +189,13 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
         split_rgba8_to_rgb_and_alpha(&rgba_bytes).map_err(media_author_err)?;
 
     let (target_w, target_h) = picture_size(iw, ih, plan.resolution).map_err(media_author_err)?;
-    let src_frame = RgbImage::new(iw, ih, rgb_data).map_err(media_author_err)?;
-
-    let static_state = dit_precompute_static(req, &cfg.dit, DType::Bf16).await?;
-    let mut restored = restore_window(
-        req,
-        &cfg,
-        &static_state,
-        &[src_frame],
-        target_w,
-        target_h,
-        RestoreOptions {
-            seed: plan.seed,
-            color_correction: plan.color_correction,
-            input_noise_scale: plan.input_noise_scale,
-            latent_noise_scale: plan.latent_noise_scale,
-        },
-        DType::Bf16,
-    )
-    .await?;
-    let out_rgb = restored.pop().ok_or_else(|| {
-        AuthorError::Strassen(strassen::Error::Runtime("restore_window returned empty".into()))
-    })?;
-
-    req.check_cancelled()?;
-    req.stage("saving picture");
+    let raw_src_frame = RgbImage::new(iw, ih, rgb_data).map_err(media_author_err)?;
+    let src_frame = if has_alpha {
+        bleed_foreground_rgb_into_transparent(&raw_src_frame, &alpha_plane)
+            .map_err(media_author_err)?
+    } else {
+        raw_src_frame
+    };
     let resized_alpha = has_alpha
         .then(|| {
             resize_lanczos3_plane_u8(
@@ -229,6 +209,31 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
             .map_err(media_author_err)
         })
         .transpose()?;
+
+    let static_state = dit_precompute_static(req, &cfg.dit, DType::Bf16).await?;
+    let mut restored = restore_window_with_alpha_mask(
+        req,
+        &cfg,
+        &static_state,
+        &[src_frame],
+        target_w,
+        target_h,
+        RestoreOptions {
+            seed: plan.seed,
+            color_correction: plan.color_correction,
+            input_noise_scale: plan.input_noise_scale,
+            latent_noise_scale: plan.latent_noise_scale,
+        },
+        DType::Bf16,
+        resized_alpha.as_deref(),
+    )
+    .await?;
+    let out_rgb = restored.pop().ok_or_else(|| {
+        AuthorError::Strassen(strassen::Error::Runtime("restore_window returned empty".into()))
+    })?;
+
+    req.check_cancelled()?;
+    req.stage("saving picture");
     let out_rgba = merge_rgb8_and_alpha_to_rgba8(&out_rgb.data, resized_alpha.as_deref())
         .map_err(media_author_err)?;
 
@@ -281,14 +286,7 @@ fn prepare_upscale_video(
         .as_ref()
         .filter(|p| p.width > 0 && p.height > 0)
         .and_then(|p| {
-            fit_video_canvas(
-                p.width as usize,
-                p.height as usize,
-                resolution,
-                aspect_ratio,
-                CanvasOrientation::FixedLandscape,
-            )
-            .ok()
+            fit_video_canvas_by_area(p.width as usize, p.height as usize, resolution, aspect_ratio).ok()
         })
         .map(|(_, canvas)| canvas)
         .unwrap_or_else(|| resolution.canvas());

@@ -1427,6 +1427,9 @@ fn problem(error: io::Error) -> Error {
     if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
         return crate::objects::Refused::from(error).into();
     }
+    if let Some(why) = crate::objects::project_full(&error) {
+        return Error::capacity("machine_disk_full", why);
+    }
     match error.kind() {
         io::ErrorKind::NotFound => Error::not_found("not_found", error.to_string()),
         io::ErrorKind::AlreadyExists => Error::conflict("already_exists", error.to_string()),
@@ -1839,6 +1842,11 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
+                if let Some(reason) = &mut outcome.reason {
+                    let failure = record.failure.as_deref().and_then(|failure| crate::journal::Failure::decode(failure).ok());
+                    let before = record.needs.filter(|account| account.refused).map(|account| account.needs);
+                    reason.needs_bytes = before.or(failure.map(|failure| failure.needs_bytes)).unwrap_or(0);
+                }
                 // All that is stored, whatever this follower was sent.
                 outcome.outputs = self.child_outcome(&record.id)?.outputs;
                 let measured = self.service.engine.measurements(&record.id).map_err(problem)?;

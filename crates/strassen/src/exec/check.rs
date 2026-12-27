@@ -3508,6 +3508,7 @@ fn verify_decode_fusions(
                     ElementwiseOp::Sigmoid | ElementwiseOp::Add | ElementwiseOp::Softplus
                 ) | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }
+                    | OpKind::Cast { target: DType::F32 }
             ) {
                 return Err(err(
                     &sub,
@@ -3812,6 +3813,7 @@ fn verify_decode_fusions(
                     | OpKind::WeightConst { .. }
                     | OpKind::Expand { .. }
                     | OpKind::Reshape { .. }
+                    | OpKind::Cast { target: DType::F32 }
             ) {
                 return Err(err(
                     &sub,

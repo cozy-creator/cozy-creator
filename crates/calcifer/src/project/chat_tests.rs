@@ -191,15 +191,18 @@ async fn a_question_keeps_its_words_and_the_answer_it_goes_on_from() {
     let levels = project.folder.walk_now().unwrap().walk.asks.iter().map(|ask| ask.takes[0].priority()).collect::<Vec<_>>();
     assert_eq!(levels, [v1::Priority::Interactive, v1::Priority::Interactive, v1::Priority::Normal]);
 
-    // It ends before it has a run: its question stays, to be asked again.
+    // It ends before it has a run: its question stays, to be asked again, with what of it was pasted.
     let error = Error::new(Kind::NotFound, "file_missing", "chat: answer 1 isn't on this computer.");
+    let mut ask = ask;
+    ask.takes[0].chat.as_mut().unwrap().pasted = vec![(4, 8)];
     walk.keep_question(&ask, &ask.takes[0].key, "chat", None, &error).unwrap();
     project.folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
     let Json(read) = state(State(api.clone()), Path(project.id.clone()), Query(Read { assets: true })).await.unwrap();
     let row = read.assets.iter().find(|row| row.name == "chat").unwrap();
     let kept = row.prefixes.last().unwrap();
     assert_eq!((kept.id.as_str(), kept.after.as_deref()), (ask.takes[0].key.as_str(), Some(id_of(1).as_str())));
-    assert_eq!(kept.asked.as_ref().unwrap().text, "And then?");
+    let asked = kept.asked.as_ref().unwrap();
+    assert_eq!((asked.text.as_str(), &asked.pasted[..]), ("And then?", &[(4, 8)][..]));
     let lock = project.folder.lock().unwrap();
     assert_eq!(lock.asset("chat").unwrap().versions.last().unwrap().failure.as_ref().unwrap().code, "file_missing");
 }
@@ -387,7 +390,7 @@ async fn a_run_goes_on_from_a_take_whose_rental_is_gone() {
     let video = project.folder.keep(&film).unwrap();
     let left = format!("sha256:{}", "c".repeat(64));
     project.folder.update_lock(|lock| {
-        lock.away(&left, "ended-rental", 9, Some("latents.safetensors"));
+        lock.away(&left, "ended-rental", 9, "latents.safetensors", true);
         let (number, _) = lock.joined_import("shot", "video", [("video".into(), video.clone()), ("latents".into(), left.clone())].into());
         let made = lock.assets.values_mut().flat_map(|asset| &mut asset.versions).find(|version| version.number == number).unwrap();
         made.tool = Some("minimax-h3/generate@0.30.0".into());
@@ -599,6 +602,12 @@ async fn a_box_goes_on_with_what_its_answers_calls_returned() {
     let view = chat::view(&project.folder, &project.folder.lock().unwrap(), "chat", &id_of(2), &[], None).unwrap();
     let roles: Vec<&str> = view.messages.iter().map(|said| said["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["user", "assistant", "tool", "assistant"]);
+
+    // A person sees what they wrote, not what was sent, whatever their chat's tool calls that field.
+    let payload = Map::from_iter([("question".to_owned(), json!("Hm, as it was sent"))]);
+    let (went, _) = chat::turn(&project.folder, &project.folder.lock().unwrap(), "chat", "question", &payload, Some(&id_of(2)), &[]).unwrap();
+    let version = Version { fields: Some(Map::from_iter([("question".to_owned(), json!("Hm"))])), turn: Some(went), ..Default::default() };
+    assert_eq!(chat::asked(&version).unwrap().text, "Hm");
 }
 
 /// Calcifer stopped between noting a question as sent and recording its run: the question is owed again, under its own key and number.

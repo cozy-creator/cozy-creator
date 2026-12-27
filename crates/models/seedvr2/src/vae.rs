@@ -14,6 +14,7 @@
 //!   tiling (`tile = 64` latent px = `512` RGB px, `overlap = 8` latent px = `64` RGB px) with
 //!   linear feather blending so even 4K clips decode effortlessly under a 6 GiB VRAM cap.
 
+use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::exec::graph::{AccumulationMask, PrecisionReq};
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
@@ -70,6 +71,24 @@ impl<'g> CausalConvState<'g> {
         }
     }
 
+    /// How many frames the next slice needs of this one, for a kernel of `kt` frames that moves by `st`.
+    fn keep(&self, kt: usize, st: usize) -> usize {
+        if self.memory_state == MemoryState::Disabled { 0 } else { kt.saturating_sub(st) }
+    }
+
+    /// What the slice before kept for the layer `key`; `None` if this is the first.
+    fn kept(&mut self, key: &str) -> AuthorResult<Option<Value<'g>>> {
+        if self.memory_state != MemoryState::Active {
+            return Ok(None);
+        }
+        let kept = *self.prev.get(self.prev_idx).ok_or_else(|| AuthorError::InvalidOp {
+            op: key.into(),
+            detail: format!("missing causal cache slot {} (have {})", self.prev_idx, self.prev.len()),
+        })?;
+        self.prev_idx += 1;
+        Ok(Some(kept))
+    }
+
     fn finish(self) -> AuthorResult<Vec<Value<'g>>> {
         if self.memory_state == MemoryState::Active && self.prev_idx != self.prev.len() {
             return Err(AuthorError::InvalidOp {
@@ -96,28 +115,11 @@ fn shape_5d<'g>(ops: &Ops<'g>, v: Value<'g>, ctx: &str) -> AuthorResult<[usize; 
     Ok([sh[0], sh[1], sh[2], sh[3], sh[4]])
 }
 
-/// Per-frame `GroupNorm` (`causal_norm_wrapper`: `[1, C, T, H, W] -> [T, C, H, W] -> GN -> [1, C, T, H, W]`).
+/// One `InflatedCausalConv3d`, `[1, T, H, W, C_in] -> [1, T_out, H_out, W_out, C_out]`, with what surrounds it: the norm of
+/// each frame and SiLU before it, zero `edges` (left, right, top, bottom), and `residual` added to it. Before the first
+/// slice's frames lies its first one again, before the others' what the slice before kept.
 #[allow(clippy::too_many_arguments)]
-fn causal_group_norm<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    c: usize,
-    t: usize,
-    h: usize,
-    w: usize,
-    groups: usize,
-    eps: f32,
-) -> AuthorResult<Value<'g>> {
-    let bt = ops.reshape(ops.permute(x, &[0, 2, 1, 3, 4])?, [t, c, h, w])?;
-    let gn = ops.group_norm(name, bt, groups, eps)?;
-    ops.permute(ops.reshape(gn, [1, t, c, h, w])?, &[0, 2, 1, 3, 4])
-}
-
-/// Record ONE `InflatedCausalConv3d` layer (`[1, C_in, T, H, W] -> [1, C_out, T_out, H_out, W_out]`)
-/// inside the fused slice graph, updating `state` for cross-slice causal continuity.
-#[allow(clippy::too_many_arguments)]
-fn causal_conv3d_ops<'g>(
+fn causal_conv<'g>(
     vae: &Ops<'g>,
     state: &mut CausalConvState<'g>,
     key: &str,
@@ -125,57 +127,43 @@ fn causal_conv3d_ops<'g>(
     out_c: usize,
     kernel: [usize; 3],
     stride: [usize; 3],
-    spatial_pad: [usize; 2],
-    extra_asymmetric_rb_pad: bool,
+    edges: [usize; 4],
+    pre_norm: Option<PreNorm<'_>>,
+    residual: Option<Value<'g>>,
 ) -> AuthorResult<Value<'g>> {
-    let [b, c_in, t_in, h_in, w_in] = shape_5d(vae, x, key)?;
-    let kt = kernel[0];
-    let st = stride[0];
-    let mem_len = kt.saturating_sub(st);
-    let pad_times = if kt == 3 { 2usize } else { 0usize };
-    let need_save_mem = mem_len > 0 && state.memory_state != MemoryState::Disabled;
-
-    let (x_ext, t_ext) = if state.memory_state == MemoryState::Active && mem_len > 0 {
-        let mv = *state.prev.get(state.prev_idx).ok_or_else(|| AuthorError::InvalidOp {
-            op: key.into(),
-            detail: format!(
-                "missing causal cache slot {} (have {})",
-                state.prev_idx,
-                state.prev.len()
-            ),
-        })?;
-        state.prev_idx += 1;
-        (vae.concat(&[mv, x], 2)?, t_in + mem_len)
-    } else if pad_times > 0 {
-        let first = vae.slice(x, 2, 0, 1)?;
-        let head = vae.expand(first, &[b, c_in, pad_times, h_in, w_in])?;
-        (vae.concat(&[head, x], 2)?, t_in + pad_times)
-    } else {
-        (x, t_in)
-    };
-
-    if need_save_mem {
-        state.next.push(vae.slice(x_ext, 2, t_ext - mem_len, mem_len)?);
-    }
-
-    let x_in = if extra_asymmetric_rb_pad {
-        vae.pad(x_ext, &[(0, 0), (0, 0), (0, 0), (0, 1), (0, 1)])?
-    } else {
-        x_ext
-    };
-    vae.conv3d(
-        key,
-        x_in,
-        out_c,
-        kernel,
-        stride,
-        [0, spatial_pad[0], spatial_pad[1]],
-    )
+    let keep = state.keep(kernel[0], stride[0]);
+    let kept = if keep > 0 { state.kept(key)? } else { None };
+    let before = kept.map_or(Before::First, Before::Given);
+    let with = CausalConv3d { stride, edges, before, keep, pre_norm, residual, ..CausalConv3d::default() };
+    let (y, tail) = vae.causal_conv3d(key, x, out_c, kernel, with)?;
+    state.next.extend(tail);
+    Ok(y)
 }
+
+/// The encoder's first convolution, `[1, 3, T, H, W] -> [1, T, H, W, C]`. The op pads no three channels, so that's done here.
+fn encoder_conv_in<'g>(vae: &Ops<'g>, state: &mut CausalConvState<'g>, x: Value<'g>, out_c: usize) -> AuthorResult<Value<'g>> {
+    let key = "encoder.conv_in";
+    let x = vae.permute(x, &[0, 2, 3, 4, 1])?;
+    let first = vae.slice(x, 1, 0, 1)?;
+    let x = match state.kept(key)? {
+        Some(kept) => vae.concat(&[kept, x], 1)?,
+        None => vae.concat(&[first, first, x], 1)?,
+    };
+    let keep = state.keep(3, 1);
+    if keep > 0 {
+        let t = vae.shape(x)?[1];
+        state.next.push(vae.slice(x, 1, t - keep, keep)?);
+    }
+    let x = vae.pad(x, &[(0, 0), (0, 0), (1, 1), (1, 1), (0, 0)])?;
+    let with = CausalConv3d { before: Before::Included, ..CausalConv3d::default() };
+    Ok(vae.causal_conv3d(key, x, out_c, [3, 3, 3], with)?.0)
+}
+
+const AROUND: [usize; 4] = [1, 1, 1, 1];
 
 /// Record one `ResnetBlock3D` (`norm1 -> silu -> causal conv1 -> norm2 -> silu -> causal conv2 + shortcut`).
 #[allow(clippy::too_many_arguments)]
-fn resnet_block_3d_ops<'g>(
+fn resnet_block<'g>(
     vae: &Ops<'g>,
     state: &mut CausalConvState<'g>,
     prefix: &str,
@@ -185,53 +173,19 @@ fn resnet_block_3d_ops<'g>(
     groups: usize,
     eps: f32,
 ) -> AuthorResult<Value<'g>> {
-    let [_, _, t, h, w] = shape_5d(vae, x, prefix)?;
-    let n1 = causal_group_norm(vae, &format!("{prefix}.norm1"), x, in_c, t, h, w, groups, eps)?;
-    let h1 = vae.silu(n1)?;
-    let h1 = causal_conv3d_ops(
-        vae,
-        state,
-        &format!("{prefix}.conv1"),
-        h1,
-        out_c,
-        [3, 3, 3],
-        [1, 1, 1],
-        [1, 1],
-        false,
-    )?;
-
-    let [_, _, t2, h2_s, w2_s] = shape_5d(vae, h1, prefix)?;
-    let n2 = causal_group_norm(vae, &format!("{prefix}.norm2"), h1, out_c, t2, h2_s, w2_s, groups, eps)?;
-    let h2 = vae.silu(n2)?;
-    let h2 = causal_conv3d_ops(
-        vae,
-        state,
-        &format!("{prefix}.conv2"),
-        h2,
-        out_c,
-        [3, 3, 3],
-        [1, 1, 1],
-        [1, 1],
-        false,
-    )?;
-
-    let res = if in_c != out_c {
-        vae.conv3d(
-            &format!("{prefix}.conv_shortcut"),
-            x,
-            out_c,
-            [1, 1, 1],
-            [1, 1, 1],
-            [0, 0, 0],
-        )?
-    } else {
+    let (norm1, norm2) = (format!("{prefix}.norm1"), format!("{prefix}.norm2"));
+    let norm = |name| Some(PreNorm { name, groups, eps });
+    let y = causal_conv(vae, state, &format!("{prefix}.conv1"), x, out_c, [3, 3, 3], [1, 1, 1], AROUND, norm(&norm1), None)?;
+    let skip = if in_c == out_c {
         x
+    } else {
+        vae.causal_conv3d(&format!("{prefix}.conv_shortcut"), x, out_c, [1, 1, 1], CausalConv3d::default())?.0
     };
-    vae.add(res, h2)
+    causal_conv(vae, state, &format!("{prefix}.conv2"), y, out_c, [3, 3, 3], [1, 1, 1], AROUND, norm(&norm2), Some(skip))
 }
 
 /// Record `UNetMidBlock3D`: `resnets.0 -> per-frame single-head attention -> resnets.1`.
-fn mid_block_3d_ops<'g>(
+fn mid_block<'g>(
     vae: &Ops<'g>,
     state: &mut CausalConvState<'g>,
     prefix: &str,
@@ -240,16 +194,15 @@ fn mid_block_3d_ops<'g>(
     groups: usize,
     eps: f32,
 ) -> AuthorResult<Value<'g>> {
-    let x = resnet_block_3d_ops(vae, state, &format!("{prefix}.resnets.0"), x, c, c, groups, eps)?;
-    let [_, _, t, h, w] = shape_5d(vae, x, prefix)?;
+    let x = resnet_block(vae, state, &format!("{prefix}.resnets.0"), x, c, c, groups, eps)?;
+    let [_, t, h, w, _] = shape_5d(vae, x, prefix)?;
     let hw = h * w;
     let a = vae.sub(format!("{prefix}.attentions.0"));
-    let bt = a.reshape(a.permute(x, &[0, 2, 1, 3, 4])?, [t, c, h, w])?;
-    let gn = a.group_norm("group_norm", bt, groups, eps)?;
-    let flat = a.permute(a.reshape(gn, [t, c, hw])?, &[0, 2, 1])?; // [T, HW, C]
-    let q = a.reshape(a.linear_bias("to_q", flat, c)?, [t, hw, 1, c])?;
-    let k = a.reshape(a.linear_bias("to_k", flat, c)?, [t, hw, 1, c])?;
-    let v = a.reshape(a.linear_bias("to_v", flat, c)?, [t, hw, 1, c])?;
+    let frames = a.permute(a.reshape(x, [t, hw, c])?, &[0, 2, 1])?;
+    let normed = a.permute(a.group_norm("group_norm", frames, groups, eps)?, &[0, 2, 1])?; // [T, HW, C]
+    let q = a.reshape(a.linear_bias("to_q", normed, c)?, [t, hw, 1, c])?;
+    let k = a.reshape(a.linear_bias("to_k", normed, c)?, [t, hw, 1, c])?;
+    let v = a.reshape(a.linear_bias("to_v", normed, c)?, [t, hw, 1, c])?;
     let sh_prec = PrecisionReq::exact_dense().with_accumulation(
         AccumulationMask::F32
             .union(AccumulationMask::BF16)
@@ -267,12 +220,8 @@ fn mid_block_3d_ops<'g>(
         },
     )?;
     let proj = a.sub("to_out").linear_bias("0", a.reshape(y, [t, hw, c])?, c)?;
-    let out_5d = a.permute(
-        a.reshape(a.permute(proj, &[0, 2, 1])?, [1, t, c, h, w])?,
-        &[0, 2, 1, 3, 4],
-    )?;
-    let x = vae.add(x, out_5d)?;
-    resnet_block_3d_ops(vae, state, &format!("{prefix}.resnets.1"), x, c, c, groups, eps)
+    let x = vae.add(x, a.reshape(proj, [1, t, h, w, c])?)?;
+    resnet_block(vae, state, &format!("{prefix}.resnets.1"), x, c, c, groups, eps)
 }
 
 /// Execute one complete encoder temporal slice `[1, 3, t_slice, H, W]` -> `[1, 2*C_lat, t_lat, H/8, W/8]`
@@ -299,23 +248,13 @@ async fn encode_slice<'r>(
             let g = cfg_c.norm_num_groups;
             let eps = cfg_c.norm_eps;
             let c0 = cfg_c.block_out_channels[0];
-            let mut x = causal_conv3d_ops(
-                &vae,
-                &mut state,
-                "encoder.conv_in",
-                xv,
-                c0,
-                [3, 3, 3],
-                [1, 1, 1],
-                [1, 1],
-                false,
-            )?;
+            let mut x = encoder_conv_in(&vae, &mut state, xv, c0)?;
 
             let mut cur_c = c0;
             for (bi, &out_c) in cfg_c.block_out_channels.iter().enumerate() {
                 for li in 0..cfg_c.layers_per_block {
                     let in_c = if li == 0 { cur_c } else { out_c };
-                    x = resnet_block_3d_ops(
+                    x = resnet_block(
                         &vae,
                         &mut state,
                         &format!("encoder.down_blocks.{bi}.resnets.{li}"),
@@ -331,35 +270,15 @@ async fn encode_slice<'r>(
                     let temporal_down = cfg_c.down_block_is_temporal(bi);
                     let kt = if temporal_down { 3 } else { 1 };
                     let st = if temporal_down { 2 } else { 1 };
-                    x = causal_conv3d_ops(
-                        &vae,
-                        &mut state,
-                        &format!("encoder.down_blocks.{bi}.downsamplers.0.conv"),
-                        x,
-                        out_c,
-                        [kt, 3, 3],
-                        [st, 2, 2],
-                        [0, 0],
-                        true, // asymmetric right+bottom spatial pad (0, 1, 0, 1)
-                    )?;
+                    let key = format!("encoder.down_blocks.{bi}.downsamplers.0.conv");
+                    x = causal_conv(&vae, &mut state, &key, x, out_c, [kt, 3, 3], [st, 2, 2], [0, 1, 0, 1], None, None)?;
                 }
             }
 
-            x = mid_block_3d_ops(&vae, &mut state, "encoder.mid_block", x, cur_c, g, eps)?;
-            let [_, _, t, h, w] = shape_5d(&vae, x, "encoder.conv_norm_out")?;
-            let n = causal_group_norm(&vae, "encoder.conv_norm_out", x, cur_c, t, h, w, g, eps)?;
-            let x = vae.silu(n)?;
-            let out = causal_conv3d_ops(
-                &vae,
-                &mut state,
-                "encoder.conv_out",
-                x,
-                2 * cfg_c.latent_channels,
-                [3, 3, 3],
-                [1, 1, 1],
-                [1, 1],
-                false,
-            )?;
+            x = mid_block(&vae, &mut state, "encoder.mid_block", x, cur_c, g, eps)?;
+            let norm = Some(PreNorm { name: "encoder.conv_norm_out", groups: g, eps });
+            let out = causal_conv(&vae, &mut state, "encoder.conv_out", x, 2 * cfg_c.latent_channels, [3, 3, 3], [1, 1, 1], AROUND, norm, None)?;
+            let out = vae.permute(out, &[0, 4, 1, 2, 3])?;
             let mut next_cache = state.finish()?;
             let mut res = Vec::with_capacity(1 + next_cache.len());
             res.push(out);
@@ -399,24 +318,15 @@ async fn decode_slice<'r>(
             rev_channels.reverse();
             let d0 = rev_channels[0];
 
-            let mut x = causal_conv3d_ops(
-                &vae,
-                &mut state,
-                "decoder.conv_in",
-                zv,
-                d0,
-                [3, 3, 3],
-                [1, 1, 1],
-                [1, 1],
-                false,
-            )?;
-            x = mid_block_3d_ops(&vae, &mut state, "decoder.mid_block", x, d0, g, eps)?;
+            let z = vae.permute(zv, &[0, 2, 3, 4, 1])?;
+            let mut x = causal_conv(&vae, &mut state, "decoder.conv_in", z, d0, [3, 3, 3], [1, 1, 1], AROUND, None, None)?;
+            x = mid_block(&vae, &mut state, "decoder.mid_block", x, d0, g, eps)?;
 
             let mut prev_c = d0;
             for (bi, &out_c) in rev_channels.iter().enumerate() {
                 for li in 0..=cfg_c.layers_per_block {
                     let in_c = if li == 0 { prev_c } else { out_c };
-                    x = resnet_block_3d_ops(
+                    x = resnet_block(
                         &vae,
                         &mut state,
                         &format!("decoder.up_blocks.{bi}.resnets.{li}"),
@@ -431,64 +341,35 @@ async fn decode_slice<'r>(
                 if bi < 3 {
                     let temporal_up = cfg_c.up_block_is_temporal(bi);
                     let z_ratio = if temporal_up { 2usize } else { 1usize };
-                    let [b, c, f, h, w] = shape_5d(&vae, x, "decoder.upsampler")?;
+                    let [b, f, h, w, c] = shape_5d(&vae, x, "decoder.upsampler")?;
                     let up_key = format!("decoder.up_blocks.{bi}.upsamplers.0.upscale_conv");
                     let drop_frame1 = temporal_up && memory_state != MemoryState::Active;
 
                     // Exact MAGViT-v2 Upsample3D:
-                    // `upscale_conv` (1×1×1) -> `b (x y z c) f h w -> b c (f z) (h x) (w y)` -> `remove_head(1)`.
-                    let up = vae.conv3d(
-                        &up_key,
-                        x,
-                        c * 4 * z_ratio,
-                        [1, 1, 1],
-                        [1, 1, 1],
-                        [0, 0, 0],
-                    )?;
-                    let r1 = vae.reshape(up, [4, z_ratio, c, f, h * w])?;
-                    let p1 = vae.permute(r1, &[2, 3, 1, 0, 4])?;
-                    let r2 = vae.reshape(p1, [c * f * z_ratio, 2, 2, h, w])?;
-                    let p2 = vae.permute(r2, &[0, 3, 1, 4, 2])?;
-                    let mut y = vae.reshape(p2, [b, c, f * z_ratio, h * 2, w * 2])?;
+                    // `upscale_conv` (1×1×1) -> `b f h w (x y z c) -> b (f z) (h x) (w y) c` -> `remove_head(1)`.
+                    let up = vae.causal_conv3d(&up_key, x, c * 4 * z_ratio, [1, 1, 1], CausalConv3d::default())?.0;
+                    let by_time = vae.permute(vae.reshape(up, [f, h * w * 4, z_ratio, c])?, &[0, 2, 1, 3])?;
+                    let by_place = vae.permute(vae.reshape(by_time, [f * z_ratio, h, w, 2, 2, c])?, &[0, 1, 3, 2, 4, 5])?;
+                    let mut y = vae.reshape(by_place, [b, f * z_ratio, h * 2, w * 2, c])?;
                     if drop_frame1 {
                         let f_total = f * z_ratio;
-                        let head0 = vae.slice(y, 2, 0, 1)?;
+                        let head0 = vae.slice(y, 1, 0, 1)?;
                         if f_total > 2 {
-                            let tail = vae.slice(y, 2, 2, f_total - 2)?;
-                            y = vae.concat(&[head0, tail], 2)?;
+                            let tail = vae.slice(y, 1, 2, f_total - 2)?;
+                            y = vae.concat(&[head0, tail], 1)?;
                         } else {
                             y = head0;
                         }
                     }
 
-                    x = causal_conv3d_ops(
-                        &vae,
-                        &mut state,
-                        &format!("decoder.up_blocks.{bi}.upsamplers.0.conv"),
-                        y,
-                        out_c,
-                        [3, 3, 3],
-                        [1, 1, 1],
-                        [1, 1],
-                        false,
-                    )?;
+                    let key = format!("decoder.up_blocks.{bi}.upsamplers.0.conv");
+                    x = causal_conv(&vae, &mut state, &key, y, out_c, [3, 3, 3], [1, 1, 1], AROUND, None, None)?;
                 }
             }
 
-            let [_, _, t, h, w] = shape_5d(&vae, x, "decoder.conv_norm_out")?;
-            let n = causal_group_norm(&vae, "decoder.conv_norm_out", x, prev_c, t, h, w, g, eps)?;
-            let x = vae.silu(n)?;
-            let out = causal_conv3d_ops(
-                &vae,
-                &mut state,
-                "decoder.conv_out",
-                x,
-                cfg_c.out_channels,
-                [3, 3, 3],
-                [1, 1, 1],
-                [1, 1],
-                false,
-            )?;
+            let norm = Some(PreNorm { name: "decoder.conv_norm_out", groups: g, eps });
+            let out = causal_conv(&vae, &mut state, "decoder.conv_out", x, cfg_c.out_channels, [3, 3, 3], [1, 1, 1], AROUND, norm, None)?;
+            let out = vae.permute(out, &[0, 4, 1, 2, 3])?;
             let mut next_cache = state.finish()?;
             let mut res = Vec::with_capacity(1 + next_cache.len());
             res.push(out);

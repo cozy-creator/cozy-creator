@@ -913,13 +913,22 @@ pub(crate) mod tests {
         pub(crate) told: Arc<Told>,
     }
 
-    /// What it heard of views that are gone. While it's `away` it answers neither that nor what its status is.
+    /// What it heard: of views that are gone, and which runs it was sent and told to cancel. While it's `away` it answers neither the first nor
+    /// what its status is.
     #[derive(Default)]
     pub(crate) struct Told {
         pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
+        pub(crate) sent: std::sync::Mutex<Vec<String>>,
+        pub(crate) canceled: std::sync::Mutex<Vec<String>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
+        /// How each run ended there. None: they go on.
+        pub(crate) ended: std::sync::Mutex<Option<v1::Outcome>>,
         /// What the next reads of an output get, one each: its length, and its bytes as they are sent. One whose sender goes breaks off.
         pub(crate) sends: std::sync::Mutex<std::collections::VecDeque<(u64, tokio::sync::mpsc::UnboundedReceiver<bytes::Bytes>)>>,
+        /// The bytes of what a run of it made, by the run's id here and the output's name; any other's are the same few.
+        pub(crate) made: std::sync::Mutex<std::collections::BTreeMap<(String, String), bytes::Bytes>>,
+        /// Those of them whose line is slow: only their first byte comes until they're taken off this.
+        pub(crate) slow: tokio::sync::watch::Sender<std::collections::BTreeSet<(String, String)>>,
     }
 
     impl Told {
@@ -943,7 +952,7 @@ pub(crate) mod tests {
                 return v1::StatusFrame { node, ..Default::default() };
             }
             v1::StatusFrame {
-                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), ..node },
+                node: v1::NodeStatus { phase: v1::NodePhase::Ready, version: api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..node },
                 gpus: vec![v1::Gpu { name: "NVIDIA H100".into(), memory_bytes: 80 << 30, ..Default::default() }],
                 serving_gpus: 1,
                 queue: Some(vec![]),
@@ -951,6 +960,9 @@ pub(crate) mod tests {
             }
         }
     }
+
+    /// As a machine finds it: it hashes what it's sent.
+    fn damaged(digest: &Digest, path: &Path) -> bool { std::fs::read(path).is_ok_and(|bytes| Digest::of(&bytes) != *digest) }
 
     impl ComputeMachine for FakeMachine {
         fn identity(&self) -> String {
@@ -1009,6 +1021,7 @@ pub(crate) mod tests {
             _placed: &'a crate::placement::Placed,
             batch: &'a v1::RunBatch,
         ) -> BoxFuture<'a, Result<(Vec<Result<v1::RunState, MachineError>>, Option<MachineStream<v1::RunEvent>>), MachineError>> {
+            self.told.sent.lock().unwrap().extend(batch.runs.iter().map(|run| run.id.clone()));
             let states = batch
                 .runs
                 .iter()
@@ -1046,7 +1059,8 @@ pub(crate) mod tests {
                         ..Default::default()
                     }),
                 };
-                Ok(Box::pin(futures_util::stream::iter(vec![Ok(first)])) as MachineStream<v1::RunEvent>)
+                let end = self.told.ended.lock().unwrap().clone().map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
+                Ok(Box::pin(futures_util::stream::iter(std::iter::once(first).chain(end).map(Ok))) as MachineStream<v1::RunEvent>)
             })
         }
 
@@ -1123,6 +1137,7 @@ pub(crate) mod tests {
         }
 
         fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
+            self.told.canceled.lock().unwrap().push(id.to_owned());
             let id = id.to_owned();
             Box::pin(async move {
                 Ok(v1::RunState {
@@ -1174,19 +1189,23 @@ pub(crate) mod tests {
         }
 
         fn write_many(&self, objects: Vec<(Digest, u64, PathBuf)>, _background: bool) -> BoxFuture<'_, Result<Vec<v1::Ranges>, LinkError>> {
-            let ranges = objects.into_iter().map(|(_, length, _)| vec![(0, length)]).collect();
+            let ranges = objects.into_iter().map(|(digest, length, path)| if damaged(&digest, &path) { vec![] } else { vec![(0, length)] }).collect();
             Box::pin(async move { Ok(ranges) })
         }
 
         fn write_object<'a>(
             &'a self,
-            _digest: &'a Digest,
+            digest: &'a Digest,
             length: u64,
-            _path: &'a Path,
+            path: &'a Path,
             _held: v1::Ranges,
             _options: WriteOptions,
             progress: &'a mut (dyn FnMut(u64, Option<f64>) + Send),
         ) -> BoxFuture<'a, Result<(), LinkError>> {
+            if damaged(digest, path) {
+                let refused = LinkError::Refused { code: "object_digest_mismatch".into(), message: "not that object".into(), remedy: None, next: vec![] };
+                return Box::pin(async { Err(refused) });
+            }
             progress(length, None);
             Box::pin(async { Ok(()) })
         }
@@ -1195,7 +1214,7 @@ pub(crate) mod tests {
             &'a self,
             _lane: usize,
             _fresh: bool,
-            _target: &'a OutputAt,
+            target: &'a OutputAt,
             range: (u64, u64),
             rev: u64,
         ) -> BoxFuture<'a, Result<Output, MachineError>> {
@@ -1204,18 +1223,32 @@ pub(crate) mod tests {
                 let sent = Output { rev: rev.max(1), length, range: (0, length), media_type: "application/octet-stream".into(), body: Box::pin(body) };
                 return Box::pin(async move { Ok(sent) });
             }
-            let payload = bytes::Bytes::from_static(b"output-bytes");
+            let asked = (target.run.as_str().to_owned(), target.output.clone());
+            let made = self.told.made.lock().unwrap().get(&asked).cloned();
+            let slow = self.told.slow.subscribe();
+            let slowly = slow.borrow().contains(&asked);
+            assert!(made.is_none() || rev == 1, "a run's first revision here is asked for as {rev}");
+            let payload = made.unwrap_or_else(|| bytes::Bytes::from_static(b"output-bytes"));
             let length = payload.len() as u64;
             let end = if range.1 > range.0 { range.1.min(length) } else { length };
             let start = range.0.min(end);
             let slice = payload.slice(start as usize..end as usize);
+            let first = if slowly { slice.slice(..slice.len().min(1)) } else { slice.clone() };
+            let rest = slice.slice(first.len()..);
+            let later = futures_util::stream::iter(slowly.then_some(rest)).then(move |rest| {
+                let (mut slow, asked) = (slow.clone(), asked.clone());
+                async move {
+                    let _ = slow.wait_for(|slow| !slow.contains(&asked)).await;
+                    rest
+                }
+            });
             Box::pin(async move {
                 Ok(Output {
                     rev: rev.max(1),
                     length,
                     range: (start, end),
                     media_type: "application/octet-stream".into(),
-                    body: Box::pin(futures_util::stream::iter(vec![Ok(slice)])),
+                    body: Box::pin(futures_util::stream::iter([first]).chain(later).map(Ok)),
                 })
             })
         }

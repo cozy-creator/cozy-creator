@@ -238,15 +238,47 @@ pub struct NoMachine {
     pub line: String,
 }
 
-/// A render waiting because none of its machines has room on its disk for its models (cl-1175).
+/// A render waiting because none of its machines has room on its disk for its models (cl-1175). It goes on by itself once there's room,
+/// or another machine that can run it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NoRoom {
-    /// What it lacks, once: `This computer needs 671MB more disk space for its models: free that much and it renders here, or render it on a
-    /// new rental.`
+    /// What it lacks and what can be done, once: `This needs 37 GB of models, and this computer has room for 12 GB. 62 GB is free, and Cozy
+    /// leaves 50 GB free. Free 25 GB more and it renders here, or render it on a new rental.`
     pub line: String,
-    /// What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `671MB`.
+    /// Its first sentence alone, what it lacks.
+    pub why: String,
+    /// Its second, why there's no more room.
+    pub detail: String,
+    /// Then what can be done, but for the models to remove.
+    pub ways: String,
+    /// What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `25 GB`. Empty: only
+    /// other downloads are taking the space.
     pub short: String,
+    /// The machine whose disk it is.
+    pub machine: String,
+    /// The models a person can remove from it for this one (`POST /v1/machines/{name}/models/remove`), least recently used first: none it
+    /// reads itself, and none that's only there (cl-1762). Empty on a disk too small for it even when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Removable>,
+    /// The model that rewrites its prompt, where the render can go sooner without it
+    /// (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
+}
+
+/// A model a person can remove to make room: what goes with it, and when a run last read it (Unix ms; 0: not known).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Removable {
+    #[serde(rename = "repository")]
+    pub model: String,
+    /// Its name for people: `FLUX.3 Klein`.
+    pub label: String,
+    pub bytes: u64,
+    /// `bytes` as the line says bytes: `24 GB`.
+    pub size: String,
+    pub used_ms: i64,
 }
 
 /// `POST /v1/projects/{id}/cancel`: these assets' queued work dropped and their runs canceled, or `all`; and these takes, by id.
@@ -335,6 +367,9 @@ pub struct Question {
     pub cut: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// What of its text was pasted (`Runs::pasted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// What the calls of the answer it goes on from returned.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned: Vec<Returned>,
@@ -347,7 +382,7 @@ pub struct Called {
     pub id: String,
     pub name: String,
     pub arguments: String,
-    /// One of Cozy's functions, which the box lists by name (cl-1486).
+    /// One of Cozy's functions (cl-1486).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// What it did, in a few words, once it has: `Changed shot_2`.
@@ -358,8 +393,8 @@ pub struct Called {
     pub failed: bool,
 }
 
-/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). A chat box whose `tools` lists it by
-/// name lets its model call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
+/// `GET /v1/projects/{id}/functions`: one of Cozy's functions, as a model is told of it (cl-1486). The model of every chat box
+/// can call it, and `POST /v1/projects/{id}/functions/{name}` calls it from anywhere else.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Function {
@@ -474,6 +509,9 @@ pub struct MessageNow {
     /// The take that will answer it. A cancel of that take takes it back.
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// `text` is only how it begins: `GET /v1/projects/{id}/assets/{name}/messages/{take}` has all of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
@@ -495,6 +533,9 @@ pub struct MessageSay {
     /// The id its asker makes for the take that will answer it (`Runs::takes`).
     pub take: String,
     pub text: String,
+    /// What of it was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// The turn it goes on from (`MessageNow::after`). None: it opens a conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
@@ -511,6 +552,9 @@ pub struct MessageSay {
 pub struct MessageChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// What of `text` was pasted, as `Runs::pasted`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send: Option<MessageSend>,
 }
@@ -1559,6 +1603,10 @@ pub struct Runs {
     /// What one chat box is asked, in place of the words its prompt field holds: the field is only its composer, and isn't written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<String>,
+    /// What of `question` was pasted, each part as `[from, to)`: its model is told that it's no word of the person's. Counted in characters,
+    /// a `<…>` as one, so that it still holds once a box it mentions is renamed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pasted: Vec<(u32, u32)>,
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
@@ -1777,6 +1825,50 @@ pub struct Renamed {
     pub from: String,
     pub to: String,
     pub versions: u32,
+}
+
+/// `GET /v1/projects/{id}/check-files`: some of the project's files read whole, each compared with the hash it's named by, on from the one
+/// after `after`. It changes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckFiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilesChecked {
+    /// Read this time.
+    pub files: u64,
+    pub bytes: u64,
+    /// All there are, in the first answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<FilesToCheck>,
+    /// What the next one goes on after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// That was all.
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<DamagedFile>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilesToCheck {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// A file that can't be read, or whose bytes aren't those its hash says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DamagedFile {
+    pub path: String,
+    pub why: String,
+    /// The takes it's a file of, `shot_1.3`, and the runs that left it here, `run 12`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<String>,
+    /// Another computer's machine that made it and may still have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
 }
 
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
@@ -2061,6 +2153,9 @@ pub struct HistoryEntry {
 pub struct Undone {
     pub at_ms: i64,
     pub by: By,
+    /// The boxes in which something of it stayed, as it was changed since: a chat's edits go back without those.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
@@ -2170,7 +2265,8 @@ pub struct VaultChanged {
     /// The runs whose save a lock stopped while their remote machine didn't answer (cl-1060): still owed, saved when it answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
-    /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
+    /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers. Or that the
+    /// disk refuses to keep that it ended the project's renders (cl-1733).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<String>,
     /// Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.

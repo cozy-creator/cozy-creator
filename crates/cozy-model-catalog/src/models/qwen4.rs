@@ -9,9 +9,11 @@ pub use super::qwen3_5::{
     AskInput, AskInputFields, CaptionInput, CaptionInputFields, WriteInput, WriteInputFields,
 };
 use crate::shared::{
-    LANGUAGE_MODELS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON, TEXTS_RESULT_JSON, quantize_entrypoint,
+    LANGUAGE_MODELS, Q4K_Q80_WEIGHTS_OUTPUTS, RETIRED_INSTRUCTIONS, TEXT_RESULT_JSON,
+    TEXTS_RESULT_JSON, quantize_entrypoint,
 };
 
+/// It names no component, so the whole checkpoint comes: what reads pictures is one of its own, `mmproj`, and some have none.
 const SLOTS: &[SlotSpec] = &[SlotSpec {
     name: "model",
     kind: SlotKind::VisionEncoder,
@@ -41,7 +43,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_ephemeral_outputs(true)
         .with_no_enhance(true)
         .with_result_json(TEXTS_RESULT_JSON),
-    quantize_entrypoint(&[]),
+    quantize_entrypoint(Q4K_Q80_WEIGHTS_OUTPUTS),
     entrypoint_spec::<WriteInput>(OutputKind::Text)
         .with_slots(SLOTS)
         .with_module("qwen4")
@@ -66,7 +68,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     canvas: None,
     prompting: PromptingSpec::NONE,
     prompt_guide: None,
-    recipes: &[],
+    recipes: super::qwen3_5::RECIPES,
     retired_fields: RETIRED_INSTRUCTIONS,
     capabilities: cozy_plugin_spec::EntrypointCapabilities::MULTIPLEXED_LLM,
 };

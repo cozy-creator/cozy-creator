@@ -1632,23 +1632,56 @@ fn one() -> usize {
     1
 }
 
-/// What [`OpKind::CausalConv3d`] makes of `[N, T, H, W, C]`, or `None` if its kernel doesn't fit.
-pub fn causal_conv3d_shape(
+/// The frames an [`OpKind::CausalConv3d`] sees ahead of its input's first one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FramesBefore {
+    /// One less than the kernel's length in time, all zero.
+    Zeros,
+    /// As many times the input's first frame.
+    First,
+    /// `inputs[1]`: the last frames that the op kept of the piece before, so that both pieces come out as one would.
+    Given,
+    /// None: the input begins with them.
+    Included,
+}
+
+/// What surrounds the input of an [`OpKind::CausalConv3d`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CausalPadding {
+    pub before: FramesBefore,
+    /// Pixels to the left, right, top and bottom.
+    pub edges: [usize; 4],
+    /// The edges mirror the picture; else they're zero.
+    pub mirror: bool,
+}
+
+/// What an [`OpKind::CausalConv3d`] convolves, `[N, T, H, W, C]` with norm and padding, and what it makes of that.
+/// `given` is the shape of the frames before it if they're [`FramesBefore::Given`]. `None` if the kernel doesn't fit.
+pub fn causal_conv3d_shapes(
     x: &[usize],
+    given: Option<&[usize]>,
     out_channels: usize,
     kernel: [usize; 3],
     stride: [usize; 3],
-    front: usize,
-    [left, right, top, bottom]: [usize; 4],
-) -> Option<Vec<usize>> {
-    let &[n, t, h, w, _] = x else { return None };
+    padding: CausalPadding,
+) -> Option<([usize; 5], Vec<usize>)> {
+    let &[n, t, h, w, c] = x else { return None };
+    let [left, right, top, bottom] = padding.edges;
     // A mirrored edge needs a pixel beyond the outermost one.
-    if left.max(right) >= w || top.max(bottom) >= h {
+    if padding.mirror && (left.max(right) >= w || top.max(bottom) >= h) {
         return None;
     }
+    let (h, w) = (h + top + bottom, w + left + right);
+    let front = match (padding.before, given) {
+        (FramesBefore::Given, Some(&[gn, front, gh, gw, gc])) if [gn, gh, gw, gc] == [n, h, w, c] => front,
+        (FramesBefore::Zeros | FramesBefore::First, None) => kernel[0].checked_sub(1)?,
+        (FramesBefore::Included, None) => 0,
+        _ => return None,
+    };
     let dim = |padded: usize, k: usize, s: usize| Some(padded.checked_sub(k)?.checked_div(s)? + 1);
-    let t = dim(front + t, kernel[0], stride[0])?;
-    Some(vec![n, t, dim(h + top + bottom, kernel[1], stride[1])?, dim(w + left + right, kernel[2], stride[2])?, out_channels])
+    let out = [dim(front + t, kernel[0], stride[0])?, dim(h, kernel[1], stride[1])?, dim(w, kernel[2], stride[2])?];
+    Some(([n, front + t, h, w, c], vec![n, out[0], out[1], out[2], out_channels]))
 }
 
 /// GroupNorm over each frame, then SiLU, ahead of an [`OpKind::CausalConv3d`].
@@ -1780,17 +1813,17 @@ pub enum OpKind {
         bias: Option<WeightRef>,
     },
     /// 3D convolution with channels last, `[N, T, H, W, C] -> [N, T', H', W', K]`, together with what surrounds it in a
-    /// residual block: GroupNorm over each frame and SiLU before it, zero frames in front, mirrored edges in space, and
-    /// the sum with `inputs[1]`, if there is one, after it. Its temporal kernel sees only the past.
+    /// residual block: GroupNorm over each frame, SiLU and the padding before it, and the sum with the last input, if there
+    /// is one more than the padding takes, after it. Its temporal kernel sees only the past.
     CausalConv3d {
         in_channels: usize,
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
-        /// Zero frames ahead of the first one; 0 if the input begins with what the kernel needs there.
-        front: usize,
-        /// Mirrored pixels to the left, right, top and bottom.
-        edges: [usize; 4],
+        padding: CausalPadding,
+        /// The second output, if this isn't 0: as many of the last frames that were convolved, padded as they were, for
+        /// the next piece's [`FramesBefore::Given`].
+        keep: usize,
         norm: Option<FrameNorm>,
         weight: WeightRef,
         bias: Option<WeightRef>,
@@ -3063,12 +3096,14 @@ impl CanonicalHasher {
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
                 self.write_usize(*in_channels);
                 self.write_usize(*out_channels);
-                for &v in kernel.iter().chain(stride).chain([front]).chain(edges) {
+                for &v in kernel.iter().chain(stride).chain(&padding.edges).chain([keep]) {
                     self.write_usize(v);
                 }
+                self.write_u8(padding.before as u8);
+                self.write_u8(u8::from(padding.mirror));
                 match norm {
                     Some(FrameNorm { groups, eps, weight, bias }) => {
                         self.write_u8(1);
@@ -3958,6 +3993,15 @@ impl OpGraph {
             _ => None,
         });
         rooms.collect()
+    }
+
+    /// Whether it reads a text once, as an encoder does: its attention keeps nothing for a next step.
+    pub(crate) fn reads_once(&self) -> bool {
+        let mut keeps = self.nodes.iter().filter_map(|node| match node.op {
+            OpKind::KvAttention { has_prefix, .. } => Some(has_prefix),
+            _ => None,
+        });
+        keeps.next() == Some(false) && !keeps.any(|keeps| keeps)
     }
 
     /// The packed weights of every mixture, how many experts they are, and its slots.

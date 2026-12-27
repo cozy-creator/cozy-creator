@@ -1946,6 +1946,62 @@ video.preview.on {
 .status.new-notice .on-new .row {
   padding-right: 40px;
 }
+/* A render its disk has no room for (cl-1762): why and a rental on the left, the models that can go on the right. */
+.status.no-room {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  color: var(--ink);
+  font-size: var(--body);
+  line-height: 1.4;
+}
+.status.no-room > div {
+  flex: 1 1 340px;
+  min-width: 0;
+}
+.status.no-room > div + div {
+  flex-grow: 1.5;
+}
+.status.no-room p {
+  margin: 0 0 4px;
+}
+.status.no-room p.muted {
+  font-size: var(--small);
+}
+.status.no-room .ways {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.status.no-room p + .ways,
+.status.no-room p + .on-new {
+  margin: 4px 0;
+}
+.status.no-room .heldrow {
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 3px 0;
+}
+.status.no-room .nm {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.status.no-room .what,
+.status.no-room .size {
+  white-space: nowrap;
+}
+.status.no-room .what {
+  color: var(--mute);
+}
+.status.no-room .what.ood {
+  color: var(--ood);
+}
 /* A notice's ✕, top right, clear of its first line. */
 .in-place-close {
   position: absolute;
@@ -4347,7 +4403,8 @@ p.warn.slow {
   width: calc(15px * var(--ui));
   height: calc(15px * var(--ui));
 }
-.mark.download {
+.mark.download,
+.mark.upload {
   color: #2f8fe0;
   animation: glow 1.4s ease-in-out infinite;
 }

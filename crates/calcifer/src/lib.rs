@@ -18,6 +18,7 @@ mod compaction;
 mod compute_machine;
 mod cozy;
 mod display_label;
+mod doing;
 mod enhance;
 mod eta;
 mod events;
@@ -110,6 +111,8 @@ pub(crate) struct Calcifer {
     run_owners: Mutex<HashMap<String, Option<project::RunOwner>>>,
     /// Open projects by id, held weakly: a project closes once nothing of it is active (`release_run`).
     project_owners: Mutex<HashMap<String, project::OpenProject>>,
+    /// Projects whose last lock ended their work, which they didn't say then (`end_unrecorded`).
+    ended_by_lock: Mutex<HashMap<String, EndedByLock>>,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -135,6 +138,7 @@ pub(crate) struct Calcifer {
     writing: Mutex<HashMap<(String, Digest), Turn>>,
     /// What goes to machines ahead of the runs that will read it (`carry_ahead`), behind every run's carry.
     ahead: Ahead,
+    doings: doing::Doings,
     /// Told each time a machine's row or what Calcifer heard of it may have changed.
     machines_changed: watch::Sender<()>,
     exports: outputs::Exports,
@@ -238,6 +242,8 @@ struct Live {
     slow_asked: Option<Instant>,
     /// The last wait its machine named that its log kept (`wait_said`).
     said_wait: Option<String>,
+    /// What its log said last of its files that its machine had already (`write_inputs`).
+    said_reused: Option<String>,
     /// What its text outputs said so far, and thought, while it runs (xs-209). All of it is one attempt's answer: `attempt`, the first
     /// that said so. `kept`: how much of each its journal has, for the next Calcifer should this one die (cl-1500). `unwritten`: its
     /// journal couldn't be written once, as Calcifer's log says.
@@ -397,6 +403,16 @@ struct Lacking {
     path: PathBuf,
     name: String,
     held: v1::Ranges,
+    /// `path` is a run's own name for it (`stage`), no file of the project's or of a person's.
+    staged: bool,
+}
+
+/// [`project::put_right`] for a run's input `name`, staged at `path`. A damaged one ends its run: asked again, the same bytes would go again,
+/// for good.
+async fn put_right(digest: Digest, path: &Path, name: &str) -> Result<bool, LinkError> {
+    let (path, name) = (path.to_owned(), name.to_owned());
+    let right = tokio::task::spawn_blocking(move || project::put_right(&name, &path, &digest)).await.unwrap_or(Ok(false));
+    right.map_err(|why| LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() })
 }
 
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).
@@ -548,6 +564,7 @@ impl From<LinkError> for Stop {
             LinkError::Unauthorized(message) => Stop::Unauthorized(message),
             e @ LinkError::Unanswered(_) => Stop::Unanswered(e.to_string()),
             LinkError::Held(message) => Stop::Held(message),
+            LinkError::Full(message) => Stop::Waiting(message),
             LinkError::Broken { code, message } => Stop::Broken(code, message),
         }
     }
@@ -557,6 +574,13 @@ impl From<StoreError> for Stop {
     fn from(e: StoreError) -> Self {
         Stop::Waiting(format!("Cozy couldn't save this run's progress: {e}"))
     }
+}
+
+/// A lock that ended its project's work, which the project couldn't take down then (`Calcifer::end_unrecorded`).
+struct EndedByLock {
+    lock: String,
+    /// The project says so, and only Calcifer's own note of it is left.
+    said: bool,
 }
 
 /// The one task that drives a run here: what wakes it, and what stops it where it stands.
@@ -629,6 +653,7 @@ impl Calcifer {
             store,
             run_owners: Mutex::default(),
             project_owners: Mutex::default(),
+            ended_by_lock: Mutex::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -643,6 +668,7 @@ impl Calcifer {
             staging: Mutex::default(),
             writing: Mutex::default(),
             ahead: Ahead::default(),
+            doings: doing::Doings::default(),
             machines_changed: watch::channel(()).0,
             exports: outputs::Exports::default(),
             warm: Mutex::default(),
@@ -874,7 +900,12 @@ impl Calcifer {
             Ok(stmt.query_map([store.project_id()],|row|row.get(0))?.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut routes=lock(&self.run_owners);
-        if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner),None=>true})) { return Err(StoreError::Protected("active_run_owner_ambiguous".into())); }
+        // One that was moved meanwhile and is open where it is now keeps its place, and one whose folder has gone is in nobody's way.
+        // Asked in this order: no folder is, unless it has another owner, as everybody waits for this lock and a drive may never answer.
+        if self.open_elsewhere(&owner) && !owner.in_place() { return Err(StoreError::ProjectMoved); }
+        if ids.iter().any(|id|routes.get(id).is_some_and(|prior|match prior {Some(prior)=>!prior.same_view(&owner)&&prior.in_place(),None=>true})) {
+            return Err(StoreError::Protected("active_run_owner_ambiguous".into()));
+        }
         let fresh={
             let mut owners=lock(&self.project_owners);
             let fresh=!owners.get(owner.project_id()).is_some_and(|open|open.attached&&open.is(&owner));
@@ -885,6 +916,8 @@ impl Calcifer {
         drop(routes);
         // Driver/export admission is idempotent.
         // Only what is routed: a run being recorded is driven by its submitter, one not yet owned once a later attach routes it.
+        // None of it goes on before what its last lock ended is written down (`end_unrecorded`).
+        if self.ends_by_lock(owner.project_id()) { return Ok(fresh); }
         for id in store.unsettled()? { if lock(&self.run_owners).contains_key(id.as_str()) { self.drive(id); } }
         for (id, _) in store.exports_owed()? { self.export(&id); }
         // Its runs without a machine missed whatever freed one while the project wasn't open.
@@ -906,6 +939,8 @@ impl Calcifer {
 
     /// A project something holds open, registered as `Projects` opens it.
     pub(crate) fn note_open(&self, owner: project::RunOwner) {
+        // What its last lock ended is known before anything finds its journal, also under a Calcifer before this one.
+        if !lock(&self.project_owners).contains_key(owner.project_id()) { let _ = self.lock_owes(owner.project_id()); }
         let mut owners = lock(&self.project_owners);
         let known = owners.get(owner.project_id()).is_some_and(|open| open.known);
         if !owners.get(owner.project_id()).is_some_and(|open| open.is(&owner)) { owners.insert(owner.project_id().into(), owner.open(false, known)); }
@@ -913,6 +948,11 @@ impl Calcifer {
 
     fn owner_of(&self, id: &str) -> Option<project::RunOwner> {
         lock(&self.project_owners).get(id).and_then(project::OpenProject::owner)
+    }
+
+    /// Whether `owner`'s project is open in another folder now, and there: it was moved from `owner`'s.
+    pub(crate) fn open_elsewhere(&self, owner: &project::RunOwner) -> bool {
+        self.owner_of(owner.project_id()).is_some_and(|now| !now.same_view(owner) && now.in_place())
     }
 
     /// The projects open now.
@@ -924,6 +964,7 @@ impl Calcifer {
     fn owners(&self) -> Vec<project::RunOwner> {
         let (live, gone): (Vec<_>, Vec<_>) = self.live_owners().into_iter().partition(project::RunOwner::in_place);
         for owner in gone {
+            if self.open_elsewhere(&owner) { continue; }
             match self.api.get().and_then(Weak::upgrade) {
                 Some(api) => project::left(&api, owner.project_id()),
                 None => self.retire_project(owner.project_id()),
@@ -1321,6 +1362,8 @@ impl Calcifer {
     fn waits_for_folder(&self, id: &RunId) -> bool {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
         let Some(owner) = owner.filter(|owner| !owner.in_place()) else { return false };
+        // Open where it is now already: nothing is taken from there.
+        if self.open_elsewhere(&owner) { return true; }
         let Some(api) = self.api.get().and_then(Weak::upgrade) else { return false };
         project::left(&api, owner.project_id());
         true
@@ -1420,6 +1463,61 @@ impl Calcifer {
     /// (cl-1259).
     pub(crate) fn cancel_unanswered_sealing(&self, store: &crate::project::journal::SealingStore<'_>, machine: &str) -> Result<Vec<u64>, Error> {
         cancel_unanswered!(self, store, machine)
+    }
+
+    /// A lock ends `project`'s work though its database takes nothing (cl-1733): each run is stopped at its machine, and as the project opens
+    /// next, its runs are canceled and what waits goes (`project::end_locked`). What was ordered for it buys nothing more. The runs' numbers,
+    /// and whether that's kept past this Calcifer.
+    pub(crate) async fn end_unrecorded(self: &Arc<Self>, project: &str) -> Result<(Vec<u64>, bool), Error> {
+        let id = RunId::mint(random()).to_string();
+        lock(&self.ended_by_lock).insert(project.to_owned(), EndedByLock { lock: id.clone(), said: false });
+        let kept = self.store.ended_by_lock(project, &id).inspect_err(|error| warn!("that a lock ended a project's work isn't kept: {error}")).is_ok();
+        let Some(owner) = self.owner_of(project) else { return Ok((vec![], kept)) };
+        let store = owner.store()?;
+        if let Some(machines) = self.machines() {
+            for run in store.unplaced()?.into_iter().filter(|run| run.wants != "any") { machines.call_off(&machines::Machines::project_run_order_key(&run.id)); }
+            owner.orders().iter().for_each(|order| machines.call_off(order));
+        }
+        let going: Vec<RunId> = store.unsettled()?.into_iter().chain(store.unsettled_here()?).collect();
+        futures_util::future::join_all(going.iter().map(|id| self.tell_cancel(id))).await;
+        let mut numbers = vec![];
+        for id in going { numbers.extend(store.run(id.as_str())?.map(|row| row.number)); }
+        numbers.sort_unstable();
+        numbers.dedup();
+        Ok((numbers, kept))
+    }
+
+    /// The runs without a machine that one is chosen or rented for: none that its project's lock ended, though the project doesn't say so yet.
+    pub(crate) fn unplaced(&self) -> store::Result<Vec<RunRow>> {
+        let runs = self.each_store(|store| store.unplaced())?.into_iter().flatten();
+        Ok(runs.filter(|run| !self.ends_by_lock(&run.owner)).collect())
+    }
+
+    /// Whether `project`'s last lock ended its work and the project doesn't say so yet. Until then nothing of it goes on, and it takes nothing
+    /// new (`ProjectStore::admit_new_work`).
+    pub(crate) fn ends_by_lock(&self, project: &str) -> bool { lock(&self.ended_by_lock).get(project).is_some_and(|ended| !ended.said) }
+
+    /// Which lock that was, one under a Calcifer before this one too. One that the project says already is noted no more.
+    pub(crate) fn lock_owes(&self, project: &str) -> store::Result<Option<String>> {
+        let known = lock(&self.ended_by_lock).get(project).map(|ended| (ended.said, ended.lock.clone()));
+        match known {
+            Some((false, id)) => Ok(Some(id)),
+            Some((true, _)) => { self.lock_said(project); Ok(None) }
+            None => {
+                let owes = self.store.lock_owes(project)?;
+                if let Some(id) = &owes { lock(&self.ended_by_lock).entry(project.to_owned()).or_insert(EndedByLock { lock: id.clone(), said: false }); }
+                Ok(owes)
+            }
+        }
+    }
+
+    /// The project says so now, and its work goes on, also if Calcifer's own disk keeps the note: the project knows which lock it was.
+    pub(crate) fn lock_said(&self, project: &str) {
+        if let Some(ended) = lock(&self.ended_by_lock).get_mut(project) { ended.said = true; }
+        match self.store.lock_paid(project) {
+            Ok(()) => drop(lock(&self.ended_by_lock).remove(project)),
+            Err(error) => warn!("a project says now what its lock ended, and Calcifer can't note that: {error}"),
+        }
     }
 
     /// What Calcifer still owes, which a next Calcifer would resume: every unsettled run's id,
@@ -1614,7 +1712,7 @@ impl Calcifer {
             agreed: submit.agreed,
             stays: submit.stays,
             batch: batch.to_owned(),
-            job: runs::Prompt { unwritten, asked: submit.prompt }.job(),
+            job: runs::Prompt { unwritten, asked: submit.prompt, goes: submit.goes }.job(),
             task,
         };
         let (me, key, given, held, digest) = (self.clone(), key.to_owned(), submit.inputs, submit.held, digest.to_owned());
@@ -1720,7 +1818,9 @@ impl Calcifer {
             return false;
         }
         let kept_there = |input: &v1::InputFile| !row.inputs.iter().any(|(digest, _)| digest.to_string() == input.digest);
-        if row.spec.inputs.iter().any(kept_there) {
+        // Between two goes of one run, what the last one made comes here from the machine that made it first (`write_go`).
+        let owed = || self.with_run_store(id.as_str(), |store| store.outputs_to_export(id.as_str())).is_ok_and(|owed| !owed.is_empty());
+        if row.spec.inputs.iter().any(kept_there) || owed() {
             return false;
         }
         if row.state == State::Queued {
@@ -2785,7 +2885,7 @@ impl Calcifer {
     async fn write_prompt(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
         use crate::enhance::{EnhanceOutcome, Place};
         let id = &run.id;
-        let runs::Prompt { unwritten: Some(unwritten), mut asked } = self.prompt(run)? else { return Ok(false) };
+        let runs::Prompt { unwritten: Some(unwritten), mut asked, goes } = self.prompt(run)? else { return Ok(false) };
         let Some(api) = self.api() else {
             wake.notified().await;
             return Ok(true);
@@ -2827,7 +2927,7 @@ impl Calcifer {
                 (payload, "info", said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
-            Ok(EnhanceOutcome::Skipped { note }) => {
+            Ok(EnhanceOutcome::Skipped { note, .. }) => {
                 let leaves = match api.machines.gone(machine) {
                     None => Box::pin(api.machines.reach(machine)).await.err().map(|e| format!("{machine} didn't answer ({})", e.message.trim_end_matches('.'))),
                     gone => gone,
@@ -2845,8 +2945,174 @@ impl Calcifer {
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked }.job(), level, &said))?;
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
         self.publish(id, noted);
+        Ok(true)
+    }
+
+    /// What the last go of `run`, one of several, made comes home before anything else is done with the run, wherever it goes next: a machine
+    /// lost at any time loses the go in hand at most. True: `run` may have changed since.
+    async fn go_home(self: &Arc<Self>, run: &RunRow, wake: &Notify) -> store::Result<bool> {
+        let id = &run.id;
+        let Some(goes) = self.prompt(run)?.goes else { return Ok(false) };
+        let Some(made) = goes.made.last().filter(|made| made.attempt == run.attempt) else { return Ok(false) };
+        let film = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), "video", 0))?;
+        let home = film.is_some_and(|film| film.rev / ::api::calcifer::goes::REVISIONS == u64::from(made.attempt));
+        loop {
+            let mut tail = self.subscribe();
+            if self.with_run_store(id.as_str(), |store| store.outputs_to_export(id.as_str()))?.is_empty() { break; }
+            self.waiting(id, match goes.whole() {
+                true => "its video is on its way here".into(),
+                false => format!("{} starts once the film so far is here", goes.said()),
+            });
+            self.export(id);
+            tokio::select! {
+                () = Self::moved(&mut tail, id) => {}
+                () = wake.notified() => return Ok(true),
+            }
+        }
+        if home && !goes.whole() && !run.cancel_requested {
+            return Ok(false);
+        }
+        let events = self.with_run_store(id.as_str(), |store| store.went_home(id.as_str()))?;
+        let changed = !events.is_empty();
+        self.publish(id, events);
+        Ok(changed)
+    }
+
+    /// Writes the next go of `run`, one of several (`runs::Prompt::goes`), for `machine`, where it goes: it goes on from the film so far.
+    /// False: there's nothing to be written.
+    async fn write_go(self: &Arc<Self>, run: &RunRow, machine: &str, wake: &Notify) -> store::Result<bool> {
+        use ::api::calcifer::goes::{Divided, LATENTS, Left};
+        let id = &run.id;
+        let mut prompt = self.prompt(run)?;
+        let Some(goes) = prompt.goes.as_deref_mut().filter(|goes| goes.waits(run.attempt)) else { return Ok(false) };
+        let root = self.run_input_root(run)?;
+        let staged = |left: &Left| left.digest.parse::<Digest>().ok().map(|digest| (digest, root.join(hex::encode(digest.bytes())))).filter(|(_, path)| path.exists());
+        let (mut given, mut latents) = (vec![], false);
+        if let Some(made) = goes.made.last().cloned() {
+            let mut here = |name: &str, index: u32, left: &Left| -> store::Result<bool> {
+                let landed = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), name, index))?;
+                let path = landed.filter(|item| item.digest == left.digest && item.exported_rev == Some(item.rev)).and_then(|item| item.path);
+                let path = path.and_then(|path| project::vault::resolve_path(&path).ok()).filter(|path| path.is_file());
+                Ok(match (path, left.digest.parse()) {
+                    (Some(path), Ok(digest)) => {
+                        given.push(StagedInput { path, digest, length: left.length });
+                        true
+                    }
+                    _ => staged(left).is_some(),
+                })
+            };
+            if !here("video", 0, &made.film)? {
+                let reason = Reason { code: "file_missing".into(), message: "The film so far isn't in its project any more.".into(), ..Default::default() };
+                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
+                self.publish(id, events);
+                return Ok(true);
+            }
+            // Without them it goes on from the film.
+            latents = match &made.latents {
+                Some(left) => here(LATENTS, goes.made.len() as u32, left)?,
+                None => false,
+            };
+            if made.attempt == run.attempt {
+                let mark = |output: &str, left: &Left| v1::SavedOutputMark { digest: left.digest.clone(), run_id: run.sent_id().as_str().to_owned(), output: output.into() };
+                let marks = [Some(mark("video", &made.film)), made.latents.as_ref().filter(|_| latents).map(|left| mark("latents", left))];
+                self.mark_saved(run.clone(), marks.into_iter().flatten().collect());
+            }
+        }
+        if goes.divide {
+            let Some(api) = self.api() else {
+                wake.notified().await;
+                return Ok(true);
+            };
+            self.waiting(id, format!("waiting for its description to be divided into {} segments", goes.count()));
+            let place = crate::enhance::Place {
+                project: Some(run.owner.clone()).filter(|owner| !owner.is_empty()),
+                on: vec![On::Machine(machine.to_owned())],
+                placed: !run.pinned,
+                hub: run.hub.as_ref().map(ToString::to_string).unwrap_or_default(),
+                priority: run.spec.priority.max(v1::Priority::Normal),
+                ..Default::default()
+            };
+            let mut dividing = Box::pin(vlm::run_json_call(&api, place, ::api::calcifer::goes::DIVIDER, goes.asks()));
+            let answered = loop {
+                tokio::select! {
+                    answered = &mut dividing => break answered,
+                    () = wake.notified() => {
+                        let now = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+                        if now.is_none_or(|now| now.state != State::Queued) { return Ok(true) }
+                    }
+                }
+            };
+            let undivided = match answered {
+                Ok(answer) => match serde_json::from_value::<Divided>(answer) {
+                    Ok(divided) => {
+                        for message in divided.warnings.clone() {
+                            let said = ::api::calcifer::Warning { code: "shot_words".into(), message };
+                            let events = self.with_run_store(id.as_str(), |store| store.warned(id.as_str(), &said))?;
+                            self.publish(id, events);
+                        }
+                        (!goes.divided(divided)).then(|| "its answer isn't one for each segment".to_owned())
+                    }
+                    Err(e) => Some(format!("its answer can't be read: {e}")),
+                },
+                // Only Calcifer's stop.
+                Err(_) if *api.stop_signal().borrow() => {
+                    wake.notified().await;
+                    return Ok(true);
+                }
+                Err(e) => match api.machines.gone(machine) {
+                    Some(why) => {
+                        self.requeue(id, &why, true);
+                        return Ok(true);
+                    }
+                    None => Some(e.into_message()),
+                },
+            };
+            // Undivided, everything it describes would happen again in each segment.
+            if let Some(why) = undivided {
+                let message = format!("Qwen4 couldn't divide the description into {} segments: {}", goes.count(), why.trim_end_matches('.'));
+                let reason = Reason { code: "shot_undivided".into(), message, next: vec!["cozy run … --no-enhance".into()], ..Default::default() };
+                let events = self.with_run_store(id.as_str(), |store| store.fail(id.as_str(), reason))?;
+                self.publish(id, events);
+                return Ok(true);
+            }
+        }
+        let attempt = run.attempt + u32::from(goes.made.last().is_some_and(|made| made.attempt == run.attempt));
+        goes.ready = attempt;
+        let (payload, files, _) = goes.go(latents);
+        let said = goes.said();
+        prompt.asked.typed = crate::enhance::typed_words(goes.asked(), &payload);
+        // What its machine alone holds of its request, it holds for every go; what an earlier go went on from, this one doesn't read.
+        let here = |digest: &Digest| run.inputs.iter().any(|(had, _)| had == digest);
+        let held: Vec<Digest> = goes.files().iter().filter_map(|file| file.digest.parse().ok()).filter(|digest| !here(digest)).collect();
+        let carried = |had: &str| run.spec.inputs.iter().any(|input| input.digest == had && goes.carries(&input.field)) && !files.iter().any(|file| file.digest == had);
+        let stale: Vec<(Digest, u64)> = run.inputs.iter().filter(|(had, _)| carried(&had.to_string())).copied().collect();
+        let mut spec = run.spec.clone();
+        (spec.payload, spec.inputs) = (Some(runs::bind::json_object(&payload)), files);
+        if attempt > 1 { spec.predicted = Default::default(); }
+        let events = tokio::task::block_in_place(|| {
+            // The project's turn first, then the lock every submission stages under: one that waits for its project keeps no other waiting.
+            let store = self.run_store(id.as_str())?;
+            let _staging = lock(&self.staging);
+            let mut inputs = stage(&root, &spec, &given, &held).map_err(|e| StoreError::Corrupt(e.to_string()))?;
+            inputs.extend(run.inputs.iter().filter(|had| !stale.contains(had)).copied());
+            inputs.sort();
+            inputs.dedup_by_key(|(digest, _)| *digest);
+            let events = store.next_go(id.as_str(), &spec, &inputs, attempt, &prompt, &said)?;
+            for (digest, _) in &stale {
+                if let Ok(false) = store.input_in_use(digest) {
+                    let _ = std::fs::remove_file(root.join(hex::encode(digest.bytes())));
+                }
+            }
+            Ok::<_, StoreError>(events)
+        })?;
+        // Its clock is made again, for this go.
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            (live.clock, live.width) = (None, 0);
+            live.gpu_indices.clear();
+        }
+        self.publish(id, events);
         Ok(true)
     }
 
@@ -2873,6 +3139,18 @@ impl Calcifer {
             if run.state == State::Settled {
                 self.release_inputs(&run);
                 return;
+            }
+            if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Call {
+                match self.go_home(&run, wake).await {
+                    Ok(false) => {}
+                    Ok(true) => continue,
+                    Err(StoreError::Locked(code)) if code != "project_busy" => return,
+                    Err(e) => {
+                        warn!(run = %id, "{e}");
+                        pause.wait(wake, None).await;
+                        continue;
+                    }
+                }
             }
             let Some(name) = run.machine.clone() else {
                 // A rental ordered for it says what it rents (`Rentals::rent_for`) until it is named.
@@ -3136,7 +3414,11 @@ impl Calcifer {
                 }
             }
             if run.state == State::Queued && run.kind == ::api::calcifer::Kind::Call {
-                match self.write_prompt(&run, &name, wake).await {
+                let written = match self.write_prompt(&run, &name, wake).await {
+                    Ok(false) => self.write_go(&run, &name, wake).await,
+                    written => written,
+                };
+                match written {
                     Ok(false) => {}
                     Ok(true) => continue,
                     Err(e) => {
@@ -4215,8 +4497,9 @@ impl Calcifer {
                 .is_some_and(|frame| frame.node.has_capability(v1::node_cap::CARRIED_OBJECTS));
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
+            // One that's damaged goes with the others, which says so (`damaged`).
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
-                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| data.len() as u64 == length),
+                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| Digest::of(data) == digest),
                 false => None,
             };
             match read {
@@ -4245,8 +4528,12 @@ impl Calcifer {
                 "reused {} ({size}) already on {machine}",
                 fields.join(", ")
             );
-            let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
-            self.publish(&run.id, events);
+            // Once: a run that waits is sent again and again, and each line in its log takes of the disk that it may wait for (cl-1522).
+            let said = lock(&self.live).entry(run.id.clone()).or_default().said_reused.replace(text.clone());
+            if said.as_ref() != Some(&text) {
+                let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
+                self.publish(&run.id, events);
+            }
         }
         let lacking: Vec<Lacking> = (inputs.iter().zip(held))
             .filter(|((_, length), held)| !whole(held, *length))
@@ -4257,14 +4544,18 @@ impl Calcifer {
                     None => format!("sha256:{}", &hex[..12]),
                 };
                 let path = input_root.join(&hex);
-                Lacking { digest: *digest, length: *length, path, name, held }
+                Lacking { digest: *digest, length: *length, path, name, held, staged: true }
             })
             .collect();
+        // Gone, as another run found it damaged: made anew, or this one ends too. Nothing else would say so: a batch only breaks off.
+        for object in &lacking {
+            if !object.path.exists() { put_right(object.digest, &object.path, &object.name).await?; }
+        }
         let transfer = source.then(|| {
             let bytes: u64 = lacking.iter().map(|item| item.length.saturating_sub(v1::held_bytes(&item.held))).sum();
             (bytes, Instant::now())
         });
-        self.lacking_to(link, machine, lacking, run.number, RUN, &|reason| self.waiting(&run.id, reason)).await?;
+        self.lacking_to(link, machine, lacking, run.number, RUN, &|reason| self.waiting(&run.id, reason), &|_| {}).await?;
         if let Some((bytes, began)) = transfer {
             let text = format!("source transfer to {machine}: {bytes} bytes in {} ms", began.elapsed().as_millis());
             let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
@@ -4293,15 +4584,15 @@ impl Calcifer {
     pub(crate) async fn ship(&self, machine: &str, project: Option<&project::Located>, inputs: &[StagedInput]) -> Result<(), String> {
         let inputs: Vec<&StagedInput> = inputs.iter().collect();
         let inputs = &inputs;
-        self.behind_runs(machine, move || async move { self.ahead_to(machine, project, inputs).await.map(drop) }).await
+        self.behind_runs(machine, move || async move { self.ahead_to(machine, project, "Your code", inputs).await.map(drop) }).await
     }
 
     /// What `machine` lacks of `inputs`, landed there ahead of the run that reads them: the one way anything goes ahead (cl-1123), a
     /// guess's files (`carried_ahead`) and its local code (`ship`) alike. By the link a run goes by, to a machine a guess may carry
     /// them to (`ahead_link`); a `project`'s own goes through the check its run passes there (`private_io::execution_link`, as `step`
     /// calls it), into that project's execution scope, the store its run's inputs land in (`write_inputs`). Answers the ones it sent,
-    /// each with the bytes the machine held of it before: what a carry cut earlier had landed.
-    async fn ahead_to<'a>(&self, machine: &str, project: Option<&project::Located>, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
+    /// each with the bytes the machine held of it before: what a carry cut earlier had landed. Meanwhile they're listed as `what`.
+    async fn ahead_to<'a>(&self, machine: &str, project: Option<&project::Located>, what: &str, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
         let encrypted = project.is_some_and(|project| crate::project::vault::encrypted_within(&project.root));
         let base = self.ahead_link(machine, encrypted)?;
         let link = match project {
@@ -4316,9 +4607,13 @@ impl Calcifer {
         let held = link.held_many(&digests).await.map_err(|e| e.to_string())?;
         let lacking: Vec<(&'a StagedInput, v1::Ranges)> = (inputs.iter().copied().zip(held)).filter(|(input, held)| !whole(held, input.length)).collect();
         let sent: Vec<Lacking> = (lacking.iter())
-            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone() })
+            .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone(), staged: false })
             .collect();
-        self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}).await.map_err(|e| e.to_string())?;
+        if !sent.is_empty() {
+            let here: u64 = lacking.iter().map(|(_, held)| v1::held_bytes(held)).sum();
+            let listed = self.listed(machine, project, ::api::calcifer::OperationKind::Send, what, sent.iter().map(|object| object.length).sum::<u64>().saturating_sub(here));
+            self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}, &|moved| listed.moved(moved)).await.map_err(|e| e.to_string())?;
+        }
         Ok(lacking.into_iter().map(|(input, held)| (input, v1::held_bytes(&held))).collect())
     }
 
@@ -4455,7 +4750,10 @@ impl Calcifer {
             // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
             // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
             let encrypted = of.iter().any(|file| file.encrypted);
-            let sent = match self.ahead_to(machine, Some(project), &inputs).await {
+            let mut names: Vec<&str> = of.iter().flat_map(|file| file.boxes.iter().map(String::as_str)).collect();
+            names.sort_unstable();
+            names.dedup();
+            let sent = match self.ahead_to(machine, Some(project), &format!("Files for {}", names.join(", ")), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
                     failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });
@@ -4487,13 +4785,15 @@ impl Calcifer {
     /// Every one up to `carry`'s `batched_each` goes in one `PUT /v1/objects` to a machine that takes it (`objects_batch`): one at a
     /// time, an Orbit box's first guess carried orbit and H3's 392 files to its pod in 83 s (44195761797). One larger, or to an older
     /// machine, goes alone, in `carry`'s parts, one write of an object at a time (`writing`, run `number`'s while it writes).
-    /// `waiting` hears what it does.
-    async fn lacking_to(&self, link: &Link, machine: &str, lacking: Vec<Lacking>, number: u64, carry: Carry, waiting: &(dyn Fn(String) + Sync)) -> Result<(), LinkError> {
+    /// `waiting` hears what it does, and `moved` how many bytes it has sent.
+    #[allow(clippy::too_many_arguments)]
+    async fn lacking_to(&self, link: &Link, machine: &str, lacking: Vec<Lacking>, number: u64, carry: Carry, waiting: &(dyn Fn(String) + Sync), moved: &(dyn Fn(u64) + Sync)) -> Result<(), LinkError> {
         let batches = self
             .machines()
             .and_then(|machines| machines.live_frame(machine))
             .is_some_and(|frame| frame.node.has_capability(v1::node_cap::OBJECTS_BATCH));
         let (batched, alone): (Vec<Lacking>, Vec<Lacking>) = lacking.into_iter().partition(|object| batches && object.length > 0 && object.length <= carry.batched_each);
+        let mut sent_before = 0;
         if !batched.is_empty() {
             let size = bytes(batched.iter().map(|object| object.length).sum::<u64>() as f64);
             waiting(match batched.as_slice() {
@@ -4504,10 +4804,13 @@ impl Calcifer {
             let landed = link.write_many(sent, carry.background).await?;
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
+                if object.staged { put_right(object.digest, &object.path, &object.name).await?; }
                 return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
             }
+            sent_before = batched.iter().map(|object| object.length.saturating_sub(v1::held_bytes(&object.held))).sum();
+            moved(sent_before);
         }
-        for Lacking { digest, length, path, name, held } in alone {
+        for Lacking { digest, length, path, name, held, staged } in alone {
             let key = (machine.to_owned(), digest);
             let turn = lock(&self.writing).entry(key.clone()).or_default().clone();
             let (mine, held) = match turn.0.try_lock() {
@@ -4524,6 +4827,7 @@ impl Calcifer {
                 }
             };
             *lock(&turn.1) = number;
+            let there = v1::held_bytes(&held);
             let written = link
                 .write(
                     &digest,
@@ -4541,15 +4845,21 @@ impl Calcifer {
                             reason = format!("{reason} at {}/s", bytes(rate));
                         }
                         waiting(reason);
+                        moved(sent_before + done.saturating_sub(there));
                     },
                 )
                 .await;
             drop(mine);
+            sent_before += length.saturating_sub(there);
             {
                 let mut writing = lock(&self.writing);
                 if Arc::strong_count(&turn) <= 2 {
                     writing.remove(&key);
                 }
+            }
+            let others = matches!(&written, Err(LinkError::Refused { code, .. }) if code == "object_digest_mismatch");
+            if staged && others && put_right(digest, &path, &name).await? {
+                return Err(LinkError::Unanswered(format!("{name} is read from the project again")));
             }
             written?;
         }

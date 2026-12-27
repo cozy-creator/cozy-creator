@@ -166,6 +166,7 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 - **A group** (a struct of these, or a list of them with `Count`): its members the same way, as deep as it nests.
 - **A number, choice, shape or list** past what it takes is clamped to it, with a warning. A required field left empty, or one of a type this cozy can't fill, fails the box before anything is sent, free, naming the fix.
 - **A pickup** (`Pickup`) is filled only by Pick up from here: `{take, out_frame, …}`, on the frames its `Snap` allows.
+- **A length** past what its function makes in one go isn't clamped if the function says how it goes on (`goes_on`): one run makes it in as many segments as it takes.
 
 `@app.tool(label=, named=, reserved=)` says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
 
@@ -175,17 +176,7 @@ Before a chat no longer fits its model, the model sums up the older messages and
 
 ## A chat that works on its project
 
-A chat box can be given Cozy's functions, by name, and then its model reads, changes, looks at and renders the project's boxes (cl-1486):
-
-```yaml
-helper:
-  kind: text
-  qwen3.5/write:
-    tools:
-      functions: [list_boxes, read_box, look_at, write_box, render]
-```
-
-The switch in its Settings gives it all of them; a shorter list is a chat that can do less. It has none until someone says so. One that has `list_boxes` is also told the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, and every edit is undone like any other. An app's own functions can stand in the same list, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
+The model of every chat box, if it can call functions, has Cozy's: it reads, changes, looks at, deletes and renders the project's boxes (cl-1486, cl-1744). It's told where it is before the box's own System text, and the names and kinds of the boxes with a question, whenever they have changed since the last. Every render waits for its person's yes, a box is deleted or its words written over only if the person's own words ask for that, which the model is asked by itself, but for what the chat made for the very message it's answering (cl-1758), all it changes for one message is one step of Undo, and a chat changes no other chat's box. An app's own functions stand in the box's `tools: {functions: [...]}`, written out, and wait for that app. The same functions are open to any program at `/v1/projects/<id>/functions` (`CALCIFER-API.md`).
 
 ## Edits and frames
 

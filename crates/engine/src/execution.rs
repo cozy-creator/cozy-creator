@@ -5176,8 +5176,10 @@ impl Engine {
 
     /// `fail_unstarted`, by a thread that others wait for: a project's own thread writes it, and until then the run counts as ended.
     pub(crate) fn refuse(self: &Arc<Self>, id: &str, code: &str, reason: impl Into<String>) -> io::Result<()> {
-        let Some(project) = self.of_project(id) else { return self.fail_unstarted(id, code, reason).map(drop) };
-        let failure = crate::journal::Failure::machine(code, reason);
+        self.refuse_as(id, crate::journal::Failure::machine(code, reason))
+    }
+    pub(crate) fn refuse_as(self: &Arc<Self>, id: &str, failure: crate::journal::Failure) -> io::Result<()> {
+        let Some(project) = self.of_project(id) else { return self.fail_as(id, failure).map(drop) };
         self.unwritten_ends.lock().unwrap().entry(self.run_key(id)).or_insert((Outcome::Failed(failure), vec![]));
         self.settle_later(project);
         Ok(())
@@ -6231,6 +6233,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// The dispatcher refuses a project's run for which the disk has no more room, and asks no folder: the project's thread writes it with
+    /// what the run still needs (cl-1762).
+    #[test]
+    fn a_projects_run_is_refused_with_what_it_still_needs() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = waits_in(&engine, "run", &project_open(&project, &was, 1));
+        let failure = crate::journal::Failure { needs_bytes: 5, ..crate::journal::Failure::machine("machine_disk_full", "no room") };
+        crate::private_journal::for_all(|| engine.refuse_as(&run, failure)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !engine.get(&run).unwrap().state.terminal() {
+            assert!(std::time::Instant::now() < until, "it isn't refused");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert_eq!(crate::journal::Failure::decode(&ended.failure.unwrap()).unwrap().needs_bytes, 5);
+    }
+
     /// A run ends while its project's folder is away and nobody has said that it's gone, or while it can't be read: its records stay, and
     /// it ends as it did once the folder is back. So too if the folder is `back` just after its end couldn't be written.
     #[test]
@@ -6501,21 +6521,30 @@ pub(crate) mod tests {
             self.make_spare();
         }
 
+        /// Whoever looks now or next. Who comes after waits by itself: two on one pipe would share one answer.
         pub(crate) fn looked(&self) -> fs::File {
-            use std::os::unix::fs::OpenOptionsExt as _;
             let began = std::time::Instant::now();
             loop {
-                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
-                    Ok(answer) => return answer,
+                match self.looks() {
+                    Ok(answer) => {
+                        self.again();
+                        return answer;
+                    }
                     Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
+        /// Whoever looks now, and who comes after on the same pipe (`again`).
+        pub(crate) fn looks(&self) -> io::Result<fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0)
+        }
+
         /// `work` goes on while the folder is silent. Who looked at it meanwhile, each by itself.
         pub(crate) fn during<T>(&self, work: impl FnOnce() -> T) -> (T, Vec<fs::File>) {
-            use std::{os::unix::fs::OpenOptionsExt as _, sync::atomic::{AtomicBool, Ordering}};
+            use std::sync::atomic::{AtomicBool, Ordering};
             struct Done<'a>(&'a AtomicBool);
             impl Drop for Done<'_> {
                 fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
@@ -6525,7 +6554,7 @@ pub(crate) mod tests {
                 let looks = threads.spawn(|| {
                     let mut waiting = vec![];
                     while !done.load(Ordering::Relaxed) {
-                        match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
+                        match self.looks() {
                             Ok(one) => { self.again(); waiting.push(one); }
                             Err(_) => std::thread::sleep(std::time::Duration::from_micros(200)),
                         }
@@ -6616,7 +6645,6 @@ pub(crate) mod tests {
                 });
                 for _ in 0..answered {
                     let unread = silent.looked();
-                    silent.again();
                     drop(unread);
                 }
                 let waiting = silent.looked();

@@ -1409,6 +1409,19 @@ pub struct Reason {
     /// The exact commands to run next, when a refusal leaves one; at most two.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next: Vec<String>,
+    /// With `machine_disk_full`, of a run that began nothing: the bytes its models still take there (cl-1762).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub needs_bytes: u64,
+}
+
+/// What a machine without room for a job's models said they take there (`Reason::needs_bytes`), where its quote had counted less.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiskNeeds {
+    /// The machine that said it, and all that its models took then (`NodeStatus`): once it holds more, some of these may be there.
+    pub worker_id: String,
+    pub models_bytes: u64,
+    pub bytes: u64,
 }
 
 /// One settled call the run made: a child run, or an effect such as its weights publication.
@@ -1533,6 +1546,9 @@ pub struct EstimateJob {
     /// About what its files take where a machine keeps them in memory (`StatusFrame::files_memory_bytes`). 0: its project isn't encrypted.
     #[serde(skip_serializing_if = "is_zero")]
     pub files_bytes: u64,
+    /// What a machine that refused it for its disk said it takes there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<DiskNeeds>,
     #[serde(default, skip_serializing_if = "Priority::is_normal", deserialize_with = "priority_or_normal")]
     pub priority: Priority,
 }
@@ -2222,7 +2238,7 @@ pub struct Operation {
 
 /// Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
 /// before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
-/// hasn't answered since an update restarted it, `silent_after_update`.
+/// hasn't answered since an update restarted it, `silent_after_update`, or whose key is gone from this computer, `key_lost`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[serde(default)]
@@ -2292,6 +2308,8 @@ pub struct Model {
     pub total_bytes: u64,
     /// Reached by no other held repository.
     pub unique_bytes: u64,
+    /// When a run last read one of its checkpoints, or it came (Unix ms); 0 from an older machine.
+    pub used_ms: i64,
     pub checkpoints: Vec<Checkpoint>,
 }
 
@@ -2498,10 +2516,12 @@ pub struct Disk {
     pub environments_bytes: u64,
     pub runtime_bytes: u64,
     pub runs_bytes: u64,
-    /// What TensorFS keeps free and no download writes into (cl-1175); 0 from an older machine.
+    /// What TensorFS keeps free and no download writes into (cl-1175): 2% of a rental's disk, 50 GB of a person's own computer's
+    /// (cl-1762); 0 from an older machine.
     pub reserve_bytes: u64,
     /// What its store could free for a download: models no process holds and nothing queued or running uses, never one an
-    /// executor has open (cl-1175); 0 from an older machine.
+    /// executor has open (cl-1175); on a person's own computer, where no model goes for another unasked, only what nothing keeps
+    /// (cl-1762). 0 from an older machine.
     pub reclaimable_bytes: u64,
 }
 
@@ -2509,6 +2529,11 @@ impl Disk {
     /// The bytes a download may take here (cl-1175): free past the reserve, with what the store could free.
     pub fn room(&self) -> u64 {
         (self.free_bytes + self.reclaimable_bytes).saturating_sub(self.reserve_bytes)
+    }
+
+    /// What a download of `bytes` lacks here, after all the store could free: below the reserve, what's missing of that too. 0: it fits.
+    pub fn lacks(&self, bytes: u64) -> u64 {
+        if bytes == 0 { 0 } else { self.reserve_bytes.saturating_add(bytes).saturating_sub(self.free_bytes + self.reclaimable_bytes) }
     }
 
     /// The room for downloads its usual models need, when it has less (cl-1175, cl-1100): a model the size of its `biggest`, and a tenth

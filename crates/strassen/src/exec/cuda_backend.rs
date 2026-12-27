@@ -49,10 +49,10 @@ use crate::exec::executor::{
     export_bound_outputs, outputs_leave, refuse_away_from_its_place, release_exported_device_outputs,
 };
 use crate::exec::graph::{
-    AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
-    GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
-    OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
-    staged_bytes,
+    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
+    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
+    NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, staged_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -635,6 +635,8 @@ fn join_copy(
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+#[cfg(test)]
+mod encoder_tests;
 #[cfg(test)]
 mod rebind_tests;
 #[cfg(test)]
@@ -1499,6 +1501,9 @@ pub struct LiveExecBackend {
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
     declined_captures: DeclinedCaptureCache,
+    /// varena's room when the driver lacked some and nothing could go for it.
+    #[cfg(feature = "cuda")]
+    nothing_to_give: Option<u64>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
     cost_tracker: RunCostTracker,
@@ -1655,6 +1660,8 @@ impl LiveExecBackend {
             #[cfg(feature = "cuda")]
             cuda_state,
             declined_captures: DeclinedCaptureCache::default(),
+            #[cfg(feature = "cuda")]
+            nothing_to_give: None,
             tensor_store: DeviceTensorStore::with_device_ordinal(device_ordinal),
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
@@ -3764,6 +3771,7 @@ impl LiveExecBackend {
         // capture that the very next block would immediately retire and destroy (`cr-612`).
         let effective_capture = capture_enabled && !evicted_during_prepare;
         if !effective_capture {
+            self.leave_driver_room(graph.fingerprint);
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self
@@ -3820,6 +3828,9 @@ impl LiveExecBackend {
                 }
             }
 
+            if replay_slot.is_none() {
+                self.leave_driver_room(graph.fingerprint);
+            }
             if let Some(slot_idx) = replay_slot {
                 super::cancel::check()?;
                 let cuda = self
@@ -3890,7 +3901,7 @@ impl LiveExecBackend {
                             .engine
                             .cuda_inner()
                             .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                        match cuda.begin_capture_segment(slot_lease.slot_idx) {
+                        match cuda.begin_capture_segment(slot_lease.slot_idx, true) {
                             Ok(guard) => Ok((slot_lease, guard)),
                             Err(err) => {
                                 self.engine.destroy_graph_slots(&[slot_lease]);
@@ -4244,6 +4255,32 @@ impl LiveExecBackend {
         })
     }
 
+    /// Before kernels are launched other than by a captured graph: leaves the driver what it needs for a first launch, also where
+    /// another program has taken it. Below half of that, graphs go one after the other, those of other steps first, and then idle
+    /// weights, until all of it is free. Where nothing came, it isn't tried again before varena's room changes.
+    #[cfg(feature = "cuda")]
+    fn leave_driver_room(&mut self, running: GraphFingerprint) {
+        let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) else { return };
+        let lacks = || varena::DRIVER_ROOM_BYTES.saturating_sub(pool.driver_room_bytes());
+        let missing = lacks();
+        if missing <= varena::DRIVER_ROOM_BYTES / 2 || self.nothing_to_give == Some(pool.room_epoch()) {
+            return;
+        }
+        let mut graphs = 0;
+        while lacks() > 0
+            && let Some(lease) = self.cuda_state.as_mut().and_then(|state| state.graphlets.take_one(running))
+        {
+            self.engine.destroy_graph_slots(&[lease]);
+            graphs += 1;
+        }
+        if lacks() > 0 {
+            let _ = pool.reclaim(lacks());
+        }
+        let still = lacks();
+        self.nothing_to_give = (still > 0).then(|| pool.room_epoch());
+        tracing::info!(missing_mib = missing >> 20, graphs, still_missing_mib = still >> 20, "made room for what the driver needs");
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn run_or_capture_graphlet(
@@ -4297,6 +4334,7 @@ impl LiveExecBackend {
             return Ok(());
         }
 
+        self.leave_driver_room(plan.graph_fingerprint);
         // L1: Remember declined graphlet captures per `(plan_layout_digest, seg_idx)` so a segment
         // that declined once is executed eagerly on subsequent steps without re-recording!
         if self.is_capture_declined(plan_layout_digest, Some(seg_idx)) {
@@ -4335,7 +4373,7 @@ impl LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("cuda_graphlet_begin", 0, e))?
-                .begin_capture_segment(lease.slot_idx)
+                .begin_capture_segment(lease.slot_idx, false)
             {
                 Ok(guard) => Ok((lease, guard)),
                 Err(err) => {
@@ -7457,7 +7495,7 @@ impl LiveExecBackend {
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         let (g_dst, cast_g_back) = if let Some(p) = g_f32_opt {
             (p, false)
-        } else if plan.act_dtype == DType::F32 {
+        } else if plan.out_dtype == DType::F32 {
             (g_out_arena, false)
         } else {
             let p = cursor;
@@ -7485,7 +7523,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
             if let Some(p) = beta_f32_opt {
                 (Some(b_in), Some(p), None)
-            } else if plan.act_dtype == DType::F32 {
+            } else if plan.out_dtype == DType::F32 {
                 (Some(b_in), Some(bo_arena), None)
             } else {
                 let p = cursor;
@@ -7510,13 +7548,13 @@ impl LiveExecBackend {
             )
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         if cast_g_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(g_dst, g_out_arena, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         }
         if let Some((src_p, dst_p)) = cast_beta_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(src_p, dst_p, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -9049,23 +9087,48 @@ fn ggml_float_type(context: &str, dtype: DType) -> Result<i32, ExecError> {
         })
 }
 
-/// The convolution of an [`OpKind::CausalConv3d`], from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
-fn causal_conv3d_reference(
+/// The padding of an [`OpKind::CausalConv3d`], from its definition: `x`, `[N, T, H, W, C]`, becomes `[n, t, h, w, c]`.
+fn causal_pad3d_reference(x: &[f32], x_shape: &[usize], [n, t, h, w, c]: [usize; 5], given: Option<&[f32]>, padding: CausalPadding) -> Vec<f32> {
+    let (&[_, tx, hx, wx, _], [left, _, top, _]) = (x_shape, padding.edges) else { unreachable!("bound as [N, T, H, W, C]") };
+    let front = t - tx;
+    // One pixel beyond an edge is the second one inside it, or nothing.
+    let inside = |at: usize, before: usize, size: usize| {
+        let mirrored = at.abs_diff(before);
+        let mirrored = if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored };
+        (padding.mirror || (before..before + size).contains(&at)).then_some(mirrored)
+    };
+    let mut out = Vec::with_capacity(n * t * h * w * c);
+    for at in 0..n * t * h * w {
+        let (at, wo) = (at / w, at % w);
+        let (at, ho) = (at / h, at % h);
+        let (n, to) = (at / t, at % t);
+        if let (Some(given), true) = (given, to < front) {
+            let pixel = (((n * front + to) * h + ho) * w + wo) * c;
+            out.extend_from_slice(&given[pixel..pixel + c]);
+            continue;
+        }
+        let ti = if padding.before == FramesBefore::First { Some(to.saturating_sub(front)) } else { to.checked_sub(front) };
+        match (ti, inside(ho, top, hx), inside(wo, left, wx)) {
+            (Some(ti), Some(hi), Some(wi)) => {
+                let pixel = (((n * tx + ti) * hx + hi) * wx + wi) * c;
+                out.extend_from_slice(&x[pixel..pixel + c]);
+            }
+            _ => out.resize(out.len() + c, 0.0),
+        }
+    }
+    out
+}
+
+/// A 3D convolution from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
+fn conv3d_ndhwc_reference(
     x: &[f32],
-    x_shape: &[usize],
+    [_, t, h, w, c]: [usize; 5],
     weight: &[f32],
     y_shape: &[usize],
     [kt, kh, kw]: [usize; 3],
     [st, sh, sw]: [usize; 3],
-    front: usize,
-    [left, _, top, _]: [usize; 4],
 ) -> Vec<f32> {
-    let (&[_, t, h, w, c], &[n, t_out, h_out, w_out, k]) = (x_shape, y_shape) else { unreachable!("bound as [N, T, H, W, C]") };
-    // One pixel beyond an edge is the second one inside it.
-    let mirror = |at: usize, before: usize, size: usize| {
-        let at = at.abs_diff(before);
-        if at < size { at } else { 2 * (size - 1) - at }
-    };
+    let &[n, t_out, h_out, w_out, k] = y_shape else { unreachable!("bound as [N, T, H, W, C]") };
     let mut y = Vec::with_capacity(y_shape.iter().product());
     for at in 0..n * t_out * h_out * w_out * k {
         let (at, k) = (at / k, at % k);
@@ -9074,8 +9137,7 @@ fn causal_conv3d_reference(
         let (n, to) = (at / t_out, at % t_out);
         let mut sum = 0.0f64;
         for (tk, hk, wk) in (0..kt).flat_map(|t| (0..kh).flat_map(move |h| (0..kw).map(move |w| (t, h, w)))) {
-            let Some(ti) = (to * st + tk).checked_sub(front) else { continue };
-            let pixel = (((n * t + ti) * h + mirror(ho * sh + hk, top, h)) * w + mirror(wo * sw + wk, left, w)) * c;
+            let pixel = (((n * t + to * st + tk) * h + ho * sh + hk) * w + wo * sw + wk) * c;
             for ci in 0..c {
                 sum += f64::from(x[pixel + ci]) * f64::from(weight[(((k * c + ci) * kt + tk) * kh + hk) * kw + wk]);
             }
@@ -10320,6 +10382,18 @@ impl ExecBackend for LiveExecBackend {
         self.drain_ephemeral_internal(false, usize::MAX);
     }
 
+    fn drain_for_another_try(&mut self) {
+        #[cfg(feature = "cuda")]
+        let ring = self.cuda_state.as_mut().and_then(|state| state.dma_ring.take());
+        #[cfg(feature = "cuda")]
+        let ring = ring.and_then(|mut ring| ring.drain().is_ok().then_some(ring));
+        self.drain_ephemeral_keep_pinned();
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() {
+            state.dma_ring = ring;
+        }
+    }
+
     fn room(&self) -> Option<u64> {
         self.room_for_model()
     }
@@ -11496,19 +11570,20 @@ impl CausalConvPlan {
     fn new(
         ops: &crate::cuda_ffi::StrassenKernelOps,
         x: &TensorDesc,
+        given: Option<&TensorDesc>,
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
-        front: usize,
-        edges: [usize; 4],
+        padding: CausalPadding,
+        keep: usize,
         groups: Option<usize>,
     ) -> Option<Self> {
+        let given = given.map(|given| given.shape.as_slice());
+        let (mut input, _) = causal_conv3d_shapes(&x.shape, given, out_channels, kernel, stride, padding)?;
         let &[n, t, h, w, c] = x.shape.as_slice() else { return None };
-        let [left, right, top, bottom] = edges;
-        let taps = if t == 1 && front + 1 == kernel[0] { 1 } else { kernel[0] };
-        let front = if taps == 1 { 0 } else { front };
-        let input = [n, t + front, h + top + bottom, w + left + right, c];
-        let reads_x = groups.is_none() && front == 0 && edges == [0; 4];
+        let taps = if t == 1 && padding.before == FramesBefore::Zeros && keep == 0 { 1 } else { kernel[0] };
+        input[1] -= kernel[0] - taps;
+        let reads_x = groups.is_none() && input[..] == x.shape;
         let stats = match groups {
             Some(groups) => ops.group_norm_silu_pad3d_workspace_bytes([n, t, h, w, c], groups)?,
             None => 0,
@@ -11526,7 +11601,7 @@ impl CausalConvPlan {
             at += bytes.next_multiple_of(256);
             span
         });
-        Some(Self { input, taps, front, padded, weight, scratch })
+        Some(Self { input, taps, front: input[1] - t, padded, weight, scratch })
     }
 
     fn bytes(&self) -> usize {
@@ -12469,6 +12544,10 @@ impl LiveExecBackend {
                 },
             ) => {
                 let q = input(0, 4)?;
+                let k = input(1, 4)?;
+                let v = input(2, 4)?;
+                let g = input(3, 3)?;
+                let b = input(4, 3)?;
                 let seq = q.shape[1];
                 let qk_b = (seq * (*num_k_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
                 let v_b = (seq * (*num_v_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
@@ -12478,28 +12557,38 @@ impl LiveExecBackend {
                 } else {
                     ((*num_v_heads) * (*head_dim) * (*head_dim) * 4).next_multiple_of(256) as u64
                 };
-                let cast_b = if q.dtype == DType::F32 {
-                    0
-                } else {
-                    qk_b.saturating_mul(2)
-                        .saturating_add(v_b.saturating_mul(2))
-                        .saturating_add(gb_b.saturating_mul(2))
-                };
+                let mut cast_b = 0u64;
+                if q.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if k.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if v.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(v_b.saturating_mul(2));
+                }
+                if g.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
+                if b.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
                 Ok(cast_b.saturating_add(zero_state_b))
             }
             ("gdn_decay_gate_workspace_bytes", OpKind::GdnDecayGate { .. }) => {
                 let alpha = graph
                     .value_desc(node.inputs[0])
                     .ok_or_else(|| refuse("missing gdn_decay_gate alpha input".to_owned()))?;
-                if alpha.dtype == DType::F32 {
-                    Ok(0)
-                } else {
-                    let n = alpha
-                        .numel()
-                        .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
-                    let buf = (n * 4).next_multiple_of(256) as u64;
-                    Ok(buf.saturating_mul(2))
-                }
+                let out = graph
+                    .value_desc(node.outputs[0])
+                    .ok_or_else(|| refuse("missing gdn_decay_gate output".to_owned()))?;
+                let n = alpha
+                    .numel()
+                    .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
+                let buf = (n * 4).next_multiple_of(256) as u64;
+                let need = u64::from(alpha.dtype != DType::F32)
+                    + u64::from(out.dtype != DType::F32);
+                Ok(buf.saturating_mul(need))
             }
             ("argmax_workspace_bytes", OpKind::Argmax) => {
                 let x = input(0, 1)?;
@@ -12711,10 +12800,11 @@ impl LiveExecBackend {
             }
             (
                 "cudnn_conv3d_workspace_bytes",
-                OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, .. },
+                OpKind::CausalConv3d { out_channels, kernel, stride, padding, keep, norm, .. },
             ) => {
                 let x = input(0, 5)?;
-                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                let given = (padding.before == FramesBefore::Given).then(|| input(1, 5)).transpose()?;
+                CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
                     .map(|plan| plan.bytes() as u64)
                     .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
             }
@@ -17236,12 +17326,16 @@ impl LiveExecBackend {
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, weight, bias, .. } => {
+            OpKind::CausalConv3d { out_channels, kernel, stride, padding, keep, norm, weight, bias, .. } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
+                let given = padding.before == FramesBefore::Given;
+                let sum = 1 + usize::from(given);
                 let ops = cuda.ops();
                 let run = |node: &OpNode| -> Result<(), ExecError> {
                     let failed = |e| map_strassen_err(&node.name, 0, e);
-                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                    let before = given.then(|| input_descs[1]);
+                    let groups = norm.as_ref().map(|norm| norm.groups);
+                    let plan = CausalConvPlan::new(ops, x, before, *out_channels, *kernel, *stride, *padding, *keep, groups)
                         .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
                     let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
@@ -17265,10 +17359,25 @@ impl LiveExecBackend {
                             None => None,
                         };
                         let padded = part(plan.padded).ptr;
-                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *edges, &part(plan.scratch), stream)
+                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *padding, &part(plan.scratch), stream)
                             .map_err(failed)?;
                         padded
                     };
+
+                    // The kernel leaves the frames ahead zero. What else belongs there is copied, and so is what's kept.
+                    let frame = plan.input[2..].iter().product::<usize>() * x.dtype.byte_size();
+                    let copy = |to: u64, from: u64, frames: usize| cuda.dtod_async(to, from, frames * frame).map_err(failed);
+                    for n in 0..n {
+                        let at = |t: usize| read + ((n * plan.input[1] + t) * frame) as u64;
+                        match padding.before {
+                            FramesBefore::Zeros | FramesBefore::Included => {}
+                            FramesBefore::First => (0..plan.front).try_for_each(|t| copy(at(t), at(plan.front), 1))?,
+                            FramesBefore::Given => copy(at(0), in_ptr(1)? + (n * plan.front * frame) as u64, plan.front)?,
+                        }
+                        if *keep > 0 {
+                            copy(ptr_of(&output_slices[1].1)? + (n * keep * frame) as u64, at(plan.input[1] - keep), *keep)?;
+                        }
+                    }
 
                     // `[K, C, T, H, W]` in the checkpoint, of which a lone frame needs the last tap only.
                     let [kt, kh, kw] = *kernel;
@@ -17302,8 +17411,8 @@ impl LiveExecBackend {
                         }
                         .map_err(failed)?;
                     }
-                    if input_descs.len() == 2 {
-                        let sum = in_ptr(1)?;
+                    if input_descs.len() > sum {
+                        let sum = in_ptr(sum)?;
                         match x.dtype {
                             DType::Bf16 => cv.add_residual_bf16(out, out, sum, numel, stream),
                             _ => cv.add_residual_f16(out, out, sum, numel, stream),
@@ -20681,78 +20790,43 @@ impl LiveExecBackend {
                 let v_f32_in = state.f32_val_ptrs.get(&input_slices[2].0).copied();
                 let g_f32_in = state.f32_val_ptrs.get(&input_slices[3].0).copied();
                 let b_f32_in = state.f32_val_ptrs.get(&input_slices[4].0).copied();
-                let (q_f32, k_f32, v_f32, g_f32, b_f32, dst_f32) = if q_desc.dtype == DType::F32 {
-                    (
-                        q_f32_in.map_or_else(|| in_ptr(0), Ok)?,
-                        k_f32_in.map_or_else(|| in_ptr(1), Ok)?,
-                        v_f32_in.map_or_else(|| in_ptr(2), Ok)?,
-                        g_f32_in.map_or_else(|| in_ptr(3), Ok)?,
-                        b_f32_in.map_or_else(|| in_ptr(4), Ok)?,
-                        y_out_ptr,
-                    )
+                let out_desc = output_descs[0];
+                let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
+                let v_b = (v_numel * 4).next_multiple_of(256) as u64;
+                let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
+                let mut ensure_f32 = |idx: usize,
+                                      f32_opt: Option<CuDevicePtr>,
+                                      numel: usize,
+                                      bytes: u64|
+                 -> Result<CuDevicePtr, ExecError> {
+                    if let Some(p) = f32_opt {
+                        return Ok(p);
+                    }
+                    let dt = input_descs[idx].dtype;
+                    if dt == DType::F32 {
+                        return in_ptr(idx);
+                    }
+                    let src_code = dtype_to_cast_code(dt)?;
+                    let p = ws_cursor;
+                    ws_cursor += bytes;
+                    cuda.ops()
+                        .cast_dtype(in_ptr(idx)?, p, numel as i64, src_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    Ok(p)
+                };
+                let q_f32 = ensure_f32(0, q_f32_in, qk_numel, qk_b)?;
+                let k_f32 = ensure_f32(1, k_f32_in, qk_numel, qk_b)?;
+                let v_f32 = ensure_f32(2, v_f32_in, v_numel, v_b)?;
+                let g_f32 = ensure_f32(3, g_f32_in, gb_numel, gb_b)?;
+                let b_f32 = ensure_f32(4, b_f32_in, gb_numel, gb_b)?;
+                let dst_f32 = if let Some(p) = y_f32_out {
+                    p
+                } else if out_desc.dtype == DType::F32 {
+                    y_out_ptr
                 } else {
-                    let src_code = dtype_to_cast_code(q_desc.dtype)?;
-                    let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
-                    let v_b = (v_numel * 4).next_multiple_of(256) as u64;
-                    let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
-                    let qp = if let Some(p) = q_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(0)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let kp = if let Some(p) = k_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(1)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let vp = if let Some(p) = v_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(2)?, p, v_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let gp = if let Some(p) = g_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(3)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let bp = if let Some(p) = b_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(4)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let dp = if let Some(p) = y_f32_out {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        p
-                    };
-                    (qp, kp, vp, gp, bp, dp)
+                    let p = ws_cursor;
+                    ws_cursor += v_b;
+                    p
                 };
                 let row = |i: usize, heads: usize| {
                     let stride = state.f32_val_strides.get(&input_slices[i].0).copied();
@@ -20839,8 +20913,8 @@ impl LiveExecBackend {
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     }
                 }
-                if q_desc.dtype != DType::F32 && y_f32_out.is_none() {
-                    let dst_code = dtype_to_cast_code(q_desc.dtype)?;
+                if out_desc.dtype != DType::F32 && y_f32_out.is_none() {
+                    let dst_code = dtype_to_cast_code(out_desc.dtype)?;
                     cuda.ops()
                         .cast_dtype(dst_f32, y_out_ptr, v_numel as i64, 0, dst_code, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -20849,7 +20923,7 @@ impl LiveExecBackend {
                     let eb = if y_f32_out.is_some() {
                         4
                     } else {
-                        q_desc.dtype.byte_size()
+                        out_desc.dtype.byte_size()
                     };
                     let row_bytes = (*num_v_heads) * (*head_dim) * eb;
                     let pad_off = (valid_rows * row_bytes) as u64;
@@ -20866,6 +20940,7 @@ impl LiveExecBackend {
                 dt_bias,
             } => {
                 let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
@@ -20889,7 +20964,7 @@ impl LiveExecBackend {
                 };
                 let a_log_code = enc_code(a_log.encoding)?;
                 let dt_bias_code = enc_code(dt_bias.encoding)?;
-                if in_desc.dtype == DType::F32 {
+                if in_desc.dtype == DType::F32 && out_desc.dtype == DType::F32 {
                     cuda.ops()
                         .gdn_decay_gate(
                             a_ptr,
@@ -20908,17 +20983,27 @@ impl LiveExecBackend {
                 } else {
                     let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha"
+                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha/out"
                             .to_owned(),
                     })?;
-                    let ws_base = ptr_of(ws)?;
+                    let mut ws_cursor = ptr_of(ws)?;
                     let buf_b = (numel * 4).next_multiple_of(256) as u64;
-                    let a_f32 = ws_base;
-                    let g_f32 = ws_base + buf_b;
-                    let code = dtype_to_cast_code(in_desc.dtype)?;
-                    cuda.ops()
-                        .cast_dtype(a_ptr, a_f32, numel as i64, code, 0, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    let a_f32 = if in_desc.dtype == DType::F32 {
+                        a_ptr
+                    } else {
+                        let p = ws_cursor;
+                        ws_cursor += buf_b;
+                        let code = dtype_to_cast_code(in_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(a_ptr, p, numel as i64, code, 0, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        p
+                    };
+                    let g_f32 = if out_desc.dtype == DType::F32 {
+                        out_ptr
+                    } else {
+                        ws_cursor
+                    };
                     cuda.ops()
                         .gdn_decay_gate(
                             a_f32,
@@ -20934,9 +21019,13 @@ impl LiveExecBackend {
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    cuda.ops()
-                        .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    if out_desc.dtype != DType::F32 {
+                        let code = dtype_to_cast_code(out_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    }
+                    Ok(())
                 }
             }
             OpKind::GatedStreamSum { scale } => {
@@ -25692,8 +25781,10 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
+                let given = padding.before == FramesBefore::Given;
+                let sum = 1 + usize::from(given);
                 let weights = |w: &WeightRef| -> Result<Vec<f32>, ExecError> {
                     let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?;
                     let dtype = weight_dtype(w)?;
@@ -25724,16 +25815,26 @@ impl LiveExecBackend {
                         }
                     }
                 }
-                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *front, *edges);
+                let given = given.then(|| values(1)).transpose()?;
+                let given_shape = given.is_some().then(|| input_descs[1].shape.as_slice());
+                let (shape, _) = causal_conv3d_shapes(&x.shape, given_shape, *out_channels, *kernel, *stride, *padding)
+                    .ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: format!("causal_conv3d can't take {:?}", x.shape) })?;
+                let input = causal_pad3d_reference(&input, &x.shape, shape, given.as_deref(), *padding);
+                let mut out = conv3d_ndhwc_reference(&input, shape, &weights(weight)?, &y.shape, *kernel, *stride);
                 if let Some(bias) = bias {
                     let bias = weights(bias)?;
                     out.chunks_exact_mut(*out_channels).for_each(|pixel| pixel.iter_mut().zip(&bias).for_each(|(v, b)| *v += b));
                 }
-                if input_descs.len() == 2 {
-                    out.iter_mut().zip(values(1)?).for_each(|(v, r)| *v += r);
+                if input_descs.len() > sum {
+                    out.iter_mut().zip(values(sum)?).for_each(|(v, r)| *v += r);
                 }
-                let at = output_slices[0].1.offset as usize;
-                out.into_iter().enumerate().try_for_each(|(i, v)| write_elem_f32(&mut self.cpu_arena, at, i, y.dtype, v))
+                let frame: usize = shape[2..].iter().product();
+                let kept: Vec<f32> = input.chunks_exact(shape[1] * frame).flat_map(|clip| &clip[clip.len() - keep * frame..]).copied().collect();
+                for (values, (_, slice)) in [out, kept].into_iter().zip(output_slices) {
+                    let write = |(i, v)| write_elem_f32(&mut self.cpu_arena, slice.offset as usize, i, y.dtype, v);
+                    values.into_iter().enumerate().try_for_each(write)?;
+                }
+                Ok(())
             }
             OpKind::Elementwise(ew) => {
                 let numel = super::executor::cpu_elementwise_len(
@@ -34725,6 +34826,139 @@ mod qwen4_primitives_tests {
         assert_eq!(sol_effective_sink_tokens(128, Some(128), 384, 896), (128, 128));
         assert_eq!(sol_effective_sink_tokens(128, Some(500), 384, 896), (384, 128));
         assert_eq!(sol_diagonal_key_block_range(2, 384, 896, 64), (9, 11));
+    }
+
+    #[test]
+    fn delta_net_and_gdn_decay_gate_mixed_f32_prefill_binds_sm89_sm120_and_matches_cpu() {
+        // cr-672 [P1-5]: Verify DeltaNet accepts F32 (q, k, gate, beta) with Bf16 (v, y) and
+        // GdnDecayGate accepts F32/Bf16 alpha -> F32 gate without BF16 round-trip on both CPU ref
+        // and CUDA Sm89 / Sm120 plan binding.
+        let store = Arc::new(CheckpointWeightStore::new());
+        let (seq, hk, hv, d) = (12usize, 2usize, 4usize, 16usize);
+        store
+            .insert_f32("model", "ssm_a_log", [hv], &[-1.25, -0.5, 0.35, 1.1])
+            .unwrap();
+        store
+            .insert_f32("model", "ssm_dt.bias", [hv], &[0.1234, -0.5678, 0.9123, -0.2345])
+            .unwrap();
+
+        let g = Net::record_multi(
+            &[
+                ("q", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("k", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("v", TensorDesc::contiguous(vec![1, seq, hv, d], DType::Bf16)),
+                ("alpha", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("beta_raw", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("state", TensorDesc::contiguous(vec![1, hv, d, d], DType::F32)),
+                ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+            ],
+            store.as_ref(),
+            |net, xs| {
+                let alpha_f32 = net.cast(xs[3], DType::F32)?;
+                let gate = net.gdn_decay_gate(alpha_f32, "ssm_a_log", "ssm_dt.bias")?;
+                let beta = net.sigmoid(net.cast(xs[4], DType::F32)?)?;
+                let (y, st_out) = net.delta_net_op(
+                    "gdn",
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    gate,
+                    beta,
+                    Some(xs[5]),
+                    xs[6],
+                    false,
+                    None,
+                )?;
+                Ok(vec![y, st_out, gate])
+            },
+        )
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 32 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = crate::exec::planner::compile_plan_ladder_prepared(
+                &g,
+                target,
+                &budget,
+                |_, _| Ok(1 << 20),
+            )
+            .unwrap();
+            let plan = ladder.primary().unwrap();
+            crate::exec::cuda_bind::bind_cuda_plan(&g, plan)
+                .unwrap_or_else(|e| panic!("mixed F32 DeltaNet bind_cuda_plan({target:?}) failed: {e}"));
+        }
+
+        // Verify CPU execution preserves strict F32 precision in `gate` (strictly finer than BF16).
+        let ladder_cpu = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let plan_cpu = ladder_cpu.primary().unwrap();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let f32_bytes = |n: usize, s: f32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| (((i % 13) as f32 - 6.0) * s).to_le_bytes())
+                .collect()
+        };
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            ((bits.wrapping_add(0x7fff).wrapping_add((bits >> 16) & 1)) >> 16) as u16
+        };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits(u32::from(u) << 16) };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+                .collect()
+        };
+        let alpha_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.17 - 2.0).sin())
+            .collect();
+        let beta_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.23 - 1.0).cos())
+            .collect();
+        let v_vals: Vec<f32> = (0..seq * hv * d)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let out = execute_plan(
+            &g,
+            plan_cpu,
+            &mut be,
+            &BTreeMap::from([
+                (g.inputs[0], f32_bytes(seq * hk * d, 0.05)),
+                (g.inputs[1], f32_bytes(seq * hk * d, 0.04)),
+                (g.inputs[2], bf16_bytes(&v_vals)),
+                (g.inputs[3], bf16_bytes(&alpha_vals)),
+                (g.inputs[4], bf16_bytes(&beta_vals)),
+                (g.inputs[5], vec![0u8; hv * d * d * 4]),
+                (g.inputs[6], (seq as i64).to_le_bytes().to_vec()),
+            ]),
+        )
+        .unwrap();
+        let got_g: Vec<f32> = out.outputs[&g.outputs[2]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let a_log = [-1.25_f32, -0.5, 0.35, 1.1];
+        let dt_bias = [0.1234_f32, -0.5678, 0.9123, -0.2345];
+        let mut max_f32_err = 0.0_f32;
+        let mut max_vs_bf16_roundtrip = 0.0_f32;
+        for (i, &g_val) in got_g.iter().enumerate() {
+            let h = i % hv;
+            let a_in = bf16_to_f32(f32_to_bf16(alpha_vals[i]));
+            let exp_g = -a_log[h].exp() * stable_softplus_f32(a_in + dt_bias[h]);
+            max_f32_err = max_f32_err.max((g_val - exp_g).abs());
+            let bf16_rt = bf16_to_f32(f32_to_bf16(exp_g));
+            max_vs_bf16_roundtrip = max_vs_bf16_roundtrip.max((g_val - bf16_rt).abs());
+        }
+        assert!(max_f32_err < 1e-6, "gate must match exact F32 decay (max_err={max_f32_err})");
+        assert!(
+            max_vs_bf16_roundtrip > 1e-4,
+            "gate must retain sub-BF16 F32 precision (diff from bf16 roundtrip={max_vs_bf16_roundtrip})"
+        );
     }
 }
 

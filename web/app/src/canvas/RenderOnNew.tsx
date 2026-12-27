@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Link } from "react-router-dom"
-import type { Agreed, RunQuote } from "../api/calcifer"
+import type { Agreed, Quote, RunQuote } from "../api/calcifer"
 import { rentalSkusQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
@@ -70,7 +70,7 @@ export interface Card {
 
 /** A new rental chosen for a render, at the price `quote` says, which pressing its button agrees to. No card is picked for the person;
  *  another one, or another count, takes the price away until its own comes. */
-export function NewRental({ quote, disabled, onAgree }: { quote: (card: Card) => Promise<RunQuote | null>; disabled?: boolean; onAgree: (card: Card, agreed: Agreed) => void }) {
+export function NewRental({ quote, disabled, onAgree }: { quote: (card: Card) => Promise<RunQuote | null>; disabled?: boolean; onAgree: (card: Card, agreed: Agreed, quote: Quote) => void }) {
   const { client } = useConnection()
   const to = useTo()
   const signedIn = useCanRent()
@@ -129,7 +129,7 @@ export function NewRental({ quote, disabled, onAgree }: { quote: (card: Card) =>
             className="tb primary canvas-control"
             disabled={disabled || !answer || !agreeable(answer)}
             onClick={() => {
-              if (answer?.quote.agreed) onAgree(card, answer.quote.agreed)
+              if (answer?.quote.agreed) onAgree(card, answer.quote.agreed, answer.quote)
             }}
           >
             {answer ? `Render on a new ${offered(answer)}` : error ? "No price" : "Getting the price…"}

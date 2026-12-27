@@ -136,9 +136,9 @@ const fn ph3_recipe(
 }
 
 const RECIPES: &[RecipeSpec] = &[
-    ph3_recipe("fp8", "fp8", "FP8", "sha256:8d46baf07bbbaa9cd14d65bc4f16a051e0fb47bfa9384b04fcbfea1bf84999d1", "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
-    ph3_recipe("int8", "int8", "INT8", "sha256:bfc877e45a72f4b9943e0fe8936393e5feefc1c96e1ed7940a236315e99b5302", "int8.convrot", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
-    ph3_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:1a26132d2b27648d057c57d6e9eef99d9ec91fac818ed733bedc7cb064f5fb95", "int8.convrot", &[
+    ph3_recipe("fp8", "fp8", "FP8", "sha256:6e77db9560d1018db809e57ee8f00361fc25cb677bc29633260f38f2352aa12e", "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
+    ph3_recipe("int8", "int8", "INT8", "sha256:8a2e49e2dec6cda123bfb47ecda15de74793229b8c3844d4700c8466e4029b99", "int8.convrot", &[("text_encoder.*", "ggml.q8_0"), ("prompt_upsampler.*", "ggml.q8_0")]),
+    ph3_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:c09070e87cf219095d5c12472e74b8d7601654e6bc9869b5d8e68d69b51f4ec9", "int8.convrot", &[
         ("text_encoder.*", "ggml.q8_0"),
         ("prompt_upsampler.*", "ggml.q8_0"),
         ("transformer.transformer_blocks.0.ff.net.2.weight", "int8.convrot"),

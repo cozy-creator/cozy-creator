@@ -64,6 +64,9 @@ ModelTarget: TypeAlias = Literal[
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
+    "ideogram-4-6/generate",
+    "ideogram-4-6/image",
+    "ideogram-4-6/quantize",
     "minimax-h3/edit",
     "minimax-h3/fl2va_segment",
     "minimax-h3/generate",
@@ -97,7 +100,9 @@ ModelTarget: TypeAlias = Literal[
     "qwen4/caption",
     "qwen4/quantize",
     "qwen4/write",
+    "relayvsr/quantize",
     "relayvsr/upscale",
+    "seedvr2/quantize",
     "seedvr2/upscale",
     "seedvr2/upscale_image",
 ]
@@ -111,6 +116,9 @@ FLUX_3_KLEIN_GENERATE_TURBO: Final[Literal["flux.3-klein/generate_turbo"]] = "fl
 FLUX_3_KLEIN_IMAGE: Final[Literal["flux.3-klein/image"]] = "flux.3-klein/image"
 FLUX_3_KLEIN_QUANTIZE: Final[Literal["flux.3-klein/quantize"]] = "flux.3-klein/quantize"
 FLUX_3_KLEIN_UPSCALE: Final[Literal["flux.3-klein/upscale"]] = "flux.3-klein/upscale"
+IDEOGRAM_4_6_GENERATE: Final[Literal["ideogram-4-6/generate"]] = "ideogram-4-6/generate"
+IDEOGRAM_4_6_IMAGE: Final[Literal["ideogram-4-6/image"]] = "ideogram-4-6/image"
+IDEOGRAM_4_6_QUANTIZE: Final[Literal["ideogram-4-6/quantize"]] = "ideogram-4-6/quantize"
 MINIMAX_H3_EDIT: Final[Literal["minimax-h3/edit"]] = "minimax-h3/edit"
 MINIMAX_H3_FL2VA_SEGMENT: Final[Literal["minimax-h3/fl2va_segment"]] = "minimax-h3/fl2va_segment"
 MINIMAX_H3_GENERATE: Final[Literal["minimax-h3/generate"]] = "minimax-h3/generate"
@@ -144,7 +152,9 @@ QWEN4_ASK: Final[Literal["qwen4/ask"]] = "qwen4/ask"
 QWEN4_CAPTION: Final[Literal["qwen4/caption"]] = "qwen4/caption"
 QWEN4_QUANTIZE: Final[Literal["qwen4/quantize"]] = "qwen4/quantize"
 QWEN4_WRITE: Final[Literal["qwen4/write"]] = "qwen4/write"
+RELAYVSR_QUANTIZE: Final[Literal["relayvsr/quantize"]] = "relayvsr/quantize"
 RELAYVSR_UPSCALE: Final[Literal["relayvsr/upscale"]] = "relayvsr/upscale"
+SEEDVR2_QUANTIZE: Final[Literal["seedvr2/quantize"]] = "seedvr2/quantize"
 SEEDVR2_UPSCALE: Final[Literal["seedvr2/upscale"]] = "seedvr2/upscale"
 SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscale_image"
 
@@ -158,6 +168,9 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     FLUX_3_KLEIN_IMAGE,
     FLUX_3_KLEIN_QUANTIZE,
     FLUX_3_KLEIN_UPSCALE,
+    IDEOGRAM_4_6_GENERATE,
+    IDEOGRAM_4_6_IMAGE,
+    IDEOGRAM_4_6_QUANTIZE,
     MINIMAX_H3_EDIT,
     MINIMAX_H3_FL2VA_SEGMENT,
     MINIMAX_H3_GENERATE,
@@ -191,7 +204,9 @@ ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     QWEN4_CAPTION,
     QWEN4_QUANTIZE,
     QWEN4_WRITE,
+    RELAYVSR_QUANTIZE,
     RELAYVSR_UPSCALE,
+    SEEDVR2_QUANTIZE,
     SEEDVR2_UPSCALE,
     SEEDVR2_UPSCALE_IMAGE,
 )
@@ -295,6 +310,39 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "image",
         "internal": False,
         "aliases": ("flux-3-klein", "flux3-klein"),
+    },
+    IDEOGRAM_4_6_GENERATE: {
+        "target": IDEOGRAM_4_6_GENERATE,
+        "package": "ideogram-4-6",
+        "function": "generate",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_IMAGE: {
+        "target": IDEOGRAM_4_6_IMAGE,
+        "package": "ideogram-4-6",
+        "function": "image",
+        "title": "Ideogram 4.6",
+        "summary": "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
+        "runtime": "strassen",
+        "output": "image",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
+    },
+    IDEOGRAM_4_6_QUANTIZE: {
+        "target": IDEOGRAM_4_6_QUANTIZE,
+        "package": "ideogram-4-6",
+        "function": "quantize",
+        "title": "Ideogram 4.6",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("ideogram-4.6", "ideogram46"),
     },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,
@@ -659,6 +707,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "internal": False,
         "aliases": ("qwen-4",),
     },
+    RELAYVSR_QUANTIZE: {
+        "target": RELAYVSR_QUANTIZE,
+        "package": "relayvsr",
+        "function": "quantize",
+        "title": "RelayVSR",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("relay-vsr",),
+    },
     RELAYVSR_UPSCALE: {
         "target": RELAYVSR_UPSCALE,
         "package": "relayvsr",
@@ -669,6 +728,17 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "output": "video",
         "internal": False,
         "aliases": ("relay-vsr",),
+    },
+    SEEDVR2_QUANTIZE: {
+        "target": SEEDVR2_QUANTIZE,
+        "package": "seedvr2",
+        "function": "quantize",
+        "title": "SeedVR2 7B",
+        "summary": "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": ("seedvr2-7b", "seed-vr2"),
     },
     SEEDVR2_UPSCALE: {
         "target": SEEDVR2_UPSCALE,
@@ -829,6 +899,52 @@ class Flux3KleinUpscaleRequest(TypedDict, total=False):
     seed: int | None
 
 
+class Ideogram46GenerateEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46GenerateRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: float | None
+    seed: int | None
+    steps: int | None
+    edit_frame: None | Ideogram46GenerateEditFrame
+
+
+class Ideogram46ImageEditFrame(TypedDict, total=False):
+    x: float
+    y: float
+    w: float
+    h: float
+    preserve_interior: bool
+
+
+class Ideogram46ImageRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing."""
+
+    prompt: PromptInput
+    aspect_ratio: str | None
+    megapixels: Literal[1, 2, 4, 8, 16]
+    seed: int | None
+    edit_frame: None | Ideogram46ImageEditFrame
+
+
+class Ideogram46QuantizeRequest(TypedDict, total=False):
+    """Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
+
+
 class MinimaxH3EditRequest(TypedDict, total=False):
     """Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture."""
 
@@ -840,6 +956,7 @@ class MinimaxH3EditRequest(TypedDict, total=False):
     duration_s: float | None
     turbo: bool
     quality: Literal["fast", "standard", "full"]
+    composite: Literal["off", "auto", "on"]
     seed: int | None
 
 
@@ -1029,7 +1146,6 @@ class OrbitOrbitRequest(TypedDict, total=False):
     prompt: PromptInput
     aspect_ratio: str | None
     quality: Literal["fast", "standard", "full"]
-    loop_mode: Literal["pinned", "bridged"]
     seed: int | None
 
 
@@ -1110,6 +1226,7 @@ class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     checkpoint: str | None
     loras: Sequence[str]
     inferable_params: Sequence[JsonValue]
+    seed: int | None
 
 
 class QwenImage2GenerateEditFrame(TypedDict, total=False):
@@ -1535,6 +1652,15 @@ class Qwen4WriteRequest(TypedDict, total=False):
     draft_policy: str | None
 
 
+class RelayvsrQuantizeRequest(TypedDict, total=False):
+    """Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
+
+
 class RelayvsrUpscaleRequest(TypedDict, total=False):
     """Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`."""
 
@@ -1543,6 +1669,15 @@ class RelayvsrUpscaleRequest(TypedDict, total=False):
     seed: int
     aspect_ratio: str | None
     window_size: int
+
+
+class Seedvr2QuantizeRequest(TypedDict, total=False):
+    """Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`)."""
+
+    lane: str
+    package: str
+    release: str
+    recipe: str
 
 
 class Seedvr2UpscaleRequest(TypedDict, total=False):
@@ -1875,6 +2010,112 @@ class Flux3KleinModels:
         """Invoke `flux.3-klein/upscale`."""
         return self._client.run(
             FLUX_3_KLEIN_UPSCALE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+
+class Ideogram46Models:
+    """Typed endpoint helpers for `_/ideogram-4-6`."""
+
+    def __init__(self, client: CozyClient) -> None:
+        self._client = client
+
+    def generate(
+        self,
+        request: Ideogram46GenerateRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/generate`."""
+        return self._client.run(
+            IDEOGRAM_4_6_GENERATE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def image(
+        self,
+        request: Ideogram46ImageRequest | None = None,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/image`."""
+        return self._client.run(
+            IDEOGRAM_4_6_IMAGE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def quantize(
+        self,
+        request: Ideogram46QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `ideogram-4-6/quantize`."""
+        return self._client.run(
+            IDEOGRAM_4_6_QUANTIZE,
             request,
             project=project,
             on=on,
@@ -3048,6 +3289,39 @@ class RelayvsrModels:
     def __init__(self, client: CozyClient) -> None:
         self._client = client
 
+    def quantize(
+        self,
+        request: RelayvsrQuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `relayvsr/quantize`."""
+        return self._client.run(
+            RELAYVSR_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
     def upscale(
         self,
         request: RelayvsrUpscaleRequest,
@@ -3087,6 +3361,39 @@ class Seedvr2Models:
 
     def __init__(self, client: CozyClient) -> None:
         self._client = client
+
+    def quantize(
+        self,
+        request: Seedvr2QuantizeRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `seedvr2/quantize`."""
+        return self._client.run(
+            SEEDVR2_QUANTIZE,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
 
     def upscale(
         self,
@@ -3162,6 +3469,7 @@ class CozyModels:
         self.birefnet: Final[BirefnetModels] = BirefnetModels(client)
         self.character: Final[CharacterModels] = CharacterModels(client)
         self.flux_3_klein: Final[Flux3KleinModels] = Flux3KleinModels(client)
+        self.ideogram_4_6: Final[Ideogram46Models] = Ideogram46Models(client)
         self.minimax_h3: Final[MinimaxH3Models] = MinimaxH3Models(client)
         self.minimax_h3_image: Final[MinimaxH3ImageModels] = MinimaxH3ImageModels(client)
         self.orbit: Final[OrbitModels] = OrbitModels(client)
@@ -3210,6 +3518,15 @@ __all__: list[str] = [
     "Flux3KleinModels",
     "Flux3KleinQuantizeRequest",
     "Flux3KleinUpscaleRequest",
+    "IDEOGRAM_4_6_GENERATE",
+    "IDEOGRAM_4_6_IMAGE",
+    "IDEOGRAM_4_6_QUANTIZE",
+    "Ideogram46GenerateEditFrame",
+    "Ideogram46GenerateRequest",
+    "Ideogram46ImageEditFrame",
+    "Ideogram46ImageRequest",
+    "Ideogram46Models",
+    "Ideogram46QuantizeRequest",
     "MINIMAX_H3_EDIT",
     "MINIMAX_H3_FL2VA_SEGMENT",
     "MINIMAX_H3_GENERATE",
@@ -3326,12 +3643,16 @@ __all__: list[str] = [
     "QwenImage2Models",
     "QwenImage2QuantizeRequest",
     "QwenImage2UpscaleRequest",
+    "RELAYVSR_QUANTIZE",
     "RELAYVSR_UPSCALE",
     "RelayvsrModels",
+    "RelayvsrQuantizeRequest",
     "RelayvsrUpscaleRequest",
+    "SEEDVR2_QUANTIZE",
     "SEEDVR2_UPSCALE",
     "SEEDVR2_UPSCALE_IMAGE",
     "Seedvr2Models",
+    "Seedvr2QuantizeRequest",
     "Seedvr2UpscaleImageRequest",
     "Seedvr2UpscaleRequest",
     "create_models",

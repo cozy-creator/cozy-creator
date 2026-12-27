@@ -16,7 +16,6 @@ mod disk;
 #[cfg(feature = "sqlite")]
 mod log;
 mod private;
-mod soon;
 mod sys;
 #[cfg(feature = "sqlite")]
 pub mod sealed;
@@ -32,7 +31,6 @@ pub use disk::{
     open_direct, page_size, renames_after_data, uncached_runs, will_need,
 };
 pub use private::{create_private_new, make_private_dir, open_to_others, shut_to_others};
-pub use soon::soon;
 
 static TEMPS: AtomicU64 = AtomicU64::new(0);
 
@@ -203,14 +201,15 @@ fn renamed(path: &Path, bytes: &[u8], mode: u32, flush: Flush) -> Result<()> {
 
 /// Writes `file`'s bytes to the disk and waits for those alone, so a name given it after can't
 /// name what isn't there: on Linux not for a journal commit, which waits for every file's.
-/// Elsewhere, and where the disk is behind FUSE or a network, a flush. `soon` makes the file durable.
+/// Elsewhere, and where the disk is behind FUSE or a network, a flush. `for_good` makes the file durable.
 /// After a failure the file goes: another flush can succeed though its bytes aren't on the disk.
 pub fn ordered(file: &File) -> io::Result<()> {
     sys::ordered(file)
 }
 
 /// Returns once `path`, a file or a folder with all in it, outlives a power loss as it is now: its bytes, its size, and the name it was
-/// given last. After `ordered` none of that is sure yet, and `soon` tells nobody when it is.
+/// given last. After `ordered` none of that is sure yet. A busy disk can hold it for seconds: ext4's journal commits every process's data
+/// at once. So nobody else may wait for whoever calls this.
 pub fn for_good(path: &Path) -> io::Result<()> {
     if path.is_dir() {
         for entry in fs::read_dir(path)? {

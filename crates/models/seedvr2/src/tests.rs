@@ -5,13 +5,13 @@ use strassen::author::pipeline::OperationId;
 use strassen::author::{AuthorSession, RequestSpec};
 use strassen::exec::planner::HardwareBudget;
 use strassen::{Engine, SmArch};
-use strassen_media::aspect::{CanvasOrientation, ResolutionTier, fit_video_canvas, picture_size};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area, picture_size};
 use strassen_media::color::{ColorCorrection, correct_frame_chw_f32};
 use strassen_media::image::RgbImage;
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
 
 use crate::config::SeedVr2Config;
-use crate::dit::build_window_plan;
+use crate::dit::{build_window_plan, compute_720p_windows};
 use crate::entrypoints::package;
 use crate::pipeline::{Decoded, match_colors};
 
@@ -42,26 +42,22 @@ fn window_plan_bijection_and_per_window_rope_invariants() {
 #[test]
 fn geometry_temporal_extend_blend_and_color_invariants() {
     assert_eq!(
-        fit_video_canvas(
-            480,
-            270,
-            ResolutionTier::R1080p,
-            None,
-            CanvasOrientation::FixedLandscape
-        )
-        .unwrap(),
+        fit_video_canvas_by_area(480, 270, ResolutionTier::R1080p, None).unwrap(),
         ((1920, 1080), (1920, 1080))
     );
+    // Portrait 9:16 video preserves portrait orientation (never pillarboxed to 608x1080).
     assert_eq!(
-        fit_video_canvas(
-            480,
-            480,
-            ResolutionTier::R1080p,
-            Some((16, 9)),
-            CanvasOrientation::FixedLandscape
-        )
-        .unwrap(),
+        fit_video_canvas_by_area(720, 1280, ResolutionTier::R1080p, None).unwrap(),
+        ((1080, 1920), (1080, 1920))
+    );
+    // Explicit aspect_ratio overrides still fit/letterbox onto the requested canvas cleanly.
+    assert_eq!(
+        fit_video_canvas_by_area(480, 480, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
         ((1080, 1080), (1920, 1080))
+    );
+    assert_eq!(
+        fit_video_canvas_by_area(720, 1280, ResolutionTier::R1080p, Some((16, 9))).unwrap(),
+        ((608, 1080), (1920, 1080))
     );
     assert_eq!(picture_size(225, 225, ResolutionTier::R2160p).unwrap(), (2160, 2160));
     assert_eq!(picture_size(900, 1600, ResolutionTier::R2160p).unwrap(), (2160, 3840));
@@ -372,7 +368,7 @@ fn matching_the_colors_counts_each_frame() {
         .with_count_cb(|done, total, _| counted.push((done, total)));
     let decoded = Decoded { cthw: &cthw, frames: decoded_frames, width: canvas_w, height: canvas_h, left, top };
     let frames = with_request(&mut host, |req| {
-        match_colors(req, &decoded, &sources, width, height, ColorCorrection::None)
+        match_colors(req, &decoded, &sources, width, height, ColorCorrection::None, None)
     })
     .unwrap();
     drop(host);
@@ -380,7 +376,40 @@ fn matching_the_colors_counts_each_frame() {
     for (t, frame) in frames.iter().enumerate() {
         for (i, &got) in frame.data.iter().enumerate() {
             let want = (value(i % 3, t, i / 3 / width, i / 3 % width) + 1.0) * 0.5 * 255.0;
-            assert_eq!(got, want as u8, "frame {t} byte {i}");
+            assert_eq!(got, want.round().clamp(0.0, 255.0) as u8, "frame {t} byte {i}");
+        }
+    }
+}
+
+#[test]
+fn compute_720p_windows_matches_upstream_resized_round_and_span_trunc() {
+    // At 720p patch grid (h=45, w=80), num_windows=[4, 3, 3] gives wh = 45/3 = 15 (odd).
+    // With shifted=true (sh = 0.5), upstream `window.py` cuts shifted spans with `int(...)`
+    // truncation toward zero: -7.5 -> 0, 7.5 -> 7, 22.5 -> 22, 37.5 -> 37, 52.5 -> 45.
+    let wins = compute_720p_windows([1, 45, 80], [4, 3, 3], true);
+    let mut h_spans: Vec<(usize, usize)> = wins.iter().map(|w| w[1]).collect();
+    h_spans.sort_unstable();
+    h_spans.dedup();
+    assert_eq!(h_spans, vec![(0, 7), (7, 22), (22, 37), (37, 45)]);
+
+    // `resized_h` / `resized_w` follow Python `round()` (round-half-to-even):
+    // at h=18, w=128, scale = sqrt(3600 / (18 * 128)) = 1.25 (exact binary float), so
+    // `18 * 1.25 = 22.5` rounds to even `22` (`wh = 22.div_ceil(22) = 1`), not `23` (`wh = 2`).
+    let banker_wins = compute_720p_windows([1, 18, 128], [1, 22, 1], false);
+    let mut banker_h: Vec<(usize, usize)> = banker_wins.iter().map(|w| w[1]).collect();
+    banker_h.sort_unstable();
+    banker_h.dedup();
+    assert_eq!(banker_h.len(), 18);
+    assert_eq!(banker_h[0], (0, 1));
+
+    // Full partition bijection still holds across odd and even grids.
+    let cfg = SeedVr2Config::default();
+    for size in [[5, 45, 80], [9, 68, 120], [4, 135, 240]] {
+        let plan = build_window_plan(size, &cfg.dit, true);
+        let n = size[0] * size[1] * size[2];
+        assert_eq!(plan.fwd_rows.len(), n);
+        for i in 0..n {
+            assert_eq!(plan.fwd_rows[plan.inv_rows[i] as usize] as usize, i);
         }
     }
 }

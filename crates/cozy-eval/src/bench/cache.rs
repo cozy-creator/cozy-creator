@@ -67,7 +67,13 @@ pub struct CacheStatus {
     pub models: Vec<String>,
     #[serde(default)]
     pub kernel_settings: Vec<String>,
+    /// Cozy rows that a report sets beside no other, as nobody knows what their model read.
+    #[serde(default)]
+    pub apart: usize,
 }
+
+/// In a row's metadata: the key it was asked for with, if its words or the lane it ran in gave it another.
+pub(crate) const ASKED: &str = "asked_key";
 
 /// Content-addressed persistent benchmark cache.
 #[derive(Debug, Clone)]
@@ -78,7 +84,8 @@ pub struct BenchCache {
 impl BenchCache {
     /// Open (and create subdirectories for) a benchmark cache rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        // `cozy` runs in a folder of its own and is given pictures from here.
+        let root = std::path::absolute(root.into())?;
         for sub in ["blobs", "fal", "cozy", "comfyui", "eval", "kernel_ref"] {
             fs::create_dir_all(root.join(sub))?;
         }
@@ -171,6 +178,15 @@ impl BenchCache {
         let raw = fs::read_to_string(&path)?;
         let rec: CacheRecord = serde_json::from_str(&raw)?;
         Ok(Some(rec))
+    }
+
+    /// The newest Cozy row that `fits`, by `key` or by the key it was asked for with.
+    pub(crate) fn find_cozy(&self, key: &str, fits: impl Fn(&CacheRecord) -> bool) -> Result<Option<CacheRecord>> {
+        if let Some(row) = self.get_record("cozy", key)?.filter(&fits) {
+            return Ok(Some(row));
+        }
+        let rows = self.list_records("cozy")?.into_iter();
+        Ok(rows.filter(|row| row.metadata.get(ASKED) == Some(&json!(key)) && fits(row)).max_by(|a, b| a.created_at.cmp(&b.created_at)))
     }
 
     /// Persist a [`CacheRecord`] into `<root>/<track>/<cache_key>.json`.
@@ -332,6 +348,7 @@ impl BenchCache {
             target_gpus: TARGET_GPU_IDS.iter().map(|s| (*s).to_owned()).collect(),
             models: models.into_iter().collect(),
             kernel_settings: kernel_settings.into_iter().collect(),
+            apart: cozy.iter().filter(|row| super::words::apart(row)).count(),
         })
     }
 }
@@ -554,6 +571,11 @@ pub(crate) fn with_edit_roles(key: String, roles: &[bool]) -> Result<String> {
         return Ok(key);
     }
     canonical_prefixed_key("cozy", &json!({"render": key, "edit_roles": roles}))
+}
+
+/// A row whose model read other words than were sent has a key with those `read`, so it takes no other's place.
+pub(crate) fn with_words(key: String, read: &str) -> Result<String> {
+    canonical_prefixed_key("cozy", &json!({"render": key, "prompt_read": read}))
 }
 
 /// A run with less of the GPU's memory has a key of its own; one with all of it keeps the key it always had.

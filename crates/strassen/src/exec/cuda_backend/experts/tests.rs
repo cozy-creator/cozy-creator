@@ -493,7 +493,7 @@ fn measure_a_token_with_nothing_to_copy() {
             // Expert 0 to 7 go to slot 0 to 7, so the ids stay as they are.
             ids.upload_at_sync(0, &(0..8i32).flat_map(|e| e.to_le_bytes()).collect::<Vec<_>>(), stream).unwrap();
             tables.iter().for_each(|t| t.upload_at_sync(0, &empty, stream).unwrap());
-            let guard = cuda.begin_capture_segment(graph).unwrap_or_else(|_| panic!("no capture"));
+            let guard = cuda.begin_capture_segment(graph, false).unwrap_or_else(|_| panic!("no capture"));
             for table in &tables {
                 let (n, all) = (expert as u64, experts as i32);
                 if assign {
@@ -566,7 +566,7 @@ fn a_captured_graph_outlives_a_change_of_the_slots() {
     let short = PinnedCounter::new(cuda.driver_arc()).unwrap();
     resize(8);
     step(0);
-    let guard = cuda.begin_capture_segment(0).unwrap_or_else(|_| panic!("no capture"));
+    let guard = cuda.begin_capture_segment(0, false).unwrap_or_else(|_| panic!("no capture"));
     cuda.ops().moe_expert_assign(ids.ptr(), table.ptr(), &short, 1, 8, 64, 64, stream).unwrap();
     cuda.ops().moe_expert_fill(&host, slots.ptr(), table.ptr(), expert as u64, 64, COPY_BLOCKS, stream).unwrap();
     cuda.end_and_launch_capture_segment(0, guard).unwrap_or_else(|_| panic!("no graph"));

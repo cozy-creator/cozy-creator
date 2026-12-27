@@ -17,6 +17,7 @@
 //! freed and its bytes; what fills the disk by kind is measured with each sweep and whenever
 //! the disk moves (`usage`).
 use crate::{catalog::Catalog, execution::Engine};
+use ::api::room;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -38,6 +39,21 @@ pub(crate) const IDLE: Duration = Duration::from_secs(10 * 60);
 const RESERVE_BYTES: (u64, u64) = (1 << 30, 10 << 30);
 const RESERVE_DIVISOR: u64 = 50;
 const RESERVE_INODES: u64 = 32;
+
+/// What models leave free on a person's own computer (cl-1762, Paul 2026-12-26: "we should avoid downloading or installing
+/// anything if the user has less than, say, 50GBs of free disc space on their hard drive"). A rental keeps only the reserve.
+pub(crate) const OWN_COMPUTER: u64 = 50_000_000_000;
+
+/// The models of a person's own computer's store share its disk with all that's theirs. A rental's disk is there for them. Whoever opens
+/// that store says so to it, Calcifer too while no engine runs.
+pub fn share(store: &crate::storage::Store) {
+    store.share_disk(OWN_COMPUTER, stays);
+}
+
+/// Whether `model` goes only at a person's word, also if only a guess brought it: Qwen4 and H3's, and one that's only on this computer.
+fn stays(model: &str) -> bool {
+    crate::storage::is_local(model) || api::builtins::stays(model)
+}
 
 /// One filesystem: its size and what is free on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +98,17 @@ impl Disk {
 /// The filesystem under `path`, now.
 pub(crate) fn measure(path: &Path) -> io::Result<Disk> {
     Disk::measure(path)
+}
+
+/// The disk under `store` as a model still to download sees it: without what models leave free there beyond the reserve.
+pub(crate) fn for_models(store: &crate::storage::Store) -> io::Result<Disk> {
+    let disk = measure(store.root())?;
+    Ok(Disk { available: disk.available.saturating_sub(beyond_reserve(store, &disk)), ..disk })
+}
+
+/// What models leave free on `store`'s disk (`Store::models_leave`) beyond the reserve of every write.
+pub(crate) fn beyond_reserve(store: &crate::storage::Store, disk: &Disk) -> u64 {
+    store.models_leave().saturating_sub(disk.reserve())
 }
 
 /// What one sweep removed: entries and bytes by kind.
@@ -584,9 +611,19 @@ pub(crate) fn room_freed(room: &tensorfs::store::retention::Room, letting: &Lett
     room.freed(|lane| frees(lane, letting))
 }
 
+/// What a download may take of what `store` holds: the models it could free (`frees`) with what nothing keeps; on a person's own
+/// computer, where no model goes for another unasked (cl-1762), only the latter (`Store::make_room_for_model`).
+fn reclaimable(store: &crate::storage::Store, letting: &Letting) -> u64 {
+    *MEASURED_CUT.lock().unwrap() = store.cut().unwrap_or(0);
+    let Ok(room) = store.room() else { return 0 };
+    if store.models_leave() > 0 { room.spare } else { room_freed(&room, letting) }
+}
+
 static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
 /// The store's free bytes at the last measure.
 static MEASURED_FREE: Mutex<Option<u64>> = Mutex::new(None);
+/// What cut downloads had of the disk as `reclaimable` was last measured.
+static MEASURED_CUT: Mutex<u64> = Mutex::new(0);
 /// The disk's free bytes moved this far from the last measure: what fills it is measured again.
 const USAGE_MOVED: u64 = 64 << 20;
 /// What is asked of the reclaim thread: a whole measure (or the first sweep), and how many asks for `reclaimable` alone came since
@@ -594,6 +631,12 @@ const USAGE_MOVED: u64 = 64 << 20;
 static ASKED: (Mutex<(bool, u32, u64)>, Condvar) = (Mutex::new((false, 0, 0)), Condvar::new());
 /// How long the reclaim thread waits after an ask for `reclaimable` alone, so a busy executor's calls back to back are one measure.
 pub(crate) const SETTLE: Duration = Duration::from_secs(1);
+
+/// For tests: `usage` as it was measured last.
+#[cfg(test)]
+pub(crate) fn measured(usage: Usage) {
+    *USAGE.lock().unwrap() = Some(usage);
+}
 
 /// The last measure of what fills the disk; none before the first.
 pub(crate) fn usage() -> Option<Usage> {
@@ -605,6 +648,13 @@ pub(crate) fn usage() -> Option<Usage> {
 pub(crate) fn seen_free(free: u64) {
     if MEASURED_FREE.lock().unwrap().is_some_and(|measured| measured.abs_diff(free) >= USAGE_MOVED) {
         ask();
+    }
+}
+
+/// The same for what cut downloads have, which a download may take: one that is cut moves no free bytes (cl-1762).
+pub(crate) fn seen_cut(cut: u64) {
+    if MEASURED_CUT.lock().unwrap().abs_diff(cut) >= USAGE_MOVED {
+        ask_reclaimable();
     }
 }
 
@@ -683,7 +733,7 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
         return false;
     }
     let began = std::time::Instant::now();
-    let reclaimable = store.room().map_or(0, |room| room_freed(&room, letting));
+    let reclaimable = reclaimable(store, letting);
     let mut kept = USAGE.lock().unwrap();
     let Some(usage) = kept.as_mut() else { return false };
     let before = std::mem::replace(&mut usage.reclaimable, reclaimable);
@@ -722,7 +772,7 @@ pub(crate) fn measure_usage(
     engine: &Path,
     letting: &Letting,
 ) {
-    let (reclaimable, store) = (store.room().map_or(0, |room| room_freed(&room, letting)), store.root());
+    let (reclaimable, store) = (reclaimable(store, letting), store.root());
     let generations = engine.join("generations");
     let changed = ENVIRONMENTS_CHANGED.load(std::sync::atomic::Ordering::Acquire);
     let kept = (*ENVIRONMENTS.lock().unwrap()).filter(|(at, ..)| *at == changed).map(|(_, environments, runtime)| (environments, runtime));
@@ -776,12 +826,31 @@ fn du(path: &Path, skip: &[PathBuf]) -> u64 {
     durable::allocated(&metadata) + if metadata.is_dir() { children().map(|e| du(&e.path(), skip)).sum() } else { 0 }
 }
 
-/// A refusal's account of the disk under `path`, as sentences that follow it: what fills it, and the disk a rental would need to
-/// also hold `missing` bytes more (cl-1084: said plainly, no command to paste).
-pub(crate) fn advice(path: &Path, missing: u64) -> String {
-    let Ok(disk) = measure(path) else {
-        return String::new();
-    };
+/// A refusal's account of the disk of a machine's `store`, as sentences that follow it: what fills it, and the disk a rental would
+/// need to also hold `missing` bytes more (cl-1084: said plainly, no command to paste). On a person's own computer, what models
+/// leave free there, and the two ways out (cl-1762).
+pub(crate) fn advice(store: &crate::storage::Store, missing: u64) -> String {
+    match (measure(store.root()), store.models_leave()) {
+        (Err(_), _) => String::new(),
+        (Ok(disk), 0) => fuller(&disk, missing),
+        (Ok(disk), leaves) => format!(" {}{WAYS}", room::left(disk.available, leaves)),
+    }
+}
+
+/// Why a run's models, which need `missing` more bytes on the disk of `store`, don't come, and what can be done.
+pub(crate) fn no_room(store: &crate::storage::Store, missing: u64) -> String {
+    let free = measure(store.root()).map_or(0, |disk| disk.available);
+    match store.models_leave() {
+        0 => format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}", size(missing), size(free), advice(store, missing)),
+        leaves => {
+            let (why, detail) = ::api::room::lacks(&::api::room::models(missing), "this computer", free, leaves);
+            format!("{why} {detail}{WAYS}")
+        }
+    }
+}
+
+/// The same for a rental's.
+fn fuller(disk: &Disk, missing: u64) -> String {
     let held = usage().map_or(String::new(), |u| {
         format!("{} of models, {} of package environments and {} of Runtime; ", size(u.models), size(u.environments), size(u.runtime))
     });
@@ -792,14 +861,39 @@ pub(crate) fn advice(path: &Path, missing: u64) -> String {
     )
 }
 
+/// Why a run's file of `length` bytes has no room on the disk under `store` (`Store::takes`): its `project`'s, or this machine's.
+pub(crate) fn no_room_for_file(store: &Path, length: u64, project: bool) -> String {
+    let disk = if project { None } else { measure(store).ok() };
+    if let Some(disk) = disk {
+        return format!("This machine's disk doesn't have room for this {} file.{}", size(length), fuller(&disk, length));
+    }
+    let Ok((free, leaves)) = tensorfs::store::room_for_files(store) else { return "Waiting for disk space: this project's disk is full.".to_owned() };
+    format!(
+        "Waiting for disk space: {} is free on this project's disk, and Cozy leaves {} free. Free {} more for this run's files, or move the \
+         project to a bigger disk.",
+        room::bytes(free), room::bytes(leaves), room::bytes((leaves + length.max(1)).saturating_sub(free).max(1))
+    )
+}
+
+/// The same if the disk of the project in use is full.
+pub(crate) fn project_disk_full() -> Option<String> {
+    let project = crate::private_io::current()?.view_root;
+    let (free, leaves) = tensorfs::store::room_for_files(&project).ok()?;
+    (free <= leaves).then(|| no_room_for_file(&project, 0, true))
+}
+
 /// How `advice` names the disk to rent: a refusal that says it already has its advice (`advised`).
 const RENT: &str = "rent a machine with a ";
+const ELSEWHERE: &str = "run it on a rental";
+/// What a person can do on their own computer (cl-1762).
+const WAYS: &str = " Remove models you don't need, free other space, or run it on a rental.";
 
-/// `why`, with `advice` after it unless it has it.
-pub(crate) fn advised(why: &str, path: &Path, missing: u64) -> String {
-    match why.contains(RENT) {
+/// `why`, with `advice` after it unless it has it. Where models leave more free than other files do, that is why.
+pub(crate) fn advised(why: &str, store: &crate::storage::Store, missing: u64) -> String {
+    match why.contains(RENT) || why.contains(ELSEWHERE) {
         true => why.to_owned(),
-        false => format!("{why}{}", advice(path, missing)),
+        false if store.models_leave() > 0 => format!("This computer has no more room for models.{}", advice(store, missing)),
+        false => format!("{why}{}", advice(store, missing)),
     }
 }
 

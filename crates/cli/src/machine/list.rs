@@ -352,6 +352,9 @@ pub(crate) fn record(ctx: &Context, m: &Machine, gpus: Option<&GpuUse>) -> outpu
             "it did not answer just now ({why}); its facts are from its last report"
         ));
     }
+    for (key, value) in m.operations.iter().map(operation_line) {
+        record = record.field(&key, value);
+    }
     match &m.status {
         Some(status) => {
             // What makes its runs slow now, red (cl-913).
@@ -481,13 +484,15 @@ pub(crate) fn operation_line(operation: &Operation) -> (String, String) {
         false => operation.names.clone(),
     };
     let jobs = |n: u32| format!("{n} job{}", if n == 1 { "" } else { "s" });
-    cells.push(match (runs.is_empty(), operation.unnamed) {
-        (true, others) => format!("for {}", jobs(others)),
-        (false, 0) => format!("for {}", runs.join(", ")),
-        (false, others) => format!("for {} and {} more", runs.join(", "), jobs(others)),
+    cells.extend(match (runs.is_empty(), operation.unnamed) {
+        // What Calcifer does for no run.
+        (true, 0) => None,
+        (true, others) => Some(format!("for {}", jobs(others))),
+        (false, 0) => Some(format!("for {}", runs.join(", "))),
+        (false, others) => Some(format!("for {} and {} more", runs.join(", "), jobs(others))),
     });
     // The Hub's own package without its `_/`, as a run's target is said.
-    (format!("{} {}", operation.kind, operation.subject.strip_prefix("_/").unwrap_or(&operation.subject)), cells.join(" · "))
+    (format!("{} {}", operation.kind, operation.subject.strip_prefix("_/").unwrap_or(&operation.subject)).trim_end().to_owned(), cells.join(" · "))
 }
 
 /// A run the machine holds: its state there, target, stage and why it waits. One whose record
@@ -848,6 +853,7 @@ pub(crate) fn broken(m: &Machine) -> Option<String> {
     let broken = m.broken.as_ref().filter(|_| m.state != MachineState::Ended)?;
     let then = match m.kind {
         MachineKind::Rental if m.status.as_ref().is_some_and(|s| s.node.phase == api::calcifer::NodePhase::Releasing) => "it is releasing itself",
+        MachineKind::Rental if broken.code == "key_lost" => "nothing can be sent to it any more, and it costs money until you end it",
         MachineKind::Rental if broken.code == "silent_after_update" => "it takes no new work; its Hub releases it if it stays silent",
         MachineKind::Rental => "it releases itself once nothing runs there",
         _ => "it takes no work, stops after 2 idle minutes, and its next use starts it and checks again",

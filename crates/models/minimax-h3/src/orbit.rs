@@ -6,8 +6,8 @@
 //! - Exact 15 s (`362` generated frames -> drop last frame -> `361` looping frames) 4-milestone
 //!   (`0, 120, 240, 361` -> `0°, 120°, 240°, 360°`) `ORB360_CW` 6-section caption builder
 //!   (`build_orbit_caption`).
-//! - Loop closure planner (`OrbitLoopMode::{Pinned, Bridged}`) with 96×54 greyscale seam PSNR
-//!   (`compute_seam_psnr_db`) and 5 s FL2VA bridge prompt/resampling for `Bridged`.
+//! - The seam: how close the last frame, which is the first one again, comes to it, as PSNR on 96×54 greyscale
+//!   (`compute_seam_psnr_db`).
 //! - Silent all-intra (`keyframe_interval = 1`) BT.709 MP4 configuration with exact
 //!   `{"orbit": {"degrees": 360, "direction": "cw", "loops": true}}` container metadata JSON.
 
@@ -20,7 +20,7 @@ use crate::plates::{
     H3_ORB360_ALIGNED_FRAMES, H3_ORB360_DEFAULT_REF, H3_ORB360_DURATION_S, H3_ORB360_TRIGGER,
     Orb360Spec,
 };
-use crate::{H3_FPS, H3_MIN_DURATION_S, MinimaxH3Error, MinimaxH3Variant, Result};
+use crate::{H3_FPS, MinimaxH3Error, MinimaxH3Variant, Result};
 
 /// Default MATLOWAI ORB360 LoRA Hub reference (`matlowai/orb360@0.1.1`).
 pub const ORBIT_LORA_REF: &str = H3_ORB360_DEFAULT_REF;
@@ -32,10 +32,6 @@ pub const ORBIT_DURATION_S: u32 = H3_ORB360_DURATION_S;
 pub const ORBIT_GENERATED_FRAMES: u32 = H3_ORB360_ALIGNED_FRAMES;
 /// Final emitted looping frame count (`362 - 1 = 361`; last frame duplicates frame 0 and is dropped).
 pub const ORBIT_LOOP_FRAMES: u32 = ORBIT_GENERATED_FRAMES - 1;
-/// Share of the turn redrawn in `OrbitLoopMode::Bridged` (`1/12` ≈ 30° from ~330° to 360°).
-pub const ORBIT_JOIN_FRACTION: f64 = 1.0 / 12.0;
-/// Duration of the FL2VA loop-bridge shot in `OrbitLoopMode::Bridged` (`5` s).
-pub const ORBIT_BRIDGE_DURATION_S: u32 = H3_MIN_DURATION_S;
 /// Every frame is an I-frame (`GOP = 1`) so interactive scrubbers jump to any angle immediately.
 pub const ORBIT_KEYFRAME_INTERVAL: u32 = 1;
 /// Thumbnail dimensions used for seam PSNR (`96 × 54` greyscale, matching `loopcut.py`).
@@ -439,21 +435,8 @@ pub fn build_orbit_caption(
 }
 
 // ============================================================================
-// Loop Closure Planner (`Pinned` & `Bridged`) + 96×54 Greyscale Seam PSNR
+// The Seam: 96×54 Greyscale PSNR
 // ============================================================================
-
-/// Loop closure strategy for `orbit` (`Pinned` is the production default).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OrbitLoopMode {
-    /// Single Ref2VA shot with `first_frame = last_frame = subject`; drops the final duplicate frame
-    /// (`362 -> 361` frames).
-    #[default]
-    Pinned,
-    /// Unpinned Ref2VA turn cut where tail comes closest to frame 0, with its final `1/12` redrawn
-    /// by a 5 s FL2VA bridge shot without ORB360 LoRA and resampled into that span.
-    Bridged,
-}
 
 /// Convert an RGB8 frame to a `96 × 54` (`ORBIT_THUMB_WIDTH × ORBIT_THUMB_HEIGHT`) `f32` luma
 /// thumbnail (ITU-R 601 `0.299 R + 0.587 G + 0.114 B`, matching `PIL.Image.convert("L").resize((96, 54))`).
@@ -528,216 +511,6 @@ pub fn compute_seam_psnr_db(
     grey_thumb_psnr_db(&a, &b)
 }
 
-/// Loop closure plan for [`OrbitLoopMode::Pinned`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrbitPinnedLoopPlan {
-    /// Total frames produced by H3 (`362` for canonical 15 s).
-    pub generated_frames: usize,
-    /// Emitted frame indices (`0..generated_frames - 1`, i.e. `361` frames dropping the last).
-    pub keep_frames: usize,
-    /// Seam PSNR (dB) between the dropped closing frame (`generated_frames - 1`) and frame `0`.
-    pub seam_psnr_db: f64,
-}
-
-/// Plan pinned loop closure: keeps `0..total_frames - 1` (drops the last frame) and measures
-/// seam PSNR between `last_frame_rgb8` and `first_frame_rgb8`.
-pub fn plan_pinned_loop(
-    total_frames: usize,
-    first_frame_rgb8: &[u8],
-    last_frame_rgb8: &[u8],
-    width: usize,
-    height: usize,
-) -> Result<OrbitPinnedLoopPlan> {
-    if total_frames < 2 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "plan_pinned_loop requires total_frames >= 2 (got {total_frames})"
-        )));
-    }
-    let seam_psnr_db = compute_seam_psnr_db(last_frame_rgb8, first_frame_rgb8, width, height)?;
-    Ok(OrbitPinnedLoopPlan {
-        generated_frames: total_frames,
-        keep_frames: total_frames - 1,
-        seam_psnr_db,
-    })
-}
-
-/// Build the 5 s silent Ref2VA `[keyframe completion]` bridge prompt used in
-/// [`OrbitLoopMode::Bridged`] (executed on the mounted `transformer_ref` trunk without ORB360 LoRA).
-pub fn build_orbit_bridge_prompt(arc_degrees: u32) -> String {
-    format!(
-        "subject_definitions:\n\
-         The completely stationary rigid subject and surrounding scene shown in the first frame \
-         and last frame of [Shot 1].\n\n\
-         summary:\n\
-         [keyframe completion] A slow, smooth clockwise orbit continuing from the first frame to \
-         the last frame over about {arc_degrees} degrees of arc, frozen in time.\n\n\
-         retention_analysis:\n\
-         First frame and last frame of [Shot 1]: fully_preserved - the rigid subject, geometry, \
-         materials, colors, lighting, and surrounding scene remain unchanged between the two keyframes.\n\n\
-         detailed_description:\n\
-         [Shot 1] The camera continues a slow, smooth clockwise orbit around the completely \
-         stationary subject, moving from the first frame's viewpoint to the last frame's viewpoint: \
-         about {arc_degrees} degrees of arc over the whole shot, at constant angular speed, constant \
-         radius, constant elevation and constant focal length, without pausing or reversing. The \
-         subject and the whole scene stay frozen in time and perfectly rigid. No zoom, dolly, \
-         camera roll, cuts, lighting changes or scene changes.\n\n\
-         overall_soundscape:\n\
-         N/A\n\n\
-         non_diegetic_music:\n\
-         N/A"
-    )
-}
-
-/// Resample `bridge_frames` into `span` output slots using the exact midpoint integer formula from
-/// `orbit/__init__.py::bridged`: `((i * (bridge_frames - 1) * 2 + span) / (2 * span))`.
-pub fn bridged_frame_picks(span: usize, bridge_frames: usize) -> Result<Vec<usize>> {
-    if span == 0 || bridge_frames == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "bridged_frame_picks requires positive span ({span}) and bridge_frames ({bridge_frames})"
-        )));
-    }
-    let last = bridge_frames - 1;
-    Ok((0..span)
-        .map(|i| (i * last * 2 + span) / (2 * span))
-        .collect())
-}
-
-/// Loop closure plan for [`OrbitLoopMode::Bridged`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrbitBridgedLoopPlan {
-    /// Index in the final 16 frames with peak PSNR against frame `0`.
-    pub turn_frame: usize,
-    /// First frame index replaced by the 5 s FL2VA bridge (`turn_frame - max(1, round(turn_frame / 12))`).
-    pub bridge_start_frame: usize,
-    /// Number of output frames filled by the bridge (`turn_frame - bridge_start_frame`).
-    pub bridge_span_frames: usize,
-    /// Estimated clockwise arc (degrees) bridged by the 5 s FL2VA shot.
-    pub arc_degrees: u32,
-    /// Pre-bridge tail seam PSNR (dB) at `turn_frame` against frame `0`.
-    pub tail_psnr_db: f64,
-    /// Exact 5 s FL2VA bridge prompt (run WITHOUT `orb360` LoRA).
-    pub bridge_prompt: String,
-    /// Duration of the FL2VA bridge shot in seconds (`5` s).
-    pub bridge_duration_s: u32,
-}
-
-/// Plan bridged loop closure over an unpinned Ref2VA turn's RGB8 frames.
-pub fn plan_bridged_loop(
-    frames_rgb8: &[&[u8]],
-    width: usize,
-    height: usize,
-) -> Result<OrbitBridgedLoopPlan> {
-    let n = frames_rgb8.len();
-    if n < 2 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "plan_bridged_loop requires at least 2 frames (got {n})"
-        )));
-    }
-    let mut thumbs = Vec::with_capacity(n);
-    for f in frames_rgb8 {
-        thumbs.push(rgb8_to_grey_thumb_96x54(f, width, height)?);
-    }
-    let tail_start = n.saturating_sub(16).max(1);
-    let mut best_turn = tail_start;
-    let mut best_psnr = f64::NEG_INFINITY;
-    for (idx, thumb) in thumbs.iter().enumerate().skip(tail_start) {
-        let p = grey_thumb_psnr_db(&thumbs[0], thumb)?;
-        if p > best_psnr {
-            best_psnr = p;
-            best_turn = idx;
-        }
-    }
-    let joined = ((best_turn as f64) * ORBIT_JOIN_FRACTION)
-        .round_ties_even()
-        .max(1.0) as usize;
-    let start = best_turn.saturating_sub(joined);
-    let span = best_turn - start;
-    let arc_degrees =
-        ((360.0 * (span as f64)) / (best_turn as f64)).round_ties_even() as u32;
-    Ok(OrbitBridgedLoopPlan {
-        turn_frame: best_turn,
-        bridge_start_frame: start,
-        bridge_span_frames: span,
-        arc_degrees,
-        tail_psnr_db: best_psnr,
-        bridge_prompt: build_orbit_bridge_prompt(arc_degrees),
-        bridge_duration_s: ORBIT_BRIDGE_DURATION_S,
-    })
-}
-
-/// Splice the unpinned turn's raw RGB8 frames (`0..plan.bridge_start_frame`) with resampled
-/// 5 s FL2VA bridge frames (`bridged_frame_picks(plan.bridge_span_frames, bridge_frames)`),
-/// dropping the duplicate closing endpoint frame and returning
-/// `(spliced_rgb8, output_frame_count, seam_psnr_db)` matching `orbit/__init__.py:180-182`.
-pub fn splice_bridged_rgb8_frames(
-    turn_rgb8: &[u8],
-    turn_frames: usize,
-    bridge_rgb8: &[u8],
-    bridge_frames: usize,
-    width: usize,
-    height: usize,
-    plan: &OrbitBridgedLoopPlan,
-) -> Result<(Vec<u8>, usize, f64)> {
-    if width == 0 || height == 0 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames: image dimensions ({width}x{height}) must be positive"
-        )));
-    }
-    let frame_bytes = width
-        .checked_mul(height)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: frame size overflow".into()))?;
-    if turn_frames < 2 || bridge_frames < 2 {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames requires turn_frames ({turn_frames}) >= 2 and bridge_frames ({bridge_frames}) >= 2"
-        )));
-    }
-    let expected_turn = turn_frames
-        .checked_mul(frame_bytes)
-        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: turn buffer overflow".into()))?;
-    let expected_bridge = bridge_frames
-        .checked_mul(frame_bytes)
-        .ok_or_else(|| MinimaxH3Error::Geometry("splice_bridged_rgb8_frames: bridge buffer overflow".into()))?;
-    if turn_rgb8.len() != expected_turn {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames: turn_rgb8 len {} != expected {expected_turn}",
-            turn_rgb8.len()
-        )));
-    }
-    if bridge_rgb8.len() != expected_bridge {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames: bridge_rgb8 len {} != expected {expected_bridge}",
-            bridge_rgb8.len()
-        )));
-    }
-    if plan.bridge_start_frame >= plan.turn_frame || plan.turn_frame >= turn_frames {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames: invalid plan start={} turn={} for turn_frames={turn_frames}",
-            plan.bridge_start_frame, plan.turn_frame
-        )));
-    }
-    let span = plan.turn_frame - plan.bridge_start_frame;
-    if span != plan.bridge_span_frames {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "splice_bridged_rgb8_frames: plan span {} != turn - start ({span})",
-            plan.bridge_span_frames
-        )));
-    }
-
-    let picks = bridged_frame_picks(span, bridge_frames)?;
-    let out_frames = plan.bridge_start_frame + picks.len();
-    let mut out = Vec::with_capacity(out_frames * frame_bytes);
-    out.extend_from_slice(&turn_rgb8[..plan.bridge_start_frame * frame_bytes]);
-    for &pick in &picks {
-        let lo = pick * frame_bytes;
-        out.extend_from_slice(&bridge_rgb8[lo..lo + frame_bytes]);
-    }
-    let bridge_last = &bridge_rgb8[(bridge_frames - 1) * frame_bytes..bridge_frames * frame_bytes];
-    let turn_first = &turn_rgb8[..frame_bytes];
-    let seam_psnr_db = compute_seam_psnr_db(bridge_last, turn_first, width, height)?;
-    Ok((out, out_frames, seam_psnr_db))
-}
-
 // ============================================================================
 // Silent GOP=1 MP4 Metadata JSON & End-to-End Orbit Orchestration Plan
 // ============================================================================
@@ -798,10 +571,6 @@ pub struct OrbitOrchestrationPlan {
     pub orb360: Orb360Spec,
     /// Classified backdrop (`Scene`, `Plain`, or `White`).
     pub backdrop: OrbitBackdrop,
-    /// Loop closure mode (`Pinned` default or `Bridged`).
-    pub loop_mode: OrbitLoopMode,
-    /// Whether the subject picture is pinned as both `first_frame` and `last_frame`.
-    pub pin_first_and_last_frame: bool,
     /// Target duration (`15` s) and H3 frame counts (`362` generated -> `361` emitted).
     pub duration_s: u32,
     pub generated_frames: u32,
@@ -819,14 +588,13 @@ pub struct OrbitOrchestrationPlan {
 }
 
 /// Build the complete deterministic [`OrbitOrchestrationPlan`] from the subject mention name,
-/// raw user prompt, subject RGB8 pixels, and chosen [`OrbitLoopMode`].
+/// raw user prompt and subject RGB8 pixels.
 pub fn plan_orbit_turn(
     subject_mention: &str,
     prompt: &str,
     subject_rgb8: &[u8],
     width: usize,
     height: usize,
-    loop_mode: OrbitLoopMode,
 ) -> Result<OrbitOrchestrationPlan> {
     let backdrop = classify_backdrop(subject_rgb8, width, height)?;
     let extra_words = extract_orbit_extra_words(prompt);
@@ -838,8 +606,6 @@ pub fn plan_orbit_turn(
         turbo: true,
         orb360,
         backdrop,
-        loop_mode,
-        pin_first_and_last_frame: loop_mode == OrbitLoopMode::Pinned,
         duration_s: ORBIT_DURATION_S,
         generated_frames: ORBIT_GENERATED_FRAMES,
         loop_frames: ORBIT_LOOP_FRAMES,

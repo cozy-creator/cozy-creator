@@ -81,9 +81,8 @@ fn put_in_with_hook(
     after_manifest_put: impl FnOnce(),
 ) -> io::Result<(Tree, StorePin)> {
     let use_name = name(owner);
-    let (manifest, mut pin) = store
-        .put_pinned(&document(&files)[..], None)
-        .map_err(storage::io_error)?;
+    let document = document(&files);
+    let (manifest, mut pin) = store.put_pinned(&document[..], Some(&ObjectRef::of(&document))).map_err(storage::io_error)?;
     after_manifest_put();
     let mut roots = vec![manifest.clone()];
     for file in files.values() {

@@ -73,18 +73,16 @@ pub use llm::{
     TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
-    AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
-    CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
-    Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
-    Prompt, RationalFps, SidecarArtifactSpec, StagedVideo, TensorArtifact, TensorSpace, Text, UnpackedVideo, Video, VideoInfo,
-    VideoReader, VideoSpec, VideoWriter,
+    Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, Bounded, EncodedVideoOutput,
+    HostImage, HostMedia, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode, Images,
+    PixelRange, RationalFps, SidecarArtifactSpec, StagedVideo, UnpackedVideo, Video, VideoSpec,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{
     AdapterRef, AdapterSet, AdapterUse, Loras, Needs, RoleNeed, SlotConfig, TokenizeOpts,
 };
 pub use net::{
-    AuthorError, AuthorResult, BiasMode, Index, MemoryWeightResolver, Net, PreNorm, State, Value,
+    AuthorError, AuthorResult, Before, BiasMode, CausalConv3d, Index, MemoryWeightResolver, Net, PreNorm, State, Value,
     WeightMeta, WeightResolver, WeightSlot,
 };
 pub use noise::{NoiseKey, NoiseSpec, NoiseStream, Rng};

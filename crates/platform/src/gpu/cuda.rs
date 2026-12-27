@@ -128,7 +128,13 @@ pub fn probe_cudnn_version(search_dirs: &[&std::path::Path]) -> Option<(usize, u
     #[cfg(not(windows))]
     let lib_name = "libcudnn.so.9";
 
-    for path in search_dirs.iter().map(|dir| dir.join(lib_name)) {
+    for dir in search_dirs {
+        let path = dir.join(lib_name);
+        // cuDNN opens its parts by name, and ends the process if one isn't found.
+        #[cfg(windows)]
+        if crate::process::dll_directory(dir).is_err() {
+            continue;
+        }
         let lib = {
             #[cfg(windows)]
             {

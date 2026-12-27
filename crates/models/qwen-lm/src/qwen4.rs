@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
@@ -768,11 +769,25 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     let tail_keep = ple.ngram_size.saturating_sub(1);
     let prefix_len = ctx.cursor.min(ctx.history_ids.len());
     let tail_start = prefix_len.saturating_sub(tail_keep);
-    let mut scratch = ctx.history_ids[tail_start..prefix_len].to_vec();
+    // Match `llama.cpp` `qwen4exp.cpp:117-119, 1648-1655`: every image/video media embedding
+    // position hashes as `img_tok = ple_image_token_id != 0 ? ple_image_token_id : ple_eos`.
+    let img_tok = ple
+        .image_token_id
+        .filter(|&id| id != 0)
+        .unwrap_or(ple.eos_token_id);
+    let mut scratch = Vec::with_capacity((prefix_len - tail_start) + seq_len);
+    for (offset, &tok) in ctx.history_ids[tail_start..prefix_len].iter().enumerate() {
+        let is_media = ctx.history_kinds.get(tail_start + offset) == Some(&TokenKind::Vision);
+        scratch.push(if is_media { img_tok } else { tok });
+    }
     let mut flat_rows: Vec<usize> = Vec::with_capacity(seq_len * n_heads);
     for (idx, &tok) in ctx.token_ids.iter().enumerate() {
         let eff_tok = if idx < ctx.valid_rows {
-            tok
+            if ctx.token_kinds.get(idx) == Some(&TokenKind::Vision) {
+                img_tok
+            } else {
+                tok
+            }
         } else {
             ple.eos_token_id
         };
@@ -1461,6 +1476,7 @@ const fn default_qsa_rotary_dim() -> usize { 64 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strassen::author::CheckpointWeightStore;
 
     fn sample_qwen4_35b_cfg() -> Qwen4Config {
         Qwen4Config {
@@ -1553,5 +1569,114 @@ mod tests {
         let h_cut = ple_ngram_hash_exact_u64(&[99, eos, 42], 3, 8, eos, &mult, &offsets, &vocabs);
         let h_ref = ple_ngram_hash_exact_u64(&[eos, eos, 42], 3, 8, eos, &mult, &offsets, &vocabs);
         assert_eq!(h_cut, h_ref);
+    }
+
+    #[test]
+    fn qwen4_ple_host_gather_substitutes_image_token_id_for_media_and_falls_back_to_eos() {
+        // cr-672 [P1-3]: Every image/video media token (`TokenKind::Vision`) must hash as
+        // `img_tok = if ple.image_token_id != 0 { ple.image_token_id } else { ple.eos_token_id }`,
+        // both inside the current chunk AND in the history tail across chunk boundaries!
+        let store = CheckpointWeightStore::new();
+        let embd_dim = 2usize;
+        let table_rows = 64usize;
+        let mut table = vec![0.0_f32; table_rows * embd_dim];
+        for r in 0..table_rows {
+            table[r * embd_dim] = r as f32;
+            table[r * embd_dim + 1] = (r as f32) * 0.5;
+        }
+        store
+            .insert_f32("model", "per_layer_token_embd.weight", [table_rows, embd_dim], &table)
+            .unwrap();
+
+        let make_ple = |image_token_id: Option<u32>| {
+            std::sync::Arc::new(Qwen4PleConfig {
+                layers: vec![1],
+                ngram_size: 3,
+                heads_per_ngram: 1,
+                embd_dim,
+                conv_kernel: 4,
+                dilation: None,
+                eos_token_id: 248_044,
+                image_token_id,
+                layer_multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+                head_offsets: vec![0, 32],
+                head_vocab_sizes: vec![32, 32],
+            })
+        };
+
+        let gather = |ple: &std::sync::Arc<Qwen4PleConfig>,
+                      hist_ids: &[u32],
+                      hist_kinds: &[TokenKind],
+                      cursor: usize,
+                      tok_ids: &[u32],
+                      tok_kinds: &[TokenKind]| {
+            let payload: std::sync::Arc<dyn std::any::Any + Send + Sync> =
+                std::sync::Arc::<Qwen4PleConfig>::clone(ple);
+            let ctx = HostTableCtx {
+                resolver: &store,
+                role: "model",
+                payload: Some(payload.as_ref()),
+                tag: "qwen4_ple",
+                cols: ple.concat_dim(),
+                dtype: DType::F32,
+                history_ids: hist_ids,
+                history_kinds: hist_kinds,
+                cursor,
+                token_ids: tok_ids,
+                token_kinds: tok_kinds,
+                valid_rows: tok_ids.len(),
+            };
+            gather_qwen4_ple_bytes(&ctx).unwrap()
+        };
+
+        let image_pad = 248_056u32;
+        let video_pad = 248_057u32;
+        let vision_start = 248_053u32;
+        let vision_end = 248_054u32;
+
+        // 1. With `ple.image_token_id = Some(248_056)`: `<|video_pad|>` media rows and the
+        //    `ngram_size - 1 = 2` following text tokens MUST hash identically to `<|image_pad|>`,
+        //    both in a single chunk and when split right after the video pad!
+        let ple_img = make_ple(Some(image_pad));
+        let vid_ids = [vision_start, video_pad, video_pad, vision_end, 42, 77];
+        let img_ids = [vision_start, image_pad, image_pad, vision_end, 42, 77];
+        let kinds = [
+            TokenKind::Special,
+            TokenKind::Vision,
+            TokenKind::Vision,
+            TokenKind::Special,
+            TokenKind::Text,
+            TokenKind::Text,
+        ];
+        let got_vid = gather(&ple_img, &[], &[], 0, &vid_ids, &kinds);
+        let got_img = gather(&ple_img, &[], &[], 0, &img_ids, &kinds);
+        assert_eq!(
+            got_vid, got_img,
+            "<|video_pad|> media span + trailing text must hash identically to ple.image_token_id"
+        );
+        // Cross-chunk tail check: chunk 2 starts right after the two `<|video_pad|>` tokens.
+        let chunk2_vid = gather(&ple_img, &vid_ids, &kinds, 3, &vid_ids[3..], &kinds[3..]);
+        let chunk2_img = gather(&ple_img, &img_ids, &kinds, 3, &img_ids[3..], &kinds[3..]);
+        assert_eq!(chunk2_vid, chunk2_img);
+        assert_eq!(
+            chunk2_vid,
+            got_vid[3 * ple_img.concat_dim() * 4..],
+            "cross-chunk history_kinds must preserve ple.image_token_id substitution"
+        );
+
+        // 2. With `ple.image_token_id == Some(0)` or `None`: media positions fall back to
+        //    `ple.eos_token_id` (matching `llama.cpp` `qwen4exp.cpp:117-119, 1648-1655`).
+        let eos = 248_044u32;
+        let eos_ids = [vision_start, eos, eos, vision_end, 42, 77];
+        let all_text = [TokenKind::Text; 6];
+        for fallback_img_id in [Some(0), None] {
+            let ple_fb = make_ple(fallback_img_id);
+            let got_fb = gather(&ple_fb, &[], &[], 0, &vid_ids, &kinds);
+            let got_eos = gather(&ple_fb, &[], &[], 0, &eos_ids, &all_text);
+            assert_eq!(
+                got_fb, got_eos,
+                "ple.image_token_id={fallback_img_id:?} must fall back to ple.eos_token_id on media rows"
+            );
+        }
     }
 }

@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::{
     EditInput, Fl2vaSegmentInput, GenerateInput, H3EditMode, H3Quality, Ref2vaSegmentInput,
-    RegenerateShotInput, RetakeInput, UpscaleInput,
+    RegenerateShotInput, RetakeInput, UpscaleInput, VideoCompositeMode,
 };
-use cozy_model_catalog::models::orbit::{OrbitInput, OrbitLoopMode as CatalogOrbitLoopMode};
+use cozy_model_catalog::models::orbit::OrbitInput;
 use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
 use strassen::adapter::{AttentionBackend, InferenceProfile, SparseAttentionSchedule};
 use strassen::{DenoiseGeometry, Error, Result};
@@ -28,9 +28,8 @@ use tensorfs::sha256::hex_digest;
 
 use crate::continuation::{AVContext, CONTEXT_FRAMES, Carry, RETAKE_PREFIX_FRAMES};
 use crate::orbit::{
-    ORBIT_BRIDGE_DURATION_S, ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF,
-    OrbitBridgedLoopPlan, OrbitLoopMode, OrbitOrchestrationPlan, orbit_metadata_json,
-    plan_orbit_turn,
+    ORBIT_GENERATED_FRAMES, ORBIT_LOOP_FRAMES, ORBIT_LORA_REF, OrbitOrchestrationPlan,
+    orbit_metadata_json, plan_orbit_turn,
 };
 use crate::plates::{PlateMode, inject_plate_trigger};
 use crate::prompt_format::{
@@ -235,13 +234,11 @@ impl PickupRequest {
         CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
     }
 
-    /// Whether a take's latents carry all that its video would: the picture at the size the pickup works at, and the sound where
-    /// it's to go on. An edit that keeps its source's sound leaves none.
-    fn holds_as_much(held: &AVContext, take: Option<&MediaSource>, sound: bool) -> bool {
-        let Some(take) = take else { return true };
-        let size = take.probe_video_dimensions().and_then(|(width, height)| clip_canvas_size(width, height).ok());
+    /// Whether a take's latents hold its picture at the size the pickup works at. Sound that they lack, as an edit's that keeps
+    /// its source's, comes from the take.
+    fn holds_picture(held: &AVContext, take: Option<&MediaSource>) -> bool {
+        let size = take.and_then(MediaSource::probe_video_dimensions).and_then(|(width, height)| clip_canvas_size(width, height).ok());
         size.is_none_or(|size| held.canvas() == Some((size.height, size.width)))
-            && (!sound || held.audio.is_some() || take.probe_video_has_audio() == Some(false))
     }
 
     /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
@@ -269,7 +266,7 @@ impl PickupRequest {
                 }
                 _ => None,
             };
-            if held.as_ref().is_none_or(|held| Self::holds_as_much(held, take_video.as_ref(), carry_audio)) {
+            if held.as_ref().is_none_or(|held| Self::holds_picture(held, take_video.as_ref())) {
                 carry_frames = held.map_or(carry_frames, |held| held.carry().head_frames());
                 continuation = Some(ContinuationRequest { source, carry_frames, carry_audio });
             }
@@ -330,6 +327,8 @@ pub struct MinimaxH3Request {
     pub hear_source_audio: bool,
     /// Output audio axis (`cr-611`): denoise target audio tokens and decode through `AudioVAE`.
     pub generate_audio: bool,
+    /// Layered VFX compositing mode against the untouched native source plate (`xs-293` Phase 1).
+    pub composite: VideoCompositeMode,
     pub duration_s: u32,
     pub num_frames: u32,
     pub explicit_duration: bool,
@@ -700,7 +699,8 @@ fn resolve_duration_and_frames(
                  (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
             )));
         }
-        let aligned = frames_for_duration(d).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        // By its frames, not its whole seconds: a go of a longer shot ends where the next one begins.
+        let aligned = align_num_frames((raw_d * f64::from(H3_FPS)).round() as u32).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         let bounded = clamp_min_frames_with_warning(aligned, &format!("duration {d} s"), warnings);
         return Ok((d, bounded, explicit_duration));
     }
@@ -750,6 +750,7 @@ struct StandardH3Plan {
     explicit_steps: Option<i64>,
     hear_source_audio: bool,
     generate_audio: bool,
+    composite: VideoCompositeMode,
     quality: H3Quality,
     seed: u64,
     export_av_context: bool,
@@ -779,6 +780,7 @@ impl Default for StandardH3Plan {
             explicit_steps: None,
             hear_source_audio: false,
             generate_audio: true,
+            composite: VideoCompositeMode::Off,
             quality: H3Quality::Standard,
             seed: 42,
             export_av_context: true,
@@ -1074,6 +1076,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         turbo,
         hear_source_audio,
         generate_audio,
+        composite: plan.composite,
         duration_s,
         num_frames,
         explicit_duration,
@@ -1210,6 +1213,7 @@ pub fn prepare_edit_request(
         requested_turbo: input.turbo,
         hear_source_audio: input.hear_source_audio,
         generate_audio: input.generate_audio,
+        composite: input.composite,
         quality: input.quality,
         seed: input.seed.unwrap_or(42),
         ..Default::default()
@@ -1407,6 +1411,8 @@ pub fn prepare_ref2va_segment_request(
 }
 
 impl MinimaxH3Request {
+    /// One turn around `subject_rgb`, which is its first and last frame too. H3 computes its sound with the picture, as it was trained and as
+    /// Diffusers always does: without it the picture is another. Nobody hears it, so it's never decoded (`execute_orbit_on_request`).
     #[allow(clippy::too_many_arguments)]
     pub fn for_orbit(
         caption: &str,
@@ -1414,14 +1420,12 @@ impl MinimaxH3Request {
         subject_rgb: Vec<u8>,
         subject_w: u32,
         subject_h: u32,
-        extra_references: &[(String, MediaSource)],
         resized_frame_rgb: Vec<u8>,
         width: u32,
         height: u32,
         generated_frames: u32,
         seed: u64,
         turbo: bool,
-        pin_last_frame: bool,
         profile: InferenceProfile,
     ) -> Result<Self> {
         let num_frames =
@@ -1432,99 +1436,44 @@ impl MinimaxH3Request {
         } else {
             H3_DEFAULT_FULL_STEPS
         };
-        let primary_name = match subject_mention.trim() {
-            "" => "subject",
-            trimmed => trimmed,
-        };
-        let mut prompt_refs = Vec::with_capacity(1 + extra_references.len());
-        prompt_refs.push(
-            PromptReference::new(primary_name, PromptReferenceKind::Subject).with_source_index(0),
-        );
-        for (idx, (name, _)) in extra_references.iter().enumerate() {
-            let label = match name.trim() {
-                "" => format!("Image {}", idx + 2),
-                trimmed => trimmed.to_owned(),
-            };
-            prompt_refs.push(
-                PromptReference::new(label, PromptReferenceKind::Subject)
-                    .with_source_index(idx + 1),
-            );
-        }
-        let mut forced = BTreeSet::new();
-        forced.insert(primary_name.to_owned());
+        let prompt_refs = [
+            PromptReference::new(subject_mention, PromptReferenceKind::Subject).with_source_index(0),
+        ];
+        let forced = BTreeSet::from([subject_mention.to_owned()]);
         let call = h3_prompt::segment_call(
             caption,
             &prompt_refs,
             &SegmentCallOptions {
                 forced,
-                keyframes: pin_last_frame,
+                keyframes: true,
                 continues: false,
-                allow_audio_conditioning: false,
-                generate_audio: false,
+                allow_audio_conditioning: true,
+                generate_audio: true,
             },
         );
-        let effective_prompt = h3_prompt::enforce_silent_audio_sections(
-            false,
-            &h3_prompt::encoder_prompt(false, &call.prompt),
-        );
-        let first_frame = pin_last_frame.then(|| MediaSource::InlineRgb {
-            width,
-            height,
-            rgb: resized_frame_rgb.clone(),
-        });
-        let last_frame = pin_last_frame.then_some(MediaSource::InlineRgb {
+        let effective_prompt = h3_prompt::encoder_prompt(false, &call.prompt);
+        let frame = MediaSource::InlineRgb {
             width,
             height,
             rgb: resized_frame_rgb,
-        });
-
-        let mut subject_source = Some(MediaSource::InlineRgb {
-            width: subject_w,
-            height: subject_h,
-            rgb: subject_rgb,
-        });
-        let mut references = Vec::with_capacity(call.references.len().max(1));
-        for selected in &call.references {
-            let src_idx = selected.source_index.unwrap_or(0);
-            if src_idx == 0 {
-                if let Some(src) = subject_source.take() {
-                    references.push(H3ReferenceInput {
-                        kind: RefKind::Image,
-                        source: src,
-                        has_audio: Some(false),
-                        lends_voice: false,
-                        is_edit: false,
-                    });
-                }
-            } else if let Some((_, extra_src)) = extra_references.get(src_idx - 1) {
-                references.push(H3ReferenceInput {
-                    kind: RefKind::Image,
-                    source: extra_src.clone(),
-                    has_audio: Some(false),
-                    lends_voice: false,
-                    is_edit: false,
-                });
-            }
-        }
-        if let Some(src) = subject_source.take() {
-            references.insert(
-                0,
-                H3ReferenceInput {
-                    kind: RefKind::Image,
-                    source: src,
-                    has_audio: Some(false),
-                    lends_voice: false,
-                    is_edit: false,
-                },
-            );
-        }
+        };
 
         Ok(Self {
             prompt: caption.to_owned(),
             effective_prompt,
-            references,
-            first_frame,
-            last_frame,
+            references: vec![H3ReferenceInput {
+                kind: RefKind::Image,
+                source: MediaSource::InlineRgb {
+                    width: subject_w,
+                    height: subject_h,
+                    rgb: subject_rgb,
+                },
+                has_audio: Some(false),
+                lends_voice: false,
+                is_edit: false,
+            }],
+            first_frame: Some(frame.clone()),
+            last_frame: Some(frame),
             plate: None,
             guide_video: None,
             has_ref_anchor: false,
@@ -1533,7 +1482,8 @@ impl MinimaxH3Request {
             retake: None,
             turbo,
             hear_source_audio: false,
-            generate_audio: false,
+            generate_audio: true,
+            composite: VideoCompositeMode::Off,
             duration_s,
             num_frames,
             explicit_duration: true,
@@ -1549,87 +1499,6 @@ impl MinimaxH3Request {
             profile,
             attention_backend: None,
             warnings: call.warnings,
-            counted_tokens: None,
-        })
-    }
-
-    /// Build the 5 s silent Ref2VA `[keyframe completion]` bridge shot (`first_frame` =
-    /// `frame[bridge_start_frame]`, `last_frame` = `frame[0]`, zero extra image references, zero
-    /// audio, run WITHOUT ORB360 LoRA on the mounted `transformer_ref` trunk) matching
-    /// `orbit/__init__.py:173-179`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn for_orbit_bridge(
-        bridge_prompt: &str,
-        start_frame_rgb: Vec<u8>,
-        first_frame_rgb: Vec<u8>,
-        width: u32,
-        height: u32,
-        duration_s: u32,
-        seed: u64,
-        turbo: bool,
-        profile: InferenceProfile,
-    ) -> Result<Self> {
-        let duration_s = duration_s.max(H3_MIN_DURATION_S);
-        let num_frames =
-            frames_for_duration(duration_s).map_err(|e| Error::Config(e.to_string()))?;
-        let steps = if turbo {
-            H3_DEFAULT_TURBO_STEPS
-        } else {
-            H3_DEFAULT_FULL_STEPS
-        };
-        let ref2va_source = if h3_prompt::starts_with_section_header(bridge_prompt) {
-            h3_prompt::normalize_prompt_headers(bridge_prompt)
-        } else {
-            let trimmed = bridge_prompt.trim();
-            format!(
-                "summary:\n[keyframe completion] Smooth clockwise orbit continuing between keyframes.\n\n\
-                 detailed_description:\n{trimmed}"
-            )
-        };
-        let effective_prompt = h3_prompt::enforce_silent_audio_sections(
-            false,
-            &h3_prompt::encoder_prompt(false, &ref2va_source),
-        );
-        Ok(Self {
-            prompt: bridge_prompt.to_owned(),
-            effective_prompt,
-            references: Vec::new(),
-            first_frame: Some(MediaSource::InlineRgb {
-                width,
-                height,
-                rgb: start_frame_rgb,
-            }),
-            last_frame: Some(MediaSource::InlineRgb {
-                width,
-                height,
-                rgb: first_frame_rgb,
-            }),
-            plate: None,
-            guide_video: None,
-            // Run on the mounted `transformer_ref` (`Ref2VA`) trunk with native 6-section
-            // `[keyframe completion]` prompt format (never FL2VA `integrated_multimodal_description:`).
-            has_ref_anchor: true,
-            continuation: None,
-            pickup: None,
-            retake: None,
-            turbo,
-            hear_source_audio: false,
-            generate_audio: false,
-            duration_s,
-            num_frames,
-            explicit_duration: true,
-            width,
-            height,
-            aspect_ratio: None,
-            explicit_dimensions: true,
-            steps,
-            seed,
-            export_av_context: false,
-            successor_carry_frames: 22,
-            successor_carry_audio: false,
-            profile,
-            attention_backend: None,
-            warnings: Vec::new(),
             counted_tokens: None,
         })
     }
@@ -1723,6 +1592,7 @@ impl MinimaxH3Request {
         hints.set_feature("turbo", self.turbo);
         hints.set_feature("hear_source_audio", self.hear_source_audio);
         hints.set_feature("generate_audio", self.generate_audio);
+        hints.set_feature("composite", self.composite.as_wire_str());
         hints.set_feature("profile", self.profile.as_str());
         if let Some(backend) = self.attention_backend {
             hints.set_feature("attention_backend", backend.as_str());
@@ -2049,9 +1919,7 @@ pub fn resolve_orbit_subject_canvas(subject_w: u32, subject_h: u32) -> CanvasSiz
 pub struct OrbitRequest {
     pub subject: MediaSource,
     pub subject_mention: String,
-    pub extra_references: Vec<(String, MediaSource)>,
     pub prompt: String,
-    pub loop_mode: OrbitLoopMode,
     pub width: u32,
     pub height: u32,
     pub explicit_dimensions: bool,
@@ -2067,48 +1935,27 @@ pub fn prepare_orbit_request(
     input: &OrbitInput,
     dim_overrides: (Option<u32>, Option<u32>),
 ) -> ModelResult<MinimaxH3PreparedRequest> {
-    let image_refs: Vec<(usize, &_)> = input
+    let first_ref = input
         .prompt
         .references
         .iter()
-        .enumerate()
-        .filter(|(_, r)| {
+        .find(|r| {
             r.media
                 .resolved()
                 .map(|m| m.kind)
                 .or_else(|| r.media.kind())
                 .is_none_or(|k| k == MediaKind::Image)
         })
-        .collect();
-    let Some(&(first_idx, first_ref)) = image_refs.first() else {
-        return Err(ModelError::InvalidInput(
-            "orbit requires at least 1 image reference in `prompt.references`".into(),
-        ));
-    };
-    let subject = MediaSource::from_staged_media(
-        &format!("prompt.references.{first_idx}.file"),
-        &first_ref.media,
-    );
+        .ok_or_else(|| {
+            ModelError::InvalidInput(
+                "orbit requires at least 1 image reference in `prompt.references`".into(),
+            )
+        })?;
+    let subject = MediaSource::from_staged_media("prompt.references.0.file", &first_ref.media);
     let subject_mention = match first_ref.name.trim() {
         "" => "subject".to_owned(),
         trimmed => trimmed.to_owned(),
     };
-    let extra_references: Vec<(String, MediaSource)> = image_refs
-        .iter()
-        .skip(1)
-        .enumerate()
-        .map(|(extra_i, &(orig_idx, r))| {
-            let name = match r.name.trim() {
-                "" => format!("Image {}", extra_i + 2),
-                trimmed => trimmed.to_owned(),
-            };
-            let src = MediaSource::from_staged_media(
-                &format!("prompt.references.{orig_idx}.file"),
-                &r.media,
-            );
-            (name, src)
-        })
-        .collect();
     let fallback_wh = if input.aspect_ratio.is_none() {
         subject
             .probe_image_dimensions()
@@ -2129,17 +1976,11 @@ pub fn prepare_orbit_request(
         64,
         None,
     )?;
-    let loop_mode = match input.loop_mode {
-        CatalogOrbitLoopMode::Pinned => OrbitLoopMode::Pinned,
-        CatalogOrbitLoopMode::Bridged => OrbitLoopMode::Bridged,
-    };
 
     Ok(MinimaxH3PreparedRequest::Orbit(Box::new(OrbitRequest {
         subject,
         subject_mention,
-        extra_references,
         prompt: input.prompt.text.clone(),
-        loop_mode,
         width,
         height,
         explicit_dimensions,
@@ -2161,15 +2002,7 @@ impl OrbitRequest {
         hints.set_feature("seed", self.seed);
         hints.set_feature("turbo", self.turbo);
         hints.set_feature("profile", self.profile.as_str());
-        hints.set_feature("num_references", 1 + self.extra_references.len());
         hints.set_feature("lora_ref", ORBIT_LORA_REF);
-        hints.set_feature(
-            "loop_mode",
-            match self.loop_mode {
-                OrbitLoopMode::Pinned => "pinned",
-                OrbitLoopMode::Bridged => "bridged",
-            },
-        );
         if let Some(ref ar) = self.aspect_ratio {
             hints.set_feature("aspect_ratio", ar.as_str());
         }
@@ -2188,7 +2021,6 @@ pub fn prepare_orbit_plan(
         &srgb,
         sw as usize,
         sh as usize,
-        req.loop_mode,
     )
     .map_err(|e| Error::Config(e.to_string()))?;
     Ok(((sw, sh, srgb), plan))
@@ -2200,7 +2032,6 @@ pub fn build_orbit_h3_request(
     subject_rgb: &[u8],
     subject_w: u32,
     subject_h: u32,
-    profile_override: Option<InferenceProfile>,
 ) -> Result<MinimaxH3Request> {
     let (target_w, target_h) = if req.explicit_dimensions {
         (req.width, req.height)
@@ -2216,42 +2047,16 @@ pub fn build_orbit_h3_request(
         subject_rgb.to_vec(),
         subject_w,
         subject_h,
-        &req.extra_references,
         fitted,
         target_w,
         target_h,
         plan.generated_frames,
         req.seed,
         req.turbo,
-        req.loop_mode == OrbitLoopMode::Pinned,
-        profile_override.unwrap_or(req.profile),
+        req.profile,
     )?;
     built.counted_tokens = req.counted_tokens;
     Ok(built)
-}
-
-/// Build the 5 s silent FL2VA bridge request for [`OrbitLoopMode::Bridged`] (`first_frame` =
-/// frame at `bridge_plan.bridge_start_frame`, `last_frame` = frame `0`, run WITHOUT ORB360 LoRA).
-pub fn build_orbit_bridge_h3_request(
-    req: &OrbitRequest,
-    bridge_plan: &OrbitBridgedLoopPlan,
-    start_frame_rgb: Vec<u8>,
-    first_frame_rgb: Vec<u8>,
-    width: u32,
-    height: u32,
-    profile_override: Option<InferenceProfile>,
-) -> Result<MinimaxH3Request> {
-    MinimaxH3Request::for_orbit_bridge(
-        &bridge_plan.bridge_prompt,
-        start_frame_rgb,
-        first_frame_rgb,
-        width,
-        height,
-        bridge_plan.bridge_duration_s.max(ORBIT_BRIDGE_DURATION_S),
-        req.seed,
-        req.turbo,
-        profile_override.unwrap_or(req.profile),
-    )
 }
 
 // ============================================================================
@@ -2565,7 +2370,7 @@ mod tests {
         assert_eq!(context, None);
         assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
 
-        // Latents of another size than the pickup works at, or without the sound the video has, aren't gone on from.
+        // Latents of another size than the pickup works at aren't gone on from.
         let context = AVContext::decode_safetensors(&std::fs::read(&latents).unwrap()).unwrap();
         let of = |name: &str, args: &[&str]| {
             let made = dir.path().join(name);
@@ -2573,12 +2378,9 @@ mod tests {
             assert!(run.unwrap().success());
             MediaSource::Staged(made)
         };
-        let silent = of("silent.mp4", &["color=s=64x64:r=24:d=2"]);
-        assert!(PickupRequest::holds_as_much(&context, Some(&silent), true));
-        assert!(!PickupRequest::holds_as_much(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"])), true));
         let heard = of("heard.mp4", &["color=s=64x64:r=24:d=2", "-f", "lavfi", "-i", "sine=d=2"]);
-        assert!(!PickupRequest::holds_as_much(&context, Some(&heard), true));
-        assert!(PickupRequest::holds_as_much(&context, Some(&heard), false));
+        assert!(PickupRequest::holds_picture(&context, Some(&heard)));
+        assert!(!PickupRequest::holds_picture(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"]))));
 
         // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
         let phone = dir.path().join("phone.mp4");
@@ -3016,156 +2818,59 @@ mod tests {
         assert!(validate_time_range("retake", -0.5, 2.0).is_err());
     }
 
+    /// One turn, pinned to its picture at both ends, under its caption alone. Its sound is computed with it: without that the picture is another.
     #[test]
-    fn orbit_request_supports_multi_ref_quality_no_audio_and_fl2va_bridge() {
-        // Items 1, 2, 3: Multi-reference views, caller quality (not hardcoded Fast),
-        // audio & AVContext disabled, and unpinned turn + 5 s FL2VA bridge request.
+    fn an_orbit_computes_its_sound_and_begins_and_ends_on_its_picture() {
         let input = OrbitInput::from_wire_value(json!({
-            "prompt": {
-                "text": "<hero> wearing the cape from <back_view>",
-                "references": [
-                    { "key": "hero", "type": "image", "file": "sha256:hero1" },
-                    { "key": "back_view", "type": "image", "file": "sha256:back2" }
-                ]
-            },
+            "prompt": {"text": "<hero>", "references": [{"key": "hero", "type": "image", "file": "sha256:hero1"}]},
             "quality": "full",
-            "loop_mode": "bridged",
             "seed": 99
         }))
-        .expect("parse multi-ref bridged full-quality OrbitInput");
-
-        let MinimaxH3PreparedRequest::Orbit(orbit_req) =
-            prepare_orbit_request(&input, (None, None)).expect("prepare orbit")
-        else {
-            panic!("expected Orbit prepared request");
+        .unwrap();
+        let MinimaxH3PreparedRequest::Orbit(req) = prepare_orbit_request(&input, (None, None)).unwrap() else {
+            panic!("not an Orbit");
         };
-        assert_eq!(orbit_req.subject_mention, "hero");
-        assert_eq!(orbit_req.extra_references.len(), 1);
-        assert_eq!(orbit_req.extra_references[0].0, "back_view");
-        assert_eq!(orbit_req.profile, InferenceProfile::Quality);
-        assert_eq!(orbit_req.loop_mode, OrbitLoopMode::Bridged);
-        assert_eq!(
-            MinimaxH3PreparedRequest::Orbit(orbit_req.clone()).default_profile(),
-            InferenceProfile::Quality
-        );
+        let picture = vec![240u8; 64 * 64 * 3];
+        let (_, plan) = prepare_orbit_plan(&req, |_| Ok((64, 64, picture.clone()))).unwrap();
+        let turn = build_orbit_h3_request(&req, &plan, &picture, 64, 64).unwrap();
+        assert!(turn.generate_audio && !turn.export_av_context);
+        assert!(turn.first_frame.is_some() && turn.first_frame == turn.last_frame);
+        assert_eq!((turn.references.len(), turn.num_frames, turn.profile), (1, ORBIT_GENERATED_FRAMES, InferenceProfile::Quality));
+        assert_eq!(turn.warnings, Vec::<String>::new());
+        let tasks = "[keyframe completion + reference generation] ";
+        assert!(turn.effective_prompt.contains(tasks), "{}", turn.effective_prompt);
+        assert_eq!(turn.effective_prompt.replace(tasks, ""), plan.caption);
+    }
 
-        let subject_rgb = vec![240u8; 64 * 64 * 3];
-        let plan = plan_orbit_turn(
-            &orbit_req.subject_mention,
-            &orbit_req.prompt,
-            &subject_rgb,
-            64,
-            64,
-            orbit_req.loop_mode,
-        )
-        .expect("plan orbit turn");
-        assert!(!plan.pin_first_and_last_frame);
-        let turn_req =
-            build_orbit_h3_request(&orbit_req, &plan, &subject_rgb, 64, 64, None).expect("turn req");
-        assert_eq!(turn_req.references.len(), 2, "must forward subject + extra reference view");
-        assert!(!turn_req.generate_audio, "Orbit must disable AudioVAE generation");
-        assert!(!turn_req.hear_source_audio);
-        assert!(!turn_req.export_av_context, "Orbit must not export AVContext");
-        assert!(!turn_req.successor_carry_audio);
-        assert!(!turn_req.needs_audio_vae(), "Orbit must not require AudioVAE");
-        assert_eq!(turn_req.profile, InferenceProfile::Quality);
-        assert!(turn_req.first_frame.is_none(), "Bridged turn shot must be unpinned");
-        assert!(turn_req.last_frame.is_none(), "Bridged turn shot must be unpinned");
-        assert!(turn_req.effective_prompt.contains("ORB360_CW"));
-        assert!(turn_req.effective_prompt.contains("<Picture 2>"));
-
-        // Pinned mode pins both first_frame and last_frame and still disables audio/AVContext.
-        let mut pinned_orbit = (*orbit_req).clone();
-        pinned_orbit.loop_mode = OrbitLoopMode::Pinned;
-        let pinned_plan = plan_orbit_turn(
-            &pinned_orbit.subject_mention,
-            &pinned_orbit.prompt,
-            &subject_rgb,
-            64,
-            64,
-            OrbitLoopMode::Pinned,
-        )
-        .expect("plan pinned");
-        let pinned_req = build_orbit_h3_request(
-            &pinned_orbit,
-            &pinned_plan,
-            &subject_rgb,
-            64,
-            64,
-            Some(InferenceProfile::Aggressive),
-        )
-        .expect("pinned req");
-        assert!(pinned_req.first_frame.is_some() && pinned_req.last_frame.is_some());
-        assert!(!pinned_req.generate_audio && !pinned_req.export_av_context);
-        assert_eq!(pinned_req.profile, InferenceProfile::Aggressive);
-
-        // 5 s Ref2VA `[keyframe completion]` bridge request for Bridged mode: zero extra refs,
-        // first+last keyframes, silent, caller profile, matching mounted `transformer_ref` trunk!
-        let bridge_plan = OrbitBridgedLoopPlan {
-            turn_frame: 356,
-            bridge_start_frame: 326,
-            bridge_span_frames: 30,
-            arc_degrees: 30,
-            tail_psnr_db: 28.5,
-            bridge_prompt: crate::orbit::build_orbit_bridge_prompt(30),
-            bridge_duration_s: ORBIT_BRIDGE_DURATION_S,
-        };
-        let frame_a = vec![10u8; 64 * 64 * 3];
-        let frame_0 = vec![200u8; 64 * 64 * 3];
-        let bridge_req = build_orbit_bridge_h3_request(
-            &orbit_req,
-            &bridge_plan,
-            frame_a.clone(),
-            frame_0.clone(),
-            64,
-            64,
-            None,
-        )
-        .expect("bridge req");
-        assert!(bridge_req.references.is_empty(), "bridge shot must have zero extra Ref2VA refs");
-        assert!(bridge_req.has_ref_anchor);
-        assert_eq!(bridge_req.execution_mode(), H3ExecutionMode::Ref2va);
-        assert_eq!(bridge_req.target_trunk(), MinimaxH3Variant::Ref2va);
-        assert_eq!(bridge_req.qwen3vl_mode_str(), "ref2va");
-        assert!(bridge_req.first_frame.is_some() && bridge_req.last_frame.is_some());
-        assert_eq!(bridge_req.duration_s, 5);
-        assert_eq!(bridge_req.num_frames, H3_MIN_FRAMES);
-        assert!(!bridge_req.generate_audio && !bridge_req.export_av_context && !bridge_req.needs_audio_vae());
-        assert_eq!(bridge_req.profile, InferenceProfile::Quality);
-        assert!(bridge_req.effective_prompt.contains("subject_definitions:"));
-        assert!(bridge_req.effective_prompt.contains("summary:\n[keyframe completion]"));
-        assert!(bridge_req.effective_prompt.contains("retention_analysis:"));
-        assert!(bridge_req.effective_prompt.contains("detailed_description:\n[Shot 1]"));
-        assert!(bridge_req.effective_prompt.contains("about 30 degrees of arc"));
-        assert!(bridge_req.effective_prompt.contains("overall_soundscape:\nN/A"));
-        assert!(bridge_req.effective_prompt.contains("non_diegetic_music:\nN/A"));
-        assert!(
-            !bridge_req.effective_prompt.contains("integrated_multimodal_description:"),
-            "Ref2VA bridge prompt must NOT emit FL2VA integrated_multimodal_description"
-        );
-        assert!(
-            !bridge_req.effective_prompt.contains("How the reference pictures align"),
-            "Ref2VA bridge prompt must NOT emit FL2VA keyframe alignment instruction"
-        );
-
-        // Bare-text fallback also wraps cleanly into Ref2VA section headers.
-        let bare_bridge = MinimaxH3Request::for_orbit_bridge(
-            "[Shot 1] Continue clockwise orbit smoothly.",
-            frame_a,
-            frame_0,
-            64,
-            64,
-            5,
-            99,
-            true,
-            InferenceProfile::Fast,
-        )
-        .expect("bare bridge req");
-        assert_eq!(bare_bridge.target_trunk(), MinimaxH3Variant::Ref2va);
-        assert!(bare_bridge.effective_prompt.contains("summary:\n[keyframe completion]"));
-        assert!(bare_bridge.effective_prompt.contains("detailed_description:\n[Shot 1] Continue clockwise orbit smoothly."));
-        assert!(bare_bridge.effective_prompt.contains("overall_soundscape:\nN/A"));
-        assert!(bare_bridge.effective_prompt.contains("non_diegetic_music:\nN/A"));
-        assert!(!bare_bridge.effective_prompt.contains("integrated_multimodal_description:"));
+    #[test]
+    fn edit_composite_mode_threads_through_request_and_hints() {
+        for (raw, expected) in [
+            (None, VideoCompositeMode::Off),
+            (Some("off"), VideoCompositeMode::Off),
+            (Some("auto"), VideoCompositeMode::Auto),
+            (Some("on"), VideoCompositeMode::On),
+        ] {
+            let mut payload = json!({
+                "plate": "plate_vid",
+                "edit": "character_swap",
+                "prompt": "Replace the dancer on the right."
+            });
+            if let Some(mode) = raw {
+                payload["composite"] = json!(mode);
+            }
+            let input = EditInput::from_wire_value(payload).expect("parse EditInput");
+            let MinimaxH3PreparedRequest::Standard(req) =
+                prepare_edit_request(&input, (None, None)).expect("prepare edit")
+            else {
+                panic!("expected Standard");
+            };
+            assert_eq!(req.composite, expected);
+            let mut hints = EntrypointPrepareHints::typed("edit");
+            req.populate_hints_features(&mut hints);
+            assert_eq!(
+                hints.features.get("composite"),
+                Some(&serde_json::json!(expected.as_wire_str()))
+            );
+        }
     }
 }

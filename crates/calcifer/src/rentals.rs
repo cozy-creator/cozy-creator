@@ -462,6 +462,14 @@ impl Machines {
         }
     }
 
+    /// Rental order `key` buys nothing more, and what it placed is ended: a lock ended what it was for (cl-1733). Known here at once, also
+    /// while Calcifer's own disk refuses to keep that, or the order isn't kept yet.
+    pub(crate) fn call_off(&self, key: &str) {
+        lock(&self.renders).insert(key.to_owned(), Arc::new(|| true));
+        if let Err(error) = self.stop_render_order(key) { warn!("that a rental order was called off isn't kept: {}", error.code); }
+        self.end_waits.notify_waiters();
+    }
+
     /// An order as its asker hears it: its machine once its Hub takes it, or why not.
     async fn rented(self: &Arc<Self>, ask: Ask, fresh: bool) -> Result<Rented, Error> {
         let quote = quote_of(&RentBody::of(&ask)?.quote);
@@ -919,6 +927,7 @@ impl Machines {
         }
         let run = self.ask_run(ask);
         self.unclaim_run_order(&ask.key);
+        lock(&self.renders).remove(&ask.key);
         if let Some(run) = &run {
             let reason = Reason { code: "rental_stopped".into(), message: message.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;
@@ -1506,7 +1515,8 @@ impl Machines {
     /// Collects every `rental-*.pem` path and `rental_id` currently belonging to a live/booting
     /// rental, pending rent/end ask, in-flight `ask_rent` key mint, or live Hub listing so
     /// pruning never deletes an active key or SSH known_hosts entry. Fails closed (`Err`) if
-    /// `state.db` cannot be read so callers skip pruning rather than deleting live artifacts.
+    /// `state.db` cannot be read so callers skip pruning rather than deleting live artifacts. A rental goes from one to the next as this
+    /// reads (cl-1798): so they're read in that order, the order and the machine it becomes in one step.
     fn protected_rental_artifacts(
         &self,
     ) -> Result<
@@ -1521,7 +1531,8 @@ impl Machines {
         for alias in lock(&self.minting_rental_keys).iter() {
             keys.insert(self.home.rental_key(alias));
         }
-        for row in self.store().machines()? {
+        let (rows, asks) = self.store().machines_and_asks()?;
+        for row in rows {
             if row.state == MachineState::Ended {
                 continue;
             }
@@ -1534,7 +1545,7 @@ impl Machines {
                 ids.insert(id);
             }
         }
-        for ask in self.store().pending_asks()? {
+        for ask in asks {
             if let Some(alias) = ask.machine {
                 keys.insert(self.home.rental_key(&alias));
             }
@@ -1597,6 +1608,8 @@ impl Machines {
     /// every active Hub listed cleanly), also sweeps any orphaned `rental-*.pem` and
     /// `ssh/*.known_hosts` files not referenced by any live rental or pending ask.
     pub(crate) fn prune_ended_rental_artifacts(&self, sweep_orphans: bool) {
+        // Listed before what needs them is read: a key made since is none of these.
+        let files = if sweep_orphans { rental_files(&self.home) } else { vec![] };
         let (protected_keys, protected_ids) = match self.protected_rental_artifacts() {
             Ok(sets) => sets,
             Err(e) => {
@@ -1618,9 +1631,7 @@ impl Machines {
                 remove_ssh_known_hosts_if_unprotected(&self.home, id, &protected_ids);
             }
         }
-        if sweep_orphans {
-            prune_orphan_rental_files(&self.home, &protected_keys, &protected_ids);
-        }
+        prune_orphan_rental_files(&self.home, &files, &protected_keys, &protected_ids);
     }
 
     /// Ends one of this controller's machines: a rental at its Hub (`ending` until the Hub affirms
@@ -2435,31 +2446,26 @@ fn remove_ssh_known_hosts_if_unprotected(
     }
 }
 
-/// Sweeps `home.keys()` for orphaned `rental-*.pem` files and `home.ssh()` for orphaned
-/// `*.known_hosts` files not in the active/pending protected sets.
+/// What is in `home.keys()` and `home.ssh()` now.
+fn rental_files(home: &Home) -> Vec<std::path::PathBuf> {
+    let dirs = [home.keys(), home.ssh()].into_iter().filter_map(|dir| std::fs::read_dir(dir).ok());
+    dirs.flat_map(|entries| entries.flatten()).map(|entry| entry.path()).collect()
+}
+
+/// Deletes those of `files` (`rental_files`) that are a rental's key or its `*.known_hosts`, and in neither of the protected sets.
 fn prune_orphan_rental_files(
     home: &Home,
+    files: &[std::path::PathBuf],
     protected_keys: &std::collections::HashSet<std::path::PathBuf>,
     protected_ids: &std::collections::HashSet<String>,
 ) {
-    if let Ok(entries) = std::fs::read_dir(home.keys()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            remove_rental_key_if_unprotected(home, &path, protected_keys);
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(home.ssh()) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if is_ssh_known_hosts_in_ssh_dir(home, &path)
-                && let Some(rental_id) = path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .and_then(|name| name.strip_suffix(".known_hosts"))
-                && !protected_ids.contains(rental_id)
-            {
-                let _ = std::fs::remove_file(&path);
-            }
+    for path in files {
+        remove_rental_key_if_unprotected(home, path, protected_keys);
+        if is_ssh_known_hosts_in_ssh_dir(home, path)
+            && let Some(rental_id) = path.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".known_hosts"))
+            && !protected_ids.contains(rental_id)
+        {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -2709,7 +2715,7 @@ pub(crate) mod tests {
 
         let protected_keys = std::collections::HashSet::from([active_key.clone()]);
         let protected_ids = std::collections::HashSet::from(["rental-live-1".to_owned()]);
-        prune_orphan_rental_files(&home, &protected_keys, &protected_ids);
+        prune_orphan_rental_files(&home, &rental_files(&home), &protected_keys, &protected_ids);
 
         // Protected identity & active rental files survive.
         for path in [
@@ -2814,6 +2820,44 @@ pub(crate) mod tests {
         calcifer.store().delete_ask(&key).unwrap();
         assert!(calcifer.store().ask(&key).unwrap().is_none());
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// cl-1798: Cozy clears away the keys that nothing needs whenever machines are listed, also just as an order is made and becomes a
+    /// machine. That one keeps its key, or nothing could ever be sent to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rental_keeps_its_key_as_its_order_becomes_a_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        std::fs::create_dir_all(home.keys()).unwrap();
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let machines = Machines::start_with_resume(calcifer.clone(), home.clone(), dir.path(), &api::config::Config::default(), false);
+        let aliases: Vec<String> = (0..200).map(|n| format!("rent-{n:08x}")).collect();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            threads.spawn(|| while !done.load(Ordering::Acquire) { machines.prune_ended_rental_artifacts(true); });
+            for alias in &aliases {
+                // As `ask_rent` and `settle_placed_rental` do it.
+                lock(&machines.minting_rental_keys).insert(alias.clone());
+                std::fs::write(home.rental_key(alias), b"its key").unwrap();
+                let ask = Ask {
+                    key: format!("order-{alias}"), kind: AskKind::Rent, hub: "https://tensorhub.com".into(), digest: alias.clone(), body: vec![],
+                    machine: Some(alias.clone()), run: None, state: AskState::Pending, reason: None,
+                };
+                calcifer.store().begin_ask(&ask).unwrap();
+                lock(&machines.minting_rental_keys).remove(alias);
+                let row = MachineRow {
+                    name: alias.clone(), kind: MachineKind::Rental, trust: crate::store::Trust::Own, hub: ask.hub.clone(), rental_id: Some(format!("pr-{alias}")),
+                    endpoint: None, key: home.rental_key(alias), state: MachineState::Booting, served: false, reason: None, tier: None,
+                };
+                calcifer.store().settle_ask(&ask.key, Ok(Some(&row))).unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let lost: Vec<_> = aliases.iter().filter(|alias| !home.rental_key(alias).exists()).collect();
+        assert!(lost.is_empty(), "{} of {} have no key: {lost:?}", lost.len(), aliases.len());
         machines.close();
         calcifer.close();
     }

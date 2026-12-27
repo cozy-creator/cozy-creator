@@ -35,7 +35,8 @@ use strassen::author::{
 };
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::{BakedWeightCacheStats, HardwareBudget, LiveBackendStats};
-use strassen::prelude::{DType, Image, Images, Part, Request, TensorDesc, TextDelta};
+use strassen::llm::prelude::{Part, TextDelta};
+use strassen::prelude::{DType, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
 
 use crate::ctx::{EmittedSidecar, ExecOutcome, InvocationEnv, PreviewFrame, RunProgressSink};
@@ -258,6 +259,7 @@ fn build_text_encode_request(
 
     req.add_special_tokens = spec.special.add_special;
     req.parse_special = spec.special.parse_special;
+    req.fail_on_overflow = spec.overflow == strassen::prelude::Overflow::Fail;
     if spec.drop_prefix > 0 {
         req.drop_idx = spec.drop_prefix as usize;
         req.drop_prefix = None;
@@ -1200,7 +1202,7 @@ impl HostAuthorSession {
     }
 
     /// Remove `role` from the `InvocationEnv::text_encoder()` bridge so `req.encode_text(role, ...)`
-    /// executes natively on-device via the linked `strassen::prelude::Lm` (e.g. `qwen3_vl`).
+    /// executes natively on-device via the linked `strassen::llm::prelude::Lm` (e.g. `qwen3_vl`).
     pub fn without_text_encoder_role(mut self, role: &str) -> Self {
         self.text_encoder_roles.remove(role);
         self
@@ -2142,10 +2144,8 @@ mod tests {
     use crate::text_encoder::TextEncoderService;
     use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::prelude::{
-        Attn, Cache, Causal, GenerateOptions, Generated, ImageEncode, Kv, Lm, LmOut, Media, Ops,
-        Pos, TextEncode, Tokens, Toks,
-    };
+    use strassen::llm::prelude::{Cache, GenerateOptions, Generated, Kv, Lm, LmOut, Pos, Toks};
+    use strassen::prelude::{Attn, Causal, ImageEncode, Media, Ops, TextEncode, Tokens};
 
     fn test_stub_lm_forward<'g>(
         _o: &Ops<'g>,
@@ -2694,12 +2694,6 @@ mod tests {
             .run_request_with(&mut env, 1, &img, |req, img| {
                 Box::pin(async move {
                     assert!(!req.preview_available());
-                    req.offer_preview(&(), |_ops, ()| {
-                        Err(AuthorError::InvalidOp {
-                            op: "should_not_run".into(),
-                            detail: "offer_preview ran when preview_available == false".into(),
-                        })
-                    })?;
                     let err = req.preview(img).unwrap_err();
                     Ok(matches!(err, AuthorError::Unsupported { .. }))
                 })
@@ -2883,7 +2877,8 @@ mod tests {
             CozytensorsConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
             register_global_llm_arch,
         };
-        use strassen::prelude::{Kv, Lm, LmOut, Ops, Pos, Toks};
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::Ops;
         use tensorfs::format::{
             ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
             Tensor as CozyTensor,
@@ -3440,5 +3435,41 @@ mod tests {
         v1_weights.insert_checkpoint("model", v1_ck, None);
         let v1_err = host.mount_plan(&v1_weights, &plan).unwrap_err();
         assert!(v1_err.to_string().contains(V2_REQUIRED_ERROR), "{v1_err}");
+    }
+
+    #[test]
+    fn build_text_encode_request_propagates_overflow_policy() {
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::{Ops, Overflow, TextEncode};
+        fn dummy_forward<'g>(
+            _ops: &Ops<'g>,
+            _toks: &Toks<'g>,
+            _pos: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> strassen::prelude::Result<LmOut<'g>> {
+            Ok(LmOut {
+                logits: None,
+                hidden: None,
+            })
+        }
+        static DUMMY_LM: Lm = Lm {
+            forward: dummy_forward,
+            media: None,
+            draft: None,
+            chat_dialect: None,
+        };
+        let artifacts = ArtifactStore::new();
+        let spec_fail = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Fail);
+        let req_fail = build_text_encode_request(&spec_fail, None, &artifacts).unwrap();
+        assert_eq!(req_fail.max_tokens, 2048);
+        assert!(req_fail.fail_on_overflow);
+
+        let spec_trunc = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Truncate);
+        let req_trunc = build_text_encode_request(&spec_trunc, None, &artifacts).unwrap();
+        assert!(!req_trunc.fail_on_overflow);
     }
 }

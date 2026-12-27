@@ -1,9 +1,12 @@
 //! A function without a model of its own is quoted what those it calls need (cl-1763).
+use std::{sync::Arc, time::Duration};
+
 use api::{calcifer::On, canonical_prompt::EnhancerMode, machine as v1};
+use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
-use crate::enhance::PromptFor;
-use super::{files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::deep};
+use crate::{api::Api, enhance::PromptFor, store::RunJournal as _};
+use super::{Project, assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 const GB: u64 = 1_000_000_000;
@@ -46,7 +49,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         let goes = async |on: &[&str]| {
             let set: Vec<On> = on.iter().map(|name| On::Machine((*name).into())).collect();
-            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], v1::JobSize::default(), 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
+            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], v1::JobSize::default(), 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
             assert!(said.is_empty(), "{said:?}");
             let fetches: Vec<u64> = offers[0].iter().map(|offer| offer.fetch_bytes / GB).collect();
             (chosen.map(|(on, _)| on.to_string()).map_err(|refused| refused.code.clone()), fetches)
@@ -97,4 +100,209 @@ fn an_official_rewriter_is_sent_its_checkpoint_by_name() {
     assert_eq!(sent("minimax-h3-image/generate", false, json!({})), "minimaxai/minimax-h3-image-pe@0.1.0");
     let chosen = json!({"models": {"expander": {"ref": "prunaai/p-h3-image@0.2.2"}}});
     assert_eq!(sent("p-h3-image/generate", false, chosen), "prunaai/p-h3-image@0.2.2:prompt_upsampler");
+}
+
+/// A render whose rewriter has no room waits for it, saying so, as one whose own model has none (cl-1762): it isn't rendered with the
+/// prompt as typed. Once there's room it goes on by itself.
+#[test]
+fn a_render_waits_for_room_for_its_rewriter() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        free(&api, 87);
+        let (target, _) = soon(plain_tests::first_run(&api, &project)).await;
+        assert!(target.contains("prompt-enhancer/enhance"), "{target}");
+        api.down().await.unwrap();
+    });
+}
+
+/// Told to go with its prompt as it was written, it goes with no more room than before, and its record says so. The next render of its box
+/// asks for a rewrite again.
+#[test]
+fn a_render_that_waits_for_its_rewriter_can_go_as_written() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, _) = soon(plain_tests::first_run(&api, &project)).await;
+        assert!(target.contains("minimax-h3"), "{target}");
+        let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
+        assert_eq!(json!(api.calcifer.prompt(&run).unwrap().asked), json!({"rewriter": "off"}));
+        renders(&api, &project, json!({"names": ["Shot"], "on": ["rental"]})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        api.down().await.unwrap();
+    });
+}
+
+/// It goes as soon as Settings say that nothing rewrites prompts.
+#[test]
+fn a_render_that_waits_for_its_rewriter_goes_once_settings_turn_it_off() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        let off = api::calcifer::ConfigSetRequest { key: "calcifer.prompt_enhancer".into(), value: Some("off".into()) };
+        let _ = crate::reports::patch(State(api.clone()), axum::Json(off)).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let (target, _) = soon(plain_tests::first_run(&api, &project)).await;
+        assert!(target.contains("minimax-h3"), "{target}");
+        api.down().await.unwrap();
+    });
+}
+
+/// While it waits it downloads nothing, so another box has the room for its own models, though not for both boxes'.
+#[test]
+fn a_render_that_waits_for_its_rewriter_holds_up_no_other() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["rental"], "no_enhance": true})).await;
+        let goes = async {
+            tokio::select! {
+                (target, _) = plain_tests::first_run(&api, &project) => target,
+                () = async { while held(&project).len() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } } => panic!("it waits too: {:?}", held(&project)),
+            }
+        };
+        let target = soon(goes).await;
+        assert!(target.contains("p-h3-image"), "{target}");
+        assert_eq!(held(&project), [REWRITER_WAITS]);
+        api.down().await.unwrap();
+    });
+}
+
+/// A shot longer than H3 makes in one go needs Qwen4 as well, on its own machine, to divide its words. It waits for room for both together,
+/// says so, and can't go with its words as they are. One whose words are divided on its timeline needs no Qwen4, and goes meanwhile.
+#[test]
+fn a_long_shot_waits_for_room_for_what_divides_it() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        for name in ["Long", "Cut"] {
+            let made = json!({"name": name, "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A cat walks for half a minute.", "duration_s": 30}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        let segments: Vec<Value> = [0, 243, 481, 720].windows(2).map(|at| json!({"start": at[0], "end": at[1], "prompt": "It walks", "ends": "It stands"})).collect();
+        let shot = json!({"id": "a", "start": 0, "end": 720, "cut": true, "prompt": "A cat walks.", "same": {"look": "Anime"}, "segments": segments});
+        let timeline = json!({"fields": {"video_timeline": {"version": 1, "frames": 720, "fps": {"num": 24, "den": 1}, "generate": [shot]}}});
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Cut".into())), Ok(Bytes::from(timeline.to_string()))).await.map(drop).unwrap_or_else(|refused| panic!("{:?}", refused.0));
+
+        let waits = |room: u32| [format!("This needs 43 GB of models, Qwen4 among them, and rental has room for {room} GB.")];
+        renders(&api, &project, json!({"names": ["Long"], "on": ["rental"]})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(held(&project), waits(10));
+        let queued = super::queue(&project, &project.folder.walk_now().unwrap()).remove(0).no_room.unwrap();
+        assert!(queued.rewriter.is_none() && queued.detail.contains("would happen again in each of them"), "{queued:?}");
+        super::as_written(State(api.clone()), Path((project.id.clone(), "Long".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        // Room for Qwen4 alone isn't enough.
+        for (gb, room) in [(88, 38), (60, 10)] {
+            free(&api, gb);
+            soon(async { while held(&project) != waits(room) { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        }
+
+        renders(&api, &project, json!({"names": ["Cut"], "on": ["rental"]})).await;
+        soon(plain_tests::first_run(&api, &project)).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let divides = |number: u64| store.run_by_number(number).unwrap().map(|run| api.calcifer.prompt(&run).unwrap().goes.unwrap().divide);
+        assert_eq!((divides(1), held(&project).len()), (Some(false), 1));
+
+        free(&api, 93);
+        soon(async { while divides(2).is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!((divides(2), held(&project)), (Some(true), vec![]));
+        api.down().await.unwrap();
+    });
+}
+
+const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
+
+/// A project and a rental with room for 10 GB. H3 needs 6 GB there, P-H3-Image as well, and Qwen4 37.
+async fn room_for_10(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+    let (api, project, _) = plain_tests::stage(root).await;
+    rental(&api, "rental", 1, Some(1 << 40));
+    let hub = api.machines.hubs.default_origin();
+    fit::weighs(&hub, crate::vlm::default_qwen4_checkpoint(), 37 * GB);
+    for package in ["minimax-h3", "p-h3-image"] {
+        let interface = api::builtins::find(package).unwrap().interface();
+        let generate = interface.callables.iter().find(|callable| callable.name == "generate").unwrap();
+        let own = generate.models.iter().chain(interface.call_slots(generate)).find(|slot| ["model", "base_model"].contains(&slot.param.as_str())).unwrap();
+        fit::weighs(&hub, own.default.as_deref().unwrap(), 6 * GB);
+    }
+    free(&api, 60);
+    (api, project)
+}
+
+/// `room_for_10`, whose box `Shot` waits for Qwen4. Nobody has rendered `Boat` yet.
+async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Project>) {
+    let (api, project) = room_for_10(root).await;
+    makes(&api, &project, "Boat", "p-h3-image/generate").await;
+    makes(&api, &project, "Shot", "minimax-h3/generate").await;
+    renders(&api, &project, json!({"names": ["Shot"], "on": ["rental"]})).await;
+    let waits = async {
+        while held(&project).is_empty() {
+            assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.run == 0), "it was sent as it was typed");
+            assert!(project.jobs.board().ended.is_none(), "{:?}", project.jobs.board().ended);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    soon(waits).await;
+    assert_eq!(held(&project), [REWRITER_WAITS]);
+    (api, project)
+}
+
+/// Why each box that waits for room does.
+fn held(project: &Project) -> Vec<String> {
+    project.walker.lock().unwrap().unable.values().map(|held| crate::placement::no_room_why(&held.offer).0).collect()
+}
+
+/// The rental has `free` GB of its disk free, and 50 of them stay free.
+fn free(api: &Api, free: u64) {
+    let mut frame = api.machines.frame("rental").unwrap();
+    frame.node.worker_id = "rental's".into();
+    frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: free * GB, reserve_bytes: 50 * GB, ..Default::default() });
+    api.machines.stream_test_frame("rental", frame);
+    api.calcifer.machine_changed();
+}
+
+async fn makes(api: &Arc<Api>, project: &Project, name: &str, tool: &str) {
+    let made = json!({"name": name, "exact": true, "tool": tool, "fields": {"prompt": "A lit street at night."}});
+    let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+}
+
+async fn renders(api: &Arc<Api>, project: &Project, ask: Value) {
+    super::render(api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+}
+
+async fn soon<T>(what: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(300), what).await.expect("it still waits")
+}
+
+/// A render asked for right after the walk planned for another is planned before it's sent (cl-1788): it waits too, as the rental has no
+/// room for its model. Each comes in the moment in which the one before was found to have none.
+#[test]
+fn a_render_that_comes_after_the_plan_waits_for_the_next() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        rental(&api, "rental", 1, Some(1 << 40));
+        fit::weighs(&api.machines.hubs.default_origin(), "prunaai/p-h3-image@0.2.1", 12 * GB);
+        let mut frame = api.machines.frame("rental").unwrap();
+        frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: 10 * GB, ..Default::default() });
+        api.machines.stream_test_frame("rental", frame);
+        let names: Vec<String> = (1..=8).map(|n| format!("shot{n}")).collect();
+        for name in &names {
+            let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": "A lit street at night."}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        for (before, name) in names.iter().enumerate() {
+            let ask = serde_json::from_value(json!({"names": [name], "on": ["rental"], "no_enhance": true})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let waits = async {
+                while project.walker.lock().unwrap().unable.len() <= before {
+                    let walk = project.folder.walk_now().unwrap();
+                    let sent: Vec<&str> = walk.pending.values().filter(|pending| pending.run > 0).map(|pending| pending.asset.as_str()).collect();
+                    assert!(sent.is_empty(), "sent with no plan: {sent:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(300), waits).await.unwrap_or_else(|_| panic!("{name} never waited"));
+        }
+        api.down().await.unwrap();
+    });
 }

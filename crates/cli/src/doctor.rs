@@ -284,11 +284,15 @@ fn captive(client: &Client, checks: &mut Vec<Check>, ended: Option<&Birth>) -> O
 fn disk(name: &str, status: &api::calcifer::MachineStatus) -> Check {
     let room = output::bytes(status.disk_room_bytes);
     let whose = if name == "local" { "this computer".to_owned() } else { name.to_owned() };
+    let leaves = match status.disk_leaves_bytes {
+        0 => String::new(),
+        leaves => format!(" (Cozy leaves {} GB free)", leaves / 1_000_000_000),
+    };
     match status.disk_needs_bytes {
-        0 => Check::ok("disk", format!("{room} of room for models on {whose}")),
+        0 => Check::ok("disk", format!("{room} of room for models on {whose}{leaves}")),
         needs => Check::bad(
             "disk",
-            format!("{room} of room for models on {whose}, and its usual models need {}: free up disk space, or render on a new rental", output::bytes(needs)),
+            format!("{room} of room for models on {whose}{leaves}, and its usual models need {}: free up disk space, or render on a new rental", output::bytes(needs)),
         ),
     }
 }

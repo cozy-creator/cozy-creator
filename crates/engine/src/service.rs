@@ -727,8 +727,10 @@ impl Service {
     /// those executors hold open too (an idle one ended, a busy one's idle construction let go
     /// first), never one in use. What it evicted is the
     /// run's warning. Refused, with the sizes and what would hold it, only when even all of that
-    /// would not fit; a disk it cannot measure is said and not judged.
-    pub(crate) fn room_for(&self, run: &str, missing: u64) -> Result<(), String> {
+    /// would not fit; a disk it cannot measure is said and not judged. On a person's own computer no model goes for another
+    /// unasked: what nobody chose goes, and else it's refused with what the person can do (cl-1762). `cut`: what of it the disk has already,
+    /// by downloads of these that were cut. They go on where they were, unless they have to make room with the rest.
+    pub(crate) fn room_for(&self, run: &str, missing: u64, cut: u64) -> Result<(), String> {
         let Some(store) = self.store().filter(|_| missing > 0) else {
             return Ok(());
         };
@@ -738,9 +740,16 @@ impl Service {
                 crate::private_io::warning(&self.engine, run, format_args!("{text} ({error})"));
             }
         };
-        let free = || crate::reclaim::measure(store.root()).map(|disk| disk.free());
+        // Its caller hears how much they take, as its quote may have counted less.
+        let refused = |why: String| {
+            if let Err(error) = self.engine.needs(run, crate::journal::Account { needs: missing, refused: true, ..Default::default() }) {
+                crate::private_io::failed(&self.engine, run, "what it needed", &error);
+            }
+            why
+        };
+        let free = || crate::reclaim::for_models(&store).map(|disk| disk.free());
         match free() {
-            Ok(free) if free >= missing => return Ok(()),
+            Ok(free) if free >= missing.saturating_sub(cut) => return Ok(()),
             Ok(_) => {}
             Err(error) => {
                 warn(format!("Cozy couldn't check whether this render's models ({}) fit on the disk: {error}", size(missing)));
@@ -750,7 +759,28 @@ impl Service {
         // A run's need comes before every guess at what another may read (cl-905), a caller's too (cl-1104).
         crate::access::drop_guesses();
         crate::ahead::make_way();
-        self.sweep(missing, false);
+        let beyond = crate::reclaim::measure(store.root()).map_or(0, |disk| crate::reclaim::beyond_reserve(&store, &disk));
+        self.sweep(missing.saturating_add(beyond), false);
+        if store.models_leave() > 0 {
+            match store.make_room_for_model(missing) {
+                Ok(made) if !made.evicted.is_empty() => {
+                    let each: Vec<String> = made.evicted.iter().map(|e| format!("{} ({})", e.name, ::api::room::bytes(e.bytes))).collect();
+                    warn(format!("Cozy removed {} to make room for this render's models: fetched ahead, and nothing had used it yet.", each.join(", ")));
+                }
+                Ok(_) => {}
+                Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
+            }
+            return match free().unwrap_or(0) {
+                free if free >= missing => Ok(()),
+                _ => {
+                    // What went for it is free now, and counts no longer as what could go: its next quote mustn't count it twice.
+                    let (idle, loaded) = self.letting();
+                    let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &crate::reclaim::every_idle(&loaded) };
+                    crate::reclaim::measure_reclaimable(&store, &letting, 1);
+                    Err(refused(format!("machine_disk_full: {}", crate::reclaim::no_room(&store, missing))))
+                }
+            };
+        }
         let room = match store.room() {
             Ok(room) => room,
             Err(error) => {
@@ -788,11 +818,11 @@ impl Service {
             held.sort_by(|a, b| b.0.cmp(&a.0));
             let held: Vec<String> = held.into_iter().take(3).map(|(_, said)| said).collect();
             let in_use = if held.is_empty() { String::new() } else { format!(" Still in use: {}.", held.join("; ")) };
-            return Err(format!(
+            return Err(refused(format!(
                 "machine_disk_full: This machine's disk doesn't have room for this render's models. They need {} more, and Cozy can free only {} \
                  ({past}, plus {} in models nothing queued or running needs).{in_use}{}",
-                size(missing), size((now + evictable).saturating_sub(below)), size(evictable), crate::reclaim::advice(store.root(), missing)
-            ));
+                size(missing), size((now + evictable).saturating_sub(below)), size(evictable), crate::reclaim::advice(&store, missing)
+            )));
         }
         // The machine's figure beside Status's, which the quote judged it by: one rule (`reclaim::frees`), so they agree.
         tracing::info!(run = run, "disk: room check: {} short for its models, {} can be freed here (Status's figure: {})", size(short),
@@ -820,7 +850,8 @@ impl Service {
     /// a model a queued or running job also holds. Waits, as long as `RELEASE_WAIT`, for what they let go to leave the store's
     /// holds. The models they held, by name.
     fn free_executor_holds(&self, store: &crate::storage::Store, incoming: u64) -> Vec<String> {
-        let Some(pool) = self.pool() else {
+        // Where models share the disk (`Store::share_disk`) none of them goes for it, so nothing is won.
+        let Some(pool) = self.pool().filter(|_| store.models_leave() == 0) else {
             return vec![];
         };
         let idle = pool.idle_executors();
@@ -923,6 +954,22 @@ impl Service {
             tracing::warn!("process {pid} still held the models it was told to let go {} s later: they stay", RELEASE_WAIT.as_secs());
         }
         names
+    }
+
+    /// Executors let go of model `name`, which no call of theirs reads, for it to be removed: as long as one has its files open they keep
+    /// their room on the disk (cl-1762). Returns once they have.
+    pub(crate) fn let_go_of(&self, name: &str) {
+        let (Some(pool), Some(store)) = (self.pool(), self.store()) else { return };
+        let Ok(Some(model)) = store.get_ref(name) else { return };
+        let headers: BTreeSet<String> = model.roots().into_iter()
+            .filter_map(|tree| store.tree(tree).ok()?.header().ok().map(|(_, header)| header.sha256.clone()))
+            .collect();
+        for (pid, models) in pool.executor_models() {
+            let which: Vec<String> = models.idle.iter().filter(|(_, held)| held.iter().any(|header| headers.contains(header))).map(|(c, _)| c.clone()).collect();
+            if !which.is_empty() && !pool.release_constructions(pid, &which, "its model is removed") {
+                tracing::warn!("process {pid} still holds {name}, which is removed: its room on the disk is free once it lets go of it");
+            }
+        }
     }
 
     fn store(&self) -> Option<Arc<crate::storage::Store>> {
@@ -1110,9 +1157,10 @@ impl Service {
                             self.waits_for(&key, &record, &reason, false, &mut waiting);
                             self.engine.waiting(&record.id, Some(reason))?;
                         }
-                        crate::access::Ready::Failed(error) => {
+                        crate::access::Ready::Failed(error, short) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            let failed = self.engine.refuse(&record.id, code, reason.to_owned());
+                            let failure = crate::journal::Failure { needs_bytes: short, ..crate::journal::Failure::machine(code, reason) };
+                            let failed = self.engine.refuse_as(&record.id, failure);
                             if let Some(calls) = &calls { calls.ended(&record.id); }
                             failed?;
                         }
@@ -1560,6 +1608,22 @@ fn gist(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What could go for a download is measured anew before a render is refused. Else its next quote counts what went for it twice, and it's
+    /// sent and refused again (cl-1762).
+    #[test]
+    fn a_render_is_refused_by_what_the_disk_has_now() {
+        const OLD: u64 = 99_000_000_001;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        store.share_disk(1 << 60, |_| true);
+        let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
+        *service.publisher.lock().unwrap() = Some(crate::published::Publisher::new(crate::origin::Machine::new(store, None).unwrap()));
+        crate::reclaim::measured(crate::reclaim::Usage { reclaimable: OLD, ..Default::default() });
+        let why = service.room_for("run", 2_000_000_000, 0).unwrap_err();
+        assert!(why.starts_with("machine_disk_full: This needs 2 GB of models, and this computer has no more room."), "{why}");
+        assert_ne!(crate::reclaim::usage().unwrap().reclaimable, OLD);
+    }
 
     /// A rental's runs are all projects', so its log says nothing of what one waits for, or that it goes.
     #[test]

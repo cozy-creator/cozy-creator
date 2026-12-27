@@ -574,6 +574,9 @@ pub(crate) struct Account {
     pub has: u64,
     pub needs: u64,
     pub extras: u64,
+    /// The disk had no room for its needs, and none of them came for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their
@@ -2898,6 +2901,7 @@ impl Journal {
                 origin: 3,
                 code: "preparation_interrupted".into(),
                 message: "the machine restarted while this run was preparing; run it again".into(),
+                needs_bytes: 0,
             };
             let ended = self.end_preparation(&id, Outcome::Failed(failure));
             if ended.as_ref().is_err_and(private_journal::lacks) {
@@ -4539,6 +4543,10 @@ pub(crate) struct Failure {
     pub origin: u8,
     pub code: String,
     pub message: String,
+    /// The bytes of its models still to come as another run's took the disk's room (`access::Fetch::missed`); of one that had no room from
+    /// the start, `Account::refused` says it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub needs_bytes: u64,
 }
 impl Failure {
     pub(crate) fn executor(terminal: &str, origin: &str, code: &str, message: &str) -> Self {
@@ -4554,6 +4562,7 @@ impl Failure {
             origin,
             code: code.to_string(),
             message: message.to_string(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn machine(code: &str, message: impl Into<String>) -> Self {
@@ -4563,6 +4572,7 @@ impl Failure {
             origin: 3,
             code: code.into(),
             message: message.into(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn folder_gone() -> Self {
@@ -4575,6 +4585,7 @@ impl Failure {
             origin: 3,
             code: "executor_invalidated".into(),
             message: why.into(),
+            needs_bytes: 0,
         }
     }
     pub(crate) fn custody(why: &str) -> Self {
@@ -4584,6 +4595,7 @@ impl Failure {
             origin: 4,
             code: "result_custody_failed".into(),
             message: why.into(),
+            needs_bytes: 0,
         }
     }
     /// As a run's record keeps it, for a person to read.

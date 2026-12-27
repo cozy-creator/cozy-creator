@@ -1297,7 +1297,7 @@ impl Runs {
                     } else {
                         3
                     };
-                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message };
+                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message, needs_bytes: 0 };
                     this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
                 }
             };
@@ -1742,7 +1742,7 @@ impl Runs {
             // 'downloading weights... installing...' but those are just phases it's skipping").
             let engine = &self.service.engine;
             let waits: std::sync::Mutex<std::collections::BTreeMap<String, crate::activity::Waiting>> = std::sync::Mutex::default();
-            let room = |absent| self.service.room_for(id, absent);
+            let room = |absent, cut| self.service.room_for(id, absent, cut);
             let warn = |warning: &str| {
                 if let Err(error) = engine.append_warning(id, warning) {
                     crate::private_io::warning(engine, id, format_args!("{warning} ({error})"));
@@ -2068,11 +2068,11 @@ impl Runs {
                     false => call_order(&record),
                 });
                 let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub.clone(), order);
-                let room = |missing| self.service.room_for(id, missing);
+                let room = |missing, cut| self.service.room_for(id, missing, cut);
                 // What came before its install comes on until its executor asks; else its extras come now, behind every run's
                 // needs, while they fit on the disk beside them (Paul, 11-12: never waited on).
                 let before = early.take();
-                let free = crate::reclaim::Disk::measure(self.publisher.store().root()).map_or(0, |disk| disk.free());
+                let free = crate::reclaim::for_models(self.publisher.store()).map_or(0, |disk| disk.free());
                 let guess: &dyn Fn(u32) -> u64 = &|rank| self.order_guess(id, rank);
                 let extras = match before {
                     Some(_) => None,
@@ -2177,13 +2177,9 @@ impl Runs {
             };
             let mut moved = tensorfs::fetch::Landed::default();
             if !reads.needed.is_empty() || !reads.extras.is_empty() {
-                let fits = |absent: u64| {
-                    let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
-                    match absent > free {
-                        true => Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
-                            crate::reclaim::size(absent), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), absent)))),
-                        false => Ok(()),
-                    }
+                let fits = |absent: u64, cut: u64| match absent.saturating_sub(cut) > crate::reclaim::for_models(self.publisher.store())?.free() {
+                    true => Err(refused("machine_disk_full", crate::reclaim::no_room(self.publisher.store(), absent))),
+                    false => Ok(()),
                 };
                 let (sure, guess) = (|rank| self.order(id, &spec, rank), |rank| self.order_guess(id, rank));
                 // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
@@ -2349,16 +2345,17 @@ impl Runs {
     /// all in the download line.
     #[allow(clippy::too_many_arguments)]
     fn download(&self, hub: Option<hub::Source>, reads: &crate::access::Needs, order: (&dyn Fn(u32) -> u64, &dyn Fn(u32) -> u64),
-        room: impl FnOnce(u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
+        room: impl FnOnce(u64, u64) -> Result<(), Refused>, stoppable: &Stoppable, id: &str, wanted: &dyn Fn()) -> Result<tensorfs::fetch::Landed, Refused> {
         let fetch = crate::access::Fetch::new(self.publisher.machine().clone(), hub, u64::MAX);
         let (engine, caller) = (&self.service.engine, self.service.engine.run_name(id));
         crate::ahead::lines(caller.sent_as(), &fetch, reads);
         let free = match reads.extras.is_empty() {
             true => 0,
-            false => crate::reclaim::Disk::measure(self.publisher.store().root())?.free(),
+            false => crate::reclaim::for_models(self.publisher.store())?.free(),
         };
         let lined = fetch.lined(reads, order.0, order.1, free)?;
-        room(lined.account.needs)?;
+        let (under_way, cut) = fetch.set_aside(&lined);
+        room(lined.account.needs.saturating_sub(under_way), cut)?;
         for note in &lined.held_back {
             if let Err(error) = self.service.engine.append_warning(id, note) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
@@ -2382,7 +2379,7 @@ impl Runs {
             false => {
                 let text = e.to_string();
                 match crate::access::code_of(&text) {
-                    ("machine_disk_full", why) => refused("machine_disk_full", crate::reclaim::advised(why, self.publisher.store().root(), 0)),
+                    ("machine_disk_full", why) => refused("machine_disk_full", crate::reclaim::advised(why, self.publisher.store(), 0)),
                     (code, why) => refused(code, why),
                 }
             }
@@ -2460,7 +2457,7 @@ impl Runs {
             self.record_reads(id, None, &reads.needed);
         }
         crate::ahead::lines(caller.sent_as(), fetch, reads);
-        let free = crate::reclaim::Disk::measure(self.publisher.store().root())?.free();
+        let free = crate::reclaim::for_models(self.publisher.store())?.free();
         // Preserve `priority::STARTED` when `fetch` belongs to an active GPU family (e.g.
         // `Runs::prefetch` with `family.is_some()`), rather than downgrading it into a queued-root
         // SRDF band via the parent's root_seq.
@@ -2470,13 +2467,11 @@ impl Runs {
         };
         let lined = fetch.lined_sized(reads, &sure, &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
-        let needed = lined.account.needs.saturating_sub(fetch.under_way(&lined));
+        let (under_way, cut) = fetch.set_aside(&lined);
+        let needed = lined.account.needs.saturating_sub(under_way);
         match ahead {
-            false => self.service.room_for(id, needed).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
-            true if needed > free => {
-                return Err(refused("machine_disk_full", format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}",
-                    crate::reclaim::size(needed), crate::reclaim::size(free), crate::reclaim::advice(self.publisher.store().root(), needed))));
-            }
+            false => self.service.room_for(id, needed, cut).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
+            true if needed.saturating_sub(cut) > free => return Err(refused("machine_disk_full", crate::reclaim::no_room(self.publisher.store(), needed))),
             true => {}
         }
         for note in &lined.held_back {
@@ -2665,7 +2660,7 @@ impl Runs {
                 // `downloaded` is all the function may read on this disk once its warm run ends, its on-demand models'
                 // too, so its first call waits on no download (cl-790). Room is made for it as for a run.
                 if let (Level::Downloaded, Some(plan)) = (item.level, &plan) {
-                    let room = |absent| self.service.room_for(id, absent)
+                    let room = |absent, cut| self.service.room_for(id, absent, cut)
                         .map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")));
                     let reads = crate::access::Needs { needed: plan.read(), ..Default::default() };
                     let (sure, guess) = (|rank| self.order(id, spec, rank), |rank| self.order_guess(id, rank));
@@ -3809,7 +3804,7 @@ impl Runs {
                 &run_stop,
                 move |stop| {
                     fetch_machine
-                        .objects(&fetch_remote, &fetch_absent, crate::origin::priority::EMERGENCY, &stop)
+                        .weights(&fetch_remote, &fetch_absent, crate::origin::priority::EMERGENCY, &stop)
                         .map(|_| ())
                 },
             );
@@ -4014,22 +4009,32 @@ mod model_need_tests {
         let opens = || open_private(&runs, &project, &marker.token, "actor").unwrap();
         opens();
         let accepted = || engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap();
-        std::thread::scope(|threads| {
-            // Whoever asks the folder waits for its answer here, until the run is accepted.
-            let silent = Silent::at(&view);
+        // Whoever asks the folder waits for its answer here, until the run is accepted. One that got all its answers before that has ended, or
+        // was refused as two shared one, and another is sent.
+        let silent = Silent::at(&view);
+        let goes = |n: usize| std::thread::scope(|threads| {
             let spec = Spec { local_private: Some(project.clone()), journaled: b"{}".to_vec(), ..asked_of("", json!({}), &[], (true, "")) };
-            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).map(drop));
-            loop {
-                let mut asks = silent.looked();
-                if !accepted().is_empty() {
-                    std::fs::remove_file(&at).unwrap();
-                    break;
+            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", &format!("run{n}"), spec)).map(drop));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let caught = loop {
+                assert!(std::time::Instant::now() < until, "nobody asks for the folder of a run that was accepted");
+                match silent.looks() {
+                    Ok(_asks) if !accepted().is_empty() => {
+                        std::fs::remove_file(&at).unwrap();
+                        break true;
+                    }
+                    Ok(mut asks) => {
+                        silent.again();
+                        std::io::Write::write_all(&mut asks, &held).unwrap();
+                    }
+                    Err(_) if sent.is_finished() && accepted().is_empty() => break false,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 }
-                silent.again();
-                std::io::Write::write_all(&mut asks, &held).unwrap();
-            }
-            sent.join().unwrap().unwrap();
+            };
+            let _ = sent.join().unwrap();
+            caught
         });
+        assert!((0..100).any(goes), "each run ended before its folder went");
         let run = accepted().remove(0);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while engine.owns_key(&engine.run_key(&run)) {
@@ -4037,9 +4042,13 @@ mod model_need_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::fs::write(&at, &held).unwrap();
-        opens();
-        // Taken up, it ends: nothing it was sent with says what to run.
-        assert_eq!(engine.get(&run).unwrap().state, crate::journal::State::Failed);
+        // Taken up, it ends: nothing it was sent with says what to run. One that opens the project just as the run is let go finds it open, and
+        // the next one takes the run up.
+        while engine.get(&run).unwrap().state != crate::journal::State::Failed {
+            assert!(std::time::Instant::now() < until, "nothing took it up: {:?}", engine.get(&run).unwrap().state);
+            opens();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.

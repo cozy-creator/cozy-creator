@@ -70,6 +70,7 @@ import type {
   Quote,
   Renamed,
   RentalSku,
+  RemovedModel,
   RentalSkus,
   Rented,
   Run,
@@ -92,7 +93,6 @@ import type {
   VaultEvent,
   WorkNow,
   WorkSay,
-  Function as CozyFunction,
 } from "./calcifer"
 import { readEvents } from "./events"
 import type { MachineLogName, Rent } from "../types"
@@ -689,7 +689,7 @@ export class Client {
     names: string[],
     on: string[],
     key: string,
-    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "returned">,
+    also: Pick<Runs, "character_look" | "video_span" | "pickup" | "takes" | "gpus" | "agreed" | "question" | "pasted" | "returned">,
     write: WriteInTurn,
   ): Promise<Asked> {
     return this.write("POST", `${project(id)}/runs`, { names, on, ...also }, key, write)
@@ -698,11 +698,6 @@ export class Client {
   /** What a render of `names` on `new:<card>` would rent, one rental for all it sends, and its price; `null`: it sends nothing to a machine (cl-1066). */
   renderQuote(id: string, names: string[], on: string, also: Partial<Pick<Runs, "character_look" | "video_span" | "gpus" | "n" | "pickup" | "question" | "returned">> = {}): Promise<RunQuote | null> {
     return this.write("POST", `${project(id)}/render-quotes`, { names, on: [on], ...also })
-  }
-
-  /** Cozy's functions, as a model is told of them (cl-1486). */
-  functions(id: string): Promise<CozyFunction[]> {
-    return this.json(`${project(id)}/functions`)
   }
 
   /** Has chat `name` go on working on the project, answered with what it's doing then (cl-1486). */
@@ -898,6 +893,11 @@ export class Client {
   /** These assets' queued work dropped and their runs canceled. */
   cancelRender(id: string, names: string[], once?: AbortSignal): Promise<unknown> {
     return this.write("POST", `${project(id)}/cancel`, { names }, undefined, { once })
+  }
+
+  /** Asset `name`'s renders that wait for room for their prompt's rewriter go with the prompt as it was written (cl-1762). */
+  async asWritten(id: string, name: string, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
   }
 
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
@@ -1180,6 +1180,11 @@ export class Client {
 
   rentalQuote(order: Rent): Promise<Quote> {
     return this.write("POST", "/v1/rental-quotes", { kind: "rent", ...order })
+  }
+
+  /** A model's downloaded copies leave a machine, never the Hub. One a run there reads is refused. */
+  removeModel(machine: string, model: string): Promise<RemovedModel> {
+    return this.write("POST", `/v1/machines/${encodeURIComponent(machine)}/models/remove`, { model })
   }
 
   rent(order: Rent, agreed: Agreed, key: string): Promise<Rented> {

@@ -11,6 +11,7 @@
 //!   `Distributed::broadcast_plan`, `Drop`-safe background Rayon stitching bounded by
 //!   `with_bounded_media_pool`, and direct P2P `send_bytes` / `recv_bytes` (`<= 64 MiB` chunks).
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -19,6 +20,10 @@ use serde::{Deserialize, Serialize};
 use strassen::author::tile::log_tile_step_down;
 use strassen::prelude::*;
 use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
+use strassen_media::fit::DeliveredFrameSlicer;
+use strassen_media::mux::{
+    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
+};
 use strassen_media::tiling::{
     CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
     denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
@@ -1130,20 +1135,42 @@ fn gather_follower_slices<S>(
     let frame_bytes = pix_h.saturating_mul(pix_w).saturating_mul(3).max(1);
     let frames_per_chunk = (TILED_VAE_GATHER_CHUNK_BYTES / frame_bytes).max(1);
     let t_start = Instant::now();
+    // Defer local blend/denorm/sink errors until ALL followers' deterministic P2P sends have been
+    // drained via matching `recv_bytes` calls so no follower can deadlock inside `ncclSend`.
+    let mut sink_err: Option<AuthorError> = None;
 
     for peer in 1..win_plan.active_ranks() {
         let layout = SliceFrameLayout::compute(temporal, pix_h, pix_w, out_c, &win_plan.slice_for_rank(peer))?;
         if layout.head_f32_frames > 0 {
             let head_f32 = recv_f32_p2p(req, peer, layout.head_f32_bytes / 4, "head_f32")?;
-            let prev = prev_ov.take().ok_or_else(|| tiled_err("p2p_gather", format!("missing overlap before peer {peer}")))?;
-            let head_sh = [1, out_c, layout.head_f32_frames, pix_h, pix_w];
-            if let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
-                let blended = blend_f32(&prev.0, &prev.1, &head_f32, &head_sh, temporal.frame_overlap, -3)
-                    .map_err(|e| tiled_err("blend_seam", e))?;
-                emit_ncthw_f32_to_rgb8(blended, temporal.output_frames.saturating_sub(emitted), plan.pixel_mean, plan.pixel_std)
-            })? {
-                emitted += ch.num_frames;
-                on_frames(state, ch)?;
+            if sink_err.is_none() {
+                match prev_ov.take() {
+                    Some(prev) => {
+                        let head_sh = [1, out_c, layout.head_f32_frames, pix_h, pix_w];
+                        match with_bounded_media_pool(win_plan.world_size, || {
+                            let blended = blend_f32(&prev.0, &prev.1, &head_f32, &head_sh, temporal.frame_overlap, -3)
+                                .map_err(|e| tiled_err("blend_seam", e))?;
+                            emit_ncthw_f32_to_rgb8(
+                                blended,
+                                temporal.output_frames.saturating_sub(emitted),
+                                plan.pixel_mean,
+                                plan.pixel_std,
+                            )
+                        }) {
+                            Ok(Some(ch)) => {
+                                emitted += ch.num_frames;
+                                if let Err(err) = on_frames(state, ch) {
+                                    sink_err = Some(err);
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => sink_err = Some(err),
+                        }
+                    }
+                    None => {
+                        sink_err = Some(tiled_err("p2p_gather", format!("missing overlap before peer {peer}")));
+                    }
+                }
             }
         }
         let mut recvd = 0usize;
@@ -1154,14 +1181,23 @@ fn gather_follower_slices<S>(
             if raw.len() != take * frame_bytes {
                 return Err(tiled_err("p2p_gather", format!("peer {peer} RGB8 len {} != {}", raw.len(), take * frame_bytes)));
             }
-            emitted += take;
-            on_frames(state, Rgb8FrameChunk { num_frames: take, height: pix_h, width: pix_w, data: raw })?;
+            if sink_err.is_none() {
+                emitted += take;
+                if let Err(err) = on_frames(state, Rgb8FrameChunk { num_frames: take, height: pix_h, width: pix_w, data: raw }) {
+                    sink_err = Some(err);
+                }
+            }
             recvd += take;
         }
         if layout.tail_f32_frames > 0 {
             let tail = recv_f32_p2p(req, peer, layout.tail_f32_bytes / 4, "tail_f32")?;
-            prev_ov = Some((tail, vec![1, out_c, layout.tail_f32_frames, pix_h, pix_w]));
+            if sink_err.is_none() {
+                prev_ov = Some((tail, vec![1, out_c, layout.tail_f32_frames, pix_h, pix_w]));
+            }
         }
+    }
+    if let Some(err) = sink_err {
+        return Err(err);
     }
     if let Some(ov) = prev_ov.take()
         && let Some(ch) = with_bounded_media_pool(win_plan.world_size, || {
@@ -1424,9 +1460,303 @@ where
     }
 }
 
+// ============================================================================
+// 5. Distributed Tiled VAE Decode -> MP4 Sink
+// ============================================================================
+
+/// Rank-0 MP4 streaming sink configuration for [`decode_tiled_distributed_to_mp4`].
+pub struct DistributedMp4Sink<'a> {
+    /// Its `output_path` lies in a folder of the run's own: a file there is overwritten, and gone if the run fails.
+    pub mp4_cfg: Mp4StreamWriterConfig,
+    /// Optional stereo F32 PCM (`(left, right)`) aligned to `[deliver_start_frame..deliver_end_frame)`.
+    pub audio: Option<(&'a [f32], &'a [f32])>,
+    /// Inclusive first decoded frame index to deliver (`0 <= deliver_start_frame < deliver_end_frame`).
+    pub deliver_start_frame: usize,
+    /// Exclusive last decoded frame index to deliver (`<= temporal.output_frames`).
+    /// When `None`, delivers through `temporal.output_frames`.
+    pub deliver_end_frame: Option<usize>,
+}
+
+impl<'a> DistributedMp4Sink<'a> {
+    pub fn new(mp4_cfg: Mp4StreamWriterConfig) -> Self {
+        Self {
+            mp4_cfg,
+            audio: None,
+            deliver_start_frame: 0,
+            deliver_end_frame: None,
+        }
+    }
+
+    pub fn with_audio(mut self, audio: Option<(&'a [f32], &'a [f32])>) -> Self {
+        self.audio = audio;
+        self
+    }
+
+    pub fn with_frame_range(mut self, start_frame: usize, end_frame: usize) -> Self {
+        self.deliver_start_frame = start_frame;
+        self.deliver_end_frame = Some(end_frame);
+        self
+    }
+}
+
+/// Deletes an MP4 that never got finished.
+struct UnfinishedMp4(Option<PathBuf>);
+
+impl Drop for UnfinishedMp4 {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn start_mp4(cfg: &Mp4StreamWriterConfig, audio: Option<(&[f32], &[f32])>) -> AuthorResult<Mp4StreamWriter> {
+    let path = &cfg.output_path;
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Err(tiled_err("decode_tiled_distributed_to_mp4", format!("the MP4 needs a file to go to, not {path:?}")));
+    }
+    Mp4StreamWriter::start(cfg.clone(), audio).map_err(|e| tiled_err("Mp4StreamWriter::start", e))
+}
+
+/// Active rank-0 streaming MP4 state. `writer` drops before `unfinished`, so that ffmpeg has ended when its file goes.
+struct ActiveMp4Sink<'a> {
+    mp4_cfg: Mp4StreamWriterConfig,
+    audio: Option<(&'a [f32], &'a [f32])>,
+    deliver_start_u32: u32,
+    deliver_end_u32: u32,
+    sample_frames_u32: u32,
+    expected_delivered: usize,
+    slicer: DeliveredFrameSlicer,
+    writer: Option<Mp4StreamWriter>,
+    unfinished: UnfinishedMp4,
+}
+
+impl<'a> ActiveMp4Sink<'a> {
+    fn start(sink: DistributedMp4Sink<'a>, sample_frames: usize) -> AuthorResult<Self> {
+        if !ffmpeg_available() {
+            return Err(tiled_err(
+                "decode_tiled_distributed_to_mp4",
+                "ffmpeg is required on PATH for BT.709 H.264/AAC MP4 muxing",
+            ));
+        }
+        let deliver_start = sink.deliver_start_frame;
+        let deliver_end = sink.deliver_end_frame.unwrap_or(sample_frames);
+        if deliver_start >= deliver_end || deliver_end > sample_frames {
+            return Err(tiled_err(
+                "decode_tiled_distributed_to_mp4",
+                format!(
+                    "invalid delivered frame window [{deliver_start}..{deliver_end}) for sample_frames={sample_frames}"
+                ),
+            ));
+        }
+        let deliver_start_u32 = u32::try_from(deliver_start).map_err(|_| {
+            tiled_err("decode_tiled_distributed_to_mp4", "deliver_start_frame overflows u32")
+        })?;
+        let deliver_end_u32 = u32::try_from(deliver_end).map_err(|_| {
+            tiled_err("decode_tiled_distributed_to_mp4", "deliver_end_frame overflows u32")
+        })?;
+        let sample_frames_u32 = u32::try_from(sample_frames).map_err(|_| {
+            tiled_err("decode_tiled_distributed_to_mp4", "sample_frames overflows u32")
+        })?;
+        let writer = start_mp4(&sink.mp4_cfg, sink.audio)?;
+
+        Ok(Self {
+            unfinished: UnfinishedMp4(Some(sink.mp4_cfg.output_path.clone())),
+            mp4_cfg: sink.mp4_cfg,
+            audio: sink.audio,
+            deliver_start_u32,
+            deliver_end_u32,
+            sample_frames_u32,
+            expected_delivered: deliver_end - deliver_start,
+            slicer: DeliveredFrameSlicer::new(deliver_start_u32, deliver_end_u32, sample_frames_u32),
+            writer: Some(writer),
+        })
+    }
+
+    fn reset_for_retry(&mut self) -> AuthorResult<()> {
+        self.slicer = DeliveredFrameSlicer::new(
+            self.deliver_start_u32,
+            self.deliver_end_u32,
+            self.sample_frames_u32,
+        );
+        // The ffmpeg before has to end first: the next one writes to the same file.
+        drop(self.writer.take());
+        self.writer = Some(start_mp4(&self.mp4_cfg, self.audio)?);
+        Ok(())
+    }
+
+    fn finish(mut self) -> AuthorResult<Mp4WriteSummary> {
+        let delivered = self
+            .slicer
+            .finish()
+            .map_err(|e| tiled_err("DeliveredFrameSlicer::finish", e))? as usize;
+        if delivered != self.expected_delivered {
+            return Err(tiled_err(
+                "decode_tiled_distributed_to_mp4",
+                format!("delivered {delivered} frames != expected {}", self.expected_delivered),
+            ));
+        }
+        let summary = self
+            .writer
+            .take()
+            .expect("Mp4StreamWriter active on finish")
+            .finish_verified(self.expected_delivered)
+            .map_err(|e| tiled_err("Mp4StreamWriter::finish_verified", e))?;
+        self.unfinished.0 = None;
+        Ok(summary)
+    }
+}
+
+/// Distributed temporal+spatial tiled VAE decode streaming directly into a BT.709 H.264/AAC MP4 on rank 0 (and returning
+/// `Ok(None)` on followers).
+///
+/// Validates frame range, ffmpeg availability, and output path upfront (signalling `all_true(false)` on distributed rank-0
+/// error so followers never hang), runs `Mp4StreamWriter` on the request thread to preserve `Sign::of_this_run()` progress
+/// accounting, and starts slicer and MP4 anew on any collective rank-0/follower OOM retry. The file is deleted unless
+/// `slicer.finish()` and `writer.finish_verified()` both succeed.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_tiled_distributed_to_mp4<'r, 'm, S, F>(
+    req: &mut Request<'r>,
+    rank0_plan: Option<TiledVaePlan>,
+    rank0_oom: Option<TiledVaeOomPolicy>,
+    local_vae_ready: bool,
+    wire_dtype: DType,
+    rank0_z_denorm_f32: Option<(&[f32], [usize; 5])>,
+    rank0_mp4: Option<DistributedMp4Sink<'m>>,
+    state: &mut S,
+    mut on_reset: impl FnMut(&mut S) -> AuthorResult<()>,
+    mut on_delivered_chunk: impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<Rgb8FrameChunk>,
+    mut decode_tile_batch: F,
+) -> AuthorResult<Option<Mp4WriteSummary>>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    req.check_cancelled()?;
+    let rank_cfg = req.distributed().rank();
+    let (is_dist, is_leader) = (rank_cfg.is_distributed(), rank_cfg.rank == 0);
+
+    let active_mp4 = if is_leader {
+        let init = (|| {
+            let sink = rank0_mp4.ok_or_else(|| {
+                tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing rank0_mp4")
+            })?;
+            let plan = rank0_plan.as_ref().ok_or_else(|| {
+                tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing rank0_plan")
+            })?;
+            let temporal = plan.temporal.as_ref().ok_or_else(|| {
+                tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing temporal plan")
+            })?;
+            ActiveMp4Sink::start(sink, temporal.output_frames)
+        })();
+        match init {
+            Ok(active) => Some(active),
+            Err(err) => {
+                if is_dist {
+                    let _ = req.distributed().all_true(false);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    struct Mp4DecodeState<'m, 'u, S> {
+        mp4: Option<ActiveMp4Sink<'m>>,
+        user: &'u mut S,
+    }
+
+    let mut mp4_state = Mp4DecodeState {
+        mp4: active_mp4,
+        user: state,
+    };
+
+    let _ = decode_tiled_distributed(
+        req,
+        rank0_plan,
+        rank0_oom,
+        local_vae_ready,
+        wire_dtype,
+        rank0_z_denorm_f32,
+        &mut mp4_state,
+        |st| {
+            on_reset(st.user)?;
+            if let Some(mp4) = st.mp4.as_mut() {
+                mp4.reset_for_retry()?;
+            }
+            Ok(())
+        },
+        |st, chunk| {
+            let Some(mp4) = st.mp4.as_mut() else {
+                return Ok(());
+            };
+            let chunk_frames = u32::try_from(chunk.num_frames).map_err(|_| {
+                tiled_err("decode_tiled_distributed_to_mp4", "decoded chunk frame count overflows u32")
+            })?;
+            let range = mp4.slicer.push_range(chunk_frames);
+            if range.is_empty() {
+                return Ok(());
+            }
+            let delivered_chunk = if range.start == 0 && range.end == chunk.num_frames {
+                chunk
+            } else {
+                let frame_bytes = chunk
+                    .width
+                    .checked_mul(chunk.height)
+                    .and_then(|px| px.checked_mul(3))
+                    .ok_or_else(|| {
+                        tiled_err("decode_tiled_distributed_to_mp4", "chunk RGB8 frame byte size overflow")
+                    })?;
+                let lo = range.start.checked_mul(frame_bytes).ok_or_else(|| {
+                    tiled_err("decode_tiled_distributed_to_mp4", "chunk RGB8 slice start overflow")
+                })?;
+                let hi = range.end.checked_mul(frame_bytes).ok_or_else(|| {
+                    tiled_err("decode_tiled_distributed_to_mp4", "chunk RGB8 slice end overflow")
+                })?;
+                let slice = chunk.data.get(lo..hi).ok_or_else(|| {
+                    tiled_err(
+                        "decode_tiled_distributed_to_mp4",
+                        format!("chunk RGB8 len {} < [{lo}..{hi})", chunk.data.len()),
+                    )
+                })?;
+                Rgb8FrameChunk {
+                    num_frames: range.len(),
+                    width: chunk.width,
+                    height: chunk.height,
+                    data: slice.to_vec(),
+                }
+            };
+            let out_chunk = on_delivered_chunk(st.user, delivered_chunk)?;
+            if out_chunk.num_frames != range.len() {
+                return Err(tiled_err(
+                    "decode_tiled_distributed_to_mp4",
+                    format!(
+                        "on_delivered_chunk changed frame count from {} to {}",
+                        range.len(),
+                        out_chunk.num_frames
+                    ),
+                ));
+            }
+            mp4.writer
+                .as_mut()
+                .expect("Mp4StreamWriter initialized before streaming decode")
+                .push_rgb8_chunk_owned(out_chunk.data, out_chunk.num_frames)
+                .map_err(|e| tiled_err("Mp4StreamWriter::push_rgb8_chunk_owned", e))
+        },
+        async |req, st, tiles, tile_shape| decode_tile_batch(req, st.user, tiles, tile_shape).await,
+    )
+    .await?;
+
+    match mp4_state.mp4.take() {
+        Some(mp4) => Ok(Some(mp4.finish()?)),
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
@@ -1957,6 +2287,295 @@ mod tests {
         assert_eq!(fast.len(), ref_vals.len());
         for (i, (&a, &b)) in fast.iter().zip(&ref_vals).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "F32 stitch_host_tiles mismatch at {i}: {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn distributed_mp4_sink_recovers_from_follower_oom_rejects_empty_and_leaves_no_unfinished_file() {
+        use strassen_media::mux::{Mp4AudioConfig, Mp4Reader};
+
+        if !ffmpeg_available() {
+            return;
+        }
+        let temporal = CausalTemporalDecodePlan::with_params(12, 17, 4, 3).unwrap();
+        let total_frames = temporal.output_frames; // 39 frames across 2 windows
+        let shape = [1usize, 3, 12, 4, 4];
+        let z = vec![0.15_f32; shape.iter().product()];
+        let plan = TiledVaePlan {
+            pix_h: 64,
+            pix_w: 64,
+            out_channels: 3,
+            spatial_ratio: 16,
+            tile_size_px: None,
+            min_overlap_px: 0,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 1,
+            temporal: Some(temporal),
+            pixel_mean: [0.5; 3],
+            pixel_std: [0.5; 3],
+        };
+        let oom = TiledVaeOomPolicy {
+            max_retries: 2,
+            gather_ephemera_headroom_bytes: 0,
+            ..Default::default()
+        };
+        let list_dir_entries = |dir: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // (a) W=2 follower OOM triggers collective retry resetting slicer & MP4 writer with exact
+        //     non-duplicate sliced frame count and audio.
+        let dir_ok = tempfile::tempdir().unwrap();
+        let out_ok = dir_ok.path().join("ok.mp4");
+        let (deliver_start, deliver_end) = (5usize, total_frames - 4);
+        let expected_delivered = deliver_end - deliver_start;
+        let audio_len = ((expected_delivered as f64 / 24.0) * 32_000.0).round() as usize;
+        let left = vec![0.1_f32; audio_len];
+        let right = vec![-0.1_f32; audio_len];
+        let follower_oom_once = AtomicUsize::new(0);
+        let r0_resets = AtomicUsize::new(0);
+
+        let (res, _, _, _) = run_gang(2, |rank, req| {
+            let mut cfg = Mp4StreamWriterConfig::new(&out_ok, 64, 64).with_preset("ultrafast");
+            cfg.fps = 24;
+            cfg.audio = Mp4AudioConfig { sample_rate: 32_000, bitrate_kbps: 128 };
+            let sink = DistributedMp4Sink::new(cfg)
+                .with_audio(Some((&left, &right)))
+                .with_frame_range(deliver_start, deliver_end);
+            block_on(decode_tiled_distributed_to_mp4(
+                req,
+                (rank == 0).then(|| plan.clone()),
+                (rank == 0).then_some(oom),
+                true,
+                DType::Bf16,
+                (rank == 0).then_some((&z, shape)),
+                (rank == 0).then_some(sink),
+                &mut 0usize,
+                |seen| {
+                    *seen = 0;
+                    if rank == 0 {
+                        r0_resets.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok(())
+                },
+                |seen, ch| {
+                    *seen += ch.num_frames;
+                    Ok(ch)
+                },
+                async |_, _, _, sh| {
+                    if rank == 1 && follower_oom_once.fetch_add(1, Ordering::SeqCst) == 0 {
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory {
+                            location: "follower_mp4_oom".into(),
+                            requested_bytes: 512 << 20,
+                            available_bytes: 64 << 20,
+                            short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                        }));
+                    }
+                    let ot = sh[2] * 4;
+                    HostTensor::from_f32(
+                        &vec![0.0_f32; sh[0] * 3 * ot * 64 * 64],
+                        [sh[0], 3, ot, 64, 64],
+                    )
+                },
+            ))
+        });
+        assert_eq!(r0_resets.load(Ordering::SeqCst), 1);
+        let summary = res[0].as_ref().unwrap().as_ref().expect("rank 0 summary");
+        assert!(res[1].as_ref().unwrap().is_none(), "follower returns Ok(None)");
+        assert_eq!(summary.output_path, out_ok);
+        assert_eq!(summary.frames_written, expected_delivered);
+        assert_eq!(summary.audio_samples_written, audio_len);
+        assert!(summary.has_audio);
+        let probe = Mp4Reader::probe(&out_ok).unwrap();
+        assert_eq!(probe.frame_count, Some(expected_delivered as u64));
+        assert!(probe.has_audio);
+        assert_eq!(list_dir_entries(dir_ok.path()), vec!["ok.mp4".to_owned()]);
+
+        // (b) Zero-delivered-frame and out-of-range windows fail fast on W=2 without hanging
+        //     followers and without creating a file.
+        for (s, e) in [(0usize, 0usize), (10, 10), (0, total_frames + 1)] {
+            let dir_bad = tempfile::tempdir().unwrap();
+            let out_bad = dir_bad.path().join("bad.mp4");
+            let (bad_res, _, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&out_bad, 64, 64).with_preset("ultrafast"),
+                )
+                .with_frame_range(s, e);
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, ch| Ok(ch),
+                    async |_, _, _, _| -> AuthorResult<HostTensor> {
+                        panic!("decode must not run on invalid delivery range")
+                    },
+                ))
+            });
+            assert!(matches!(bad_res[0], Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(bad_res[1], Ok(None)));
+            assert!(!out_bad.exists());
+            assert!(list_dir_entries(dir_bad.path()).is_empty());
+        }
+
+        // (c) The unfinished file is gone after OOM exhaustion, cancellation, or chunk-transform failure.
+        for fail_mode in ["oom_exhausted", "cancelled", "chunk_err"] {
+            let dir_fail = tempfile::tempdir().unwrap();
+            let out_fail = dir_fail.path().join("never_finished.mp4");
+            let oom_0 = TiledVaeOomPolicy { max_retries: 0, ..oom };
+            let (fail_res, _, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&out_fail, 64, 64).with_preset("ultrafast"),
+                );
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom_0),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, ch| {
+                        if fail_mode == "chunk_err" {
+                            Err(tiled_err("test_chunk", "injected mux sink error"))
+                        } else {
+                            Ok(ch)
+                        }
+                    },
+                    async |_, _, _, sh| {
+                        match fail_mode {
+                            "oom_exhausted" if rank == 1 => Err(AuthorError::Exec(
+                                ExecError::OutOfMemory {
+                                    location: "exhaust".into(),
+                                    requested_bytes: 512 << 20,
+                                    available_bytes: 0,
+                                    short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                                },
+                            )),
+                            "cancelled" => Err(AuthorError::Cancelled),
+                            _ => {
+                                let ot = sh[2] * 4;
+                                HostTensor::from_f32(
+                                    &vec![0.0_f32; sh[0] * 3 * ot * 64 * 64],
+                                    [sh[0], 3, ot, 64, 64],
+                                )
+                            }
+                        }
+                    },
+                ))
+            });
+            assert!(fail_res[0].is_err(), "{fail_mode} must fail on rank 0");
+            assert!(
+                list_dir_entries(dir_fail.path()).is_empty(),
+                "{fail_mode} must leave nothing behind, found {:?}",
+                list_dir_entries(dir_fail.path())
+            );
+        }
+
+        // (d) Upfront path hardening: empty path and existing directory fail fast on W=2 before
+        //     any GPU decode and without hanging followers.
+        let dir_path_check = tempfile::tempdir().unwrap();
+        for bad_path in [PathBuf::new(), dir_path_check.path().to_path_buf()] {
+            let (path_res, path_bus, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&bad_path, 64, 64).with_preset("ultrafast"),
+                );
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, ch| Ok(ch),
+                    async |_, _, _, _| -> AuthorResult<HostTensor> {
+                        panic!("decode must not run on invalid final output path")
+                    },
+                ))
+            });
+            assert!(matches!(path_res[0], Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(path_res[1], Ok(None)));
+            assert_eq!(path_bus.p2p_sends.load(Ordering::SeqCst), 0);
+            assert!(list_dir_entries(dir_path_check.path()).is_empty());
+        }
+
+        // (e) W=2 P2P drain safety: rank-0 sink error during peer 1's slice (`deliver_start_frame`
+        //     past rank 0's 17-frame window, hitting both peer 1's seam at 17 and RGB8 at 22) must
+        //     still drain ALL of peer 1's deterministic P2P sends so peer 1 finishes cleanly with
+        //     0 leftover queue items and no unfinished file.
+        for deliver_start in [17usize, 22usize] {
+            let dir_drain = tempfile::tempdir().unwrap();
+            let out_drain = dir_drain.path().join("peer1_sink_err.mp4");
+            let (drain_res, drain_bus, _, _) = run_gang(2, |rank, req| {
+                let sink = DistributedMp4Sink::new(
+                    Mp4StreamWriterConfig::new(&out_drain, 64, 64).with_preset("ultrafast"),
+                )
+                .with_frame_range(deliver_start, total_frames);
+                block_on(decode_tiled_distributed_to_mp4(
+                    req,
+                    (rank == 0).then(|| plan.clone()),
+                    (rank == 0).then_some(oom),
+                    true,
+                    DType::Bf16,
+                    (rank == 0).then_some((&z, shape)),
+                    (rank == 0).then_some(sink),
+                    &mut (),
+                    |_| Ok(()),
+                    |_, _| Err(tiled_err("peer1_sink", "injected sink failure on peer 1")),
+                    async |_, _, _, sh| {
+                        let ot = sh[2] * 4;
+                        HostTensor::from_f32(
+                            &vec![0.0_f32; sh[0] * 3 * ot * 64 * 64],
+                            [sh[0], 3, ot, 64, 64],
+                        )
+                    },
+                ))
+            });
+            assert!(
+                matches!(
+                    drain_res[0],
+                    Err(AuthorError::InvalidOp { ref op, .. }) if op == "tiled_vae::peer1_sink"
+                ),
+                "rank 0 must return peer1_sink error for deliver_start={deliver_start}, got {:?}",
+                drain_res[0]
+            );
+            assert!(
+                matches!(drain_res[1], Ok(None)),
+                "peer 1 must finish all P2P sends cleanly without hanging for deliver_start={deliver_start}"
+            );
+            assert!(
+                drain_bus.p2p_sends.load(Ordering::SeqCst) >= 2,
+                "peer 1 must send both head_f32 and rgb8"
+            );
+            assert!(
+                drain_bus
+                    .p2p
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .all(VecDeque::is_empty),
+                "rank 0 must drain every peer-1 P2P send cleanly with 0 leftover queue items"
+            );
+            assert!(
+                list_dir_entries(dir_drain.path()).is_empty(),
+                "must leave nothing behind, found {:?}",
+                list_dir_entries(dir_drain.path())
+            );
         }
     }
 }

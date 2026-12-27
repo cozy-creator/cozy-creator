@@ -54,7 +54,7 @@ struct Watching {
     actor: VerifiedActor,
     private: Option<api::machine::LocalPrivateStorage>,
     vault_scope: Option<String>,
-    read: Arc<Mutex<Option<(u64, Held)>>>,
+    read: Arc<Mutex<Option<((u64, (u64, u64)), Held)>>>,
     changes: tokio::sync::watch::Receiver<u64>,
     last: Option<v1::StatusFrame>,
     looked: bool,
@@ -65,7 +65,8 @@ struct Watching {
 
 /// The whole picture, sent again whenever it changes, until the caller leaves: read each `BUSY_LOOK` while something
 /// goes, else on the next event or after `IDLE_LOOK`. What the engine records (runs, environments, the warm set,
-/// models) is read again only after engine activity; each look otherwise reads what the process holds in memory and the
+/// models) is read again only after engine activity, or once the store's models are others (`held_models::news`: one fetched ahead is no
+/// activity, and its disk's free space is read each time); each look otherwise reads what the process holds in memory and the
 /// disk's free space. Every read is on the blocking pool: a disk the machine's run saturates slows its Status, never
 /// the API's own threads.
 pub(crate) fn watch(
@@ -201,7 +202,7 @@ async fn look(
             }
             // Read before the records: activity meanwhile is read again at the next look. Observations count: a queued root's
             // `bytes_left` is its weights' progress (cl-1185).
-            let epoch = runs.service.engine.observed_epoch();
+            let epoch = blocking(&runs, |runs| Ok((runs.service.engine.observed_epoch(), crate::held_models::news(runs.service.engine.store.root())))).await?;
             let kept = read.lock().unwrap().clone();
             let held = match kept.filter(|(at, _)| *at == epoch) {
                 Some((_, held)) => held,
@@ -430,6 +431,7 @@ async fn pictured(
             .as_deref()
             .map(|pool| pool.gpu_status_overlays())
             .unwrap_or_default();
+        crate::reclaim::seen_cut(runs.service.engine.store.cut().unwrap_or(0));
         let mut frame = picture(&identity, held, resident, &overlays);
         if let Some((sha256, schema_hash)) = pool.as_deref().map(|pool| pool.sidecar_identity()) {
             frame.node.sidecar_sha256 = sha256;
@@ -603,7 +605,7 @@ fn picture(
             .collect(),
         environments,
         warm,
-        disk: disk(&identity.store),
+        disk: disk(&identity.store, if lifecycle.is_local() { crate::reclaim::OWN_COMPUTER } else { 0 }),
         models: models.models,
         webrtc: identity.webrtc_bound.map(|bound| {
             let cert_der = identity
@@ -632,7 +634,7 @@ fn picture(
     }
 }
 
-fn disk(path: &std::path::Path) -> Option<v1::Disk> {
+fn disk(path: &std::path::Path, models_leave: u64) -> Option<v1::Disk> {
     let disk = crate::reclaim::measure(path).ok()?;
     crate::reclaim::seen_free(disk.available);
     let usage = crate::reclaim::usage().unwrap_or_default();
@@ -643,7 +645,7 @@ fn disk(path: &std::path::Path) -> Option<v1::Disk> {
         environments_bytes: usage.environments,
         runtime_bytes: usage.runtime,
         runs_bytes: usage.runs,
-        reserve_bytes: disk.reserve(),
+        reserve_bytes: disk.reserve().max(models_leave),
         reclaimable_bytes: usage.reclaimable,
     })
 }

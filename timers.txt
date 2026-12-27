@@ -47,6 +47,7 @@ crates/calcifer/src/prefetch.rs | Lists::send | elapsed_cmp | PINNED | n | prefe
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::drop | busy_timeout | wait | a | restore SQLite busy_timeout after guard exits
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::restore | busy_timeout | wait | a | restore SQLite busy_timeout on explicit release
 crates/calcifer/src/project/db.rs | BusyTimeoutGuard::zero | busy_timeout | ZERO | a | disable SQLite busy_timeout during non-blocking WAL checkpoint
+crates/calcifer/src/project/db.rs | begin_wal_anew | busy_timeout | READERS | a | a long WAL's restart waits this long on its readers, then a later save tries again
 crates/calcifer/src/project/fit.rs | checkpoint | elapsed_cmp | KEPT | n | checkpoint fit estimate cache TTL
 crates/calcifer/src/project/fit.rs | checkpoint | tokio::timeout | HUB_LATE | a | single-call Hub checkpoint size lookup with local fallback
 crates/calcifer/src/project/fit.rs | estimate | tokio::timeout | ESTIMATED | a | single-call fit estimate bound with local fallback
@@ -66,6 +67,7 @@ crates/calcifer/src/project/purge.rs | start | tokio::timeout | wait | d | wake 
 crates/calcifer/src/project/vault.rs | create_new | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before locking new vault
 crates/calcifer/src/project/vault.rs | end_if_gone | elapsed_cmp | 30s | e | post-unmount retry window to clean up runtime folder
 crates/calcifer/src/project/vault.rs | end_moved | instant_deadline | LOCK_DRAIN | e | vault transition drain bound before ending a moved project's view
+crates/calcifer/src/project/vault.rs | end_unrecorded | tokio::timeout | FORCE_ASK | e | bounded ask to stop a project's runs as it locks without its disk; one that doesn't answer hears of it as its scope locks
 crates/calcifer/src/project/vault.rs | force_close | tokio::timeout | FORCE_ASK | e | bounded ask to close handles during forced vault lock
 crates/calcifer/src/project/vault.rs | lock_lapsed | instant_deadline | LOCK_FORCE | e | grace bound after vault lock deadline lapses
 crates/calcifer/src/project/vault.rs | lock_lapsed#2 | instant_deadline | LOCK_LAPSED_SLICE | n | poll slice while checking lapsed vault lock

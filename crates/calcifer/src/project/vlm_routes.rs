@@ -538,7 +538,7 @@ struct EnhanceAssetRequest {
     on: Vec<::api::calcifer::On>,
 }
 
-fn resolve_tool_interface(
+pub(super) fn resolve_tool_interface(
     api: &Api,
     tool_id: &str,
 ) -> Option<(String, String, String, ::api::interface::Interface)> {
@@ -766,6 +766,12 @@ pub(super) async fn enhance_asset(
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
+    // The page lets go of the rewrite before this one as it asks for this one: once that has gone, its run is being stopped.
+    let turn = asked.speculative.then(|| project.ahead.lock().expect("ahead lock").entry(canonical_name.clone()).or_default().clone());
+    let _turn = match turn {
+        Some(turn) => Some(turn.lock_owned().await),
+        None => None,
+    };
 
     let prompt = PromptFor {
         package: &package,
@@ -791,7 +797,7 @@ pub(super) async fn enhance_asset(
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
-        EnhanceOutcome::Skipped { note } => Ok(Json(json!({
+        EnhanceOutcome::Skipped { note, .. } => Ok(Json(json!({
             "status": "skipped",
             "model_key": model_key,
             "note": note,

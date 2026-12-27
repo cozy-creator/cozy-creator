@@ -224,9 +224,9 @@ const fn qwen35_recipe(
     }
 }
 
-const RECIPES: &[RecipeSpec] = &[
-    qwen35_recipe("q8_0", "Q8_0", "sha256:3a9434f0ef680e7c4b3ff5774d885292137bc1b9ad7aaf126e22227147ff05d9", &[]),
-    qwen35_recipe("q4_k", "Q4_K", "sha256:a5716e2d88870c425238cd2b42245976924049757f7f0106b7d9a9128a8c4700", &[("model.blk.*.ffn_*", "ggml.q4_k"), ("model.layers.*.mlp.*", "ggml.q4_k")]),
+pub(super) const RECIPES: &[RecipeSpec] = &[
+    qwen35_recipe("q8_0", "Q8_0", "sha256:8015befa22b458a5df8ca19d3fb2c64a62226ef95e005d11a608c21eca18d6a8", &[]),
+    qwen35_recipe("q4_k", "Q4_K", "sha256:26eab08a942f0aa9e0b3dad99d90bccf91a83e31dc346e4c47604af552fd2509", &[("model.blk.*.ffn_*", "ggml.q4_k"), ("model.layers.*.mlp.*", "ggml.q4_k")]),
 ];
 
 /// Canonical specification for `_/qwen3.5`.

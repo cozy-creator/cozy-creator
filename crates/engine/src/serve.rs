@@ -280,6 +280,7 @@ fn run_machine(
     }
     let zero_trace = !lifecycle.is_local();
     let (_owner_lock, store_writer, store) = own(&engine, &layout.store, zero_trace, holder.as_deref())?;
+    if lifecycle.is_local() { crate::reclaim::share(&store); }
     if holder.is_some() {
         take_over_install_locks(&generations);
     }
@@ -1009,7 +1010,14 @@ mod tests {
 
         // Once the last writable store handle drops, takeover acquires real OS locks and excludes C.
         drop(store_a);
-        let (lock_b, writer_b, store_b) = own(&state_root, &store_root, false, Some("stuck pid 99")).unwrap();
+        // A process that another test starts just then holds its locks too, until it runs its own program.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (lock_b, writer_b, store_b) = loop {
+            match own(&state_root, &store_root, false, Some("stuck pid 99")) {
+                Err(why) if why.kind() == io::ErrorKind::AlreadyExists && std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(5)),
+                owned => break owned.unwrap(),
+            }
+        };
         let err_c = own(&state_root, &store_root, false, None).unwrap_err();
         assert_eq!(err_c.kind(), io::ErrorKind::AlreadyExists);
         drop((lock_b, writer_b, store_b));

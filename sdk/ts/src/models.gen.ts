@@ -61,6 +61,9 @@ export type ModelTarget =
   | "flux.3-klein/image"
   | "flux.3-klein/quantize"
   | "flux.3-klein/upscale"
+  | "ideogram-4-6/generate"
+  | "ideogram-4-6/image"
+  | "ideogram-4-6/quantize"
   | "minimax-h3/edit"
   | "minimax-h3/fl2va_segment"
   | "minimax-h3/generate"
@@ -94,7 +97,9 @@ export type ModelTarget =
   | "qwen4/caption"
   | "qwen4/quantize"
   | "qwen4/write"
+  | "relayvsr/quantize"
   | "relayvsr/upscale"
+  | "seedvr2/quantize"
   | "seedvr2/upscale"
   | "seedvr2/upscale_image"
 ;
@@ -115,6 +120,11 @@ export const MODEL_TARGETS = {
     image: "flux.3-klein/image",
     quantize: "flux.3-klein/quantize",
     upscale: "flux.3-klein/upscale",
+  },
+  ideogram_4_6: {
+    generate: "ideogram-4-6/generate",
+    image: "ideogram-4-6/image",
+    quantize: "ideogram-4-6/quantize",
   },
   minimax_h3: {
     edit: "minimax-h3/edit",
@@ -168,9 +178,11 @@ export const MODEL_TARGETS = {
     write: "qwen4/write",
   },
   relayvsr: {
+    quantize: "relayvsr/quantize",
     upscale: "relayvsr/upscale",
   },
   seedvr2: {
+    quantize: "seedvr2/quantize",
     upscale: "seedvr2/upscale",
     upscale_image: "seedvr2/upscale_image",
   },
@@ -276,6 +288,39 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["flux-3-klein", "flux3-klein"],
+  },
+  "ideogram-4-6/generate": {
+    target: "ideogram-4-6/generate",
+    package: "ideogram-4-6",
+    function: "generate",
+    title: "Ideogram 4.6",
+    summary: "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
+  },
+  "ideogram-4-6/image": {
+    target: "ideogram-4-6/image",
+    package: "ideogram-4-6",
+    function: "image",
+    title: "Ideogram 4.6",
+    summary: "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
+  },
+  "ideogram-4-6/quantize": {
+    target: "ideogram-4-6/quantize",
+    package: "ideogram-4-6",
+    function: "quantize",
+    title: "Ideogram 4.6",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
   },
   "minimax-h3/edit": {
     target: "minimax-h3/edit",
@@ -640,6 +685,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["qwen-4"],
   },
+  "relayvsr/quantize": {
+    target: "relayvsr/quantize",
+    package: "relayvsr",
+    function: "quantize",
+    title: "RelayVSR",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["relay-vsr"],
+  },
   "relayvsr/upscale": {
     target: "relayvsr/upscale",
     package: "relayvsr",
@@ -650,6 +706,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "video",
     internal: false,
     aliases: ["relay-vsr"],
+  },
+  "seedvr2/quantize": {
+    target: "seedvr2/quantize",
+    package: "seedvr2",
+    function: "quantize",
+    title: "SeedVR2 7B",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
   },
   "seedvr2/upscale": {
     target: "seedvr2/upscale",
@@ -759,6 +826,33 @@ export interface Flux3KleinUpscaleRequest {
   seed?: number | null;
 }
 
+/** Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing. */
+export interface Ideogram46GenerateRequest {
+  prompt?: ModelPromptInput;
+  aspect_ratio?: string | null;
+  megapixels?: number | null;
+  seed?: number | null;
+  steps?: number | null;
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+}
+
+/** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
+export interface Ideogram46ImageRequest {
+  prompt?: ModelPromptInput;
+  aspect_ratio?: string | null;
+  megapixels?: 1 | 2 | 4 | 8 | 16;
+  seed?: number | null;
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+}
+
+/** Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface Ideogram46QuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
+}
+
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
@@ -769,6 +863,7 @@ export interface MinimaxH3EditRequest {
   duration_s?: number | null;
   turbo?: boolean;
   quality?: "fast" | "standard" | "full";
+  composite?: "off" | "auto" | "on";
   seed?: number | null;
 }
 
@@ -897,7 +992,6 @@ export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   quality?: "fast" | "standard" | "full";
-  loop_mode?: "pinned" | "bridged";
   seed?: number | null;
 }
 
@@ -970,6 +1064,8 @@ export interface PromptEnhancerEnhanceRequest {
   loras?: string[];
   /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
   inferable_params?: JsonValue[];
+  /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
+  seed?: number | null;
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */
@@ -1255,6 +1351,14 @@ export interface Qwen4WriteRequest {
   draft_policy?: string | null;
 }
 
+/** Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface RelayvsrQuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
+}
+
 /** Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`. */
 export interface RelayvsrUpscaleRequest {
   video: ModelMediaInput;
@@ -1262,6 +1366,14 @@ export interface RelayvsrUpscaleRequest {
   seed?: number;
   aspect_ratio?: string | null;
   window_size?: number;
+}
+
+/** Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface Seedvr2QuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
 }
 
 /** Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio. */
@@ -1300,6 +1412,9 @@ export interface ModelRequestMap {
   "flux.3-klein/image": Flux3KleinImageRequest;
   "flux.3-klein/quantize": Flux3KleinQuantizeRequest;
   "flux.3-klein/upscale": Flux3KleinUpscaleRequest;
+  "ideogram-4-6/generate": Ideogram46GenerateRequest;
+  "ideogram-4-6/image": Ideogram46ImageRequest;
+  "ideogram-4-6/quantize": Ideogram46QuantizeRequest;
   "minimax-h3/edit": MinimaxH3EditRequest;
   "minimax-h3/fl2va_segment": MinimaxH3Fl2vaSegmentRequest;
   "minimax-h3/generate": MinimaxH3GenerateRequest;
@@ -1333,7 +1448,9 @@ export interface ModelRequestMap {
   "qwen4/caption": Qwen4CaptionRequest;
   "qwen4/quantize": Qwen4QuantizeRequest;
   "qwen4/write": Qwen4WriteRequest;
+  "relayvsr/quantize": RelayvsrQuantizeRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
+  "seedvr2/quantize": Seedvr2QuantizeRequest;
   "seedvr2/upscale": Seedvr2UpscaleRequest;
   "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
 }
@@ -1392,6 +1509,11 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly ideogram_4_6: {
+    readonly generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1444,9 +1566,11 @@ export interface CozyModels {
     readonly write: <TJson = JsonValue>(input?: Qwen4WriteRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly relayvsr: {
+    readonly quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly seedvr2: {
+    readonly quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -1469,6 +1593,11 @@ export function createModels(client: CozyClient): CozyModels {
       image: <TJson = JsonValue>(input?: Flux3KleinImageRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/upscale", { ...options, input: toRawInput(input) }),
+    },
+    ideogram_4_6: {
+      generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/generate", { ...options, input: toRawInput(input) }),
+      image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/image", { ...options, input: toRawInput(input) }),
+      quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/quantize", { ...options, input: toRawInput(input) }),
     },
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),
@@ -1522,9 +1651,11 @@ export function createModels(client: CozyClient): CozyModels {
       write: <TJson = JsonValue>(input?: Qwen4WriteRequest, options?: ModelCallOptions) => client.run<TJson>("qwen4/write", { ...options, input: toRawInput(input) }),
     },
     relayvsr: {
+      quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
     },
     seedvr2: {
+      quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
       upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
     },

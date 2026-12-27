@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use cozy_model_catalog::models::{qwen3, qwen3_5, qwen4};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 use strassen_model::{
     LlmAskRequest, LlmPromptTurnRequest, TextBatchOutput, TextOutput, TypedEntrypointPackage,

@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{
@@ -403,22 +404,37 @@ pub(crate) fn gdn_body_with_gate<'g>(
             (beta_raw, alpha)
         };
 
-    let beta = b.sigmoid(beta_raw)?;
+    // Keep GDN decay gate `g`, update rate `beta`, and unit-L2 normalized `q`/`k` strictly in
+    // `F32` into `DeltaNet` across BOTH prefill and decode (`cr-672` [P1-5], matching HF
+    // `modeling_qwen3_5.py:433-651`, `llama.cpp`, and `Pass F_GDN_F32`). On decode (`rows <= 8`),
+    // `Pass F_GDN_DECAY` and `Pass F_GDN_F32` fold these casts away with zero overhead.
+    let beta_in = if n_dtype != DType::F32 {
+        b.cast(beta_raw, DType::F32)?
+    } else {
+        beta_raw
+    };
+    let beta = b.sigmoid(beta_in)?;
+    let alpha_f32 = if n_dtype != DType::F32 {
+        b.cast(alpha, DType::F32)?
+    } else {
+        alpha
+    };
     let gate = if b.has_weight("ssm_a_log") {
         // HF Qwen3.5 stores raw `A_log`: `gate = -exp(A_log) * softplus(alpha + dt_bias)`.
-        b.gdn_decay_gate(alpha, "ssm_a_log", "ssm_dt.bias")?
+        b.gdn_decay_gate(alpha_f32, "ssm_a_log", "ssm_dt.bias")?
     } else {
-        // GGUF Qwen3.5 stores pre-exponentiated negative `ssm_a = -exp(A_log)`.
-        let alpha_shape = b.shape(alpha)?;
+        // GGUF Qwen3.5 stores pre-exponentiated negative `ssm_a = -exp(A_log)` in F32; never
+        // downcast `ssm_dt.bias` or `ssm_a` to BF16!
+        let alpha_shape = b.shape(alpha_f32)?;
         let mut param_shape = vec![1usize; alpha_shape.len()];
         param_shape[alpha_shape.len() - 1] = hv;
 
-        let dt_bias = b.weight_tensor("ssm_dt.bias", &[hv], n_dtype)?;
+        let dt_bias = b.weight_tensor("ssm_dt.bias", &[hv], DType::F32)?;
         let dt_bias = b.expand(b.reshape(dt_bias, param_shape.clone())?, &alpha_shape)?;
-        let ssm_a = b.weight_tensor("ssm_a", &[hv], n_dtype)?;
+        let ssm_a = b.weight_tensor("ssm_a", &[hv], DType::F32)?;
         let ssm_a = b.expand(b.reshape(ssm_a, param_shape)?, &alpha_shape)?;
 
-        let sp = b.softplus(b.add(alpha, dt_bias)?)?;
+        let sp = b.softplus(b.add(alpha_f32, dt_bias)?)?;
         b.mul(ssm_a, sp)?
     };
 
@@ -453,10 +469,20 @@ pub(crate) fn gdn_body_with_gate<'g>(
     let k_heads = b.reshape(k_flat, [batch, seq_len, hk, d])?;
     let v_heads = b.reshape(v_flat, [batch, seq_len, hv, d])?;
 
+    let q_heads_f32 = if n_dtype != DType::F32 {
+        b.cast(q_heads, DType::F32)?
+    } else {
+        q_heads
+    };
+    let k_heads_f32 = if n_dtype != DType::F32 {
+        b.cast(k_heads, DType::F32)?
+    } else {
+        k_heads
+    };
     let eps_over_d = c.rms_norm_eps / (d as f32);
     let inv_sqrt_d = 1.0_f32 / (d as f32).sqrt();
-    let q_norm = b.scale(b.rms_norm("gdn_q_norm", q_heads, eps_over_d)?, inv_sqrt_d)?;
-    let k_norm = b.scale(b.rms_norm("gdn_k_norm", k_heads, eps_over_d)?, inv_sqrt_d)?;
+    let q_norm = b.scale(b.rms_norm("gdn_q_norm", q_heads_f32, eps_over_d)?, inv_sqrt_d)?;
+    let k_norm = b.scale(b.rms_norm("gdn_k_norm", k_heads_f32, eps_over_d)?, inv_sqrt_d)?;
 
     // HF Qwen3.5 grouped value attention (`modeling_qwen3_5.py:370`) repeats each Q/K head across
     // `Hv / Hk` consecutive V heads (`h_k = h_v / ratio`), whereas GGML `gated_delta_net` indexes

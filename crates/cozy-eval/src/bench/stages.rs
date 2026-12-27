@@ -7,6 +7,7 @@ use std::{collections::BTreeMap, fmt::Write as _, fs, path::{Path, PathBuf}};
 
 use serde_json::Value;
 
+use super::runners::show_run;
 use crate::{EvalError, Result};
 
 /// A run looks like a first one if its card was as good as empty, or if it took longer than this to its first stage. Neither sign is sure:
@@ -77,16 +78,21 @@ fn ms(of: &Value, key: &str) -> Option<f64> {
 }
 
 impl Took {
-    fn read(path: &Path) -> Result<Self> {
-        let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
-        let took = match serde_json::from_str::<Value>(&text) {
-            Ok(run) if run["measurements"].is_object() => Self::of_record(&run),
-            _ => Self::of_events(&text),
+    /// From a file, or if there's none of that name, a run that `cozy` knows.
+    fn read(cozy_bin: &Path, run: &Path) -> Result<Self> {
+        let took = if run.exists() {
+            let text = String::from_utf8_lossy(&fs::read(run)?).into_owned();
+            match serde_json::from_str::<Value>(&text) {
+                Ok(run) if run["measurements"].is_object() => Self::of_record(&run),
+                _ => Self::of_events(&text),
+            }
+        } else {
+            Self::of_record(&show_run(cozy_bin, &run.to_string_lossy(), None)?)
         };
         took.ok_or_else(|| {
             EvalError::Config(format!(
-                "{} has no finished run with its stages. This takes the lines that `cozy run --json` prints, or the record from `cozy run show <run> --full --json`",
-                path.display()
+                "{} has no stages of a finished run. This takes a run's name such as SE-5, or a file with the lines that `cozy run --json` prints or the record from `cozy run show <run> --full --json`. Some records lack the stages, such as those of qwen4/ask and of older engines: there only the printed lines have them",
+                run.display()
             ))
         })
     }
@@ -222,8 +228,8 @@ struct Side {
 }
 
 impl Side {
-    fn read(paths: &[PathBuf]) -> Result<Self> {
-        let runs = paths.iter().map(|path| Took::read(path)).collect::<Result<Vec<_>>>()?;
+    fn read(cozy_bin: &Path, runs: &[PathBuf]) -> Result<Self> {
+        let runs = runs.iter().map(|run| Took::read(cozy_bin, run)).collect::<Result<Vec<_>>>()?;
         Ok(Self::of(runs))
     }
 
@@ -335,9 +341,13 @@ fn rows(before: &Side, after: &Side) -> Vec<Row> {
         let judged = if [LOADING, DOWNLOADING].contains(&name) { Judged::Never } else if first.contains(&name) { Judged::Often } else { Judged::Work };
         rows.push(row(name, judged, &|run| Some(run.stage(name).map_or(0.0, |stage| stage.secs))));
         let steps = |side: &Side| side.runs.iter().find_map(|run| run.stage(name)?.all_steps()).map(<[f64]>::len);
-        if let (Some(count), Some(_)) = (steps(before), steps(after)) {
+        if let (Some(was), Some(is)) = (steps(before), steps(after)) {
             rows.push(row("  its first step", Judged::Often, &|run| run.stage(name)?.all_steps()?.first().copied()));
-            let more = if count == 2 { "  its second step".to_owned() } else { format!("  its {} more steps", count - 1) };
+            let more = match (was - 1, is - 1) {
+                (was, is) if was != is => format!("  its {was} and {is} more steps"),
+                (1, _) => "  its second step".to_owned(),
+                (more, _) => format!("  its {more} more steps"),
+            };
             rows.push(row(&more, Judged::Steps, &|run| Some(run.stage(name)?.all_steps()?[1..].iter().sum())));
         }
     }
@@ -347,8 +357,8 @@ fn rows(before: &Side, after: &Side) -> Vec<Row> {
 }
 
 /// The stages of the runs in `before` beside those in `after`, in words.
-pub fn compare_stages(before: &[PathBuf], after: &[PathBuf]) -> Result<String> {
-    Ok(said(&Side::read(before)?, &Side::read(after)?))
+pub fn compare_stages(cozy_bin: &Path, before: &[PathBuf], after: &[PathBuf]) -> Result<String> {
+    Ok(said(&Side::read(cozy_bin, before)?, &Side::read(cozy_bin, after)?))
 }
 
 fn said(before: &Side, after: &Side) -> String {
@@ -490,6 +500,9 @@ mod tests {
         let text = said(&before, &after);
         assert!(text.contains("No stage is clearly slower or faster.") && text.contains("its 7 more steps"), "{text}");
 
+        let text = said(&before, &h3(&[(0.2, "encoding prompt"), (4.0, "denoising"), (570.7, "decoding")], &[50.0; 30], 625.5));
+        assert!(text.contains("  its 7 and 29 more steps") && text.contains("No verdict: the runs differ in the number of steps."), "{text}");
+
         let mut lacks = printed("RTX PRO 4500", 0.0, 625.5, &[(0.2, "encoding prompt"), (4.0, "denoising"), (570.7, "decoding")], &[("denoising", &steps)]);
         lacks = lacks.lines().filter(|line| !line.contains(r#""completed":3,"#)).collect::<Vec<_>>().join("\n");
         let text = said(&before, &side(&[lacks]));
@@ -538,6 +551,36 @@ mod tests {
         let after = side(&[printed("RTX 4090", 0.0, 50.0, &[(0.05, "encoding prompt"), (1.0, "denoising"), (29.0, "decoding"), (30.0, "sharpening")], &[])]);
         assert!(said(&before, &after).contains("Slower: sharpening."));
         assert!(said(&after, &before).contains("Faster: sharpening."));
+    }
+
+    /// `cozy` here is a script that knows two runs.
+    #[test]
+    fn a_run_is_read_by_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, decoding) in [("SE-5", 1_100), ("SE-6", 9_100)] {
+            let stage = |from: u64, took: u64| json!({"started_unix_ms": 1_000 + from, "total_ms": took});
+            let run = json!({"target": "_/flux.3-klein/image@0.30.0-dev", "created_at_ms": 900, "started_at_ms": 1_000, "execution_ms": 1_100 + decoding, "request": {"input": {"prompt": "a heron"}},
+                "measurements": {"attribution": {"stages": {"encoding prompt": stage(100, 1_000), "decoding": stage(1_100, decoding)}, "steps": {}}}});
+            fs::write(dir.path().join(name), run.to_string()).unwrap();
+        }
+        // Of a run that didn't complete it prints the record all the same, and ends with 1.
+        let canceled = json!({"status": "canceled", "reason": {"code": "canceled", "message": "Stopped by its owner."}, "request": {"input": {"prompt": "a heron"}}});
+        fs::write(dir.path().join("canceled"), canceled.to_string()).unwrap();
+        let script = format!("#!/bin/sh\ncd '{}'; [ \"$3\" = SE-8 ] && cat canceled && exit 1\n[ \"$1 $2 $4 $5\" = 'run show --full --json' ] && cat \"$3\" 2>/dev/null && exit\necho '{{\"error\": {{\"code\": \"run_not_found\", \"message\": \"No run is called that.\"}}}}'; exit 4\n", dir.path().display());
+        fs::write(dir.path().join("cozy.sh"), script).unwrap();
+        let cozy = dir.path().join("cozy");
+        // `install` writes it, so no process forked here meanwhile holds it open.
+        assert!(std::process::Command::new("install").args(["-m", "755"]).arg(dir.path().join("cozy.sh")).arg(&cozy).status().unwrap().success());
+
+        let compare = |before: PathBuf, after: &str| compare_stages(&cozy, &[before], &[after.into()]);
+        let text = compare("SE-5".into(), "SE-6").unwrap();
+        assert!(text.contains("Slower: decoding.") && !text.contains("Printed lines") && !text.contains("heron"), "{text}");
+        // A file beside a name.
+        assert!(compare(dir.path().join("SE-5"), "SE-6").unwrap().contains("Slower: decoding."));
+        let missing = compare("SE-5".into(), "SE-7").unwrap_err().to_string();
+        assert!(missing.ends_with("cozy run show SE-7: No run is called that."), "{missing}");
+        let canceled = compare("SE-5".into(), "SE-8").unwrap_err().to_string();
+        assert!(canceled.ends_with("cozy run show SE-8: canceled: Stopped by its owner."), "{canceled}");
     }
 
     /// The record has the same as the lines, and also what was asked and the card's power limit.

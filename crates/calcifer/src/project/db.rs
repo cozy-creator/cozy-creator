@@ -180,11 +180,21 @@ fn err(at: &Path, e: impl std::fmt::Display) -> Error {
 /// and waits out, and a landing is owed.
 pub(super) fn sql(at: &Path, e: rusqlite::Error) -> Error {
     match e.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DiskFull) => Error::new(Kind::Unavailable, super::folder::DISK_FAILED, "This project's disk is full, so Cozy couldn't save it.")
+            .cause(e.to_string()).remedy("Make room on the disk."),
+        Some(rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::ReadOnly) => Error::new(Kind::Unavailable, super::folder::DISK_FAILED, err(at, e).into_message())
+            .remedy("Make room on its disk, or copy the project's folder to another one and open it there."),
         Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => held(at),
         Some(rusqlite::ErrorCode::DatabaseCorrupt) => err(at, format_args!("it's damaged, or its disk can't read it, which Cozy can't put right ({e}). Nothing was changed")),
-        Some(rusqlite::ErrorCode::DiskFull) => err(at, e).remedy("Make room on its disk, then try again."),
         _ => err(at, e),
     }
+}
+
+/// Whether the disk refused what `e` failed at, not another program or the database itself: it's full, over a quota (an I/O error to
+/// SQLite), read-only or broken, or has no room for the log beside a database.
+pub(crate) fn by_disk(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{CannotOpen, DiskFull, ReadOnly, SystemIoFailure};
+    matches!(e.sqlite_error_code(), Some(DiskFull | SystemIoFailure | ReadOnly | CannotOpen))
 }
 
 pub(super) const SHUT: &str = "project_shut";
@@ -1357,12 +1367,19 @@ pub(super) fn whole(conn: Connection, path: &Path) -> Result<(), Error> {
     OpenOptions::new().write(true).open(path).and_then(|file| file.sync_all()).map_err(|e| err(path, e))
 }
 
-/// What the WAL holds moved into the database, from a connection of its own, as far as readers let it: writes go on meanwhile.
-pub(crate) fn checkpoint(path: &Path) {
-    let done = open(path).and_then(|conn| conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).map_err(|error| sql(path, error)));
-    if let Err(error) = done {
-        tracing::warn!("a project: checkpoint: {}", error.code);
-    }
+/// What the WAL holds moved into the database, as far as readers let it: writes go on meanwhile. How many of its pages are there now.
+pub(super) fn checkpoint(conn: &Connection) -> rusqlite::Result<i32> {
+    conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(2))
+}
+
+/// How long the project's writes wait at most on those who still read what the WAL held before its last page (`begin_wal_anew`).
+const READERS: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The rest of the WAL moved into the database once nobody reads an older state, while the caller holds up the writes: the next one begins
+/// the WAL anew. False if somebody still read.
+pub(super) fn begin_wal_anew(conn: &Connection) -> bool {
+    let done = conn.busy_timeout(READERS).and_then(|()| conn.query_row("PRAGMA wal_checkpoint(RESTART)", [], |row| row.get::<_, i64>(0)));
+    done.is_ok_and(|busy| busy == 0)
 }
 
 /// Canonical project state read for zero-knowledge vault sync.

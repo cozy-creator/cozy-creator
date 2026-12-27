@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 /// Qwen3.8 states the reasoning effort in the system turn (its `chat_template.jinja`, verbatim).
@@ -405,7 +406,7 @@ pub fn render_qwen_chat(
                     generation_prefix.push_str("<think>\n\n</think>\n\n");
                 }
             }
-            Reasoning::Off | Reasoning::Default => {}
+            Reasoning::Off => {}
             _ if dialect.opens_thinking => {
                 out.control("<think>");
                 if dialect.compact_thinking {
@@ -568,6 +569,37 @@ Reasoning effort is set to xhigh. Please think carefully through the task
         );
         assert!(off25.effective_prompt().ends_with("<|im_start|>assistant\n"));
         assert_eq!(off25.generation_prefix(), "");
+
+        // cr-672 [P2-8]: `Reasoning::Default` aligns with `qwen4.jinja` (`<think>`) and
+        // `qwen3.5.jinja` / `qwen3.8.jinja` (`<think>\n`), while leaving `qwen3.jinja` and
+        // non-thinking templates without a forced `<think>` prefix.
+        let def4 = render(&test_tokenizer(Some(QWEN4_TEMPLATE)), &turns, Reasoning::Default);
+        assert!(
+            def4.effective_prompt()
+                .contains("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n")
+        );
+        assert!(def4.effective_prompt().ends_with("<|im_start|>assistant\n<think>"));
+        assert_eq!(def4.generation_prefix(), "<think>");
+
+        let def35 = render(&test_tokenizer(Some(QWEN35_TEMPLATE)), &turns, Reasoning::Default);
+        assert!(def35.effective_prompt().ends_with("<|im_start|>assistant\n<think>\n"));
+        assert_eq!(def35.generation_prefix(), "<think>\n");
+
+        let def38 = render(&test_tokenizer(Some(QWEN38_TEMPLATE)), &turns, Reasoning::Default);
+        assert!(def38.effective_prompt().ends_with("<|im_start|>assistant\n<think>\n"));
+        assert_eq!(def38.generation_prefix(), "<think>\n");
+
+        let def3 = render(&tok3, &turns, Reasoning::Default);
+        assert!(def3.effective_prompt().ends_with("<|im_start|>assistant\n"));
+        assert_eq!(def3.generation_prefix(), "");
+
+        let def25 = render(
+            &test_tokenizer(Some(QWEN25_NON_THINKING_TEMPLATE)),
+            &turns,
+            Reasoning::Default,
+        );
+        assert!(def25.effective_prompt().ends_with("<|im_start|>assistant\n"));
+        assert_eq!(def25.generation_prefix(), "");
     }
 
     /// Exact verbatim Jinja parity test across published Qwen3, Qwen3.5, Qwen3.8, and Qwen4 templates.

@@ -204,7 +204,7 @@ fn again(runs: &Runs, actor: VerifiedActor, id: &str) {
     if lined.is_empty() {
         return;
     }
-    let free = crate::reclaim::Disk::measure(runs.publisher.store().root()).map_or(0, |disk| disk.free());
+    let free = crate::reclaim::for_models(runs.publisher.store()).map_or(0, |disk| disk.free());
     let at = place(id);
     for (fetch, reads) in lined {
         let wanted = fetch.lined(&reads, &|rank| priority::prepare(at, false, rank), &|rank| priority::prepare(at, true, rank), free);
@@ -688,7 +688,7 @@ pub(crate) fn needs(store: &crate::storage::Store, caller: &str, needed: &crate:
 pub(crate) fn standing(store: &crate::storage::Store, busy: bool, mut states: Vec<v1::RunState>) -> Vec<v1::RunState> {
     // Read off the lock: what a list put or a guess's planning takes waits on no disk (cl-1202).
     let needs = lock(&NEEDS).clone();
-    let free = || crate::reclaim::Disk::measure(store.root()).map_or(u64::MAX, |disk| disk.free());
+    let free = || crate::reclaim::for_models(store).map_or(u64::MAX, |disk| disk.free());
     let lost = |state: &v1::RunState| match state.state.as_str() {
         "succeeded" | "canceled" => true,
         "failed" => state.reason.as_ref().is_some_and(|reason| reason.code == "machine_disk_full"),

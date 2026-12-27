@@ -1807,13 +1807,6 @@ impl AuthorSession {
         self.weights = Some(store);
     }
 
-    /// Snapshot the active named adapter stack on the bound [`CheckpointWeightStore`].
-    pub fn adapter_stack(&self) -> Vec<(String, AdapterOverlay)> {
-        self.weights
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.adapter_stack())
-    }
-
     pub fn set_adapters(&mut self, overlay: impl Into<AdapterOverlay>) -> AuthorResult<u64> {
         let store = self.require_store("set_adapters")?;
         let digest = store.set_adapters(overlay)?;
@@ -2158,6 +2151,8 @@ impl AuthorSession {
         crate::exec::cuda_backend::attention::ASKED.with_borrow_mut(|asked| {
             asked.push([cached_attentions(graph, inputs, None), ahead.clone()]);
         });
+        #[cfg(test)]
+        crate::exec::cuda_backend::attention::READ_ONCE.with_borrow_mut(|ran| ran.push(graph.reads_once()));
         attentions.extend(ahead);
         if attentions.is_empty() {
             return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, drafted, parent);

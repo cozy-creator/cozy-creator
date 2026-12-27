@@ -222,8 +222,75 @@ impl<'r> WanKvRing<'r> {
     }
 }
 
-/// Compute `WanVSR`'s static prompt cross-attention `(K, V)` and per-block AdaLN modulations ONCE
-/// per video stream (`fixed_timestep = 1000.0`, `prompt_embeds` constant).
+/// Record `WanVSR`'s static prompt cross-attention `(K, V)` (in `dtype`) and FP32 AdaLN
+/// modulation tables (`time_embedder`, `time_proj`, `scale_shift_table`, and `temb + table` all
+/// kept strictly in `DType::F32` matching upstream `_keep_in_fp32_modules`).
+pub(crate) fn wan_static_prompt_ops<'g>(
+    wan: &Ops<'g>,
+    steps_v: Value<'g>,
+    cfg: &WanVsrConfig,
+    batch: usize,
+    dtype: DType,
+) -> AuthorResult<Vec<Value<'g>>> {
+    let num_layers = cfg.num_layers;
+    let dim = cfg.dim;
+    let heads = cfg.num_heads;
+    let head_dim = cfg.head_dim;
+    let text_tokens = cfg.text_tokens;
+    let text_dim = cfg.text_dim;
+    let eps = cfg.eps;
+
+    let steps_f32 = if wan.dtype(steps_v)? == DType::F32 {
+        steps_v
+    } else {
+        wan.cast(steps_v, DType::F32)?
+    };
+    let ce = wan.sub("condition_embedder");
+    let te = ce.sub("time_embedder");
+    let h = te.silu(te.linear_bias("linear_1", steps_f32, dim)?)?;
+    let temb = te.linear_bias("linear_2", h, dim)?;
+    let proj_flat = ce.linear_bias("time_proj", ce.silu(temb)?, 6 * dim)?;
+    let projected = ce.reshape(proj_flat, [1, 6, dim])?;
+
+    let prompt = wan.weight_tensor_cast("prompt_embeds", &[1, text_tokens, text_dim], dtype)?;
+    let txe = ce.sub("text_embedder");
+    let tx_h = txe.gelu(txe.linear_bias("linear_1", prompt, dim)?)?;
+    let text_1 = txe.linear_bias("linear_2", tx_h, dim)?;
+    let text_b = if batch == 1 {
+        text_1
+    } else {
+        wan.expand(text_1, &[batch, text_tokens, dim])?
+    };
+
+    let out_table = wan.weight_tensor_cast("scale_shift_table", &[1, 2, dim], DType::F32)?;
+    let out_mod2 = wan.add(wan.concat(&[temb, temb], 1)?, out_table)?;
+
+    let mut results = Vec::with_capacity(1 + num_layers * 3);
+    results.push(out_mod2);
+    for i in 0..num_layers {
+        let (ck, cv, mod6) = wan.block(i, "blocks", |b| {
+            let a2 = b.sub("attn2");
+            let ck = a2.reshape(
+                a2.rms_norm_weighted("norm_k", a2.linear_bias("to_k", text_b, dim)?, eps)?,
+                [batch, text_tokens, heads, head_dim],
+            )?;
+            let cv = a2.reshape(
+                a2.linear_bias("to_v", text_b, dim)?,
+                [batch, text_tokens, heads, head_dim],
+            )?;
+            let tbl = b.weight_tensor_cast("scale_shift_table", &[1, 6, dim], DType::F32)?;
+            let mod6 = b.add(projected, tbl)?;
+            Ok((ck, cv, mod6))
+        })?;
+        results.push(ck);
+        results.push(cv);
+        results.push(mod6);
+    }
+    Ok(results)
+}
+
+/// Compute `WanVSR`'s static prompt cross-attention `(K, V)` and per-block FP32 AdaLN modulations
+/// ONCE per video stream (`fixed_timestep = 1000.0`, `prompt_embeds` constant).
 pub async fn wan_precompute_static_prompt<'r>(
     req: &mut Request<'r>,
     cfg: &WanVsrConfig,
@@ -242,66 +309,20 @@ pub async fn wan_precompute_static_prompt<'r>(
         steps_f32[half + i] = angle.sin() as f32;
     }
     let steps_t = req
-        .import(HostTensor::from_f32_as(&steps_f32, [1, 1, cfg.freq_dim], dtype)?)
+        .import(HostTensor::from_f32(&steps_f32, [1, 1, cfg.freq_dim])?)
         .await?;
 
     let num_layers = cfg.num_layers;
-    let dim = cfg.dim;
-    let heads = cfg.num_heads;
-    let head_dim = cfg.head_dim;
-    let text_tokens = cfg.text_tokens;
-    let text_dim = cfg.text_dim;
-    let eps = cfg.eps;
+    let cfg_c = cfg.clone();
 
     // `wan_precompute_static_prompt` depends only on the checkpoint's static `prompt_embeds`,
     // `scale_shift_table`s, and constant `t = 1000.0`, so `.reusable()` caches all 30 blocks'
-    // prompt cross-attention `(K, V)` and AdaLN tables across warm requests.
+    // prompt cross-attention `(K, V)` and FP32 AdaLN tables across warm requests.
     let outs = req
         .reusable()
         .compute_many(&steps_t, move |ops, steps_v| {
             let wan = ops.slot(WAN_COMPONENT_NAME)?;
-            let ce = wan.sub("condition_embedder");
-            let te = ce.sub("time_embedder");
-            let h = te.silu(te.linear_bias("linear_1", steps_v, dim)?)?;
-            let temb = te.linear_bias("linear_2", h, dim)?;
-            let proj_flat = ce.linear_bias("time_proj", ce.silu(temb)?, 6 * dim)?;
-            let projected = ce.reshape(proj_flat, [1, 6, dim])?;
-
-            let prompt = wan.weight_tensor_cast("prompt_embeds", &[1, text_tokens, text_dim], dtype)?;
-            let txe = ce.sub("text_embedder");
-            let tx_h = txe.gelu(txe.linear_bias("linear_1", prompt, dim)?)?;
-            let text_1 = txe.linear_bias("linear_2", tx_h, dim)?;
-            let text_b = if batch == 1 {
-                text_1
-            } else {
-                wan.expand(text_1, &[batch, text_tokens, dim])?
-            };
-
-            let out_table = wan.weight_tensor_cast("scale_shift_table", &[1, 2, dim], dtype)?;
-            let out_mod2 = wan.add(wan.concat(&[temb, temb], 1)?, out_table)?;
-
-            let mut results = Vec::with_capacity(1 + num_layers * 3);
-            results.push(out_mod2);
-            for i in 0..num_layers {
-                let (ck, cv, mod6) = wan.block(i, "blocks", |b| {
-                    let a2 = b.sub("attn2");
-                    let ck = a2.reshape(
-                        a2.rms_norm_weighted("norm_k", a2.linear_bias("to_k", text_b, dim)?, eps)?,
-                        [batch, text_tokens, heads, head_dim],
-                    )?;
-                    let cv = a2.reshape(
-                        a2.linear_bias("to_v", text_b, dim)?,
-                        [batch, text_tokens, heads, head_dim],
-                    )?;
-                    let tbl = b.weight_tensor_cast("scale_shift_table", &[1, 6, dim], dtype)?;
-                    let mod6 = b.add(projected, tbl)?;
-                    Ok((ck, cv, mod6))
-                })?;
-                results.push(ck);
-                results.push(cv);
-                results.push(mod6);
-            }
-            Ok(results)
+            wan_static_prompt_ops(&wan, steps_v, &cfg_c, batch, dtype)
         })
         .await?;
 
@@ -329,8 +350,8 @@ pub async fn wan_precompute_static_prompt<'r>(
 }
 
 /// `WanLqProj` + `patch_embedding` input embedding graph on `slot("wan")`:
-/// `upsampled [B, 3, h4, w4]` + `noise [B, in_ch, lh, lw]` -> `[B, ph*pw, dim]`.
-fn wan_input_embed_ops<'g>(
+/// `upsampled [B, 3, h4, w4]` + `noise [B, in_ch, lh, lw]` (FP32 or matching `upsampled`) -> `[B, ph*pw, dim]`.
+pub(crate) fn wan_input_embed_ops<'g>(
     wan: &Ops<'g>,
     upsampled: Value<'g>,
     noise: Value<'g>,
@@ -344,9 +365,15 @@ fn wan_input_embed_ops<'g>(
     let dim = cfg.dim;
     let seq = ph * pw;
     let [pt, patch_h, patch_w] = cfg.patch_size;
+    let x_dtype = wan.dtype(upsampled)?;
 
     // 1. 3D patch_embedding on noise `[B, in_ch, 1, lh, lw]` -> `[B, ph*pw, dim]`.
-    let noise_5d = wan.reshape(noise, [batch, cfg.in_channels, 1, lh, lw])?;
+    let noise_in = if wan.dtype(noise)? == x_dtype {
+        noise
+    } else {
+        wan.cast(noise, x_dtype)?
+    };
+    let noise_5d = wan.reshape(noise_in, [batch, cfg.in_channels, 1, lh, lw])?;
     let patched = wan.conv3d(
         "patch_embedding",
         noise_5d,
@@ -391,7 +418,7 @@ fn wan_input_embed_ops<'g>(
 ///
 /// Returns `(x_out, k_cur_unrotated, v_cur_unrotated)`.
 #[allow(clippy::too_many_arguments)]
-fn wan_block_ops<'g>(
+pub(crate) fn wan_block_ops<'g>(
     wan: &Ops<'g>,
     block_idx: usize,
     x: Value<'g>,
@@ -545,9 +572,10 @@ fn wan_block_ops<'g>(
     })
 }
 
-/// Final AdaLN output modulation, unpatchify, and one-step rectified-flow update (`noise - velocity`).
+/// Final AdaLN output modulation, unpatchify, and FP32 one-step rectified-flow update
+/// (`frame_latents - model_pred.float()` -> `x_dtype`).
 #[allow(clippy::too_many_arguments)]
-fn wan_output_head_ops<'g>(
+pub(crate) fn wan_output_head_ops<'g>(
     wan: &Ops<'g>,
     x: Value<'g>,
     out_mod2: Value<'g>,
@@ -562,6 +590,7 @@ fn wan_output_head_ops<'g>(
     let dim = cfg.dim;
     let [_, patch_h, patch_w] = cfg.patch_size;
     let proj_out_dim = cfg.proj_out_dim().map_err(AuthorError::Strassen)?;
+    let x_dtype = wan.dtype(x)?;
 
     let out_shift = wan.reshape(wan.slice(out_mod2, 1, 0, 1)?, [1, dim])?;
     let out_scale = wan.reshape(wan.slice(out_mod2, 1, 1, 1)?, [1, dim])?;
@@ -589,15 +618,31 @@ fn wan_output_head_ops<'g>(
         &[0, 5, 1, 3, 2, 4],
     )?;
     let velocity = wan.reshape(unpatched, [batch, cfg.out_channels, lh, lw])?;
-    // One-step rectified flow at t = 1000.0 (sigma = 1.0): latent = noise - velocity.
-    wan.subtract(noise, velocity)
+    // One-step rectified flow at t = 1000.0 (sigma = 1.0) in FP32: latent = noise.float() - velocity.float().
+    let noise_f32 = if wan.dtype(noise)? == DType::F32 {
+        noise
+    } else {
+        wan.cast(noise, DType::F32)?
+    };
+    let vel_f32 = if wan.dtype(velocity)? == DType::F32 {
+        velocity
+    } else {
+        wan.cast(velocity, DType::F32)?
+    };
+    let latent_f32 = wan.subtract(noise_f32, vel_f32)?;
+    if x_dtype == DType::F32 {
+        Ok(latent_f32)
+    } else {
+        wan.cast(latent_f32, x_dtype)
+    }
 }
 
 /// Run one-step distilled `WanVSR` inference for a single keyframe:
 ///
 /// - `upsampled`: 4× bilinearly upsampled RGB frame `[B, 3, H, W]` in `[-1, 1]`
 ///   (`H, W` positive multiples of `32`).
-/// - `noise`: Gaussian noise `[B, in_channels, H/16, W/16]` matching `upsampled.dtype()`.
+/// - `noise`: Gaussian noise `[B, in_channels, H/16, W/16]` in `DType::F32` (or matching
+///   `upsampled.dtype()`; rectified-flow `noise - velocity` always runs in `DType::F32`).
 /// - `ring`: mutable 4-keyframe unrotated KV ring cache updated in-place.
 ///
 /// Returns denoised keyframe latent `[B, out_channels, H/16, W/16]`.

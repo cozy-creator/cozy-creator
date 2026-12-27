@@ -297,3 +297,71 @@ fn untagged_colours_are_read_by_their_size_and_tags_win() {
     assert!(red(encode("tagged-hd.mp4", "1280x720", "smpte170m", "smpte170m")));
     assert!(red(encode("tagged-sd.mp4", "720x576", "bt709", "bt709")));
 }
+
+/// The hash of each of `video`'s sound packets.
+fn sound_packets(video: &Path) -> Vec<String> {
+    let args = ["-v", "error", "-select_streams", "a:0", "-show_data_hash", "md5", "-show_entries", "packet=data_hash", "-of", "csv=p=0"];
+    let said = Command::new("ffprobe").args(args).arg(video).output().unwrap();
+    String::from_utf8(said.stdout).unwrap().lines().map(|line| line.trim_end_matches(',').to_owned()).collect()
+}
+
+/// With four parts put behind it, the first second is as it was written, bit for bit, and the sound goes on over every join. A video
+/// written another way is encoded anew once, and then no more. (Of a part under 2 s, FFmpeg 6.1's `acrossfade` answers no sound at all.)
+#[test]
+fn what_is_there_already_is_not_encoded_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first.mp4");
+    // Different in every frame, so that a frame that's lost, doubled or encoded again shows.
+    let picture: Vec<u8> = (0..24usize).flat_map(|f| (0..384usize).flat_map(move |y| (0..672usize).flat_map(move |x| [(x + 7 * f) as u8, (y * 3 + 5 * f) as u8, ((x * y) >> 6) as u8]))).collect();
+    let heard: Vec<f32> = (0..32_000).map(|i| sound_at(f64::from(i) / 32_000.0) as f32).collect();
+    let earlier = dir.path().join("earlier.mp4");
+    for config in [Mp4StreamWriterConfig::new(&first, 672, 384).for_keeping(), Mp4StreamWriterConfig::new(&earlier, 672, 384).with_preset("ultrafast")] {
+        let mut writer = Mp4StreamWriter::start(config, Some((&heard, &heard))).unwrap();
+        writer.push_rgb8_chunk(&picture, 24).unwrap();
+        writer.finish().unwrap();
+    }
+    let (made, other) = (clip(dir.path(), "made.mp4", &Clip { rate: "24", size: "672x384", seconds: 1.0, ..HD }), dir.path().join("other.mp4"));
+    ffmpeg(&["-i", made.to_str().unwrap(), "-c:v", "libx264", "-preset", "medium", "-c:a", "copy"], &other);
+    for (source, once) in [(&first, 0), (&earlier, 0), (&other, 1)] {
+        let read = |path: &Path| Mp4Reader::read_video_frames_rgb8(path, 0, None).unwrap();
+        let mut film = source.clone();
+        let (mut kept, mut kept_sound) = (read(source), sound_packets(source));
+        for joins in 1..=4u32 {
+            let out = dir.path().join(format!("{joins}.mp4"));
+            let overlap_s = 1.0 / 24.0;
+            let start = 2 * joins - 1;
+            let part = part(dir.path(), 2.0 + overlap_s, f64::from(start) - overlap_s);
+            let spliced = splice_video(&film, &part, &out, SpliceAt { start_s: f64::from(start), end_s: None, overlap_s }).unwrap();
+            assert_eq!((spliced.video.frame_count, spliced.seams), (Some(u64::from(24 * (start + 2))), vec![24 * start]));
+            assert_eq!(spliced.encoded_again.is_some(), joins == once, "{joins}: {:?}", spliced.encoded_again);
+            if joins == once {
+                (kept, kept_sound) = (read(&out), sound_packets(&out));
+            }
+            film = out;
+        }
+        let whole = read(&film);
+        for i in 0..24 {
+            assert!(whole.frame(i).unwrap() == kept.frame(i).unwrap(), "frame {i} was encoded again");
+        }
+        // All but the few at its end, which the next part's sound goes into.
+        let first = kept_sound.len() * 3 / 4;
+        let packets = sound_packets(&film);
+        let same = packets.iter().zip(&kept_sound).take_while(|(now, then)| now == then).count();
+        assert!(first > 20 && same >= first, "the sound was encoded again: {same} of {} packets are the same, of {} now, from {once} on", kept_sound.len(), packets.len());
+        let own: Vec<_> = (24..whole.frame_count).map(|i| whole.frame(i).unwrap()).collect();
+        assert!(own.iter().all(|frame| red([0, 1, 2].map(|c| f64::from(frame[frame.len() / 6 * 3 + c])))), "each part is the part's own");
+        assert!(off_sound(&film) < 0.05, "{:.3}: the sound has a gap, a click or a drift", off_sound(&film));
+        let times = Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time", "-of", "csv=p=0"]).arg(&film).output().unwrap();
+        let mut times: Vec<f64> = String::from_utf8(times.stdout).unwrap().lines().map(|line| line.trim_end_matches(',').parse().unwrap()).collect();
+        times.sort_by(f64::total_cmp);
+        assert!(times.iter().enumerate().all(|(i, time)| (time - i as f64 / 24.0).abs() < 1e-4), "a frame isn't at its time: {times:?}");
+        let packets = Command::new("ffprobe").args(["-v", "error", "-show_entries", "packet=stream_index,dts", "-of", "csv=p=0"]).arg(&film).output().unwrap();
+        let mut last = [i64::MIN; 2];
+        for line in String::from_utf8(packets.stdout).unwrap().lines() {
+            let (stream, dts) = line.trim_end_matches(',').split_once(',').unwrap();
+            let (stream, dts): (usize, i64) = (stream.parse().unwrap(), dts.parse().unwrap());
+            assert!(dts > last[stream], "{line}: the packets go back in time");
+            last[stream] = dts;
+        }
+    }
+}

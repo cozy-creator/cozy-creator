@@ -7,7 +7,7 @@
 
 use serde_json::Value as Json;
 use strassen::author::{CheckpointWeightStore, WeightResolver};
-use strassen::prelude::Lm;
+use strassen::llm::prelude::Lm;
 use strassen::tokenizer::Tokenizer;
 use strassen::{Error, Result};
 use strassen_model::native_llm::{
@@ -88,10 +88,6 @@ impl<'a> JsonKv<'a> {
 
     fn get_f32(&self, key: &str) -> Option<f32> {
         self.obj.get(key).and_then(Json::as_f64).map(|v| v as f32)
-    }
-
-    fn get_bool(&self, key: &str) -> Option<bool> {
-        self.obj.get(key).and_then(Json::as_bool)
     }
 
     fn get_f32_3(&self, key: &str) -> Option<[f32; 3]> {
@@ -212,7 +208,10 @@ fn build_qwen3vl_vision_config_from_mmproj_json(
         image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
         video_pad_token_id: DEFAULT_VIDEO_PAD_ID,
         video_sample_fps: Some(DEFAULT_VIDEO_SAMPLE_FPS),
-        use_gelu_erf: kv.get_bool("clip.use_gelu").unwrap_or(false),
+        // In `llama.cpp` (`tools/mtmd/mtmd-model.cpp:251-258`, `mtmd-graph.cpp:467-473`),
+        // `clip.use_gelu = true` selects tanh `FFN_GELU` (`gelu_pytorch_tanh`) vs QuickGELU,
+        // NEVER `gelu_erf`. PatchMerger & DeepStack mergers separately use `gelu_erf`.
+        use_gelu_erf: false,
         has_pre_ln: store.contains(slot, "v.pre_ln.weight"),
         has_post_ln: store.contains(slot, "v.post_ln.weight"),
     };
@@ -745,7 +744,7 @@ mod tests {
     use std::sync::Arc;
 
     use serde_json::json;
-    use strassen::prelude::Reasoning;
+    use strassen::llm::prelude::Reasoning;
     use strassen_model::native_llm::{
         MountedNativeLlm, has_mtp_draft_weights, mount_cozytensors_llm_into_store_with_registry,
     };
@@ -1890,5 +1889,31 @@ mod tests {
         assert_eq!(vis_q35.hidden_size, 64);
         assert_eq!(vis_q35.out_hidden_size, 32);
         assert_eq!(vis_q35.deepstack_visual_indexes, vec![1, 4]);
+    }
+
+    #[test]
+    fn mmproj_gguf_clip_use_gelu_true_sets_tanh_gelu_not_gelu_erf() {
+        // cr-672 [P1-2]: GGUF `mmproj` sets `clip.use_gelu = true` for tanh `FFN_GELU`
+        // (`gelu_pytorch_tanh`), NOT `gelu_erf`.
+        let store = CheckpointWeightStore::new();
+        store
+            .insert_f32("model", "v.position_embd.weight", [16, 16], &vec![0.0; 256])
+            .unwrap();
+        let raw = json!({
+            "clip.use_gelu": true,
+            "clip.vision.block_count": 1,
+            "clip.vision.embedding_length": 16,
+            "clip.vision.projection_dim": 16,
+            "clip.vision.attention.head_count": 2,
+            "clip.vision.feed_forward_length": 32,
+            "clip.vision.patch_size": 16,
+            "clip.vision.spatial_merge_size": 2,
+        });
+        let vcfg = build_qwen3vl_vision_config_from_mmproj_json(&store, "model", &raw, 16)
+            .expect("build mmproj vision config");
+        assert!(
+            !vcfg.use_gelu_erf,
+            "clip.use_gelu=true must set use_gelu_erf=false (tanh GELU)"
+        );
     }
 }

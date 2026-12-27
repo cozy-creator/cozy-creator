@@ -18,8 +18,8 @@ use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
-use crate::exec::HardwareBudget;
-use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::{ExecBackend, HardwareBudget};
+use crate::exec::cuda_backend::attention::{ASKED, READ_ONCE};
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
 use crate::exec::graph::NodeId;
 use crate::exec::kernels::ExecTarget;
@@ -1069,6 +1069,12 @@ fn a_question_pushes_nothing_out_that_its_answer_reads() {
             assert!(with_picture <= copied, "{blocks:?} blocks copied with a picture and without");
         }
         let (said, _, copied) = answer(&mut session, limit, &long);
+        if engine.is_cuda() {
+            let page_locked = || varena::global_pinned_host_budget().used_bytes();
+            let before = page_locked();
+            session.backend_mut().drain_for_another_try();
+            assert!(before > 0 && page_locked() == before, "{before} bytes to copy through, then {}", page_locked());
+        }
         let first = answer(&mut session_with(engine, &store), limit, &long);
         assert_eq!(said, first.0);
         assert!(copied <= first.2, "{} blocks copied, {} at first", copied / LAYER_BYTES, first.2 / LAYER_BYTES);
@@ -1589,6 +1595,41 @@ fn the_plans_built_ahead_are_those_of_the_next_piece() {
     });
 }
 
+/// [`COPIED`]'s block, for a text encoder.
+static TAPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = t.embed(o, "token_embd", 1.0)?;
+        let x = o.tap_layer("result_pre_norm", None, block(o, x, p, kv, copied, true)?);
+        out(o, x, p, "lm_head")
+    },
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
+/// An encoder merges no steps (`cr-699`). A chat isn't taken for one: not its first prompt, read whole or in pieces, nor a
+/// word, drafted or not.
+#[test]
+fn only_an_encoder_reads_a_text_once() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            for (piece, draft) in [(64, DraftPolicy::Off), (3, DraftPolicy::Off), (3, DraftPolicy::Auto)] {
+                READ_ONCE.take();
+                let mut s = in_pieces(req, piece);
+                for prompt in [words(9), words(23)] {
+                    say(model, req, &mut s, &prompt, 4, draft).unwrap();
+                }
+                let chat = READ_ONCE.take();
+                assert!(!chat.is_empty() && !chat.contains(&true), "{chat:?}");
+            }
+            let text = SCRIPT[..9].join(" ");
+            let spec = TextEncode::raw(&TAPPED, &text).with_taps(crate::author::text::Taps::single(Tap::PreFinalNorm));
+            block_on(req.encode_text("m", &spec)).unwrap();
+            assert_eq!(READ_ONCE.take(), [true]);
+        });
+    });
+}
+
 #[test]
 fn a_prompt_read_in_pieces_is_saved_where_a_turn_starts() {
     everywhere(|host, model| {
@@ -1690,7 +1731,8 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
     });
 }
 
-/// As a picture's references are read: a pass makes keys, and every step reads them all.
+/// As a picture's references are read: a pass makes keys, and every step reads them all, each in a block of its own. Outside of
+/// blocks they'd be copied into the plan. Only a card runs this.
 #[test]
 fn large_keys_are_held_once_and_read_where_they_lie() {
     const ROWS: usize = 5 << 16;
@@ -1746,9 +1788,11 @@ fn large_keys_are_held_once_and_read_where_they_lie() {
                     let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
                     let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
                         let mut sum = x;
-                        for key in keys {
-                            let all = o.concat(&[key, sum], 1)?;
-                            sum = o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)?;
+                        for (i, key) in keys.into_iter().enumerate() {
+                            sum = o.block(i, "layers", |o| {
+                                let all = o.concat(&[key, sum], 1)?;
+                                o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)
+                            })?;
                         }
                         o.add(sum, o.scale(x, -1.0)?)
                     }))?;
