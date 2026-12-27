@@ -6308,7 +6308,8 @@ struct Step<'a, 'r> {
     next: Option<usize>,
     /// Whether it reads a prompt, so that nobody has seen a word of the answer yet.
     prompt: bool,
-    /// Whether that prompt ends with it or with the next step, which reads what the answer's steps do.
+    /// Whether that prompt ends with it or with the next step, which reads what the answer's steps do. Not after a new
+    /// picture, as they don't read what encoded it.
     ends_prompt: bool,
     /// The rows to return logits for: the last one if empty.
     out_rows: &'a [i32],
@@ -8144,6 +8145,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             steps.push((at, room));
                         }
                     }
+                    let new_picture = self.prompt.media_spans().iter().any(|span| span.start + span.len > cached_len);
                     let mut next_logits = None;
                     let mut steps = steps.into_iter().peekable();
                     while let Some((end, room)) = steps.next() {
@@ -8156,7 +8158,7 @@ impl<'s, 'r> GenerateRunner<'s, 'r> {
                             room,
                             next,
                             prompt: true,
-                            ends_prompt: steps.len() < 2,
+                            ends_prompt: !new_picture && steps.len() < 2,
                             logits: drafting || end == full_n,
                             hidden: drafting,
                             round_cost: drafting.then_some(round_cost),
