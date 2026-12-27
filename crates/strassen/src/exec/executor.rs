@@ -566,6 +566,12 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
+    /// [`Self::drain_ephemeral_keep_pinned`] before the same plan is tried again, as something has left the GPU. The RAM that
+    /// weights are copied through stays, as none was lacking.
+    fn drain_for_another_try(&mut self) {
+        self.drain_ephemeral_keep_pinned();
+    }
+
     /// What the model may hold just now, with its weights and all tensors. `None`: no limit.
     fn room(&self) -> Option<u64> {
         None
@@ -1580,7 +1586,7 @@ impl OomStepDownRunner {
                 let peak = plan.peak_total_vram_bytes.saturating_add(surviving);
                 let freed = backend.release_idle(graph, plan, peak, lacked, &in_use, stays);
                 if freed > 0 {
-                    backend.drain_ephemeral_keep_pinned();
+                    backend.drain_for_another_try();
                 }
                 freed
             };
