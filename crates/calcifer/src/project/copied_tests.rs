@@ -1478,7 +1478,15 @@ async fn a_late_request_takes_no_run_from_the_open_project() {
         let run = store.run(going.as_str()).unwrap().unwrap();
         assert!(run.state != crate::store::State::Settled, "{:?}", run.reason);
     }
-    assert!(crate::lock(&api.calcifer.run_owners)[going.as_str()].as_ref().unwrap().same_view(&RunOwner::of(&open, &api.calcifer)));
+    let here = RunOwner::of(&open, &api.calcifer);
+    let goes_here = || crate::lock(&api.calcifer.run_owners).get(going.as_str()).is_some_and(|owner| owner.as_ref().is_some_and(|owner| owner.same_view(&here)));
+    assert!(goes_here());
+    // What drives a run for the old folder sees it gone only now: it stops, and takes nothing from the open project.
+    routed(&late);
+    assert!(api.calcifer.waits_for_folder(&going));
+    assert!(api.calcifer.owner_of("taken-up-late").is_some_and(|owner| owner.same_view(&here)));
+    drop(api.projects.store(&api, "taken-up-late").await.unwrap());
+    assert!(goes_here());
     drop((late, open));
     off(&api).await;
 }

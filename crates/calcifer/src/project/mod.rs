@@ -7085,8 +7085,8 @@ impl Walk {
     /// where the folder opens next.
     fn in_place(&self) -> Result<(), Error> {
         if self.project.in_place() { return Ok(()); }
-        let root = &self.project.root;
-        left(&self.host.api(), &self.project.id);
+        let (root, api) = (&self.project.root, self.host.api());
+        if !api.calcifer.open_elsewhere(&RunOwner::of(&self.project, &api.calcifer)) { left(&api, &self.project.id); }
         Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
     }
 
