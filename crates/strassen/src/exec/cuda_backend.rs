@@ -2234,31 +2234,18 @@ impl LiveExecBackend {
         on_card.saturating_add(returning).saturating_sub(self.bytes_in_place(|lies| lies == Lies::WithBlock, false))
     }
 
-    fn copy_to_or_from_ram_cpu(&mut self, node: &OpNode, from_desc: &TensorDesc, from: ArenaSlice, to: ArenaSlice) -> Result<(), ExecError> {
-        let lacks = || ExecError::Backend { context: node.name.clone(), detail: "a copy to or from RAM isn't planned there".to_owned() };
-        let len = to.len as usize;
-        if let (OpKind::ToRam, Some(at)) = (&node.op, to.in_ram()) {
-            let end = at as usize + len;
-            if self.cpu_ram.len() < end {
-                self.cpu_ram.resize(end, 0);
-            }
-            self.cpu_ram[at as usize..end].copy_from_slice(self.cpu_arena.get(from.offset as usize..).and_then(|bytes| bytes.get(..len)).ok_or_else(lacks)?);
-        } else if let (OpKind::FromRam { axis, start, .. }, Some(at)) = (&node.op, from.in_ram()) {
-            let row = from_desc.shape[axis + 1..].iter().product::<usize>() * from_desc.dtype.byte_size();
-            let bytes = self.cpu_ram.get(at as usize + start * row..).and_then(|bytes| bytes.get(..len)).ok_or_else(lacks)?;
-            self.cpu_arena.get_mut(to.offset as usize..).and_then(|place| place.get_mut(..len)).ok_or_else(lacks)?.copy_from_slice(bytes);
-        } else {
-            return Err(lacks());
-        }
-        Ok(())
-    }
-
     /// The CPU's kernels read nothing but the arena. What a node reads elsewhere is copied behind it for that node.
     fn copy_behind_cpu_arena(&mut self, slices: &[(ValId, ArenaSlice)]) -> Result<Vec<(ValId, ArenaSlice)>, ExecError> {
         let mut read = slices.to_vec();
         for (val, slice) in read.iter_mut().filter(|(_, slice)| slice.is_outside()) {
             let val = &*val;
             let away = |detail: &str| ExecError::Backend { context: format!("input {val}"), detail: detail.to_owned() };
+            if let Some(at) = slice.in_ram() {
+                let waits = self.cpu_ram.get(at as usize..(at + slice.len) as usize).ok_or_else(|| away("nothing waits there"))?;
+                slice.offset = self.cpu_arena.len() as u64;
+                self.cpu_arena.extend_from_slice(waits);
+                continue;
+            }
             let (tensor, _) = self.in_place.get(val).ok_or_else(|| away("only a GPU's kernels read it in place"))?;
             let bytes = match self.cpu_slot_inputs.get(val) {
                 Some((slot, at)) => {
@@ -10306,9 +10293,6 @@ impl ExecBackend for LiveExecBackend {
         }
 
         let _ = (kernel_id, workspace_slice);
-        if matches!(node.op, OpKind::ToRam | OpKind::FromRam { .. }) {
-            return self.copy_to_or_from_ram_cpu(node, input_descs[0], input_slices[0].1, output_slices[0].1);
-        }
         let arena_len = self.cpu_arena.len();
         let read = self.copy_behind_cpu_arena(input_slices)?;
         let done = self.execute_node_cpu(
@@ -26510,7 +26494,15 @@ impl LiveExecBackend {
                     .copy_within(src_start..src_start + len, dst_start);
                 Ok(())
             }
-            OpKind::Slice { axis, start, len } => {
+            OpKind::ToRam => {
+                let (from, to) = (input_slices[0].1, output_slices[0].1);
+                let at = to.in_ram().ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: "it has no place in RAM".to_owned() })? as usize;
+                let len = to.len as usize;
+                self.cpu_ram.resize(self.cpu_ram.len().max(at + len), 0);
+                self.cpu_ram[at..at + len].copy_from_slice(&self.cpu_arena[from.offset as usize..][..len]);
+                Ok(())
+            }
+            OpKind::Slice { axis, start, len } | OpKind::FromRam { axis, start, len } => {
                 let in_desc = input_descs[0];
                 let elem_bytes = in_desc.dtype.byte_size();
                 let outer: usize = in_desc.shape[..*axis].iter().product();
