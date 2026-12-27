@@ -4035,23 +4035,30 @@ pub(super) fn sealed(path: &Path) {
 /// Hashes a regular file without following symlinks.
 pub(super) fn hash_regular(path: &Path) -> Result<String, Error> {
     let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
+}
+
+/// [`hash_regular`], given up as `stop` says so: None.
+pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
+    let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path, stop)
 }
 
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }
 
-fn hash_reader(file: &mut std::fs::File, path: &Path) -> Result<String, Error> {
+fn hash_reader(file: &mut std::fs::File, path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
-    loop {
+    while !stop() {
         match file.read(&mut buffer).map_err(|e| io_at(path, e))? {
-            0 => return Ok(format!("sha256:{}", hex::encode(hasher.finalize()))),
+            0 => return Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize())))),
             n => hasher.update(&buffer[..n]),
         }
     }
+    Ok(None)
 }
 
 fn io(error: platform::Error) -> Error {

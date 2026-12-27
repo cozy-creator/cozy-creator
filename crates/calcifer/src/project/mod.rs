@@ -11,6 +11,7 @@ mod assets;
 mod canvas;
 mod chat;
 mod chat_fit;
+mod check_files;
 mod chat_line;
 mod chat_work;
 pub(crate) mod code;
@@ -387,6 +388,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/nodes", get(nodes::read))
         .route("/v1/projects/{id}/apply", post(apply::apply))
         .route("/v1/projects/{id}/integrity", get(integrity))
+        .route("/v1/projects/{id}/check-files", get(check_files::check))
         .route("/v1/projects/{id}/history", get(history::list))
         .route("/v1/projects/{id}/history/undo", post(history::undo))
         .route("/v1/projects/{id}/history/redo", post(history::redo))
