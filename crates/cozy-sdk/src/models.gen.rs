@@ -854,6 +854,12 @@ pub struct PromptEnhancerEnhanceMediaItem {
     pub asset: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
 }
 
 /// Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation.
@@ -861,7 +867,7 @@ pub struct PromptEnhancerEnhanceMediaItem {
 pub struct PromptEnhancerEnhanceRequest {
     /// Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`).
     pub prompt: String,
-    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`).
+    /// Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description?, character_group?, sheet_kind?, pinned? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<Vec<PromptEnhancerEnhanceMediaItem>>,
     /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).

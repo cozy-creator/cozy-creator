@@ -328,6 +328,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "selected_slots": {"type": "array", "items": {"type": "integer", "minimum": 1}, "readOnly": true, "description": "1-indexed reference slots selected by the prompt enhancer for this take"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},

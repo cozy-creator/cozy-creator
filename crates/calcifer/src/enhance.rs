@@ -22,7 +22,9 @@ use std::{
 use ::api::{
     calcifer::On,
     canonical_prompt::{
-        CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, resolve_prompt_guide,
+        CanonicalMedia, CanonicalPrompt, EnhancerMode, guide_sha256, has_selectable_media,
+        parse_raw_selected_slots, renumber_positional_label, resolve_prompt_guide,
+        validate_selected_slots,
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
@@ -79,6 +81,9 @@ pub(crate) struct EnhancedResult {
     pub timing_ms: u64,
     /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
     pub params: BTreeMap<String, Value>,
+    /// 1-indexed media slots selected by dynamic reference-image selection (`xs-294`).
+    /// Empty when dynamic selection was inactive or fell back to keeping all slots.
+    pub selected_slots: Vec<usize>,
 }
 
 impl EnhancedResult {
@@ -95,12 +100,13 @@ impl EnhancedResult {
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
             inferred_params: self.params.clone(),
+            selected_slots: self.selected_slots.clone(),
         }
     }
 }
 
 /// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
-/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params? }`).
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params?, selected_slots? }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnhancerPackageReply {
     pub prompt: String,
@@ -108,6 +114,7 @@ pub(crate) struct EnhancerPackageReply {
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
     pub params: BTreeMap<String, Value>,
+    pub selected_slots: Option<Vec<usize>>,
 }
 
 impl EnhancerPackageReply {
@@ -158,12 +165,26 @@ impl EnhancerPackageReply {
                 }
             }
         }
+        let selected_slots = match obj.get("selected_slots") {
+            None | Some(Value::Null) => None,
+            Some(raw) => match parse_raw_selected_slots(Some(raw)) {
+                Some(slots) => Some(slots),
+                None => {
+                    return Err(Error::new(
+                        Kind::Unavailable,
+                        "enhance_invalid",
+                        "prompt enhancer returned malformed selected_slots",
+                    ));
+                }
+            },
+        };
         Ok(Self {
             prompt,
             rewriter,
             rewriter_label,
             checkpoint,
             params,
+            selected_slots,
         })
     }
 }
@@ -205,6 +226,10 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    /// Compiled media slots sent to the enhancer (host fail-closed allowlist for validating
+    /// `reply.selected_slots` and filtering bound payloads, `xs-294`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) media: Vec<CanonicalMedia>,
 }
 
 /// Where a rewrite's run goes, and who waits for it.
@@ -380,6 +405,41 @@ impl EnhancerService {
         allowed_params: Vec<InferableParamSpec>,
         force: bool,
         hard_fail: bool,
+        in_line: Option<oneshot::Sender<()>>,
+        run_enhancer: F,
+    ) -> Result<EnhanceOutcome, Error>
+    where
+        F: FnOnce(Option<oneshot::Sender<()>>) -> Fut,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
+    {
+        self.enhance_with_options(
+            project,
+            cache_key,
+            mode,
+            fallback_label,
+            allowed_params,
+            Vec::new(),
+            force,
+            hard_fail,
+            in_line,
+            run_enhancer,
+        )
+        .await
+    }
+
+    /// Memoized + in-flight coalesced execution core with host defense-in-depth validation of
+    /// returned `params` (`xs-291`) and `selected_slots` (`xs-294`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enhance_with_options<F, Fut>(
+        &self,
+        project: &str,
+        cache_key: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
+        allowed_params: Vec<InferableParamSpec>,
+        allowed_media: Vec<CanonicalMedia>,
+        force: bool,
+        hard_fail: bool,
         mut in_line: Option<oneshot::Sender<()>>,
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
@@ -407,7 +467,7 @@ impl EnhancerService {
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
         // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
         // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let mut asks = Some((fallback_label, allowed_params, run_enhancer));
+        let mut asks = Some((fallback_label, allowed_params, allowed_media, run_enhancer));
         loop {
             let (rewrite, joined) = {
                 let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
@@ -418,8 +478,16 @@ impl EnhancerService {
                         (going, true)
                     }
                     None => {
-                        let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
-                        let rewrite = self.rewrite(cache_key.clone(), mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
+                        let (fallback_label, allowed_params, allowed_media, run_enhancer) =
+                            asks.take().expect("asked for itself once");
+                        let rewrite = self.rewrite(
+                            cache_key.clone(),
+                            mode.clone(),
+                            fallback_label,
+                            allowed_params,
+                            allowed_media,
+                            run_enhancer(in_line.take()),
+                        );
                         in_flight.insert(cache_key.clone(), rewrite.downgrade().expect("not polled yet"));
                         (rewrite, false)
                     }
@@ -444,6 +512,7 @@ impl EnhancerService {
         mode: EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
+        allowed_media: Vec<CanonicalMedia>,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key);
@@ -491,6 +560,75 @@ impl EnhancerService {
                     validated_params.insert(k, clean);
                 }
             }
+            let validated_slots = match reply.selected_slots {
+                None => Vec::new(),
+                Some(raw_slots) => {
+                    if !has_selectable_media(&allowed_media) {
+                        // Ignore redundant all-slot echo; fail closed if a package illegally dropped
+                        // slots when no selectable character references existed.
+                        let all_slots: Vec<usize> = allowed_media.iter().map(|m| m.slot).collect();
+                        let raw_set: BTreeSet<usize> = raw_slots.iter().copied().collect();
+                        let ordered_raw: Vec<usize> = allowed_media
+                            .iter()
+                            .filter(|m| raw_set.contains(&m.slot))
+                            .map(|m| m.slot)
+                            .collect();
+                        if !allowed_media.is_empty()
+                            && (ordered_raw != all_slots || raw_set.len() != all_slots.len())
+                        {
+                            return Err(RewriteError {
+                                error: Error::new(
+                                    Kind::Unavailable,
+                                    "enhance_invalid",
+                                    format!(
+                                        "Prompt enhancement ({rewriter_label}) attempted to drop pinned references."
+                                    ),
+                                ),
+                                note: format!(
+                                    "Prompt enhancement ({rewriter_label}) attempted to drop pinned references; using raw prompt."
+                                ),
+                            });
+                        }
+                        Vec::new()
+                    } else {
+                        let Some(checked) = validate_selected_slots(&allowed_media, &raw_slots) else {
+                            return Err(RewriteError {
+                                error: Error::new(
+                                    Kind::Unavailable,
+                                    "enhance_invalid",
+                                    format!(
+                                        "Prompt enhancement ({rewriter_label}) returned out-of-range selected_slots."
+                                    ),
+                                ),
+                                note: format!(
+                                    "Prompt enhancement ({rewriter_label}) returned invalid reference selection; using raw prompt."
+                                ),
+                            });
+                        };
+                        let raw_set: BTreeSet<usize> = raw_slots.iter().copied().collect();
+                        let ordered_raw: Vec<usize> = allowed_media
+                            .iter()
+                            .filter(|m| raw_set.contains(&m.slot))
+                            .map(|m| m.slot)
+                            .collect();
+                        if checked != ordered_raw {
+                            return Err(RewriteError {
+                                error: Error::new(
+                                    Kind::Unavailable,
+                                    "enhance_invalid",
+                                    format!(
+                                        "Prompt enhancement ({rewriter_label}) attempted to drop a mandatory reference."
+                                    ),
+                                ),
+                                note: format!(
+                                    "Prompt enhancement ({rewriter_label}) dropped a required reference; using raw prompt."
+                                ),
+                            });
+                        }
+                        checked
+                    }
+                }
+            };
             let done = EnhancedResult {
                 prompt,
                 rewriter,
@@ -499,6 +637,7 @@ impl EnhancerService {
                 reused: false,
                 timing_ms,
                 params: validated_params,
+                selected_slots: validated_slots,
             };
             service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
             Ok(done)
@@ -542,12 +681,33 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+        let Rewriting {
+            target,
+            input,
+            cache_key,
+            mode,
+            label,
+            inferable_params,
+            media,
+        } = rewriting;
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
-        self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
-        })
+        self.enhance_with_options(
+            &project,
+            cache_key,
+            &mode,
+            label,
+            inferable_params,
+            media,
+            force,
+            hard_fail,
+            in_line,
+            |in_line| async move {
+                EnhancerPackageReply::from_result_value(
+                    &vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?,
+                )
+            },
+        )
         .await
     }
 }
@@ -658,6 +818,7 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            media: self.canonical.media.clone(),
         })
     }
 }
@@ -921,6 +1082,98 @@ fn describe_canvas_expansion(
     Some(format!("expanded outward ({}; {interior})", sides.join(", ")))
 }
 
+/// Extracts dynamic reference-selection metadata (`character_group`, `sheet_kind`, `pinned`)
+/// from a bound `prompt.references[]` item (`xs-294`).
+pub(crate) fn extract_media_selection_meta(
+    r: &Value,
+    role: &str,
+) -> (Option<String>, Option<String>, bool) {
+    let meta = r.get("metadata").and_then(Value::as_object);
+    let explicit_group = r
+        .get("character_group")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let character_group = explicit_group.or_else(|| {
+        let char_id = meta
+            .and_then(|m| m.get("character_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let look_id = meta
+            .and_then(|m| m.get("look_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(match look_id {
+            Some(look) => format!("{char_id}:{look}"),
+            None => char_id.to_owned(),
+        })
+    });
+    let sheet_kind = r
+        .get("sheet_kind")
+        .and_then(Value::as_str)
+        .or_else(|| meta.and_then(|m| m.get("sheet")).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_explicit_scope = meta
+        .and_then(|m| m.get("scope"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let explicit_pinned = r
+        .get("pinned")
+        .and_then(Value::as_bool)
+        .or_else(|| meta.and_then(|m| m.get("pinned")).and_then(Value::as_bool));
+    let pinned = role.eq_ignore_ascii_case("edit")
+        || character_group.is_none()
+        || has_explicit_scope
+        || explicit_pinned.unwrap_or(false);
+    (character_group, sheet_kind, pinned)
+}
+
+/// Finalizes `pinned` flags across the complete compiled `media` list (including prepended
+/// `plate`/`image` and appended `first_frame`/`last_frame` slots):
+/// - Any character group with only 1 sheet is marked `pinned = true`.
+/// - When dynamic reference selection is active (`has_selectable_media`), every mandatory slot
+///   (`role == "edit"`, standalone refs, `first_frame`/`last_frame`) carries explicit `pinned: true`
+///   in the JSON sent to Qwen-4.
+/// - When dynamic selection is inactive, standalone non-character slots omit redundant `pinned`
+///   from serialized JSON while [`CanonicalMedia::is_pinned`] still enforces fail-closed pinning.
+fn finalize_media_selection_flags(media: &mut [CanonicalMedia]) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for m in media.iter() {
+        if let Some(group) = m
+            .character_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *counts.entry(group.to_owned()).or_default() += 1;
+        }
+    }
+    for m in media.iter_mut() {
+        if let Some(group) = m
+            .character_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && counts.get(group).copied().unwrap_or(0) <= 1
+        {
+            m.pinned = true;
+        }
+    }
+    let selectable = has_selectable_media(media);
+    for m in media.iter_mut() {
+        if selectable {
+            m.pinned = m.is_pinned();
+        } else if m.character_group.is_none() {
+            m.pinned = false;
+        }
+    }
+}
+
 /// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
 /// `<Woman1>`, `<text_box>`) into a project-agnostic [`CanonicalPrompt`] using `project::binder`
 /// and the target model manifest's declared reference label format.
@@ -1003,6 +1256,7 @@ pub(crate) fn compile_project_prompt(
                     ),
                     None => format!("<{key}>"),
                 };
+                let (character_group, sheet_kind, pinned) = extract_media_selection_meta(r, &role);
                 items.push(CanonicalMedia {
                     slot: idx + 1,
                     role,
@@ -1010,6 +1264,9 @@ pub(crate) fn compile_project_prompt(
                     label,
                     asset,
                     description,
+                    character_group,
+                    sheet_kind,
+                    pinned,
                 });
             }
             (text, items)
@@ -1057,6 +1314,9 @@ pub(crate) fn compile_project_prompt(
                 label: String::new(),
                 asset,
                 description: None,
+                character_group: None,
+                sheet_kind: None,
+                pinned: true,
             },
         );
     }
@@ -1080,10 +1340,14 @@ pub(crate) fn compile_project_prompt(
                     label: String::new(),
                     asset: asset.to_owned(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 });
             }
         }
     }
+    finalize_media_selection_flags(&mut media);
 
     // Only honor `edit_frame` when the active tool's binder actually kept it in `bound.payload`
     // (switching a box with a leftover `edit_frame` to a tool that does not declare `edit_frame`
@@ -1225,6 +1489,7 @@ pub(crate) fn compile_bound_prompt(
                     None if !key.is_empty() => format!("<{key}>"),
                     None => String::new(),
                 };
+                let (character_group, sheet_kind, pinned) = extract_media_selection_meta(r, &role);
                 items.push(CanonicalMedia {
                     slot: idx + 1,
                     role,
@@ -1232,6 +1497,9 @@ pub(crate) fn compile_bound_prompt(
                     label,
                     asset,
                     description,
+                    character_group,
+                    sheet_kind,
+                    pinned,
                 });
             }
             (text, items)
@@ -1267,6 +1535,9 @@ pub(crate) fn compile_bound_prompt(
                     label: String::new(),
                     asset: asset.to_owned(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             );
         }
@@ -1292,6 +1563,9 @@ pub(crate) fn compile_bound_prompt(
                     label: String::new(),
                     asset: asset.to_owned(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             );
         }
@@ -1314,10 +1588,14 @@ pub(crate) fn compile_bound_prompt(
                     label: String::new(),
                     asset: asset.to_owned(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 });
             }
         }
     }
+    finalize_media_selection_flags(&mut media);
 
     let edit_frame_val = payload.get("edit_frame");
     if is_blank_single_image_outpaint(edit_frame_val, &prompt_text, &media) {
@@ -1379,6 +1657,134 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
         }
         _ => false,
     }
+}
+
+/// Renumbers a positional reference `key` stored in `prompt.references[].key` (or a map key in
+/// map-form `prompt.references`), handling both unbracketed (`"Picture 3"`, `"image3"`,
+/// `"image_3"`, `"ref_image_2"`) and already-formatted labels (`"<Picture 3>"`, `"image 3"`).
+fn renumber_positional_ref_key(key: &str, img_pos: usize) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(renumbered) = renumber_positional_label(trimmed, img_pos) {
+        return Some(renumbered);
+    }
+    let bracketed = format!("<{trimmed}>");
+    renumber_positional_label(&bracketed, img_pos).and_then(|s| {
+        s.strip_prefix('<')
+            .and_then(|t| t.strip_suffix('>'))
+            .map(str::to_owned)
+    })
+}
+
+/// Filters `payload[primary_field].references` on a direct `cozy run` according to fail-closed
+/// validated `selected_slots` (`xs-294`) and atomically renumbers any positional image `key`s
+/// (such as `"Picture 3"` -> `"Picture 2"`) so `RefIndex::lookup` stays 1-for-1 aligned with the
+/// renumbered `prompt.text`. Returns the exact 1-indexed slots kept for provenance.
+pub(crate) fn apply_selected_slots_to_payload(
+    primary_field: &str,
+    payload: &mut Map<String, Value>,
+    selected_slots: &[usize],
+    media: &[CanonicalMedia],
+) -> Vec<u32> {
+    if selected_slots.is_empty() || media.is_empty() {
+        return Vec::new();
+    }
+    let Some(validated) = validate_selected_slots(media, selected_slots) else {
+        return Vec::new();
+    };
+    let kept_set: BTreeSet<usize> = validated.iter().copied().collect();
+    // Standalone `image` or `plate` prepended at slot 1 by `compile_bound_prompt` shifts
+    // `prompt.references[idx]` slots by `prompt_ref_offset`.
+    let prompt_ref_offset = media
+        .iter()
+        .take_while(|m| m.role.eq_ignore_ascii_case("edit") && m.label.trim().is_empty())
+        .count();
+
+    if let Some(Value::Object(prompt_obj)) = payload.get_mut(primary_field) {
+        match prompt_obj.get_mut("references") {
+            Some(Value::Array(items)) => {
+                let mut idx = 0usize;
+                items.retain(|_| {
+                    let slot = prompt_ref_offset + idx + 1;
+                    idx += 1;
+                    kept_set.contains(&slot)
+                });
+                let mut img_pos = 0usize;
+                for item in items.iter_mut() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let is_image = obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("image")
+                        .eq_ignore_ascii_case("image");
+                    if !is_image {
+                        continue;
+                    }
+                    img_pos += 1;
+                    if let Some(old_key) = obj.get("key").and_then(Value::as_str)
+                        && let Some(new_key) = renumber_positional_ref_key(old_key, img_pos)
+                        && new_key != old_key
+                    {
+                        obj.insert("key".to_owned(), Value::String(new_key));
+                    }
+                }
+            }
+            Some(Value::Object(map)) => {
+                let old_map = std::mem::take(map);
+                let mut new_map = Map::with_capacity(old_map.len());
+                let mut idx = 0usize;
+                let mut img_pos = 0usize;
+                for (k, mut val) in old_map {
+                    // Match `compile_bound_prompt`'s exact `filter_map` predicate so skipped
+                    // non-object / blank-string entries never shift slot numbering.
+                    let counts_as_ref = matches!(&val, Value::Object(_))
+                        || matches!(&val, Value::String(file) if !file.trim().is_empty());
+                    if !counts_as_ref {
+                        continue;
+                    }
+                    let slot = prompt_ref_offset + idx + 1;
+                    idx += 1;
+                    if !kept_set.contains(&slot) {
+                        continue;
+                    }
+                    let is_image = match &val {
+                        Value::Object(obj) => obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image")
+                            .eq_ignore_ascii_case("image"),
+                        Value::String(_) => true,
+                        _ => false,
+                    };
+                    let mut final_map_key = k;
+                    if is_image {
+                        img_pos += 1;
+                        if let Some(new_k) = renumber_positional_ref_key(&final_map_key, img_pos) {
+                            final_map_key = new_k;
+                        }
+                        if let Value::Object(ref mut obj) = val
+                            && let Some(old_key) = obj.get("key").and_then(Value::as_str)
+                            && let Some(new_key) = renumber_positional_ref_key(old_key, img_pos)
+                            && new_key != old_key
+                        {
+                            obj.insert("key".to_owned(), Value::String(new_key));
+                        }
+                    }
+                    new_map.insert(final_map_key, val);
+                }
+                *map = new_map;
+            }
+            _ => {}
+        }
+    }
+    validated
+        .into_iter()
+        .filter_map(|s| u32::try_from(s).ok())
+        .collect()
 }
 
 /// Applies validated inferred parameters returned by `_/prompt-enhancer/enhance` onto a direct
@@ -1470,6 +1876,9 @@ mod tests {
                     label: "<Picture 1>".into(),
                     asset: "sha256:1111".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 2,
@@ -1478,6 +1887,9 @@ mod tests {
                     label: "<Picture 2>".into(),
                     asset: "sha256:2222".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 3,
@@ -1486,6 +1898,9 @@ mod tests {
                     label: "<Picture 3>".into(),
                     asset: "sha256:3333".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             ],
             negative_prompt: None,
@@ -1526,6 +1941,7 @@ mod tests {
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
                         params: BTreeMap::new(),
+                        selected_slots: None,
                     })
                 },
             )
@@ -1698,6 +2114,7 @@ mod tests {
                         rewriter_label: None,
                         checkpoint: String::new(),
                         params: BTreeMap::new(),
+                        selected_slots: None,
                     })
                 },
             )
@@ -1720,6 +2137,7 @@ mod tests {
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
                         params: BTreeMap::new(),
+                        selected_slots: None,
                     })
                 },
             )
@@ -1743,7 +2161,7 @@ mod tests {
             }));
             assert!((&mut ahead).now_or_never().is_none());
             let mut render = Box::pin(svc.enhance_with(key, &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
-                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new() })
+                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new(), selected_slots: None })
             }));
             assert!((&mut render).now_or_never().is_none());
             gate.notify_one();
@@ -1788,6 +2206,7 @@ mod tests {
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
                         params: BTreeMap::new(),
+                        selected_slots: None,
                     })
                 },
             )
@@ -1814,6 +2233,7 @@ mod tests {
                         rewriter_label: None,
                         checkpoint: String::new(),
                         params: BTreeMap::new(),
+                        selected_slots: None,
                     })
                 },
             )
@@ -1851,6 +2271,7 @@ mod tests {
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
                     params: BTreeMap::new(),
+                    selected_slots: None,
                 })
             })
         };
@@ -2206,6 +2627,7 @@ mod tests {
                             ("turbo".into(), json!(false)),
                             ("seed".into(), json!(123)),
                         ]),
+                        selected_slots: None,
                     })
                 },
             )
@@ -2532,5 +2954,229 @@ mod tests {
         .unwrap();
         let t2i = compile_bound_prompt(qwen2_call, &t2i_with_leftover_frame).expect("t2i compiles");
         assert_eq!(t2i.canvas_expansion, None);
+    }
+
+    #[tokio::test]
+    async fn dynamic_selection_metadata_host_defense_in_depth_and_direct_payload_filtering() {
+        let h3_img = ::api::builtins::find("minimax-h3-image").expect("minimax-h3-image");
+        let h3_img_iface = h3_img.interface();
+        let h3_img_call = h3_img_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .unwrap();
+
+        let bound_payload: Map<String, Value> = serde_json::from_value(json!({
+            "prompt": {
+                "text": "Edit <Picture 1> headshot of <Picture 2> <Picture 3> beside <Picture 4>",
+                "references": [
+                    { "key": "hold", "type": "image", "role": "edit", "file": "sha256:1111" },
+                    {
+                        "key": "Alice face", "type": "image", "role": "reference", "file": "sha256:2222",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "face" }
+                    },
+                    {
+                        "key": "Alice body", "type": "image", "role": "reference", "file": "sha256:3333",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "body" }
+                    },
+                    {
+                        "key": "Bob face", "type": "image", "role": "reference", "file": "sha256:4444",
+                        "metadata": { "character_id": "bob-id", "look_id": "default", "sheet": "face", "scope": "face" }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let canonical = compile_bound_prompt(h3_img_call, &bound_payload).expect("compiles");
+        assert_eq!(canonical.media.len(), 4);
+        assert!(canonical.media[0].pinned, "edit slot must be pinned");
+        assert!(!canonical.media[1].pinned, "expandable Alice face must be selectable");
+        assert_eq!(canonical.media[1].character_group.as_deref(), Some("alice-id:default"));
+        assert_eq!(canonical.media[1].sheet_kind.as_deref(), Some("face"));
+        assert!(!canonical.media[2].pinned, "expandable Alice body must be selectable");
+        assert_eq!(canonical.media[2].sheet_kind.as_deref(), Some("body"));
+        assert!(canonical.media[3].pinned, "explicit scope=face slot must be pinned");
+        assert!(has_selectable_media(&canonical.media));
+
+        // Host defense-in-depth accepts valid selection [1, 2, 4] and rejects illegal drops or out-of-range.
+        let svc = EnhancerService::default();
+        let valid = svc
+            .enhance_with_options(
+                "",
+                "dyn-valid".into(),
+                &EnhancerMode::Qwen4,
+                "Qwen-4".into(),
+                Vec::new(),
+                canonical.media.clone(),
+                false,
+                false,
+                None,
+                |_| async {
+                    Ok(EnhancerPackageReply {
+                        prompt: "<Picture 1> edited with <Picture 2> beside <Picture 3>.".into(),
+                        rewriter: Some("qwen4".into()),
+                        rewriter_label: Some("Qwen-4".into()),
+                        checkpoint: "ckpt".into(),
+                        params: BTreeMap::new(),
+                        selected_slots: Some(vec![1, 2, 4]),
+                    })
+                },
+            )
+            .await
+            .unwrap();
+        match valid {
+            EnhanceOutcome::Enhanced(res) => {
+                assert_eq!(res.selected_slots, vec![1, 2, 4]);
+            }
+            other => panic!("expected Enhanced, got {other:?}"),
+        }
+
+        // Illegal drop of `role: "edit"` (slot 1), pinned `<Face:Bob>` (slot 4), all sheets of Alice,
+        // or out-of-range slot 99 must fail closed to Skipped (raw prompt fallback).
+        for bad_slots in [vec![2, 4], vec![1, 2], vec![1, 4], vec![1, 2, 99]] {
+            let outcome = svc
+                .enhance_with_options(
+                    "",
+                    format!("dyn-bad-{bad_slots:?}"),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    Vec::new(),
+                    canonical.media.clone(),
+                    false,
+                    false,
+                    None,
+                    move |_| async move {
+                        Ok(EnhancerPackageReply {
+                            prompt: "bad".into(),
+                            rewriter: Some("qwen4".into()),
+                            rewriter_label: Some("Qwen-4".into()),
+                            checkpoint: "ckpt".into(),
+                            params: BTreeMap::new(),
+                            selected_slots: Some(bad_slots),
+                        })
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, EnhanceOutcome::Skipped { .. }),
+                "illegal selection must fall back cleanly to raw prompt, got: {outcome:?}"
+            );
+        }
+
+        // Direct `cozy run` payload filtering removes ONLY slot 3 (Alice body) and returns [1, 2, 4].
+        let mut filtered_payload = bound_payload.clone();
+        let applied = apply_selected_slots_to_payload(
+            "prompt",
+            &mut filtered_payload,
+            &[1, 2, 4],
+            &canonical.media,
+        );
+        assert_eq!(applied, vec![1, 2, 4]);
+        let files: Vec<&str> = filtered_payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].as_str().unwrap())
+            .collect();
+        assert_eq!(files, vec!["sha256:1111", "sha256:2222", "sha256:4444"]);
+
+        // Direct `cozy run` with leading video `plate` at slot 1 shifts `prompt.references` by +1
+        // AND atomically renumbers positional `"Picture N"` keys so `RefIndex::lookup` matches
+        // the renumbered `prompt.text` 1-for-1 (no stale `"Picture 3"`/`"Picture 4"` aliasing).
+        let h3_vid = ::api::builtins::find("minimax-h3").expect("minimax-h3");
+        let h3_vid_iface = h3_vid.interface();
+        let h3_edit_call = h3_vid_iface
+            .callables
+            .iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+        let mut video_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:0000",
+            "edit": "character_swap",
+            "prompt": {
+                "text": "Swap <Picture 1> <Picture 2> with <Picture 3> <Picture 4>",
+                "references": [
+                    {
+                        "key": "Picture 1", "type": "image", "role": "reference", "file": "sha256:2222",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "face" }
+                    },
+                    {
+                        "key": "Picture 2", "type": "image", "role": "reference", "file": "sha256:3333",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "body" }
+                    },
+                    {
+                        "key": "Picture 3", "type": "image", "role": "reference", "file": "sha256:4444",
+                        "metadata": { "character_id": "bob-id", "look_id": "default", "sheet": "face" }
+                    },
+                    {
+                        "key": "Picture 4", "type": "image", "role": "reference", "file": "sha256:5555",
+                        "metadata": { "character_id": "bob-id", "look_id": "default", "sheet": "body" }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+        let video_canonical = compile_bound_prompt(h3_edit_call, &video_payload).expect("compiles");
+        assert_eq!(video_canonical.media.len(), 5);
+        assert_eq!(video_canonical.media[0].role, "edit");
+        assert_eq!(video_canonical.media[0].kind, "video");
+        let vid_applied = apply_selected_slots_to_payload(
+            "prompt",
+            &mut video_payload,
+            &[1, 2, 4, 5],
+            &video_canonical.media,
+        );
+        assert_eq!(vid_applied, vec![1, 2, 4, 5]);
+        let vid_refs = video_payload["prompt"]["references"].as_array().unwrap();
+        let vid_files: Vec<&str> = vid_refs.iter().map(|r| r["file"].as_str().unwrap()).collect();
+        let vid_keys: Vec<&str> = vid_refs.iter().map(|r| r["key"].as_str().unwrap()).collect();
+        assert_eq!(vid_files, vec!["sha256:2222", "sha256:4444", "sha256:5555"]);
+        assert_eq!(
+            vid_keys,
+            vec!["Picture 1", "Picture 2", "Picture 3"],
+            "kept positional keys must be renumbered sequentially for MiniMax-H3 RefIndex"
+        );
+
+        // Map-form `prompt.references` skips invalid/blank entries just like `compile_bound_prompt`
+        // and renumbers positional map + inner `key` entries atomically.
+        let mut map_payload: Map<String, Value> = serde_json::from_value(json!({
+            "plate": "sha256:0000",
+            "edit": "character_swap",
+            "prompt": {
+                "text": "Swap <Picture 1> <Picture 2> and <Picture 3>",
+                "references": {
+                    "Picture 0_empty": "   ",
+                    "Picture 1": {
+                        "key": "Picture 1", "type": "image", "role": "reference", "file": "sha256:2222",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "face" }
+                    },
+                    "Picture 2": {
+                        "key": "Picture 2", "type": "image", "role": "reference", "file": "sha256:3333",
+                        "metadata": { "character_id": "alice-id", "look_id": "default", "sheet": "body" }
+                    },
+                    "Picture 3": {
+                        "key": "Picture 3", "type": "image", "role": "reference", "file": "sha256:4444"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let map_canonical = compile_bound_prompt(h3_edit_call, &map_payload).expect("map compiles");
+        assert_eq!(map_canonical.media.len(), 4);
+        let map_applied = apply_selected_slots_to_payload(
+            "prompt",
+            &mut map_payload,
+            &[1, 2, 4],
+            &map_canonical.media,
+        );
+        assert_eq!(map_applied, vec![1, 2, 4]);
+        let kept_map = map_payload["prompt"]["references"].as_object().unwrap();
+        assert_eq!(kept_map.len(), 2);
+        assert_eq!(kept_map["Picture 1"]["file"], json!("sha256:2222"));
+        assert_eq!(kept_map["Picture 1"]["key"], json!("Picture 1"));
+        assert_eq!(kept_map["Picture 2"]["file"], json!("sha256:4444"));
+        assert_eq!(kept_map["Picture 2"]["key"], json!("Picture 2"));
     }
 }

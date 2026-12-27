@@ -700,6 +700,9 @@ pub(super) async fn enhance_asset(
             if !existing.inferred_params.is_empty() {
                 reply["inferred_params"] = json!(existing.inferred_params);
             }
+            if !existing.selected_slots.is_empty() {
+                reply["selected_slots"] = json!(existing.selected_slots);
+            }
             return Ok(Json(reply));
         }
 
@@ -818,6 +821,9 @@ pub(super) async fn enhance_asset(
             });
             if !res.params.is_empty() {
                 reply["inferred_params"] = json!(res.params);
+            }
+            if !res.selected_slots.is_empty() {
+                reply["selected_slots"] = json!(res.selected_slots);
             }
             Ok(Json(reply))
         }

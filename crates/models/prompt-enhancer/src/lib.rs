@@ -23,7 +23,10 @@ pub mod validate;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
+use api::canonical_prompt::{
+    CanonicalMedia, CanonicalPrompt, apply_selected_slots_and_renumber, has_selectable_media,
+    parse_raw_selected_slots,
+};
 use api::param_inference::{
     InferableParamSpec, sanitize_param_value, strip_markdown_fence,
 };
@@ -44,7 +47,9 @@ pub use official::{
     format_official_prompts, resolve_guide, resolve_official_plan, split_target_model,
     unwrap_native_output, unwrap_native_output_structured,
 };
-pub use validate::{ValidationError, holds_notes, validate_enhanced_output};
+pub use validate::{
+    ValidationError, holds_notes, validate_enhanced_output, validate_enhanced_output_for_media,
+};
 
 /// Typed output returned by `_/prompt-enhancer/enhance`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +61,10 @@ pub struct EnhanceOutput {
     pub rewriter_label: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
+    /// 1-indexed input `media[].slot` numbers selected by dynamic reference-image selection
+    /// (`xs-294`), when active. `None` when dynamic selection was inactive or fell back to all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_slots: Option<Vec<usize>>,
 }
 
 impl WireSchema for EnhanceOutput {
@@ -76,6 +85,10 @@ impl WireSchema for EnhanceOutput {
                             "value": Value::wire_schema_json(),
                         },
                     },
+                },
+                {
+                    "name": "selected_slots",
+                    "schema": Option::<Vec<usize>>::wire_schema_json(),
                 },
             ],
         })
@@ -232,6 +245,22 @@ fn parse_canonical_media(raw_media: &[Value]) -> Vec<CanonicalMedia> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let character_group = obj
+            .get("character_group")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sheet_kind = obj
+            .get("sheet_kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let pinned = obj
+            .get("pinned")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| role.eq_ignore_ascii_case("edit") || character_group.is_none());
         out.push(CanonicalMedia {
             slot,
             role,
@@ -239,6 +268,9 @@ fn parse_canonical_media(raw_media: &[Value]) -> Vec<CanonicalMedia> {
             label,
             asset,
             description,
+            character_group,
+            sheet_kind,
+            pinned,
         });
     }
     out
@@ -381,69 +413,191 @@ fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
 }
 
 /// Append a compact JSON-envelope addendum to the system prompt when user-unset inferable
-/// invocation parameters are present (`xs-291`).
-fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -> String {
+/// invocation parameters (`xs-291`) and/or selectable character reference pictures (`xs-294`) are
+/// present.
+fn append_structured_output_addendum(
+    guide: &str,
+    specs: &[InferableParamSpec],
+    media: &[CanonicalMedia],
+) -> String {
+    let has_params = !specs.is_empty();
+    let selectable = has_selectable_media(media);
+    if !has_params && !selectable {
+        return guide.to_owned();
+    }
+
     let mut out = String::from(guide.trim_end());
-    out.push_str(
-        "\n\n## Structured Output & Parameter Inference\n\
-         Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
-         {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
-         Rules for `params`:\n\
-         - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
-         - Use exact valid values matching each parameter's type, choices, or bounds.\n\
-         - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
-         Inferable parameters:\n",
-    );
-    for spec in specs {
-        out.push_str(&spec.format_prompt_line());
-        out.push('\n');
+    match (has_params, selectable) {
+        (false, false) => return out,
+        (true, false) => {
+            out.push_str(
+                "\n\n## Structured Output & Parameter Inference\n\
+                 Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
+                 {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
+                 Rules for `params`:\n\
+                 - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
+                 - Use exact valid values matching each parameter's type, choices, or bounds.\n\
+                 - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
+                 Inferable parameters:\n",
+            );
+            for spec in specs {
+                out.push_str(&spec.format_prompt_line());
+                out.push('\n');
+            }
+        }
+        (false, true) => {
+            out.push_str(
+                "\n\n## Structured Output & Reference Selection\n\
+                 Because expandable character references are attached, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
+                 {\"prompt\": \"<final enhanced prompt following the guide above>\", \"selected_slots\": [<1-indexed input slot numbers to keep>]}\n",
+            );
+            append_reference_selection_rules(&mut out, media);
+        }
+        (true, true) => {
+            out.push_str(
+                "\n\n## Structured Output & Parameter Inference\n\
+                 Because optional invocation parameters are unset and expandable character references are attached, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
+                 {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}, \"selected_slots\": [<1-indexed input slot numbers to keep>]}\n\n\
+                 Rules for `params`:\n\
+                 - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
+                 - Use exact valid values matching each parameter's type, choices, or bounds.\n\n\
+                 Inferable parameters:\n",
+            );
+            for spec in specs {
+                out.push_str(&spec.format_prompt_line());
+                out.push('\n');
+            }
+            append_reference_selection_rules(&mut out, media);
+        }
     }
     out
 }
 
-/// Whether `text` holds the asked-for object or a part of it, however it's quoted.
-fn holds_envelope(text: &str) -> bool {
-    let after = |key: &str| text.match_indices(key).any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'));
-    text.contains("{\"") || text.contains("{'") || [r#""prompt""#, "'prompt'", r#""params""#, "'params'"].into_iter().any(after)
+fn append_reference_selection_rules(out: &mut String, media: &[CanonicalMedia]) {
+    out.push_str(
+        "\nRules for `selected_slots` (dynamic character reference selection):\n\
+         - Each expandable character reference group provides `face` and `body` reference pictures. Choose ONLY the reference pictures that best serve the shot:\n\
+           - `face` only: tight headshot, close-up portrait, or face-only swap where the character's wardrobe/body sheet is unneeded or would conflict with the scene's outfit.\n\
+           - `body` only: wide/distant silhouette, rear view, or wardrobe-focused framing where a facial close-up is unneeded.\n\
+           - `face` + `body`: medium shot, full-body shot, or full character swap needing both facial identity and body build/wardrobe.\n\
+         - NEVER drop any slot with `role: \"edit\"` or `pinned: true` (base edited image/video, standalone reference pictures, audio/video references, or user-pinned face/body references).\n\
+         - NEVER drop ALL reference pictures for a character reference group — keep at least one slot per `character_group`.\n\
+         - CRITICAL LABELING RULE: In `prompt`, keep referencing every kept slot by its ORIGINAL input `media[].label` (do NOT manually renumber `<Picture N>`, `<imageN>`, or `image N` — the runtime renumbers kept slots atomically). Cite EVERY kept slot's original label and NEVER cite a dropped slot's label.\n\n\
+         Attached media slots:\n",
+    );
+    for m in media {
+        let label = if m.label.trim().is_empty() {
+            "(unlabeled)".to_owned()
+        } else {
+            m.label.clone()
+        };
+        let mut details = vec![format!("role={}", m.role), format!("kind={}", m.kind)];
+        if let Some(group) = m.character_group.as_deref() {
+            details.push(format!("character_group={group}"));
+        }
+        if let Some(sheet) = m.sheet_kind.as_deref() {
+            details.push(format!("sheet_kind={sheet}"));
+        }
+        if m.is_pinned() {
+            details.push("pinned=true (mandatory)".to_owned());
+        } else {
+            details.push("selectable".to_owned());
+        }
+        out.push_str(&format!("- slot {} ({label}): {}\n", m.slot, details.join(", ")));
+    }
 }
 
-/// The prompt and the sanitized `params` of a structured reply. Plain text without any such object is the prompt as it
-/// stands. Anything else gives `""`, a failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
-fn parse_qwen4_structured_reply(raw: &str, specs: &[InferableParamSpec]) -> (String, BTreeMap<String, Value>) {
+/// Whether `text` holds the asked-for object or a part of it, however it's quoted.
+fn holds_envelope(text: &str) -> bool {
+    let after = |key: &str| {
+        text.match_indices(key)
+            .any(|(at, _)| text[at + key.len()..].trim_start().starts_with(':'))
+    };
+    text.contains("{\"")
+        || text.contains("{'")
+        || [
+            r#""prompt""#,
+            "'prompt'",
+            r#""params""#,
+            "'params'",
+            r#""selected_slots""#,
+            "'selected_slots'",
+        ]
+        .into_iter()
+        .any(after)
+}
+
+/// The prompt, sanitized `params`, and optional raw `selected_slots` of a structured reply.
+/// Plain text without any such object is the prompt as it stands. Anything else gives `""`, a
+/// failed rewrite: no JSON in a prompt, and no word fished out of a sentence.
+fn parse_qwen4_structured_reply(
+    raw: &str,
+    specs: &[InferableParamSpec],
+) -> (String, BTreeMap<String, Value>, Option<Vec<usize>>) {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
     let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) else {
-        let prompt = if holds_envelope(text) { String::new() } else { raw.to_owned() };
-        return (prompt, BTreeMap::new());
+        let prompt = if holds_envelope(text) {
+            String::new()
+        } else {
+            raw.to_owned()
+        };
+        return (prompt, BTreeMap::new(), None);
     };
-    let prompt = reply.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned();
+    let prompt = reply
+        .get("prompt")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
     let params = (reply.get("params").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(key, value)| {
             let spec = specs.iter().find(|spec| spec.name == *key)?;
             Some((key.clone(), sanitize_param_value(value, spec)?))
         })
         .collect();
-    (prompt, params)
+    let selected_slots = parse_raw_selected_slots(reply.get("selected_slots"));
+    (prompt, params, selected_slots)
 }
 
 /// What the second request for a rewrite says after the guide.
 const ONCE_MORE: &str = "Your last answer could not be used. Answer with the finished prompt alone, in the format above. No notes, no analysis, nothing in bold, no negative prompt. Keep every media label, and word for word what the user put in quotation marks.";
 
-/// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
-fn usable(canonical: &CanonicalPrompt, answer: &ChildAskResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
+/// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, the settings that `specs` ask for,
+/// and any validated `selected_slots` subset chosen from optional multi-image references (`xs-294`).
+fn usable(
+    canonical: &CanonicalPrompt,
+    answer: &ChildAskResponse,
+    specs: &[InferableParamSpec],
+    structured_output: bool,
+) -> Result<(String, BTreeMap<String, Value>, Option<Vec<usize>>)> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
     let raw = answer.raw_text();
-    let (prompt, params) = match specs {
-        [] => (raw.to_owned(), BTreeMap::new()),
-        _ if api::think::has_unclosed_think_block(raw) => return Err(unusable("enhancer returned an unclosed <think> block".into())),
-        _ => parse_qwen4_structured_reply(raw, specs),
+    let (prompt_candidate, params, raw_selected) = if !structured_output {
+        (raw.to_owned(), BTreeMap::new(), None)
+    } else if api::think::has_unclosed_think_block(raw) {
+        return Err(unusable("enhancer returned an unclosed <think> block".into()));
+    } else {
+        parse_qwen4_structured_reply(raw, specs)
     };
-    let prompt = validate_enhanced_output(canonical, &prompt).map_err(|why| unusable(why.to_string()))?;
+    let selection = apply_selected_slots_and_renumber(
+        canonical,
+        &prompt_candidate,
+        raw_selected.as_deref(),
+    );
+    let prompt = validate_enhanced_output_for_media(
+        canonical,
+        &selection.kept_media,
+        &selection.original_labels,
+        &selection.cited_dropped_labels,
+        selection.selected_slots.is_some(),
+        &selection.prompt,
+    )
+    .map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
         return Err(unusable("enhancer returned its notes on the way to a prompt".into()));
     }
-    Ok((prompt, params))
+    Ok((prompt, params, selection.selected_slots))
 }
 
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
@@ -597,6 +751,9 @@ pub mod ops {
                     label: String::new(),
                     asset: asset.clone(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 })
                 .collect();
             Some(with_slots)
@@ -724,15 +881,17 @@ pub mod ops {
                 checkpoint: plan.checkpoint,
                 rewriter_label: Some(plan.label),
                 params,
+                selected_slots: None,
             })
         } else {
             // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
             // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-            let system = if inferable_specs.is_empty() {
-                guide
+            let structured_output = !inferable_specs.is_empty() || has_selectable_media(&media);
+            let system = if structured_output {
+                append_structured_output_addendum(&guide, &inferable_specs, &media)
             } else {
-                append_inferable_params_addendum(&guide, &inferable_specs)
+                guide
             };
             let user_json = serde_json::to_string_pretty(&canonical)
                 .unwrap_or_else(|_| canonical.prompt.clone());
@@ -774,14 +933,20 @@ pub mod ops {
                     models: build_models_override(&checkpoint, &input.loras),
                     saved: saved_files.clone(),
                 };
-                match usable(&canonical, &req.spawn(QWEN4_ASK_OP, env).await?, &inferable_specs) {
-                    Ok((prompt, params)) => {
+                match usable(
+                    &canonical,
+                    &req.spawn(QWEN4_ASK_OP, env).await?,
+                    &inferable_specs,
+                    structured_output,
+                ) {
+                    Ok((prompt, params, selected_slots)) => {
                         return Ok(EnhanceOutput {
                             prompt,
                             rewriter: "qwen4".to_owned(),
                             checkpoint,
                             rewriter_label: Some("Qwen-4".to_owned()),
                             params,
+                            selected_slots,
                         });
                     }
                     Err(why) => unusable = Some(why),
@@ -1646,5 +1811,300 @@ N/A";
         )
         .expect("parse canonical prompt json");
         assert_eq!(sent_user["canvas_expansion"], json!(expansion));
+    }
+
+    fn expandable_character_request() -> Value {
+        json!({
+            "prompt": "Character 1 is one person. Use the facial features from <Picture 2> and the build and clothing from <Picture 3>. Edit <Picture 1> to put Character 1 in a tight headshot beside <Picture 4>.",
+            "media": [
+                {
+                    "slot": 1,
+                    "role": "edit",
+                    "kind": "image",
+                    "label": "<Picture 1>",
+                    "asset": "sha256:edit",
+                    "pinned": true
+                },
+                {
+                    "slot": 2,
+                    "role": "reference",
+                    "kind": "image",
+                    "label": "<Picture 2>",
+                    "asset": "sha256:alice_face",
+                    "character_group": "alice:default",
+                    "sheet_kind": "face",
+                    "pinned": false
+                },
+                {
+                    "slot": 3,
+                    "role": "reference",
+                    "kind": "image",
+                    "label": "<Picture 3>",
+                    "asset": "sha256:alice_body",
+                    "character_group": "alice:default",
+                    "sheet_kind": "body",
+                    "pinned": false
+                },
+                {
+                    "slot": 4,
+                    "role": "reference",
+                    "kind": "image",
+                    "label": "<Picture 4>",
+                    "asset": "sha256:bob_face",
+                    "character_group": "bob:default",
+                    "sheet_kind": "face",
+                    "pinned": true
+                }
+            ],
+            "target_model": "minimax-h3-image/generate"
+        })
+    }
+
+    #[test]
+    fn enhance_dynamic_selection_headshot_renumbers_atomically_and_body_only_works() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = expandable_character_request();
+
+        // 1. Headshot drops Alice body (slot 3), keeps [1, 2, 4], renumbers <Picture 4> -> <Picture 3>.
+        let (ok, calls) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [
+                    "{\"prompt\":\"<Picture 1> shows two people. The woman in <Picture 2> is <Subject 1>. The person in <Picture 4> is <Subject 2>. The target image edits <Picture 1> into a tight headshot of <Subject 1> beside <Subject 2>.\",\"selected_slots\":[1,2,4]}"
+                ],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("headshot selection succeeds")).unwrap();
+        assert_eq!(out.selected_slots, Some(vec![1, 2, 4]));
+        assert!(out.prompt.contains("<Picture 1>"));
+        assert!(out.prompt.contains("<Picture 2>"));
+        assert!(out.prompt.contains("The person in <Picture 3> is <Subject 2>."));
+        assert!(
+            !out.prompt.contains("<Picture 4>"),
+            "no dangling <Picture 4> allowed after renumbering: {}",
+            out.prompt
+        );
+        // Verify system prompt & user JSON passed selection metadata cleanly.
+        let system = calls[0].payload["payload"]["system"].as_str().unwrap();
+        assert!(system.contains("Structured Output & Reference Selection"));
+        assert!(system.contains("character_group=alice:default"));
+        assert!(system.contains("sheet_kind=face"));
+        assert!(system.contains("sheet_kind=body"));
+        assert!(system.contains("pinned=true (mandatory)"));
+        assert!(
+            !system.to_ascii_lowercase().contains("character plate"),
+            "system prompt must never use 'character plate' terminology"
+        );
+        let sent_user: Value =
+            serde_json::from_str(calls[0].payload["payload"]["prompt"].as_str().unwrap()).unwrap();
+        assert_eq!(sent_user["media"][0]["pinned"], json!(true));
+        assert_eq!(sent_user["media"][1]["character_group"], json!("alice:default"));
+        assert_eq!(sent_user["media"][1]["sheet_kind"], json!("face"));
+        assert_eq!(sent_user["media"][3]["pinned"], json!(true));
+
+        // 2. Body-only drops Alice face (slot 2), keeps [1, 3, 4], renumbers 3->2 and 4->3 atomically.
+        let (body_ok, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [
+                    "{\"prompt\":\"<Picture 1> is a wide street. The silhouette in <Picture 3> is <Subject 1>. The person in <Picture 4> is <Subject 2>. Edit <Picture 1> so <Subject 1> walks past <Subject 2>.\",\"selected_slots\":[1,3,4]}"
+                ],
+                "finish_reason": "stop"
+            }),
+        );
+        let body_out: EnhanceOutput =
+            serde_json::from_value(body_ok.expect("body-only selection succeeds")).unwrap();
+        assert_eq!(body_out.selected_slots, Some(vec![1, 3, 4]));
+        assert!(body_out.prompt.contains("The silhouette in <Picture 2> is <Subject 1>."));
+        assert!(body_out.prompt.contains("The person in <Picture 3> is <Subject 2>."));
+        assert!(!body_out.prompt.contains("<Picture 4>"));
+    }
+
+    #[test]
+    fn enhance_dynamic_selection_full_body_multi_character_keeps_face_and_body() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = json!({
+            "prompt": "Edit <Picture 1> full-body swap <Picture 2> <Picture 3> and <Picture 4> <Picture 5>",
+            "media": [
+                { "slot": 1, "role": "edit", "kind": "image", "label": "<Picture 1>", "asset": "sha256:e", "pinned": true },
+                { "slot": 2, "role": "reference", "kind": "image", "label": "<Picture 2>", "asset": "sha256:af", "character_group": "alice:default", "sheet_kind": "face" },
+                { "slot": 3, "role": "reference", "kind": "image", "label": "<Picture 3>", "asset": "sha256:ab", "character_group": "alice:default", "sheet_kind": "body" },
+                { "slot": 4, "role": "reference", "kind": "image", "label": "<Picture 4>", "asset": "sha256:bf", "character_group": "bob:default", "sheet_kind": "face" },
+                { "slot": 5, "role": "reference", "kind": "image", "label": "<Picture 5>", "asset": "sha256:bb", "character_group": "bob:default", "sheet_kind": "body" }
+            ],
+            "target_model": "minimax-h3-image/generate"
+        });
+        let full_prompt = "<Picture 1> shows a plaza. The person shown in <Picture 2> and <Picture 3> is <Subject 1>. The person shown in <Picture 4> and <Picture 5> is <Subject 2>. The target image edits <Picture 1> for a full-body swap of <Subject 1> and <Subject 2>.";
+        let (ok, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({"prompt": full_prompt, "selected_slots": [1, 2, 3, 4, 5]}).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("full-body swap succeeds")).unwrap();
+        assert_eq!(out.selected_slots, Some(vec![1, 2, 3, 4, 5]));
+        assert_eq!(out.prompt, full_prompt);
+    }
+
+    #[test]
+    fn enhance_dynamic_selection_fail_closed_guards_and_combined_params() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let req = expandable_character_request();
+        let all_four_prompt = "<Picture 1> edited with <Picture 2>, <Picture 3>, and <Picture 4>.";
+
+        // 1. Refuses to drop `role: "edit"` (slot 1): if prompt still cites <Picture 1>, slot 1 is restored.
+        let (edit_repaired, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2> and <Picture 4>.",
+                    "selected_slots": [2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        let edit_out: EnhanceOutput =
+            serde_json::from_value(edit_repaired.expect("repaired edit succeeds")).unwrap();
+        assert_eq!(edit_out.selected_slots, Some(vec![1, 2, 4]));
+        assert_eq!(edit_out.prompt, "<Picture 1> edited with <Picture 2> and <Picture 3>.");
+
+        // 1b. If Qwen-4 ALSO dropped <Picture 1> from the prompt, validation rejects loudly.
+        let (edit_missing, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "Portrait of <Picture 2> beside <Picture 4>.",
+                    "selected_slots": [2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(edit_missing.is_err(), "dropping <Picture 1> from prompt must be rejected");
+
+        // 2. Refuses to drop pinned <Face:Bob> (slot 4).
+        let (pinned_missing, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "Edit <Picture 1> with <Picture 2>.",
+                    "selected_slots": [1, 2]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(pinned_missing.is_err(), "dropping pinned slot 4 from prompt must be rejected");
+
+        // 3. Refuses to drop ALL sheets of Alice (slots 2 & 3).
+        let (char_missing, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "Edit <Picture 1> with <Picture 4>.",
+                    "selected_slots": [1, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(char_missing.is_err(), "dropping all sheets of Alice must be rejected");
+
+        // 4. Safe fallback when `selected_slots` is omitted OR contains out-of-range indices.
+        for reply in [
+            json!({"prompt": all_four_prompt}).to_string(),
+            json!({"prompt": all_four_prompt, "selected_slots": [1, 2, 99]}).to_string(),
+            json!({"prompt": all_four_prompt, "selected_slots": []}).to_string(),
+        ] {
+            let (ok, _) = run_enhance_with_mock(
+                req.clone(),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({ "texts": [reply], "finish_reason": "stop" }),
+            );
+            let out: EnhanceOutput =
+                serde_json::from_value(ok.expect("fallback to all slots succeeds")).unwrap();
+            assert_eq!(out.selected_slots, None);
+            assert_eq!(out.prompt, all_four_prompt);
+        }
+
+        // 5. Rejects prose that still cites a dropped slot (dangling label / premature manual renumbering).
+        let (dangling_err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2>, <Picture 3>, and <Picture 4>.",
+                    "selected_slots": [1, 2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            dangling_err.is_err(),
+            "citing dropped slot <Picture 3> must be rejected as a dangling media label"
+        );
+        let (manual_renum_err, _) = run_enhance_with_mock(
+            req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2> and <Picture 3>.",
+                    "selected_slots": [1, 2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        assert!(
+            manual_renum_err.is_err(),
+            "premature manual renumbering (<Picture 4> -> <Picture 3>) must fail closed"
+        );
+
+        // 6. Combined `params` + `selected_slots` works cleanly in a single JSON response.
+        let mut combined_req = req;
+        combined_req["inferable_params"] = json!([{
+            "name": "aspect_ratio",
+            "type": "aspect_ratio",
+            "min_ratio": 0.25,
+            "max_ratio": 4.0
+        }]);
+        let (comb_ok, _) = run_enhance_with_mock(
+            combined_req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": [json!({
+                    "prompt": "<Picture 1> edited with <Picture 2> and <Picture 4> in wide frame.",
+                    "params": { "aspect_ratio": "16:9" },
+                    "selected_slots": [1, 2, 4]
+                }).to_string()],
+                "finish_reason": "stop"
+            }),
+        );
+        let comb_out: EnhanceOutput =
+            serde_json::from_value(comb_ok.expect("combined params + selection succeeds")).unwrap();
+        assert_eq!(comb_out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert_eq!(comb_out.selected_slots, Some(vec![1, 2, 4]));
+        assert_eq!(
+            comb_out.prompt,
+            "<Picture 1> edited with <Picture 2> and <Picture 3> in wide frame."
+        );
     }
 }

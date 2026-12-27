@@ -18,6 +18,8 @@ export interface EnhancedEntry {
   checkpoint?: string | null
   reused?: boolean | null
   timing_ms?: number | null
+  inferred_params?: Record<string, unknown> | null
+  selected_slots?: number[] | null
 }
 
 function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
@@ -302,7 +304,14 @@ export function EnhancedPromptDrawer({
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
           {rewrite ? (
-            <p className="enhanced-drawer-text">{rewrite}</p>
+            <>
+              <p className="enhanced-drawer-text">{rewrite}</p>
+              {Array.isArray(entry?.selected_slots) && entry.selected_slots.length > 0 && (
+                <p className="enhanced-drawer-note muted" data-selected-slots={entry.selected_slots.join(",")}>
+                  Selected reference slots: {entry.selected_slots.join(", ")}
+                </p>
+              )}
+            </>
           ) : (
             <p className="enhanced-drawer-note muted">
               {off ? "Renders send your prompt as you wrote it." : waits ? "This mentions a box that isn't made yet. Your prompt is rewritten once it is." : busy ? "Enhancing your prompt…" : outdated ? "Something the last rewrite was written from has changed. A render asks for a new one." : "The rewrite of your prompt appears here once it's ready."}

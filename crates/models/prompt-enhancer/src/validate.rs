@@ -4,7 +4,7 @@
 use std::{collections::HashSet, fmt};
 
 use api::{
-    canonical_prompt::{CanonicalPrompt, contains_media_label},
+    canonical_prompt::{CanonicalMedia, CanonicalPrompt, contains_media_label},
     think::{has_unclosed_think_block, strip_think_blocks},
 };
 
@@ -16,6 +16,7 @@ pub enum ValidationError {
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
     MissingMediaLabel(String),
+    DanglingMediaLabel(String),
 }
 
 impl fmt::Display for ValidationError {
@@ -31,6 +32,9 @@ impl fmt::Display for ValidationError {
             }
             Self::MissingMediaLabel(label) => {
                 write!(f, "enhancer dropped required media reference label {label:?}")
+            }
+            Self::DanglingMediaLabel(label) => {
+                write!(f, "enhancer left dangling out-of-range media reference label {label:?}")
             }
         }
     }
@@ -138,6 +142,33 @@ pub fn validate_enhanced_output(
     canonical: &CanonicalPrompt,
     raw: &str,
 ) -> Result<String, ValidationError> {
+    let original_labels: Vec<String> = canonical.media.iter().map(|m| m.label.clone()).collect();
+    validate_enhanced_output_for_media(
+        canonical,
+        &canonical.media,
+        &original_labels,
+        &[],
+        false,
+        raw,
+    )
+}
+
+/// Like [`validate_enhanced_output`], validating against a filtered & atomically renumbered
+/// `kept_media` list (`xs-294`):
+/// - Any dropped slot whose original label was cited before renumbering (`cited_dropped_labels`)
+///   is rejected loudly via [`ValidationError::DanglingMediaLabel`].
+/// - Every kept slot with a non-empty label must appear in `cleaned` (always when
+///   `require_all_kept_labels` is `true`, i.e. dynamic selection is active, or when its original
+///   label was present in `canonical.prompt`).
+/// - No stale label from `canonical.media` outside `kept_media`'s labels may linger in `cleaned`.
+pub fn validate_enhanced_output_for_media(
+    canonical: &CanonicalPrompt,
+    kept_media: &[CanonicalMedia],
+    kept_original_labels: &[String],
+    cited_dropped_labels: &[String],
+    require_all_kept_labels: bool,
+    raw: &str,
+) -> Result<String, ValidationError> {
     if has_unclosed_think_block(raw) {
         return Err(ValidationError::UnclosedThink);
     }
@@ -184,13 +215,27 @@ pub fn validate_enhanced_output(
         }
     }
 
-    for media in &canonical.media {
+    if let Some(dangling) = cited_dropped_labels
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+    {
+        return Err(ValidationError::DanglingMediaLabel(dangling.to_owned()));
+    }
+
+    let mut kept_label_keys: HashSet<String> = HashSet::with_capacity(kept_media.len());
+    for (media, orig_label) in kept_media.iter().zip(kept_original_labels.iter()) {
         let label = media.label.trim();
+        if !label.is_empty() {
+            kept_label_keys.insert(label.to_ascii_lowercase());
+        }
+        let orig = orig_label.trim();
         if label.is_empty() {
             continue;
         }
-        // Only require labels that were actually emitted into the compiled prompt.
-        if !contains_media_label(&canonical.prompt, label) {
+        // When dynamic selection is active, every kept labeled slot must be explicitly cited
+        // (prevents direct-run face/body inversion even when the caller's draft omitted labels).
+        if !require_all_kept_labels && (orig.is_empty() || !contains_media_label(&canonical.prompt, orig)) {
             continue;
         }
         if !contains_media_label(cleaned, label) {
@@ -198,6 +243,16 @@ pub fn validate_enhanced_output(
         }
     }
 
+    // Ensure no dropped/out-of-range label from the pre-selection media list lingers in `cleaned`.
+    for orig in &canonical.media {
+        let label = orig.label.trim();
+        if label.is_empty() || kept_label_keys.contains(&label.to_ascii_lowercase()) {
+            continue;
+        }
+        if contains_media_label(cleaned, label) {
+            return Err(ValidationError::DanglingMediaLabel(label.to_owned()));
+        }
+    }
     Ok(cleaned.to_owned())
 }
 
@@ -367,6 +422,9 @@ mod tests {
                     label: "<Picture 1>".into(),
                     asset: "sha256:1111".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 2,
@@ -375,6 +433,9 @@ mod tests {
                     label: "<Picture 2>".into(),
                     asset: "sha256:2222".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 3,
@@ -383,6 +444,9 @@ mod tests {
                     label: "<Picture 3>".into(),
                     asset: "sha256:3333".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             ],
             negative_prompt: None,
@@ -405,6 +469,9 @@ mod tests {
                 label: label.into(),
                 asset: "sha256:1111".into(),
                 description: None,
+                character_group: None,
+                sheet_kind: None,
+                pinned: true,
             }],
             negative_prompt: None,
             edit_mode: None,
@@ -488,6 +555,9 @@ mod tests {
                     label: "image 1".into(),
                     asset: "sha256:aaaa".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
                 CanonicalMedia {
                     slot: 2,
@@ -496,6 +566,9 @@ mod tests {
                     label: "image 2".into(),
                     asset: "sha256:bbbb".into(),
                     description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
                 },
             ],
             negative_prompt: None,
@@ -573,6 +646,134 @@ mod tests {
         assert_eq!(
             validate_enhanced_output(&edit, &format!("{para}\n{para}")).unwrap(),
             para
+        );
+    }
+
+    #[test]
+    fn validator_rejects_dangling_dropped_labels_and_direct_run_manual_renumbering_inversion() {
+        use api::canonical_prompt::apply_selected_slots_and_renumber;
+
+        // Direct `cozy run` prompt omitting `<Picture 2>` / `<Picture 3>` in the draft text,
+        // with expandable Character face (slot 2) + body (slot 3).
+        let direct = CanonicalPrompt {
+            prompt: "Edit <Picture 1> to place Alice's silhouette in the doorway.".into(),
+            media: vec![
+                CanonicalMedia {
+                    slot: 1,
+                    role: "edit".into(),
+                    kind: "image".into(),
+                    label: "<Picture 1>".into(),
+                    asset: "sha256:edit".into(),
+                    description: None,
+                    character_group: None,
+                    sheet_kind: None,
+                    pinned: true,
+                },
+                CanonicalMedia {
+                    slot: 2,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "<Picture 2>".into(),
+                    asset: "sha256:alice_face".into(),
+                    description: None,
+                    character_group: Some("alice:default".into()),
+                    sheet_kind: Some("face".into()),
+                    pinned: false,
+                },
+                CanonicalMedia {
+                    slot: 3,
+                    role: "reference".into(),
+                    kind: "image".into(),
+                    label: "<Picture 3>".into(),
+                    asset: "sha256:alice_body".into(),
+                    description: None,
+                    character_group: Some("alice:default".into()),
+                    sheet_kind: Some("body".into()),
+                    pinned: false,
+                },
+            ],
+            negative_prompt: None,
+            edit_mode: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+            canvas_expansion: None,
+        };
+
+        // 1. Qwen-4 selects body-only `[1, 3]` BUT prematurely renumbered `<Picture 3>` -> `<Picture 2>`
+        //    in its prose: must fail loudly with `DanglingMediaLabel("<Picture 2>")` (never invert face/body!).
+        let inverted = apply_selected_slots_and_renumber(
+            &direct,
+            "Edit <Picture 1> to place the silhouette from <Picture 2> in the doorway.",
+            Some(&[1, 3]),
+        );
+        assert_eq!(
+            validate_enhanced_output_for_media(
+                &direct,
+                &inverted.kept_media,
+                &inverted.original_labels,
+                &inverted.cited_dropped_labels,
+                inverted.selected_slots.is_some(),
+                &inverted.prompt,
+            ),
+            Err(ValidationError::DanglingMediaLabel("<Picture 2>".into()))
+        );
+
+        // 2. Qwen-4 selects body-only `[1, 3]` and omits `<Picture 3>` altogether: because dynamic
+        //    selection is active, `require_all_kept_labels` rejects with `MissingMediaLabel("<Picture 2>")`
+        //    even though `direct.prompt` did not literally contain `<Picture 3>`.
+        let omitted = apply_selected_slots_and_renumber(
+            &direct,
+            "Edit <Picture 1> to place a silhouette in the doorway.",
+            Some(&[1, 3]),
+        );
+        assert_eq!(
+            validate_enhanced_output_for_media(
+                &direct,
+                &omitted.kept_media,
+                &omitted.original_labels,
+                &omitted.cited_dropped_labels,
+                omitted.selected_slots.is_some(),
+                &omitted.prompt,
+            ),
+            Err(ValidationError::MissingMediaLabel("<Picture 2>".into()))
+        );
+
+        // 3. Post-renumbering stale label check: direct call with stale `<Picture 3>` remaining
+        //    when only `<Picture 1>` and `<Picture 2>` are kept must return `DanglingMediaLabel("<Picture 3>")`.
+        let kept_two = direct.media[..2].to_vec();
+        let orig_two: Vec<String> = kept_two.iter().map(|m| m.label.clone()).collect();
+        assert_eq!(
+            validate_enhanced_output_for_media(
+                &direct,
+                &kept_two,
+                &orig_two,
+                &[],
+                true,
+                "Edit <Picture 1> using <Picture 2> and stale <Picture 3>.",
+            ),
+            Err(ValidationError::DanglingMediaLabel("<Picture 3>".into()))
+        );
+
+        // 4. Clean body-only selection citing original `<Picture 3>` renumbers to `<Picture 2>` and passes.
+        let clean = apply_selected_slots_and_renumber(
+            &direct,
+            "Edit <Picture 1> to place the silhouette from <Picture 3> in the doorway.",
+            Some(&[1, 3]),
+        );
+        let validated = validate_enhanced_output_for_media(
+            &direct,
+            &clean.kept_media,
+            &clean.original_labels,
+            &clean.cited_dropped_labels,
+            clean.selected_slots.is_some(),
+            &clean.prompt,
+        )
+        .expect("clean body-only selection passes");
+        assert_eq!(
+            validated,
+            "Edit <Picture 1> to place the silhouette from <Picture 2> in the doorway."
         );
     }
 }
