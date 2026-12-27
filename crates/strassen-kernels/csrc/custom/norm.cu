@@ -144,36 +144,6 @@ __global__ void __launch_bounds__(256) rms_norm_zero_centered_block_kernel(
 }
 
 template <typename T>
-__global__ void __launch_bounds__(256) softmax_kernel(
-    T* __restrict__ data,
-    int64_t rows,
-    int cols) {
-    __shared__ float smem[32];
-    for (int64_t row = static_cast<int64_t>(blockIdx.x); row < rows; row += gridDim.x) {
-        T* row_ptr = data + row * static_cast<int64_t>(cols);
-        float local_max = -INFINITY;
-        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            local_max = fmaxf(local_max, load_f32<T>(row_ptr[c]));
-        }
-        const float row_max = block_reduce_max(local_max, smem);
-
-        float local_sum = 0.0f;
-        if (isfinite(row_max)) {
-            for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-                local_sum += expf(load_f32<T>(row_ptr[c]) - row_max);
-            }
-        }
-        const float row_sum = block_reduce_sum(local_sum, smem);
-        const float inv_sum = (isfinite(row_max) && row_sum > 0.0f) ? (1.0f / row_sum) : 0.0f;
-
-        for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-            const float p = isfinite(row_max) ? (expf(load_f32<T>(row_ptr[c]) - row_max) * inv_sum) : 0.0f;
-            row_ptr[c] = store_f32<T>(p);
-        }
-    }
-}
-
-template <typename T>
 __global__ void __launch_bounds__(256) group_norm_kernel(
     const T* __restrict__ x,
     const T* __restrict__ weight,
@@ -679,52 +649,6 @@ STRASSEN_EXPORT int rms_norm_zero_centered_f16(
             dim,
             eps);
     }
-    return static_cast<int>(cudaGetLastError());
-}
-
-STRASSEN_EXPORT int softmax_bf16(
-    void* data,
-    int64_t rows,
-    int cols,
-    cudaStream_t stream) {
-    if (rows < 0 || cols < 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (rows == 0 || cols == 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    if (data == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    constexpr int kThreads = 256;
-    const unsigned int blocks = grid_1d_ew(rows, 1);
-    softmax_kernel<__nv_bfloat16><<<blocks, kThreads, 0, stream>>>(
-        static_cast<__nv_bfloat16*>(data),
-        rows,
-        cols);
-    return static_cast<int>(cudaGetLastError());
-}
-
-STRASSEN_EXPORT int softmax_f16(
-    void* data,
-    int64_t rows,
-    int cols,
-    cudaStream_t stream) {
-    if (rows < 0 || cols < 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (rows == 0 || cols == 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    if (data == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    constexpr int kThreads = 256;
-    const unsigned int blocks = grid_1d_ew(rows, 1);
-    softmax_kernel<__half><<<blocks, kThreads, 0, stream>>>(
-        static_cast<__half*>(data),
-        rows,
-        cols);
     return static_cast<int>(cudaGetLastError());
 }
 

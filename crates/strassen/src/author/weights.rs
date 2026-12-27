@@ -2833,6 +2833,13 @@ fn collect_op_weights<'a>(
                 out.push((b, vec![*out_channels]));
             }
         }
+        OpKind::CausalConv3d { in_channels, out_channels, kernel: [kt, kh, kw], norm, weight, bias, .. } => {
+            if let Some(norm) = norm {
+                out.extend([&norm.weight, &norm.bias].map(|w| (w, vec![*in_channels])));
+            }
+            out.push((weight, vec![*out_channels, *in_channels, *kt, *kh, *kw]));
+            out.extend(bias.iter().map(|b| (b, vec![*out_channels])));
+        }
         OpKind::Conv1d {
             in_channels,
             out_channels,

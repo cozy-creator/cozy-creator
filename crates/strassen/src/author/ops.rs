@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::author::needs::SlotConfig;
 use crate::author::net::{
-    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, RecordedSeq, RecordedSeqSeg,
+    AuthorError, AuthorResult, BiasMode, Index, InputRecorder, Net, PreNorm, RecordedSeq, RecordedSeqSeg,
     Value, WeightResolver, WeightSlot,
 };
 use crate::exec::graph::{
@@ -1908,6 +1908,24 @@ impl<'g> Ops<'g> {
             groups,
             bias_mode,
         )
+    }
+    /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
+    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `edges` mirrored pixels
+    /// to the left, right, top and bottom, and the sum with `residual` after it. On a card, padding takes a number of
+    /// channels that 8 divides.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_conv3d(
+        &self,
+        name: &str,
+        x: Value<'g>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        edges: [usize; 4],
+        pre_norm: Option<PreNorm<'_>>,
+        residual: Option<Value<'g>>,
+    ) -> AuthorResult<Value<'g>> {
+        self.net.causal_conv3d(name, x, out_channels, kernel, stride, edges, pre_norm, residual)
     }
     pub fn qk_norm_rope(
         &self,

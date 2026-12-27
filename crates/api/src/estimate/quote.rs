@@ -420,12 +420,15 @@ fn held<'f>(frame: &'f StatusFrame, model: &v1::ModelRef) -> Option<&'f v1::Chec
     named.or_else(pulled).map(|(_, c)| c)
 }
 
-/// The bytes of `model` `frame`'s store lacks: what its held checkpoint lacks of its closure, no more than the call fetches of it; else all
-/// the call fetches of it (`ModelRef::bytes`).
+/// The bytes of `model` `frame`'s store lacks: of a checkpoint held in part, what the components the call reads lack, where its machine
+/// says that (cl-1763), else what all of it lacks, no more than the call fetches of it; else all the call fetches of it (`ModelRef::bytes`).
 fn absent(frame: &StatusFrame, model: &v1::ModelRef) -> Fetch {
     match held(frame, model) {
         // What the checkpoint lacks here, no more than the call fetches of it (cl-1071: its components, its objects no other slot reads).
         Some(checkpoint) if checkpoint.bytes > 0 => {
+            if let Some((_, missing, drive)) = Some(&model.components).filter(|asked| !asked.is_empty()).and_then(|asked| v1::parts(&checkpoint.components, asked)) {
+                return Fetch::of(missing, drive);
+            }
             Fetch::of(checkpoint.bytes.saturating_sub(checkpoint.held_bytes), checkpoint.drive_bytes).at_most(model.bytes)
         }
         _ => Fetch::of(model.bytes, 0),

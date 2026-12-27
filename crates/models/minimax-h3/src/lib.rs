@@ -1491,6 +1491,17 @@ mod tests {
         assert!(calculated.iter().flatten().zip(on_a_card.iter().flatten()).all(|(calculated, card): (&u64, &u64)| calculated.abs_diff(*card) <= 4));
     }
 
+    /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912
+    /// MiB to spare with a clip of 15 s, by the log on an RTX 4090 (cr-664). From 512 MiB on, inputs are read in place.
+    #[test]
+    fn a_clips_rows_dont_stay_on_the_card_for_a_whole_step() {
+        for (step, ..) in steps(362, 362, 8) {
+            let bytes = |val: &strassen::exec::graph::ValId| step.value_desc(*val).unwrap().byte_len().unwrap();
+            assert!(step.inputs.iter().any(|input| bytes(input) > 1_200 << 20));
+            assert!(step.large_inputs_of_blocks().iter().map(bytes).sum::<u64>() < 512 << 20);
+        }
+    }
+
     /// With the smallest budget that admission lets a run in with, and with larger ones, a step fits beside the run's own
     /// tensors. Its feed-forward goes in fewer parts with a larger budget, and 15 s by a clip as long were let in at 10 GiB
     /// where they needed 10.3 (cr-664).

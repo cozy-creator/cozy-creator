@@ -2,6 +2,12 @@
 //! (verbatim port of `p-h3-image/upsampler.py:25-44, 95-101`), shared between
 //! `minimax-h3` and `prompt-enhancer`.
 
+/// Whether P-H3-Image edits Picture 1. Pruna's own pipeline does whenever there is one: `pictures > 0`. Cozy does where an edit is asked for,
+/// `<edit:name>`, while `<name>` only uses the picture (xs-261).
+pub const fn edits_picture_1(asked: bool, pictures: usize) -> bool {
+    asked && pictures > 0
+}
+
 const PH3_UPSAMPLER_EDIT_SECTIONS: [&str; 6] = [
     "subject_definitions",
     "summary",
