@@ -12,7 +12,10 @@ class Page:
         s.pw = sync_playwright().start(); s.chrome = s.pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = s.chrome.new_page(viewport={"width": 1440, "height": 900})
         s.page.on("console", lambda m: m.type == "error" and s.errors.append(m.text[:300])); s.page.on("response", lambda r: r.status >= 500 and s.bad.append((r.status, r.url)))
         s.page.goto(s.p.cozy("open", "--json").json()["url"]); s.page.locator(".canvas-root").wait_for(timeout=30000); s.base = s.page.url.split("?")[0].rstrip("/")
-    def box(s, name): s.page.goto(f"{s.base}/nodes/{name}", timeout=120000); s.page.get_by_role("button", name="Render", exact=True).first.wait_for(timeout=120000)
+    def box(s, name):
+        s.page.goto(f"{s.base}/nodes/{name}", timeout=120000)
+        try: s.page.locator(".focus-viewport").first.wait_for(timeout=60000); s.page.get_by_role("button", name="Render", exact=True).first.wait_for(timeout=60000)
+        except Exception as e: say(name, "has no Render:", str(e)[:100], "|", s.page.url, "|", s.page.inner_text("body", timeout=60000).replace("\n", " ")[:600]); s.shot(f"no-render-{name}")
     def render(s): s.page.get_by_role("button", name="Render", exact=True).first.click(); say("Render pressed")
     def says(s):
         note = s.page.locator(".no-room")
