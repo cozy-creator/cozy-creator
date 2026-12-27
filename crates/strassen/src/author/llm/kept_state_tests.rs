@@ -14,12 +14,14 @@ use crate::author::facade::{LlmLogitFilter, SessionRequestHost, with_request};
 use crate::author::media::ArtifactStore;
 use crate::author::pending::block_on;
 use crate::author::pipeline::{OperationId, RequestSpec};
+use crate::author::sampler::{Grid, PredictionKind, Sampler, SamplerKind};
 use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::HardwareBudget;
 use crate::exec::cuda_backend::attention::ASKED;
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
+use crate::exec::graph::NodeId;
 use crate::exec::kernels::ExecTarget;
 use crate::exec::planner::compile_plan_ladder_prepared;
 use crate::{Engine, SmArch};
@@ -1589,6 +1591,84 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
     });
 }
 
+/// As a picture's references are read: a pass makes keys, and every step reads them all.
+#[test]
+fn large_keys_are_held_once_and_read_where_they_lie() {
+    const ROWS: usize = 5 << 16;
+    const LAYERS: usize = 8;
+    const NEW: usize = 1024;
+    /// Small whole numbers, so that every sum is exact.
+    fn row(at: usize) -> f32 {
+        (at % 97) as f32
+    }
+    fn keys_of<'r>(req: &mut Request<'r>, times: f32) -> AuthorResult<Vec<Tensor<'r>>> {
+        let x: Vec<f32> = (0..ROWS * D).map(|at| times * row(at)).collect();
+        let x = block_on(req.import(HostTensor::from_f32(&x, [ROWS, D])?))?;
+        let mut keys = block_on(req.compute_many(&x, |o, x| {
+            let (o, mut h, mut keys) = (o.slot("m")?, x, Vec::new());
+            for i in 0..LAYERS {
+                h = o.block(i, "layers", |o| {
+                    let key = o.reshape(o.linear("same", h, D)?, [1, ROWS, D])?;
+                    keys.push(key);
+                    o.add(o.reshape(key, [ROWS, D])?, x)
+                })?;
+            }
+            keys.push(h);
+            Ok(keys)
+        }))?;
+        keys.pop();
+        Ok(keys)
+    }
+    let (store, names) = weights();
+    let same: Vec<f32> = (0..D * D).map(|i| (i % (D + 1) == 0) as u8 as f32).collect();
+    for i in 0..LAYERS {
+        store.insert_f32("m", format!("layers.{i}.same.weight"), [D, D], &same).unwrap();
+    }
+    // As it is, with each captured graph that moved compared to a new one, and with a first pass that lacks memory
+    // halfway, so that a lower plan makes the keys.
+    let ways = [(false, None), (true, None), (false, Some(NodeId(9)))];
+    for engine in engines().into_iter().filter(|engine| engine.is_cuda()) {
+        let drains = ways.map(|(check, lacks)| {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            session.backend_mut().check_followed_graphs = check;
+            let mut host = host_of(&mut session, &store, &names);
+            host.session_mut().backend_mut().inject_oom_once_at_node = lacks;
+            let grid = Grid::Times { t: vec![0.0, 0.25, 0.5, 0.75, 1.0], increasing: true };
+            let sampler = Sampler::new(SamplerKind::Euler, grid, PredictionKind::Velocity).unwrap();
+            with_request(&mut host, |req| {
+                // Both at once, so that the second picture's are in other places.
+                let keys = [keys_of(req, 1.0)?, keys_of(req, 2.0)?];
+                for (i, key) in keys.iter().flatten().enumerate() {
+                    let got = block_on(req.readback(key))?.to_f32()?;
+                    let of = ((i / LAYERS + 1) * (i % LAYERS + 1)) as f32;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(at)), "key {i}");
+                }
+                for (times, keys) in [(1.0, &keys[0]), (2.0, &keys[1]), (1.0, &keys[0])] {
+                    let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
+                    let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
+                        let mut sum = x;
+                        for key in keys {
+                            let all = o.concat(&[key, sum], 1)?;
+                            sum = o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)?;
+                        }
+                        o.add(sum, o.scale(x, -1.0)?)
+                    }))?;
+                    let got = block_on(req.readback(&done))?.to_f32()?;
+                    let of = times * (LAYERS * (LAYERS + 1) / 2) as f32;
+                    let first = (ROWS - NEW) * D;
+                    assert!(got.iter().enumerate().all(|(at, &v)| v == of * row(first + at)), "the sum of picture {times}");
+                }
+                AuthorResult::Ok(())
+            })
+            .unwrap();
+            let keys = (LAYERS * ROWS * D * 4) as u64;
+            assert!(host.session().peak_plan_vram_bytes() < keys, "a plan has room for all keys");
+            host.session().backend().stats().drain_count
+        });
+        assert!(drains[2] > drains[0], "the pass didn't lack memory: {drains:?}");
+    }
+}
+
 #[test]
 fn a_chat_that_grows_keeps_its_plan() {
     everywhere(|host, model| {
@@ -2115,7 +2195,7 @@ fn kept_graphs_leave_before_weights_do() {
         let (want, before) = answer(host);
         assert!(before.captured_graph_count > 0);
         // The prompt, which has no graph of its own, lacks memory.
-        let first = crate::exec::graph::NodeId(0);
+        let first = NodeId(0);
         host.session_mut().backend_mut().inject_oom_once_at_node = Some(first);
         let (said, after) = answer(host);
         assert_eq!(said, want);

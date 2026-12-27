@@ -63,6 +63,8 @@ mod migrate_tests;
 #[cfg(test)]
 mod chat_tests;
 #[cfg(test)]
+mod brought_tests;
+#[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
@@ -1031,14 +1033,14 @@ impl Holding {
         match lock.matching(&hex).as_slice() {
             [] => Ok(None),
             [file] => {
-                let Some(at) = folder.path(&file.path) else {
-                    return Ok(None);
-                };
-                if file.stays() && !folder.file_exists(&file.path) {
+                let mut path = file.path.clone();
+                if file.stays() && !folder.file_exists(&path) {
                     let fetched = self.calcifer.bring(&file.sha256, &file.machine).await;
                     fetched.map_err(|why| Error::new(Kind::Unavailable, "file_on_a_machine", format!("{written} is on {}, and Cozy couldn't download it: {}.", file.machine, inner(&why.to_string()))))?;
+                    // What its name ends in is known as it lands.
+                    if let Some(landed) = folder.lock()?.files.get(&file.sha256) { path.clone_from(&landed.path); }
                 }
-                Ok(Some(at))
+                Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
         }
@@ -1208,6 +1210,13 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
+}
+
+/// Whether the file `sha256` is here in `project`.
+pub(crate) fn has_file(project: &FsPath, sha256: &str) -> bool {
+    let Ok(physical) = vault::resolve_path(project) else { return false };
+    let folder = Folder::at(&physical);
+    folder.lock().is_ok_and(|lock| lock.files.get(sha256).is_some_and(|file| folder.file_exists(&file.path)))
 }
 
 /// The files the lock of the project at `root` says stay on `local` and its folder lacks (cl-1003): what the legacy cut holds in this
@@ -9149,9 +9158,10 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
-/// offers, and a line for each machine that didn't answer.
+/// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
+/// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -9171,7 +9181,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
-    (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
+    (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said, !models.is_empty())
 }
 
 /// The machines the project `named` pins its runs to (cl-873), excluding ended ones. It's opened as for any request if nothing has it

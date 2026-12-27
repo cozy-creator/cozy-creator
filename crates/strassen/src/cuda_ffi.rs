@@ -2572,7 +2572,7 @@ impl Drop for Ram {
 /// locked (`cr-519`). The budget for page-locked RAM counts it from the start.
 pub(crate) struct RamToLock {
     ram: Ram,
-    reserved: varena::PinnedHostReservation,
+    reserved: Option<varena::PinnedHostReservation>,
     /// Holds the RAM in the machine's ledger until it is in use.
     _pin: varena::ledger::host::HostPinReservation,
 }
@@ -2581,7 +2581,13 @@ impl RamToLock {
     /// `None` if the budget or the machine has no room for `bytes`.
     pub(crate) fn try_alloc(bytes: usize, budget: &Arc<varena::PinnedHostBudget>) -> Option<Self> {
         let (reserved, _pin) = budget.try_reserve_live_for_alloc(bytes)?;
-        Some(Self { ram: Ram::uninit(bytes)?, reserved, _pin })
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: Some(reserved), _pin })
+    }
+
+    /// The same for `bytes` that the caller has in the budget: `None` if the machine has no room for them.
+    pub(crate) fn counted_elsewhere(bytes: usize) -> Option<Self> {
+        let _pin = varena::ledger::host::try_reserve_pin(bytes as u64, 0)?;
+        Some(Self { ram: Ram::uninit(bytes)?, reserved: None, _pin })
     }
 
     pub(crate) fn as_uninit(&mut self) -> UninitByteSlice<'_> {
@@ -2603,7 +2609,7 @@ impl RamToLock {
             ram: Some(self.ram),
             owner_device: driver.current_device(),
             owner_context: driver.current_context().unwrap_or(std::ptr::null_mut()),
-            budget_reservation: Some(self.reserved),
+            budget_reservation: self.reserved,
             driver,
         };
         locked.on_card = locked.driver.mem_host_on_card(ptr.cast())?;
@@ -6023,6 +6029,140 @@ impl StrassenKernelOps {
             false,
         )?;
         Some((scratch, ws))
+    }
+
+    /// Bytes of workspace cuDNN needs for an unpadded [`Self::conv3d_ndhwc`] on `x` (`[N, T, H, W, C]`), or `None` if
+    /// it isn't loaded or doesn't take the shape.
+    pub fn conv3d_ndhwc_workspace_bytes(
+        &self,
+        dtype: crate::DType,
+        x: [usize; 5],
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+    ) -> Option<usize> {
+        let (code, loaded) = match dtype {
+            crate::DType::Bf16 => (0, self.sidecar.has_cudnn_conv3d()),
+            crate::DType::Fp16 => (2, self.sidecar.has_cudnn_conv3d_f16()),
+            _ => return None,
+        };
+        let cudnn = self.sidecar.cudnn().filter(|_| loaded)?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let i = |v: usize| c_int::try_from(v).ok();
+        let ([n, t, h, w, c], [kt, kh, kw], [st, sh, sw]) = (x, kernel, stride);
+        query_cudnn_conv3d_ws_bytes(
+            cudnn, i(n)?, i(c)?, i(t)?, i(h)?, i(w)?, i(c_out)?, i(kt)?, i(kh)?, i(kw)?, i(st)?, i(sh)?, i(sw)?, 0, 0, 0, 0,
+            1, 1, 1, code, true,
+        )
+        .map(|(bytes, _)| bytes)
+    }
+
+    /// cuDNN's unpadded 3D convolution with channels last: `x` is `[N, T, H, W, C]`, `weight` `[K, T, H, W, C]`.
+    /// `Ok(false)` if cuDNN isn't loaded or doesn't take the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_ndhwc(
+        &self,
+        dtype: crate::DType,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        x_shape: [usize; 5],
+        c_out: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(false) };
+        let (name, launch) = match dtype {
+            crate::DType::Bf16 => ("cudnn_conv3d_ndhwc_bf16", cudnn.conv3d_ndhwc_bf16),
+            crate::DType::Fp16 => ("cudnn_conv3d_ndhwc_f16", cudnn.conv3d_ndhwc_f16),
+            _ => return Ok(false),
+        };
+        let Some(launch) = launch else { return Ok(false) };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let ([n, t, h, w, c], [kt, kh, kw], [st, sh, sw]) = (x_shape.map(|v| v as c_int), kernel.map(|v| v as c_int), stride.map(|v| v as c_int));
+        // SAFETY: the caller supplies live buffers of these shapes and a workspace of the size `conv3d_ndhwc_workspace_bytes` gave.
+        let rc = unsafe {
+            launch(
+                x as *const c_void,
+                weight as *const c_void,
+                out as *mut c_void,
+                n, c, t, h, w, c_out as c_int, kt, kh, kw, st, sh, sw, 0, 0, 0, 0, 1, 1, 1,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        classify_cudnn_try_outcome(name, CudnnLaunchResult::Status(rc))
+    }
+
+    /// Bytes of workspace [`Self::group_norm_silu_pad3d`] needs for its statistics, or `None` if the library lacks it.
+    pub fn group_norm_silu_pad3d_workspace_bytes(&self, [n, t, h, w, c]: [usize; 5], groups: usize) -> Option<usize> {
+        let query = self.sidecar.quant().ck_group_norm_pad3d_workspace_bytes?;
+        self.sidecar.quant().ck_group_norm_pad3d?;
+        let i = |v: usize| c_int::try_from(v).ok();
+        let mut bytes = 0usize;
+        // SAFETY: only `bytes` is written.
+        let rc = unsafe { query(i(n)?, i(c)?, i(t)?, i(h)?, i(w)?, i(groups)?, &mut bytes) };
+        (rc == 0).then_some(bytes)
+    }
+
+    /// GroupNorm over each frame and SiLU (`norm`: groups, eps, weight, bias), then `front` zero frames and mirrored
+    /// `edges` (left, right, top, bottom), in one pass over `x` (`[N, T, H, W, C]`). Without `norm` it only pads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn group_norm_silu_pad3d(
+        &self,
+        dtype: crate::DType,
+        x: CuDevicePtr,
+        out: CuDevicePtr,
+        [n, t, h, w, c]: [usize; 5],
+        norm: Option<(usize, f32, CuDevicePtr, CuDevicePtr)>,
+        front: usize,
+        [left, right, top, bottom]: [usize; 4],
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let launch = self
+            .sidecar
+            .quant()
+            .ck_group_norm_pad3d
+            .ok_or_else(|| Error::Unsupported("the loaded kernel library has no group_norm_silu_pad3d".into()))?;
+        let code = match dtype {
+            crate::DType::Fp16 => 1,
+            crate::DType::Bf16 => 2,
+            dt => return Err(Error::Unsupported(format!("group_norm_silu_pad3d on {dt}"))),
+        };
+        let (groups, eps, gamma, beta) = norm.unwrap_or((1, 0.0, 0, 0));
+        // SAFETY: the caller supplies live buffers of these shapes and a workspace of the size the query gave.
+        check_cu("group_norm_silu_pad3d", unsafe {
+            launch(
+                x as *const c_void,
+                gamma as *const c_void,
+                beta as *const c_void,
+                out as *mut c_void,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                std::ptr::null(),
+                n as c_int,
+                c as c_int,
+                t as c_int,
+                h as c_int,
+                w as c_int,
+                groups as c_int,
+                eps,
+                left as c_int,
+                right as c_int,
+                top as c_int,
+                bottom as c_int,
+                front as c_int,
+                c_int::from(norm.is_some()),
+                0,
+                (w * c) as i64,
+                code,
+                stream.raw(),
+            )
+        })
     }
 
     /// One cuDNN 9 5D NCDHW Conv3d launch on caller-planned NDHWC scratch and workspace (sized by

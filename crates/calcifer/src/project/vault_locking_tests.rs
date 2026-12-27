@@ -455,7 +455,7 @@ async fn explicit_lock_cancels_active_runs_and_drains_to_locked() {
 }
 
 /// A machine called `name`, which takes a run and says nothing more of it; and what it's told.
-async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
+pub(in crate::project) async fn silent_machine(api: &Arc<Api>, name: &str, key: PathBuf) -> Arc<crate::compute_machine::tests::Told> {
     use api::calcifer::{MachineKind, MachineState};
     if name == "local" { api.machines.local_up().await.unwrap(); } // the driver starts it if it isn't up
     let address = format!("in-process://{name}");
@@ -510,7 +510,7 @@ async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
     let vault = open_test_vault(&api, temp.path(), "film", "one");
     let reused = async |project: &str| {
         let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
-        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, rewrites).await.unwrap() {
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_| rewrites()).await.unwrap() {
             EnhanceOutcome::Enhanced(done) => done.reused,
             _ => panic!("not rewritten"),
         }

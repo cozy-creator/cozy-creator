@@ -23,7 +23,7 @@ pub(super) async fn off(api: &Arc<Api>) {
     api.calcifer.close();
 }
 
-fn project(at: &FsPath, id: &str) -> PathBuf {
+pub(super) fn project(at: &FsPath, id: &str) -> PathBuf {
     std::fs::create_dir_all(at).unwrap();
     let at = platform::durable::canonical(at).unwrap();
     let file = at.join(db::DB);
@@ -351,7 +351,7 @@ async fn late(api: &Arc<Api>, root: &FsPath, id: &crate::RunId) -> vault::Projec
 }
 
 #[track_caller]
-fn until(there: impl Fn() -> bool) -> impl Future<Output = ()> {
+pub(super) fn until(there: impl Fn() -> bool) -> impl Future<Output = ()> {
     let (began, asked) = (Instant::now(), std::panic::Location::caller());
     async move {
         while !there() {
