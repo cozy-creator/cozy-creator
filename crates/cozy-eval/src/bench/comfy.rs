@@ -212,6 +212,11 @@ fn outcome(flags: &str, output: &ComfyCellOutput) -> Value {
     json!({ "flags": flags, "status": output.status, "warm_median_s": output.warm_median_s, "error": output.error.as_deref().and_then(|error| error.trim().lines().last()) })
 }
 
+/// Whether a saved record stands for a new run. One under a memory limit only if all of [`LOW_MEMORY_TRIES`] had their turn.
+fn still_counts(record: &CacheRecord) -> bool {
+    record.status == "ok" && record.output_blob.is_some() && (record.gpu_memory_limit.is_none() || record.metadata.contains_key("low_memory_tries"))
+}
+
 /// The try that finished fastest, or the first one if none did, as that's how ComfyUI comes.
 fn best_try(tries: Vec<(&str, ComfyCellOutput)>) -> (&str, ComfyCellOutput) {
     let time = |output: &ComfyCellOutput| (output.status == "ok").then(|| output.warm_median_s.or(output.cold_s)).flatten().unwrap_or(f64::INFINITY);
@@ -583,8 +588,7 @@ impl ComfyRunner {
                 )?;
                 let key = super::cache::with_gpu_memory_limit(key, self.gpu_memory_limit)?;
                 if let Some(hit) = cache.get_record("comfyui", &key)?
-                    && hit.status == "ok"
-                    && hit.output_blob.is_some()
+                    && still_counts(&hit)
                 {
                     return Ok(hit);
                 }
@@ -1970,6 +1974,13 @@ mod tests {
             Some((&png_bytes, "png")),
         )
         .unwrap();
+
+        assert!(still_counts(&rec));
+        // Under a limit, one from before the three tries doesn't.
+        let mut limited = CacheRecord { gpu_memory_limit: Some(6 << 30), ..rec.clone() };
+        assert!(!still_counts(&limited));
+        limited.metadata.insert("low_memory_tries".to_owned(), Value::Array(Vec::new()));
+        assert!(still_counts(&limited));
 
         assert_eq!(rec.status, "ok");
         assert_eq!(rec.track, "comfyui");
