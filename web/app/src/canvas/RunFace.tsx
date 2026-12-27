@@ -6,7 +6,7 @@ import { machinesQuery, runQuery } from "../api/queries"
 import { useConnection } from "../app/Connection"
 import { useTo } from "../app/project"
 import { useNow } from "../panels/common"
-import { anchorOf, boxWaitWords, useInstalling, useWaitsOn } from "../panels/machines/activity"
+import { anchorOf, boxWaitWords, type Installing, useInstalling, useRewriter, useWaitsOn, waitingWords } from "../panels/machines/activity"
 import { ordinal } from "../panels/format"
 import { attemptWords, byteProgress, bytesKind, phaseOf, rateWords, settled, size, stageParts, waitFor, waitReason, waitWords } from "../panels/runs/words"
 import { useSignal } from "../ui/signal"
@@ -85,6 +85,8 @@ export interface Seen {
   /** Its package installing before its run is sent, and on which machine. */
   installing?: Operation
   installingOn?: string
+  /** Its prompt's rewriter coming to a machine first. */
+  rewriter?: Installing
   /** The box it waits for: that one's render is that box's to show, not this one's (cl-905). */
   waits?: string
   /** What its machine prepares for it meanwhile: its code and weights, fetched ahead. */
@@ -164,7 +166,7 @@ export function faceSettles(slot: string, project?: string | null): number | nul
 }
 
 function faceNow(seen: Seen): Face {
-  const { view, run, machine, on, installing, installingOn, waits, ahead, preparing } = seen
+  const { view, run, machine, on, installing, installingOn, rewriter, waits, ahead, preparing } = seen
   const rented = machine?.kind === "rental" && machine.state === "booting"
   const card = machine?.rental?.accelerator || machine?.rental?.sku?.toUpperCase()
   // Its box names a run that this page hasn't read yet: nothing is known of its machine.
@@ -185,6 +187,12 @@ function faceNow(seen: Seen): Face {
     if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
     // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
     if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
+    // Its rewriter's model is another than the box's own, and may be 35 GB: named, with its size, where any other wait says "Waiting for download".
+    if (view.ui.rewriting && rewriter) {
+      const { machine: at, operation } = rewriter
+      const total = operation.bytes_total ? size(operation.bytes_total) : undefined
+      return { ...face("download", `${waitingWords([operation])}${total ? "," : ""}`, at, total), leads: { machine: at, on: operation.id } }
+    }
     if (view.ui.rewriting) return face("queued", "Rewriting prompts", "")
     if (installing && installingOn) return waitingOn("install", installingOn, installing.id, "Choosing a machine")
     if (view.ui.queued && (preparing?.stage || preparing?.ready)) return prepared(`Queued, ${ordinal((ahead?.length ?? 0) + 1)} in line`, preparing)
@@ -260,12 +268,13 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
   const waits = making || !onItsWay ? null : store.waitsFor(name)
   const installsOf = asset?.tool ? lookupTool(tools, asset.tool, asset.kind) : undefined
   const installing = useInstalling(run || waits ? undefined : installsOf && (installsOf.installs ?? installsOf.package), store.projectId)
+  const rewriter = useRewriter(!run && Boolean(view.ui.rewriting), store.projectId)
   useElement(store.mentionOf(waits ?? name, "")?.name ?? name)
   useSignal(store.ahead)
   // Its clock ticks while it has an estimate or live elapsed time across any active phase.
   const now = useNow(run !== undefined && (leftOf(run) !== undefined || !settled(run) || run.status === "completed"))
   const slot = faceSlot(name, whole, later ? number : undefined)
-  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
+  const face = faceOf({ view, run, machine, on, installing: installing?.operation, installingOn: installing?.machine, rewriter, waits: waits && !on ? waits : undefined, ahead: store.aheadOf(name), preparing: store.preparing(name), canceling: isRenderCanceling(view), whole, boxOf: (n) => store.boxOfRun(n), slot, project: store.projectId })
   // A phase held back is drawn once it has lasted, though nothing else changes by then.
   const settles = faceSettles(slot, store.projectId)
   const [, wake] = useState(0)
@@ -294,7 +303,7 @@ export function RunFace({ view, name, number, whole = false, above = false }: { 
         <b>
           {face.leads ? (
             <Link className="face-words face-leads" to={to(leadsTo(face.leads))} title={`See its ${face.phase === "install" ? "install" : "download"} on its machine`} onClick={(event) => event.stopPropagation()}>
-              {face.state}
+              {face.count ? `${face.state} ` : face.state}
             </Link>
           ) : (
             <span className="face-words">{face.count ? `${face.state} ` : face.state}</span>

@@ -104,6 +104,11 @@ async fn asked(api: &Arc<Api>, root: &FsPath) -> crate::RunId {
 
 /// A run of the project recorded for `machine`, or waiting for one.
 pub(super) fn asked_of(api: &Arc<Api>, root: &FsPath, machine: Option<&str>) -> crate::RunId {
+    asked_as(api, root, machine, None)
+}
+
+/// The same under `key`, which says whether it's a take's.
+fn asked_as(api: &Arc<Api>, root: &FsPath, machine: Option<&str>, key: Option<&str>) -> crate::RunId {
     let project = api.projects.open(api, root).unwrap();
     let store = RunOwner::of(&project, &api.calcifer).store().unwrap();
     let mut bytes = [0u8; 12];
@@ -128,7 +133,7 @@ pub(super) fn asked_of(api: &Arc<Api>, root: &FsPath, machine: Option<&str>) -> 
         job: None,
         task: crate::store::Task::None,
     };
-    store.submit(id.as_str(), "digest", run).unwrap();
+    store.submit(key.unwrap_or(id.as_str()), "digest", run).unwrap();
     id
 }
 
@@ -713,6 +718,179 @@ async fn a_file_still_to_come_follows_its_moved_project() {
         assert_ne!(api.projects.open(&api, &root).unwrap().id, project_id);
         assert_eq!(files(&root), before);
         drop(store);
+        off(&api).await;
+    }
+}
+
+/// A run of the project in `root` that this computer's machine has: a take's, if `key` is one's.
+fn taken(api: &Arc<Api>, root: &FsPath, key: Option<&str>) -> crate::RunId {
+    let id = asked_as(api, root, Some("local"), key);
+    let owner = RunOwner::of(&api.projects.open(api, root).unwrap(), &api.calcifer);
+    crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
+    let store = owner.store().unwrap();
+    store.mark_sent(id.as_str(), "local").unwrap();
+    store.accept(id.as_str(), "local", &::api::machine::RunState { id: id.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+    id
+}
+
+/// What it made: `said`, as its output number `index`.
+fn made(index: u32, said: &str) -> ::api::machine::Product {
+    let digest = ::api::ids::Digest::of(said.as_bytes()).to_string();
+    ::api::machine::Product { output: "text".into(), index, rev: 1, length: said.len() as u64, digest, media_type: "text/plain".into(), ..Default::default() }
+}
+
+/// What the files of the project in `root` say.
+fn kept(root: &FsPath) -> Vec<String> {
+    let files = std::fs::read_dir(vault::resolve_path(root).unwrap().join("files")).into_iter().flatten();
+    let mut said: Vec<String> = files.map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap()).collect();
+    said.sort();
+    said
+}
+
+/// A take is canceled, or its box deleted for good, just as its file is done: before the file lands, right after its project has listed it, or
+/// before a restart. Nobody claims the file any more: it goes, nothing is owed from then on, and nobody is told that the disk refused it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_nobody_claims_is_not_fetched_again() {
+    let mut wrong = vec![];
+    for (n, (deleted, when)) in [false, true].into_iter().flat_map(|deleted| ["before", "listed", "restart"].map(|when| (deleted, when))).enumerate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = project(&temp.path().join("film"), &format!("unclaimed-{n}"));
+        let mut api = computer(temp.path());
+        let said = "a picture that nobody wants";
+        put(&working(&api, &root).await.unwrap().1, said).await;
+        api.machines.reach("local").await.unwrap();
+        let id = taken(&api, &root, Some(&format!("project-{n:032x}")));
+        let store = RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer).store().unwrap();
+        let (number, digest) = (store.run(id.as_str()).unwrap().unwrap().number, made(0, said).digest);
+
+        let folder = Folder::at(&root);
+        match deleted {
+            false => folder.update_walk(|walk| drop(walk.walk.runs.insert(number, None))).unwrap(),
+            true => folder.update_lock(|lock| {
+                let files = folder::Files::from([("text".into(), digest.clone())]);
+                lock.asset_mut("shot", "text").versions.push(folder::Version { number: 1, run: Some(number), run_id: Some(id.clone()), files, ..Default::default() });
+            }).unwrap(),
+        }
+        let at = root.clone();
+        let let_go = move || {
+            assert_eq!(kept(&at).len(), usize::from(when == "listed"));
+            if deleted {
+                folder.update_lock(|lock| drop(lock.bury("shot"))).unwrap();
+                purge::purge(&folder, now_ms() + purge::window_ms() + 1, &[]).unwrap();
+            } else {
+                folder.update_walk(|walk| {
+                    walk.walk.runs.remove(&number);
+                    walk.walk.landing.retain(|row| row.run != number);
+                }).unwrap();
+                folder.drop_unused(&[digest]).unwrap();
+            }
+            assert!(kept(&at).is_empty());
+        };
+        match when {
+            "listed" => crate::lock(&crate::outputs::LISTED).push((id.clone(), Box::new(let_go))),
+            _ => let_go(),
+        }
+        store.settle(id.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![made(0, said)], ..Default::default() }, 1).unwrap();
+        assert_eq!(store.outputs_to_export(id.as_str()).unwrap().len(), 1);
+        drop(store);
+        if when != "restart" { api.calcifer.export(&id); }
+
+        for start in 0..2 {
+            if start == 1 || when == "restart" {
+                off(&api).await;
+                drop(api);
+                api = computer(temp.path());
+            }
+            let open = api.projects.open(&api, &root).unwrap();
+            drop(api.projects.store(&api, &open.id).await.unwrap());
+            let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
+            let owes = || !store.outputs_to_export(id.as_str()).unwrap().is_empty() || api.calcifer.exporting(&id);
+            let began = Instant::now();
+            while owes() && start == 0 && began.elapsed().as_secs() < 15 { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
+            let warned = store.run(id.as_str()).unwrap().unwrap().warnings;
+            if owes() || !warned.is_empty() || !kept(&root).is_empty() {
+                wrong.push(format!("deleted: {deleted}, {when}, start {start}: owes: {}, {:?}, {warned:?}", owes(), kept(&root)));
+            }
+        }
+        off(&api).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The disk refuses a take's file once its project has listed it. It lands again, and stays: the take has it on its way, canceled or not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_keeps_its_file_that_lands_twice() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "lands-twice");
+    let api = computer(temp.path());
+    let said = "a picture on its way";
+    put(&working(&api, &root).await.unwrap().1, said).await;
+    api.machines.reach("local").await.unwrap();
+    let id = taken(&api, &root, Some(&format!("project-{:032x}", 1)));
+    let store = RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer).store().unwrap();
+    let (folder, number) = (Folder::at(&root), store.run(id.as_str()).unwrap().unwrap().number);
+    folder.update_walk(|walk| drop(walk.walk.runs.insert(number, None))).unwrap();
+    let landings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Nothing can be refused to root, for whom it lands once.
+    for mode in [0o000, 0o444] {
+        let (files, landings) = (root.join("files"), landings.clone());
+        crate::lock(&crate::outputs::LISTED).push((id.clone(), Box::new(move || {
+            landings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for file in std::fs::read_dir(files).unwrap() { std::fs::set_permissions(file.unwrap().path(), std::fs::Permissions::from_mode(mode)).unwrap(); }
+        })));
+    }
+    store.settle(id.as_str(), &::api::machine::Outcome { status: "canceled".into(), outputs: vec![made(0, said)], ..Default::default() }, 1).unwrap();
+    api.calcifer.export(&id);
+    until(|| store.outputs_to_export(id.as_str()).unwrap().is_empty()).await;
+    let again = landings.load(std::sync::atomic::Ordering::Relaxed) == 2;
+    assert_eq!(store.run(id.as_str()).unwrap().unwrap().warnings.len(), usize::from(again));
+    assert_eq!((kept(&root), folder.walk_now().unwrap().walk.landing.len()), (vec![said.to_owned()], 1));
+    drop(store);
+    off(&api).await;
+}
+
+/// What a run had finished is saved, whatever stops it: a cancel after the second of several pictures, or a lock, once its project is open
+/// again. So is a finished take's file that a lock kept from coming. (A canceled take keeps none: nobody claims it.)
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_a_run_had_finished_is_saved() {
+    use vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, locked_and_opened, open_test_vault};
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for (lock, take) in [(false, false), (true, false), (true, true)] {
+        let case = format!("a lock: {lock}, a take: {take}");
+        let temp = tempfile::tempdir().unwrap();
+        let api = computer(temp.path());
+        let vault = lock.then(|| open_test_vault(&api, temp.path(), "finished", "one"));
+        let root = vault.as_ref().map_or_else(|| project(&temp.path().join("film"), "canceled-later"), |vault| vault.root.clone());
+        clocks_off(&root);
+        let link = working(&api, &root).await.unwrap().1;
+        let said = &["the first picture", "the second picture"][..if take { 1 } else { 2 }];
+        for said in said { put(&link, said).await; }
+        api.machines.reach("local").await.unwrap();
+        let id = taken(&api, &root, take.then(|| format!("project-{:032x}", 2)).as_deref());
+        let products: Vec<_> = (0..).zip(said).map(|(index, said)| made(index, said)).collect();
+        let store = || RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer).store().unwrap();
+        let ended = |status: &str| ::api::machine::Outcome { status: status.into(), outputs: products.clone(), ..Default::default() };
+        if take {
+            let (number, files) = (store().run(id.as_str()).unwrap().unwrap().number, folder::Files::from([("text".into(), products[0].digest.clone())]));
+            let version = folder::Version { number: 1, run: Some(number), run_id: Some(id.clone()), files, ..Default::default() };
+            Folder::at(&vault::resolve_path(&root).unwrap()).update_lock(|lock| lock.asset_mut("shot", "text").versions.push(version)).unwrap();
+            store().settle(id.as_str(), &ended("succeeded"), 1).unwrap();
+        } else if lock {
+            store().observe(id.as_str(), crate::store::Batch { cursor: 1, products: products.clone(), ..Default::default() }).unwrap();
+        } else {
+            store().request_cancel(id.as_str()).unwrap();
+            store().settle(id.as_str(), &ended("canceled"), 1).unwrap();
+            api.calcifer.export(&id);
+        }
+        if let Some(vault) = &vault { tokio::task::block_in_place(|| locked_and_opened(&api, vault)); }
+        let open = api.projects.open(&api, &root).unwrap();
+        drop(api.projects.store(&api, &open.id).await.unwrap());
+        until(|| store().outputs_to_export(id.as_str()).unwrap().is_empty()).await;
+        let status = if take { ::api::calcifer::Status::Completed } else { ::api::calcifer::Status::Canceled };
+        assert_eq!((store().run(id.as_str()).unwrap().unwrap().status, kept(&root)), (Some(status), said.iter().map(|said| said.to_string()).collect()), "{case}");
         off(&api).await;
     }
 }

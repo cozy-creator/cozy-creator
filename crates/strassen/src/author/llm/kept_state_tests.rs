@@ -323,6 +323,40 @@ static STACKED: Lm = Lm {
     chat_dialect: None,
 };
 
+/// The output matrix of [`TOPPED`], in parts as large as a block, so that no step has larger activations than another.
+const OUT_PARTS: [&str; 3] = ["heavy_out.0", "heavy_out.1", "heavy_out.2"];
+
+/// What its encoder of pictures reads.
+const EYE_PARTS: [&str; 3] = ["heavy_eye.0", "heavy_eye.1", "heavy_eye.2"];
+
+/// [`STACKED`] with a large output matrix, which only a step that returns logits reads, and a large encoder of pictures.
+static TOPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let mut x = t.embed(o, "token_embd", 1.0)?;
+        for i in 0..LAYERS {
+            x = o.block(i, "layers", |b| weighed(b, x, "heavy", LAYER))?;
+        }
+        x = block(o, x, p, kv, average, true)?;
+        for part in OUT_PARTS.iter().filter(|_| p.needs_logits()) {
+            x = weighed(o, x, part, LAYER)?;
+        }
+        out(o, x, p, "lm_head")
+    },
+    media: Some(MediaModel {
+        layout: picture_layout,
+        encode: |o, a| {
+            let mut rows = picture_rows(o, a)?;
+            for part in EYE_PARTS {
+                rows.primary = weighed(o, rows.primary, part, LAYER)?;
+            }
+            Ok(rows)
+        },
+        positions: None,
+    }),
+    draft: None,
+    chat_dialect: None,
+};
+
 /// Its tokens go through a mixture whose experts can leave a card.
 static MIXED: Lm = Lm {
     forward: |o, t, p, kv| {
@@ -973,6 +1007,71 @@ fn only_the_first_word_tries_a_plan_that_finds_no_room() {
         // Once for the prompt, which is a step of its own.
         let tried = 99 - session.backend_mut().inject_oom_above.unwrap().1;
         assert!((2..=most).contains(&tried), "{tried} tries");
+    }
+}
+
+/// Only the last step of a prompt reads the output matrix. Once the one before pushed that out for blocks of its own, and the last
+/// one those for the matrix: 1.3 GB for each question to a 27B at 15 GiB. Fails if a question loads anything again.
+///
+/// A long prompt's earlier pieces have no use for that room: each would copy the blocks in that it could have kept. Fails if they
+/// copy more than where the matrix isn't loaded yet.
+#[test]
+fn a_question_pushes_nothing_out_that_its_answer_reads() {
+    let (store, names) = weights();
+    let layers = (0..LAYERS).map(|i| format!("layers.{i}.heavy"));
+    for weight in layers.chain(OUT_PARTS.map(str::to_owned)).chain(EYE_PARTS.map(str::to_owned)) {
+        store.insert_f32("m", &weight, [LAYER], &vec![0.0; LAYER]).unwrap();
+    }
+    let ask = |session: &mut AuthorSession, limit, prompt: &dyn Fn(&SessionRequestHost<'_>) -> Tokens| {
+        session.backend_mut().config_mut().oom_limit_bytes = limit;
+        let moved = |session: &AuthorSession| {
+            let stats = session.stats();
+            [stats.pinned_bytes_uploaded_total, stats.streamed_bytes_h2d_total]
+        };
+        let before = moved(session);
+        let mut host = host_of(session, &store, &names);
+        let prompt = prompt(&host);
+        let said = with_request(&mut host, |req| {
+            let mut s = in_pieces(req, 8);
+            say(&TOPPED, req, &mut s, Prompt(prompt), 6, DraftPolicy::Off).unwrap()
+        });
+        drop(host);
+        let [loaded, copied] = moved(session);
+        (said.tokens, loaded - before[0], copied - before[1])
+    };
+    let answer = |session: &mut AuthorSession, limit, ids: &[u32]| ask(session, limit, &|_| Tokens::from_ids(ids));
+    let questions: Vec<_> = (2..6).map(|first| [first, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12]).collect();
+    let mut whole = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let want: Vec<_> = questions.iter().map(|ids| answer(&mut whole, None, ids).0).collect();
+    let long = words(43);
+    for engine in engines() {
+        let mut session = session_with(Arc::clone(&engine), &store);
+        let first = [7, 9, 4, 11, 6, 13, 8, 15, 10, 17, 12];
+        // What a card holds that isn't counted one by one, such as whole pages, is more than a few of these blocks.
+        const LIMIT: u64 = 1 << 30;
+        answer(&mut session, Some(LIMIT), &first);
+        let beside = LIMIT - session.backend().room_for_model().unwrap();
+        let limit = Some(whole.peak_plan_vram_bytes() - 2 * LAYER_BYTES + beside);
+        answer(&mut session, limit, &first);
+        for (ids, want) in questions.iter().zip(&want) {
+            let (said, loaded, _) = answer(&mut session, limit, ids);
+            assert_eq!(&said, want);
+            assert!(session.stats().streamed_bytes_h2d_last_run > 0, "all blocks have room");
+            assert_eq!(loaded, 0, "{} blocks", loaded as f64 / LAYER_BYTES as f64);
+        }
+        // What encoded a new picture leaves for the blocks before the answer comes.
+        let (_, _, copied) = answer(&mut session, limit, &words(9));
+        for shade in [3, 5] {
+            let about = |host: &SessionRequestHost<'_>| about_a_picture(host, shade);
+            let (said, _, with_picture) = ask(&mut session, limit, &about);
+            assert_eq!(said, ask(&mut whole, None, &about).0);
+            let blocks = [with_picture, copied].map(|bytes| bytes / LAYER_BYTES);
+            assert!(with_picture <= copied, "{blocks:?} blocks copied with a picture and without");
+        }
+        let (said, _, copied) = answer(&mut session, limit, &long);
+        let first = answer(&mut session_with(engine, &store), limit, &long);
+        assert_eq!(said, first.0);
+        assert!(copied <= first.2, "{} blocks copied, {} at first", copied / LAYER_BYTES, first.2 / LAYER_BYTES);
     }
 }
 

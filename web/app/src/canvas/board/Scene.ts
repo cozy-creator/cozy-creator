@@ -357,13 +357,13 @@ export class Scene {
     )
     const namesDep = usesNames ? store.names.get() : 0
     const k0 = view, k1 = tools, k2 = runContext?.run, k3 = runContext?.machine, k4 = runContext?.on,
-      k5 = runContext?.installing, k6 = second, k7 = namesDep, k8 = due
-    const stale = key.length !== 9
+      k5 = runContext?.installing, k6 = second, k7 = namesDep, k8 = due, k9 = runContext?.rewriter?.operation
+    const stale = key.length !== 10
       || key[0] !== k0 || key[1] !== k1 || key[2] !== k2 || key[3] !== k3
-      || key[4] !== k4 || key[5] !== k5 || key[6] !== k6 || key[7] !== k7 || key[8] !== k8
+      || key[4] !== k4 || key[5] !== k5 || key[6] !== k6 || key[7] !== k7 || key[8] !== k8 || key[9] !== k9
     if (stale || !held.show) {
       key[0] = k0; key[1] = k1; key[2] = k2; key[3] = k3
-      key[4] = k4; key[5] = k5; key[6] = k6; key[7] = k7; key[8] = k8
+      key[4] = k4; key[5] = k5; key[6] = k6; key[7] = k7; key[8] = k8; key[9] = k9
       held.show = present(store, scene)
       const nowUsesNames = Boolean(
         held.show.entity

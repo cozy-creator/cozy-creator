@@ -3140,8 +3140,8 @@ impl Folder {
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
     /// of that output was, which goes if nothing else names it. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
-    /// contention can still leave a measured file awaiting its listing.
-    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(PathBuf, Option<Error>), Error> {
+    /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
+    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Option<Error>), Error> {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
@@ -3150,7 +3150,7 @@ impl Folder {
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
-            return Ok((dest.to_owned(), None));
+            return Ok((None, None));
         }
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3180,7 +3180,9 @@ impl Folder {
                 match earlier {
                     Some(at) => {
                         let next = RunFile { id: rows[at].id.clone(), ..made.clone() };
-                        *old.borrow_mut() = vec![std::mem::replace(&mut rows[at], next).sha256];
+                        let earlier = std::mem::replace(&mut rows[at], next).sha256;
+                        // The same file once more, as its first landing was cut off: it stays.
+                        *old.borrow_mut() = Vec::from_iter(Some(earlier).filter(|earlier| earlier != digest));
                     }
                     None => rows.push(made.clone()),
                 }
@@ -3235,7 +3237,7 @@ impl Folder {
         if unlisted.is_none() {
             self.drop_unused(&old)?;
         }
-        Ok((path, unlisted))
+        Ok((Some(path), unlisted))
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
