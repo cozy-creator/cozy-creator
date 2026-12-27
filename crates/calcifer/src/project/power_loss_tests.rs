@@ -106,8 +106,9 @@ fn flushed(log: &Path, sure: u64) {
         let (of, sure) = &watched.sure[n];
         if salts(&beside(&copy.join(DATABASES[n]), "-wal")) == *of { *sure } else { 0 }
     }));
+    // Neither the file's own flush nor that of the row that says it's saved.
+    assert!(CALCIFER.get().is_none_or(|calcifer| calcifer.exports.serves()), "who serves a file waits for another one's landing");
     if let Ok(file) = log.strip_prefix(&live) && sure == u64::MAX {
-        assert!(CALCIFER.get().unwrap().exports.serves(), "who serves a file waits for this one's flush");
         watched.whole.push((file.to_owned(), watched.moments.len()));
     } else if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
         let of = salts(log);
