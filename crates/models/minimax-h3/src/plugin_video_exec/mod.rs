@@ -66,7 +66,7 @@ use self::av_context::{
 };
 use self::composite::{finalize_bypassed_splicing_mp4, left_out, over_its_source};
 use self::pause_packet::{
-    H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
+    H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, paused_before_step, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
 };
 use self::step_rows::{
@@ -100,7 +100,7 @@ use crate::ref2va::{
 };
 use crate::runner::{
     H3AdalnSource, H3DenoiseOutcome, H3DenoiseOutput, H3TextCondInput, PrecomputedAdalnTables,
-    canonical_f32_bits, denoise_h3_ref2va_resumable_on_request,
+    StepSeries, canonical_f32_bits, denoise_h3_ref2va_resumable_on_request,
 };
 use crate::upscale::UpscaleResolution;
 use crate::video_vae::decoder::{
@@ -1057,10 +1057,10 @@ fn prepare_or_resume_h3_inputs<'r>(
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
     profile: InferenceProfile,
-    resumes: bool,
+    (series, resumes): (StepSeries, bool),
 ) -> AuthorResult<H3InputPreparation<'r>> {
     if let Some(resume_bytes) = req.resume_checkpoint().filter(|_| resumes).map(|b| b.to_vec()) {
-        let ckpt = unpack_h3_step_checkpoint(&resume_bytes, cfg, eff_req)?;
+        let ckpt = unpack_h3_step_checkpoint(&resume_bytes, cfg, eff_req, series)?;
         let post_meta = ckpt.post_meta.unwrap_or_else(|| H3PostDenoiseMeta {
             effective_num_frames: ckpt.plan.num_frames,
             deliver_start_frame: 0,
@@ -2626,8 +2626,8 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
     turbo: bool,
     attention_backend: Option<AttentionBackend>,
     output_mode: H3VideoOutputMode,
-    // What its steps are called, and whether a run that was paused goes on in this video.
-    (steps_stage, resumes): (&'static str, bool),
+    // Where its steps stand in the run's, and whether a run that was paused goes on in this video.
+    (series, resumes): (StepSeries, bool),
     prepare_req: impl FnOnce() -> AuthorResult<Cow<'a, MinimaxH3Request>>,
 ) -> AuthorResult<MinimaxH3ExecOutput> {
     req.check_cancelled()?;
@@ -2664,7 +2664,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     cfg,
                     &h3_req,
                     attn_policy.profile,
-                    resumes,
+                    (series, resumes),
                 )? {
                     H3InputPreparation::Resumed(state) => state,
                     H3InputPreparation::Fresh(fresh) => {
@@ -2755,7 +2755,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                 )
                 .await?;
                 if is_leader {
-                    req.stage(steps_stage);
+                    req.stage(series.stage);
                 }
                 let text_cond = match hs_dev.as_ref() {
                     Some(dev) => H3TextCondInput::Device(dev),
@@ -2778,7 +2778,8 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                     &attn_policy,
                     &meta.outlier_key_blocks,
                     meta.block_norm_weights.as_deref(),
-                    is_leader.then_some(steps_stage),
+                    series,
+                    is_leader,
                     start_step,
                     true,
                 )
@@ -2977,7 +2978,7 @@ pub async fn execute_minimax_h3_on_request(
         h3_req.turbo,
         h3_req.attention_backend,
         H3VideoOutputMode::MuxMp4,
-        ("denoising", true),
+        (StepSeries::ALONE, true),
         || Ok(Cow::Borrowed(h3_req)),
     )
     .await
@@ -3078,8 +3079,26 @@ pub fn emit_minimax_h3_video_on_request(
 // Orbit (`orb360`) 360-Degree Clockwise Turntable Live Execution
 // ============================================================================
 
-/// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`]: one H3 turn that begins and ends on its
-/// picture. Its frames are encoded once, each a keyframe, and its sound is never decoded.
+/// The turn that a paused Orbit goes on in; None: it begins. Only the first GPU's rank has the checkpoint, and it tells the others: each of
+/// them has to take part in the same turns.
+pub(super) fn orbit_turn_to_go_on_in(req: &mut Request<'_>, turbo: bool) -> AuthorResult<Option<OrbitTurn>> {
+    let all = OrbitTurn::Short.series(turbo).all(orbit_steps(turbo));
+    let own = req.resume_checkpoint()
+        .map(|raw| paused_before_step(raw, all))
+        .transpose()?
+        .map(|step| if step < orbit_steps(turbo) { OrbitTurn::Short } else { OrbitTurn::Long });
+    if !req.distributed().is_distributed() {
+        return Ok(own);
+    }
+    let said = [match own { None => 0u8, Some(OrbitTurn::Short) => 1, Some(OrbitTurn::Long) => 2 }];
+    let leads = req.distributed().is_leader();
+    Ok(match req.distributed().broadcast_bytes(leads.then_some(&said[..]))?.first() {
+        Some(1) => Some(OrbitTurn::Short),
+        Some(2) => Some(OrbitTurn::Long),
+        _ => None,
+    })
+}
+
 /// One of the two turns, `resumes` if the run was paused in it.
 async fn make_orbit_turn(
     req: &mut Request<'_>,
@@ -3094,7 +3113,7 @@ async fn make_orbit_turn(
         orbit_req.turbo,
         None,
         H3VideoOutputMode::RawRgb8,
-        (turn.stage(), resumes),
+        (turn.series(orbit_req.turbo), resumes),
         || {
             let ((sw, sh, srgb), plan) = prepare_orbit_plan(orbit_req, decode_image_source)?;
             let h3_req = build_orbit_h3_request(orbit_req, &plan, &srgb, sw, sh, turn, holds)?;
@@ -3122,6 +3141,9 @@ fn orbit_holds_of(short: &MinimaxH3ExecOutput) -> AuthorResult<Vec<PinnedPicture
         .collect()
 }
 
+/// Execute `orbit` (`orb360`) 360° clockwise looping turntable on ONE unified [`Request<'_>`]: a turn that begins and ends on its
+/// picture. Its frames are encoded once, each a keyframe, and its sound is never decoded.
+///
 /// Orbit makes a short turn first, as long as its LoRA was trained on, and then the long one, held to the short one's frames on its way.
 /// By itself the long one turns round twice, or swings back half way (cr-700).
 pub async fn execute_orbit_on_request(
@@ -3134,17 +3156,14 @@ pub async fn execute_orbit_on_request(
         .ok_or_else(|| {
             invalid_op("execute_orbit", "missing mounted H3VideoSessionMeta host resource")
         })?;
-    // The turn a paused run goes on in. What the long one was held to is in its rows, so the short one isn't made again.
-    let paused_in = req.resume_checkpoint()
-        .map(|raw| pause_packet::paused_video_frames(raw, orbit_steps(orbit_req.turbo), orbit_req.turbo))
-        .transpose()?;
-    let holds = if paused_in == Some(OrbitTurn::Long.frames()) {
-        Vec::new()
+    let paused_in = orbit_turn_to_go_on_in(req, orbit_req.turbo)?;
+    let holds = if paused_in == Some(OrbitTurn::Long) {
+        Vec::new() // They're in its rows, so the short turn isn't made again.
     } else {
         let (short, _) = make_orbit_turn(req, orbit_req, OrbitTurn::Short, paused_in.is_some(), Vec::new()).await?;
         orbit_holds_of(&short)?
     };
-    let (h3_out, orbit_plan) = make_orbit_turn(req, orbit_req, OrbitTurn::Long, paused_in == Some(OrbitTurn::Long.frames()), holds).await?;
+    let (h3_out, orbit_plan) = make_orbit_turn(req, orbit_req, OrbitTurn::Long, paused_in == Some(OrbitTurn::Long), holds).await?;
     if h3_out.follower_completed {
         return Ok(Video::follower_noop());
     }

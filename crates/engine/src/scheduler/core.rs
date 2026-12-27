@@ -3152,6 +3152,35 @@ mod tests {
         assert!(!c.is_job_paused(JobId(1)));
     }
 
+    /// An Orbit's two turns count on from one to the other, 1 to 8 and 9 to 16. So its second one makes way for a chat like any other
+    /// video, also after a pause in the first, whose checkpoint says how many steps there are.
+    #[test]
+    fn a_run_of_two_videos_makes_way_in_the_second_too() {
+        for paused_in_the_first in [false, true] {
+            let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 32);
+            let _ = c.apply(Tick(10), Event::SubmitJob(job(1, Priority::Normal, "minimax-h3", vec![1])));
+            let step = |done: u64| Event::JobProgress {
+                job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(20_000), remaining_ms: Some((16 - done) * 20_000),
+            };
+            let mut at = 11;
+            for done in 1..=16 {
+                at += 20_000;
+                let _ = c.apply(Tick(at), step(done));
+                let mut chat = |c: &mut Core, id| c.apply(Tick(at + 1), Event::SubmitJob(job(id, Priority::Interactive, "qwen35", vec![1])))
+                    .iter().any(|x| matches!(x, Command::YieldWorkerJob { job_id: JobId(1), .. }));
+                if done == 3 && paused_in_the_first {
+                    assert!(chat(&mut c, 2));
+                    let _ = c.apply(Tick(at + 2), Event::JobPaused { job_id: JobId(1), state_bytes: 20 << 20, next_step: 3, total_steps: 16 });
+                    let _ = c.apply(Tick(at + 3), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() });
+                }
+                if done == 11 {
+                    assert!(chat(&mut c, 3), "paused before: {paused_in_the_first}");
+                    break;
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_job_whose_state_took_more_than_there_was_room_for_goes_on_and_isnt_paused_again() {
         let mut c = boot(1, PairwiseTopology::SingleGpu, 24, 8);

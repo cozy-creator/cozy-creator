@@ -984,8 +984,8 @@ const EDIT_CALLS: &[CallSpec] = &[
 ];
 
 const GENERATE_CALLS: &[CallSpec] = &[
-    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null"), FL2VA_SEGMENT_SLOTS),
-    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null"), REF2VA_SEGMENT_SLOTS),
+    h3_call("fl2va_segment", Some("size(request.prompt.references) == 0 && request.pickup == null && size(request.keyframes) == 0"), FL2VA_SEGMENT_SLOTS),
+    h3_call("ref2va_segment", Some("size(request.prompt.references) > 0 || request.pickup != null || size(request.keyframes) > 0"), REF2VA_SEGMENT_SLOTS),
 ];
 
 const RETAKE_CALLS: &[CallSpec] = &[

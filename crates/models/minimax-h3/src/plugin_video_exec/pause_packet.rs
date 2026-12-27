@@ -13,6 +13,7 @@ use super::invalid_op;
 use crate::continuation::Rational;
 use crate::plugin_video_req::MinimaxH3Request;
 use crate::ref2va::Ref2VaPackedPlan;
+use crate::runner::StepSeries;
 use crate::{
     H3_AUDIO_CHANNELS, H3_MODALITY_NUM, H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule,
     MinimaxH3Config, audio_latent_num_frames, video_latent_num_frames,
@@ -146,11 +147,11 @@ fn build_h3_step_checkpoint_writer(
     post_meta: Option<H3PostDenoiseMeta>,
 ) -> AuthorResult<StepCheckpointWriter<H3VideoResumeMeta>> {
     let op = "minimax-h3-video::pack_step_checkpoint";
-    if total_steps != schedule.num_evaluations() {
+    if total_steps < schedule.num_evaluations() {
         return Err(invalid_op(
             op,
             format!(
-                "checkpoint total_steps ({total_steps}) != schedule evaluations ({})",
+                "checkpoint total_steps ({total_steps}) < schedule evaluations ({})",
                 schedule.num_evaluations()
             ),
         ));
@@ -277,21 +278,21 @@ pub(super) fn pack_h3_step_checkpoint(
     .finish()
 }
 
+/// The step a run of `all` steps was paused before, counted over all its videos.
+pub(super) fn paused_before_step(raw: &[u8], all: usize) -> AuthorResult<usize> {
+    Ok(StepCheckpointReader::<H3VideoResumeMeta>::open(raw, H3_VIDEO_CHECKPOINT_KIND, all)?.next_step)
+}
+
 /// Fail-closed decode and pre-allocation validation of a `COZYSC01` MiniMax-H3 video step
 /// checkpoint against `cfg` and `eff_req` BEFORE any tensor extraction or GPU import (`cr-497`).
 ///
 /// Legacy unframed `BinaryPacketWriter` blobs fail closed inside [`StepCheckpointReader::open`]
 /// with `Err(AuthorError::InvalidOp { .. })` — callers must NEVER silently restart fresh.
-/// How many frames the video has that was paused, of the two that an Orbit makes.
-pub(super) fn paused_video_frames(raw: &[u8], steps: usize, turbo: bool) -> AuthorResult<u32> {
-    let steps = H3DualSchedule::build(steps, turbo).map_err(|e| invalid_op("minimax-h3-video::paused_video_frames", e))?.num_evaluations();
-    Ok(StepCheckpointReader::<H3VideoResumeMeta>::open(raw, H3_VIDEO_CHECKPOINT_KIND, steps)?.meta.plan_hdr.num_frames)
-}
-
 pub(super) fn unpack_h3_step_checkpoint(
     raw: &[u8],
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
+    series: StepSeries,
 ) -> AuthorResult<H3UnpackedStepCheckpoint> {
     let op = "minimax-h3-video::unpack_step_checkpoint";
     let expected_sched = H3DualSchedule::build(eff_req.steps, eff_req.turbo)
@@ -301,7 +302,7 @@ pub(super) fn unpack_h3_step_checkpoint(
     let mut reader = StepCheckpointReader::<H3VideoResumeMeta>::open(
         raw,
         H3_VIDEO_CHECKPOINT_KIND,
-        expected_steps,
+        series.all(expected_steps),
     )?;
 
     // Validate all schedule, geometry, index, and delivery invariants BEFORE taking any payload.
@@ -578,7 +579,8 @@ pub(super) fn unpack_h3_step_checkpoint(
         return Err(invalid_op(op, "missing required checkpoint tensor \"text_hidden\""));
     }
 
-    let next_step = reader.next_step;
+    let next_step = reader.next_step.checked_sub(series.before).filter(|step| *step <= expected_steps)
+        .ok_or_else(|| invalid_op(op, format!("paused before step {}, which isn't this video's", reader.next_step)))?;
     let meta = reader.finish()?;
     let mut plan = meta.plan_hdr;
     plan.video_latents = video_ht.to_f32()?;
@@ -599,15 +601,69 @@ pub(super) fn unpack_h3_step_checkpoint(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Condvar, Mutex};
+
     use cozy_model_catalog::models::minimax_h3::GenerateInput;
     use cozy_plugin_spec::ModelInputs as _;
     use serde_json::json;
+    use strassen::author::facade::{SessionRequestHost, UlyssesTransport, with_request};
+    use strassen::author::{AuthorSession, MemoryWeightResolver, OperationId, RequestSpec};
+    use strassen::exec::HardwareBudget;
+    use strassen::exec::ulysses::UlyssesRankConfig;
     use strassen_model::step_checkpoint::{STEP_CHECKPOINT_FORMAT_VERSION, STEP_CHECKPOINT_MAGIC};
 
     use super::*;
-    use crate::plugin_video_req::{MinimaxH3PreparedRequest, prepare_generate_request};
+    use super::super::orbit_turn_to_go_on_in;
+    use crate::plugin_video_req::{MinimaxH3PreparedRequest, OrbitTurn, prepare_generate_request};
     use crate::ref2va::RefLayoutEntry;
     use crate::H3_TEXT_TAG;
+
+    /// What a run's two ranks are told of the turn to go on in, `checkpoint` being the first one's.
+    fn turns_of_two_ranks(checkpoint: Option<Vec<u8>>) -> [Option<OrbitTurn>; 2] {
+        struct FromTheFirst(UlyssesRankConfig, Arc<(Mutex<Option<Vec<u8>>>, Condvar)>);
+        impl UlyssesTransport for FromTheFirst {
+            fn ulysses_rank(&self) -> UlyssesRankConfig {
+                self.0
+            }
+            fn ulysses_broadcast_bytes(&mut self, said: Option<&[u8]>) -> AuthorResult<Vec<u8>> {
+                let (slot, came) = &*self.1;
+                assert_eq!(said.is_some(), self.0.rank == 0);
+                if let Some(said) = said {
+                    *slot.lock().unwrap() = Some(said.to_vec());
+                    came.notify_all();
+                }
+                Ok(came.wait_while(slot.lock().unwrap(), |said| said.is_none()).unwrap().clone().unwrap())
+            }
+            fn ulysses_gather_bytes_ragged(&mut self, _: &[u8], _: &[usize]) -> AuthorResult<Option<Vec<u8>>> {
+                unreachable!()
+            }
+            fn ulysses_send_bytes(&mut self, _: usize, _: &[u8]) -> AuthorResult<()> {
+                unreachable!()
+            }
+            fn ulysses_recv_bytes(&mut self, _: usize, _: usize) -> AuthorResult<Vec<u8>> {
+                unreachable!()
+            }
+        }
+        let said = Arc::new((Mutex::new(None), Condvar::new()));
+        let rank = |rank: usize, checkpoint: Option<Vec<u8>>| {
+            let resolver = MemoryWeightResolver::new();
+            let spec = RequestSpec::new(rank as u64, OperationId::new("test", "orbit"), HardwareBudget {
+                usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
+            });
+            let mut session = AuthorSession::new(strassen::Engine::cpu(strassen::SmArch::Sm89), spec);
+            let mut host = SessionRequestHost::new(&mut session)
+                .with_resolver(&resolver)
+                .with_ulysses_transport(FromTheFirst(UlyssesRankConfig { rank, world_size: 2 }, Arc::clone(&said)));
+            if let Some(checkpoint) = checkpoint {
+                host = host.with_resume_checkpoint(checkpoint);
+            }
+            with_request(&mut host, |req| orbit_turn_to_go_on_in(req, true).unwrap())
+        };
+        std::thread::scope(|threads| {
+            let second = threads.spawn(|| rank(1, None));
+            [rank(0, checkpoint), second.join().unwrap()]
+        })
+    }
 
     fn test_cfg() -> MinimaxH3Config {
         MinimaxH3Config {
@@ -731,8 +787,20 @@ mod tests {
         assert_eq!(&raw[..8], &STEP_CHECKPOINT_MAGIC);
         assert_eq!(&raw[8..12], &STEP_CHECKPOINT_FORMAT_VERSION.to_le_bytes());
 
-        let dec = unpack_h3_step_checkpoint(&raw, &cfg, &req).unwrap();
+        let dec = unpack_h3_step_checkpoint(&raw, &cfg, &req, StepSeries::ALONE).unwrap();
         assert_eq!(dec.next_step, 3);
+        // As an Orbit's long turn, whose 8 steps come after the short one's 8.
+        let (short, long) = (OrbitTurn::Short.series(true), OrbitTurn::Long.series(true));
+        let paused = |step| pack_h3_step_checkpoint(&dec.plan, &dec.schedule, dec.text_hidden.clone(), cfg.text_dim as usize, step, 16, None).unwrap();
+        assert_eq!(paused_before_step(&paused(11), 16).unwrap(), 11);
+        assert_eq!(unpack_h3_step_checkpoint(&paused(11), &cfg, &req, long).unwrap().next_step, 3);
+        assert_eq!(unpack_h3_step_checkpoint(&paused(5), &cfg, &req, short).unwrap().next_step, 5);
+        assert!(unpack_h3_step_checkpoint(&paused(5), &cfg, &req, long).is_err());
+        // Only the first of two GPUs' ranks has the checkpoint, and both go on in the same turn.
+        assert_eq!(turns_of_two_ranks(None), [None; 2]);
+        assert_eq!(turns_of_two_ranks(Some(paused(5))), [Some(OrbitTurn::Short); 2]);
+        assert_eq!(turns_of_two_ranks(Some(paused(8))), [Some(OrbitTurn::Long); 2]);
+        assert_eq!(turns_of_two_ranks(Some(paused(11))), [Some(OrbitTurn::Long); 2]);
         assert_eq!(dec.post_meta, Some(post_meta));
         assert_eq!(dec.plan.video_latents, plan.video_latents);
         assert_eq!(dec.plan.audio_latents, plan.audio_latents);
@@ -759,7 +827,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let dec_no_aud = unpack_h3_step_checkpoint(&raw_no_aud, &cfg, &req_no_audio).unwrap();
+        let dec_no_aud = unpack_h3_step_checkpoint(&raw_no_aud, &cfg, &req_no_audio, StepSeries::ALONE).unwrap();
         assert_eq!(dec_no_aud.next_step, 2);
         assert!(dec_no_aud.plan.audio_latents.is_empty());
         assert_eq!(dec_no_aud.text_hidden, Some(hs_min));
@@ -784,7 +852,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let dec_bare = unpack_h3_step_checkpoint(&raw_bare, &cfg, &req_no_audio).unwrap();
+        let dec_bare = unpack_h3_step_checkpoint(&raw_bare, &cfg, &req_no_audio, StepSeries::ALONE).unwrap();
         assert_eq!(dec_bare.next_step, 5);
         assert!(dec_bare.plan.audio_latents.is_empty());
         assert!(dec_bare.plan.text_indices.is_empty());
@@ -842,7 +910,7 @@ mod tests {
         push_bytes(&mut legacy_raw, &pos_bytes);
         push_bytes(&mut legacy_raw, &vec![0u8; plan.text_indices.len() * (cfg.text_dim as usize) * 2]);
 
-        let err = unpack_h3_step_checkpoint(&legacy_raw, &cfg, &req).err().expect("legacy blob must fail closed");
+        let err = unpack_h3_step_checkpoint(&legacy_raw, &cfg, &req, StepSeries::ALONE).err().expect("legacy blob must fail closed");
         assert!(
             matches!(err, AuthorError::InvalidOp { .. }),
             "legacy BinaryPacketWriter blob must return AuthorError::InvalidOp, got {err:?}"
@@ -878,32 +946,32 @@ mod tests {
             assert!(pack_h3_step_checkpoint(&plan, &sched, Some(hs_ht.clone()), cfg.text_dim as usize, bad_step, 8, None).is_err());
         }
         let req_30 = test_req(128, 128, 30, false, true);
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_30).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_30, StepSeries::ALONE).is_err());
 
         // 2. Mismatched dimensions, turbo flag, generate_audio, and channel dims fail closed.
         let mut req_bad_w = req.clone();
         req_bad_w.width = 256;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_w).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_w, StepSeries::ALONE).is_err());
         let mut req_bad_h = req.clone();
         req_bad_h.height = 256;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_h).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_h, StepSeries::ALONE).is_err());
         let mut req_bad_turbo = req.clone();
         req_bad_turbo.turbo = false;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_turbo).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_turbo, StepSeries::ALONE).is_err());
         let mut req_bad_aud = req.clone();
         req_bad_aud.generate_audio = false;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_aud).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg, &req_bad_aud, StepSeries::ALONE).is_err());
         let mut cfg_bad_v = cfg.clone();
         cfg_bad_v.in_channels = 16;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg_bad_v, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg_bad_v, &req, StepSeries::ALONE).is_err());
         let mut cfg_bad_a = cfg.clone();
         cfg_bad_a.audio_in_channels = 16;
-        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg_bad_a, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&valid_raw, &cfg_bad_a, &req, StepSeries::ALONE).is_err());
 
         // 3. Trailing junk bytes fail closed.
         let mut trailing = valid_raw.clone();
         trailing.extend_from_slice(b"extra");
-        assert!(unpack_h3_step_checkpoint(&trailing, &cfg, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&trailing, &cfg, &req, StepSeries::ALONE).is_err());
 
         // 4. Corrupted checkpoint kind fails closed.
         let mut stripped_plan = plan.clone();
@@ -936,12 +1004,12 @@ mod tests {
             post_meta: Some(valid_post.clone()),
         };
 
-        assert!(unpack_h3_step_checkpoint(&make_custom("wrong-kind", base_meta(), false, false, false), &cfg, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&make_custom("wrong-kind", base_meta(), false, false, false), &cfg, &req, StepSeries::ALONE).is_err());
         // 5. Extra unconsumed tensor or blob fails closed in `reader.finish()`.
-        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), true, false, false), &cfg, &req).is_err());
-        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), false, true, false), &cfg, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), true, false, false), &cfg, &req, StepSeries::ALONE).is_err());
+        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), false, true, false), &cfg, &req, StepSeries::ALONE).is_err());
         // 6. Missing required audio_latents when `!audio_indices.is_empty()` fails closed.
-        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), false, false, true), &cfg, &req).is_err());
+        assert!(unpack_h3_step_checkpoint(&make_custom(H3_VIDEO_CHECKPOINT_KIND, base_meta(), false, false, true), &cfg, &req, StepSeries::ALONE).is_err());
 
         // 7. Non-empty inline `plan_hdr.{video_latents, audio_latents, position_ids}` fails closed.
         for mutate_inline in [
@@ -952,7 +1020,7 @@ mod tests {
             let mut m = base_meta();
             mutate_inline(&mut m);
             let raw = make_custom(H3_VIDEO_CHECKPOINT_KIND, m, false, false, false);
-            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req).is_err());
+            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req, StepSeries::ALONE).is_err());
         }
 
         // 8. Corrupted condition row counts / protected_prefix underflow / bad timestep plan fail closed.
@@ -969,7 +1037,7 @@ mod tests {
             let mut m = base_meta();
             mutate_plan(&mut m);
             let raw = make_custom(H3_VIDEO_CHECKPOINT_KIND, m, false, false, false);
-            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req).is_err());
+            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req, StepSeries::ALONE).is_err());
         }
 
         // 9. Non-finite position_ids triple fails closed on pack AND on adversarial wire unpack.
@@ -1002,7 +1070,7 @@ mod tests {
             let mut tampered = sentinel_raw.clone();
             tampered[pos_off..pos_off + 8].copy_from_slice(&bad.to_le_bytes());
             assert!(
-                matches!(unpack_h3_step_checkpoint(&tampered, &cfg, &req), Err(AuthorError::InvalidOp { .. })),
+                matches!(unpack_h3_step_checkpoint(&tampered, &cfg, &req, StepSeries::ALONE), Err(AuthorError::InvalidOp { .. })),
                 "non-finite wire position_ids {bad} must fail closed with InvalidOp"
             );
         }
@@ -1042,7 +1110,7 @@ mod tests {
             w.push_host_tensor(extra_name, extra_ht).unwrap();
             let raw_unexp = w.finish().unwrap();
             assert!(
-                matches!(unpack_h3_step_checkpoint(&raw_unexp, &cfg, &req_no_aud), Err(AuthorError::InvalidOp { .. })),
+                matches!(unpack_h3_step_checkpoint(&raw_unexp, &cfg, &req_no_aud, StepSeries::ALONE), Err(AuthorError::InvalidOp { .. })),
                 "unexpected {extra_name} must fail closed with InvalidOp"
             );
         }
@@ -1072,7 +1140,7 @@ mod tests {
                 Some(bad_pm),
             )
             .unwrap();
-            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req).is_err());
+            assert!(unpack_h3_step_checkpoint(&raw, &cfg, &req, StepSeries::ALONE).is_err());
         }
     }
 }

@@ -319,11 +319,12 @@ pub fn orbit_holds(clockwise: bool) -> impl Iterator<Item = (u32, u32)> {
     })
 }
 
-/// [`turn_direction`] of a turn that went counter-clockwise. Of the five short turns looked at, four were at 0.65 and more, and the one that did at -0.75 (cr-700).
+/// [`turn_direction`] of a turn that went counter-clockwise. Of the five short turns looked at, four were at 0.6 and more, and the one that did at -0.75 (cr-700).
 pub const ORBIT_COUNTER_CLOCKWISE: f64 = -0.3;
 
 /// Which way the camera went round in `frames` (RGB8): up to 1 clockwise as seen from above, down to -1 the other way, about 0 where it
-/// can't be told. Clockwise, what's behind the subject moves to the left and its near side to the right, so both are asked.
+/// can't be told. Clockwise, what's behind the subject moves to the left and its near side to the right, so both are asked, and the mean is
+/// of what they say: a plain wall says nothing.
 pub fn turn_direction(frames: &[u8], width: usize, height: usize) -> f64 {
     const COLUMNS: usize = 128;
     const MOST: isize = 14;
@@ -350,21 +351,25 @@ pub fn turn_direction(frames: &[u8], width: usize, height: usize) -> f64 {
         let all: Vec<(isize, f64)> = (-MOST..=MOST).map(|by| (by, differs(by))).collect();
         let (by, least) = all.iter().copied().min_by(|x, y| x.1.total_cmp(&y.1)).unwrap_or((0, 0.0));
         let most = all.iter().map(|x| x.1).fold(0.0, f64::max);
-        (by, if most > 0.05 { 1.0 - least / most } else { 0.0 })
+        (by, if most > 1.0 { 1.0 - least / most } else { 0.0 })
     };
     let sway = |from: usize, to: usize, spans: &[std::ops::Range<isize>]| {
         let bands: Vec<_> = frames.chunks_exact((width * height * 3).max(1)).map(|frame| columns(frame, from, to)).collect();
-        let (mut left, mut right) = (0.0, 0.0);
+        let (mut left, mut right, mut told) = (0.0, 0.0, 0);
         for (pair, span) in bands.windows(2).flat_map(|pair| spans.iter().map(move |span| (pair, span))) {
-            match moved(&pair[0], &pair[1], span.clone()) {
-                (by, clear) if by < 0 => left += clear,
-                (by, clear) if by > 0 => right += clear,
-                _ => {}
+            let (by, clear) = moved(&pair[0], &pair[1], span.clone());
+            told += usize::from(clear > 0.0);
+            match by {
+                ..0 => left += clear,
+                0 => {}
+                1.. => right += clear,
             }
         }
-        if left + right > 0.0 { (right - left) / (right + left) } else { 0.0 }
+        // None where fewer than a quarter of its steps show anything.
+        (told * 4 >= bands.len().saturating_sub(1) * spans.len() && left + right > 0.0).then(|| (right - left) / (right + left))
     };
-    (sway(3, 12, &[45..83]) - sway(0, 9, &[0..38, 90..128])) / 2.0
+    let said: Vec<f64> = [sway(3, 12, &[45..83]), sway(0, 9, &[0..38, 90..128]).map(|behind| -behind)].into_iter().flatten().collect();
+    said.iter().sum::<f64>() / said.len().max(1) as f64
 }
 
 // ============================================================================
@@ -482,7 +487,7 @@ pub fn plan_orbit_turn(
 mod tests {
     use super::*;
 
-    /// A wall with stripes behind a subject with others: turned round either way, and standing still.
+    /// A wall with stripes behind a subject with others: turned round either way, and standing still. And one behind which all is white.
     #[test]
     fn a_turns_direction_is_told_from_what_moves_which_way() {
         let (w, h) = (256usize, 160usize);
@@ -497,6 +502,11 @@ mod tests {
         assert!(turn_direction(&turn(-6, 4), w, h) > 0.6);
         assert!(turn_direction(&turn(6, -4), w, h) < -0.6);
         assert_eq!(turn_direction(&turn(0, 0), w, h), 0.0);
+        let mut on_white = turn(-6, -4);
+        for (i, rgb) in on_white.chunks_exact_mut(3).enumerate() {
+            if !(90..166).contains(&(i % w)) { rgb.fill(255) }
+        }
+        assert!(turn_direction(&on_white, w, h) < -0.6);
         assert_eq!(orbit_holds(true).collect::<Vec<_>>(), [(15, 45), (31, 90), (46, 135), (62, 181), (77, 226), (92, 271), (108, 316)]);
         assert_eq!(orbit_holds(false).map(|(short, _)| short).collect::<Vec<_>>(), [108, 92, 77, 62, 46, 31, 15]);
     }

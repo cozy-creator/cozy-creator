@@ -1388,7 +1388,8 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
         attn_policy,
         outlier_key_blocks,
         block_norm_weights,
-        report_steps.then_some("denoising"),
+        StepSeries::ALONE,
+        report_steps,
         0,
         false,
     )
@@ -1402,6 +1403,26 @@ pub async fn denoise_h3_ref2va_on_request<'r>(
                 detail: "non-resumable denoise unexpectedly paused".into(),
             })
         }
+    }
+}
+
+/// Where a video's steps stand in its run's. The run counts on from one video to the next: its machine pauses it, and says how long it
+/// takes, by the steps that are left of all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepSeries {
+    pub stage: &'static str,
+    /// The run's steps before this video's, and after them.
+    pub before: usize,
+    pub after: usize,
+}
+
+impl StepSeries {
+    /// A run's only video.
+    pub const ALONE: Self = Self { stage: "denoising", before: 0, after: 0 };
+
+    /// The run's steps, with the `own` ones of this video.
+    pub const fn all(self, own: usize) -> usize {
+        self.before + own + self.after
     }
 }
 
@@ -1421,7 +1442,8 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     attn_policy: &AttentionPolicy,
     outlier_key_blocks: &[bool],
     block_norm_weights: Option<&[(Vec<f32>, Vec<f32>)]>,
-    report_as: Option<&'static str>,
+    series: StepSeries,
+    report_steps: bool,
     start_step: usize,
     resumable: bool,
 ) -> AuthorResult<H3DenoiseOutcome> {
@@ -1645,8 +1667,8 @@ pub async fn denoise_h3_ref2va_resumable_on_request<'r>(
     };
     let mut sampler = MultiStreamSampler::new(streams)?
         .with_step_regimes(regimes)?
-        .with_step_window(step_lo, num_steps)?
-        .with_progress_stage(report_as)
+        .with_step_window(series.before + step_lo, series.all(num_steps))?
+        .with_progress_stage(report_steps.then_some(series.stage))
         .with_tensor_table("adaln", adaln_rows)?
         .with_tensor_table("norm_out", norm_rows)?;
 
@@ -3077,7 +3099,8 @@ mod tests {
                         ap,
                         ol,
                         *nw_opt,
-                        Some("denoising"),
+                        StepSeries { before: 2, ..StepSeries::ALONE },
+                        true,
                         0,
                         true,
                     )
@@ -3087,8 +3110,8 @@ mod tests {
                 })
             })
             .unwrap();
-            // The scheduler hears of each step a run can pause after.
-            assert_eq!(std::mem::take(&mut harness.sink.steps), [(1, 2), (2, 2)]);
+            // The scheduler hears of each step a run can pause after, counted from the run's first one.
+            assert_eq!(std::mem::take(&mut harness.sink.steps), [(3, 4), (4, 4)]);
             out
         };
 
@@ -3198,7 +3221,8 @@ mod tests {
                             ap,
                             ol,
                             *nw_opt,
-                            Some("denoising"),
+                            StepSeries::ALONE,
+                            true,
                             0,
                             true,
                         )

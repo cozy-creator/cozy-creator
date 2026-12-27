@@ -35,6 +35,7 @@ use crate::prompt_format::{
     self as h3_prompt, PromptReference, PromptReferenceKind, SegmentCallOptions,
 };
 use crate::ref2va::{RefKind, clip_canvas_size, validate_reference_policy, within_ratio};
+use crate::runner::StepSeries;
 use crate::upscale::{H3_UPSCALE_STARTS, UpscalePreset, UpscaleResolution};
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
@@ -117,7 +118,17 @@ impl PinnedPicture {
         end("first_frame", KeyframeAnchor::First, first).into_iter().chain(end("last_frame", KeyframeAnchor::Last, last)).collect()
     }
 
-    /// `keyframes` by their times in a video of `frames`, which begins after `carried` frames of the take it goes on from.
+    /// Its frame in a video of `frames`.
+    fn frame(&self, frames: u32) -> u32 {
+        match self.at {
+            KeyframeAnchor::First => 0,
+            KeyframeAnchor::At(frame) => frame,
+            KeyframeAnchor::Last => frames - 1,
+        }
+    }
+
+    /// `keyframes` by their times in a video of `frames`, which begins after `carried` frames of the take it goes on from. Each by its
+    /// number, also one at an end: that a request has any means Ref2VA, and `GENERATE_CALLS` brings its model by that alone.
     fn at_times(keyframes: &[H3KeyframeInput], frames: u32, carried: u32) -> ModelResult<Vec<Self>> {
         keyframes.iter().enumerate().map(|(n, keyframe)| {
             let frame = carried + (keyframe.at_s * f64::from(H3_FPS)).round() as u32;
@@ -125,12 +136,7 @@ impl PinnedPicture {
                 let most = f64::from(frames - 1 - carried) / f64::from(H3_FPS);
                 return Err(ModelError::InvalidInput(format!("`keyframes[{n}].at_s`: {} s is past the video's last picture, at {most:.2} s", keyframe.at_s)));
             }
-            let at = match frame {
-                0 => KeyframeAnchor::First,
-                last if last == frames - 1 => KeyframeAnchor::Last,
-                between => KeyframeAnchor::At(between),
-            };
-            Ok(Self { at, picture: MediaSource::from_staged_media(&format!("keyframes[{n}].image"), &keyframe.image) })
+            Ok(Self { at: KeyframeAnchor::At(frame), picture: MediaSource::from_staged_media(&format!("keyframes[{n}].image"), &keyframe.image) })
         }).collect()
     }
 }
@@ -871,7 +877,7 @@ fn build_standard_h3_request(mut plan: StandardH3Plan<'_>) -> ModelResult<Minima
     )?;
     let carried = plan.pickup.as_ref().map_or(0, |pickup| pickup.carry_frames);
     plan.keyframes.extend(PinnedPicture::at_times(plan.timed_keyframes, num_frames, carried)?);
-    if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.at == plan.keyframes[n].at)) {
+    if (1..plan.keyframes.len()).any(|n| plan.keyframes[..n].iter().any(|earlier| earlier.frame(num_frames) == plan.keyframes[n].frame(num_frames))) {
         return Err(ModelError::InvalidInput("two pictures are pinned to the same moment: `keyframes`, `first_frame` and `last_frame` count together".into()));
     }
 
@@ -2076,11 +2082,13 @@ impl OrbitTurn {
         }
     }
 
-    /// Its steps' stage. Two names, so that the time left counts both, each by its own.
-    pub const fn stage(self) -> &'static str {
+    /// Its steps in the run's, which count on from the short turn to the long one. Two stages, so that the time left is counted by each one's
+    /// own steps.
+    pub const fn series(self, turbo: bool) -> StepSeries {
+        let steps = orbit_steps(turbo);
         match self {
-            Self::Short => "denoising a short turn first",
-            Self::Long => "denoising the long turn",
+            Self::Short => StepSeries { stage: "denoising a short turn first", before: 0, after: steps },
+            Self::Long => StepSeries { stage: "denoising the long turn", before: steps, after: 0 },
         }
     }
 }
@@ -2918,6 +2926,7 @@ mod tests {
         assert_eq!(req.target_trunk(), MinimaxH3Variant::Ref2va);
         assert!(asked(json!([{ "image": "door_img", "at_s": 5.125 }])).unwrap_err().contains("same moment"));
         assert!(asked(json!([{ "image": "door_img", "at_s": 9 }])).unwrap_err().contains("past the video's last picture, at 5.12 s"));
+        assert_eq!(asked(json!([{ "image": "door_img", "at_s": 0 }])).unwrap().target_trunk(), MinimaxH3Variant::Ref2va);
         assert_eq!(asked(json!([])).unwrap().target_trunk(), MinimaxH3Variant::Fl2va);
     }
 

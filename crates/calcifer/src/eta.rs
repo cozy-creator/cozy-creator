@@ -692,10 +692,13 @@ impl Clock {
     /// What its stepping stage has left: its current step and those after it, at a pace that is the prior's at first and its own
     /// more with each step; its first step's alone only with no prior and no other step.
     fn steps_left(&self, steps: &Stepping, index: Option<usize>, entered: f64, now: f64) -> Option<(f64, f64)> {
-        if steps.completed >= steps.total {
+        let before = index.and_then(|at| self.prior.as_ref()?.stages[at].steps);
+        // A count that goes on over later stages, as the prior's did, ends here with this stage's own steps.
+        let later: u64 = index.map_or(0, |at| self.prior.iter().flat_map(|prior| &prior.stages[at + 1..]).filter_map(|stage| stage.steps).map(|steps| steps.count).sum());
+        let total = before.map(|before| before.count).filter(|own| own + later == steps.total).unwrap_or(steps.total);
+        if steps.completed >= total {
             return Some((0.0, 1.0));
         }
-        let before = index.and_then(|at| self.prior.as_ref()?.stages[at].steps);
         let weight = self.prior.as_ref().map_or(0.0, |prior| prior.weight);
         let seen = steps.completed.saturating_sub(1) as f64;
         let own = Some(steps.steady_ms).filter(|ms| *ms > 0.0).or_else(|| median(&steps.own));
@@ -712,7 +715,7 @@ impl Clock {
             0 => left_of(before?.first_ms, now - entered),
             _ => left_of(pace, now - steps.last_at),
         };
-        Some((current + (steps.total - steps.completed - 1) as f64 * pace, fit))
+        Some((current + (total - steps.completed - 1) as f64 * pace, fit))
     }
 
     /// What to show at `now`, in seconds: the estimate, eased from what was shown when it moved a lot; nothing while it waits for
@@ -813,6 +816,29 @@ mod tests {
         assert_eq!(step("paused", 4, 0.0, 4_000.0), None, "nobody knows how long the others take");
         // The step after it is slow: its model came back to the GPU.
         assert_eq!(step("denoising", 5, 9_000.0, 30_000.0), Some(3));
+    }
+
+    /// An Orbit's short turn and its long one, whose steps count on: each stage takes its own.
+    #[test]
+    fn steps_that_count_on_over_two_stages_are_timed_by_each_ones_own() {
+        let took = serde_json::json!({ "attribution": {
+            "stages": {
+                "short": { "started_unix_ms": 1_000.0, "ended_unix_ms": 41_000.0, "total_ms": 40_000.0 },
+                "long": { "started_unix_ms": 41_000.0, "ended_unix_ms": 241_000.0, "total_ms": 200_000.0 }
+            },
+            "steps": { "short": { "count": 8, "first_ms": 5_000.0, "total_ms": 40_000.0 }, "long": { "count": 8, "first_ms": 25_000.0, "total_ms": 200_000.0 } }
+        } });
+        let prior = Prior::of(&[Took::of("here", "", 1_000, 240_000, &took.to_string(), None).unwrap()], "here", "", None);
+        let mut clock = Clock::new(prior);
+        clock.started(1_000.0);
+        let mut left = |stage: &str, completed, step_ms: f64, at: f64| {
+            clock.observe(&Progress { stage: stage.into(), completed, total: 16, step_ms, step_steady_ms: step_ms, ..Default::default() }, at, at);
+            clock.estimate(at).unwrap().left_ms
+        };
+        assert_eq!(left("short", 3, 5_000.0, 16_000.0), 225_000.0);
+        assert_eq!(left("short", 8, 5_000.0, 41_000.0), 200_000.0);
+        assert_eq!(left("long", 9, 25_000.0, 66_000.0), 175_000.0);
+        assert_eq!(left("long", 14, 25_000.0, 191_000.0), 50_000.0);
     }
 
     #[test]
