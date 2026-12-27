@@ -362,21 +362,33 @@ impl Calcifer {
     }
 
     /// What stays on `machine` brought here now, because something needs it, as an export brings an output: its project's `files/`
-    /// holds it after. A machine out of reach is tried again; Err says why it can't be had.
+    /// holds it after. A machine out of reach is tried again; Err says why it can't be had. A lock ends it wherever it is, its waits too: what
+    /// has come stays as its `.part`.
     pub(crate) async fn bring(&self, digest: &str, machine: &str) -> Result<(), String> {
         let made = self.making_scoped(digest, machine).map_err(|e| e.to_string())?;
         let Some((run, item)) = made else {
             return Err(format!("Cozy doesn't know which run on {machine} made it"));
         };
+        let Some(owner) = self.row_owner(&run).map_err(|e| e.to_string())? else { return self.brought(&run, &item).await };
+        let brought = tokio::select! {
+            brought = self.brought(&run, &item) => brought,
+            () = owner.closes() => Err("its project was closed".into()),
+        };
+        // A lock that found its `.part` open tries again.
+        crate::project::vault::work_ended(owner.root());
+        brought
+    }
+
+    async fn brought(&self, run: &RunRow, item: &OutputRow) -> Result<(), String> {
         // On its way here already: that export's landing, and no second read of it.
         let mut events = self.subscribe();
         let mut exporting = false;
-        while (self.row_store(&run).and_then(|store|store.outputs_to_export(run.id.as_str())).map_err(|e| e.to_string())?.iter()).any(|owed| owed.name == item.name && owed.index == item.index) {
+        while (self.row_store(run).and_then(|store|store.outputs_to_export(run.id.as_str())).map_err(|e| e.to_string())?.iter()).any(|owed| owed.name == item.name && owed.index == item.index) {
             exporting = true;
             Calcifer::moved(&mut events, &run.id).await;
         }
         if exporting {
-            let now = self.row_store(&run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index)).map_err(|e| e.to_string())?;
+            let now = self.row_store(run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index)).map_err(|e| e.to_string())?;
             return match now.and_then(|now| now.export_error) {
                 Some(why) => Err(why),
                 None => Ok(()),
@@ -391,8 +403,8 @@ impl Calcifer {
         let (came, mut most) = (Arc::new(AtomicU64::new(0)), 0);
         loop {
             let mut changed = None;
-            let done = match self.reach(&run, &mut changed).await {
-                Ok(link) => self.export_item(&run, &item, &link, changed, came.clone()).await,
+            let done = match self.reach(run, &mut changed).await {
+                Ok(link) => self.export_item(run, item, &link, changed, came.clone()).await,
                 Err(failure) => Err(failure),
             };
             let why = match done {
@@ -405,7 +417,7 @@ impl Calcifer {
             let now = came.load(Ordering::Relaxed);
             let Some((wait, said)) = backoff.again(&why, now > most, None) else { return Err(why) };
             most = most.max(now);
-            if !private_run(&run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
+            if !private_run(run) { info!(run = %run.id, output = %item.name, "bringing it here: {said}"); }
             tokio::time::sleep(wait).await;
         }
     }

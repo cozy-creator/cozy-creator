@@ -1202,6 +1202,7 @@ impl Holding {
             for (_, _, sha256) in tools::files_in(&Value::Object(bound.payload.clone()), &folder, &lock, &HashMap::new()) {
                 let Some(file) = lock.files.get(&sha256).filter(|file| file.stays() && file.media().is_none() && !gone.contains(&sha256)) else { continue };
                 if !folder.file_exists(&file.path) && self.calcifer.bring(&sha256, &file.machine).await.is_err() {
+                    vault::require_path(&self.dir)?;
                     left.push((sha256, file.machine.clone()));
                 }
             }
@@ -8260,7 +8261,7 @@ impl Walk {
         tells();
         let brought = loop {
             match self.host.fetch(&self.folder().dir, sha256, machine).await {
-                Err(_) if self.elsewhere() && !self.host.online().await => tokio::time::sleep(OFFLINE).await,
+                Err(_) if !vault::closes(&self.project).await && self.elsewhere() && !self.host.online().await => tokio::time::sleep(OFFLINE).await,
                 fetched => break fetched,
             }
         };
@@ -8269,10 +8270,11 @@ impl Walk {
         brought
     }
 
-    /// [`Self::brought`] for box `name`, which can't render without it.
+    /// [`Self::brought`] for box `name`, which can't render without it. A lock says nothing of whether it can be had.
     async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str) -> Result<(), Error> {
-        let brought = self.brought(key, what, sha256, machine).await;
-        brought.map_err(|why| cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
+        let Err(why) = self.brought(key, what, sha256, machine).await else { return Ok(()) };
+        vault::still_open(&self.project).await?;
+        Err(cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
     }
 
     /// The files of the take a pickup names, `<shot_1.3>`.
@@ -9399,12 +9401,14 @@ impl Walk {
             if file.stays() && self.host.fetchable(&self.folder().dir, &file.sha256, &file.machine).await {
                 tried = Some(self.brought(key, &piece.asset, &file.sha256, &file.machine).await);
             }
+            if matches!(tried, Some(Err(_))) { vault::still_open(&self.project).await?; }
             // The Hub may have what its machine can't hand over now. Why it can't is what's said.
             let brought = match tried {
                 Some(Ok(())) => Ok(()),
                 tried => self.host.pull_one(&self.project, &target.hub, file.clone(), &piece.asset).await.map_err(|hub| tried.and_then(Result::err).unwrap_or(hub)),
             };
             let Err(reason) = brought else { continue };
+            vault::still_open(&self.project).await?;
             let answer = changed.then(|| tools::unread(ffprobe, &piece.path)).flatten().map_or(String::new(), |answer| format!(" ({answer})"));
             let piece = piece.asset.clone();
             let render = if on.is_empty() { format!("Render {piece} again") } else { format!("Render {piece} on {on} again") };
