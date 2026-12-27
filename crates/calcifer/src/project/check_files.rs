@@ -3,7 +3,7 @@ use super::*;
 use ::api::calcifer::project::{CheckFiles, DamagedFile, FilesChecked, FilesToCheck};
 
 /// What one request reads, or one file larger than that: whoever asks shows how far it is after each.
-const TURN: u64 = 256 << 20;
+const TURN: u64 = if cfg!(test) { 8 } else { 256 << 20 };
 
 pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Query(asked): Query<CheckFiles>) -> Result<Json<FilesChecked>, Refusal> {
     let project = api.projects.get(&api, &id)?;

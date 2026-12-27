@@ -66,6 +66,8 @@ mod chat_tests;
 #[cfg(test)]
 mod brought_tests;
 #[cfg(test)]
+mod check_files_tests;
+#[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;

@@ -399,6 +399,19 @@ struct Lacking {
     held: v1::Ranges,
 }
 
+/// Why no machine takes the file at `path`: it doesn't hold the bytes it was saved with. Asked again, the same ones would go again, for
+/// good. None: it does, or it can't be read now.
+async fn damaged(digest: Digest, path: &Path, name: &str) -> Option<LinkError> {
+    let path = path.to_owned();
+    let got = tokio::task::spawn_blocking(move || project::folder::hash(&path)).await.ok()?.ok()?;
+    (got != digest.to_string()).then(|| LinkError::Refused {
+        code: "input_damaged".into(),
+        message: format!("{name} is damaged on this computer: its bytes aren't the ones it was saved with"),
+        remedy: None,
+        next: vec!["cozy status --check-files".into()],
+    })
+}
+
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).
 #[derive(Clone, Copy)]
 struct Carry {
@@ -4504,7 +4517,8 @@ impl Calcifer {
             let landed = link.write_many(sent, carry.background).await?;
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
-                return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
+                let asked_again = || LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name));
+                return Err(damaged(object.digest, &object.path, &object.name).await.unwrap_or_else(asked_again));
             }
         }
         for Lacking { digest, length, path, name, held } in alone {
@@ -4550,6 +4564,10 @@ impl Calcifer {
                 if Arc::strong_count(&turn) <= 2 {
                     writing.remove(&key);
                 }
+            }
+            let others = matches!(&written, Err(LinkError::Refused { code, .. }) if code == "object_digest_mismatch");
+            if others && let Some(damaged) = damaged(digest, &path, &name).await {
+                return Err(damaged);
             }
             written?;
         }

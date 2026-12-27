@@ -1,0 +1,93 @@
+//! `cozy status --check-files`, and a run whose input is damaged (cl-1771).
+use super::*;
+use super::{brought_tests::Away, copied_tests::{computer, off, project}};
+use ::api::calcifer::project::{CheckFiles, DamagedFile, FilesToCheck};
+use ::api::machine as v1;
+
+/// `bytes` saved in the project as take `number` of `name`: the file.
+fn take(open: &Project, name: &str, number: u32, bytes: &[u8]) -> PathBuf {
+    let made = tempfile::Builder::new().suffix(".png").tempfile().unwrap();
+    std::fs::write(made.path(), bytes).unwrap();
+    let sha256 = open.folder.keep(made.path()).unwrap();
+    open.folder.update_lock(|lock| {
+        lock.asset_mut(name, "image").versions.push(Version { number, files: Files::from([("image".to_owned(), sha256.clone())]), ..Default::default() });
+    }).unwrap();
+    open.folder.path(&open.folder.lock().unwrap().files[&sha256].path).unwrap()
+}
+
+/// `bytes` in the place of the file at `path`, as nothing of Cozy's writes there.
+fn damage(path: &FsPath, bytes: &[u8]) {
+    std::fs::remove_file(path).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Every file checked, as the command asks: how many there were, how many requests it took, and what's damaged.
+async fn checked(api: &Arc<Api>, open: &Project) -> (Option<FilesToCheck>, u64, u32, Vec<DamagedFile>) {
+    let (mut asked, mut all, mut files, mut requests, mut damaged) = (CheckFiles::default(), None, 0, 0, vec![]);
+    loop {
+        let some = check_files::check(State(api.clone()), Path(open.id.clone()), Query(asked)).await.map_err(|refused| refused.0).unwrap().0;
+        (files, requests) = (files + some.files, requests + 1);
+        all = all.or(some.all);
+        damaged.extend(some.damaged);
+        if some.done { return (all, files, requests, damaged) }
+        asked = CheckFiles { after: some.after };
+    }
+}
+
+/// Every file is read, some with each request, and those that don't hold what they were saved with are named with their take.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_projects_damaged_files_are_found() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "damaged-files");
+    let api = computer(temp.path());
+    let open = api.projects.open(&api, &root).unwrap();
+    let files: Vec<PathBuf> = ["one1", "two2", "three3", "four4", "five5"].iter().enumerate().map(|(i, bytes)| take(&open, "shot", i as u32 + 1, bytes.as_bytes())).collect();
+    let all = Some(FilesToCheck { files: 5, bytes: 24 });
+    let (whole, read, requests, damaged) = checked(&api, &open).await;
+    assert_eq!((whole, read, damaged), (all, 5, vec![]));
+    assert!(requests > 1, "one request read them all");
+
+    damage(&files[1], b"\0\0\0\0");
+    damage(&files[3], b"fo");
+    let (_, read, _, mut damaged) = checked(&api, &open).await;
+    damaged.sort_by(|a, b| a.of.cmp(&b.of));
+    assert_eq!(read, 5);
+    assert_eq!(damaged.iter().map(|file| (file.of.concat(), open.folder.path(&file.path).unwrap(), file.machine.clone())).collect::<Vec<_>>(), [("shot.2".to_owned(), files[1].clone(), None), ("shot.4".to_owned(), files[3].clone(), None)]);
+    assert_eq!(std::fs::read(&files[1]).unwrap(), b"\0\0\0\0", "it changes nothing");
+    off(&api).await;
+}
+
+/// One that a machine made and still has is said to be there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_file_says_which_machine_may_still_have_it() {
+    let away = Away::of("still-there", "text/plain", b"what it wrote".to_vec()).await;
+    away.sends().send(away.bytes(0..13)).unwrap();
+    assert_eq!(away.brings().await.unwrap(), Ok(()));
+    let here = away.open.folder.path(&away.open.folder.lock().unwrap().files[&away.digest].path).unwrap();
+    damage(&here, b"what it wr\0\0\0");
+    let (.., damaged) = checked(&away.api, &away.open).await;
+    assert_eq!(damaged.iter().map(|file| file.machine.as_deref()).collect::<Vec<_>>(), [Some("away")]);
+    off(&away.api).await;
+}
+
+/// A run whose input is damaged ends and says so, whether its files go together or alone: it isn't sent again for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_input_ends_its_run() {
+    let away = Away::of("damaged-input", "text/plain", b"x".to_vec()).await;
+    let api = &away.api;
+    let (sound, broken) = (take(&away.open, "shot", 1, b"a sound one"), take(&away.open, "shot", 2, b"a broken one"));
+    damage(&broken, b"a br\0\0\0\0 one");
+    let link = crate::link::Link::from_machine(Arc::new(crate::compute_machine::tests::FakeMachine::new("in-process://away")));
+    for capabilities in [vec![], vec![v1::node_cap::OBJECTS_BATCH.to_owned()]] {
+        api.machines.stream_test_frame("away", v1::StatusFrame { node: v1::NodeStatus { capabilities, ..Default::default() }, ..Default::default() });
+        let send = |path: &FsPath, bytes: &[u8]| {
+            let digest = ::api::ids::Digest::of(bytes);
+            let object = crate::Lacking { digest, length: bytes.len() as u64, path: path.to_owned(), name: "image".into(), held: vec![] };
+            async { api.calcifer.lacking_to(&link, "away", vec![object], 1, crate::RUN, &|_| ()).await }
+        };
+        send(&sound, b"a sound one").await.unwrap();
+        let ended = send(&broken, b"a broken one").await.unwrap_err();
+        assert!(matches!(&ended, crate::link::LinkError::Refused { code, .. } if code == "input_damaged"), "{ended:?}");
+    }
+    off(api).await;
+}

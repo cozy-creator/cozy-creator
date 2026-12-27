@@ -5,17 +5,17 @@ use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// An open project, and a file of it that stayed on the machine `away`.
-struct Away {
-    api: Arc<Api>,
-    open: Arc<Project>,
+pub(super) struct Away {
+    pub(super) api: Arc<Api>,
+    pub(super) open: Arc<Project>,
     told: Arc<crate::compute_machine::tests::Told>,
     bytes: Vec<u8>,
-    digest: String,
+    pub(super) digest: String,
     _temp: tempfile::TempDir,
 }
 
 impl Away {
-    async fn of(id: &str, media_type: &str, bytes: Vec<u8>) -> Self {
+    pub(super) async fn of(id: &str, media_type: &str, bytes: Vec<u8>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = project(&temp.path().join("film"), id);
         let api = computer(temp.path());
@@ -42,16 +42,16 @@ impl Away {
     fn scope(&self) -> Option<crate::private_io::Scope> { crate::private_io::of_output(&landing(&self.open.root)).unwrap() }
 
     /// The machine's answer to the next read of the file.
-    fn sends(&self) -> UnboundedSender<Bytes> {
+    pub(super) fn sends(&self) -> UnboundedSender<Bytes> {
         let (send, sent) = tokio::sync::mpsc::unbounded_channel();
         self.told.sends.lock().unwrap().push_back((self.bytes.len() as u64, sent));
         send
     }
 
-    fn bytes(&self, range: std::ops::Range<usize>) -> Bytes { Bytes::copy_from_slice(&self.bytes[range]) }
+    pub(super) fn bytes(&self, range: std::ops::Range<usize>) -> Bytes { Bytes::copy_from_slice(&self.bytes[range]) }
 
     /// Something needs the file.
-    fn brings(&self) -> tokio::task::JoinHandle<Result<(), String>> {
+    pub(super) fn brings(&self) -> tokio::task::JoinHandle<Result<(), String>> {
         let (api, digest, scope) = (self.api.clone(), self.digest.clone(), self.scope());
         tokio::spawn(async move { crate::private_io::context(scope, api.calcifer.bring(&digest, "away")).await })
     }
