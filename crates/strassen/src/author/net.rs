@@ -28,7 +28,7 @@ use crate::exec::executor::ExecError;
 use crate::exec::graph::{
     AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, CausalPadding, DType,
     ElementwiseOp, FfnAct, FrameNorm, FramesBefore, GateMode, GraphBuilder, GraphError, Layout, Moe,
-    MoeExpertWeights, NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse,
+    MoeExpertWeights, NormKind, OpGraph, OpKind, PadRows, PrecisionReq, StateId, StateKind, StateUse,
     TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::PlanError;
@@ -5220,7 +5220,7 @@ impl<'p> Net<'p> {
         select_blocks: Option<Value<'p>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
-        right_pad_queries: bool,
+        pad_rows: PadRows,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'p>> {
         let q_desc = self.desc(q)?;
@@ -5363,7 +5363,7 @@ impl<'p> Net<'p> {
                 has_scatter_pos,
                 select_block_size: eff_select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
+                pad_rows,
             },
             inputs,
             vec![(format!("{op_name}.out"), q_desc)],

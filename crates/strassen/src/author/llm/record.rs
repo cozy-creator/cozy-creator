@@ -3,7 +3,7 @@ use std::marker::PhantomData;
 
 use crate::author::net::{AuthorError, AuthorResult, Index, Value};
 use crate::author::ops::{Approx, Attn, Causal, Ops, Seq};
-use crate::exec::graph::{AttentionMask, CanonicalF32, DType, Layout, PrecisionReq, TensorDesc};
+use crate::exec::graph::{AttentionMask, CanonicalF32, DType, Layout, PadRows, PrecisionReq, TensorDesc};
 
 use super::contract::{Brand, COPIES_INPUT, STATE_INPUT, token_rows};
 use super::{
@@ -437,9 +437,8 @@ pub struct Kv<'g> {
     shared_links: BTreeMap<usize, usize>,
     /// Whether the K/V kernels can write this model's rows in place.
     in_place: bool,
-    /// When `true` on stateless encoding (`pad_in_graph`), right-padded queries `valid_len..graph_len`
-    /// attend densely over valid keys `0..valid_len` instead of being zeroed.
-    right_pad_queries: bool,
+    /// What the rows after a stateless text attend to.
+    pad_rows: PadRows,
     _brand: Brand<'g>,
 }
 
@@ -464,13 +463,13 @@ impl<'g> Kv<'g> {
             declared: BTreeMap::new(),
             shared_links: BTreeMap::new(),
             in_place: false,
-            right_pad_queries: false,
+            pad_rows: PadRows::Zero,
             _brand: PhantomData,
         }
     }
 
-    pub(crate) fn with_right_pad_queries(mut self, enabled: bool) -> Self {
-        self.right_pad_queries = enabled;
+    pub(crate) fn with_pad_rows(mut self, pad_rows: PadRows) -> Self {
+        self.pad_rows = pad_rows;
         self
     }
 
@@ -694,7 +693,7 @@ impl<'g> Kv<'g> {
                     select_blocks,
                     select_block_size,
                     mask_dense_up_to,
-                    false,
+                    PadRows::Zero,
                     prec_override,
                 )
             }
@@ -733,7 +732,7 @@ impl<'g> Kv<'g> {
                         select_blocks,
                         select_block_size,
                         mask_dense_up_to,
-                        self.right_pad_queries && select_blocks.is_none(),
+                        if select_blocks.is_none() { self.pad_rows } else { PadRows::Zero },
                         prec_override,
                     )
                 } else {
@@ -791,7 +790,7 @@ impl<'g> Kv<'g> {
                         select_blocks,
                         select_block_size,
                         mask_dense_up_to,
-                        false,
+                        PadRows::Zero,
                         prec_override,
                     )
                 }

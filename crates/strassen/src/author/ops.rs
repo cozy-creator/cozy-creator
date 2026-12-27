@@ -25,7 +25,7 @@ use crate::author::net::{
 };
 use crate::exec::graph::{
     AttentionMask, AttentionParams, AttnBiasKind, AttnExtraMeta, AttnSegKind, CanonicalF32, DType,
-    GateMode, Layout, Moe, NormKind, OpGraph, OperandQuantMask, PrecisionReq, TensorDesc,
+    GateMode, Layout, Moe, NormKind, OpGraph, OperandQuantMask, PadRows, PrecisionReq, TensorDesc,
     WeightEncoding,
 };
 use crate::exec::ulysses::UlyssesRankConfig;
@@ -1325,7 +1325,7 @@ impl<'g> Ops<'g> {
         select_blocks: Option<Value<'g>>,
         select_block_size: usize,
         mask_dense_up_to: usize,
-        right_pad_queries: bool,
+        pad_rows: PadRows,
         precision_override: Option<PrecisionReq>,
     ) -> AuthorResult<Value<'g>> {
         self.net.kv_attention(
@@ -1349,7 +1349,7 @@ impl<'g> Ops<'g> {
             select_blocks,
             select_block_size,
             mask_dense_up_to,
-            right_pad_queries,
+            pad_rows,
             precision_override,
         )
     }

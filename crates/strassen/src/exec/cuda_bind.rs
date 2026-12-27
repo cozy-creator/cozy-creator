@@ -3908,7 +3908,7 @@ mod tests {
                     None,
                     0,
                     0,
-                    true,
+                    crate::exec::graph::PadRows::Alike,
                     None,
                 )
             },

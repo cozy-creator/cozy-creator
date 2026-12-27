@@ -6,7 +6,7 @@ use crate::author::net::Net;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::adapter_cache::encode_int8_convrot_packed;
 use crate::exec::check::verify_schedule;
-use crate::exec::graph::{AttentionMask, DType, OpGraph, PrecisionReq, TensorDesc, WeightEncoding};
+use crate::exec::graph::{AttentionMask, DType, OpGraph, PadRows, PrecisionReq, TensorDesc, WeightEncoding};
 use crate::exec::planner::{ResidencyMode, VmmHandleRole};
 use crate::exec::schedule_opt::ScheduleOptPlan;
 use crate::exec::schedule_opt::tests::compile_cuda_ladder;
@@ -18,8 +18,8 @@ const HEAD: usize = 64;
 const HEADS: usize = 8;
 const KV_HEADS: usize = 2;
 const BLOCKS: usize = 6;
-/// Up to 8 rows go through other kernels than more do.
-const ROWS: [usize; 3] = [6, 61, 204];
+/// Rows, and how many of them hold text: the rest are padding. Up to 8 rows go through other kernels than more do.
+const ROWS: [(usize, usize); 4] = [(6, 6), (61, 61), (204, 204), (80, 61)];
 
 fn numbers(count: usize, seed: u32) -> Vec<f32> {
     (0..count as u32).map(|i| ((i + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as f32 / (1 << 23) as f32 - 1.0).collect()
@@ -63,9 +63,10 @@ fn weights(quantized: WeightEncoding, norms: WeightEncoding) -> Arc<CheckpointWe
     store
 }
 
-fn encoder(rows: usize, weights: &CheckpointWeightStore) -> OpGraph {
+fn encoder((rows, text): (usize, usize), weights: &CheckpointWeightStore) -> OpGraph {
     let of = |shape: &[usize], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
     let inputs = [("x", of(&[1, rows, WIDTH], DType::Bf16)), ("places", of(&[rows], DType::I32)), ("count", of(&[], DType::I64))];
+    let pads = if text < rows { PadRows::Alike } else { PadRows::Zero };
     Net::record_with_slot("llm", &inputs, weights, |net, xs| {
         let mut x = xs[0];
         for block in 0..BLOCKS {
@@ -76,7 +77,7 @@ fn encoder(rows: usize, weights: &CheckpointWeightStore) -> OpGraph {
                 let (q, k, v) = (split("attn_q", HEADS)?, split("attn_k", KV_HEADS)?, split("attn_v", KV_HEADS)?);
                 let (q, k) = (placed("attn_q_norm", q)?, placed("attn_k_norm", k)?);
                 let seen = net.kv_attention(
-                    "kv_attn", q, Some(k), Some(v), None, None, None, xs[2], None, None, false, HEADS, KV_HEADS, HEAD, AttentionMask::Causal, None, None, None, 0, 0,
+                    "kv_attn", q, Some(k), Some(v), None, None, None, xs[2], None, None, false, HEADS, KV_HEADS, HEAD, AttentionMask::Causal, None, None, None, 0, 0, pads,
                     Some(PrecisionReq::exact_dense()),
                 )?;
                 let x = net.add(x, net.linear("attn_output", net.reshape(seen, [1, rows, HEADS * HEAD])?, WIDTH)?)?;
@@ -91,15 +92,15 @@ fn encoder(rows: usize, weights: &CheckpointWeightStore) -> OpGraph {
 }
 
 /// Every weight and norm in both types that encoders come in.
-fn kinds() -> impl Iterator<Item = (WeightEncoding, WeightEncoding, usize)> {
+fn kinds() -> impl Iterator<Item = (WeightEncoding, WeightEncoding, (usize, usize))> {
     let weights = [WeightEncoding::Int8, WeightEncoding::GgmlQ8_0];
     weights.into_iter().flat_map(|quantized| [WeightEncoding::Bf16, WeightEncoding::F32].map(|norms| (quantized, norms))).flat_map(|(quantized, norms)| ROWS.map(|rows| (quantized, norms, rows)))
 }
 
 #[test]
 fn no_plan_of_an_encoder_merges_steps() {
-    for (quantized, norms, rows) in kinds() {
-        let graph = encoder(rows, &weights(quantized, norms));
+    for (quantized, norms, sizes) in kinds() {
+        let graph = encoder(sizes, &weights(quantized, norms));
         let ladder = compile_cuda_ladder(&graph);
         let plans = ladder.plans().unwrap();
         for mode in [ResidencyMode::FullResident, ResidencyMode::FullDoubleBuffered { ring_slots: 2 }, ResidencyMode::SingleSlot] {
@@ -109,7 +110,7 @@ fn no_plan_of_an_encoder_merges_steps() {
             verify_schedule(&graph, plan).unwrap();
             let merged = plan.segment_opts.iter().find(|segment| segment.plan != ScheduleOptPlan::default());
             let scratch = plan.vmm_reservations.iter().find(|reserved| reserved.role == VmmHandleRole::DecodeScratch);
-            assert!(merged.is_none() && scratch.is_none(), "{quantized}, norms in {norms}, {rows} rows, {:?}: {merged:?} {scratch:?}", plan.residency_mode);
+            assert!(merged.is_none() && scratch.is_none(), "{quantized}, norms in {norms}, {sizes:?}, {:?}: {merged:?} {scratch:?}", plan.residency_mode);
         }
     }
 }
@@ -126,12 +127,12 @@ fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
         return;
     };
     let budget = HardwareBudget { usable_vram_bytes: 4 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-    for (quantized, norms, rows) in kinds() {
+    for (quantized, norms, sizes) in kinds() {
         let store = weights(quantized, norms);
-        let graph = encoder(rows, &store);
+        let (graph, (rows, text)) = (encoder(sizes, &store), sizes);
         let x = numbers(rows * WIDTH, 3).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect();
-        let places = (0..rows as i32).flat_map(i32::to_le_bytes).collect();
-        let inputs = BTreeMap::from([(graph.inputs[0], x), (graph.inputs[1], places), (graph.inputs[2], (rows as i64).to_le_bytes().to_vec())]);
+        let places = (0..rows).map(|row| if row < text { row as i32 } else { 1 }).flat_map(i32::to_le_bytes).collect();
+        let inputs = BTreeMap::from([(graph.inputs[0], x), (graph.inputs[1], places), (graph.inputs[2], (text as i64).to_le_bytes().to_vec())]);
         let mut first: Option<Vec<u8>> = None;
         for enable_cuda_graphs in [false, true] {
             let backend = || {
@@ -143,7 +144,7 @@ fn every_plan_of_an_encoder_makes_the_same_bits_on_a_card() {
             for plan in ladder.plans().unwrap() {
                 let made = backend().execute_plan_with_graph_capture(&graph, plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
                 let mode = plan.residency_mode;
-                assert!(*first.get_or_insert_with(|| made.clone()) == made, "{quantized}, norms in {norms}, {rows} rows: {mode:?} makes other bits, graphs {enable_cuda_graphs}");
+                assert!(*first.get_or_insert_with(|| made.clone()) == made, "{quantized}, norms in {norms}, {sizes:?}: {mode:?} makes other bits, graphs {enable_cuda_graphs}");
             }
         }
     }

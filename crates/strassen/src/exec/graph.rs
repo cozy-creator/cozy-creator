@@ -1131,6 +1131,19 @@ impl Default for PrecisionReq {
     }
 }
 
+/// What the rows after a text attend to, where it's read once and padded on the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PadRows {
+    /// Nothing: they come out as zeros.
+    #[default]
+    Zero,
+    /// The text, each by itself.
+    Each,
+    /// The text, and they're all one row: the same token at the same place.
+    Alike,
+}
+
 /// Attention masking mode for [`OpKind::Attention`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2074,12 +2087,9 @@ pub enum OpKind {
         /// are guaranteed dense-causal so prefill may use fast cuDNN causal SDPA directly.
         #[serde(default)]
         mask_dense_up_to: usize,
-        /// When `true` (right-padded stateless encoding with `!has_prefix && has_new_kv`),
-        /// padded queries `valid_sq..seq_q` attend densely over valid keys `0..valid_sq`
-        /// instead of being zeroed, matching HF `transformers` causal + padding attention mask
-        /// (`kv <= q && kv < valid_len`).
+        /// Only without a prefix.
         #[serde(default)]
-        right_pad_queries: bool,
+        pad_rows: PadRows,
     },
     /// Gated DeltaNet linear-time recurrence (`inputs = [q, k, v, gate, beta, (state_in?), valid_rows, (state_snap?)]`,
     /// `outputs = [y, state_out]`, `cr-445` M3 Qwen3.5).
@@ -3485,7 +3495,7 @@ impl CanonicalHasher {
                 has_scatter_pos,
                 select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
+                pad_rows,
             } => {
                 self.write_usize(*heads);
                 self.write_usize(*kv_heads);
@@ -3543,8 +3553,10 @@ impl CanonicalHasher {
                     self.write_usize(*select_block_size);
                     self.write_usize(*mask_dense_up_to);
                 }
-                if *right_pad_queries {
-                    self.write_u8(4);
+                match pad_rows {
+                    PadRows::Zero => {}
+                    PadRows::Each => self.write_u8(4),
+                    PadRows::Alike => self.write_u8(5),
                 }
             }
             OpKind::DeltaNet {

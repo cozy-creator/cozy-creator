@@ -6,13 +6,13 @@ use crate::author::facade::{
     HandleRecord, RequestHost, Tensor, lineage_for_host_tensor, lineage_for_llm_encoded,
 };
 use crate::author::host_tensor::HostTensor;
-use crate::author::net::{AuthorError, AuthorResult};
+use crate::author::net::{AuthorError, AuthorResult, Value};
 use crate::author::ops::{Ops, SegKind, SeqLayout};
 use crate::author::session::ReusableResultKey;
 use crate::author::text::{
     Encoded, ImageSpan, LayerPack, Overflow, Template, TextEncode, TextMeta, TokenKind,
 };
-use crate::exec::graph::{DType, GraphFingerprint, TensorDesc};
+use crate::exec::graph::{DType, GraphFingerprint, PadRows, TensorDesc};
 
 use super::contract::STATE_INPUT;
 use super::media_encode::{
@@ -280,7 +280,7 @@ where
         // - Pad `pos_ids` with `spec.pad_position_id` when specified (e.g. `Some(1)` for Qwen3-VL /
         //   FLUX.3 Klein, matching Diffusers `modular_pipelines/flux3/encoders.py:279-282`), or
         //   sequentially (`next_pos_start + k`) when `None` (matching HF `Qwen3Model` / FLUX.2 Klein).
-        // - Pass `valid_q_len = valid_len` and `right_pad_queries = true` so attention uses
+        // - Pass `valid_q_len = valid_len` and `PadRows` so attention uses
         //   `kv <= q && kv < valid_len` (real queries attend causally over `0..valid_len` and never
         //   to pad keys; pad queries attend densely over valid keys `0..valid_len`).
         // - Keep the resulting contextualized non-zero hidden states on padded rows (do NOT zero!).
@@ -379,7 +379,11 @@ where
                 causal_seq, causal_seq,
             );
             let mut kv = Kv::new(true, 0, None, vals[4], ops.input_recorder())
-                .with_right_pad_queries(pad_in_graph);
+                .with_pad_rows(match (pad_in_graph, spec.pad_position_id) {
+                    (false, _) => PadRows::Zero,
+                    (true, None) => PadRows::Each,
+                    (true, Some(_)) => PadRows::Alike,
+                });
             let lm_out = (spec.model.forward)(ops, &toks, &pos, &mut kv)?;
             if lm_out.logits.is_some() {
                 return Err(AuthorError::InvalidOp {

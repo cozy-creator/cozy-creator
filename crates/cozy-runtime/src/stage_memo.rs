@@ -45,7 +45,7 @@ use crate::model_need::{AnswerDemux, FrameSink, sink_of_request};
 use crate::plugin_host::native_te_adapter::TeBinding;
 
 /// Canonical stage identifier for BF16 text-encoder hidden states.
-pub const STAGE_TE_HIDDEN_STATES_BF16: &str = "cozy_runtime.te_hidden_states_bf16/2";
+pub const STAGE_TE_HIDDEN_STATES_BF16: &str = "cozy_runtime.te_hidden_states_bf16/3";
 /// Canonical stage identifier for F32 text-encoder hidden states (e.g. Fibo 2.0).
 pub const STAGE_TE_HIDDEN_STATES_F32: &str = "cozy_runtime.te_hidden_states_f32/1";
 

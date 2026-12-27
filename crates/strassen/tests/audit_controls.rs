@@ -2262,6 +2262,8 @@ fn right_padded_encode_text_uses_endoftext_pos1_masked_keys_and_nonzero_rows() {
     // 1. Real token rows [0..2] MUST match unpadded output bit-for-bit in both modes!
     assert_eq!(&padded_pos1[..8], &unpadded[..8]);
     assert_eq!(&padded_seq[..8], &unpadded[..8]);
+    // Padding at one place is one row, over and over.
+    assert!(padded_pos1[8..].chunks(4).all(|row| row == &padded_pos1[8..12]));
 
     // 2. Analytical RoPE + softmax helper over ONLY valid keys `0..2`.
     let rope4 = |v: [f32; 4], pos: f32| -> [f32; 4] {

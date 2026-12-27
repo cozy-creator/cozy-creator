@@ -51,7 +51,7 @@ use crate::exec::executor::{
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
     FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
-    NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    NodeId, NormKind, OpGraph, OpKind, OpNode, PadRows, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
     ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, staged_bytes,
 };
 #[cfg(feature = "cuda")]
@@ -12511,7 +12511,7 @@ impl LiveExecBackend {
                     scatter_into_prefix,
                     has_scatter_pos,
                     select_block_size,
-                    right_pad_queries,
+                    pad_rows,
                     ..
                 },
             ) => {
@@ -12697,13 +12697,10 @@ impl LiveExecBackend {
                     }
                 };
                 let mut sdpa_ws = query_sdpa_ws(*mask == AttentionMask::Causal)?;
-                if *right_pad_queries
-                    && !*has_prefix
-                    && *has_new_kv
-                    && *select_block_size == 0
-                    && *mask == AttentionMask::Causal
-                {
-                    sdpa_ws = sdpa_ws.max(query_sdpa_ws(false)?);
+                match pad_rows {
+                    PadRows::Zero => {}
+                    PadRows::Each => sdpa_ws = sdpa_ws.max(query_sdpa_ws(false)?),
+                    PadRows::Alike => sdpa_ws = sdpa_ws.next_multiple_of(256) + attention::kept_for_pad_row(batch, heads * head_dim * eb),
                 }
                 let qsa_sparse_ws = if *select_block_size > 0 {
                     let sel_idx =
@@ -20292,7 +20289,7 @@ impl LiveExecBackend {
                 has_scatter_pos,
                 select_block_size,
                 mask_dense_up_to,
-                right_pad_queries,
+                pad_rows,
             } => {
                 if sliding_window.is_some() {
                     return Err(ExecError::Backend {
@@ -20824,7 +20821,51 @@ impl LiveExecBackend {
                     }
                 };
                 let _ = prefix_len;
+                // How many rows hold text. What cuDNN's first run takes is more where others follow them.
+                let text = valid_sq;
+                let read_once = !*has_prefix && *select_block_size == 0;
+                let [first, second] = match read_once {
+                    true => attention::plans_of_text(*mask == AttentionMask::Causal, *pad_rows, text, seq_q),
+                    false => [None, None],
+                };
+                let (valid_sq, sk_final) = first.map_or((valid_sq, sk_final), |(queries, keys, _)| (queries, keys));
                 let causal = *mask == AttentionMask::Causal && valid_sq > 1;
+                let row_bytes = *heads * *head_dim * eb;
+                let kept_bytes = if valid_sq > text && second.is_none() { attention::kept_for_pad_row(batch, row_bytes) as usize } else { 0 };
+                let Some(ws_bytes) = sdpa_ws_view.bytes.checked_sub(kept_bytes) else {
+                    return Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("a workspace of {} bytes has no room for {kept_bytes} bytes of rows", sdpa_ws_view.bytes),
+                    });
+                };
+                let kept_ptr = sdpa_ws_view.ptr + ws_bytes as u64;
+                let sdpa_ws_view = ArenaSliceMemView { ptr: sdpa_ws_view.ptr, bytes: ws_bytes };
+                // cuDNN's attention of `sq` rows at `q` to the first `sk` keys.
+                let attend = |q: CuDevicePtr, out: CuDevicePtr, sq: usize, sk: usize, causal: bool| -> Result<(), ExecError> {
+                    let (qs, kvs) = ((*heads * *head_dim) as i64, (*kv_heads * *head_dim) as i64);
+                    let q_batch = seq_q as i64 * qs;
+                    let kv_batch = (if batch > 1 { kv_phys_cap } else { sk }) as i64 * kvs;
+                    let (b, h, h_kv, sq_i, sk_i, d) = (batch as i32, *heads as i32, *kv_heads as i32, sq as i32, sk as i32, *head_dim as i32);
+                    let (k, v) = (k_ptr_final, v_ptr_final);
+                    let ran = match q_desc.dtype {
+                        DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
+                            cuda.device(), q, k, v, out, b, h, h_kv, sq_i, sk_i, d, q_batch, qs, kv_batch, kvs, kv_batch, kvs, q_batch, qs,
+                            eff_scale, causal, false, &sdpa_ws_view, stream,
+                        ),
+                        DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
+                            cuda.device(), q, k, v, out, b, h, h_kv, sq_i, sk_i, d, q_batch, qs, kv_batch, kvs, kv_batch, kvs, q_batch, qs,
+                            eff_scale, causal, false, &sdpa_ws_view, stream,
+                        ),
+                        dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
+                    };
+                    if ran.map_err(|e| map_strassen_err(&node.name, 0, e))? {
+                        return Ok(());
+                    }
+                    Err(ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("cuDNN KvAttention declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={sq}, Sk={sk}, D={head_dim})"),
+                    })
+                };
                 let need_sparse = select_info.is_some()
                     && !(*mask == AttentionMask::Causal && sk_final <= *mask_dense_up_to);
                 if valid_sq > 0 && sk_final > 0 {
@@ -20989,175 +21030,44 @@ impl LiveExecBackend {
                             .qsa_sparse_attention(&launch, stream)
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     } else if !ran_fattn {
-                        let qs = (*heads * *head_dim) as i64;
-                        let kvs = (*kv_heads * *head_dim) as i64;
-                        let q_batch_stride = (seq_q as i64) * qs;
-                        let kv_batch_stride = if batch > 1 {
-                            (kv_phys_cap as i64) * kvs
-                        } else {
-                            (sk_final as i64) * kvs
-                        };
-                        let res = match q_desc.dtype {
-                            DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
-                                cuda.device(),
-                                q_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                valid_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                causal,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
-                                cuda.device(),
-                                q_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                valid_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                causal,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
-                        };
-                        match res {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "cuDNN KvAttention declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={valid_sq}, Sk={sk_final}, D={head_dim})"
-                                    ),
-                                });
-                            }
-                            Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
-                        }
+                        attend(q_ptr, out_ptr, valid_sq, sk_final, causal)?;
                     }
                 }
-                if valid_sq < seq_q {
-                    if *right_pad_queries
-                        && !*has_prefix
-                        && *has_new_kv
-                        && *select_block_size == 0
-                        && valid_sq > 0
-                        && sk_final > 0
-                    {
-                        // Right-padded queries `valid_sq..seq_q` attend densely over valid keys
-                        // `0..sk_final` (never to pad keys), matching HF `transformers` Qwen3/Qwen3-VL
-                        // causal + padding SDPA mask (`kv <= q && kv < valid_len`).
-                        let pad_sq = seq_q - valid_sq;
-                        let qs = (*heads * *head_dim) as i64;
-                        let kvs = (*kv_heads * *head_dim) as i64;
-                        let q_batch_stride = (seq_q as i64) * qs;
-                        let kv_batch_stride = (kv_phys_cap as i64) * kvs;
-                        let pad_off = (valid_sq * (*heads) * (*head_dim) * eb) as u64;
-                        let q_pad_ptr = q_ptr + pad_off;
-                        let out_pad_ptr = out_ptr + pad_off;
-                        let res = match q_desc.dtype {
-                            DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
-                                cuda.device(),
-                                q_pad_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_pad_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                pad_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                false,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
-                                cuda.device(),
-                                q_pad_ptr,
-                                k_ptr_final,
-                                v_ptr_final,
-                                out_pad_ptr,
-                                batch as i32,
-                                *heads as i32,
-                                *kv_heads as i32,
-                                pad_sq as i32,
-                                sk_final as i32,
-                                *head_dim as i32,
-                                q_batch_stride,
-                                qs,
-                                kv_batch_stride,
-                                kvs,
-                                kv_batch_stride,
-                                kvs,
-                                q_batch_stride,
-                                qs,
-                                eff_scale,
-                                false,
-                                false,
-                                &sdpa_ws_view,
-                                stream,
-                            ),
-                            dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
+                if text < seq_q {
+                    if let Some((queries, keys, causal)) = second {
+                        let pads = (text * row_bytes) as u64;
+                        attend(q_ptr + pads, out_ptr + pads, queries, keys, causal)?;
+                    } else if valid_sq > text {
+                        // The last row of the text sees all of it and nothing else, as the rows after it are to. So one of them takes
+                        // its place in another run of the same plan.
+                        let last = text - 1;
+                        let row = |base: CuDevicePtr, b: usize, at: usize| base + ((b * seq_q + at) * row_bytes) as u64;
+                        let kept = |b: usize, which: usize| kept_ptr + ((2 * b + which) * row_bytes) as u64;
+                        let copy = |to: CuDevicePtr, from: CuDevicePtr, rows: usize| {
+                            cuda.dtod_async(to, from, rows * row_bytes).map_err(|e| map_strassen_err(&node.name, 0, e))
                         };
-                        match res {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                return Err(ExecError::Backend {
-                                    context: node.name.clone(),
-                                    detail: format!(
-                                        "cuDNN KvAttention right-pad declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={pad_sq}, Sk={sk_final}, D={head_dim})"
-                                    ),
-                                });
+                        for b in 0..batch {
+                            copy(kept(b, 0), row(q_ptr, b, last), 1)?;
+                            copy(kept(b, 1), row(out_ptr, b, last), 1)?;
+                            copy(row(q_ptr, b, last), row(q_ptr, b, text), 1)?;
+                        }
+                        attend(q_ptr, out_ptr, valid_sq, sk_final, causal)?;
+                        for b in 0..batch {
+                            copy(row(out_ptr, b, text), row(out_ptr, b, last), 1)?;
+                            let (pads, mut done) = (seq_q - text, 1);
+                            while done < pads {
+                                let more = done.min(pads - done);
+                                copy(row(out_ptr, b, text + done), row(out_ptr, b, text), more)?;
+                                done += more;
                             }
-                            Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
+                            copy(row(out_ptr, b, last), kept(b, 1), 1)?;
+                            copy(row(q_ptr, b, last), kept(b, 0), 1)?;
                         }
                     } else {
-                        let row_bytes = (*heads) * (*head_dim) * eb;
                         for bi in 0..batch {
                             let base = out_ptr + (bi * seq_q * row_bytes) as u64;
-                            let pad_off = (valid_sq * row_bytes) as u64;
-                            let pad_bytes = (seq_q - valid_sq) * row_bytes;
+                            let pad_off = (text * row_bytes) as u64;
+                            let pad_bytes = (seq_q - text) * row_bytes;
                             cuda.driver_arc()
                                 .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
                                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -28896,7 +28806,7 @@ impl LiveExecBackend {
                 has_kv_len,
                 has_scatter_pos,
                 select_block_size,
-                right_pad_queries,
+                pad_rows,
                 ..
             } => {
                 let q_desc = input_descs[0];
@@ -29033,7 +28943,7 @@ impl LiveExecBackend {
                 for b in 0..batch {
                     for h in 0..*heads {
                         let kvh = h / heads_per_kv;
-                        let allow_right_pad_q = *right_pad_queries
+                        let allow_right_pad_q = *pad_rows != PadRows::Zero
                             && !*has_prefix
                             && *has_new_kv
                             && *select_block_size == 0
@@ -34642,7 +34552,7 @@ mod cr444_runtime_safety_tests {
                         Some(blocks),
                         KPOOL,
                         (TOP_K + 1) * KPOOL - 1,
-                        false,
+                        PadRows::Zero,
                         None,
                     )
                 },
@@ -35205,7 +35115,7 @@ mod qwen4_primitives_tests {
                     Some(xs[4]),
                     kpool,
                     0,
-                    false,
+                    PadRows::Zero,
                     None,
                 )
             },
@@ -35324,7 +35234,7 @@ mod qwen4_primitives_tests {
         let (batch, seq_q, heads, kv_heads, hd) = (2usize, 5usize, 2usize, 1usize, 4usize);
         let valid_len = 2usize;
 
-        let record_graph = |right_pad_queries: bool| {
+        let record_graph = |pad_rows: PadRows| {
             Net::record(
                 &[
                     ("q", TensorDesc::new(vec![batch, seq_q, heads, hd], DType::F32, Layout::Bshd)),
@@ -35355,7 +35265,7 @@ mod qwen4_primitives_tests {
                         None,
                         0,
                         0,
-                        right_pad_queries,
+                        pad_rows,
                         None,
                     )
                 },
@@ -35363,12 +35273,12 @@ mod qwen4_primitives_tests {
             .unwrap()
         };
 
-        let g_pad = record_graph(true);
-        let g_zero = record_graph(false);
+        let g_pad = record_graph(PadRows::Each);
+        let g_zero = record_graph(PadRows::Zero);
         assert_ne!(
             g_pad.fingerprint,
             g_zero.fingerprint,
-            "right_pad_queries must be hashed into GraphFingerprint"
+            "PadRows must be hashed into GraphFingerprint"
         );
 
         let budget = HardwareBudget {
@@ -35480,13 +35390,13 @@ mod qwen4_primitives_tests {
                     );
                 }
                 // Pad queries valid_len..seq_q:
-                // - zeroed under right_pad_queries=false;
-                // - dense softmax over ONLY valid keys 0..valid_len under right_pad_queries=true!
+                // - zeroed under PadRows::Zero;
+                // - dense softmax over ONLY valid keys 0..valid_len under PadRows::Each!
                 for qi in valid_len..seq_q {
                     let off = ((b * seq_q + qi) * heads + h) * hd;
                     assert!(
                         y_zero[off..off + hd].iter().all(|&x| x == 0.0),
-                        "right_pad_queries=false must zero pad row {qi}"
+                        "PadRows::Zero must zero pad row {qi}"
                     );
                     let mut logits = [0.0_f32; 2];
                     for ki in 0..valid_len {

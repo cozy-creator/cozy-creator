@@ -2622,7 +2622,7 @@ pub(super) mod tests {
     #[test]
     fn query_and_key_norms_with_a_weight_for_each_head_stay_out_of_the_attention() {
         use crate::author::net::{MemoryWeightResolver, Net};
-        use crate::exec::graph::AttentionMask;
+        use crate::exec::graph::{AttentionMask, PadRows};
         // As many of each as leaves the merge's four outputs apart in memory, which it asks for.
         const HEADS: usize = 8;
         const KV_HEADS: usize = 4;
@@ -2643,7 +2643,7 @@ pub(super) mod tests {
                 let (q, k) = (n.rope_pos_sections(q, x[8], DIM, false, 1e4, [0; 4])?, n.rope_pos_sections(k, x[8], DIM, false, 1e4, [0; 4])?);
                 let out = n.kv_attention(
                     "attn", q, Some(k), Some(x[2]), Some(x[3]), Some(x[4]), Some(x[5]), x[6], Some(x[7]), Some(x[8]), true, HEADS, KV_HEADS, DIM,
-                    AttentionMask::Causal, None, None, None, 0, 0, false, None,
+                    AttentionMask::Causal, None, None, None, 0, 0, PadRows::Zero, None,
                 )?;
                 Ok(vec![out])
             })
