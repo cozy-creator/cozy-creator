@@ -1377,10 +1377,14 @@ async fn a_late_open_doesnt_bring_a_moved_projects_old_folder_back() {
     std::fs::rename(&was, &now).unwrap();
     drop(api.projects.store(&api, now.to_str().unwrap()).await.unwrap());
     let store = api.calcifer.store();
-    // How each of the two that write the index ends.
-    let ended = store.project_opened_while(&late.id, &was, None, Some(&late.code), &|| late.in_place());
-    assert!(matches!(ended, Err(crate::store::StoreError::ProjectMoved)), "{ended:?}");
-    assert_eq!(identify_loaded(&api, &late.folder, &place).err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
+    // As each that writes the index asks.
+    for still in [&(|| late.in_place()) as &dyn Fn() -> bool, &|| place.still()] {
+        let ended = store.project_opened_while(&late.id, &was, None, Some(&late.code), still);
+        assert!(matches!(ended, Err(crate::store::StoreError::ProjectMoved)), "{ended:?}");
+    }
+    // Whatever it ran into on the way, that's what it says; of a folder that never was a project, what it ran into.
+    let ran_into = || Folder::not_a_project(&was);
+    assert_eq!((place.why(ran_into()).code.as_str(), Place::of(&was).why(ran_into()).code.as_str()), (crate::private_io::MOVED_AWAY, "project_not_found"));
     drop(late);
     assert_eq!(store.known_project("opened-late").unwrap().map(|entry| entry.path), Some(now));
     assert_eq!(api.projects.store(&api, "opened-late").await.unwrap().project_id(), "opened-late");
@@ -1420,6 +1424,8 @@ async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
         assert_eq!(got, (id.clone(), (crate::store::State::Queued, None), false), "renamed in Cozy: {in_cozy}");
         assert_eq!(late.err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
         assert_eq!(api.projects.store(&api, &id).await.unwrap().project_id(), id);
+        // Its run starts that one by now.
+        api.machines.local_up().await.unwrap();
         off(&api).await;
     }
 }
@@ -1449,6 +1455,7 @@ async fn a_late_open_takes_nothing_from_the_open_project() {
         assert!(store.run(going.as_str()).unwrap().is_some());
     }
     drop(held);
+    api.machines.local_up().await.unwrap();
     off(&api).await;
 }
 
@@ -1488,5 +1495,6 @@ async fn a_project_moved_again_and_again_stays_known() {
     over.store(true, std::sync::atomic::Ordering::Relaxed);
     looks.into_iter().for_each(|look| look.join().unwrap());
     assert!(lost.is_empty(), "unknown after its moves {lost:?}");
+    api.machines.local_up().await.unwrap();
     off(&api).await;
 }

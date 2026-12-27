@@ -636,7 +636,7 @@ impl Projects {
             }.filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
             if let Some(open) = moved && let Err(error) = stop(api, &open) { warn!("a project: its work where it was before its folder moved hasn't stopped: {}", error.code); }
             Ok(identified)
-        }))?;
+        })).map_err(|error| place.why(error))?;
         Ok(Loaded { place, mount_id, folder, identified })
     }
 
@@ -784,12 +784,12 @@ impl Located {
 
 /// A project's folder as an open comes to it, taken before its database is opened. Moved while that goes on, the project may be open where it
 /// is now before this open ends: then this one writes nothing of it, and takes nothing's place.
-struct Place { dir: PathBuf, root: PathBuf, sealed: bool, file: Option<(u64, u64)> }
+struct Place { dir: PathBuf, root: PathBuf, project: bool, sealed: bool, file: Option<(u64, u64)> }
 
 impl Place {
     fn of(dir: &FsPath) -> Self {
         let root = vault::logical(dir);
-        Self { dir: dir.to_owned(), sealed: vault::has_keybag(&root), root, file: db_file(dir) }
+        Self { dir: dir.to_owned(), project: Folder::is_project(dir), sealed: vault::has_keybag(&root), root, file: db_file(dir) }
     }
 
     /// Whether what was there then still is.
@@ -803,6 +803,9 @@ impl Place {
     fn or_moved(&self) -> Result<(), Error> {
         if self.still() { Ok(()) } else { Err(not_opened(crate::store::StoreError::ProjectMoved)) }
     }
+
+    /// `error` as whoever asked hears it: of a project that went while it was read, only that.
+    fn why(&self, error: Error) -> Error { if self.project { self.or_moved().err().unwrap_or(error) } else { error } }
 }
 
 /// A project read and known by its id, before it's open to others.
