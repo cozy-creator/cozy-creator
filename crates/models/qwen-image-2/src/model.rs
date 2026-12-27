@@ -995,6 +995,10 @@ mod tests {
                 let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20))
                     .unwrap_or_else(|e| panic!("plan dynamic pdd_head (bias={with_bias}) on {target:?}: {e}"));
                 let plan = ladder.primary().expect("primary plan");
+                assert!(
+                    plan.arena.kernel_choices.iter().all(|c| c.capture_safe),
+                    "all kernels in dynamic pdd_head forward_step (bias={with_bias}) on {target:?} must be capture_safe"
+                );
                 bind_cuda_plan(&graph, plan).unwrap_or_else(|e| {
                     panic!("bind_cuda_plan dynamic pdd_head (bias={with_bias}) on {target:?}: {e}")
                 });

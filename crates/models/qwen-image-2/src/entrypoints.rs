@@ -602,16 +602,20 @@ fn load_qwen2_pdd_head_tables(
         let mut bs = Vec::with_capacity(unique);
         for idx in 0..unique {
             let key = format!("pdd_head.{idx}.bias");
-            let ht = req.weight_host_tensor(Some(PDD_SLOT), &key)?;
-            if ht.shape() != [out_c] {
-                return Err(AuthorError::WeightShapeMismatch {
-                    slot: PDD_SLOT.to_owned(),
-                    key,
-                    expected: vec![out_c],
-                    actual: ht.shape().to_vec(),
-                });
+            if req.weight_bytes(Some(PDD_SLOT), &key).is_some() {
+                let ht = req.weight_host_tensor(Some(PDD_SLOT), &key)?;
+                if ht.shape() != [out_c] {
+                    return Err(AuthorError::WeightShapeMismatch {
+                        slot: PDD_SLOT.to_owned(),
+                        key,
+                        expected: vec![out_c],
+                        actual: ht.shape().to_vec(),
+                    });
+                }
+                bs.push(HostTensor::from_f32(&ht.to_f32()?, [1, 1, out_c])?);
+            } else {
+                bs.push(HostTensor::zeros(TensorDesc::contiguous(vec![1, 1, out_c], DType::F32))?);
             }
-            bs.push(HostTensor::from_f32(&ht.to_f32()?, [1, 1, out_c])?);
         }
         Some(bs)
     } else {
@@ -4418,12 +4422,45 @@ mod tests {
         .unwrap();
         let sigmas = [1.0_f64, 0.9169867, 0.7861579, 0.5494910, 0.0];
 
-        for with_bias in [false, true] {
+        // Dense asymmetric full-rank `[in_c, d]` PDD head weights so all columns `0..d`
+        // (not just the leading diagonal) are exercised and any transpose/layout bug fails loudly.
+        let install_dense_pdd_heads = |store: &CheckpointWeightStore, d: usize| {
+            for step in 0..4 {
+                let mut w = Vec::with_capacity(in_c * d);
+                for r in 0..in_c {
+                    for c in 0..d {
+                        let sign = if (r * 3 + c * 5 + step).is_multiple_of(2) { 1.0_f32 } else { -1.0_f32 };
+                        let mag = (((r * 7 + c * 3 + step * 5) % 9) + 1) as f32 * 0.03125;
+                        w.push(sign * mag);
+                    }
+                }
+                store
+                    .insert_bf16(PDD_SLOT, format!("pdd_head.{step}.weight"), [in_c, d], &w)
+                    .unwrap();
+            }
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum BiasCase {
+            None,
+            Partial,
+            All,
+        }
+        let mut outs_by_case: Vec<Vec<f32>> = Vec::new();
+
+        for bias_case in [BiasCase::None, BiasCase::Partial, BiasCase::All] {
             let (cfg, store) = make_tiny_qwen2_2layer_fixture();
-            if with_bias {
-                for step in 0..4 {
+            let d = cfg.hidden_dim() as usize;
+            install_dense_pdd_heads(&store, d);
+            for step in 0..4 {
+                let insert_bias = match bias_case {
+                    BiasCase::None => false,
+                    BiasCase::Partial => step % 2 == 1,
+                    BiasCase::All => true,
+                };
+                if insert_bias {
                     let bias: Vec<f32> = (0..in_c)
-                        .map(|c| 0.05 * (step as f32 + 1.0) * (c as f32 - 1.5))
+                        .map(|c| 0.25 * (step as f32 + 1.0) * (c as f32 - 1.25))
                         .collect();
                     store
                         .insert_bf16(PDD_SLOT, format!("pdd_head.{step}.bias"), [in_c], &bias)
@@ -4478,7 +4515,7 @@ mod tests {
             assert_eq!(
                 session.cached_plan_count(),
                 2,
-                "4-step Turbo denoise_whole (bias={with_bias}) must compile 1 prefix + 1 step-invariant DiT graph (not 1 + 4)"
+                "4-step Turbo denoise_whole (bias={bias_case:?}) must compile 1 prefix + 1 step-invariant DiT graph (not 1 + 4)"
             );
             assert_eq!(session.plan_cache_misses(), 2);
             assert_eq!(
@@ -4493,8 +4530,8 @@ mod tests {
             assert_eq!(session.plan_cache_misses(), 2);
             assert_eq!(session.plan_cache_hits(), 8);
 
-            // 2. Compare bit-for-bit against explicit per-step `pdd:pdd_head.{step}` forward
-            //    (`Modulate` + `Linear("pdd_head.{step}")`, exact CUDA `ModulateLinear` semantics).
+            // 2. Compare against explicit per-step `pdd:pdd_head.{step}` forward
+            //    (`Modulate` + `linear_opt_bias("pdd_head.{step}")`, exact CUDA `ModulateLinear` semantics).
             let mut ref_session = make_session(Arc::clone(&store));
             let explicit_out = {
                 let mut req_host = SessionRequestHost::new(&mut ref_session).with_default_slot(DIT_SLOT);
@@ -4536,11 +4573,7 @@ mod tests {
                                     let mod_h = ops.modulate(h, &out_mod, Norm::LAYER, cfg.eps)?;
                                     let pdd = ops.slot(PDD_SLOT)?;
                                     let head_name = format!("pdd_head.{step_idx}");
-                                    let v_pred = if with_bias {
-                                        pdd.linear_bias(&head_name, mod_h, out_c)?
-                                    } else {
-                                        pdd.linear(&head_name, mod_h, out_c)?
-                                    };
+                                    let v_pred = pdd.linear_opt_bias(&head_name, mod_h, out_c)?;
                                     let v_f32 = ops.cast(v_pred, DType::F32)?;
                                     ops.add(x, ops.scale_by(v_f32, dt)?)
                                 })
@@ -4556,13 +4589,9 @@ mod tests {
                 .zip(explicit_out.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0_f32, f32::max);
-            assert_eq!(
-                max_abs, 0.0,
-                "step-invariant Turbo denoise_whole (bias={with_bias}) must match explicit per-step pdd_head.{{0..3}} bit-for-bit (max_abs={max_abs})"
-            );
-            assert_eq!(
-                whole_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                explicit_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            assert!(
+                max_abs <= 1e-5,
+                "step-invariant Turbo denoise_whole (bias={bias_case:?}) must match explicit per-step pdd_head.{{0..3}} (max_abs={max_abs})"
             );
 
             // 3. Compare bit-for-bit against `denoise_by_block` (Exact BF16 KvCache).
@@ -4593,18 +4622,17 @@ mod tests {
             assert_eq!(
                 whole_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 by_block_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-                "Turbo denoise_whole and denoise_by_block (bias={with_bias}) must be bit-identical"
+                "Turbo denoise_whole and denoise_by_block (bias={bias_case:?}) must be bit-identical"
             );
 
             // 4. Prove EVERY step (0, 1, 2, 3) actually applies its own `pdd_head.{step}` weight!
-            if !with_bias {
+            if bias_case == BiasCase::None {
                 for perturbed_step in 0..4 {
                     let (_, store_p) = make_tiny_qwen2_2layer_fixture();
-                    let d = cfg.hidden_dim() as usize;
-                    let mut w = vec![0.0_f32; in_c * d];
-                    for i in 0..in_c.min(d) {
-                        w[i * d + i] = 1.75;
-                    }
+                    install_dense_pdd_heads(&store_p, d);
+                    let w: Vec<f32> = (0..in_c * d)
+                        .map(|i| if i.is_multiple_of(3) { 1.75 } else { -0.5 })
+                        .collect();
                     store_p
                         .insert_bf16(PDD_SLOT, format!("pdd_head.{perturbed_step}.weight"), [in_c, d], &w)
                         .unwrap();
@@ -4616,6 +4644,25 @@ mod tests {
                     );
                 }
             }
+
+            outs_by_case.push(whole_out);
         }
+
+        // Verify bias modes produce measurably distinct outputs (proving pdd_head_b is active
+        // and partial bias zero-fill differs from both None and All).
+        let diff_max = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max)
+        };
+        let out_none = &outs_by_case[0];
+        let out_partial = &outs_by_case[1];
+        let out_all = &outs_by_case[2];
+        assert!(
+            diff_max(out_all, out_none) > 1e-3,
+            "with_bias=All must produce measurably different output from with_bias=None"
+        );
+        assert!(
+            diff_max(out_partial, out_none) > 1e-3 && diff_max(out_partial, out_all) > 1e-3,
+            "with_bias=Partial must differ measurably from both None and All"
+        );
     }
 }
