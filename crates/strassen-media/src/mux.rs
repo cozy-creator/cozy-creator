@@ -1169,8 +1169,15 @@ impl Mp4StreamWriterConfig {
         self
     }
 
+    /// For a model's video that's kept: written so that `splice_video` can put a part behind it without encoding it again.
+    pub fn for_keeping(self) -> Self {
+        let (preset, crf) = crate::splice::WRITTEN[1];
+        self.with_preset(preset).with_crf(crf)
+    }
+
     /// For a part that `splice_video` encodes again: next to nothing is lost before that.
     pub fn for_splicing(mut self) -> Self {
+        self.preset = "ultrafast".into();
         self.crf = 8;
         self.lossless_audio = true;
         self
