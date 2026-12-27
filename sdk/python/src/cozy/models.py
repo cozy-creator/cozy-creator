@@ -1058,7 +1058,6 @@ class OrbitOrbitRequest(TypedDict, total=False):
     prompt: PromptInput
     aspect_ratio: str | None
     quality: Literal["fast", "standard", "full"]
-    loop_mode: Literal["pinned", "bridged"]
     seed: int | None
 
 

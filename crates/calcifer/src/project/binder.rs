@@ -92,6 +92,11 @@ pub(crate) struct Bound {
     pub inferred_params: BTreeMap<String, Value>,
 }
 
+/// How many references a prompt takes, in words.
+fn at_most(max: usize) -> String {
+    format!("at most {max} reference{}", if max == 1 { "" } else { "s" })
+}
+
 /// A box a mention names, as a function is sent it.
 struct Named {
     /// The mention as its box spells it: `Amy.2`, `walk:48-120`.
@@ -787,7 +792,7 @@ impl<'a> Binder<'a> {
         let Type::Prompt(spec) = field.ty.plain() else { return Err(refused()) };
         if let Some(max) = spec.max && call.inline.len() > max {
             return Err(Error::new(Kind::Validation, "reference_unbound",
-                format!("{}: {at} takes at most {max} references, got {}.", call.name, call.inline.len()))
+                format!("{}: {at} takes {}, got {}.", call.name, at_most(max), call.inline.len()))
                 .remedy("Remove excess references or use a tool that accepts more attachments."));
         }
         let takes: Vec<_> = spec.kinds().iter().map(String::as_str).collect();
@@ -1534,7 +1539,7 @@ impl<'a> Binder<'a> {
         {
             if !state.characters.is_empty() {
                 self.character_error.get_or_insert_with(|| format!(
-                    "{}: the selected Looks need more than {max_refs} references.", self.call.name
+                    "{}: {} takes {}, and a Character counts as two, its face and body sheets.", self.call.name, self.call.title, at_most(max_refs)
                 ));
                 return Value::Null;
             }
@@ -1543,14 +1548,15 @@ impl<'a> Binder<'a> {
             if !self.call.inline.is_empty() {
                 let said: Vec<String> = dropped_keys.iter().map(|k| format!("<{k}>")).collect();
                 self.inline_overflow = Some(format!(
-                    "{}: {} takes at most {max_refs} references, so it goes without {}.",
+                    "{}: {} takes {}, so it goes without {}.",
                     self.call.name,
                     self.call.title,
+                    at_most(max_refs),
                     said.join(", ")
                 ));
             } else {
                 for key in dropped_keys {
-                    self.left_out(at, key, format!("{} takes at most {max_refs} references", self.call.title));
+                    self.left_out(at, key, format!("{} takes {}", self.call.title, at_most(max_refs)));
                 }
             }
         }
@@ -2770,6 +2776,44 @@ mod tests {
         for prompt in ["<Face:Alice> <Alice>", "<Alice> <Face:Alice.Winter>", "<Face:Plate>", "<Face:Missing>"] {
             assert!(run(prompt, None, BTreeSet::new()).is_err(), "{prompt}");
         }
+    }
+
+    /// Orbit turns around one picture. A Character is two, so it's refused with the reason, not turned around as its face sheet alone. A second
+    /// picture is struck through on its box, not lost without a word.
+    #[test]
+    fn orbit_turns_around_one_picture_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in 'a'..='d' {
+            lock.files.insert(hash(c), folder::File { sha256: hash(c), path: format!("files/{c}.png"), here: true, ..Default::default() });
+        }
+        let boxed = |name: &str, character: Option<Value>| Boxed {
+            name: name.into(), id: format!("{name}-id"), at: None,
+            fields: [("node_kind".into(), json!("image"))].into_iter().chain(character.map(|held| ("character".into(), held))).collect(),
+        };
+        let looks = json!({"raws": [], "looks": [{"id": "default", "name": "Default", "approved": "first",
+            "takes": [{"id": "first", "face": hash('a'), "body": hash('b'), "description": "distinct coat"}]}]});
+        let written = Written { head: vec![], boxes: vec![boxed("Alice", Some(looks)), boxed("hero", None), boxed("back_view", None)] };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let picture = |c| Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash(c))])), ..Default::default() };
+        let stand = vec![Standing::default(), picture('c'), picture('d')];
+        let interface = api::builtins::find("orbit").unwrap().interface();
+        let callable = interface.callables.iter().find(|callable| callable.name == "orbit").unwrap();
+        let run = |prompt: &str| {
+            let fields = Map::from_iter([("prompt".to_owned(), json!(prompt))]);
+            bind(&Call {
+                name: "turn", tool: "orbit/orbit", package: "_/orbit", title: "Orbit", callable, fields: &fields, reserved: &[], doc: &doc, own: None, lock: &lock,
+                stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
+            })
+        };
+        let refused = run("<Alice>").unwrap_err();
+        assert_eq!(refused.message, "turn: Orbit takes at most 1 reference, and a Character counts as two, its face and body sheets.");
+        let bound = run("<hero> <back_view>").unwrap();
+        let sent: Vec<_> = bound.payload["prompt"]["references"].as_array().unwrap().iter().map(|held| held["file"].clone()).collect();
+        assert_eq!(sent, [json!(hash('c'))]);
+        let said: Vec<_> = bound.unused.iter().map(|unused| (unused.mention.as_str(), unused.why.as_str())).collect();
+        assert_eq!(said, [("back_view", "Orbit takes at most 1 reference")]);
     }
 
     #[test]
