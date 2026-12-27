@@ -620,7 +620,12 @@ impl CozyRunner {
             let mut last_show_val: Option<Value> = None;
             if let Some(run_id) = completion_id(&stdout).or_else(|| extract_run_id(&stderr)) {
                 kept_run_id.get_or_insert_with(|| run_id.clone());
-                if let Ok(show_val) = self.fetch_run_show_in(&run_id, Some(scratch_proj.path())) {
+                let shown = self.fetch_run_show_in(&run_id, Some(scratch_proj.path()));
+                if let Err(err) = &shown {
+                    last_err = Some(format!("nobody can tell whether {} was rendered anew: {err}", model.id));
+                    break;
+                }
+                if let Ok(show_val) = shown {
                     observed_steps = receipt_steps(&show_val);
                     if let Err(err) = verify_fresh_completed_receipt(&model.id, &run_id, &show_val)
                     {
@@ -688,6 +693,9 @@ impl CozyRunner {
                     }
                     last_show_val = Some(show_val);
                 }
+            } else {
+                last_err = Some(format!("nobody can tell whether {} was rendered anew: the run gave no id", model.id));
+                break;
             }
             if let Err(err) = verify_observed_steps(&model.id, expected_steps, observed_steps) {
                 last_err = Some(err);
@@ -2481,7 +2489,7 @@ esac
             r#"#!/bin/sh
 cd "{}" || exit 1
 case "$1 $2" in
-  "run show") echo "{{\"id\": \"$3\", \"status\": \"completed\"}}" ;;
+  "run show") [ -e no-record ] && exit 4; echo "{{\"id\": \"$3\", \"status\": \"completed\"}}" ;;
   "run "*)
     n=$(ls sent-*.json 2>/dev/null | wc -l | tr -d ' ')
     while [ $# -gt 0 ]; do
@@ -2506,6 +2514,13 @@ esac
         assert_eq!((saved.seed, saved.run_id.as_deref(), saved.width, saved.height), (Some(case.seed), Some("R-0"), Some(32), Some(32)));
         let kept = cache.blob_abs_path(saved.output_blob.as_deref().unwrap());
         assert_eq!(fs::read(kept).unwrap(), fs::read(dir.path().join("out-0.png")).unwrap());
+
+        // Without its record a run could be an answer from memory.
+        fs::write(dir.path().join("no-record"), "").unwrap();
+        let bench = CozyRunner::new(CozyRunnerConfig { refresh: true, ..bench.cfg.clone() });
+        let failed = bench.run_case(&cache, &model, &case, "raw", None).unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(failed.error.as_deref().unwrap().contains("rendered anew"), "{:?}", failed.error);
     }
 
     struct Asked {
