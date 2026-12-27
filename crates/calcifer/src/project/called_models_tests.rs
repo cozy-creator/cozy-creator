@@ -208,7 +208,7 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             if n == 3 {
                 free(&api, 52);
                 super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
-                until("its own model has no room", &|| held(&project).iter().any(|why| why != REWRITER_WAITS)).await;
+                until("its own model has no room", &|| held(&project) == ["This needs 6 GB of models, and rental has room for 2 GB."]).await;
             }
             let waits = held(&project);
             reached_by_nobody(name, n);
