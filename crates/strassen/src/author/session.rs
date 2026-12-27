@@ -27,6 +27,7 @@ use crate::author::pipeline::{
 };
 use crate::author::saved_chats::{self, Chat, Left};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
+use crate::exec::copies_ahead;
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
@@ -43,7 +44,7 @@ use crate::exec::planner::{
     resident_step_bytes,
 };
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam,
     SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::engine::Engine;
@@ -1646,10 +1647,13 @@ impl AuthorSession {
             // Nobody could tell later whose they are.
             return self.clear_llm_prefix_cache();
         };
+        let began = std::time::Instant::now();
         let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
         let store = self.backend.tensor_store();
         let entries = self.llm_prefix_cache.take_until(bytes, |tensor| store.idle_bytes_on_device(tensor));
-        let mut tensors = BTreeMap::new();
+        let copied = entries.iter().flat_map(|entry| entry.state.values()).filter(|tensor| store.is_copied(tensor));
+        let copied: BTreeSet<u64> = copied.map(DeviceTensorId::id).collect();
+        let mut tensors: BTreeMap<u64, InRam> = BTreeMap::new();
         // With room for only some, those used last are the likeliest to be asked on, and earlier points the least.
         let (points, latest): (Vec<_>, Vec<_>) = entries.iter().rev().partition(|entry| entry.state.values().any(|tensor| earlier.contains(&tensor.id())));
         for tensor in latest.into_iter().chain(points).flat_map(|entry| entry.state.values()) {
@@ -1671,7 +1675,31 @@ impl AuthorSession {
             }
         }
         self.note_earlier_points();
+        let mib = tensors.values().map(InRam::len).sum::<usize>() >> 20;
+        tracing::info!(chats = chats.len(), mib, tensors = tensors.len(), copied_before = copied.len(), took_ms = began.elapsed().as_millis(), "saved chats left the card for RAM");
         saved_chats::leave(Left { weights, chats, tensors });
+    }
+
+    /// Copies one more tensor of its saved chats into RAM, while nothing waits: the model needn't stay for that when another one needs the
+    /// card. The chat used last comes first. Says whether there was one.
+    pub fn copy_chats_ahead(&mut self) -> bool {
+        let store = self.backend.tensor_store();
+        if self.backend.process_group().is_some() || store.host_ram_budget().owed_bytes().0 > 0 {
+            return false;
+        }
+        let entries = self.llm_prefix_cache.latest_first().into_iter().filter(|entry| !saved_chats::is_gone(entry));
+        let next = entries.flat_map(|entry| entry.state.values().map(move |tensor| (entry, tensor))).find(|(_, tensor)| store.wants_copy(tensor));
+        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else {
+            store.drop_old_copies();
+            return false;
+        };
+        saved_chats::make_way();
+        let copied = self.backend.copy_ahead(&tensor);
+        if copied && saved_chats::is_gone(entry) {
+            // Its project was locked meanwhile.
+            copies_ahead::free(usize::MAX);
+        }
+        copied
     }
 
     /// Those that this session left, or an earlier one with the same weights.
@@ -2726,6 +2754,7 @@ impl Drop for AuthorSession {
         self.leave_saved_chats(u64::MAX);
         self.clear_llm_prefix_cache();
         self.clear_reusable_cache();
+        copies_ahead::keep_only(self.tensor_store().store_id(), |_| false);
     }
 }
 

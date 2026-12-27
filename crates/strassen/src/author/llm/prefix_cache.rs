@@ -490,6 +490,12 @@ impl LlmPrefixCache {
         to_release
     }
 
+    pub(crate) fn latest_first(&self) -> Vec<&CachedPrefixEntry> {
+        let mut entries: Vec<_> = self.entries.iter().collect();
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.last_used_seq));
+        entries
+    }
+
     /// Drops the entries that `which` says, and returns their tensors for release.
     pub(crate) fn drop_those(&mut self, which: impl Fn(&CachedPrefixEntry) -> bool) -> Vec<DeviceTensorId> {
         let mut to_release = Vec::new();

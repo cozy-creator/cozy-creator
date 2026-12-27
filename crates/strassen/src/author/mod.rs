@@ -115,7 +115,7 @@ pub use sampler::{
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use saved_chats::leave_a_chat;
-pub use saved_chats::{drop_saved_chats, forget_saved_chats, saved_chats_bytes};
+pub use saved_chats::{chats_are_copied, drop_saved_chats, forget_saved_chats, saved_chats_bytes, when_chats_are_copied};
 pub use session::{
     AuthorSession, CompiledForward, ExecReceipt, TargetInfo, WeightInvalidationSummary,
 };

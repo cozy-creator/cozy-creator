@@ -7,14 +7,17 @@
 //! one used longest ago. They're in RAM only, never in a file, and go when their project is locked.
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Mutex, MutexGuard, Once},
+    sync::{Arc, Mutex, MutexGuard, Once},
 };
 
 use super::{
     llm::{CachedPrefixEntry, ModelState},
     session::matches_project,
 };
-use crate::exec::tensor_store::{InRam, now};
+use crate::exec::{
+    copies_ahead,
+    tensor_store::{InRam, now},
+};
 
 /// A saved chat without its model.
 pub(crate) struct Chat {
@@ -65,9 +68,14 @@ pub(crate) fn is_gone(chat: &CachedPrefixEntry) -> bool {
     held(&GONE).iter().any(|(project, at)| chat.last_used_seq < *at && matches_project(chat.authority_scope.as_deref(), project))
 }
 
-pub(crate) fn leave(mut left: Left) {
+/// From the first of them on they make way when RAM is short.
+pub(crate) fn make_way() {
     static GIVES_WAY: Once = Once::new();
     GIVES_WAY.call_once(|| varena::global_pinned_host_budget().gives_way(drop_saved_chats));
+}
+
+pub(crate) fn leave(mut left: Left) {
+    make_way();
     let mut all = held(&LEFT);
     left.chats.retain(|chat| !is_gone(&chat.entry));
     left.chats.sort_by_key(Chat::goes);
@@ -86,15 +94,16 @@ pub(crate) fn take(weights: &[u8; 32]) -> Vec<Left> {
     held(&LEFT).extract_if(.., |left| left.weights == *weights).collect()
 }
 
-/// How much RAM they take.
+/// How much RAM they take, with the [copies](copies_ahead) of those whose model is still on the card.
 pub fn saved_chats_bytes() -> u64 {
-    held(&LEFT).iter().flat_map(|left| left.tensors.values()).map(|tensor| tensor.len() as u64).sum()
+    let left: usize = held(&LEFT).iter().flat_map(|left| left.tensors.values()).map(InRam::len).sum();
+    (left + copies_ahead::bytes()) as u64
 }
 
-/// Drops them, earlier points and then the one used longest ago first, until `bytes` are free or none is left. Returns how many are.
+/// Drops them until `bytes` are free or none is left: copies first, then earlier points, then the one used longest ago. Returns how many are.
 pub fn drop_saved_chats(bytes: usize) -> usize {
+    let mut freed = copies_ahead::free(bytes);
     let mut all = held(&LEFT);
-    let mut freed = 0;
     while freed < bytes && let Some(at) = (0..all.len()).min_by_key(|&at| all[at].next()) {
         all[at].chats.remove(0);
         freed += all[at].lets_go();
@@ -113,6 +122,8 @@ pub fn drop_saved_chats(bytes: usize) -> usize {
 /// Drops those of `project`, and has a session that is busy now drop its own once it's done. Returns how many chats went.
 pub fn forget_saved_chats(project: &str) -> usize {
     held(&GONE).insert(project.to_owned(), now());
+    // Whose they are isn't noted, and any can be made again.
+    let copies = copies_ahead::free(usize::MAX);
     let mut gone = 0;
     held(&LEFT).retain_mut(|left| {
         let had = left.chats.len();
@@ -121,7 +132,7 @@ pub fn forget_saved_chats(project: &str) -> usize {
         left.lets_go();
         !left.chats.is_empty()
     });
-    if gone > 0 {
+    if gone > 0 || copies > 0 {
         platform::heap::give_back();
     }
     gone
@@ -130,8 +141,24 @@ pub fn forget_saved_chats(project: &str) -> usize {
 /// Leaves a chat of `project` with `bytes` of state, as a session does.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn leave_a_chat(project: &str, bytes: usize) {
-    let tensor = InRam::zeros(bytes, varena::global_pinned_host_budget()).expect("RAM for a chat");
+    let desc = crate::exec::graph::TensorDesc::contiguous([bytes], crate::exec::graph::DType::U8);
+    let tensor = InRam::zeros(desc, bytes, varena::global_pinned_host_budget()).expect("RAM for a chat");
     let entry = CachedPrefixEntry { authority_scope: Some(format!("project:{project}:chat")), last_used_seq: now(), ..Default::default() };
     let chat = Chat { entry, state: ModelState::of_one(1), earlier: false };
     leave(Left { weights: [0; 32], chats: vec![chat], tensors: BTreeMap::from([(1, tensor)]) });
+}
+
+type Told = Arc<dyn Fn() + Send + Sync>;
+static WHEN_COPIED: Mutex<Option<Told>> = Mutex::new(None);
+
+/// `told` is called once [copies](copies_ahead) were made, which show in [`saved_chats_bytes`]; the latest replaces any earlier.
+pub fn when_chats_are_copied(told: Option<Told>) {
+    *held(&WHEN_COPIED) = told;
+}
+
+pub fn chats_are_copied() {
+    let told = held(&WHEN_COPIED).clone();
+    if let Some(told) = told {
+        told();
+    }
 }
