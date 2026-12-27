@@ -203,6 +203,8 @@ impl<'g> Old<'g> {
                 let (axis, _, _) = rows.find(shape(output))?;
                 (value == output && shape(node.inputs[0]).len() == shape(output).len() && shape(node.inputs[0])[axis] == 1).then(|| vec![(output, rows)])
             }
+            // Stays with its norm: a card launches both as one, which rounds once, so the whole network's numbers come of it.
+            OpKind::Elementwise(ElementwiseOp::Silu) if self.makers.get(&node.inputs[0]).is_some_and(|&maker| matches!(self.graph.nodes[maker].op, OpKind::GroupNorm { .. })) => None,
             OpKind::Cast { .. } | OpKind::Elementwise(ElementwiseOp::Silu | ElementwiseOp::Gelu | ElementwiseOp::Relu | ElementwiseOp::Scale(_)) => alike(&node.inputs[..1]),
             OpKind::Elementwise(ElementwiseOp::Add | ElementwiseOp::Sub | ElementwiseOp::Mul) if node.inputs.iter().all(|&input| shape(input) == shape(output)) => {
                 alike(&node.inputs)
@@ -467,6 +469,7 @@ pub(crate) mod tests {
             assert_eq!(count(&cut, |op| matches!(op, OpKind::Conv3d { .. })), 1 + parts * 7);
             assert_eq!(count(&cut, |op| matches!(op, OpKind::Conv1d { .. })), parts * 2);
             assert_eq!(count(&cut, |op| matches!(op, OpKind::GroupNorm { .. })), 7);
+            assert_eq!(count(&cut, |op| matches!(op, OpKind::Elementwise(ElementwiseOp::Silu))), 5 + parts * 2);
             assert!(result(&cut, &store) == whole, "{parts} parts");
         }
         assert!(in_parts(&graph, SMALL.rows + 1).is_none(), "a part has a row at least");
@@ -487,6 +490,7 @@ pub(crate) mod tests {
         let cut = in_parts(&graph, 6).unwrap();
         let good = plan(&cut);
         verify_schedule(&cut, &good).unwrap();
+        assert_eq!(good.segment_opts.iter().map(|segment| segment.plan.fused_gn_silu.len()).sum::<usize>(), 5, "each norm in one launch with its SiLU");
         assert!(good.arena.total_arena_bytes < 3 * whole + 4096, "{} for values of {whole}", good.arena.total_arena_bytes);
 
         // Over what is read once more, and over an input of the graph, nothing may be written.
@@ -514,7 +518,9 @@ pub(crate) mod tests {
         assert!(tried >= 4, "{tried}");
     }
     /// On a card: with results over their operands each step makes the same bits, which tries each kernel that writes so, and in
-    /// parts the network's result is as close as cuDNN's convolutions come for fewer rows.
+    /// parts the network's result is as close as cuDNN's convolutions come for fewer rows. Both hold with each step launched alone.
+    /// As a run launches them, a norm and its SiLU are one launch wherever the plan's places allow it, and round once instead of
+    /// twice. Two plans that don't merge the same ones differ by that.
     #[cfg(feature = "cuda")]
     #[test]
     fn parts_of_the_rows_make_what_the_whole_makes_on_a_card() {
@@ -571,10 +577,14 @@ pub(crate) mod tests {
                     wrong.push(format!("{} channels, {what}: {}", size.channels, differ.first().unwrap_or(&"another count")));
                 }
             }
-            // As a run launches them, with what `schedule_opt` merges or without.
+            // As a run launches them, or each step alone.
             let run = |graph: &OpGraph, over_operands: bool, merged: bool| -> Vec<f64> {
                 let (mut backend, mut plan) = planned(graph, over_operands);
-                if !merged {
+                if merged {
+                    let merged = plan.segment_opts.iter().flat_map(|segment| segment.plan.fused_gn_silu.keys());
+                    let name = |&at: &usize| match &plan.schedule[at] { ScheduleOp::ComputeNode { node_id, .. } => graph.node(*node_id).unwrap().name.as_str(), _ => "?" };
+                    eprintln!("norms launched with their SiLU: {:?}", merged.map(name).collect::<Vec<_>>());
+                } else {
                     plan.segment_opts.iter_mut().for_each(|segment| segment.plan = ScheduleOptPlan::default());
                 }
                 let made = backend.execute_plan_with_graph_capture(graph, &plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
@@ -594,18 +604,17 @@ pub(crate) mod tests {
                 eprintln!("{what}: {others} of {} numbers differ, {:.1} dB, in row {worst}, the worst, {of_worst:.1}", made.len(), db(by_row.iter().sum()));
                 (others, of_worst)
             };
-            let whole = run(&graph, false, false);
-            compare("once more", &run(&graph, false, false), &whole);
-            compare("results over their operands", &run(&graph, true, false), &whole);
-            let merged = run(&graph, false, true);
-            compare("merged", &merged, &whole);
-            compare("merged, once more", &run(&graph, false, true), &merged);
-            compare("merged, results over their operands", &run(&graph, true, true), &merged);
+            let (alone, whole) = (run(&graph, false, false), run(&graph, false, true));
+            compare("the whole, against each step alone", &whole, &alone);
+            if compare("results over their operands, each step alone", &run(&graph, true, false), &alone).0 > 0 {
+                wrong.push(format!("{} channels, results over their operands", size.channels));
+            }
+            compare("results over their operands", &run(&graph, true, true), &whole);
             for parts in [2, 4, 8, 16] {
-                let made = run(&in_parts(&graph, parts).unwrap(), true, true);
-                compare(&format!("{parts} parts, against the whole merged"), &made, &merged);
-                let (others, of_worst) = compare(&format!("{parts} parts"), &made, &whole);
-                if others > 0 && of_worst < 40.0 {
+                let cut = in_parts(&graph, parts).unwrap();
+                compare(&format!("{parts} parts"), &run(&cut, true, true), &whole);
+                let (others, of_worst) = compare(&format!("{parts} parts, each step alone"), &run(&cut, true, false), &alone);
+                if others > 0 && of_worst < 50.0 {
                     wrong.push(format!("{} channels, {parts} parts: {of_worst:.1} dB in the worst row", size.channels));
                 }
             }
