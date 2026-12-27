@@ -296,10 +296,12 @@ pub fn extract_orbit_extra_words(prompt: &str) -> String {
     }
 }
 
-/// Build the exact 6-section `ORB360_CW` trained caption matching `packages/orbit/orbit/__init__.py::caption`:
+/// Build the 6-section `ORB360_CW` caption, in the form the LoRA was trained with:
 /// `subject_definitions:`, `summary:`, `retention_analysis:`, `detailed_description:` (with the
 /// 4 azimuth milestones and frozen-scene directive), `overall_soundscape:\nN/A`, and
 /// `non_diegetic_music:\nN/A`.
+///
+/// A real scene's words name no weather, ground or plants: H3 sees the picture, and draws what the words name into it.
 pub fn build_orbit_caption(
     subject: &str,
     extra_words: &str,
@@ -341,17 +343,15 @@ pub fn build_orbit_caption(
         }
         OrbitBackdrop::Scene => {
             let where_clause = "in the real environment shown in <Picture 1>".to_owned();
-            let kept_clause = "its environment, weather and light".to_owned();
+            let kept_clause = "its environment and light".to_owned();
             let scene = format!(
-                "The shot begins from <Picture 1>, with its exact environment, ground, background, \
-                 weather and light. The camera performs exactly one smooth clockwise 360-degree orbit \
-                 around the completely stationary {s}, at constant radius, constant elevation, constant \
-                 focal length, constant speed, and constant framing, ending at the starting viewpoint. \
-                 The subject remains perfectly rigid and stationary. The surrounding real scene stays in \
-                 place in the world and is revealed consistently as the camera circles, continuing the \
-                 same location, terrain and sky seen in <Picture 1>. Everything in the scene is frozen in \
-                 time: falling snow, rain, dust and particles hang motionless in mid-air; fur, hair, \
-                 feathers, grass, leaves, water and clouds do not move."
+                "The shot begins from <Picture 1>, with its exact environment, background and light. \
+                 The camera performs exactly one smooth clockwise 360-degree orbit around the completely \
+                 stationary {s}, at constant radius, constant elevation, constant focal length, constant \
+                 speed, and constant framing, ending at the starting viewpoint. The subject remains \
+                 perfectly rigid and stationary. The surrounding real scene stays in place in the world \
+                 and is revealed consistently as the camera circles, continuing the same location seen in \
+                 <Picture 1>. Everything in the scene is frozen in time."
             );
             (where_clause, kept_clause, scene)
         }
@@ -617,3 +617,16 @@ pub fn plan_orbit_turn(
     })
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H3 grew snow and grass in a railway hall whose caption named them.
+    #[test]
+    fn a_real_scenes_caption_names_nothing_that_its_picture_may_not_show() {
+        let caption = build_orbit_caption("man", "", ORBIT_GENERATED_FRAMES, OrbitBackdrop::Scene).unwrap();
+        for word in ["snow", "rain", "dust", "grass", "leaves", "water", "clouds", "weather", "terrain", "sky", "ground", "fur", "feathers"] {
+            assert!(!caption.split(|c: char| !c.is_alphabetic()).any(|said| said == word), "{word}: {caption}");
+        }
+    }
+}
