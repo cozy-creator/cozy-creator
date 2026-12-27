@@ -437,6 +437,9 @@ pub struct Kv<'g> {
     shared_links: BTreeMap<usize, usize>,
     /// Whether the K/V kernels can write this model's rows in place.
     in_place: bool,
+    /// When `true` on stateless encoding (`pad_in_graph`), right-padded queries `valid_len..graph_len`
+    /// attend densely over valid keys `0..valid_len` instead of being zeroed.
+    right_pad_queries: bool,
     _brand: Brand<'g>,
 }
 
@@ -461,8 +464,14 @@ impl<'g> Kv<'g> {
             declared: BTreeMap::new(),
             shared_links: BTreeMap::new(),
             in_place: false,
+            right_pad_queries: false,
             _brand: PhantomData,
         }
+    }
+
+    pub(crate) fn with_right_pad_queries(mut self, enabled: bool) -> Self {
+        self.right_pad_queries = enabled;
+        self
     }
 
     pub(crate) fn new_direct_decode(
@@ -685,6 +694,7 @@ impl<'g> Kv<'g> {
                     select_blocks,
                     select_block_size,
                     mask_dense_up_to,
+                    false,
                     prec_override,
                 )
             }
@@ -723,6 +733,7 @@ impl<'g> Kv<'g> {
                         select_blocks,
                         select_block_size,
                         mask_dense_up_to,
+                        self.right_pad_queries && select_blocks.is_none(),
                         prec_override,
                     )
                 } else {
@@ -780,6 +791,7 @@ impl<'g> Kv<'g> {
                         select_blocks,
                         select_block_size,
                         mask_dense_up_to,
+                        false,
                         prec_override,
                     )
                 }

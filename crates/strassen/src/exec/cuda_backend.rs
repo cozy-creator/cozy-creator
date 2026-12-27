@@ -12511,6 +12511,7 @@ impl LiveExecBackend {
                     scatter_into_prefix,
                     has_scatter_pos,
                     select_block_size,
+                    right_pad_queries,
                     ..
                 },
             ) => {
@@ -12642,55 +12643,68 @@ impl LiveExecBackend {
                 } else {
                     (seq_q, max_sk)
                 };
-                let sdpa_ws = if heads != kv_heads {
-                    let b_i = as_i32(batch)?;
-                    let sq_i = as_i32(plan_sq)?;
-                    let sk_i = as_i32(plan_sk)?;
-                    let h_q = as_i32(*heads)?;
-                    let h_kv = as_i32(*kv_heads)?;
-                    let hd = as_i32(*head_dim)?;
-                    let q_seq = i64::from(as_i32(heads * head_dim)?);
-                    let kv_seq = i64::from(as_i32(kv_heads * head_dim)?);
-                    let q_batch = i64::from(sq_i) * q_seq;
-                    let kv_batch = i64::from(sk_i) * kv_seq;
-                    let strides = [
-                        q_batch, q_seq, kv_batch, kv_seq, kv_batch, kv_seq, q_batch, q_seq,
-                    ];
-                    cuda.ops()
-                        .sdpa_workspace_bytes(
-                            b_i,
-                            h_q,
-                            h_kv,
-                            sq_i,
-                            sk_i,
-                            hd,
-                            strides,
-                            *mask == AttentionMask::Causal,
-                            None,
-                            is_f16,
-                        )
-                        .ok()
-                        .flatten()
-                        .unwrap_or(0)
-                } else {
-                    let q_stride = i64::from(as_i32(heads * head_dim)?);
-                    let kv_stride = i64::from(as_i32(kv_heads * head_dim)?);
-                    cuda.ops()
-                        .cudnn_sdpa_plan_workspace_bytes(
-                            is_f16,
-                            as_i32(batch)?,
-                            as_i32(*heads)?,
-                            as_i32(plan_sq)?,
-                            as_i32(plan_sk)?,
-                            as_i32(*head_dim)?,
-                            q_stride,
-                            kv_stride,
-                            kv_stride,
-                            q_stride,
-                            *mask == AttentionMask::Causal,
-                        )
-                        .unwrap_or(0)
+                let query_sdpa_ws = |is_causal: bool| -> Result<u64, PlanError> {
+                    if heads != kv_heads {
+                        let b_i = as_i32(batch)?;
+                        let sq_i = as_i32(plan_sq)?;
+                        let sk_i = as_i32(plan_sk)?;
+                        let h_q = as_i32(*heads)?;
+                        let h_kv = as_i32(*kv_heads)?;
+                        let hd = as_i32(*head_dim)?;
+                        let q_seq = i64::from(as_i32(heads * head_dim)?);
+                        let kv_seq = i64::from(as_i32(kv_heads * head_dim)?);
+                        let q_batch = i64::from(sq_i) * q_seq;
+                        let kv_batch = i64::from(sk_i) * kv_seq;
+                        let strides = [
+                            q_batch, q_seq, kv_batch, kv_seq, kv_batch, kv_seq, q_batch, q_seq,
+                        ];
+                        Ok(cuda
+                            .ops()
+                            .sdpa_workspace_bytes(
+                                b_i,
+                                h_q,
+                                h_kv,
+                                sq_i,
+                                sk_i,
+                                hd,
+                                strides,
+                                is_causal,
+                                None,
+                                is_f16,
+                            )
+                            .ok()
+                            .flatten()
+                            .unwrap_or(0))
+                    } else {
+                        let q_stride = i64::from(as_i32(heads * head_dim)?);
+                        let kv_stride = i64::from(as_i32(kv_heads * head_dim)?);
+                        Ok(cuda
+                            .ops()
+                            .cudnn_sdpa_plan_workspace_bytes(
+                                is_f16,
+                                as_i32(batch)?,
+                                as_i32(*heads)?,
+                                as_i32(plan_sq)?,
+                                as_i32(plan_sk)?,
+                                as_i32(*head_dim)?,
+                                q_stride,
+                                kv_stride,
+                                kv_stride,
+                                q_stride,
+                                is_causal,
+                            )
+                            .unwrap_or(0))
+                    }
                 };
+                let mut sdpa_ws = query_sdpa_ws(*mask == AttentionMask::Causal)?;
+                if *right_pad_queries
+                    && !*has_prefix
+                    && *has_new_kv
+                    && *select_block_size == 0
+                    && *mask == AttentionMask::Causal
+                {
+                    sdpa_ws = sdpa_ws.max(query_sdpa_ws(false)?);
+                }
                 let qsa_sparse_ws = if *select_block_size > 0 {
                     let sel_idx =
                         base_ins + usize::from(*has_kv_len) + usize::from(*has_scatter_pos);
@@ -20278,6 +20292,7 @@ impl LiveExecBackend {
                 has_scatter_pos,
                 select_block_size,
                 mask_dense_up_to,
+                right_pad_queries,
             } => {
                 if sliding_window.is_some() {
                     return Err(ExecError::Backend {
@@ -20977,7 +20992,11 @@ impl LiveExecBackend {
                         let qs = (*heads * *head_dim) as i64;
                         let kvs = (*kv_heads * *head_dim) as i64;
                         let q_batch_stride = (seq_q as i64) * qs;
-                        let kv_batch_stride = (sk_final as i64) * kvs;
+                        let kv_batch_stride = if batch > 1 {
+                            (kv_phys_cap as i64) * kvs
+                        } else {
+                            (sk_final as i64) * kvs
+                        };
                         let res = match q_desc.dtype {
                             DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
                                 cuda.device(),
@@ -21048,14 +21067,101 @@ impl LiveExecBackend {
                     }
                 }
                 if valid_sq < seq_q {
-                    let row_bytes = (*heads) * (*head_dim) * eb;
-                    for bi in 0..batch {
-                        let base = out_ptr + (bi * seq_q * row_bytes) as u64;
-                        let pad_off = (valid_sq * row_bytes) as u64;
-                        let pad_bytes = (seq_q - valid_sq) * row_bytes;
-                        cuda.driver_arc()
-                            .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    if *right_pad_queries
+                        && !*has_prefix
+                        && *has_new_kv
+                        && *select_block_size == 0
+                        && valid_sq > 0
+                        && sk_final > 0
+                    {
+                        // Right-padded queries `valid_sq..seq_q` attend densely over valid keys
+                        // `0..sk_final` (never to pad keys), matching HF `transformers` Qwen3/Qwen3-VL
+                        // causal + padding SDPA mask (`kv <= q && kv < valid_len`).
+                        let pad_sq = seq_q - valid_sq;
+                        let qs = (*heads * *head_dim) as i64;
+                        let kvs = (*kv_heads * *head_dim) as i64;
+                        let q_batch_stride = (seq_q as i64) * qs;
+                        let kv_batch_stride = (kv_phys_cap as i64) * kvs;
+                        let pad_off = (valid_sq * (*heads) * (*head_dim) * eb) as u64;
+                        let q_pad_ptr = q_ptr + pad_off;
+                        let out_pad_ptr = out_ptr + pad_off;
+                        let res = match q_desc.dtype {
+                            DType::Bf16 => cuda.ops().try_cudnn_gqa_sdpa_bf16(
+                                cuda.device(),
+                                q_pad_ptr,
+                                k_ptr_final,
+                                v_ptr_final,
+                                out_pad_ptr,
+                                batch as i32,
+                                *heads as i32,
+                                *kv_heads as i32,
+                                pad_sq as i32,
+                                sk_final as i32,
+                                *head_dim as i32,
+                                q_batch_stride,
+                                qs,
+                                kv_batch_stride,
+                                kvs,
+                                kv_batch_stride,
+                                kvs,
+                                q_batch_stride,
+                                qs,
+                                eff_scale,
+                                false,
+                                false,
+                                &sdpa_ws_view,
+                                stream,
+                            ),
+                            DType::Fp16 => cuda.ops().try_cudnn_gqa_sdpa_f16(
+                                cuda.device(),
+                                q_pad_ptr,
+                                k_ptr_final,
+                                v_ptr_final,
+                                out_pad_ptr,
+                                batch as i32,
+                                *heads as i32,
+                                *kv_heads as i32,
+                                pad_sq as i32,
+                                sk_final as i32,
+                                *head_dim as i32,
+                                q_batch_stride,
+                                qs,
+                                kv_batch_stride,
+                                kvs,
+                                kv_batch_stride,
+                                kvs,
+                                q_batch_stride,
+                                qs,
+                                eff_scale,
+                                false,
+                                false,
+                                &sdpa_ws_view,
+                                stream,
+                            ),
+                            dt => Err(Error::Unsupported(format!("CUDA KvAttention on {dt}"))),
+                        };
+                        match res {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                return Err(ExecError::Backend {
+                                    context: node.name.clone(),
+                                    detail: format!(
+                                        "cuDNN KvAttention right-pad declined shape (B={batch}, H={heads}, H_kv={kv_heads}, Sq={pad_sq}, Sk={sk_final}, D={head_dim})"
+                                    ),
+                                });
+                            }
+                            Err(e) => return Err(map_strassen_err(&node.name, 0, e)),
+                        }
+                    } else {
+                        let row_bytes = (*heads) * (*head_dim) * eb;
+                        for bi in 0..batch {
+                            let base = out_ptr + (bi * seq_q * row_bytes) as u64;
+                            let pad_off = (valid_sq * row_bytes) as u64;
+                            let pad_bytes = (seq_q - valid_sq) * row_bytes;
+                            cuda.driver_arc()
+                                .memset_d8_on_stream(base + pad_off, 0, pad_bytes, stream)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        }
                     }
                 }
                 Ok(())
@@ -28790,6 +28896,7 @@ impl LiveExecBackend {
                 has_kv_len,
                 has_scatter_pos,
                 select_block_size,
+                right_pad_queries,
                 ..
             } => {
                 let q_desc = input_descs[0];
@@ -28926,9 +29033,14 @@ impl LiveExecBackend {
                 for b in 0..batch {
                     for h in 0..*heads {
                         let kvh = h / heads_per_kv;
+                        let allow_right_pad_q = *right_pad_queries
+                            && !*has_prefix
+                            && *has_new_kv
+                            && *select_block_size == 0
+                            && total_sk > 0;
                         for qi in 0..seq_q {
                             let q_base = ((b * seq_q + qi) * (*heads) + h) * (*head_dim);
-                            if qi >= valid_sq || total_sk == 0 {
+                            if total_sk == 0 || (qi >= valid_sq && !allow_right_pad_q) {
                                 for d in 0..*head_dim {
                                     write_elem_f32(
                                         &mut self.cpu_arena,
@@ -29075,7 +29187,9 @@ impl LiveExecBackend {
                                 continue;
                             }
                             let max_allowed_ki = match *mask {
-                                AttentionMask::Causal => (qi as isize) + causal_offset,
+                                AttentionMask::Causal => {
+                                    ((qi as isize) + causal_offset).min((total_sk as isize) - 1)
+                                }
                                 AttentionMask::Dense
                                 | AttentionMask::BlockSparse { .. }
                                 | AttentionMask::SolBlockSparse { .. }
@@ -34528,6 +34642,7 @@ mod cr444_runtime_safety_tests {
                         Some(blocks),
                         KPOOL,
                         (TOP_K + 1) * KPOOL - 1,
+                        false,
                         None,
                     )
                 },
@@ -35090,6 +35205,7 @@ mod qwen4_primitives_tests {
                     Some(xs[4]),
                     kpool,
                     0,
+                    false,
                     None,
                 )
             },
@@ -35200,6 +35316,235 @@ mod qwen4_primitives_tests {
         assert_eq!(sol_effective_sink_tokens(128, Some(128), 384, 896), (128, 128));
         assert_eq!(sol_effective_sink_tokens(128, Some(500), 384, 896), (384, 128));
         assert_eq!(sol_diagonal_key_block_range(2, 384, 896, 64), (9, 11));
+    }
+
+    #[test]
+    fn kv_attention_right_pad_queries_cpu_ref_and_fingerprint() {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let (batch, seq_q, heads, kv_heads, hd) = (2usize, 5usize, 2usize, 1usize, 4usize);
+        let valid_len = 2usize;
+
+        let record_graph = |right_pad_queries: bool| {
+            Net::record(
+                &[
+                    ("q", TensorDesc::new(vec![batch, seq_q, heads, hd], DType::F32, Layout::Bshd)),
+                    ("k", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
+                    ("v", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::F32, Layout::Bshd)),
+                    ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+                ],
+                store.as_ref(),
+                |net, xs| {
+                    net.kv_attention(
+                        "kv_attn_rp",
+                        xs[0],
+                        Some(xs[1]),
+                        Some(xs[2]),
+                        None,
+                        None,
+                        None,
+                        xs[3],
+                        None,
+                        None,
+                        false,
+                        heads,
+                        kv_heads,
+                        hd,
+                        AttentionMask::Causal,
+                        None,
+                        None,
+                        None,
+                        0,
+                        0,
+                        right_pad_queries,
+                        None,
+                    )
+                },
+            )
+            .unwrap()
+        };
+
+        let g_pad = record_graph(true);
+        let g_zero = record_graph(false);
+        assert_ne!(
+            g_pad.fingerprint,
+            g_zero.fingerprint,
+            "right_pad_queries must be hashed into GraphFingerprint"
+        );
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 128 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let plan_pad = compile_plan_ladder(&g_pad, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let plan_zero = compile_plan_ladder(&g_zero, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(store);
+
+        // Build distinct Q/K/V per batch item; put huge decoy vectors on padded keys/values [2..5]
+        // so ANY attention leak onto pad keys immediately blows up the output.
+        let mut q = vec![0.0_f32; batch * seq_q * heads * hd];
+        let mut k = vec![0.0_f32; batch * seq_q * kv_heads * hd];
+        let mut v = vec![0.0_f32; batch * seq_q * kv_heads * hd];
+        for b in 0..batch {
+            let s = (b + 1) as f32;
+            let k_rows = [
+                [1.0 * s, 0.0, 0.5, 0.0],
+                [0.0, 1.5 * s, 0.0, 0.5],
+                [50.0, 50.0, 50.0, 50.0],
+                [50.0, 50.0, 50.0, 50.0],
+                [50.0, 50.0, 50.0, 50.0],
+            ];
+            let v_rows = [
+                [1.0 * s, 0.0, 0.25 * s, 0.5],
+                [0.0, 2.0 * s, 1.0, -0.5 * s],
+                [1000.0, -1000.0, 1000.0, -1000.0],
+                [1000.0, -1000.0, 1000.0, -1000.0],
+                [1000.0, -1000.0, 1000.0, -1000.0],
+            ];
+            for t in 0..seq_q {
+                let k_off = (b * seq_q + t) * kv_heads * hd;
+                k[k_off..k_off + hd].copy_from_slice(&k_rows[t]);
+                v[k_off..k_off + hd].copy_from_slice(&v_rows[t]);
+                for h in 0..heads {
+                    let q_off = ((b * seq_q + t) * heads + h) * hd;
+                    let q_row = match t {
+                        0 => [0.5 + h as f32, 0.2, 0.1, 0.0],
+                        1 => [0.3, 1.2 + h as f32, 0.4, 0.1],
+                        // All right-pad queries share distinct query vector (like <|endoftext|> @ pos 1).
+                        _ => [0.8 * s, 0.4 + 0.5 * h as f32, -0.2, 0.3],
+                    };
+                    q[q_off..q_off + hd].copy_from_slice(&q_row);
+                }
+            }
+        }
+
+        let to_bytes = |xs: &[f32]| {
+            let mut out = Vec::with_capacity(xs.len() * 4);
+            for &x in xs {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+            out
+        };
+        let run = |g: &OpGraph,
+                   plan: &CompiledPlan,
+                   be: &mut LiveExecBackend,
+                   vlen: usize|
+         -> Vec<f32> {
+            let res = execute_plan(
+                g,
+                plan,
+                be,
+                &BTreeMap::from([
+                    (g.inputs[0], to_bytes(&q)),
+                    (g.inputs[1], to_bytes(&k)),
+                    (g.inputs[2], to_bytes(&v)),
+                    (g.inputs[3], (vlen as i64).to_le_bytes().to_vec()),
+                ]),
+            )
+            .unwrap();
+            res.outputs[&g.outputs[0]]
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        let y_pad = run(&g_pad, &plan_pad, &mut be, valid_len);
+        let y_zero = run(&g_zero, &plan_zero, &mut be, valid_len);
+
+        let scale = 1.0_f32 / (hd as f32).sqrt();
+        for b in 0..batch {
+            for h in 0..heads {
+                // Real queries 0..valid_len must match bit-for-bit between true & false.
+                for qi in 0..valid_len {
+                    let off = ((b * seq_q + qi) * heads + h) * hd;
+                    assert_eq!(&y_pad[off..off + hd], &y_zero[off..off + hd]);
+                }
+                // Query 0 attends strictly causally to key 0 -> exact V[b, 0].
+                let off0 = ((b * seq_q) * heads + h) * hd;
+                let v0_off = (b * seq_q) * kv_heads * hd;
+                for d in 0..hd {
+                    assert!(
+                        (y_pad[off0 + d] - v[v0_off + d]).abs() < 1e-5,
+                        "query 0 must match V[0] causally"
+                    );
+                }
+                // Pad queries valid_len..seq_q:
+                // - zeroed under right_pad_queries=false;
+                // - dense softmax over ONLY valid keys 0..valid_len under right_pad_queries=true!
+                for qi in valid_len..seq_q {
+                    let off = ((b * seq_q + qi) * heads + h) * hd;
+                    assert!(
+                        y_zero[off..off + hd].iter().all(|&x| x == 0.0),
+                        "right_pad_queries=false must zero pad row {qi}"
+                    );
+                    let mut logits = [0.0_f32; 2];
+                    for ki in 0..valid_len {
+                        let k_off = (b * seq_q + ki) * kv_heads * hd;
+                        let dot: f32 = (0..hd).map(|d| q[off + d] * k[k_off + d]).sum();
+                        logits[ki] = dot * scale;
+                    }
+                    let m = logits[0].max(logits[1]);
+                    let e0 = (logits[0] - m).exp();
+                    let e1 = (logits[1] - m).exp();
+                    let w0 = e0 / (e0 + e1);
+                    let w1 = e1 / (e0 + e1);
+                    let v1_off = (b * seq_q + 1) * kv_heads * hd;
+                    for d in 0..hd {
+                        let expected = w0 * v[v0_off + d] + w1 * v[v1_off + d];
+                        assert!(
+                            (y_pad[off + d] - expected).abs() < 1e-5,
+                            "b={b} h={h} qi={qi} d={d}: got {} expected {expected}",
+                            y_pad[off + d]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Edge case 1: valid_len == 0 zeroes all rows cleanly under both modes.
+        let y_pad_0 = run(&g_pad, &plan_pad, &mut be, 0);
+        let y_zero_0 = run(&g_zero, &plan_zero, &mut be, 0);
+        assert!(y_pad_0.iter().all(|&x| x == 0.0), "valid_len=0 must zero all rows");
+        assert_eq!(y_pad_0, y_zero_0);
+
+        // Edge case 2: valid_len == 1 -> every row (real 0 AND pad 1..5) attends strictly to key 0!
+        let y_pad_1 = run(&g_pad, &plan_pad, &mut be, 1);
+        let y_zero_1 = run(&g_zero, &plan_zero, &mut be, 1);
+        for b in 0..batch {
+            let v0_off = (b * seq_q) * kv_heads * hd;
+            for h in 0..heads {
+                for qi in 0..seq_q {
+                    let off = ((b * seq_q + qi) * heads + h) * hd;
+                    for d in 0..hd {
+                        assert!(
+                            (y_pad_1[off + d] - v[v0_off + d]).abs() < 1e-5,
+                            "valid_len=1 b={b} h={h} qi={qi} d={d}: got {} expected {}",
+                            y_pad_1[off + d],
+                            v[v0_off + d]
+                        );
+                    }
+                    if qi >= 1 {
+                        assert!(y_zero_1[off..off + hd].iter().all(|&x| x == 0.0));
+                    }
+                }
+            }
+        }
+
+        // Edge case 3: valid_len == seq_q (no-pad fast path) -> bit-identical across both modes.
+        let y_pad_full = run(&g_pad, &plan_pad, &mut be, seq_q);
+        let y_zero_full = run(&g_zero, &plan_zero, &mut be, seq_q);
+        assert_eq!(y_pad_full, y_zero_full);
     }
 
     #[test]
