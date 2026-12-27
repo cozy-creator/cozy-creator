@@ -32,8 +32,6 @@ pub const H3_REFERENCE_IMAGE_SHORT_EDGE: u32 = 2048;
 pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
-/// Sol block-sparse key/query block size in tokens (`block_sparse_select.cu` / `comfy_kitchen.cu`).
-pub const H3_SOL_BLOCK_SIZE: usize = 64;
 /// What an [`InferenceProfile`] leaves out of a clip (`cr-623`): only `Aggressive` leaves out still 8×8 tiles, of clips to guide a video
 /// and to refer to alike. A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people.
 pub fn clip_pruning(profile: InferenceProfile) -> Option<PcrgPruneConfig> {
@@ -882,54 +880,6 @@ impl Ref2VaPackedPlan {
             - self.guide_video_rows
             - self.ref_video_rows
             + self.audio_indices.len()
-    }
-
-    /// Packed video patch rows per target latent frame (`(latent_h / patch_h) * (latent_w / patch_w)`).
-    #[inline]
-    pub fn target_rows_per_frame(&self) -> usize {
-        let [_, patch_h, patch_w] = self.patch_size;
-        if patch_h == 0 || patch_w == 0 || self.target_video_rows() == 0 {
-            return 0;
-        }
-        ((self.latent_height / patch_h) as usize) * ((self.latent_width / patch_w) as usize)
-    }
-
-    /// Unprotected conditioning video rows positioned between `protected_prefix` and target video
-    /// (`carried_video_rows + guide_video_rows + ref_video_rows`).
-    #[inline]
-    pub fn unprotected_cond_video_rows(&self) -> usize {
-        self.carried_video_rows
-            .saturating_add(self.guide_video_rows)
-            .saturating_add(self.ref_video_rows)
-    }
-
-    /// Key-side exact Sol sink token count (`sink_k_tokens`, `cr-678`).
-    ///
-    /// When `include_target_frame0` is `true` and Target Frame 0 begins immediately after
-    /// `protected_prefix()` (`unprotected_cond_video_rows() == 0`), extends the key-only sink to
-    /// cover 100% of `protected_prefix() + target_rows_per_frame()`, rounded up to a full
-    /// 64-token Sol block boundary and clamped to `total_tokens()`. Every late video query block
-    /// (`t = 1..F-1`) then attends exact to Target Frame 0's K/V blocks while Target Frame 0
-    /// queries themselves remain sparse (`sink_q_tokens = protected_prefix()`).
-    ///
-    /// When unprotected conditioning video rows `U` sit between `P` and target video
-    /// (`[P | U | TV]`), returns `protected_prefix()` so `U` is not forced dense.
-    #[inline]
-    pub fn sol_sink_k_tokens(&self, include_target_frame0: bool) -> usize {
-        let total = self.total_tokens();
-        let p = self.protected_prefix().min(total);
-        if !include_target_frame0 {
-            return p;
-        }
-        let frame0 = self.target_rows_per_frame();
-        if frame0 == 0
-            || self.unprotected_cond_video_rows() > 0
-            || self.video_indices.get(self.num_condition_video_rows).copied() != Some(p)
-        {
-            return p;
-        }
-        let raw_end = p.saturating_add(frame0).min(total);
-        raw_end.next_multiple_of(H3_SOL_BLOCK_SIZE).min(total)
     }
 
     pub fn condition_video_slice(&self) -> &[f32] {
@@ -3296,86 +3246,5 @@ mod tests {
         plan.build_timestep_plan(&sched).unwrap();
         assert_eq!(plan.row_timestep_plan.len(), 8);
         assert_eq!(plan.row_timestep_plan[0].timestep_indices.len(), plan.total_tokens());
-    }
-
-    #[test]
-    fn sol_sink_k_tokens_covers_frame0_aligned_to_64_and_clamped_to_seq_len() {
-        let cfg = MinimaxH3Config::ref2va();
-        let patch = [1u32, 2, 2];
-        let v_dim = cfg.video_patch_dim() as usize;
-        let a_dim = cfg.audio_in_channels as usize;
-
-        // 15 s 768p T2VA/Ref2VA geometry: 128 text + 1206 audio = 1334 protected_prefix,
-        // target_rows_per_frame = 24 * 42 = 1008, 107 latent frames.
-        let text_tags = vec![H3_TEXT_TAG; 128];
-        let plan_15s = Ref2VaPackedPlan::build(
-            &text_tags,
-            &[],
-            1344,
-            768,
-            362,
-            patch,
-            v_dim,
-            a_dim,
-        )
-        .unwrap();
-        let p = plan_15s.protected_prefix();
-        let frame0 = plan_15s.target_rows_per_frame();
-        assert_eq!(p, 128 + 1206);
-        assert_eq!(frame0, 24 * 42);
-        assert_eq!(plan_15s.sol_sink_k_tokens(false), p);
-
-        let sink_k = plan_15s.sol_sink_k_tokens(true);
-        let raw_end = p + frame0;
-        assert_eq!(raw_end, 2_342);
-        assert_eq!(sink_k, 2_368, "2342 must round up to 37 * 64 = 2368");
-        assert!(sink_k.is_multiple_of(H3_SOL_BLOCK_SIZE));
-        assert!(sink_k >= raw_end && sink_k <= plan_15s.total_tokens());
-        assert_eq!(sink_k.div_ceil(H3_SOL_BLOCK_SIZE), 37);
-        assert_eq!(p.div_ceil(H3_SOL_BLOCK_SIZE), 21);
-
-        // Short clip where rounding `p + frame0` up to 64 exceeds `total_tokens()`: must clamp to
-        // `total_tokens()` (5 video frames = 2 latent frames x 4 rows/frame = 8 video rows,
-        // 17 text rows, no target audio -> p=17, frame0=4, total=25, ceil_64(21)=64 -> clamped 25).
-        let plan_short = Ref2VaPackedPlan::build_with_audio(
-            &vec![H3_TEXT_TAG; 17],
-            &[],
-            64,
-            64,
-            5,
-            patch,
-            v_dim,
-            a_dim,
-            false,
-        )
-        .unwrap();
-        assert_eq!(plan_short.protected_prefix(), 17);
-        assert_eq!(plan_short.target_rows_per_frame(), 4);
-        assert_eq!(plan_short.total_tokens(), 25);
-        let sink_k_short = plan_short.sol_sink_k_tokens(true);
-        assert_eq!(sink_k_short, plan_short.total_tokens());
-        assert!(sink_k_short >= plan_short.protected_prefix() + plan_short.target_rows_per_frame());
-
-        // When unprotected conditioning video `U` sits between `P` and `TV` (`[P | U | TV]`),
-        // `sol_sink_k_tokens(true)` must NOT expand into `U`.
-        let refs_vid = vec![RefLayoutEntry::video(3, 4, 4, 0)];
-        let mut plan_u = Ref2VaPackedPlan::build(
-            &vec![H3_TEXT_TAG; 16],
-            &refs_vid,
-            128,
-            128,
-            5,
-            patch,
-            v_dim,
-            a_dim,
-        )
-        .unwrap();
-        assert_eq!(plan_u.unprotect_reference_videos(&refs_vid, 0).unwrap(), 12);
-        assert_eq!(plan_u.unprotected_cond_video_rows(), 12);
-        assert_eq!(
-            plan_u.sol_sink_k_tokens(true),
-            plan_u.protected_prefix(),
-            "[P | U | TV] must keep sink_k == protected_prefix so U stays sparse"
-        );
     }
 }
