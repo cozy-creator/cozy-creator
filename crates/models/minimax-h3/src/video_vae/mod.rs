@@ -16,7 +16,7 @@ pub use decoder::{
     prepare_h3_video_tiled_plan, resolve_h3_vae_tile_batch_size,
 };
 pub use encoder::{
-    H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
+    FramesOfClip, H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
     encode_h3_vae_condition_f32, encode_h3_vae_condition_f32_with_stage,
     encode_h3_vae_moments_f32, encode_h3_vae_moments_f32_with_stage, forward_h3_vae_encoder_clip,
 };
@@ -30,7 +30,7 @@ pub use tiling::{
     f16_bits_to_f32, f32_to_f16_bits, h3_video_latent_stats, linear_blend_weights,
     normalize_rgb8_frames_to_ncthw, round_trip_f16_f32, round_trip_f16_slice,
     sample_posterior_f32, slice_axis_f32, split_tiles, split_tiles_with,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    stitch_tiles_f32,
 };
 
 use crate::{MinimaxH3Error, Result};

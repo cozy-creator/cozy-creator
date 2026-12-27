@@ -22,13 +22,16 @@ use strassen::prelude::*;
 use strassen::{Memory, OutOfMemory, ShortAt, Shortage};
 use strassen_media::fit::DeliveredFrameSlicer;
 use strassen_media::mux::{
-    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
+    Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available, mp4_writer_bytes,
 };
 use strassen_media::tiling::{
-    CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
-    denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, with_bounded_media_pool,
+    AxisTilePlan, CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
+    denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32, with_bounded_media_pool,
 };
+
+mod rows;
+
+use rows::{FramesOfBands, LastFrames, TileRows, Whole};
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
 const TILED_VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -267,235 +270,61 @@ fn halo_crop_bounds(idx: usize, count: usize, len: usize, overlaps: &[usize]) ->
     Ok((lo, len - hi))
 }
 
-struct SpatialTileAccumulator {
-    grid: TileGridPlan,
-    blend_mode: SpatialBlendMode,
-    pix_w: usize,
-    out_hw: usize,
-    planes: usize,
-    plane_sh: Vec<usize>,
-    out_sh: Vec<usize>,
-    out: Vec<f32>,
-    weight_acc: Vec<f32>,
+/// What tiles, numbers and frames take in RAM while a clip after the other is decoded: it goes by the size of a frame and by how many a
+/// window has, not by the length of the video.
+fn ram_of(plan: &TiledVaePlan, temporal: &CausalTemporalDecodePlan) -> u64 {
+    let (adds, blended, _) = window_frame_geometry(temporal);
+    let frames = temporal.windows.first().map_or(0, |window| window.latent_len()) * temporal.temporal_ratio;
+    let tile = plan.tile_size_px.unwrap_or(plan.pix_h).min(plan.pix_h);
+    let (frame, row) = (plan.pix_h * plan.pix_w * 3, tile * plan.pix_w * 3);
+    // Three windows' frames as bytes, what is blended as numbers of 4 bytes twice, three rows of tiles as numbers of 2, which overlap, and
+    // what one of them adds as numbers of 4 before and after it's blended.
+    (frame * (3 * adds + 2 * 4 * blended) + row * frames * (3 * 2 * 3 / 2 + 2 * 4)) as u64
 }
 
-impl SpatialTileAccumulator {
-    fn new(grid: TileGridPlan, blend_mode: SpatialBlendMode, first_sh: &[usize]) -> AuthorResult<Self> {
-        let ndim = first_sh.len();
-        if ndim < 3 {
-            return Err(tiled_err("stitch", format!("expected rank >= 3, got {first_sh:?}")));
-        }
-        let (&yl, &ylen) = (
-            grid.y.starts.last().ok_or_else(|| tiled_err("stitch", "empty Y axis"))?,
-            grid.y.lengths.last().ok_or_else(|| tiled_err("stitch", "empty Y axis"))?,
-        );
-        let (&xl, &xlen) = (
-            grid.x.starts.last().ok_or_else(|| tiled_err("stitch", "empty X axis"))?,
-            grid.x.lengths.last().ok_or_else(|| tiled_err("stitch", "empty X axis"))?,
-        );
-        let (pix_h, pix_w) = (yl + ylen, xl + xlen);
-        let out_hw = pix_h * pix_w;
-        let plane_sh = first_sh[..ndim - 2].to_vec();
-        let planes: usize = plane_sh.iter().copied().product();
-        let mut out_sh = first_sh.to_vec();
-        out_sh[ndim - 2] = pix_h;
-        out_sh[ndim - 1] = pix_w;
-        let weight_acc = if blend_mode == SpatialBlendMode::HaloCrop { Vec::new() } else { vec![0.0_f32; out_hw] };
-        Ok(Self { grid, blend_mode, pix_w, out_hw, planes, plane_sh, out_sh, out: vec![0.0_f32; planes * out_hw], weight_acc })
-    }
-
-    fn push_tile(&mut self, r: usize, c: usize, buf: &[f32], sh: &[usize]) -> AuthorResult<()> {
-        let (ys, th) = (self.grid.y.starts[r], self.grid.y.lengths[r]);
-        let (xs, tw) = (self.grid.x.starts[c], self.grid.x.lengths[c]);
-        let ndim = sh.len();
-        if ndim != self.out_sh.len() || sh[..ndim - 2] != self.plane_sh || sh[ndim - 2] != th || sh[ndim - 1] != tw {
-            return Err(tiled_err("stitch", format!("tile ({r},{c}) shape {sh:?} != expected [.., {th}, {tw}]")));
-        }
-        let tile_hw = th * tw;
-        if self.blend_mode == SpatialBlendMode::HaloCrop {
-            let (ylo, yhi) = halo_crop_bounds(r, self.grid.num_rows(), th, &self.grid.y.overlaps)?;
-            let (xlo, xhi) = halo_crop_bounds(c, self.grid.num_cols(), tw, &self.grid.x.overlaps)?;
-            let keep_w = xhi - xlo;
-            for p in 0..self.planes {
-                let (ps, pd) = (p * tile_hw, p * self.out_hw);
-                for ly in ylo..yhi {
-                    let src = ps + ly * tw + xlo;
-                    let dst = pd + (ys + ly) * self.pix_w + (xs + xlo);
-                    self.out[dst..dst + keep_w].copy_from_slice(&buf[src..src + keep_w]);
-                }
-            }
-            return Ok(());
-        }
-        let cosine = self.blend_mode == SpatialBlendMode::CosineFeather;
-        let wy = feather_1d(th, if r > 0 { self.grid.y.overlaps[r - 1] } else { 0 }, if r + 1 < self.grid.num_rows() { self.grid.y.overlaps[r] } else { 0 }, cosine);
-        let wx = feather_1d(tw, if c > 0 { self.grid.x.overlaps[c - 1] } else { 0 }, if c + 1 < self.grid.num_cols() { self.grid.x.overlaps[c] } else { 0 }, cosine);
-        for p in 0..self.planes {
-            let (ps, pd) = (p * tile_hw, p * self.out_hw);
-            for (dy, &wy_v) in wy.iter().enumerate() {
-                let (sr, dr) = (ps + dy * tw, pd + (ys + dy) * self.pix_w + xs);
-                for (dx, &wx_v) in wx.iter().enumerate() {
-                    self.out[dr + dx] += buf[sr + dx] * (wy_v * wx_v);
-                }
-            }
-        }
-        for (dy, &wy_v) in wy.iter().enumerate() {
-            let dr = (ys + dy) * self.pix_w + xs;
-            for (dx, &wx_v) in wx.iter().enumerate() {
-                self.weight_acc[dr + dx] += wy_v * wx_v;
-            }
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> (Vec<f32>, Vec<usize>) {
-        if self.blend_mode != SpatialBlendMode::HaloCrop {
-            for p in 0..self.planes {
-                let base = p * self.out_hw;
-                for px in 0..self.out_hw {
-                    self.out[base + px] /= self.weight_acc[px].max(1e-8);
-                }
-            }
-        }
-        (self.out, self.out_sh)
-    }
+/// The tiles of `plan`'s pictures, or a single one that is as large as they are.
+fn grid_of(plan: &TiledVaePlan, shape: &[usize]) -> AuthorResult<TileGridPlan> {
+    let whole = |axis: usize| AxisTilePlan { starts: vec![0], lengths: vec![shape[axis] * plan.spatial_ratio], overlaps: Vec::new() };
+    Ok(plan.spatial_grid()?.unwrap_or_else(|| TileGridPlan { y: whole(shape.len() - 2), x: whole(shape.len() - 1) }))
 }
 
-/// Stitch a batched `[num_rows * num_cols, ...]` [`HostTensor`] tile grid into `[1, ...]` `f32`
-/// using `EndpointRamp` (zero-copy Rayon 16-bit fast path for `BF16`/`FP16`), `FeatherAccum`,
-/// `CosineFeather`, or `HaloCrop`.
-pub fn stitch_host_tiles(
-    out_h: &HostTensor,
-    grid: &TileGridPlan,
-    blend_mode: SpatialBlendMode,
-) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
-    let (num_rows, num_cols) = (grid.num_rows(), grid.num_cols());
-    if blend_mode == SpatialBlendMode::EndpointRamp {
-        if matches!(out_h.dtype(), DType::Bf16 | DType::Fp16) {
-            return stitch_batched_tiles_16bit_to_ncthw_f32(
-                out_h.bytes(),
-                out_h.dtype() == DType::Fp16,
-                out_h.shape(),
-                num_rows,
-                num_cols,
-                &grid.y.overlaps,
-                &grid.x.overlaps,
-            )
-            .map_err(|e| tiled_err("stitch_host_tiles", e));
-        }
-        let (out_f32, out_sh) = (out_h.to_f32()?, out_h.shape().to_vec());
-        let mut rows = Vec::with_capacity(num_rows);
-        for r in 0..num_rows {
-            let mut row = Vec::with_capacity(num_cols);
-            for c in 0..num_cols {
-                row.push(slice_axis_f32(&out_f32, &out_sh, 0, r * num_cols + c, 1).map_err(|e| tiled_err("stitch_host_tiles", e))?);
-            }
-            rows.push(row);
-        }
-        return stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps).map_err(|e| tiled_err("stitch_host_tiles", e));
-    }
-
-    let (out_f32, out_sh) = (out_h.to_f32()?, out_h.shape());
-    if out_sh.first().copied() != Some(num_rows * num_cols) {
-        return Err(tiled_err("stitch_host_tiles", format!("batched shape {out_sh:?} != {num_rows}x{num_cols}")));
-    }
-    let mut single_sh = out_sh.to_vec();
-    single_sh[0] = 1;
-    let tile_elems: usize = single_sh.iter().copied().product();
-    let mut acc = SpatialTileAccumulator::new(grid.clone(), blend_mode, &single_sh)?;
-    for r in 0..num_rows {
-        for c in 0..num_cols {
-            let i = r * num_cols + c;
-            acc.push_tile(r, c, &out_f32[i * tile_elems..(i + 1) * tile_elems], &single_sh)?;
-        }
-    }
-    Ok(acc.finish())
-}
-
-// ============================================================================
-// 2. Chunked Tile-Batch Runner & Layer-1 Spatial Tiled Decode with OOM Retry
-// ============================================================================
-
-async fn run_chunked_tile_batch_host<'r, S, F>(
+/// Decodes `z` tile by tile, in the order of their rows, and hands on what `plan` decodes at once as soon as it's there.
+async fn decode_tiles<'r, S, F>(
     req: &mut Request<'r>,
-    tiles_f32: &[f32],
-    tile_shape: &[usize],
-    max_batch: usize,
+    plan: &TiledVaePlan,
+    grid: &TileGridPlan,
+    (z, shape): (&[f32], &[usize]),
     state: &mut S,
     decode_tile_batch: &mut F,
-) -> AuthorResult<HostTensor>
+    mut on_tiles: impl FnMut(&mut S, HostTensor) -> AuthorResult<()>,
+) -> AuthorResult<()>
 where
     F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
 {
-    let tiles = tile_shape[0];
-    let eff_batch = TiledVaePlan::balanced_tile_batch(tiles, max_batch);
-    if tiles <= eff_batch {
+    let (ratio, world_size) = (plan.spatial_ratio, req.distributed().rank().world_size.max(1));
+    let tiles = (0..grid.num_tiles()).collect::<Vec<_>>();
+    for some in tiles.chunks(TiledVaePlan::balanced_tile_batch(tiles.len(), plan.tile_batch_size).max(1)) {
         req.check_cancelled()?;
-        return decode_tile_batch(req, state, tiles_f32, tile_shape).await;
+        let (z, shape) = with_bounded_media_pool(world_size, || {
+            let cut = |&tile: &usize| {
+                let (r, c) = (tile / grid.num_cols(), tile % grid.num_cols());
+                let (rows, rows_shape) = slice_axis_f32(z, shape, -2, grid.y.starts[r] / ratio, grid.y.lengths[r] / ratio)?;
+                slice_axis_f32(&rows, &rows_shape, -1, grid.x.starts[c] / ratio, grid.x.lengths[c] / ratio)
+            };
+            let cuts = some.iter().map(cut).collect::<strassen_media::Result<Vec<_>>>()?;
+            concat_axis_f32(&cuts.iter().map(|(z, shape)| (z.as_slice(), shape.as_slice())).collect::<Vec<_>>(), 0)
+        })
+        .map_err(|e| tiled_err("cut tiles", e))?;
+        let made = decode_tile_batch(req, state, &z, &shape).await?;
+        on_tiles(state, made)?;
     }
-
-    let (mut raw_bytes, mut raw_sh, mut raw_dt) = (Vec::<u8>::new(), None::<Vec<usize>>, None::<DType>);
-    let (mut chunks, mut uniform_raw, mut start) = (Vec::<(Vec<f32>, Vec<usize>)>::new(), true, 0usize);
-    while start < tiles {
-        req.check_cancelled()?;
-        let len = (tiles - start).min(eff_batch);
-        let (sub_buf, sub_sh) = slice_axis_f32(tiles_f32, tile_shape, 0, start, len).map_err(|e| tiled_err("slice_chunk", e))?;
-        let host = decode_tile_batch(req, state, &sub_buf, &sub_sh).await?;
-        let hdt = host.dtype();
-        if uniform_raw && matches!(hdt, DType::Bf16 | DType::Fp16) && raw_dt.is_none_or(|p| p == hdt) {
-            if raw_dt.is_none() {
-                let per_tile_bytes = host.bytes().len() / host.shape()[0].max(1);
-                raw_bytes.reserve(per_tile_bytes.saturating_mul(tiles));
-            }
-            raw_dt = Some(hdt);
-            raw_bytes.extend_from_slice(host.bytes());
-            match &mut raw_sh {
-                Some(sh) => sh[0] += host.shape()[0],
-                None => raw_sh = Some(host.shape().to_vec()),
-            }
-        } else {
-            if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh.take(), raw_dt.take()) {
-                let prev = HostTensor::from_raw(TensorDesc::contiguous(sh, dt), std::mem::take(&mut raw_bytes))?;
-                let psh = prev.shape().to_vec();
-                chunks.push((prev.to_f32()?, psh));
-            }
-            uniform_raw = false;
-            let sh = host.shape().to_vec();
-            chunks.push((host.to_f32()?, sh));
-        }
-        start += len;
-    }
-    if uniform_raw && let (Some(sh), Some(dt)) = (raw_sh, raw_dt) {
-        return HostTensor::from_raw(TensorDesc::contiguous(sh, dt), raw_bytes);
-    }
-    let refs: Vec<(&[f32], &[usize])> = chunks.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-    let (cat_f32, cat_sh) = concat_axis_f32(&refs, 0).map_err(|e| tiled_err("concat_chunks", e))?;
-    HostTensor::from_f32(&cat_f32, cat_sh)
-}
-
-fn stitch_decoded_tile_list(
-    decoded: &[(Vec<f32>, Vec<usize>)],
-    grid: &TileGridPlan,
-    blend_mode: SpatialBlendMode,
-) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
-    let (nr, nc) = (grid.num_rows(), grid.num_cols());
-    if blend_mode == SpatialBlendMode::EndpointRamp {
-        let rows: Vec<_> = (0..nr).map(|r| decoded[r * nc..(r + 1) * nc].to_vec()).collect();
-        return stitch_tiles_f32(&rows, &grid.y.overlaps, &grid.x.overlaps).map_err(|e| tiled_err("stitch_tiles", e));
-    }
-    let mut acc = SpatialTileAccumulator::new(grid.clone(), blend_mode, &decoded[0].1)?;
-    for r in 0..nr {
-        for c in 0..nc {
-            let (d, s) = &decoded[r * nc + c];
-            acc.push_tile(r, c, d, s)?;
-        }
-    }
-    Ok(acc.finish())
+    Ok(())
 }
 
 async fn decode_spatial_clip_f32<'r, S, F>(
     req: &mut Request<'r>,
     plan: &TiledVaePlan,
-    z_f32: &[f32],
+    z: &[f32],
     shape: &[usize],
     state: &mut S,
     decode_tile_batch: &mut F,
@@ -503,81 +332,20 @@ async fn decode_spatial_clip_f32<'r, S, F>(
 where
     F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
 {
-    let Some(grid) = plan.spatial_grid()? else {
-        let h = run_chunked_tile_batch_host(req, z_f32, shape, plan.tile_batch_size, state, decode_tile_batch).await?;
-        let sh = h.shape().to_vec();
-        return Ok((h.to_f32()?, sh));
-    };
-
+    let grid = grid_of(plan, shape)?;
+    let height = grid.y.starts.last().unwrap_or(&0) + grid.y.lengths.last().unwrap_or(&0);
     let world_size = req.distributed().rank().world_size.max(1);
-    let (batch, ratio) = (shape[0], plan.spatial_ratio);
-    let (num_rows, num_cols) = (grid.num_rows(), grid.num_cols());
-
-    // Stream tile-by-tile into accumulator when `tile_batch_size <= 1` and feather/halo blending
-    // so 4K convolutional VAEs (e.g. SeedVR2) never hold all decoded tiles in host RAM at once.
-    if batch == 1 && plan.tile_batch_size <= 1 && plan.blend_mode != SpatialBlendMode::EndpointRamp {
-        let mut acc: Option<SpatialTileAccumulator> = None;
-        for r in 0..num_rows {
-            let (ys, yl) = (grid.y.starts[r], grid.y.lengths[r]);
-            for c in 0..num_cols {
-                req.check_cancelled()?;
-                let (xs, xl) = (grid.x.starts[c], grid.x.lengths[c]);
-                let (zt, zsh) = with_bounded_media_pool(world_size, || {
-                    let (yt, ysh) = slice_axis_f32(z_f32, shape, -2, ys / ratio, yl / ratio)?;
-                    slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)
-                })
-                .map_err(|e| tiled_err("slice_tile", e))?;
-                let h = decode_tile_batch(req, state, &zt, &zsh).await?;
-                let (sh, f32s) = (h.shape().to_vec(), h.to_f32()?);
-                let a = match acc.as_mut() {
-                    Some(a) => a,
-                    None => acc.insert(SpatialTileAccumulator::new(grid.clone(), plan.blend_mode, &sh)?),
-                };
-                a.push_tile(r, c, &f32s, &sh)?;
-            }
-        }
-        return Ok(acc.expect("grid has >= 2 tiles").finish());
-    }
-
-    let flat_tiles = with_bounded_media_pool(world_size, || {
-        let mut tiles = Vec::with_capacity(grid.num_tiles());
-        for (&ys, &yl) in grid.y.starts.iter().zip(&grid.y.lengths) {
-            for (&xs, &xl) in grid.x.starts.iter().zip(&grid.x.lengths) {
-                let (yt, ysh) = slice_axis_f32(z_f32, shape, -2, ys / ratio, yl / ratio)?;
-                tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
-            }
-        }
-        Ok::<_, strassen_media::MediaError>(tiles)
-    })
-    .map_err(|e| tiled_err("slice_tiles", e))?;
-
-    if grid.all_tiles_same_size() {
-        let (batched, bsh) = with_bounded_media_pool(world_size, || {
-            let refs: Vec<(&[f32], &[usize])> = flat_tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-            concat_axis_f32(&refs, 0)
+    let (mut rows, mut whole) = (TileRows::new(grid.clone(), plan.blend_mode, shape[0]), Whole::default());
+    decode_tiles(req, plan, &grid, (z, shape), state, decode_tile_batch, |_, tiles| {
+        with_bounded_media_pool(world_size, || {
+            rows.push(&tiles, |band| {
+                whole.place(&band, height);
+                Ok(())
+            })
         })
-        .map_err(|e| tiled_err("concat_tiles", e))?;
-        let out_h = run_chunked_tile_batch_host(req, &batched, &bsh, plan.tile_batch_size, state, decode_tile_batch).await?;
-        return with_bounded_media_pool(world_size, || {
-            if batch == 1 {
-                stitch_host_tiles(&out_h, &grid, plan.blend_mode)
-            } else {
-                let (out_f32, out_sh) = (out_h.to_f32()?, out_h.shape().to_vec());
-                let split: AuthorResult<Vec<_>> = (0..flat_tiles.len())
-                    .map(|i| slice_axis_f32(&out_f32, &out_sh, 0, i * batch, batch).map_err(|e| tiled_err("split_tiles", e)))
-                    .collect();
-                stitch_decoded_tile_list(&split?, &grid, plan.blend_mode)
-            }
-        });
-    }
-
-    let mut decoded = Vec::with_capacity(flat_tiles.len());
-    for (td, ts) in &flat_tiles {
-        let h = run_chunked_tile_batch_host(req, td, ts, plan.tile_batch_size, state, decode_tile_batch).await?;
-        let sh = h.shape().to_vec();
-        decoded.push((h.to_f32()?, sh));
-    }
-    with_bounded_media_pool(world_size, || stitch_decoded_tile_list(&decoded, &grid, plan.blend_mode))
+    })
+    .await?;
+    whole.done().ok_or_else(|| tiled_err("decode", "no tiles"))
 }
 
 /// Layer 1: Single-clip / single-rank 2D spatial tiled decode with VRAM probe, `MemoryPhase`
@@ -774,221 +542,112 @@ impl SliceFrameLayout {
     }
 }
 
-fn emit_ncthw_f32_to_rgb8(
-    piece: (Vec<f32>, Vec<usize>),
-    rem: usize,
-    mean: [f32; 3],
-    std: [f32; 3],
-) -> AuthorResult<Option<Rgb8FrameChunk>> {
-    if rem == 0 {
-        return Ok(None);
-    }
-    let take = piece.1[2].min(rem);
-    let ready = if take == piece.1[2] {
-        piece
-    } else {
-        slice_axis_f32(&piece.0, &piece.1, 2, 0, take).map_err(|e| tiled_err("slice_rgb8", e))?
-    };
-    let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
-    let data = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w, mean, std).map_err(|e| tiled_err("denorm_rgb8", e))?;
-    Ok(Some(Rgb8FrameChunk { num_frames: t, height: h, width: w, data }))
-}
-
-/// Completed boundary tensors and tail chunks returned by [`WindowSliceAssembler::finish`].
-struct SliceFinish {
-    head_f32: Option<(Vec<f32>, Vec<usize>)>,
-    tail_chunks: Vec<Rgb8FrameChunk>,
-    tail_f32: Option<(Vec<f32>, Vec<usize>)>,
-}
-
-/// Stateful per-rank streaming assembler for [`CausalTemporalDecodePlan`] windows.
-struct WindowSliceAssembler {
-    plan: CausalTemporalDecodePlan,
-    slice: TemporalWindowSlice,
-    pixel_mean: [f32; 3],
-    pixel_std: [f32; 3],
-    next_win: usize,
-    trimmed0_len: usize,
-    has_ov: bool,
-    prev_ov: Option<(Vec<f32>, Vec<usize>)>,
-    head_f32: Option<(Vec<f32>, Vec<usize>)>,
-}
-
-impl WindowSliceAssembler {
-    fn new(plan: CausalTemporalDecodePlan, slice: TemporalWindowSlice, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Self {
-        let (trimmed0_len, _, has_ov) = window_frame_geometry(&plan);
-        Self { plan, slice, pixel_mean, pixel_std, next_win: slice.window_start, trimmed0_len, has_ov, prev_ov: None, head_f32: None }
-    }
-
-    fn push_clip(&mut self, clip: Vec<f32>, clip_sh: Vec<usize>) -> AuthorResult<Vec<Rgb8FrameChunk>> {
-        if self.next_win >= self.slice.window_end {
-            return Err(tiled_err("assembler", format!("rank {} extra clip past {}", self.slice.rank, self.slice.window_end)));
-        }
-        let w = self.next_win;
-        self.next_win += 1;
-        let num_sub = usize::from(self.plan.token_drop > 0) + 1;
-        let mut chunks = Vec::new();
-        for j in 0..num_sub {
-            let f_start = j * self.plan.chunk_num_frames;
-            let raw_len = (f_start + self.plan.chunk_num_frames).min(clip_sh[2]).saturating_sub(f_start);
-            if raw_len <= self.plan.frame_pre_padding {
-                continue;
-            }
-            let trimmed = slice_axis_f32(&clip, &clip_sh, 2, f_start + self.plan.frame_pre_padding, raw_len - self.plan.frame_pre_padding)
-                .map_err(|e| tiled_err("assembler", e))?;
-            if j == 0 {
-                let rem = self.plan.output_frames.saturating_sub(w.saturating_mul(self.trimmed0_len));
-                if self.slice.rank > 0 && w == self.slice.window_start && self.has_ov && self.plan.frame_overlap > 0 {
-                    if rem > 0 {
-                        let head_len = self.plan.frame_overlap.min(trimmed.1[2]);
-                        self.head_f32 = Some(if head_len == trimmed.1[2] {
-                            trimmed.clone()
-                        } else {
-                            slice_axis_f32(&trimmed.0, &trimmed.1, 2, 0, head_len).map_err(|e| tiled_err("assembler", e))?
-                        });
-                        let mid_len = trimmed.1[2].min(rem).saturating_sub(head_len);
-                        if mid_len > 0 {
-                            let mid = slice_axis_f32(&trimmed.0, &trimmed.1, 2, head_len, mid_len).map_err(|e| tiled_err("assembler", e))?;
-                            if let Some(ch) = emit_ncthw_f32_to_rgb8(mid, mid_len, self.pixel_mean, self.pixel_std)? {
-                                chunks.push(ch);
-                            }
-                        }
-                    }
-                } else {
-                    let piece = match self.prev_ov.take() {
-                        Some((ob, osh)) => blend_f32(&ob, &osh, &trimmed.0, &trimmed.1, self.plan.frame_overlap, -3).map_err(|e| tiled_err("assembler", e))?,
-                        None => trimmed,
-                    };
-                    if let Some(ch) = emit_ncthw_f32_to_rgb8(piece, rem, self.pixel_mean, self.pixel_std)? {
-                        chunks.push(ch);
-                    }
-                }
-            } else {
-                self.prev_ov = Some(trimmed);
-            }
-        }
-        Ok(chunks)
-    }
-
-    fn finish(mut self) -> AuthorResult<SliceFinish> {
-        if self.next_win != self.slice.window_end {
-            return Err(tiled_err("assembler", format!("rank {} finished at {} != {}", self.slice.rank, self.next_win, self.slice.window_end)));
-        }
-        let (mut tail_chunks, mut tail_f32) = (Vec::new(), None);
-        if let Some(ov) = self.prev_ov.take() {
-            if self.slice.window_end == self.plan.windows.len() {
-                let rem = self.plan.output_frames.saturating_sub(self.plan.windows.len().saturating_mul(self.trimmed0_len));
-                if let Some(ch) = emit_ncthw_f32_to_rgb8(ov, rem, self.pixel_mean, self.pixel_std)? {
-                    tail_chunks.push(ch);
-                }
-            } else if self.has_ov && self.plan.frame_overlap > 0 && self.plan.output_frames > self.slice.window_end.saturating_mul(self.trimmed0_len) {
-                tail_f32 = Some(ov);
-            }
-        }
-        Ok(SliceFinish { head_f32: self.head_f32.take(), tail_chunks, tail_f32 })
-    }
-}
-
 struct SliceStitchOutput {
     emitted_rgb8_frames: usize,
     head_f32: Option<(Vec<f32>, Vec<usize>)>,
     tail_f32: Option<(Vec<f32>, Vec<usize>)>,
 }
 
-enum SliceWorkerOut {
-    Window(Vec<Rgb8FrameChunk>),
-    Finished(SliceFinish),
+enum Stitched {
+    Frames(Rgb8FrameChunk),
+    Last(LastFrames),
 }
 
-struct SliceStitchPipeline {
-    tx_in: Option<SyncSender<HostTensor>>,
-    rx_out: Option<Receiver<AuthorResult<SliceWorkerOut>>>,
+/// Makes frames of tiles on a thread of its own. One row of tiles may wait for it and one window's frames for the caller.
+struct Stitching {
+    tiles: Option<SyncSender<HostTensor>>,
+    made: Option<Receiver<AuthorResult<Stitched>>>,
     worker: Option<JoinHandle<()>>,
-    emitted_rgb8_frames: usize,
-    head_f32: Option<(Vec<f32>, Vec<usize>)>,
-    tail_f32: Option<(Vec<f32>, Vec<usize>)>,
+    out: SliceStitchOutput,
 }
 
-impl Drop for SliceStitchPipeline {
+impl Drop for Stitching {
     fn drop(&mut self) {
-        drop(self.tx_in.take());
-        drop(self.rx_out.take());
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
+        drop(self.tiles.take());
+        drop(self.made.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
-impl SliceStitchPipeline {
-    fn spawn(
-        temporal: CausalTemporalDecodePlan,
-        slice: TemporalWindowSlice,
-        world_size: usize,
-        grid: TileGridPlan,
-        blend_mode: SpatialBlendMode,
-        pixel_mean: [f32; 3],
-        pixel_std: [f32; 3],
-    ) -> Self {
-        let (tx_in, rx_in) = std::sync::mpsc::sync_channel::<HostTensor>(1);
-        let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<AuthorResult<SliceWorkerOut>>(2);
+impl Stitching {
+    fn start(plan: &TiledVaePlan, grid: &TileGridPlan, mut frames: FramesOfBands, world_size: usize) -> Self {
+        let batch = TiledVaePlan::balanced_tile_batch(grid.num_tiles(), plan.tile_batch_size).max(1);
+        let (tiles, waiting) = std::sync::mpsc::sync_channel::<HostTensor>(grid.num_cols().div_ceil(batch));
+        let (done, made) = std::sync::mpsc::sync_channel(1);
+        let mut rows = TileRows::new(grid.clone(), plan.blend_mode, 1);
         let worker = std::thread::spawn(move || {
-            let mut asm = WindowSliceAssembler::new(temporal, slice, pixel_mean, pixel_std);
-            while let Ok(out_h) = rx_in.recv() {
-                let res = with_bounded_media_pool(world_size, || {
-                    let (clip, sh) = stitch_host_tiles(&out_h, &grid, blend_mode)?;
-                    Ok(SliceWorkerOut::Window(asm.push_clip(clip, sh)?))
+            while let Ok(tiles) = waiting.recv() {
+                let mut whole = Vec::new();
+                let stitched = with_bounded_media_pool(world_size, || {
+                    rows.push(&tiles, |band| {
+                        whole.extend(frames.push(band)?);
+                        Ok(())
+                    })
                 });
-                let err = res.is_err();
-                if tx_out.send(res).is_err() || err {
-                    return;
+                for made in whole.into_iter().map(|frames| Ok(Stitched::Frames(frames))).chain(stitched.err().map(Err)) {
+                    let failed = made.is_err();
+                    if done.send(made).is_err() || failed {
+                        return;
+                    }
                 }
             }
-            let _ = tx_out.send(with_bounded_media_pool(world_size, || Ok(SliceWorkerOut::Finished(asm.finish()?))));
+            let _ = done.send(with_bounded_media_pool(world_size, || frames.finish()).map(Stitched::Last));
         });
-        Self { tx_in: Some(tx_in), rx_out: Some(rx_out), worker: Some(worker), emitted_rgb8_frames: 0, head_f32: None, tail_f32: None }
+        let out = SliceStitchOutput { emitted_rgb8_frames: 0, head_f32: None, tail_f32: None };
+        Self { tiles: Some(tiles), made: Some(made), worker: Some(worker), out }
     }
 
-    fn apply<S>(&mut self, item: AuthorResult<SliceWorkerOut>, st: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
-        let chunks = match item? {
-            SliceWorkerOut::Window(c) => c,
-            SliceWorkerOut::Finished(fin) => {
-                self.head_f32 = fin.head_f32;
-                self.tail_f32 = fin.tail_f32;
-                fin.tail_chunks
+    fn take<S>(&mut self, made: AuthorResult<Stitched>, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
+        let frames = match made? {
+            Stitched::Frames(frames) => Some(frames),
+            Stitched::Last(LastFrames { head, frames, tail }) => {
+                (self.out.head_f32, self.out.tail_f32) = (head, tail);
+                frames
             }
         };
-        for ch in chunks {
-            self.emitted_rgb8_frames += ch.num_frames;
-            on_frames(st, ch)?;
+        if let Some(frames) = frames {
+            self.out.emitted_rgb8_frames += frames.num_frames;
+            on_frames(state, frames)?;
         }
         Ok(())
     }
 
-    fn drain_ready<S>(&mut self, st: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
-        while let Some(item) = self.rx_out.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.apply(item, st, on_frames)?;
+    fn take_ready<S>(&mut self, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
+        while let Some(made) = self.made.as_ref().and_then(|made| made.try_recv().ok()) {
+            self.take(made, state, on_frames)?;
         }
         Ok(())
     }
 
-    fn finish<S>(mut self, st: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<SliceStitchOutput> {
-        drop(self.tx_in.take());
-        let mut first_err = None;
-        if let Some(rx) = self.rx_out.take() {
-            for item in rx {
-                if first_err.is_none() && let Err(e) = self.apply(item, st, on_frames) {
-                    first_err = Some(e);
-                }
+    /// Waits while a row of tiles is waiting already. The frames that are ready are taken before, so the thread never waits for this one
+    /// while this one waits for it.
+    fn give<S>(&mut self, tiles: HostTensor, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<()> {
+        self.take_ready(state, on_frames)?;
+        if self.tiles.as_ref().is_none_or(|to| to.send(tiles).is_err()) {
+            self.take_ready(state, on_frames)?;
+            return Err(tiled_err("stitching", "its thread ended early"));
+        }
+        Ok(())
+    }
+
+    fn finish<S>(mut self, state: &mut S, on_frames: &mut impl FnMut(&mut S, Rgb8FrameChunk) -> AuthorResult<()>) -> AuthorResult<SliceStitchOutput> {
+        drop(self.tiles.take());
+        let mut first = None;
+        for made in self.made.take().into_iter().flatten() {
+            if first.is_none() {
+                first = self.take(made, state, on_frames).err();
             }
         }
-        let join = self.worker.take().map(JoinHandle::join);
-        if let Some(e) = first_err {
-            return Err(e);
+        let ended = self.worker.take().map(JoinHandle::join);
+        if let Some(error) = first {
+            return Err(error);
         }
-        if matches!(join, Some(Err(_))) {
-            return Err(tiled_err("SliceStitchPipeline", "background stitch worker panicked"));
+        if matches!(ended, Some(Err(_))) {
+            return Err(tiled_err("stitching", "its thread panicked"));
         }
-        Ok(SliceStitchOutput { emitted_rgb8_frames: self.emitted_rgb8_frames, head_f32: self.head_f32.take(), tail_f32: self.tail_f32.take() })
+        Ok(SliceStitchOutput { emitted_rgb8_frames: self.out.emitted_rgb8_frames, head_f32: self.out.head_f32.take(), tail_f32: self.out.tail_f32.take() })
     }
 }
 
@@ -1014,59 +673,40 @@ where
         .map_err(|e| tiled_err("pad_temporal", e))?;
     let (zp, zpsh): (&[f32], &[usize]) = z_pad.as_ref().map_or((z_denorm, &shape), |(b, s)| (b, s));
     let world_size = req.distributed().rank().world_size.max(1);
-    let pipelined = plan.spatial_grid()?.filter(|g| g.all_tiles_same_size() && (plan.blend_mode == SpatialBlendMode::EndpointRamp || plan.tile_batch_size > 1));
-
-    if let Some(grid) = pipelined {
-        let ratio = plan.spatial_ratio;
-        let mut pipe = SliceStitchPipeline::spawn(temporal.clone(), slice, world_size, grid.clone(), plan.blend_mode, plan.pixel_mean, plan.pixel_std);
-        for win in &temporal.windows[slice.window_start..slice.window_end] {
-            req.check_cancelled()?;
-            pipe.drain_ready(state, on_frames)?;
-            let (batched, bsh) = with_bounded_media_pool(world_size, || {
-                let (zw, zwsh) = slice_axis_f32(zp, zpsh, 2, win.latent_start, win.latent_len())?;
-                let mut tiles = Vec::with_capacity(grid.num_tiles());
-                for (&ys, &yl) in grid.y.starts.iter().zip(&grid.y.lengths) {
-                    for (&xs, &xl) in grid.x.starts.iter().zip(&grid.x.lengths) {
-                        let (yt, ysh) = slice_axis_f32(&zw, &zwsh, -2, ys / ratio, yl / ratio)?;
-                        tiles.push(slice_axis_f32(&yt, &ysh, -1, xs / ratio, xl / ratio)?);
-                    }
-                }
-                let refs: Vec<(&[f32], &[usize])> = tiles.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-                concat_axis_f32(&refs, 0)
-            })
-            .map_err(|e| tiled_err("slice_window_tiles", e))?;
-            let out_h = run_chunked_tile_batch_host(req, &batched, &bsh, plan.tile_batch_size, state, decode_tile_batch).await?;
-            if pipe.tx_in.as_ref().is_none_or(|tx| tx.send(out_h).is_err()) {
-                pipe.drain_ready(state, on_frames)?;
-                return Err(tiled_err("SliceStitchPipeline", "background stitch worker exited unexpectedly"));
-            }
-        }
-        return pipe.finish(state, on_frames);
-    }
-
-    let mut emitted = 0usize;
-    let mut asm = WindowSliceAssembler::new(temporal.clone(), slice, plan.pixel_mean, plan.pixel_std);
-    for win in &temporal.windows[slice.window_start..slice.window_end] {
-        req.check_cancelled()?;
-        let (zw, zwsh) = with_bounded_media_pool(world_size, || slice_axis_f32(zp, zpsh, 2, win.latent_start, win.latent_len()))
+    let grid = grid_of(plan, zpsh)?;
+    let frames = FramesOfBands::new(temporal.clone(), slice, plan.pix_h, plan.pixel_mean, plan.pixel_std);
+    let mut stitching = Stitching::start(plan, &grid, frames, world_size);
+    for window in &temporal.windows[slice.window_start..slice.window_end] {
+        let (z, z_shape) = with_bounded_media_pool(world_size, || slice_axis_f32(zp, zpsh, 2, window.latent_start, window.latent_len()))
             .map_err(|e| tiled_err("slice_window", e))?;
-        let (clip, clip_sh) = decode_spatial_clip_f32(req, plan, &zw, &zwsh, state, decode_tile_batch).await?;
-        for ch in with_bounded_media_pool(world_size, || asm.push_clip(clip, clip_sh))? {
-            emitted += ch.num_frames;
-            on_frames(state, ch)?;
-        }
+        decode_tiles(req, plan, &grid, (&z, &z_shape), state, decode_tile_batch, |state, tiles| stitching.give(tiles, state, on_frames)).await?;
     }
-    let fin = with_bounded_media_pool(world_size, || asm.finish())?;
-    for ch in fin.tail_chunks {
-        emitted += ch.num_frames;
-        on_frames(state, ch)?;
-    }
-    Ok(SliceStitchOutput { emitted_rgb8_frames: emitted, head_f32: fin.head_f32, tail_f32: fin.tail_f32 })
+    stitching.finish(state, on_frames)
 }
 
 // ============================================================================
 // 4. Bounded `<= 64 MiB` Direct P2P Gather & Layer-2 Distributed Entrypoint
 // ============================================================================
+
+fn emit_ncthw_f32_to_rgb8(
+    piece: (Vec<f32>, Vec<usize>),
+    rem: usize,
+    mean: [f32; 3],
+    std: [f32; 3],
+) -> AuthorResult<Option<Rgb8FrameChunk>> {
+    if rem == 0 {
+        return Ok(None);
+    }
+    let take = piece.1[2].min(rem);
+    let ready = if take == piece.1[2] {
+        piece
+    } else {
+        slice_axis_f32(&piece.0, &piece.1, 2, 0, take).map_err(|e| tiled_err("slice_rgb8", e))?
+    };
+    let (t, h, w) = (ready.1[2], ready.1[3], ready.1[4]);
+    let data = denormalize_ncthw_to_rgb8_frames(&ready.0, t, h, w, mean, std).map_err(|e| tiled_err("denorm_rgb8", e))?;
+    Ok(Some(Rgb8FrameChunk { num_frames: t, height: h, width: w, data }))
+}
 
 struct FollowerSlicePayload {
     head_f32: Vec<f32>,
@@ -1349,6 +989,9 @@ where
         (None, None) => unreachable!("validated above"),
     };
 
+    if !my_slice.is_empty() {
+        let _ = req.memory_phase(MemoryPhase::NeedsRam { bytes: ram_of(&initial_plan, &temporal) });
+    }
     let (mut cur_plan, mut relieved, mut attempt) = (initial_plan, false, 0usize);
     let local_done = loop {
         req.check_cancelled()?;
@@ -1646,6 +1289,8 @@ where
             let temporal = plan.temporal.as_ref().ok_or_else(|| {
                 tiled_err("decode_tiled_distributed_to_mp4", "rank 0 missing temporal plan")
             })?;
+            let writer = mp4_writer_bytes(sink.mp4_cfg.width as usize, sink.mp4_cfg.height as usize, window_frame_geometry(temporal).0);
+            let _ = req.memory_phase(MemoryPhase::NeedsRam { bytes: ram_of(plan, temporal) + writer as u64 });
             ActiveMp4Sink::start(sink, temporal.output_frames)
         })();
         match init {
@@ -1765,6 +1410,7 @@ mod tests {
     use strassen::author::{AuthorSession, MemoryWeightResolver, OperationId, RequestSpec};
     use strassen::exec::ulysses::UlyssesRankConfig;
     use strassen::exec::{ExecError, HardwareBudget};
+    use strassen_media::tiling::stitch_tiles_f32;
 
     use super::*;
 
@@ -1949,6 +1595,23 @@ mod tests {
         assert_eq!(lens(7, 4), vec![1, 2, 2, 2]);
         assert_eq!(lens(7, 8), vec![1, 1, 1, 1, 1, 1, 1, 0]);
         assert_eq!(lens(21, 8), vec![2, 3, 3, 3, 3, 3, 2, 2]);
+    }
+
+    /// All tiles of a picture, given in batches that don't end with a row.
+    fn stitch_host_tiles(tiles: &HostTensor, grid: &TileGridPlan, mode: SpatialBlendMode) -> AuthorResult<(Vec<f32>, Vec<usize>)> {
+        let height = grid.y.starts.last().unwrap() + grid.y.lengths[0];
+        let (mut rows, mut whole) = (TileRows::new(grid.clone(), mode, 1), Whole::default());
+        let (count, bytes) = (tiles.shape()[0], tiles.bytes().len() / tiles.shape()[0]);
+        for start in (0..count).step_by(4) {
+            let mut shape = tiles.shape().to_vec();
+            shape[0] = 4.min(count - start);
+            let some = tiles.bytes()[start * bytes..(start + shape[0]) * bytes].to_vec();
+            rows.push(&HostTensor::from_raw(TensorDesc::contiguous(shape, tiles.dtype()), some)?, |band| {
+                whole.place(&band, height);
+                Ok(())
+            })?;
+        }
+        Ok(whole.done().unwrap())
     }
 
     #[test]
