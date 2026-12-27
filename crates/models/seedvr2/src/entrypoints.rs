@@ -10,7 +10,7 @@ use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{
-    ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio, picture_size,
+    ResolutionTier, fit_video_canvas_by_area, parse_reduced_aspect_ratio, picture_size,
 };
 use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::color::ColorCorrection;
@@ -95,7 +95,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     let src_w = decoded.frames[0].width;
     let src_h = decoded.frames[0].height;
     let (_, (canvas_w, canvas_h)) =
-        fit_video_canvas(src_w, src_h, plan.resolution, plan.aspect_ratio)
+        fit_video_canvas_by_area(src_w, src_h, plan.resolution, plan.aspect_ratio)
             .map_err(media_author_err)?;
 
     let work_dir = resolve_work_dir(req)?;
@@ -286,7 +286,7 @@ fn prepare_upscale_video(
         .as_ref()
         .filter(|p| p.width > 0 && p.height > 0)
         .and_then(|p| {
-            fit_video_canvas(p.width as usize, p.height as usize, resolution, aspect_ratio).ok()
+            fit_video_canvas_by_area(p.width as usize, p.height as usize, resolution, aspect_ratio).ok()
         })
         .map(|(_, canvas)| canvas)
         .unwrap_or_else(|| resolution.canvas());
