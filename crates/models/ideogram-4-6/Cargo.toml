@@ -1,6 +1,6 @@
 [package]
 name = "ideogram-4-6"
-description = "Ideogram 4.6 dev pure #[entrypoint] + req.sample package (9.28B 34-layer single-stream DiT, 529-tensor Diffusers split & 461-tensor Comfy fused layouts, 13-layer Qwen3-VL-8B Interleaved conditioning, FP64 MRoPE, V4_6_TURBO_12 CFG-free Euler schedule, raw AutoencoderKLFlux2 with (ph, pw, C) patchify, and drift-less Snapback editing)"
+description = "Ideogram 4.6 dev pure #[entrypoint] + req.sample package (9.28B 34-layer single-stream DiT, 529-tensor Diffusers split & 461-tensor Comfy fused layouts, 13-layer Qwen3-VL-8B Interleaved conditioning, FP64 MRoPE, V4_6_TURBO_12 CFG-free Euler schedule, raw AutoencoderKLFlux2 with (ph, pw, C) patchify)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

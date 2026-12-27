@@ -1,8 +1,7 @@
 //! Pure typed `#[entrypoint]` + `req.sample_resumable` implementation of Ideogram 4.6 dev
 //! (`_/ideogram-4-6`): ZERO raw request JSON, ZERO double-parsing, ONE immutable resolved layout
 //! shared by admission & execution, native 4×4 reference patchify (`32 px` stride up to 16 MP),
-//! `cr-497` step-boundary pause/resume, `cr-665` Workflow (1)/(2) `edit_frame`, and `cr-667`
-//! automatic drift-less localized edit snapback.
+//! `cr-497` step-boundary pause/resume, and `cr-665` Workflow (1)/(2) `edit_frame`.
 
 #![forbid(unsafe_code)]
 
@@ -49,9 +48,7 @@ use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, ImageDitPrepareSummary,
     ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
     TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, apply_in_place_edit_snapback_rgba8, image_dit_package,
-    load_full_res_edit_snapback_source, resolve_prepared_or, should_apply_in_place_edit_snapback,
-    vae_slot_mount,
+    active_primary_edit_frame, image_dit_package, resolve_prepared_or, vae_slot_mount,
 };
 
 use crate::config::{
@@ -705,17 +702,8 @@ async fn run_ideogram_entrypoint<'r>(
     let mut rgba_full = stretched_rgba8(&decoded, (eff_w, eff_h), layout.output)?;
     let (eff_w, eff_h) = layout.output;
 
-    // 7. Post-decode edit preservation / Snapback:
-    //    - Workflow (1) pure outpaint: crisp feathered `paste_original_rgba8`
-    //    - In-place edit / pure crop (`<edit:name>`): `cr-667` drift-less localized edit snapback
-    //    - Workflow (2) Edit + Canvas Expansion / plain multi-ref / T2I: raw output
-    let interior_preserve_post = has_references
-        && is_pure_outpaint(
-            layout.common.edit_frame,
-            &layout.common.effective_prompt,
-            layout.common.references.len(),
-        );
-    let rgba_out = if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
+    // 7. A pure outpaint pastes the original back, feathered. Everything else stays as the model made it (cr-667).
+    if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
         &outpaint_mask,
         &raw_edit_source,
         &layout.common.edit_frame,
@@ -735,29 +723,11 @@ async fn run_ideogram_entrypoint<'r>(
                 detail: e.to_string(),
             }
         })?;
-        rgba_full
-    } else if should_apply_in_place_edit_snapback(
-        layout.common.has_edit_target,
-        false,
-        interior_preserve_post,
-        layout.common.edit_frame,
-        has_references,
-    ) {
-        let src = load_full_res_edit_snapback_source(
-            req,
-            &layout.common.references[0].artifact_id,
-            layout.common.edit_frame,
-            "ideogram_4_6::edit_snapback",
-        )
-        .await?;
-        apply_in_place_edit_snapback_rgba8(&src, rgba_full, eff_w, eff_h, "ideogram-4-6")?
-    } else {
-        rgba_full
-    };
+    }
 
     req.set_output_meta("steps", serde_json::json!(layout.common.steps));
     req.set_output_meta("guidance", serde_json::json!(default_guidance()));
-    finish_rgba8_webp_output(req, rgba_out, eff_w, eff_h, None).await
+    finish_rgba8_webp_output(req, rgba_full, eff_w, eff_h, None).await
 }
 
 // ============================================================================
@@ -1197,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn edit_frame_workflow1_workflow2_pure_crop_and_in_place_snapback_gates() {
+    fn edit_frame_workflow1_locks_the_interior_and_workflow2_doesnt() {
         let pkg = package();
         let meta = PrepareMeta::default();
         let (_f, staged) = dummy_png_staged(1024, 512);
@@ -1247,17 +1217,6 @@ mod tests {
             )
             .unwrap();
         assert!(wf2.features.get("edit_preserve").is_none());
-
-        // Pure Crop (`x=0.25, w=0.5`) has NO `edit_preserve` outpaint lock, and enables cr-667 in-place snapback.
-        let crop_ef = EditFrame::rect(0.25, 0.0, 0.5, 1.0);
-        assert!(should_apply_in_place_edit_snapback(true, false, false, Some(crop_ef), true));
-        assert!(should_apply_in_place_edit_snapback(true, false, false, None, true));
-        // Outpaint Workflow 1 & 2 do NOT run cr-667 in-place snapback (WF1 uses paste_original; WF2 unlocked).
-        let outpaint_ef = EditFrame::rect(-0.25, 0.0, 1.5, 1.0);
-        assert!(!should_apply_in_place_edit_snapback(true, false, true, Some(outpaint_ef), true));
-        assert!(!should_apply_in_place_edit_snapback(true, false, false, Some(outpaint_ef), true));
-        // Plain reference (`has_edit_target == false`) does NOT run cr-667 snapback.
-        assert!(!should_apply_in_place_edit_snapback(false, false, false, None, true));
 
         // T2I noise uses stream 0; I2I uses deterministic non-zero reference-conditioned stream.
         let n_t2i = ideogram46_latent_noise_spec(42, 64, 128, &[]);

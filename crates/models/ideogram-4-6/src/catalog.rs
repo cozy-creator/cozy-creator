@@ -97,7 +97,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec {
         name: "diff_snapback",
-        reason: "The `diff_snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation.",
+        reason: "The `diff_snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place.",
     },
     RetiredFieldSpec {
         name: "instructions",
@@ -109,7 +109,7 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     },
     RetiredFieldSpec {
         name: "snapback",
-        reason: "The `snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation.",
+        reason: "The `snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place.",
     },
 ];
 
@@ -132,7 +132,7 @@ pub(super) const MODEL: ModelSpec = ModelSpec {
     id: "_/ideogram-4-6",
     aliases: &["_/ideogram-4.6", "_/ideogram46"],
     title: "Ideogram 4.6",
-    summary: "Cozy text-to-image and multi-reference editing with Ideogram 4.6 dev (12-step CFG-free + Snapback)",
+    summary: "Cozy text-to-image and multi-reference editing with Ideogram 4.6 dev (12-step CFG-free)",
     runtime: RuntimeKind::Strassen,
     family: "ideogram-4-6",
     application: "ideogram_4_6:app",

@@ -32,10 +32,9 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, ModelError, ResolvedImageRef, Result as ModelResult, StepCheckpointReader,
     StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest, TypedPrepareCtx, WeightSlots,
-    apply_in_place_edit_snapback_rgb8, checked_grid_area, detect_component_quant_lane,
-    estimate_reference_tokens, expect_flow_outpaint_host, load_full_res_edit_snapback_source,
-    prefetch_checkpoint_needs, reference_conditioned_seed, stage_image_references,
-    validate_ref_grids_tokens,
+    checked_grid_area, detect_component_quant_lane, estimate_reference_tokens,
+    expect_flow_outpaint_host, prefetch_checkpoint_needs, reference_conditioned_seed,
+    stage_image_references, validate_ref_grids_tokens,
 };
 use tensorfs::store::Checkpoint;
 
@@ -1791,9 +1790,6 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     /// Whether Workflow (1) pure outpaint pastes original interior pixels (`true`) or performs
     /// colour-only matching (`false`, when source was upscaled `> 1.25x`).
     pub(crate) outpaint_paste: bool,
-    /// Optional `(primary_ref_artifact_id, edit_frame, model_label)` for automatic drift-less
-    /// localized edit snapback (`cr-667`) on in-place `<edit:name>` runs (non-upscale, non-outpaint).
-    pub(crate) in_place_snapback: Option<(&'a str, Option<EditFrame>, &'a str)>,
 }
 
 pub(crate) async fn decode_and_finish_h3_image(
@@ -1833,15 +1829,6 @@ pub(crate) async fn decode_and_finish_h3_image(
         paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
             .map_err(|e| invalid_op("paste_original_rgba8", e))?;
         strassen_media::image::rgba8_to_rgb8(&rgba)
-    } else if let Some((ref_artifact_id, edit_frame, model_label)) = spec.in_place_snapback {
-        let src = load_full_res_edit_snapback_source(
-            req,
-            ref_artifact_id,
-            edit_frame,
-            "h3_image::edit_snapback",
-        )
-        .await?;
-        apply_in_place_edit_snapback_rgb8(&src, chunk.data, out_w, out_h, model_label)?
     } else {
         chunk.data
     };

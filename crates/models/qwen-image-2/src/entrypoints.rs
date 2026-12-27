@@ -43,10 +43,8 @@ use strassen_model::{
     ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
     ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    apply_in_place_edit_snapback_rgba8, image_dit_package, load_full_res_edit_snapback_source,
-    plan_image_dit_geometry, resolve_prepared_or,
-    should_apply_in_place_edit_snapback, vae_slot_mount, validate_ref_grids_tokens,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, image_dit_package,
+    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount, validate_ref_grids_tokens,
 };
 
 use crate::model::{
@@ -1324,19 +1322,14 @@ async fn run_qwen2_entrypoint<'r>(
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
     let (out_w, out_h) = (decoded.width, decoded.height);
     let mut rgba = decoded.into_rgba8();
-    let interior_preserve_post = !layout.upscale
-        && is_pure_outpaint(
-            layout.edit_frame,
-            &layout.effective_prompt,
-            layout.references.len(),
-        );
     if layout.upscale {
         // The model decodes transparency of its own; an upscale keeps its picture's outline.
         let picture = req.staged_image(&layout.references[0].artifact_id)?;
         let picture = req.open_image(&picture).await?;
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
-    } else if interior_preserve_post {
+    } else if is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, layout.references.len())
+    {
         if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
             outpaint_mask.as_deref(),
             edit_source.as_ref(),
@@ -1362,21 +1355,6 @@ async fn run_qwen2_entrypoint<'r>(
                 }
             })?;
         }
-    } else if should_apply_in_place_edit_snapback(
-        layout.has_edit_target,
-        layout.upscale,
-        interior_preserve_post,
-        layout.edit_frame,
-        !layout.references.is_empty(),
-    ) {
-        let src = load_full_res_edit_snapback_source(
-            req,
-            &layout.references[0].artifact_id,
-            layout.edit_frame,
-            "qwen_image_2::edit_snapback",
-        )
-        .await?;
-        rgba = apply_in_place_edit_snapback_rgba8(&src, rgba, out_w, out_h, "qwen-image-2")?;
     }
 
     tracing::info!(

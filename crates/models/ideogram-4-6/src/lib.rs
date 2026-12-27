@@ -11,8 +11,7 @@
 //!   denorm/unpatchify & 4×4 reference norm/patchify (`32 px` stride up to 16 MP, `<= 20480` ref
 //!   tokens) and automatic feathered tile step-down under 6 GiB VRAM caps.
 //! - 12-step CFG-free ascending logit-normal Euler (`V4_6_TURBO_12`) with `cr-497` step-boundary
-//!   pause/resume, `cr-665` Workflow (1)/(2) `edit_frame`, `cr-667` drift-less localized edit
-//!   snapback. An edit is stretched to multiples of 32 and back, as in the original, so it lies on its source.
+//!   pause/resume, and `cr-665` Workflow (1)/(2) `edit_frame`. An edit is stretched to multiples of 32 and back, as in the original, so it lies on its source.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
