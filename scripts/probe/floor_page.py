@@ -18,7 +18,10 @@ class Page:
         note = s.page.locator(".no-room")
         try: return " | ".join(w for w in note.first.inner_text(timeout=1000).split("\n") if w.strip()) if note.count() else ""
         except Exception: return ""
-    def shot(s, name): s.page.wait_for_timeout(500); s.page.screenshot(path=str(SHOTS / f"{name}.png")); say("picture", name)
+    def shot(s, name):
+        s.page.wait_for_timeout(500)
+        try: s.page.screenshot(path=str(SHOTS / f"{name}.png"), timeout=90000); say("picture", name)
+        except Exception as e: say("no picture", name, str(e)[:80])
     def coming(s): return [(a.get("display_label") or a["subject"], round(a["bytes_done"] / 1e9, 1), round(a["bytes_total"] / 1e9, 1)) for a in (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or [] if a["bytes_total"] > 1e8]
     def runs(s): return [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:220]) for r in s.p.runs() or []]
     def queued(s): return {q.get("name"): (q.get("no_room") or {}).get("line", "") for q in (s.p.cozy("status", "--json").json() or {}).get("queue") or []}
