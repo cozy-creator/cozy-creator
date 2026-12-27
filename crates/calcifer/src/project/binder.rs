@@ -2047,6 +2047,8 @@ impl<'a> Binder<'a> {
                 self.warn(format!("{of}'s {key} applies {}, so Cozy ignored {} and used the default.", declared.said(&when), shown(&given)));
             }
         }
+        // The length of what's made in as many goes as it takes.
+        let longest = crate::runs::goes::longest(self.call.callable, fields).filter(|_| self.call.pickup.is_none());
         for field in &declared.fields {
             let key = field.name.as_str();
             let Some(value) = fields.get_mut(key) else {
@@ -2062,6 +2064,7 @@ impl<'a> Binder<'a> {
             match field.ty.plain() {
                 Type::Int | Type::Float if value.is_number() => {
                     let (low, high) = limits(field);
+                    let high = longest.filter(|(length, _)| *length == key).map(|(_, most)| most).or(high);
                     let at = value.as_f64().unwrap_or_default();
                     let held = at.clamp(low.unwrap_or(f64::NEG_INFINITY), high.unwrap_or(f64::INFINITY));
                     if held != at {
@@ -2885,7 +2888,7 @@ mod tests {
 
         // 1. MiniMax-H3-Image (`dialect: "natural"`): realistic Qwen-4 prose rewrite survives with
         //    ZERO warnings and is NOT wrapped in H3 Video 6-section headers.
-        let h3_img_rewrite = "<Picture 1> is <Subject 1>, showing two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 2>. The woman shown in <Picture 4> is <Subject 3>. The target image shows <Subject 2> seated in a headlock held by <Subject 3> inside a dimly lit stone dungeon with zero watermarks.";
+        let h3_img_rewrite = "<Picture 1> shows two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 1>. The woman shown in <Picture 4> is <Subject 2>. The target image edits <Picture 1> so that <Subject 1> is seated in a headlock held by <Subject 2> inside a dimly lit stone dungeon with zero watermarks.";
         let h3_ok = bind_tool(
             "minimax-h3-image",
             "generate",

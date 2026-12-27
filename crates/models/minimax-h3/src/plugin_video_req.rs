@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::{
     EditInput, Fl2vaSegmentInput, GenerateInput, H3EditMode, H3Quality, Ref2vaSegmentInput,
-    RegenerateShotInput, RetakeInput, UpscaleInput,
+    RegenerateShotInput, RetakeInput, UpscaleInput, VideoCompositeMode,
 };
 use cozy_model_catalog::models::orbit::{OrbitInput, OrbitLoopMode as CatalogOrbitLoopMode};
 use cozy_plugin_spec::{AspectRatio, MediaKind, StagedMedia};
@@ -235,13 +235,11 @@ impl PickupRequest {
         CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
     }
 
-    /// Whether a take's latents carry all that its video would: the picture at the size the pickup works at, and the sound where
-    /// it's to go on. An edit that keeps its source's sound leaves none.
-    fn holds_as_much(held: &AVContext, take: Option<&MediaSource>, sound: bool) -> bool {
-        let Some(take) = take else { return true };
-        let size = take.probe_video_dimensions().and_then(|(width, height)| clip_canvas_size(width, height).ok());
+    /// Whether a take's latents hold its picture at the size the pickup works at. Sound that they lack, as an edit's that keeps
+    /// its source's, comes from the take.
+    fn holds_picture(held: &AVContext, take: Option<&MediaSource>) -> bool {
+        let size = take.and_then(MediaSource::probe_video_dimensions).and_then(|(width, height)| clip_canvas_size(width, height).ok());
         size.is_none_or(|size| held.canvas() == Some((size.height, size.width)))
-            && (!sound || held.audio.is_some() || take.probe_video_has_audio() == Some(false))
     }
 
     /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
@@ -269,7 +267,7 @@ impl PickupRequest {
                 }
                 _ => None,
             };
-            if held.as_ref().is_none_or(|held| Self::holds_as_much(held, take_video.as_ref(), carry_audio)) {
+            if held.as_ref().is_none_or(|held| Self::holds_picture(held, take_video.as_ref())) {
                 carry_frames = held.map_or(carry_frames, |held| held.carry().head_frames());
                 continuation = Some(ContinuationRequest { source, carry_frames, carry_audio });
             }
@@ -330,6 +328,8 @@ pub struct MinimaxH3Request {
     pub hear_source_audio: bool,
     /// Output audio axis (`cr-611`): denoise target audio tokens and decode through `AudioVAE`.
     pub generate_audio: bool,
+    /// Layered VFX compositing mode against the untouched native source plate (`xs-293` Phase 1).
+    pub composite: VideoCompositeMode,
     pub duration_s: u32,
     pub num_frames: u32,
     pub explicit_duration: bool,
@@ -700,7 +700,8 @@ fn resolve_duration_and_frames(
                  (got {d}); use `pickup` continuation for shots longer than {H3_MAX_DURATION_S} s"
             )));
         }
-        let aligned = frames_for_duration(d).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        // By its frames, not its whole seconds: a go of a longer shot ends where the next one begins.
+        let aligned = align_num_frames((raw_d * f64::from(H3_FPS)).round() as u32).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         let bounded = clamp_min_frames_with_warning(aligned, &format!("duration {d} s"), warnings);
         return Ok((d, bounded, explicit_duration));
     }
@@ -750,6 +751,7 @@ struct StandardH3Plan {
     explicit_steps: Option<i64>,
     hear_source_audio: bool,
     generate_audio: bool,
+    composite: VideoCompositeMode,
     quality: H3Quality,
     seed: u64,
     export_av_context: bool,
@@ -779,6 +781,7 @@ impl Default for StandardH3Plan {
             explicit_steps: None,
             hear_source_audio: false,
             generate_audio: true,
+            composite: VideoCompositeMode::Off,
             quality: H3Quality::Standard,
             seed: 42,
             export_av_context: true,
@@ -1074,6 +1077,7 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
         turbo,
         hear_source_audio,
         generate_audio,
+        composite: plan.composite,
         duration_s,
         num_frames,
         explicit_duration,
@@ -1210,6 +1214,7 @@ pub fn prepare_edit_request(
         requested_turbo: input.turbo,
         hear_source_audio: input.hear_source_audio,
         generate_audio: input.generate_audio,
+        composite: input.composite,
         quality: input.quality,
         seed: input.seed.unwrap_or(42),
         ..Default::default()
@@ -1534,6 +1539,7 @@ impl MinimaxH3Request {
             turbo,
             hear_source_audio: false,
             generate_audio: false,
+            composite: VideoCompositeMode::Off,
             duration_s,
             num_frames,
             explicit_duration: true,
@@ -1615,6 +1621,7 @@ impl MinimaxH3Request {
             turbo,
             hear_source_audio: false,
             generate_audio: false,
+            composite: VideoCompositeMode::Off,
             duration_s,
             num_frames,
             explicit_duration: true,
@@ -1723,6 +1730,7 @@ impl MinimaxH3Request {
         hints.set_feature("turbo", self.turbo);
         hints.set_feature("hear_source_audio", self.hear_source_audio);
         hints.set_feature("generate_audio", self.generate_audio);
+        hints.set_feature("composite", self.composite.as_wire_str());
         hints.set_feature("profile", self.profile.as_str());
         if let Some(backend) = self.attention_backend {
             hints.set_feature("attention_backend", backend.as_str());
@@ -2565,7 +2573,7 @@ mod tests {
         assert_eq!(context, None);
         assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
 
-        // Latents of another size than the pickup works at, or without the sound the video has, aren't gone on from.
+        // Latents of another size than the pickup works at aren't gone on from.
         let context = AVContext::decode_safetensors(&std::fs::read(&latents).unwrap()).unwrap();
         let of = |name: &str, args: &[&str]| {
             let made = dir.path().join(name);
@@ -2573,12 +2581,9 @@ mod tests {
             assert!(run.unwrap().success());
             MediaSource::Staged(made)
         };
-        let silent = of("silent.mp4", &["color=s=64x64:r=24:d=2"]);
-        assert!(PickupRequest::holds_as_much(&context, Some(&silent), true));
-        assert!(!PickupRequest::holds_as_much(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"])), true));
         let heard = of("heard.mp4", &["color=s=64x64:r=24:d=2", "-f", "lavfi", "-i", "sine=d=2"]);
-        assert!(!PickupRequest::holds_as_much(&context, Some(&heard), true));
-        assert!(PickupRequest::holds_as_much(&context, Some(&heard), false));
+        assert!(PickupRequest::holds_picture(&context, Some(&heard)));
+        assert!(!PickupRequest::holds_picture(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"]))));
 
         // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
         let phone = dir.path().join("phone.mp4");
@@ -3167,5 +3172,37 @@ mod tests {
         assert!(bare_bridge.effective_prompt.contains("overall_soundscape:\nN/A"));
         assert!(bare_bridge.effective_prompt.contains("non_diegetic_music:\nN/A"));
         assert!(!bare_bridge.effective_prompt.contains("integrated_multimodal_description:"));
+    }
+
+    #[test]
+    fn edit_composite_mode_threads_through_request_and_hints() {
+        for (raw, expected) in [
+            (None, VideoCompositeMode::Off),
+            (Some("off"), VideoCompositeMode::Off),
+            (Some("auto"), VideoCompositeMode::Auto),
+            (Some("on"), VideoCompositeMode::On),
+        ] {
+            let mut payload = json!({
+                "plate": "plate_vid",
+                "edit": "character_swap",
+                "prompt": "Replace the dancer on the right."
+            });
+            if let Some(mode) = raw {
+                payload["composite"] = json!(mode);
+            }
+            let input = EditInput::from_wire_value(payload).expect("parse EditInput");
+            let MinimaxH3PreparedRequest::Standard(req) =
+                prepare_edit_request(&input, (None, None)).expect("prepare edit")
+            else {
+                panic!("expected Standard");
+            };
+            assert_eq!(req.composite, expected);
+            let mut hints = EntrypointPrepareHints::typed("edit");
+            req.populate_hints_features(&mut hints);
+            assert_eq!(
+                hints.features.get("composite"),
+                Some(&serde_json::json!(expected.as_wire_str()))
+            );
+        }
     }
 }

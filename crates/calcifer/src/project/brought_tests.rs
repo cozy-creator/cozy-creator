@@ -132,6 +132,37 @@ async fn a_file_is_finished_by_what_it_holds() {
     off(&away.api).await;
 }
 
+/// Its row in the machine's queue goes with it, whether it's here or broke off, and who found it there hears so (cl-1761). Here it began to come
+/// as its run still went, and is over before anybody looks at it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_that_is_over_leaves_the_queue() {
+    for breaks in [false, true] {
+        let away = Away::large(&format!("leaves-the-queue-{breaks}")).await;
+        let state = |state: &str| RunOwner::of(&away.open, &away.api.calcifer).store().unwrap()
+            .journal_write(|tx| { tx.execute("UPDATE runs SET state = ?1", [state])?; Ok(()) }).unwrap();
+        let rows = || away.api.calcifer.operations_with("away", &[away.open.id.clone()]).len();
+        let sends = away.sends();
+        state("accepted");
+        let one = away.brings();
+        sends.send(away.bytes(0..THREE)).unwrap();
+        away.came(THREE).await;
+        assert_eq!(rows(), 0, "its run says what it does");
+        state("settled");
+        assert_eq!(rows(), 1);
+        let mut changes = away.api.calcifer.machines_changed();
+        changes.borrow_and_update();
+        if breaks {
+            one.abort();
+            assert!(one.await.unwrap_err().is_cancelled());
+        } else {
+            sends.send(away.bytes(THREE..FOUR)).unwrap();
+            assert_eq!(one.await.unwrap(), Ok(()));
+        }
+        assert_eq!((rows(), changes.has_changed().unwrap()), (0, true));
+        off(&away.api).await;
+    }
+}
+
 /// What reads a file that stays elsewhere takes its name, then has it fetched: it lands under that name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_that_stays_has_the_name_it_lands_under() {

@@ -168,7 +168,7 @@ async fn active_downloads(ctx: &Context, project_id: &str) -> Vec<serde_json::Va
     for machine in list.machines {
         let Some(status) = machine.status else { continue };
         for op in status.activity {
-            if op.kind != "download" {
+            if op.kind != api::calcifer::OperationKind::Download {
                 continue;
             }
             let target = if op.release.is_empty() {

@@ -239,7 +239,14 @@ pub fn schema(tools: &[Tool]) -> Value {
                 "generate":{"type":"array","items":{"type":"object","required":["id","start","end","prompt","cut"],
                     "additionalProperties":false,"properties":{"id":{"type":"string","minLength":1},
                         "start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},
-                        "prompt":{"type":"string"},"cut":{"type":"boolean"}}}}
+                        "prompt":{"type":"string"},"cut":{"type":"boolean"},
+                        "same":{"type":["object","null"],"description":"What holds in all of a long shot, as Qwen-4 divided it","additionalProperties":false,
+                            "properties":{"look":{"type":"string"},"people":{"type":"array","items":{"type":"string"}},"place":{"type":"string"},
+                                "light":{"type":"string"},"camera":{"type":"string"},"sound":{"type":"string"},"music":{"type":"string"}}},
+                        "segments":{"type":["array","null"],"description":"What happens in each part of a long shot. They fill it without gaps",
+                            "items":{"type":"object","required":["start","end","prompt"],"additionalProperties":false,
+                                "properties":{"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":1},
+                                    "prompt":{"type":"string"},"ends":{"type":"string"}}}}}}}
             }
         })),
         ("character".to_owned(), json!({
@@ -323,6 +330,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
+            "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},
             "latents": {"type": "object", "readOnly": true},
             "fields": {"type": ["object", "null"], "readOnly": true, "description": "Recorded authoring fields with --full, null when unavailable"},
             "outputs": {"type": "object", "additionalProperties": {"type": "string"}, "readOnly": true},

@@ -285,7 +285,8 @@ pub(crate) fn bind_with_sealed(
 ) -> io::Result<()> {
     conn.execute(
         "INSERT INTO objects(actor,sha256,length,client_sealed) VALUES(?1,?2,?3,?4) \
-         ON CONFLICT(actor,sha256) DO UPDATE SET length=excluded.length, client_sealed=MAX(objects.client_sealed, excluded.client_sealed)",
+         ON CONFLICT(actor,sha256) DO UPDATE SET length=excluded.length, client_sealed=MAX(objects.client_sealed, excluded.client_sealed) \
+         WHERE length<>excluded.length OR client_sealed<excluded.client_sealed",
         params![actor, object.sha256, object.length, i64::from(client_sealed)],
     )
     .map_err(failed)?;
@@ -378,11 +379,16 @@ pub(crate) fn delete_object(
     Ok(DeleteObjectOutcome::Deleted { unreferenced })
 }
 
+/// A use is written down once a minute: a run that waits for room on its disk is asked for every few seconds, its files each time, and
+/// would take the last of that room by it (cl-1522).
+const USE_MS: i64 = 60_000;
+
 pub(crate) fn touch(conn: &Connection, object: &ObjectRef) -> io::Result<()> {
     crate::storage::check_digest("run object", &object.sha256, false)?;
     conn.execute(
-        "INSERT INTO object_uses(sha256,length,used_ms) VALUES(?1,?2,?3) ON CONFLICT(sha256) DO UPDATE SET used_ms=excluded.used_ms",
-        params![object.sha256, object.length, now_ms()],
+        "INSERT INTO object_uses(sha256,length,used_ms) VALUES(?1,?2,?3) \
+         ON CONFLICT(sha256) DO UPDATE SET used_ms=excluded.used_ms WHERE ABS(excluded.used_ms-used_ms)>=?4",
+        params![object.sha256, object.length, now_ms(), USE_MS],
     )
     .map_err(failed)?;
     Ok(())

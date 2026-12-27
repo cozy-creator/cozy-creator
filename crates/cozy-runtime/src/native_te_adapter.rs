@@ -1234,6 +1234,9 @@ impl StrassenNativeTeService {
         if let Some(pad_to) = pad_to_opt {
             enc_spec = enc_spec.with_pad_to(pad_to);
         }
+        if let Some(pid) = req.pad_position_id {
+            enc_spec = enc_spec.with_pad_position_id(pid);
+        }
 
         let cfg_for_depth = self.mounted.config_json_for_depth(depth);
         let tok_clone = self.mounted.tokenizer.clone();

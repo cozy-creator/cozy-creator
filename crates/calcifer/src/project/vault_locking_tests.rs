@@ -547,6 +547,36 @@ async fn a_lock_waits_for_no_machine() {
     }
 }
 
+/// Who tells of a change may have to wait for the project's session, which a lock has. What the lock tells of itself with is free meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn telling_of_a_change_holds_nothing_a_lock_needs() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "told", "one");
+    clocks_off(&vault.root);
+    // Open, its id is known without its session, but its revision isn't.
+    for (open, tells) in [(false, crate::events::project_settled as fn(&FsPath)), (false, crate::events::project_opened), (true, crate::events::project_changed)] {
+        let _open = open.then(|| api.projects.open(&api, &vault.root).unwrap());
+        let session = held(&vault.root).unwrap();
+        let locking = session.lock().unwrap();
+        let view = vault.mount.view.clone();
+        let telling = std::thread::spawn(move || tells(&view));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!telling.is_finished());
+        let (told, heard) = std::sync::mpsc::channel();
+        let id = vault.id.clone();
+        std::thread::spawn(move || {
+            crate::events::project_vault(&id, "locking");
+            told.send(()).unwrap();
+        });
+        let free = heard.recv_timeout(Duration::from_secs(10));
+        drop(locking);
+        telling.join().unwrap();
+        free.unwrap();
+    }
+}
+
 /// A save that begins as its project closes has nothing open there and waits for a turn it doesn't get: it keeps no project from closing. In
 /// one that isn't closing it's work to wait for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

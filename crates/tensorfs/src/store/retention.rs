@@ -514,7 +514,11 @@ fn shortfall(root: &Path, incoming: u64, leaves: u64) -> Result<u64> {
 /// The disk's free bytes under `root`, and the reserve no write takes: 2% of the disk, within 1 to 10 GiB.
 pub(super) fn room_on(root: &Path) -> Result<(u64, u64)> {
     let space = platform::durable::space(root).map_err(platform("measure space", root))?;
-    Ok((space.free, (space.total / 50).clamp(1 << 30, 10 << 30)))
+    Ok((space.free, kept_from_models(space.total)))
+}
+
+fn kept_from_models(total: u64) -> u64 {
+    (total / 50).clamp(1 << 30, 10 << 30)
 }
 
 fn touch(path: &Path) -> Result<()> {
@@ -590,6 +594,17 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Release);
         reader.join().unwrap();
         assert!(!store.root().join("holds").exists());
+    }
+
+    /// What a disk keeps free is there for a run's files, and keeps models from taking it: of a small disk models get nothing and files nearly
+    /// all, and of a large one files get 9 GiB more (cl-1522).
+    #[test]
+    fn a_runs_file_goes_where_a_model_is_refused() {
+        const MB: u64 = 1_000_000;
+        for (total, free, takes) in [(96 * MB, 88 * MB, true), (900 * MB, 893 * MB, true), (900 * MB, 6 * MB, false), (500_000 * MB, 5_000 * MB, true), (500_000 * MB, 900 * MB, false)] {
+            assert!(free < kept_from_models(total), "{total} {free}");
+            assert_eq!(free >= super::super::kept_from_files(total), takes, "{total} {free}");
+        }
     }
 
     #[test]

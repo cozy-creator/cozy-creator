@@ -1690,7 +1690,8 @@ fn a_step_on_a_gpu_has_no_second_room_for_what_it_keeps() {
     });
 }
 
-/// As a picture's references are read: a pass makes keys, and every step reads them all.
+/// As a picture's references are read: a pass makes keys, and every step reads them all, each in a block of its own. Outside of
+/// blocks they'd be copied into the plan. Only a card runs this.
 #[test]
 fn large_keys_are_held_once_and_read_where_they_lie() {
     const ROWS: usize = 5 << 16;
@@ -1746,9 +1747,11 @@ fn large_keys_are_held_once_and_read_where_they_lie() {
                     let x = req.zeros(TensorDesc::contiguous([1, NEW, D], DType::F32))?;
                     let done = block_on(req.sample(x, &sampler, keys, |o, x, _, keys| {
                         let mut sum = x;
-                        for key in keys {
-                            let all = o.concat(&[key, sum], 1)?;
-                            sum = o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)?;
+                        for (i, key) in keys.into_iter().enumerate() {
+                            sum = o.block(i, "layers", |o| {
+                                let all = o.concat(&[key, sum], 1)?;
+                                o.add(o.slice(all, 1, ROWS - NEW, NEW)?, o.slice(all, 1, ROWS, NEW)?)
+                            })?;
                         }
                         o.add(sum, o.scale(x, -1.0)?)
                     }))?;

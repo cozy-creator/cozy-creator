@@ -94,7 +94,9 @@ export type ModelTarget =
   | "qwen4/caption"
   | "qwen4/quantize"
   | "qwen4/write"
+  | "relayvsr/quantize"
   | "relayvsr/upscale"
+  | "seedvr2/quantize"
   | "seedvr2/upscale"
   | "seedvr2/upscale_image"
 ;
@@ -168,9 +170,11 @@ export const MODEL_TARGETS = {
     write: "qwen4/write",
   },
   relayvsr: {
+    quantize: "relayvsr/quantize",
     upscale: "relayvsr/upscale",
   },
   seedvr2: {
+    quantize: "seedvr2/quantize",
     upscale: "seedvr2/upscale",
     upscale_image: "seedvr2/upscale_image",
   },
@@ -640,6 +644,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     internal: false,
     aliases: ["qwen-4"],
   },
+  "relayvsr/quantize": {
+    target: "relayvsr/quantize",
+    package: "relayvsr",
+    function: "quantize",
+    title: "RelayVSR",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["relay-vsr"],
+  },
   "relayvsr/upscale": {
     target: "relayvsr/upscale",
     package: "relayvsr",
@@ -650,6 +665,17 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "video",
     internal: false,
     aliases: ["relay-vsr"],
+  },
+  "seedvr2/quantize": {
+    target: "seedvr2/quantize",
+    package: "seedvr2",
+    function: "quantize",
+    title: "SeedVR2 7B",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["seedvr2-7b", "seed-vr2"],
   },
   "seedvr2/upscale": {
     target: "seedvr2/upscale",
@@ -769,6 +795,7 @@ export interface MinimaxH3EditRequest {
   duration_s?: number | null;
   turbo?: boolean;
   quality?: "fast" | "standard" | "full";
+  composite?: "off" | "auto" | "on";
   seed?: number | null;
 }
 
@@ -954,6 +981,8 @@ export interface PromptEnhancerEnhanceRequest {
   target_model?: string | null;
   /** Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`). */
   aspect_ratio?: string | null;
+  /** Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`. */
+  canvas_expansion?: string | null;
   /** Optional negative prompt authored by the caller. */
   negative_prompt?: string | null;
   /** Optional video-plate edit mode when editing a video plate. */
@@ -970,6 +999,8 @@ export interface PromptEnhancerEnhanceRequest {
   loras?: string[];
   /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
   inferable_params?: JsonValue[];
+  /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
+  seed?: number | null;
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */
@@ -1255,6 +1286,14 @@ export interface Qwen4WriteRequest {
   draft_policy?: string | null;
 }
 
+/** Request payload for `relayvsr/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface RelayvsrQuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
+}
+
 /** Request payload for `relayvsr/upscale`: A video upscaled 4x by RelayVSR, then fitted to `resolution`. */
 export interface RelayvsrUpscaleRequest {
   video: ModelMediaInput;
@@ -1262,6 +1301,14 @@ export interface RelayvsrUpscaleRequest {
   seed?: number;
   aspect_ratio?: string | null;
   window_size?: number;
+}
+
+/** Request payload for `seedvr2/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface Seedvr2QuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
 }
 
 /** Request payload for `seedvr2/upscale`: A video restored and upscaled by SeedVR2 7B, preserving frame rate and audio. */
@@ -1333,7 +1380,9 @@ export interface ModelRequestMap {
   "qwen4/caption": Qwen4CaptionRequest;
   "qwen4/quantize": Qwen4QuantizeRequest;
   "qwen4/write": Qwen4WriteRequest;
+  "relayvsr/quantize": RelayvsrQuantizeRequest;
   "relayvsr/upscale": RelayvsrUpscaleRequest;
+  "seedvr2/quantize": Seedvr2QuantizeRequest;
   "seedvr2/upscale": Seedvr2UpscaleRequest;
   "seedvr2/upscale_image": Seedvr2UpscaleImageRequest;
 }
@@ -1444,9 +1493,11 @@ export interface CozyModels {
     readonly write: <TJson = JsonValue>(input?: Qwen4WriteRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly relayvsr: {
+    readonly quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
   readonly seedvr2: {
+    readonly quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
@@ -1522,9 +1573,11 @@ export function createModels(client: CozyClient): CozyModels {
       write: <TJson = JsonValue>(input?: Qwen4WriteRequest, options?: ModelCallOptions) => client.run<TJson>("qwen4/write", { ...options, input: toRawInput(input) }),
     },
     relayvsr: {
+      quantize: <TJson = JsonValue>(input: RelayvsrQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: RelayvsrUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("relayvsr/upscale", { ...options, input: toRawInput(input) }),
     },
     seedvr2: {
+      quantize: <TJson = JsonValue>(input: Seedvr2QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Seedvr2UpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale", { ...options, input: toRawInput(input) }),
       upscale_image: <TJson = JsonValue>(input: Seedvr2UpscaleImageRequest, options?: ModelCallOptions) => client.run<TJson>("seedvr2/upscale_image", { ...options, input: toRawInput(input) }),
     },

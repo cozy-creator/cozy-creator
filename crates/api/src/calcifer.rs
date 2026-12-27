@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{Digest, RunId};
 
+pub mod goes;
 mod heard;
 pub use heard::{Heard, News};
 pub mod inspect;
@@ -45,7 +46,7 @@ pub enum Kind {
 }
 
 /// Where a run goes: `local`, a machine's name, `any`, or `new:<sku>`, a new rental of that card.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 #[serde(from = "String", into = "String")]
 pub enum On {
@@ -97,6 +98,9 @@ pub struct SubmitRun {
     /// How its prompt was asked, where `spec` doesn't say.
     #[serde(default, skip_serializing_if = "AskedPrompt::is_empty")]
     pub prompt: AskedPrompt,
+    /// It's longer than its model makes in one go: `spec` is its first, and these are all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goes: Option<Box<goes::Goes>>,
 }
 
 /// `POST /v1/run-quotes`: what a `new` run would rent, and its price. `null` for a run that rents nothing: one Calcifer carries out itself.
@@ -566,6 +570,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Whether it's a shot that ended before all of it was made (`goes`).
+    pub fn short(&self) -> bool {
+        self.warnings.iter().any(|warning| warning.code == goes::SHORT)
+    }
+
     /// What a reader outside an encrypted project may know of one of its runs (cl-1242, the release coordinator's ruling): that it
     /// is there, its id and number, its kind, its machine, its state and times, and how many steps it has gone. Nothing its project
     /// wrote or chose: not its project's name, nor its key (`KEY-N` is made from that name), its tool, its stage, its outputs or their
@@ -1566,7 +1575,7 @@ pub struct Machine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
-    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
+    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it; `key_lost`: one whose key is gone).
     /// It takes no work; a rental is released, by itself or by the computer that ordered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<crate::machine::Broken>,
@@ -1641,6 +1650,9 @@ pub struct Machine {
     /// hold is what was asked, this what it runs (cl-1196).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unheld: Option<String>,
+    /// What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
 }
 
 /// A dev home's rental and the open RC's newest builds (cl-922).
@@ -1870,15 +1882,70 @@ impl MachineStatus {
     }
 }
 
-/// Weights arriving or a package's environment built on a machine (`machine::Operation`), and the runs waiting on it.
+/// What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    /// A model arrives on a machine.
+    Download,
+    /// A package is installed on a machine.
+    Install,
+    /// A run's result comes here from its machine, once the run has ended.
+    Result,
+    /// Files go to a machine ahead of the run that will read them.
+    Send,
+    Encrypt,
+    Decrypt,
+    /// An encrypted project and its copy on another computer are brought in step, or the copy comes here.
+    Sync,
+    /// A package goes to the Hub.
+    Publish,
+    /// This computer's Cozy.
+    Update,
+    /// What a newer machine or Cozy does and this one has no word for.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl OperationKind {
+    /// A machine's own word for it (`machine::Operation::kind`).
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "download" => Self::Download,
+            "install" => Self::Install,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Download => "download",
+            Self::Install => "install",
+            Self::Result => "result",
+            Self::Send => "upload",
+            Self::Encrypt => "encryption",
+            Self::Decrypt => "decryption",
+            Self::Sync => "sync",
+            Self::Publish => "publication",
+            Self::Update => "update",
+            Self::Other => "operation",
+        })
+    }
+}
+
+/// One thing that takes a while, a disk or a network: what a machine does (`machine::Operation`), with the runs waiting on it, or what
+/// Calcifer does itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Operation {
     /// The same for as long as it lasts.
     pub id: String,
-    /// `download` or `install`.
-    pub kind: String,
-    /// The model's repository (or provider source), or the package.
+    pub kind: OperationKind,
+    /// The model's repository (or provider source), the package, or what else it's about; empty: this reader may not know.
     pub subject: String,
     /// A download's release and components (none: the whole checkpoint), as its machine says: the download row says them.
     #[serde(default, skip_serializing_if = "String::is_empty")]

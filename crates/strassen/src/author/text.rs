@@ -134,6 +134,11 @@ pub struct TextEncode<'a> {
     pub special: SpecialTokens,
     pub drop_prefix: u32,
     pub pad_to: Option<u32>,
+    /// Optional constant position ID written to right-padded positions during in-graph padding
+    /// (e.g. `Some(1)` for Qwen3-VL / FLUX.3 Klein, matching Diffusers
+    /// `modular_pipelines/flux3/encoders.py`; `None` continues sequential positions for
+    /// standard causal models like Qwen3 / FLUX.2 Klein).
+    pub pad_position_id: Option<i32>,
     pub max_tokens: Option<u32>,
     pub overflow: Overflow,
 }
@@ -156,6 +161,7 @@ impl<'a> TextEncode<'a> {
             },
             drop_prefix: 0,
             pad_to: None,
+            pad_position_id: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
         }
@@ -175,6 +181,7 @@ impl<'a> TextEncode<'a> {
             },
             drop_prefix: 0,
             pad_to: None,
+            pad_position_id: None,
             max_tokens: None,
             overflow: Overflow::Truncate,
         }
@@ -213,6 +220,11 @@ impl<'a> TextEncode<'a> {
 
     pub fn with_pad_to(mut self, pad_to: u32) -> Self {
         self.pad_to = Some(pad_to);
+        self
+    }
+
+    pub fn with_pad_position_id(mut self, position_id: i32) -> Self {
+        self.pad_position_id = Some(position_id);
         self
     }
 
@@ -306,6 +318,13 @@ impl<'a> TextEncode<'a> {
         ]);
         h.update(&self.drop_prefix.to_le_bytes());
         h.update(&self.pad_to.unwrap_or(0).to_le_bytes());
+        match self.pad_position_id {
+            Some(pid) => {
+                h.update(&[1u8]);
+                h.update(&pid.to_le_bytes());
+            }
+            None => h.update(&[0u8]),
+        }
         h.update(&self.max_tokens.unwrap_or(0).to_le_bytes());
         h.update(&[self.overflow as u8]);
         h.finish()

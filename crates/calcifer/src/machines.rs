@@ -1911,6 +1911,7 @@ impl Machines {
         machine.rc = self.rc_follow(&row.name, frame.as_ref());
         machine.held = self.held_by_hand(&row.name);
         machine.unheld = self.unheld(&row.name, frame.as_ref());
+        machine.operations = self.calcifer.operations_with(&row.name, projects);
         let asked = match row.kind {
             MachineKind::Rental => store.rent_ask(&row.name).map_err(internal)?,
             _ => None,
@@ -2119,7 +2120,7 @@ impl Machines {
             packages.as_deref(),
         );
         Some(wire::Operation {
-            id:operation.id.clone(),kind:operation.kind.clone(),subject:operation.subject.clone(),release:operation.release.clone(),
+            id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
             started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,display_label,
@@ -2292,7 +2293,7 @@ impl Machines {
                         hub_pause = Duration::ZERO;
                     }
                 }
-                self.silent_after_update(&name);
+                self.broken_from_here(&name);
             }
             let ask = kind == MachineKind::Rental && (closing || unreachable);
             if ask && tokio::time::Instant::now() >= hub_at {
@@ -2673,11 +2674,12 @@ impl Machines {
         broken_in(name, lock(&self.seen).get(name)?)
     }
 
-    /// A rental silent since an update restarted it, past `UPDATE_RETURN_MS` (cl-977, cl-1374 §5):
+    /// A rental whose key is gone here (cl-1798), which nothing can be sent to any more, or one
+    /// silent since an update restarted it, past `UPDATE_RETURN_MS` (cl-977, cl-1374 §5):
     /// flagged broken on this computer (no new work placed, no Hub vouch sent) without forcing an
     /// end that would skip the output wait or destroy owed outputs. The Hub's silence rule ends a
     /// pod that is truly gone. Asked at each failed attempt to reach it, never on a timer.
-    fn silent_after_update(self: &Arc<Self>, name: &str) {
+    fn broken_from_here(self: &Arc<Self>, name: &str) {
         let Ok(Some(row)) = self.store().machine(name) else { return };
         if row.kind != MachineKind::Rental || row.state == MachineState::Ended {
             return;
@@ -2685,10 +2687,17 @@ impl Machines {
         let updating = self.store().updating(name).unwrap_or_default();
         let now = crate::store::now_ms();
         let said = {
+            // Its own key, not this computer's: without that nobody is signed in. A folder that can't be read just now has lost nothing.
+            let lost = row.key.extension().is_some_and(|kind| kind == "pem") && matches!(row.key.try_exists(), Ok(false));
             let mut seen = lock(&self.seen);
             let seen = seen.entry(name.to_owned()).or_default();
             let restarted = updating || seen.frame.as_ref().and_then(|f| f.update.as_ref()).is_some_and(|u| u.state == "running");
             match *seen.heard.get_or_insert(now) {
+                _ if lost && seen.silent.as_ref().is_none_or(|broken| broken.code != "key_lost") => {
+                    let said = "this computer has lost the key to it".to_owned();
+                    seen.silent = Some(v1::Broken { code: "key_lost".into(), message: said.clone() });
+                    said
+                }
                 heard if seen.silent.is_none() && restarted && now - heard >= UPDATE_RETURN_MS => {
                     let said = format!("it hasn't answered since an update restarted it {} ago", wire::clock(now - heard));
                     seen.silent = Some(v1::Broken { code: "silent_after_update".into(), message: said.clone() });
@@ -3969,6 +3978,7 @@ pub(crate) fn refusal(name: &str, e: LinkError) -> Error {
         )
         .next(format!("cozy machine show {name}")),
         LinkError::Held(message) => Error::new(Kind::Unavailable, "file_held", message),
+        LinkError::Full(message) => Error::new(Kind::Capacity, "machine_disk_full", message),
         LinkError::Broken { code, message } => Error::new(Kind::Unavailable, "machine_failed", format!("{name}: {message}"))
             .cause(code)
             .next(format!("cozy machine logs {name}")),
@@ -4435,9 +4445,11 @@ mod fitting_tests {
     }
 
     #[tokio::test]
-    async fn silent_after_update_flags_broken_without_forcing_end_or_skipping_output_wait() {
+    async fn a_rental_out_of_reach_is_broken_and_not_ended_for_it() {
         let dir = tempfile::tempdir().unwrap();
         let home = super::Home::under(&dir.path().join("home"));
+        std::fs::create_dir_all(home.keys()).unwrap();
+        std::fs::write(home.rental_key("pod-updating"), b"its key").unwrap();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
         let cfg = api::config::Config {
             hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
@@ -4483,7 +4495,7 @@ mod fitting_tests {
             );
         }
 
-        machines.silent_after_update("pod-updating");
+        machines.broken_from_here("pod-updating");
 
         // Must flag the rental broken (no new work placed, no Hub vouch)...
         let broken = machines.broken("pod-updating").expect("flagged broken");
@@ -4494,5 +4506,11 @@ mod fitting_tests {
             machines.pending_end("pod-updating").unwrap().is_none(),
             "silent_after_update must never force-end a rental or skip its output wait"
         );
+
+        // Without its key nothing will ever reach it (cl-1798): it's said, and what waits for it goes elsewhere.
+        std::fs::remove_file(home.rental_key("pod-updating")).unwrap();
+        machines.broken_from_here("pod-updating");
+        assert_eq!(machines.broken("pod-updating").unwrap().code, "key_lost");
+        assert!(machines.pending_end("pod-updating").unwrap().is_none());
     }
 }

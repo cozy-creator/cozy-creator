@@ -5,7 +5,7 @@ use api::{calcifer::{MachineKind, MachineState, On}, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Value, json};
 
-use super::{Placed, Project, Said, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::deep, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
+use super::{Placed, Project, Said, Walk, apply, folder::{self, File, Files, Version}, migrate_tests::build_test_api, plain_tests::{self, deep}, vault::locking_tests::{TestVault, VAULT_TEST_SERIAL, open_test_vault}};
 use crate::{api::{Api, follow_tests::accept_run}, outputs::saved_marks, placement, store::{Endpoint, MachineRow, RunFilter, RunJournal as _, Trust}};
 
 const MIB: u64 = 1 << 20;
@@ -281,10 +281,77 @@ fn a_waiting_render_goes_where_nothing_is_known_of_the_machine() {
     });
 }
 
-/// With 64 waiting ahead of it, one that turns out to need more isn't planned again: it's sent, for its machine to refuse, and doesn't get
-/// its turn again and again.
+/// Of more boxes than one plan looks at, rendered at once, each has its quote before it's sent (cl-1791): where none has room they all wait,
+/// and with room they all go.
 #[test]
-fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
+fn every_one_of_many_boxes_is_planned() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1000 * MIB);
+        let names: Vec<String> = (0..80).map(|n| format!("shot{n}")).collect();
+        let nodes: serde_json::Map<String, Value> = names.iter().map(|name| (name.clone(), json!({TOOL: {"prompt": "A lit street."}, "rewriter": "off"}))).collect();
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let ask = serde_json::from_value(json!({"names": names, "on": ["rental"]})).unwrap();
+        super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let sent = || project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.run > 0).count();
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(300), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        until("all wait", &|| {
+            assert_eq!(sent(), 0, "sent where nothing has room for it");
+            project.walker.lock().unwrap().unable.len() == names.len()
+        }).await;
+        rental(&api, "rental", 1, Some(4096 * MIB));
+        api.calcifer.machine_changed();
+        until("all are sent", &|| sent() == names.len()).await;
+        assert_eq!(project.walker.lock().unwrap().quotables.len(), names.len());
+        api.down().await.unwrap();
+    });
+}
+
+/// More boxes than one plan looks at wait for two busy machines: a box for a third, free one goes at once, and a question for the busy ones
+/// has its place before them (cl-1791).
+#[test]
+fn many_boxes_for_busy_machines_hold_up_no_others() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        for (n, name) in [(1, "one"), (2, "two"), (3, "free")] {
+            rental(&api, name, n, Some(4096 * MIB));
+            let mut frame = api.machines.frame(name).unwrap();
+            let runs = v1::Queued { run: "video".into(), function: "org/video/generate".into(), widths: vec![1], running: true, width: 1, gpu_at_unix_ms: 1_000, ..Default::default() };
+            frame.queue = Some(if name == "free" { vec![] } else { vec![runs] });
+            api.machines.stream_test_frame(name, frame);
+        }
+        let mut names: Vec<String> = (0..80).map(|n| format!("shot{n}")).collect();
+        let mut nodes: serde_json::Map<String, Value> = names.iter().map(|name| (name.clone(), json!({TOOL: {"prompt": "A lit street."}, "rewriter": "off"}))).collect();
+        nodes.insert("talk".into(), json!({"qwen4/write": {}}));
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"nodes": nodes}).to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let render = async |ask: Value| super::render(&api, &project.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{:?}", refused.0)).takes;
+        let sent = || project.folder.walk_now().unwrap().pending.values().filter(|pending| pending.run > 0).map(|pending| pending.asset.clone()).collect::<Vec<_>>();
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(60), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        let last = names.pop().unwrap();
+        render(json!({"names": names, "on": ["one", "two"]})).await;
+        until("64 have a place", &|| project.walker.lock().unwrap().placed.len() == 64).await;
+        let asked = render(json!({"names": ["talk"], "on": ["one", "two"], "question": "What's a lit street?"})).await;
+        until("the question has its place", &|| project.walker.lock().unwrap().placed.contains_key(&asked[0]) || sent().contains(&"talk".to_owned())).await;
+        render(json!({"names": [last], "on": ["free"]})).await;
+        until("the box for the free machine goes", &|| sent().contains(&last)).await;
+        assert!(!sent().iter().any(|name| names.contains(name)), "{:?}", sent());
+        api.down().await.unwrap();
+    });
+}
+
+/// With 64 waiting ahead of it, one that turns out to need more waits like them, and doesn't get its turn again and again.
+#[test]
+fn a_render_behind_many_that_wait_has_its_turn_once_more() {
     deep(async {
         let _serial = VAULT_TEST_SERIAL.lock().await;
         let root = tempfile::tempdir().unwrap();
@@ -317,15 +384,15 @@ fn a_render_behind_those_that_are_planned_has_its_turn_once_more() {
         until("the last is rewritten", &|| rewrites().len() == 2).await;
         let mut asked = rewrites();
         asked.sort_by_key(|run| run.number);
-        for (run, done) in asked.iter().zip([&(|| waiting(64)) as &(dyn Fn() -> bool + Sync), &|| sent() == ["last"]]) {
+        for (run, done) in asked.iter().zip([64, 65]) {
             let running = v1::RunState { id: run.id.to_string(), number: run.number, state: "running".into(), ..Default::default() };
             store.place(run.id.as_str(), "rental").unwrap();
             store.mark_sent(run.id.as_str(), "rental").unwrap();
             store.accept(run.id.as_str(), "rental", &running).unwrap();
             api.calcifer.ended_here(&run.id, Ok(json!({"prompt": format!("The rewriter's words, {}.", run.number)})));
-            until("a rewritten one is held or sent", done).await;
+            until("a rewritten one waits", &|| waiting(done)).await;
         }
-        assert_eq!(rewrites().len(), 2, "each is rewritten once, whatever turns it has");
+        assert!(rewrites().len() == 2 && sent().is_empty(), "each is rewritten once, whatever turns it has");
         api.down().await.unwrap();
     });
 }

@@ -13,9 +13,9 @@ use strassen::author::encode_f32_slice;
 use strassen::prelude::*;
 use strassen_media::image::RgbImage;
 use strassen_media::mask::{
-    AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout,
+    AlphaMatte, composite_on_rgb, composite_on_white, composite_rgba_cutout, refine_foreground_rgb,
 };
-use strassen_media::resize::bilinear_interpolate_planes_f32;
+use strassen_media::resize::resize_bilinear_planes_f32;
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
     SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx, WeightSlots, resolve_prepared_or,
@@ -181,7 +181,7 @@ async fn remove_background(
     }
 
     let resized_alpha =
-        bilinear_interpolate_planes_f32(&raw_alpha, 1, s, s, ih as usize, iw as usize, false)
+        resize_bilinear_planes_f32(&raw_alpha, 1, s, s, ih as usize, iw as usize)
             .map_err(media_author_err)?;
     let alpha =
         AlphaMatte::from_f32(iw as usize, ih as usize, resized_alpha).map_err(media_author_err)?;
@@ -194,16 +194,19 @@ async fn remove_background(
     let enc = image_encode_for(plan.output_mode, plan.output_format)?;
     let rgba_bytes = match plan.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
-            composite_rgba_cutout(&rgb_img, &alpha)
+            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            composite_rgba_cutout(&fg, &alpha)
                 .map_err(media_author_err)?
                 .data
         }
         BiRefNetOutputMode::WhiteBackground => {
-            let white = composite_on_white(&rgb_img, &alpha).map_err(media_author_err)?;
+            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            let white = composite_on_white(&fg, &alpha).map_err(media_author_err)?;
             strassen_media::image::rgb8_to_rgba8(&white.data)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
-            let comp = composite_on_rgb(&rgb_img, &alpha, bg).map_err(media_author_err)?;
+            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            let comp = composite_on_rgb(&fg, &alpha, bg).map_err(media_author_err)?;
             strassen_media::image::rgb8_to_rgba8(&comp.data)
         }
         BiRefNetOutputMode::AlphaMask => alpha

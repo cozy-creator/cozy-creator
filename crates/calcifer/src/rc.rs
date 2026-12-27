@@ -798,7 +798,7 @@ mod tests {
             agreed: None,
             stays: vec![],
             placed: false,
-            prompt: Default::default(),
+            prompt: Default::default(), goes: None,
             on: api::calcifer::On::Machine(machine.to_owned()),
             hub: String::new(),
             kind: api::calcifer::Kind::Call,

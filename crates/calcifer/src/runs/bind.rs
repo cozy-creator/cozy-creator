@@ -1422,7 +1422,20 @@ impl Binder<'_> {
 
     /// An omitted integer `seed` comes from the idempotency key, so a retried key rebuilds the
     /// same payload. An `int | None` seed is the package's to choose.
+    ///
+    /// Built-in `prompt-enhancer/*` omits `seed` by default so normal/speculative calls stay
+    /// deterministic (`seed: 0`) and hit Engine's LLM memoization cache, while explicit `seed`
+    /// overrides (e.g. Refresh `force: true`) pass through untouched (`cl-1740`).
     fn seed(&mut self) {
+        if self
+            .target
+            .trim()
+            .strip_prefix("_/")
+            .unwrap_or(self.target.trim())
+            .starts_with("prompt-enhancer/")
+        {
+            return;
+        }
         let declared = self
             .callable
             .field("seed")
@@ -2133,6 +2146,8 @@ fn validate_with_dropped(
             }
         }
     }
+    // The length of what's made in as many goes as it takes.
+    let longest = super::goes::longest(callable, document);
     for field in &callable.request.fields {
         match document.get_mut(&field.name) {
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
@@ -2143,7 +2158,16 @@ fn validate_with_dropped(
                     problems.push(format!("{err}."));
                 }
             }
-            Some(value) => problems.extend(check_field(field, value, &field.name)),
+            Some(value) => match longest.filter(|(length, _)| *length == field.name) {
+                Some((_, most)) => {
+                    let constraints = Constraints { le: Some(most), lt: None, ..field.constraints.clone() };
+                    problems.extend(check_field(&Field { constraints, ..field.clone() }, value, &field.name));
+                    if let Some(seconds) = value.as_f64().filter(|seconds| super::goes::within(callable, *seconds) < *seconds) {
+                        *value = super::goes::within(callable, seconds).into();
+                    }
+                }
+                None => problems.extend(check_field(field, value, &field.name)),
+            },
         }
     }
     if problems.is_empty()

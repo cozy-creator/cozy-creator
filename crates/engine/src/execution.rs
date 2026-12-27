@@ -6521,21 +6521,30 @@ pub(crate) mod tests {
             self.make_spare();
         }
 
+        /// Whoever looks now or next. Who comes after waits by itself: two on one pipe would share one answer.
         pub(crate) fn looked(&self) -> fs::File {
-            use std::os::unix::fs::OpenOptionsExt as _;
             let began = std::time::Instant::now();
             loop {
-                match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
-                    Ok(answer) => return answer,
+                match self.looks() {
+                    Ok(answer) => {
+                        self.again();
+                        return answer;
+                    }
                     Err(why) => assert!(began.elapsed().as_secs() < 10, "nothing looked at the folder: {why}"),
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
 
+        /// Whoever looks now, and who comes after on the same pipe (`again`).
+        pub(crate) fn looks(&self) -> io::Result<fs::File> {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0)
+        }
+
         /// `work` goes on while the folder is silent. Who looked at it meanwhile, each by itself.
         pub(crate) fn during<T>(&self, work: impl FnOnce() -> T) -> (T, Vec<fs::File>) {
-            use std::{os::unix::fs::OpenOptionsExt as _, sync::atomic::{AtomicBool, Ordering}};
+            use std::sync::atomic::{AtomicBool, Ordering};
             struct Done<'a>(&'a AtomicBool);
             impl Drop for Done<'_> {
                 fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
@@ -6545,7 +6554,7 @@ pub(crate) mod tests {
                 let looks = threads.spawn(|| {
                     let mut waiting = vec![];
                     while !done.load(Ordering::Relaxed) {
-                        match fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&self.0) {
+                        match self.looks() {
                             Ok(one) => { self.again(); waiting.push(one); }
                             Err(_) => std::thread::sleep(std::time::Duration::from_micros(200)),
                         }
@@ -6636,7 +6645,6 @@ pub(crate) mod tests {
                 });
                 for _ in 0..answered {
                     let unread = silent.looked();
-                    silent.again();
                     drop(unread);
                 }
                 let waiting = silent.looked();

@@ -301,7 +301,7 @@ async fn prepare_h3_upscale_on_request<'r>(
             let passthrough_path = work_dir.join("upscale-passthrough.mp4");
             let mp4_cfg =
                 Mp4StreamWriterConfig::new(&passthrough_path, src.orig_width, src.orig_height)
-                    .with_preset("ultrafast")
+                    .for_keeping()
                     .with_fps_rational(src.fps.0, src.fps.1);
             mux_rgb8_mp4_bytes(
                 mp4_cfg,
@@ -572,7 +572,7 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
     let out_mp4_path = local.work_dir.join("minimax-h3-upscale.mp4");
     let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
-        .with_preset("ultrafast")
+        .for_keeping()
         .with_fps_rational(local.src.fps.0, local.src.fps.1);
     let target_frames = local.src.orig_frames.max(1);
     let sink = DistributedMp4Sink::new(mp4_cfg)
