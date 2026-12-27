@@ -12,7 +12,7 @@ while time.time() - t < 420 and not ran(s.runs()):
     for n in s.page.locator(".note-stack").all_inner_texts():
         if "removed" in n and n not in seen: seen.add(n); say(f"{time.time() - t:.0f} s, the bell:", n.replace("\n", " | ")); s.shot("old-bell")
     s.page.wait_for_timeout(300)
-say("after:", names(), s.runs(), f"{s.vol.free():.1f} GB free"); check("it ran, and old models went for it", bool(ran(s.runs())) and "cyberdelia/cyberrealistic-xl" not in names(), names()); check("the one it reads itself stayed", any("texture-fix-vae" in n for n in names()), names()); check("the bell says it", sum("removed" in x for x in seen) == 2, seen); check("50 GB stay free", s.vol.free() >= 50, s.vol.free())
+say("after:", names(), s.runs(), f"{s.vol.free():.1f} GB free"); check("it ran, and old models went for it", bool(ran(s.runs())) and "cyberdelia/cyberrealistic-xl" not in names(), names()); check("the one it reads itself stayed", any("texture-fix-vae" in n for n in names()), names()); check("the bell says it", sum(x.count(" removed, ") for x in seen) == 2, seen); check("50 GB stay free", s.vol.free() >= 50, s.vol.free())
 p = s.page
 p.locator(".notes-bell").click(); p.wait_for_timeout(700); s.shot("old-history"); say("the bell's list:", [x.replace("\n", " | ") for x in p.locator(".note-history, .notes-history, [role=dialog]").all_inner_texts()][:3]); p.keyboard.press("Escape"); p.wait_for_timeout(400)
 p.locator(".tab, [data-machine]", has_text="local").first.click(); p.wait_for_timeout(600); p.get_by_role("link", name="Details").or_(p.get_by_role("button", name="Details")).first.click(); p.wait_for_timeout(1500)
@@ -20,5 +20,5 @@ rows = p.locator('ul[aria-label="Done"] li'); say("rows:", [x.replace("\n", " | 
 rows.first.scroll_into_view_if_needed(); p.wait_for_timeout(300); s.shot("old-row"); s.vol.leave(120); p.wait_for_timeout(2500)
 again = rows.filter(has_text="FLUX.3 Klein").get_by_role("button", name="Download again"); again.click(); t = time.time(); going = None
 while time.time() - t < 60 and not going: going = next((o for o in ((s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status") or {}).get("activity") or [] if "klein" in o["subject"]), None); time.sleep(.5)
-check("Download again brings it back", bool(going), going); s.shot("old-again")
+check("Download again brings back what went, and no more", bool(going) and abs((going["bytes_total"] + going.get("bytes_here", 0)) / 1e9 - 7.6) < .3, going); p.wait_for_timeout(1500); s.shot("old-again"); check("its row is gone while it comes", rows.count() == 1, rows.all_inner_texts())
 st = (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}); say("finished:", st.get("finished")); say("the render says:", [r.get("warnings") for r in s.p.runs() or []]); s.end()
