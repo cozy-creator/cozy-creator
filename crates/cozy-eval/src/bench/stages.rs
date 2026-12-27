@@ -9,10 +9,10 @@ use serde_json::Value;
 
 use crate::{EvalError, Result};
 
-/// First runs took 0.47 s and more to their first stage. Some warm ones did too, so this is only for a run that doesn't say how full its card was.
-const WARM_S: f64 = 0.45;
-/// First runs found up to 1 GB on their card, warm ones 6 GB and more.
+/// A run looks like a first one if its card was as good as empty, or if it took longer than this to its first stage. Neither sign is sure:
+/// a full card can hold another model, and some first runs were quicker. So they only speak against a run, never for it.
 const EMPTY_CARD_BYTES: f64 = 2e9;
+const QUICK_S: f64 = 0.45;
 /// So many warm runs on each side show small differences too.
 const ENOUGH: usize = 3;
 
@@ -27,8 +27,11 @@ struct Took {
     /// From the request to its start, and how much of that was a download, if its file says so.
     waited: f64,
     downloaded: Option<f64>,
-    /// Whether it had its models still to load.
-    cold: bool,
+    machine: Option<String>,
+    /// When it ran, in ms.
+    at: std::ops::Range<f64>,
+    looks_first: bool,
+    empty_card: bool,
     /// In their order.
     stages: Vec<Stage>,
     ran: f64,
@@ -148,7 +151,8 @@ impl Took {
             took.of.insert("what was asked", Value::Object(asked.clone()).to_string());
         }
         if let Some(held) = ms(&measured["memory"]["driver"][0], "before_bytes") {
-            took.cold = held < EMPTY_CARD_BYTES;
+            took.looks_first |= held < EMPTY_CARD_BYTES;
+            took.empty_card = held < EMPTY_CARD_BYTES;
         }
         for (what, value) in [("the card's power limit", &measured["memory"]["driver"][0]["power_limit_w"]), ("the memory limit", &measured["memory_limit_bytes"])] {
             if !value.is_null() {
@@ -187,7 +191,7 @@ impl Took {
         of.extend(run["gpu_width"].as_u64().map(|gpus| ("how many GPUs", gpus.to_string())));
         of.extend((!steps.is_empty()).then(|| ("the number of steps", steps.join(", "))));
         of.extend((!sizes.is_empty()).then(|| ("the picture's size", sizes.join(", "))));
-        Some(Self { of, waited: ((started - created) / 1000.0).max(0.0), downloaded, cold: lead > WARM_S, stages, ran })
+        Some(Self { of, waited: ((started - created) / 1000.0).max(0.0), downloaded, machine: run["machine"].as_str().map(str::to_owned), at: started..started + ran * 1000.0, looks_first: lead > QUICK_S, empty_card: false, stages, ran })
     }
 
     fn stage(&self, name: &str) -> Option<&Stage> {
@@ -200,10 +204,19 @@ impl Took {
     }
 }
 
-/// The runs of one program: its warm ones, or all if none was.
+/// What a run had in place when it began.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Warmth {
+    LooksFirst,
+    Unknown,
+    /// Another run given for its side ran before it, the same function on the same machine.
+    Warm,
+}
+
+/// The runs of one program, of those it was given only the warmest.
 struct Side {
     runs: Vec<Took>,
-    cold: bool,
+    warmth: Warmth,
     left_out: usize,
 }
 
@@ -214,11 +227,31 @@ impl Side {
     }
 
     fn of(runs: Vec<Took>) -> Self {
-        let all = runs.len();
-        let (cold, warm): (Vec<_>, Vec<_>) = runs.into_iter().partition(|run| run.cold);
-        let is_cold = warm.is_empty();
-        let runs = if is_cold { cold } else { warm };
-        Self { left_out: all - runs.len(), cold: is_cold, runs }
+        let follows = |run: &Took| runs.iter().any(|other| other.machine == run.machine && other.of.get("the function") == run.of.get("the function") && other.at.end <= run.at.start);
+        let warmth: Vec<Warmth> = runs
+            .iter()
+            .map(|run| {
+                if follows(run) && !run.empty_card {
+                    Warmth::Warm
+                } else if run.looks_first {
+                    Warmth::LooksFirst
+                } else {
+                    Warmth::Unknown
+                }
+            })
+            .collect();
+        let (all, warmest) = (runs.len(), warmth.iter().copied().max().unwrap_or(Warmth::Unknown));
+        let runs: Vec<Took> = runs.into_iter().zip(warmth).filter(|(_, warmth)| *warmth == warmest).map(|(run, _)| run).collect();
+        Self { left_out: all - runs.len(), warmth: warmest, runs }
+    }
+
+    fn said(&self) -> String {
+        let how = match self.warmth {
+            Warmth::LooksFirst => "not warm by the look of it",
+            Warmth::Unknown => "not known to be warm",
+            Warmth::Warm => "warm",
+        };
+        format!("{} {}, {how}", self.runs.len(), if self.runs.len() == 1 { "run" } else { "runs" })
     }
 
     fn each(&self, of: impl Fn(&Took) -> Option<f64>) -> Vec<f64> {
@@ -267,13 +300,14 @@ impl Row {
         let (was, is) = (median(&self.before)?, median(&self.after)?);
         let (less, by, slower) = (was.min(is), (is - was).abs(), is > was);
         let (longer, shorter) = if slower { (after, before) } else { (before, after) };
-        let enough = self.before.len().min(self.after.len()) >= ENOUGH && !before.cold && !after.cold;
+        let enough = self.before.len().min(self.after.len()) >= ENOUGH && before.warmth.min(after.warmth) == Warmth::Warm;
         let clear = match self.judged {
             Judged::Never => false,
             Judged::Often if !enough => false,
-            // Its models may be all that made it longer.
-            Judged::Work if longer.cold && !shorter.cold => false,
-            Judged::Work if longer.cold => by > less * 0.25 + 3.0,
+            // The models it read in may be all that made it longer.
+            Judged::Work if longer.warmth < shorter.warmth => false,
+            Judged::Work if longer.warmth == Warmth::LooksFirst => by > less * 0.25 + 3.0,
+            Judged::Work if longer.warmth == Warmth::Unknown => by > less * 0.25 + 1.5,
             _ if enough => by > less * 0.05 && by > 0.3,
             _ => by > less * 0.1 + 0.5,
         };
@@ -297,7 +331,14 @@ fn rows(before: &Side, after: &Side) -> Vec<Row> {
     ];
     for name in names {
         let judged = if [LOADING, DOWNLOADING].contains(&name) { Judged::Never } else if first.contains(&name) { Judged::Often } else { Judged::Work };
-        rows.push(row(name, judged, &|run| run.stage(name).map(|stage| stage.secs)));
+        let mut whole = row(name, judged, &|run| run.stage(name).map(|stage| stage.secs));
+        // One side doesn't have it at all.
+        for (secs, side) in [(&mut whole.before, before), (&mut whole.after, after)] {
+            if secs.is_empty() {
+                secs.resize(side.runs.len(), 0.0);
+            }
+        }
+        rows.push(whole);
         let steps = |side: &Side| side.runs.iter().find_map(|run| run.stage(name)?.all_steps()).map(<[f64]>::len);
         if let (Some(count), Some(_)) = (steps(before), steps(after)) {
             rows.push(row("  its first step", Judged::Often, &|run| run.stage(name)?.all_steps()?.first().copied()));
@@ -318,7 +359,7 @@ pub fn compare_stages(before: &[PathBuf], after: &[PathBuf]) -> Result<String> {
 fn said(before: &Side, after: &Side) -> String {
     let mut out = String::new();
     let what = |side: &Side, what: &str| side.was(what).map(|said| said.into_iter().cloned().collect::<Vec<_>>().join(" and ")).unwrap_or_default();
-    let _ = writeln!(out, "{} on {}, runs before: {}, after: {}\n", what(before, "the function"), what(before, "the GPU"), before.runs.len(), after.runs.len());
+    let _ = writeln!(out, "{} on {}\nbefore: {}; after: {}\n", what(before, "the function"), what(before, "the GPU"), before.said(), after.said());
     let kinds: std::collections::BTreeSet<&str> = before.runs.iter().chain(&after.runs).flat_map(|run| run.of.keys().copied()).collect();
     let differ: Vec<&str> = kinds.into_iter().filter(|kind| matches!((before.was(kind), after.was(kind)), (Some(was), Some(is)) if was != is || was.len() > 1)).collect();
     let secs = |secs: Option<f64>| secs.map_or_else(|| "-".to_owned(), |secs| if secs < 9.995 { format!("{secs:.2} s") } else { format!("{secs:.1} s") });
@@ -361,19 +402,18 @@ fn said(before: &Side, after: &Side) -> String {
     if slower.is_empty() && faster.is_empty() {
         let _ = writeln!(out, "No stage is clearly slower or faster.");
     }
+    if before.was("what was asked").is_none() || after.was("what was asked").is_none() {
+        out.push_str("Printed lines don't say what was asked, nor a limit on the card's power or memory. This holds only if they were the same.\n");
+    }
     let left_out = before.left_out + after.left_out;
     if left_out > 0 {
-        let _ = writeln!(out, "Left out: {left_out} that had their models still to load.");
+        let _ = writeln!(out, "Left out: {left_out} that may have had models to load.");
     }
-    if before.cold && after.cold {
-        out.push_str("Neither side has a warm run: these had their models still to load, inside their stages too. So a stage is judged only beyond 25 % and 3 s, the steps after the first beyond 10 %, and the first stage, the first step and the whole not at all.\n");
-        return out;
-    }
-    if before.cold || after.cold {
-        let _ = writeln!(out, "The runs {} had their models still to load, by the look of it. Where they took longer, that isn't judged.", if before.cold { "before" } else { "after" });
-    }
-    if before.cold || after.cold || before.runs.len().min(after.runs.len()) < ENOUGH {
-        let _ = writeln!(out, "With fewer than {ENOUGH} warm runs a side only differences beyond 10 % and half a second are judged, and not the first stage, the first step or the whole: a model may have been read in again there.");
+    let unjudged = "and not the first stage, the first step or the whole, where a model may have been read in again";
+    if before.warmth.min(after.warmth) < Warmth::Warm {
+        let _ = writeln!(out, "A run is warm if another one given for its side ran before it on its machine. Without that a stage is judged beyond 25 % and 1.5 s (3 s if it looks like a first run), the steps after the first beyond 10 % and 0.5 s, no longer time on the side that's less warm, {unjudged}. Give two runs a side for more, or {} for 5 %.", ENOUGH + 1);
+    } else if before.runs.len().min(after.runs.len()) < ENOUGH {
+        let _ = writeln!(out, "With fewer than {ENOUGH} warm runs a side only differences beyond 10 % and half a second are judged, {unjudged}.");
     }
     out
 }
@@ -385,7 +425,11 @@ mod tests {
 
     /// What `cozy run --json` prints of a run: requested at 0, started and ended at those seconds, in each stage from its second on.
     fn printed(gpu: &str, started: f64, ended: f64, stages: &[(f64, &str)], steps: &[(&str, &[f64])]) -> String {
-        let at = |secs: f64| 1_798_318_674_000.0 + (secs * 1000.0).round();
+        printed_at(0.0, gpu, started, ended, stages, steps)
+    }
+
+    fn printed_at(hour: f64, gpu: &str, started: f64, ended: f64, stages: &[(f64, &str)], steps: &[(&str, &[f64])]) -> String {
+        let at = |secs: f64| 1_798_318_674_000.0 + ((hour * 3600.0 + secs) * 1000.0).round();
         let mut lines = vec!["  sending to takane".to_owned()];
         lines.extend(stages.iter().map(|(from, stage)| json!({"type": "run.log", "level": "stage", "at_ms": at(*from), "text": stage}).to_string()));
         for (stage, took) in steps {
@@ -394,7 +438,7 @@ mod tests {
                 vec![json!({"type": "run.progress", "progress": {"stage": stage, "completed": nth + 1, "total": took.len(), "step_ms": secs * 1000.0, "at_ms": nth}}).to_string(); 2]
             }));
         }
-        let run = json!({"target": "_/flux.3-klein/upscale@0.30.0-dev", "gpu": gpu, "created_at_ms": at(0.0), "started_at_ms": at(started), "execution_ms": (ended - started) * 1000.0,
+        let run = json!({"target": "_/flux.3-klein/upscale@0.30.0-dev", "gpu": gpu, "machine": "takane", "created_at_ms": at(0.0), "started_at_ms": at(started), "execution_ms": (ended - started) * 1000.0,
             "output": [{"width": 1760, "height": 2368}]});
         lines.push(json!({"type": "run.completed", "run": run}).to_string());
         lines.join("\n")
@@ -413,23 +457,24 @@ mod tests {
         let after = [printed("RTX PRO 4500", 0.61, 22.44, &[(0.65, "loading flux-3-klein (11.0GB) on GPU 0"), (0.89, "encoding prompt"), (3.74, "denoising"), (17.9, "decoding"), (22.42, "encoding the outputs")], &[])];
         let (before, after) = (side(&before), side(&after));
         assert!((before.runs[0].downloaded.unwrap() - 26.08).abs() < 0.01, "{:?}", before.runs[0]);
-        assert_eq!((before.cold, after.cold, after.runs[0].downloaded), (true, false, Some(0.0)));
+        assert_eq!((before.warmth, after.warmth, after.runs[0].downloaded), (Warmth::LooksFirst, Warmth::Unknown, Some(0.0)));
         let said = said(&before, &after);
         assert!(said.contains("Slower: denoising, decoding.") && !said.contains("Faster:"), "{said}");
     }
 
-    /// H3 on one machine with one program, its first run after each start: the text encoder took 3.8 and 9.9 s, the decoder 11.8 and 9.7 s.
+    /// H3 on one machine with one program, its first run after each start: the text encoder took 3.8 and 9.9 s, the decoder 11.8 and 9.7 s,
+    /// and on another card two pictures 2.3 and 5.0 s.
     #[test]
     fn what_first_runs_differ_in_is_no_verdict() {
-        let first = |prompt: f64, decoder: f64| {
-            let (steps, a, b) = ([20.1, 6.9, 6.9, 6.9], 3.5 + prompt, 3.5 + prompt + 68.0);
-            printed("RTX 5090", 0.0, b + decoder, &[(0.1, "loading minimax-h3 (61.3GB) on GPU 0"), (3.5, "encoding prompt"), (a, "denoising"), (b, "decoding")], &[("denoising", &steps)])
+        let first = |prompt: f64, pictures: f64, decoder: f64| {
+            let (steps, a, b, c) = ([20.1, 6.9, 6.9, 6.9], 3.5 + prompt, 3.5 + prompt + pictures, 3.5 + prompt + pictures + 68.0);
+            printed("RTX 5090", 0.0, c + decoder, &[(0.1, "loading minimax-h3 (61.3GB) on GPU 0"), (3.5, "encoding prompt"), (a, "encoding reference images"), (b, "denoising"), (c, "decoding")], &[("denoising", &steps)])
         };
-        let (before, after) = (side(&[first(3.8, 11.8)]), side(&[first(9.9, 9.7)]));
+        let (before, after) = (side(&[first(3.8, 2.3, 11.8)]), side(&[first(9.9, 5.0, 9.7)]));
         let text = said(&before, &after);
         assert!(text.contains("No stage is clearly slower or faster.") && text.contains("its 3 more steps"), "{text}");
         // A decoder that takes half as long again shows even so.
-        let text = said(&before, &side(&[first(3.8, 18.8)]));
+        let text = said(&before, &side(&[first(3.8, 2.3, 18.8)]));
         assert!(text.contains("Slower: decoding."), "{text}");
     }
 
@@ -461,17 +506,38 @@ mod tests {
 
     #[test]
     fn three_warm_runs_a_side_show_a_small_difference() {
-        let warm = |sampling: f64| printed("RTX 4090", 0.0, 1.1 + sampling + 1.1, &[(0.05, "encoding prompt (qwen)"), (1.1, "sampling"), (1.1 + sampling, "decoding")], &[]);
-        let cold = printed("RTX 4090", 0.0, 90.0, &[(12.0, "encoding prompt (qwen)"), (30.0, "sampling"), (80.0, "decoding")], &[]);
-        let before = side(&[cold, warm(23.9), warm(24.0), warm(23.9)]);
-        assert_eq!((before.runs.len(), before.left_out), (3, 1));
-        let after = |by: f64| side(&[warm(23.9 + by), warm(24.0 + by), warm(23.8 + by)]);
-        assert!(said(&before, &after(0.2)).contains("No stage is clearly slower or faster."));
-        assert!(said(&before, &after(1.6)).contains("Slower: sampling, the run without loading."));
+        let warm = |hour: f64, sampling: f64| printed_at(hour, "RTX 4090", 0.0, 1.1 + sampling + 1.1, &[(0.05, "encoding prompt (qwen)"), (1.1, "sampling"), (1.1 + sampling, "decoding")], &[]);
+        let four = |by: f64| side(&[warm(0.0, 40.0), warm(1.0, 23.9 + by), warm(2.0, 24.0 + by), warm(3.0, 23.8 + by)]);
+        let before = four(0.0);
+        assert_eq!((before.runs.len(), before.left_out, before.warmth), (3, 1, Warmth::Warm));
+        assert!(said(&before, &four(0.2)).contains("No stage is clearly slower or faster."));
+        assert!(said(&before, &four(1.6)).contains("Slower: sampling, the run without loading."));
         // One run a side can't tell that.
-        assert!(said(&side(&[warm(23.9)]), &side(&[warm(25.5)])).contains("No stage is clearly"));
+        assert!(said(&side(&[warm(0.0, 23.9)]), &side(&[warm(0.0, 25.5)])).contains("No stage is clearly"));
         let other = side(&[printed("RTX 5090", 0.0, 15.0, &[(0.05, "encoding prompt"), (1.1, "sampling"), (14.0, "decoding")], &[])]);
         assert!(said(&before, &other).contains("No verdict: the runs differ in the GPU."));
+    }
+
+    /// Klein on a card that was full of another model: it was in its first stage at once, and loaded its own in the second.
+    #[test]
+    fn a_run_nothing_ran_before_is_never_slower_than_a_warm_one() {
+        let klein = |hour: f64, denoising: f64| printed_at(hour, "RTX 4090", 0.0, 1.2 + denoising, &[(0.03, "encoding prompt"), (0.1, "denoising"), (0.1 + denoising, "sampling")], &[]);
+        let before = side(&[klein(0.0, 4.0), klein(1.0, 0.16)]);
+        assert_eq!((before.warmth, before.runs.len()), (Warmth::Warm, 1));
+        let after = side(&[klein(5.0, 6.2)]);
+        assert_eq!(after.warmth, Warmth::Unknown);
+        let text = said(&before, &after);
+        assert!(text.contains("No stage is clearly slower or faster.") && text.contains("after: 1 run, not known to be warm"), "{text}");
+        // Loading can't be what makes a warm run the longer one.
+        assert!(said(&side(&[klein(5.0, 0.16)]), &side(&[klein(0.0, 6.2), klein(1.0, 6.2)])).contains("Slower: denoising."));
+    }
+
+    #[test]
+    fn a_stage_that_only_one_side_has_counts() {
+        let before = side(&[printed("RTX 4090", 0.0, 30.0, &[(0.05, "encoding prompt"), (1.0, "denoising"), (29.0, "decoding")], &[])]);
+        let after = side(&[printed("RTX 4090", 0.0, 50.0, &[(0.05, "encoding prompt"), (1.0, "denoising"), (29.0, "decoding"), (30.0, "sharpening")], &[])]);
+        assert!(said(&before, &after).contains("Slower: sharpening."));
+        assert!(said(&after, &before).contains("Faster: sharpening."));
     }
 
     /// The record has the same as the lines, and also what was asked and the card's power limit.
@@ -487,14 +553,16 @@ mod tests {
         };
         let took = Took::of_record(&record(450, 1)).unwrap();
         assert_eq!(took.stages.iter().map(|stage| (stage.name.as_str(), stage.secs)).collect::<Vec<_>>(), [(LOADING, 0.1), ("encoding prompt", 1.0), ("sampling", 4.0), ("decoding", 1.1)]);
-        assert_eq!((took.cold, took.stage("sampling").unwrap().steps.clone(), took.downloaded), (false, vec![1.0, 1.5, 1.5], Some(0.0)));
-        for (held, cold) in [(1.0e9, true), (20.4e9, false)] {
+        assert_eq!((took.looks_first, took.stage("sampling").unwrap().steps.clone(), took.downloaded), (false, vec![1.0, 1.5, 1.5], Some(0.0)));
+        for (held, empty) in [(1.0e9, true), (20.4e9, false)] {
             let mut run = record(450, 1);
             run["measurements"]["memory"]["driver"][0]["before_bytes"] = json!(held);
-            assert_eq!(Took::of_record(&run).unwrap().cold, cold);
+            let took = Took::of_record(&run).unwrap();
+            assert_eq!((took.empty_card, took.looks_first), (empty, empty));
         }
         let one = |watts, seed| Side::of(vec![Took::of_record(&record(watts, seed)).unwrap()]);
-        assert!(said(&one(450, 1), &one(450, 2)).contains("No stage is clearly"));
+        let text = said(&one(450, 1), &one(450, 2));
+        assert!(text.contains("No stage is clearly") && !text.contains("Printed lines"), "{text}");
         assert!(said(&one(450, 1), &one(350, 1)).contains("No verdict: the runs differ in the card's power limit."));
     }
 }

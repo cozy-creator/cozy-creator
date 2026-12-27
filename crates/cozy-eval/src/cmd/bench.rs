@@ -100,7 +100,7 @@ struct StagesArgs {
     /// Runs of the program without the change: files with what `cozy run --json` printed, or `cozy run show <run> --full --json`.
     #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
     before: Vec<PathBuf>,
-    /// Runs of the program with it, on the same card and with the same request. Three warm ones on each side show differences from 5 %.
+    /// Runs of the program with it, on the same card and with the same request. The first run given for a side only shows that the others were warm: four on each side show differences from 5 %.
     #[arg(long, required = true, num_args = 1.., value_name = "FILE")]
     after: Vec<PathBuf>,
 }
