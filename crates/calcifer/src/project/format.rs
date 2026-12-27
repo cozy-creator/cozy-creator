@@ -768,7 +768,7 @@ impl Doc {
         if key == ALL {
             self.warn(name, format!("{name} is called `{ALL}`, which means every box when you cancel, so canceling it cancels everything."));
         }
-        let mut body = match written {
+        let body = match written {
             Value::Object(body) => body.clone(),
             Value::Null => Map::new(),
             _ => {
