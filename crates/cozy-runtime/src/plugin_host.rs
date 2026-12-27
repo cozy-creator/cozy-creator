@@ -998,7 +998,7 @@ pub struct WarmEntrypointSession {
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
-    active_loras: Arc<LoraSet>,
+    pub(crate) active_loras: Arc<LoraSet>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     custom_adapter_fingerprint: Option<Vec<String>>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
@@ -1030,6 +1030,23 @@ impl WarmEntrypointSession {
         self.active_loras = resolved.loras;
         self.custom_adapter_resources = resolved.resources;
         Ok(())
+    }
+
+    /// Reads the LoRAs in `slots` and merges them into the weights. None if it holds them already, else whether one brings PDD heads.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn hold_loras(&mut self, label: &str, slots: &[(String, Arc<tensorfs::store::Checkpoint>, f32)], default_slot: &str) -> Result<Option<bool>> {
+        let wanted = crate::lora_slots::transformer_adapter_keys(slots);
+        if self.active_adapters == wanted {
+            return Ok(None);
+        }
+        self.let_go_of_adapters().map_err(model_error_to_strassen)?;
+        let (loras, pdd) = crate::lora_slots::load_model_adapter_bundle(label, slots, self.host.store().as_ref(), default_slot)?;
+        let heads = (strassen_model::PDD_SLOT, "pdd_head", pdd.as_ref().map(|(heads, _)| heads));
+        let config = (strassen_model::PDD_SLOT, pdd.as_ref().map(|(_, config)| config.clone()));
+        self.host.sync_loras_with_dim0_slices(&loras, Some(heads), Some(config)).map_err(model_error_to_strassen)?;
+        self.active_adapters = wanted;
+        self.active_loras = loras;
+        Ok(Some(pdd.is_some()))
     }
 
     /// Lets go of the last request's adapters before others are read: both at once can be more than the computer's RAM (cr-704).
@@ -2303,33 +2320,9 @@ impl PluginHost {
                     );
                 }
             } else {
-                let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
-                if lease.active_adapters != requested_adapters {
-                    let t_swap = Instant::now();
-                    lease.let_go_of_adapters().map_err(model_error_to_strassen)?;
-                    let (combined, pdd_bundle) = crate::lora_slots::load_model_adapter_bundle(
-                        spec.title,
-                        &lora_slots,
-                        lease.host.store().as_ref(),
-                        &mount_plan.default_slot,
-                    )?;
-                    let has_pdd = pdd_bundle.is_some();
-                    let pdd_slices = match pdd_bundle.as_ref() {
-                        Some((heads, _)) => (strassen_model::PDD_SLOT, "pdd_head", Some(heads)),
-                        None => (strassen_model::PDD_SLOT, "pdd_head", None),
-                    };
-                    let pdd_cfg = pdd_bundle.as_ref().map(|(_, cfg)| cfg.clone());
-                    lease
-                        .host
-                        .sync_loras_with_dim0_slices(
-                            &combined,
-                            Some(pdd_slices),
-                            Some((strassen_model::PDD_SLOT, pdd_cfg)),
-                        )
-                        .map_err(model_error_to_strassen)?;
+                let t_swap = Instant::now();
+                if let Some(has_pdd) = lease.hold_loras(spec.title, &lora_slots, &mount_plan.default_slot)? {
                     let inv = lease.host.last_weight_invalidation();
-                    lease.active_adapters = requested_adapters;
-                    lease.active_loras = combined;
                     tracing::info!(
                         package = spec.id,
                         lora_slots = lora_slots.len(),

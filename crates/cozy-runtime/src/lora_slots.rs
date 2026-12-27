@@ -1344,6 +1344,23 @@ mod tests {
         session.let_go_of_adapters().unwrap();
         assert!(old.upgrade().is_none());
         assert!(run(&mut session, &empty).iter().all(|v| (v - 0.8).abs() < 1e-5));
+        // The same where a package has no resolver of its own: a repeat reads nothing, and the old LoRA is gone once another is read, even
+        // if that one can't be. The next request has no trace of it.
+        assert_eq!(session.hold_loras("Test", &comp_slots, "model").unwrap(), Some(false));
+        assert_eq!(session.hold_loras("Test", &comp_slots, "model").unwrap(), None);
+        let held = Arc::clone(&session.active_loras);
+        assert!(run(&mut session, &held).iter().all(|v| (v - 14.4).abs() < 1e-4));
+        // The heads that a speed-up LoRA brings go with it.
+        let (pdd, heads) = (strassen_model::PDD_SLOT, strassen::author::HostTensor::from_f32(&[0.5; 16], [2, 4, 2]).unwrap());
+        session.host_mut().sync_loras_with_dim0_slices(&held, Some((pdd, "pdd_head", Some(&heads))), Some((pdd, None))).unwrap();
+        let head = |session: &mut crate::plugin_host::WarmEntrypointSession| strassen::author::WeightResolver::resolve(session.host_mut().store().as_ref(), pdd, "pdd_head.0.weight").is_ok();
+        assert!(head(&mut session));
+        let old = Arc::downgrade(&held);
+        drop(held);
+        assert!(session.hold_loras("Test", &[("lora".into(), Arc::clone(&base_ck), 1.0)], "model").is_err());
+        assert!(old.upgrade().is_none() && !head(&mut session));
+        assert_eq!(session.hold_loras("Test", &[], "model").unwrap(), None);
+        assert!(run(&mut session, &empty).iter().all(|v| (v - 0.8).abs() < 1e-5));
 
         weights.insert_checkpoint("unexpected", Arc::clone(&composed_ck), None);
         assert!(custom_caller_view(&plan, &weights).is_err());
