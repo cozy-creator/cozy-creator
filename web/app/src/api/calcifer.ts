@@ -503,7 +503,7 @@ faster?: Faster | null, };
 /**
  * Why nothing can run on a machine (`StatusFrame::broken`, cl-977). `code` is the state: `stuck_in_driver`, the engine
  * before this one can't exit (it is in `stuck`) and a fresh process can't open its GPUs; Calcifer's own, for a rental that
- * hasn't answered since an update restarted it, `silent_after_update`.
+ * hasn't answered since an update restarted it, `silent_after_update`, or whose key is gone from this computer, `key_lost`.
  */
 export type Broken = { code: string, message: string, };
 
@@ -1577,7 +1577,7 @@ fingerprint?: Digest | null,
 reason?: string | null,
 /**
  * Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
- * can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
+ * can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it; `key_lost`: one whose key is gone).
  * It takes no work; a rental is released, by itself or by the computer that ordered it.
  */
 broken?: Broken | null,
