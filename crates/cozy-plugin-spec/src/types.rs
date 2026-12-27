@@ -954,6 +954,9 @@ fn is_false(v: &bool) -> bool {
 pub struct CharacterSheet {
     pub character_id: String,
     pub sheet: String,
+    /// The model is to get this Character's two sheets as one picture. Whoever writes the prompt says so, as its words depend on it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub joined: bool,
 }
 
 /// One staged media reference bound inside a [`PromptInput`].
@@ -1344,7 +1347,8 @@ fn parse_prompt_reference_obj(
         None | Some(serde_json::Value::Null) => {}
         Some(serde_json::Value::Object(meta)) => {
             if let (Some(serde_json::Value::String(character_id)), Some(serde_json::Value::String(sheet))) = (meta.get("character_id"), meta.get("sheet")) {
-                character_sheet = Some(CharacterSheet { character_id: character_id.clone(), sheet: sheet.clone() });
+                let joined = meta.get("joined") == Some(&serde_json::Value::Bool(true));
+                character_sheet = Some(CharacterSheet { character_id: character_id.clone(), sheet: sheet.clone(), joined });
             }
             if asset_type.is_none()
                 && let Some(serde_json::Value::String(s)) = meta.get("asset_type")

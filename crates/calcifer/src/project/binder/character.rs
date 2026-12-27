@@ -11,6 +11,7 @@ pub(super) struct Subject {
     face: String,
     body: Option<String>,
     description: String,
+    own_words: bool,
 }
 
 impl Subject {
@@ -71,6 +72,7 @@ impl Binder<'_> {
             face,
             body,
             description: take.description,
+            own_words: take.own_words,
         };
         let token = subject.token();
         state.characters.push(subject);
@@ -79,6 +81,29 @@ impl Binder<'_> {
 }
 
 impl PromptBindState {
+    /// Beside another picture the sheets stay apart: from joined ones Qwen-Image 2 mixes two Characters up with Turbo, and it isn't told which
+    /// picture is the one to edit.
+    pub(super) fn only_characters(&self) -> bool {
+        self.references.len() == self.characters.iter().map(|s| 1 + usize::from(s.body.is_some())).sum::<usize>()
+    }
+
+    /// A Character with both sheets goes in as one picture: the package joins the sheets marked here. What `character/prepare` wrote of them stays
+    /// out, as Qwen's guide says to point at the picture and not to describe a person's features. What somebody wrote themselves stays (cm-016).
+    pub(super) fn join_sheets(&mut self) {
+        for subject in &mut self.characters {
+            let Some(body) = &subject.body else { continue };
+            for r in self.references.iter_mut().filter(|r| r["key"] == subject.face.as_str() || r["key"] == body.as_str()) {
+                r["metadata"]["joined"] = json!(true);
+                if !subject.own_words {
+                    r["description"] = json!("");
+                }
+            }
+            if !subject.own_words {
+                subject.description.clear();
+            }
+        }
+    }
+
     /// The six-section dialect numbers pictures independently of videos and
     /// sounds. Group definitions use these labels, even with a plate in slot 1.
     pub(super) fn number_character_images(&mut self) -> Result<(), &'static str> {
