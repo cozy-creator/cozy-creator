@@ -1177,15 +1177,7 @@ impl<'a> IpcRunProgressSink<'a> {
 
 impl RunProgressSink for IpcRunProgressSink<'_> {
     fn on_stage(&mut self, stage: &str) {
-        self.stage = stage.to_owned();
-        self.last_at = Instant::now();
-        if self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
-            return;
-        }
-        if let Err(err) = send_stage_frame(&mut self.writer, &self.request_id, stage) {
-            self.cancel.store(true, Ordering::Release);
-            self.io_error = Some(err);
-        }
+        self.on_stage_with_phase(stage, None);
     }
 
     fn on_stage_with_phase(&mut self, stage: &str, phase: Option<&str>) {
