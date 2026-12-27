@@ -3,7 +3,7 @@ use api::{calcifer::On, canonical_prompt::EnhancerMode, machine as v1};
 use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
-use crate::enhance::PromptFor;
+use crate::{enhance::PromptFor, store::RunJournal as _};
 use super::{assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
@@ -98,6 +98,70 @@ fn an_official_rewriter_is_sent_its_checkpoint_by_name() {
     assert_eq!(sent("minimax-h3-image/generate", false, json!({})), "minimaxai/minimax-h3-image-pe@0.1.0");
     let chosen = json!({"models": {"expander": {"ref": "prunaai/p-h3-image@0.2.2"}}});
     assert_eq!(sent("p-h3-image/generate", false, chosen), "prunaai/p-h3-image@0.2.2:prompt_upsampler");
+}
+
+/// A render whose rewriter has no room waits for it, saying so, as one whose own model has none (cl-1762): it isn't rendered with the
+/// prompt as typed. Once there's room it goes on by itself.
+#[test]
+fn a_render_waits_for_room_for_its_rewriter() {
+    waits_for_its_rewriter(false);
+}
+
+/// Told to go with its prompt as it was written, it goes with no more room than before, and its record says so. The next render of its box
+/// asks for a rewrite again.
+#[test]
+fn a_render_that_waits_for_its_rewriter_can_go_as_written() {
+    waits_for_its_rewriter(true);
+}
+
+fn waits_for_its_rewriter(as_written: bool) {
+    deep(async move {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        rental(&api, "rental", 1, Some(1 << 40));
+        fit::weighs(&api.machines.hubs.default_origin(), crate::vlm::default_qwen4_checkpoint(), 37 * GB);
+        let free = |free: u64| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.node.worker_id = "rental's".into();
+            frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: free * GB, reserve_bytes: 50 * GB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        free(60);
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let ask = serde_json::from_value(json!({"names": ["Shot"], "on": ["rental"]})).unwrap();
+        super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let held = async {
+            loop {
+                if let Some(held) = project.walker.lock().unwrap().unable.values().next() {
+                    break (held.offer.short_bytes / GB, crate::placement::no_room_why(&held.offer).0);
+                }
+                assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.run == 0), "it was sent as it was typed");
+                assert!(project.jobs.board().ended.is_none(), "{:?}", project.jobs.board().ended);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let held = tokio::time::timeout(std::time::Duration::from_secs(300), held).await.expect("it never waited");
+        assert_eq!(held, (27, "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.".to_owned()));
+        if as_written {
+            super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let (target, _) = tokio::time::timeout(std::time::Duration::from_secs(300), plain_tests::first_run(&api, &project)).await.expect("it still waits");
+            assert!(target.contains("minimax-h3"), "{target}");
+            let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
+            assert_eq!(json!(api.calcifer.prompt(&run).unwrap().asked), json!({"rewriter": "off"}));
+            let ask = serde_json::from_value(json!({"names": ["Shot"], "on": ["rental"]})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let waits = async { while project.walker.lock().unwrap().unable.is_empty() { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+            tokio::time::timeout(std::time::Duration::from_secs(300), waits).await.expect("the next one asks for no rewrite");
+            api.down().await.unwrap();
+            return;
+        }
+        free(87);
+        let (target, _) = tokio::time::timeout(std::time::Duration::from_secs(300), plain_tests::first_run(&api, &project)).await.expect("it never went on");
+        assert!(target.contains("prompt-enhancer/enhance"), "{target}");
+        api.down().await.unwrap();
+    });
 }
 
 /// A render asked for right after the walk planned for another is planned before it's sent (cl-1788): it waits too, as the rental has no

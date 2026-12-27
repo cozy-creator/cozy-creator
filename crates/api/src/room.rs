@@ -17,9 +17,14 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
-/// A run's models of `n` bytes, as what `lacks` and `never` say is needed.
+/// A run's models of `n` bytes, as `lacks` and `never` begin.
 pub fn models(n: u64) -> String {
     format!("This needs {} of models", bytes(n))
+}
+
+/// `rewriter`, which rewrites a prompt, of `n` bytes, the same.
+pub fn rewriter(rewriter: &str, n: u64) -> String {
+    format!("{rewriter}, which rewrites the prompt, needs {}", bytes(n))
 }
 
 /// What is needed (`models`) and the room for it on the computer `here`; and why there's no more: what is `free`, and what Cozy `leaves`.

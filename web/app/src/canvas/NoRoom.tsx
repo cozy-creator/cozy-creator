@@ -21,9 +21,11 @@ const FEW = 3
 const pinned = (project: Project) => project.machines ?? []
 
 /** A render its machine's disk has no room for (cl-1175, cl-1762): how much it lacks and why, and the two ways out, each a click: a model
- *  to remove, least recently used first, and a machine rented for it. It goes on by itself once there's room, or a machine that can run it. */
+ *  to remove, least recently used first, and a machine rented for it; if only its prompt's rewriter has none, also without that. It goes on
+ *  by itself once there's room, or a machine that can run it. */
 export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
   const { client } = useConnection()
+  const store = useCanvasStore()
   const [all, setAll] = useState(false)
   const [renting, setRenting] = useState(false)
   const [removing, setRemoving] = useState<string | null>(null)
@@ -66,9 +68,16 @@ export function NoRoomNotice({ name, held }: { name: string; held: NoRoom }) {
         <p className="muted">
           {held.short && models.length ? `Remove a model you don't need, or free ${held.short} otherwise: it then renders by itself.` : held.ways}
         </p>
-        <button type="button" className="tb primary canvas-control" onClick={() => setRenting(true)}>
-          Render on a new rental
-        </button>
+        <div className="ways">
+          <button type="button" className="tb primary canvas-control" onClick={() => setRenting(true)}>
+            Render on a new rental
+          </button>
+          {held.rewriter && (
+            <button type="button" className="tb canvas-control" title={`This render goes without ${held.rewriter}. The next one asks for it again.`} onClick={() => store.sendAsWritten(name)}>
+              Send my prompt as I wrote it
+            </button>
+          )}
+        </div>
       </div>
       {models.length > 0 && (
         <div>

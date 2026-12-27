@@ -338,6 +338,8 @@ pub(crate) struct Job {
     pub cost: Option<Arc<::needs::Cost>>,
     /// Machines already holding remote artifact inputs referenced by this job (`REMOTE_ARTIFACTS_V1`).
     pub preferred_machines: Vec<String>,
+    /// Its prompt's rewrite, once that was refused for want of room, and its rewriter's name (`rewrite_without_room`).
+    pub rewrite: Option<(String, Arc<Job>)>,
 }
 
 /// When one machine would run one job, on this computer's clock.
@@ -395,6 +397,10 @@ pub(crate) struct Roomless {
     pub models: Vec<Removable>,
     /// Those here that aren't offered as the job needs them itself, by their labels.
     pub own: Vec<String>,
+    /// The job's prompt rewriter by its name, where it's that which has no room and not a model of its own.
+    pub rewriter: Option<String>,
+    /// The same rewriter where it's here and not offered (`keeping`): without a rewrite it could be removed.
+    pub kept: Option<String>,
 }
 
 impl Roomless {
@@ -404,7 +410,7 @@ impl Roomless {
         let disk = frame.disk.as_ref().filter(|disk| disk.reserve_bytes > 0)?;
         let mut held = Roomless {
             total: disk.total_bytes, free: disk.free_bytes + disk.reclaimable_bytes, leaves: disk.reserve_bytes, needs,
-            waits: disk.lacks(needs) == 0, models: vec![], own: vec![],
+            waits: disk.lacks(needs) == 0, models: vec![], own: vec![], rewriter: None, kept: None,
         };
         if held.never() {
             return Some(held);
@@ -431,6 +437,11 @@ impl Roomless {
                 self.own.push(self.models.remove(at).label);
             }
         }
+    }
+
+    /// The rewriter that sending the prompt as it was written would do without: it has no room, or it's all that's left to remove.
+    pub(crate) fn spared(&self) -> Option<String> {
+        self.rewriter.clone().or_else(|| self.kept.clone().filter(|_| self.models.is_empty() && !self.never()))
     }
 
     /// Even empty it couldn't hold them.
@@ -1157,7 +1168,10 @@ pub(crate) fn no_room_why(offer: &Offer) -> (String, String) {
     let Some(disk) = offer.roomless.as_deref() else {
         return (format!("There's {} too little disk space for this on {here}.", room::bytes(offer.short_bytes)), String::new());
     };
-    let needed = room::models(disk.needs);
+    let needed = match &disk.rewriter {
+        Some(rewriter) => room::rewriter(rewriter, disk.needs),
+        None => room::models(disk.needs),
+    };
     match (disk.never(), disk.waits) {
         (true, _) => room::never(&needed, &here, disk.total, disk.leaves),
         (_, true) => room::waits(&needed, disk.free, disk.leaves),
@@ -1182,11 +1196,13 @@ pub(crate) fn no_room_ways(offer: &Offer, verb: &str) -> String {
     format!("{own}Free {} more and it {verb}s {there}, or {verb} it on a new rental.", room::bytes(offer.short_bytes))
 }
 
-/// `offer`, whose job needs `models` as well: they aren't offered for removal.
-pub(crate) fn keeping(offer: &Offer, models: &[String]) -> Offer {
+/// `offer`, whose job needs its prompt's `rewriters` as well: they aren't offered for removal.
+pub(crate) fn keeping(offer: &Offer, rewriters: &[String]) -> Offer {
     let mut offer = offer.clone();
-    if let Some(disk) = offer.roomless.as_mut() {
-        Arc::make_mut(disk).keep(models.iter().map(String::as_str));
+    if let Some(disk) = offer.roomless.as_mut().map(Arc::make_mut) {
+        let before = disk.own.len();
+        disk.keep(rewriters.iter().map(String::as_str));
+        disk.kept = disk.own.get(before).cloned();
     }
     offer
 }
@@ -1226,6 +1242,20 @@ fn unused(used_ms: i64, now: i64) -> String {
 /// shortest of room. None: each can.
 pub(crate) fn unable(offers: &[Offer]) -> Option<&Offer> {
     offers.iter().filter(|offer| offer.unable()).min_by_key(|offer| (!offer.machine.is_local(), offer.short_bytes))
+}
+
+/// Why `job`'s prompt can't be rewritten on any of its machines for want of room, though it could be made there: it waits as one whose own
+/// models have none. Those aren't offered for removal, as it needs them right after. None: it can, or nothing says it can't.
+pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) -> Option<Offer> {
+    let (rewriter, rewrite) = job.rewrite.as_ref()?;
+    let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
+    let offers: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(rewrite, Prior::default())], now)).collect();
+    let mut short = roomless(&offers).filter(|_| offers.iter().all(Offer::unable))?.clone();
+    if let Some(disk) = short.roomless.as_mut().map(Arc::make_mut) {
+        disk.keep(job.models.iter().map(|read| read.model.as_str()));
+        disk.rewriter = Some(rewriter.clone());
+    }
+    Some(short)
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,
@@ -1357,7 +1387,8 @@ pub(crate) mod tests {
             let offer = Offer { short_bytes: 38 * GB, roomless: Roomless::of(&frame, &reads, needs * GB, 38 * GB).map(Arc::new), ..offer("local") };
             let offer = keeping(&offer, keeps);
             let models: Vec<String> = offer.roomless.iter().flat_map(|disk| &disk.models).map(|model| model.model.clone()).collect();
-            (format!("{}{}", no_room_line(&offer, "render"), ways_out(&offer, 30 * DAY)), models.join(" "))
+            let spared = offer.roomless.iter().find_map(|disk| disk.spared());
+            (format!("{}{}", no_room_line(&offer, "render"), ways_out(&offer, 30 * DAY)), models.join(" "), spared)
         };
         let here = [model("org/new", 40, 30 * DAY), model("org/base", 60, DAY), model("local/mine", 60, DAY), model("org/old", 30, 9 * DAY), model("org/older", 5, 2 * DAY)];
         assert_eq!(said(500, 22, &[], &here), (
@@ -1366,18 +1397,22 @@ pub(crate) mod tests {
              `cozy model uninstall org/old` (30 GB, unused for 21 days), `cozy model uninstall org/new` (40 GB, used within the last two \
              hours). To rent a machine for it: `cozy machine rent`.".into(),
             "org/older org/old org/new".into(),
+            None,
         ));
-        // Its rewriter is needed right after: with only that left, it says so.
+        assert_eq!(said(500, 22, &["org/new".into()], &here).2, None, "others can go first");
+        // Its rewriter is needed right after: with only that left, it says so, and the prompt can go as it was written.
         assert_eq!(said(500, 22, &["org/new".into()], &here[..2]), (
             "This needs 22 GB of models, and this computer has no more room. 34 GB is free, and Cozy leaves 50 GB free. The models here are \
              ones it needs itself (Base, New). Free 38 GB more and it renders here, or render it on a new rental. To rent a machine for it: \
              `cozy machine rent`.".into(),
             String::new(),
+            Some("New".into()),
         ));
         assert_eq!(said(64, 22, &[], &here), (
             "This needs 22 GB of models, too much for the disk of this computer. It has 64 GB in all, and Cozy leaves 50 GB of it free. It \
              renders on a rental. To rent a machine for it: `cozy machine rent`.".into(),
             String::new(),
+            None,
         ));
         // It would fit alone.
         let ahead = v1::StatusFrame { disk: Some(v1::Disk { total_bytes: 120 * GB, free_bytes: 90 * GB, reserve_bytes: 50 * GB, ..Default::default() }), ..Default::default() };
