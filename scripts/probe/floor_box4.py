@@ -14,14 +14,14 @@ words = lambda: " | ".join(w for w in note.first.inner_text().split("\n") if w.s
 face = lambda: page.inner_text("body").replace("\n", " ")[:260]
 act = lambda: [(a.get("display_label") or a["subject"], a["bytes_done"], a["bytes_total"]) for a in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or []]
 o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({"gull": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": "a gull over the harbour"}}}), text=True, capture_output=True)
-vol.leave(80); page.goto(base + "/nodes/boat"); time.sleep(40); g = q = h.popen("render", "gull", "boat", cwd=p.dir); t = time.time(); seen = []
+vol.leave(80); page.goto(base + "/nodes/boat"); h.cozy("model", "install", "hzwer/practical-rife", "--on", "local", "--json"); time.sleep(40); g = q = h.popen("render", "gull", "boat", cwd=p.dir); t = time.time(); seen = []
 while time.time() - t < 90 and not any("other downloads" in s for s in seen):
     now = words()
     if note.count() and (not seen or now != seen[-1]): seen.append(now); say("boat says:", now, "|", face()); shot(f"a-other-download-{len(seen)}")
     page.wait_for_timeout(200)
 check("it waits for the other render's download, and says so", any("other downloads are taking the space" in s for s in seen), seen); t = time.time()
 while time.time() - t < 100 and "other downloads" in words(): page.wait_for_timeout(500)
-say(f"{time.time() - t:.0f} s later boat says:", words(), act(), f"{vol.free():.1f} GB free"); shot("a-later")
+say("runs:", [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:200]) for r in p.runs() or []]); say(f"{time.time() - t:.0f} s later boat says:", words(), act(), f"{vol.free():.1f} GB free"); shot("a-later")
 for r in p.runs() or []: r["status"] in ("queued", "in_progress") and p.cozy("run", "cancel", r["name"], "-y")
 g.poll() is None and g.kill()
 say("5xx:", bad, "console:", errors[:5]); page.close(); chrome.close(); pw.stop(); q.poll() is None and q.kill(); h.kill(); finish()
