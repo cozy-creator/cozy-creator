@@ -9,7 +9,7 @@
 //! - `crates/calcifer/src/router.rs` (`cozy/auto` structured parameter sanitization and JSON
 //!   unwrapping).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -167,6 +167,130 @@ impl InferableParamSpec {
     }
 }
 
+/// A setting of a call, as a rewriter read it from the person's words.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(rename = "ChosenSetting"))]
+pub struct Chosen {
+    /// Null: it was set by hand, so the rewriter wasn't asked about it.
+    pub value: Value,
+    /// The words it was read from, as they stand in the prompt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub said: String,
+    /// The size of the edited picture, which it's to keep: width and height.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original: Option<(u32, u32)>,
+    /// The words ask for something the model doesn't make, and this is the nearest it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nearest: bool,
+}
+
+impl<'de> Deserialize<'de> for Chosen {
+    /// A value alone is one that a build with #5939 saved.
+    fn deserialize<D: serde::Deserializer<'de>>(held: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Read {
+            value: Value,
+            #[serde(default)]
+            said: String,
+            #[serde(default)]
+            original: Option<(u32, u32)>,
+            #[serde(default)]
+            nearest: bool,
+        }
+        Ok(match Value::deserialize(held)? {
+            read @ Value::Object(_) => {
+                let Read { value, said, original, nearest } = serde_json::from_value(read).map_err(serde::de::Error::custom)?;
+                Self { value, said, original, nearest }
+            }
+            value => Self { value, ..Self::default() },
+        })
+    }
+}
+
+/// `width` by `height` in megapixels, as the models count them.
+fn megapixels((width, height): (u32, u32)) -> f64 {
+    f64::from(width) * f64::from(height) / f64::from(1u32 << 20)
+}
+
+/// Whether `said` stands in `written`, whatever its case and spacing: whole words, where words have spaces.
+fn stands_in(said: &str, written: &str) -> bool {
+    let plain = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (said, written) = (plain(said), plain(written));
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let whole = |at: usize| {
+        let (before, after) = (written[..at].chars().next_back(), written[at + said.len()..].chars().next());
+        !(word(before) && word(said.chars().next())) && !(word(after) && word(said.chars().next_back()))
+    };
+    !said.is_empty() && written.match_indices(&said).any(|(at, _)| whole(at))
+}
+
+/// What a rewriter answers for megapixels where an edited picture is to keep its size.
+pub const ORIGINAL: &str = "original";
+
+impl InferableParamSpec {
+    /// `read` as it goes out with a call whose prompt is `written`. None: nobody asked for it, as its words don't stand there, or it's no
+    /// value of this setting. `original` is the size of the edited picture, for a rewriter that was asked about it.
+    pub fn settle(&self, read: &Chosen, written: &str, original: Option<(u32, u32)>) -> Option<Chosen> {
+        if !stands_in(&read.said, written) {
+            return None;
+        }
+        let text = read.value.as_str().map(str::trim);
+        let original = if text == Some(ORIGINAL) { Some(original?) } else { read.original };
+        let pixels = |text: &str| text.split_once(['x', '×']).and_then(|(width, height)| Some((width.trim().parse().ok()?, height.trim().parse().ok()?)));
+        let asked = match original.or_else(|| text.and_then(pixels)).filter(|_| self.name == "megapixels") {
+            Some(size) => json!(megapixels(size)),
+            None => read.value.clone(),
+        };
+        let value = sanitize_param_value_with_policy(&asked, self, BoundsPolicy::Clamp, false)?;
+        let off = asked.as_f64().zip(value.as_f64()).is_some_and(|(asked, made)| (asked - made).abs() > asked * 0.05);
+        Some(Chosen { value, said: read.said.trim().to_owned(), original, nearest: off || read.nearest })
+    }
+
+    /// The JSON schema of its value in an answer.
+    fn value_schema(&self) -> Value {
+        match self.ty.as_str() {
+            _ if self.name == "megapixels" => json!({"anyOf": [{"type": "number"}, {"type": "string", "maxLength": 11}]}),
+            "bool" => json!({"type": "boolean"}),
+            "int" | "seed" => json!({"type": "integer"}),
+            "float" => json!({"type": "number"}),
+            "choice" => json!({"enum": self.choices}),
+            "aspect_ratio" if !self.allowed_ratios.is_empty() => json!({"enum": self.allowed_ratios}),
+            "aspect_ratio" => json!({"type": "string", "maxLength": 9}),
+            _ => json!({"type": "string"}),
+        }
+    }
+}
+
+/// The JSON schema of an answer about `specs`: null if the words say nothing of any, else each one's value and words, or null.
+pub fn answer_schema(specs: &[InferableParamSpec]) -> Value {
+    let read = |spec: &InferableParamSpec| json!({"anyOf": [{"type": "null"}, {
+        "type": "object", "properties": {"said": {"type": "string", "maxLength": 200}, "value": spec.value_schema()}, "required": ["said", "value"],
+    }]});
+    let settings: Map<String, Value> = specs.iter().map(|spec| (spec.name.clone(), read(spec))).collect();
+    let names: Vec<&String> = settings.keys().collect();
+    json!({"anyOf": [{"type": "null"}, {"type": "object", "required": names, "properties": settings}]})
+}
+
+/// What a rewriter read, for a person: `From your words: 1:1, the original's size, 1920 × 1080.`
+pub fn chosen_words(chosen: &BTreeMap<String, Chosen>) -> String {
+    let words: Vec<String> = chosen.iter().filter(|(_, read)| !read.value.is_null()).map(|(name, read)| {
+        // 3840 × 2160 are 7.91 megapixels, which everybody calls 8.
+        let short = |number: f64| if number >= 1.0 && (number - number.round()).abs() < 0.1 { number.round() } else { (number * 100.0).round() / 100.0 };
+        let plain = read.value.as_f64().map_or_else(|| read.value.as_str().map_or_else(|| read.value.to_string(), str::to_owned), |number| short(number).to_string());
+        let made = match name.as_str() {
+            "aspect_ratio" => plain,
+            "megapixels" => format!("{plain} MP"),
+            _ => format!("{}: {plain}", name.replace('_', " ")),
+        };
+        match read.original {
+            Some((width, height)) => format!("as large as the original, {width} × {height} ({made}{})", if read.nearest { ", the nearest this model makes" } else { "" }),
+            None if read.nearest => format!("{made}, the nearest this model makes"),
+            None => made,
+        }
+    }).collect();
+    if words.is_empty() { String::new() } else { format!("From your words: {}.", words.join(", ")) }
+}
+
 /// Policy for numeric values falling outside declared `[min, max]` bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BoundsPolicy {
@@ -200,12 +324,19 @@ pub fn is_param_locked(
     false
 }
 
-/// Whether a rewrite that chose `names` may still be sent: each is a rewriter's to choose, and nobody has set it since. Else its words
-/// may fit settings that don't go out.
-pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a String>, explicit_fields: &BTreeSet<String>) -> bool {
-    names.into_iter().all(|name| {
-        callable.field(name).is_some_and(Field::is_inferable) && !is_param_locked(callable, name, explicit_fields)
+/// Whether a rewrite that `read` settings of `callable` may still be sent: each is a rewriter's to read, and one that was set by hand then,
+/// so it wasn't asked about, still is. A value read and then set by hand gives way in the call; what the rewrite was told of is in its basis.
+pub fn still_fits(callable: &Callable, read: &BTreeMap<String, Chosen>, explicit_fields: &BTreeSet<String>) -> bool {
+    read.iter().all(|(name, read)| match read.value.is_null() {
+        true => is_param_locked(callable, name, explicit_fields),
+        false => callable.field(name).is_some_and(Field::is_inferable),
     })
+}
+
+/// The settings of `callable` that a rewriter may read and a person has set, so it isn't asked about them.
+pub fn set_by_hand(callable: &Callable, explicit_fields: &BTreeSet<String>) -> BTreeMap<String, Chosen> {
+    let inferable = callable.request.fields.iter().filter(|field| field.is_inferable());
+    inferable.filter(|field| is_param_locked(callable, &field.name, explicit_fields)).map(|field| (field.name.clone(), Chosen::default())).collect()
 }
 
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
@@ -680,53 +811,83 @@ mod tests {
         collect_inferable_params(callable, raw, &collect_explicit_fields(raw)).into_iter().map(|spec| spec.name).collect()
     }
 
-    #[test]
-    fn only_marked_fields_a_person_left_unset_are_inferred() {
-        let marked = |package: &str, function: &str, names: &[&str]| {
-            let callables = crate::builtins::find(package).unwrap().interface().callables;
-            let mut callable = callables.into_iter().find(|c| c.name == function).unwrap();
-            for field in callable.request.fields.iter_mut().filter(|field| names.contains(&field.name.as_str())) {
-                field.extra.insert("inferable".into(), json!(true));
-            }
-            callable
-        };
-        let image = marked("qwen-image-2", "image", &["aspect_ratio"]);
-        assert_eq!(offered(&image, json!({"prompt": "wide panoramic sunset"})), ["aspect_ratio"]);
-        assert!(offered(&image, json!({"prompt": "wide panoramic sunset", "aspect_ratio": "1:1"})).is_empty());
-        // An `edit_frame` says the shape itself.
-        assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
-
-        let generate = marked("minimax-h3", "generate", &["duration_s", "generate_audio"]);
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
-        // `duration` is another name of `duration_s`.
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
-
-        // A rewrite is sent while all it chose may still be chosen.
-        let fits = |callable: &Callable, names: &[&str], set: Value| {
-            still_fits(callable, &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), &collect_explicit_fields(set.as_object().unwrap()))
-        };
-        assert!(fits(&generate, &["duration_s"], json!({})) && fits(&generate, &[], json!({"duration_s": 5.0})));
-        assert!(!fits(&generate, &["duration_s"], json!({"duration": 5.0})));
-        assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
+    fn callable(package: &str, function: &str) -> Callable {
+        let callables = crate::builtins::find(package).unwrap().interface().callables;
+        callables.into_iter().find(|callable| callable.name == function).unwrap()
     }
 
-    /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    /// Size and shape of the image models. No other setting of a model of ours is read from the words yet: the page shows its default.
     #[test]
-    fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
+    fn size_and_shape_that_nobody_set_are_read_and_nothing_else() {
+        let image = ["flux.3-klein/generate", "flux.3-klein/generate_turbo", "flux.3-klein/image", "ideogram-4-6/generate", "ideogram-4-6/image",
+            "minimax-h3-image/generate", "p-h3-image/generate", "qwen-image-2/generate", "qwen-image-2/generate_turbo", "qwen-image-2/image"];
+        let mut read = BTreeSet::new();
         for package in crate::builtins::all() {
             for callable in &package.interface().callables {
-                let mut unset = json!({});
-                if callable.field("edit_frame").is_some() {
-                    unset["edit_frame"] = json!({"x": -0.25, "y": 0.0, "w": 1.5, "h": 1.0});
-                }
-                for raw in [json!({}), unset] {
-                    for name in offered(callable, raw) {
-                        let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
-                        let shown = field.default.is_some() || matches!(field.ty.plain(), Type::Shape);
-                        assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
-                    }
+                let names = offered(callable, json!({}));
+                if !names.is_empty() {
+                    assert_eq!(names, ["aspect_ratio", "megapixels"], "{}/{}", package.package, callable.name);
+                    read.insert(format!("{}/{}", package.package.trim_start_matches("_/"), callable.name));
                 }
             }
         }
+        assert_eq!(read, image.map(str::to_owned).into());
+
+        let image = callable("qwen-image-2", "image");
+        assert_eq!(offered(&image, json!({"prompt": "a square cat", "aspect_ratio": "1:1"})), ["megapixels"]);
+        // An `edit_frame` says the shape itself.
+        assert_eq!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})), ["megapixels"]);
+    }
+
+    #[test]
+    fn a_size_goes_out_only_with_words_that_ask_for_it() {
+        let settled = |model: &str, name: &str, value: Value, said: &str, written: &str| {
+            let (package, function) = model.split_once('/').unwrap();
+            let callable = callable(package, function);
+            let spec = InferableParamSpec::from_interface_field(name, callable.field(name).unwrap()).unwrap();
+            spec.settle(&Chosen { value, said: said.into(), ..Chosen::default() }, written, Some((1920, 1080)))
+        };
+        let (image, klein) = ("qwen-image-2/image", "flux.3-klein/image");
+        // Whatever the case and spacing, in any script. Not without words, with others, or with a part of one.
+        for (said, written) in [("Quadratisch", "Eine Katze, quadratisch"), ("in  the square format", "in the\nsquare format"), ("正方形", "一只猫，正方形构图")] {
+            assert_eq!(settled(image, "aspect_ratio", json!("1:1"), said, written).unwrap().value, json!("1:1"), "{written}");
+        }
+        for (said, written) in [("", "a cat"), ("square", "a cat"), ("wide", "a widening river"), ("4K", "14K gold")] {
+            assert_eq!(settled(image, "aspect_ratio", json!("16:9"), said, written), None, "{said:?} in {written:?}");
+        }
+        let megapixels = |model: &str, value: Value| {
+            let made = settled(model, "megapixels", value, "in 4K", "a harbour in 4K").unwrap();
+            ((made.value.as_f64().unwrap() * 100.0).round() / 100.0, made.nearest)
+        };
+        assert_eq!((megapixels(image, json!("3840x2160")), megapixels(image, json!(2))), ((7.91, false), (2.0, false)));
+        // Where a model ends earlier, or makes only some sizes, it's the nearest, and says so.
+        assert_eq!((megapixels(klein, json!("3840x2160")), megapixels("flux.3-klein/generate", json!("3840x2160"))), ((4.0, true), (4.0, true)));
+        assert_eq!((megapixels(klein, json!("1920x1080")), megapixels("minimax-h3-image/generate", json!("1920x1080"))), ((2.0, false), (4.0, true)));
+        assert_eq!(settled(image, "megapixels", json!("huge"), "in 4K", "a harbour in 4K"), None);
+
+        // As large as the original is its own size, and said as that.
+        let kept = settled(image, "megapixels", json!(ORIGINAL), "same size", "Make it snow, same size").unwrap();
+        assert_eq!((kept.original, kept.nearest), (Some((1920, 1080)), false));
+        let said = |read: Chosen| chosen_words(&BTreeMap::from([("aspect_ratio".to_owned(), Chosen::default()), ("megapixels".to_owned(), read)]));
+        assert_eq!(said(kept.clone()), "From your words: as large as the original, 1920 × 1080 (2 MP).");
+        assert_eq!(said(settled(klein, "megapixels", json!("3840x2160"), "in 4K", "in 4K").unwrap()), "From your words: 4 MP, the nearest this model makes.");
+        assert_eq!(said(Chosen::default()), "");
+        // Checked once more by Calcifer, which isn't told the original's size.
+        let spec = InferableParamSpec::from_interface_field("megapixels", callable("qwen-image-2", "image").field("megapixels").unwrap()).unwrap();
+        assert_eq!(spec.settle(&kept, "Make it snow, same size", None), Some(kept));
+    }
+
+    #[test]
+    fn a_rewrite_stands_until_a_setting_it_wasnt_asked_about_is_given_back() {
+        let image = callable("qwen-image-2", "image");
+        let set = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<BTreeSet<_>>();
+        let read = BTreeMap::from([("megapixels".to_owned(), Chosen { value: json!(8), said: "in 4K".into(), ..Chosen::default() })]);
+        assert!(still_fits(&image, &read, &set(&[])) && still_fits(&image, &read, &set(&["megapixels"])));
+        let by_hand = set_by_hand(&image, &set(&["prompt", "megapixels"]));
+        assert_eq!(by_hand, BTreeMap::from([("megapixels".to_owned(), Chosen::default())]));
+        assert!(still_fits(&image, &by_hand, &set(&["megapixels"])) && !still_fits(&image, &by_hand, &set(&[])));
+        assert!(!still_fits(&callable("minimax-h3", "generate"), &BTreeMap::from([("duration_s".to_owned(), read["megapixels"].clone())]), &set(&[])));
+        // One that a build with #5939 saved is a value alone.
+        assert_eq!(serde_json::from_value::<Chosen>(json!("16:9")).unwrap(), Chosen { value: json!("16:9"), ..Chosen::default() });
     }
 }

@@ -104,7 +104,8 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   }
 
   const held = typeof value === "number" && Number.isFinite(value) ? value : undefined
-  const hasExplicitDefault = typeof field.default === "number" && Number.isFinite(field.default)
+  const usual = field.default ?? field.usual
+  const hasExplicitDefault = typeof usual === "number" && Number.isFinite(usual)
   const hasMin = typeof field.min === "number" && Number.isFinite(field.min)
   const hasMax = typeof field.max === "number" && Number.isFinite(field.max)
   const min = hasMin ? (field.min as number) : 0.25
@@ -112,7 +113,7 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   // Owner decision (2026-12-18): all image generation/edit models default to 4 MP when unset.
   const DEFAULT_IMAGE_MEGAPIXELS = 4
   const fallback = hasExplicitDefault
-    ? (field.default as number)
+    ? usual
     : Math.min(rawMax, Math.max(min, DEFAULT_IMAGE_MEGAPIXELS))
   const shown = held ?? fallback
   const isAuto = Boolean(field.auto && held === undefined)
@@ -120,7 +121,7 @@ export function resolveMegapixelsBarSpec(field: ToolField, value: unknown): Mega
   const step: number | "any" = field.step ?? (field.integer ? 1 : "any")
   const stepDelta = typeof field.step === "number" && field.step > 0 ? field.step : field.integer ? 1 : 0.5
   const pillLabel = isAuto
-    ? hasExplicitDefault || hasMin
+    ? !field.inferable && (hasExplicitDefault || hasMin)
       ? `Auto · ${formatMegapixelsValue(fallback)} ${unit}`
       : "Auto"
     : `${formatMegapixelsValue(shown)} ${unit}`

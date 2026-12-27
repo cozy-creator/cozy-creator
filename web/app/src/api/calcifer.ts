@@ -178,9 +178,9 @@ typed?: { [key in string]: string },
  */
 rewriter?: string | null,
 /**
- * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ * The settings the rewriter read from their words, by field.
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: ChosenSetting }, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -664,6 +664,27 @@ slot: string,
  * What it holds: the box's `models.<slot>.ref`, else the slot's default.
  */
 model: string, };
+
+/**
+ * A setting of a call, as a rewriter read it from the person's words.
+ */
+export type ChosenSetting = {
+/**
+ * Null: it was set by hand, so the rewriter wasn't asked about it.
+ */
+value: JsonValue,
+/**
+ * The words it was read from, as they stand in the prompt.
+ */
+said?: string,
+/**
+ * The size of the edited picture, which it's to keep: width and height.
+ */
+original?: [number, number] | null,
+/**
+ * The words ask for something the model doesn't make, and this is the nearest it does.
+ */
+nearest?: boolean, };
 
 /**
  * A run another client sent a machine, as the machine says it (cl-1193): what it runs, for which computer, and how far it is. Nothing of
@@ -4134,7 +4155,15 @@ description?: string | null, required?: boolean, default?: JsonValue | null,
 /**
  * `| None`: unset is Auto, the tool's choice.
  */
-auto?: boolean, placeholder?: string | null,
+auto?: boolean,
+/**
+ * While nobody has set it, a prompt's rewriter reads it from the words: unset is Auto, and its own default is in `usual`.
+ */
+inferable?: boolean,
+/**
+ * What goes out for an inferable field that neither a person nor the words set.
+ */
+usual?: JsonValue | null, placeholder?: string | null,
 /**
  * `Advanced()`: drawn in a collapsed Advanced section under More.
  */
@@ -4537,9 +4566,9 @@ fields?: { [key in string]: JsonValue } | null,
  */
 routed?: AutoRouteProvenance | null,
 /**
- * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+ * Its settings that a rewriter read from the prompt, by field.
  */
-inferred_params?: { [key in string]: JsonValue },
+inferred_params?: { [key in string]: ChosenSetting },
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

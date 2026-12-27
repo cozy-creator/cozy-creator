@@ -1049,23 +1049,18 @@ impl Unwritten {
         &self,
         run: &crate::store::RunRow,
         words: &str,
-        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
+        inferred_params: &std::collections::BTreeMap<String, ::api::param_inference::Chosen>,
     ) -> Option<(
         v1::Json,
         std::collections::BTreeMap<String, String>,
-        std::collections::BTreeMap<String, serde_json::Value>,
+        std::collections::BTreeMap<String, ::api::param_inference::Chosen>,
     )> {
         let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
         if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
             return None;
         }
-        let applied = crate::enhance::apply_inferred_params_to_payload(
-            &mut sent,
-            inferred_params,
-            &self.rewriting.inferable_params,
-            &self.explicit_fields,
-        );
+        let applied = crate::enhance::apply_read(&mut sent, inferred_params, &self.explicit_fields);
         Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
     }
 

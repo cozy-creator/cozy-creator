@@ -2,125 +2,14 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import { useConnection } from "../app/Connection"
 import { AsWritten, useRewriterSetting } from "../panels/common"
 import { Icon } from "../ui/Icon"
-import { isAuxiliaryModelSlot, PRIMARY_MODEL_SLOTS, slotLeaf, stripRelease } from "./autoRoute"
+import { useSignal } from "../ui/signal"
 import type { NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
+import { fieldsOf } from "./controls"
+import { activeEnhancedModelKey, enhancerModeOf, lookupEnhancedForModelKey, readEnhancedMap, selectActiveEnhancedEntry, stripKeyPrefix } from "./enhancedEntry"
+import { type Read, readOf, readWords, usualOf } from "./readWords"
 
 const IDLE_ENHANCE_MS = 1800
-
-export interface EnhancedEntry {
-  prompt?: string | null
-  negative_prompt?: string | null
-  active?: boolean
-  basis?: string | null
-  rewriter?: string | null
-  rewriter_label?: string | null
-  checkpoint?: string | null
-  reused?: boolean | null
-  timing_ms?: number | null
-}
-
-function readEnhancedMap(raw: unknown): Record<string, EnhancedEntry> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {}
-  return raw as Record<string, EnhancedEntry>
-}
-
-function modelRefOf(entry: unknown): string | null {
-  if (typeof entry === "string") {
-    const trimmed = entry.trim()
-    return trimmed ? trimmed : null
-  }
-  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-    const ref = (entry as Record<string, unknown>).ref
-    if (typeof ref === "string") {
-      const trimmed = ref.trim()
-      return trimmed ? trimmed : null
-    }
-  }
-  return null
-}
-
-function primaryModelRefOf(models: unknown): string | null {
-  const direct = modelRefOf(models)
-  if (direct) return direct
-  if (!models || typeof models !== "object" || Array.isArray(models)) return null
-  const entries = Object.entries(models as Record<string, unknown>)
-    .map(([slot, entry]) => ({ slot, ref: modelRefOf(entry) }))
-    .filter((item): item is { slot: string; ref: string } => item.ref !== null)
-    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
-  for (const preferred of PRIMARY_MODEL_SLOTS) {
-    const found = entries.find((item) => slotLeaf(item.slot).toLowerCase() === preferred)
-    if (found) return found.ref
-  }
-  return entries.find((item) => !isAuxiliaryModelSlot(item.slot))?.ref ?? null
-}
-
-function stripKeyPrefix(raw: string): string {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
-  if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
-  return trimmed
-}
-
-/** Deterministic per-model key matching Rust `crates/calcifer/src/project/format.rs::model_key`. */
-export function activeEnhancedModelKey(tool: string | null | undefined, models: unknown): string | null {
-  if (!tool) return null
-  const plain = stripKeyPrefix(stripRelease(tool))
-  if (!plain) return null
-  const rawModel = primaryModelRefOf(models)
-  if (rawModel) {
-    const slug = stripRelease(rawModel)
-    if (slug) return `${plain}@${slug}`
-  }
-  return plain
-}
-
-function lookupEnhancedForModelKey(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-): EnhancedEntry | undefined {
-  if (!modelKey) return undefined
-  if (Object.prototype.hasOwnProperty.call(enhancedMap, modelKey)) {
-    return enhancedMap[modelKey]
-  }
-  const match = Object.entries(enhancedMap).find(([k]) => stripKeyPrefix(k) === modelKey)
-  return match?.[1]
-}
-
-/**
- * Selects ONLY the active model's enhanced entry (never leaking an entry written for a different
- * model such as `minimax-h3-image` after switching the card to `qwen-image-2`, `cl-1740`).
- */
-export function selectActiveEnhancedEntry(
-  enhancedMap: Record<string, EnhancedEntry>,
-  modelKey: string | null,
-  basis: string | null | undefined,
-  enhancerMode: string,
-): EnhancedEntry | undefined {
-  if (!modelKey || !basis || enhancerMode === "off") return undefined
-  const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
-  if (!held || held.active !== true) return undefined
-  if (held.rewriter !== enhancerMode) return undefined
-  // One saved without a length and sound stands for any (`basis_holds`, cr-675).
-  const plus = basis.indexOf("+")
-  const legacyBasis = plus > 0 ? basis.slice(0, plus) : null
-  if (!held.basis || (held.basis !== basis && held.basis !== legacyBasis)) return undefined
-  return held
-}
-
-/** Matches `api::canonical_prompt::is_valid_custom_target` (`<org>/<pkg>/<fn>[@rel]`). */
-function isCustomEnhancerTarget(raw: string): boolean {
-  if (!raw || raw.length > 256 || raw.includes("..")) return false
-  const at = raw.indexOf("@")
-  const base = at >= 0 ? raw.slice(0, at) : raw
-  const rel = at >= 0 ? raw.slice(at + 1) : null
-  if (rel !== null && !/^[A-Za-z0-9._+-]+$/.test(rel)) return false
-  const parts = base.split("/")
-  return (
-    parts.length === 3 &&
-    parts.every((seg) => seg.length > 0 && !/^\.+$/.test(seg) && /^[A-Za-z0-9._-]+$/.test(seg))
-  )
-}
 
 /** What it mentions has a box with nothing in it yet: then a rewrite can't say what it was written from, and no render would send it. */
 const readsUnmade = (asset: NodeRecord["asset"]) => (asset?.reads ?? []).some((read) => read.version == null && !read.key)
@@ -146,20 +35,9 @@ export function EnhancedPromptDrawer({
   const { client } = useConnection()
   const panelId = useId()
 
-  // The box's own choice as a render reads it (`EnhancerMode::parse_lenient`), else Settings'.
   const own = String(store.valueOf(name, "rewriter") ?? "").trim()
-  const ownLower = own.toLowerCase()
-  const skips = /^(off|raw|none)$/.test(ownLower)
-  const setting = useRewriterSetting()
-  const enhancerMode = skips
-    ? "off"
-    : /^(native|official)$/.test(ownLower)
-      ? "official"
-      : /^(qwen-?4|auto|default|(_\/)?prompt-enhancer\/enhance)$/.test(ownLower)
-        ? "qwen4"
-        : isCustomEnhancerTarget(own)
-          ? own
-          : setting
+  const skips = enhancerModeOf(own, "") === "off"
+  const enhancerMode = enhancerModeOf(own, useRewriterSetting())
   const off = enhancerMode === "off"
   const tool = view.asset?.tool ?? null
   const serverTool = view.serverAsset?.tool ?? null
@@ -281,6 +159,8 @@ export function EnhancedPromptDrawer({
     void triggerEnhance({ speculative: true, force: false })
   }, [blurTick, enhancerMode, prompt, serverTool, tool, triggerEnhance])
 
+  const tools = useSignal(store.tools)
+  const read = view.asset ? readOf(entry, fieldsOf(view.asset, tools), (field) => store.valueOf(name, field)) : []
   const badge = off ? "Off" : busy ? "Enhancing…" : rewrite ? entry?.rewriter_label || "Ready" : ""
 
   return (
@@ -298,6 +178,7 @@ export function EnhancedPromptDrawer({
         <span className="enhanced-drawer-title">Enhanced prompt</span>
         {badge && <span className="enhanced-drawer-badge">{badge}</span>}
       </button>
+      {read.length > 0 && <FromYourWords read={read} shape={store.shapeWithoutWords(name)} set={(field, value) => void store.setField(name, field, value)} />}
       {open && (
         <div id={panelId} className="enhanced-drawer-body">
           {rewrite ? (
@@ -321,6 +202,34 @@ export function EnhancedPromptDrawer({
           {note && <p className="enhanced-drawer-note muted">{note}</p>}
         </div>
       )}
+    </div>
+  )
+}
+
+/** The size and shape that were read from the prompt. One click sets each aside for the usual one, by hand. */
+function FromYourWords({ read, shape, set }: { read: Read[]; shape: number | undefined; set: (field: string, value: unknown) => void }) {
+  return (
+    <div className="enhanced-drawer-read" role="group" aria-label="From your words">
+      <span className="muted">From your words</span>
+      {read.map((one) => {
+        const { field, said, byHand } = one
+        const aside = byHand !== undefined
+        const usual = usualOf(one, shape)
+        const other = field.type === "shape" ? String(aside ? byHand : usual) : `${aside ? byHand : usual} MP`
+        return (
+          <button
+            key={field.field}
+            type="button"
+            className="tb canvas-control"
+            aria-pressed={!aside}
+            title={aside ? `Set by hand to ${other}. Click to go by “${said}” again` : `“${said}”. Click for ${other} instead`}
+            onClick={() => set(field.field, aside ? null : usual)}
+          >
+            {readWords(one)}
+            {!aside && <Icon name="close" />}
+          </button>
+        )
+      })}
     </div>
   )
 }

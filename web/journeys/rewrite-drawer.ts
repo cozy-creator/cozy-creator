@@ -10,7 +10,7 @@ const WAITS = "This mentions a box that isn't made yet. Your prompt is rewritten
  *  server saves it, for the model and by the basis the box has now, so nothing runs on a machine. `Rewrite 3` answers the third request. */
 async function open(page: Page, scratch: ScratchProjectHandle) {
   const asked: Array<Record<string, unknown>> = []
-  const state = { hold: false }
+  const state: { hold: boolean; read?: object } = { hold: false }
   let box = ""
   const patch = async (fields: object) =>
     expect(await page.evaluate(async ([url, body]) => (await fetch(url, { method: "PATCH", headers: { "content-type": "application/json" }, body })).status, [box, JSON.stringify({ fields })])).toBe(200)
@@ -26,7 +26,7 @@ async function open(page: Page, scratch: ScratchProjectHandle) {
     expect(basis && tool).toBeTruthy()
     // One that stands is answered as it is, unless it's to be written anew.
     if (!ask.force && fields?.enhanced?.[tool]?.basis === basis) return route.fulfill({ json: { status: "cached", model_key: tool } })
-    await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6" } } })
+    await patch({ enhanced: { ...fields?.enhanced, [tool]: { prompt: `Rewrite ${n}. A red lighthouse stands on black rock.`, active: true, basis, rewriter: "qwen4", rewriter_label: "Qwen 3.6", inferred_params: state.read ?? {} } } })
     await route.fulfill({ json: { status: "enhanced" } }).catch(() => {})
   })
   await page.goto(`${scratch.url}/nodes/shot`)
@@ -195,6 +195,60 @@ test("each model has a rewrite of its own", async ({ page }, info) => {
     await model(IMAGE_TOOL)
     await expect(words).toHaveText(first)
     await shots.snap(page, "back")
+    health.assertClean("at the end")
+  } finally {
+    await page.close()
+    scratch.cleanup()
+  }
+})
+
+test("size and shape are read from the words, and one click sets them aside", async ({ page }, info) => {
+  const health = new PageHealthGuard(page)
+  const shots = new StepScreenshots("rewrite-size", info)
+  const scratch = createScratchProject("rewrite_size")
+  try {
+    runCozy(["apply", "-f", "-"], scratch.projectDir, `${filed(scratch, "Harbour", "image", "testsrc2=size=1920x1080")}shot:\n  kind: image\n  ${OTHER_IMAGE_TOOL}:\n    prompt: ""\n`)
+    const { state, patch, drawer, prompt, words } = await open(page, scratch)
+    const read = drawer.getByRole("group", { name: "From your words" }).getByRole("button")
+    const corner = page.locator('section.focus-viewport[data-focused-asset="shot"]').getByText(/^Auto/)
+    state.read = { aspect_ratio: { value: "16:9", said: "wide" }, megapixels: { value: 7.91015625, said: "in 4K" } }
+    await expect(corner.first()).toHaveText("Auto")
+    await prompt.click()
+    await page.keyboard.type("A red lighthouse, wide, in 4K.")
+    await expect(read).toHaveText(["16:9", "8 MP"])
+    await expect(corner.first()).toHaveText("Auto · 16:9")
+    await expect(corner.first()).toHaveAttribute("title", /from your words$/)
+    const first = await words.innerText()
+    await shots.snap(page, "read")
+
+    // The size is none of the rewrite's words, so it stays as it is, and the person's 4 goes out.
+    await read.nth(1).click()
+    await expect(read.nth(1)).toHaveAttribute("aria-pressed", "false")
+    await expect.poll(() => saved(scratch)).toContain("megapixels: 4")
+    await expect(words).toHaveText(first)
+    await shots.snap(page, "set-aside")
+    await read.nth(1).click()
+    await expect(read.nth(1)).toHaveAttribute("aria-pressed", "true")
+    await expect.poll(() => saved(scratch)).not.toContain("megapixels: 4")
+
+    // Set by hand to what was read, the shape keeps its words. Another needs others.
+    await patch({ aspect_ratio: "16:9" })
+    await expect(words).toHaveText(first)
+    await patch({ aspect_ratio: null })
+    await expect(words).toHaveText(first)
+    state.read = { aspect_ratio: { value: null } }
+    await read.nth(0).click()
+    await expect.poll(() => saved(scratch)).toContain('aspect_ratio: "1:1"')
+    await expect(words).toHaveCount(0)
+    await expect(read).toHaveCount(0)
+    await patch({ aspect_ratio: null })
+
+    // An edit that keeps its size says which.
+    state.read = { megapixels: { value: 1.977539, said: "same size as the original", original: [1920, 1080] } }
+    await patch({ prompt: "Make it snow in <edit:Harbour>, same size as the original." })
+    await drawer.getByRole("button", { name: "Refresh" }).click()
+    await expect(read).toHaveText(["As large as the original, 1920 × 1080"])
+    await shots.snap(page, "original")
     health.assertClean("at the end")
   } finally {
     await page.close()

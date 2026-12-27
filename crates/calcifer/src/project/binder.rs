@@ -13,6 +13,7 @@ use api::{
     error::{Error, Kind},
     interface::{Callable, Field, PromptSpec, Snap, Struct, Type, Wire},
     calcifer::project::{Pickup, Unused},
+    param_inference::Chosen,
     calcifer::tool::{MEDIA, PLATFORM, snap},
 };
 use needs::labels;
@@ -90,7 +91,7 @@ pub(crate) struct Bound {
     pub unused: Vec<Unused>,
     /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
     /// inferable fields (`xs-291`).
-    pub inferred_params: BTreeMap<String, Value>,
+    pub inferred_params: BTreeMap<String, Chosen>,
 }
 
 /// How many references a prompt takes, in words.
@@ -577,7 +578,7 @@ impl<'a> Binder<'a> {
     /// Resolves a validated inferred top-level parameter from `call.enhanced.inferred_params`
     /// ONLY when `field` declares `extra.inferable` and the user did NOT explicitly set the field
     /// (or any alias of it) to a non-null value (`xs-291`).
-    fn inferred_top_level_value(&self, field: &Field) -> Option<Value> {
+    fn inferred_top_level_value(&self, field: &Field) -> Option<Chosen> {
         let enhanced = self.call.enhanced?;
         if !field.is_inferable() {
             return None;
@@ -597,12 +598,12 @@ impl<'a> Binder<'a> {
         {
             return None;
         }
-        let raw_val = enhanced.inferred_params.get(&field.name)?;
+        let read = enhanced.inferred_params.get(&field.name)?;
         let spec = api::param_inference::InferableParamSpec::from_interface_field(
             &field.name,
             field,
         )?;
-        api::param_inference::sanitize_param_value(raw_val, &spec)
+        Some(Chosen { value: api::param_inference::sanitize_param_value(&read.value, &spec)?, ..read.clone() })
     }
 
     /// Returns the original prompt string (with any `<text_box>` wrappers expanded cycle-safely)
@@ -847,7 +848,7 @@ impl<'a> Binder<'a> {
             let (value, applied_inferred) = match self.effective_value(field) {
                 Some(v) if !v.is_null() => (v, None),
                 other => match self.inferred_top_level_value(field) {
-                    Some(inferred) => (Cow::Owned(inferred.clone()), Some(inferred)),
+                    Some(inferred) => (Cow::Owned(inferred.value.clone()), Some(inferred)),
                     None => match other {
                         Some(v) => (v, None),
                         None => continue,
@@ -5896,17 +5897,15 @@ mod tests {
             .unwrap()
         };
 
-        let mut qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
-        for field in qwen2.callables.iter_mut().flat_map(|c| &mut c.request.fields).filter(|f| f.name == "aspect_ratio") {
-            field.extra.insert("inferable".into(), json!(true));
-        }
+        let qwen2 = api::builtins::find("qwen-image-2").unwrap().interface();
         let image = qwen2.callables.iter().find(|c| c.name == "image").unwrap();
-        let inferred = json!({"aspect_ratio": "16:9", "turbo": false});
-        // A marked field is set while it's unset, and nothing else is.
+        let inferred = json!({"aspect_ratio": {"value": "16:9", "said": "wide"}, "megapixels": {"value": null}, "turbo": {"value": false, "said": "wide"}});
+        // A field that a rewriter may read is set while it's unset, and nothing else is.
         let unset = bound(image, json!({"prompt": "wide sunset"}), inferred.clone());
         assert_eq!(unset.payload["aspect_ratio"], json!("16:9"));
         assert!(!unset.payload.contains_key("turbo"));
-        assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), json!("16:9"))]));
+        assert!(!unset.payload.contains_key("megapixels"));
+        assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), Chosen { value: json!("16:9"), said: "wide".into(), ..Chosen::default() })]));
         // What a person set stays, and so does the shape of an `edit_frame`.
         let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
         assert_eq!(set.payload["aspect_ratio"], json!("1:1"));
@@ -5914,12 +5913,11 @@ mod tests {
         let framed = bound(image, json!({"prompt": "Extend <edit:src>", "edit_frame": {"x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0}}), inferred);
         assert!(!framed.payload.contains_key("aspect_ratio") && framed.inferred_params.is_empty());
 
-        // As the models are: a box with nothing set sends nothing that the page doesn't show, whatever its saved rewrite chose.
+        // No rewriter reads H3's settings yet: a box with nothing set sends what the page shows, whatever its saved rewrite holds.
         let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});
         for (package, function, fields) in [
             ("minimax-h3", "generate", json!({"prompt": "a silent 15 second sunset"})),
             ("minimax-h3", "edit", json!({"prompt": "swap the head, no sound", "plate": "<clip>"})),
-            ("qwen-image-2", "image", json!({"prompt": "wide sunset"})),
         ] {
             let model = api::builtins::find(package).unwrap().interface();
             let callable = model.callables.iter().find(|c| c.name == function).unwrap();

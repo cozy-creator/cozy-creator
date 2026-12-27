@@ -332,9 +332,9 @@ pub(crate) struct Version {
     /// Auto-routing provenance when this version was generated via `cozy/auto`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routed: Option<api::calcifer::project::AutoRouteProvenance>,
-    /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
+    /// Its settings that a rewriter read from the prompt.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub inferred_params: BTreeMap<String, serde_json::Value>,
+    pub inferred_params: BTreeMap<String, api::param_inference::Chosen>,
     /// Why this attempt failed, when its run ended with an error rather than a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<Error>,

@@ -327,7 +327,7 @@ pub fn schema(tools: &[Tool]) -> Value {
             "seed": {"type": "integer", "readOnly": true},
             "tool": {"type": "string", "readOnly": true},
             "routed": {"type": "object", "readOnly": true, "description": "Auto-routing provenance when generated via cozy/auto"},
-            "inferred_params": {"type": "object", "readOnly": true, "description": "Invocation parameters inferred by the prompt enhancer for user-unset fields"},
+            "inferred_params": {"type": "object", "readOnly": true, "description": "Settings a rewriter read from the prompt: each value, and the words it was read from"},
             "warnings": {"type": "array", "items": {"type": "string"}, "readOnly": true},
             "seams": {"type": "array", "items": {"type": "integer"}, "readOnly": true},
             "shot": {"type": "object", "readOnly": true, "description": "The segments of a take made in several goes and their words, with --full"},
@@ -434,8 +434,11 @@ pub fn field_schema(field: &ToolField) -> Value {
     if field.label.to_lowercase() != field.field.replace('_', " ") {
         said["title"] = json!(field.label);
     }
+    if let Some(unset) = unset_is_read(field) {
+        said["description"] = json!(format!("Null {unset}"));
+    }
     if let Some(description) = &field.description {
-        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{description} {ours}.")));
+        said["description"] = json!(said["description"].as_str().map_or_else(|| description.clone(), |ours| format!("{}. {ours}.", description.trim_end_matches('.'))));
     }
     if let Some(default) = &field.default {
         said["default"] = default.clone();
@@ -660,10 +663,23 @@ fn row(name: &str, said: &str) -> String {
     format!("{name:13}{said}")
 }
 
+fn value(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+}
+
+/// What null does for a field that a rewriter reads.
+fn unset_is_read(field: &ToolField) -> Option<String> {
+    let usual = field.usual.as_ref().map(|usual| format!(", else {}", value(usual)));
+    field.inferable.then(|| format!("reads it from the prompt{}", usual.unwrap_or_default()))
+}
+
 /// A field's type in words, its range, choices and default.
 pub fn words(field: &ToolField) -> String {
-    let default = |shown: &str| if field.default.is_some() { format!(", default {shown}") } else { String::new() };
-    let value = |value: &Value| value.as_str().map_or_else(|| value.to_string(), str::to_owned);
+    let default = |shown: &str| match (unset_is_read(field), &field.default) {
+        (Some(read), _) => format!("; null {read}"),
+        (None, Some(_)) => format!(", default {shown}"),
+        (None, None) => String::new(),
+    };
     let default_value = field.default.as_ref().map(value).unwrap_or_default();
     let said = match field.ty {
         FieldType::Words => "text".to_owned(),

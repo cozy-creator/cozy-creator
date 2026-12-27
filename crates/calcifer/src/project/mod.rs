@@ -7781,13 +7781,13 @@ impl Walk {
                                     && !ep.is_empty()
                                     && format::basis_holds(ep.basis.as_deref(), standing.basis.as_deref())
                                     && ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, &ep.inferred_params, &explicit_fields)
                             })
                     } else {
                         doc.enhanced_in_force(i, stand)
                             .filter(|ep| {
                                 ep.rewriter.as_deref() == Some(effective_mode.as_str())
-                                    && ::api::param_inference::still_fits(&callable, ep.inferred_params.keys(), &explicit_fields)
+                                    && ::api::param_inference::still_fits(&callable, &ep.inferred_params, &explicit_fields)
                             })
                     };
                     if let Some(ep) = cached_ep {
@@ -7848,7 +7848,7 @@ impl Walk {
                             };
                             match outcome {
                                 Ok(crate::enhance::EnhanceOutcome::Enhanced(res)) => {
-                                    let ep = res.to_crdt_entry(standing.basis.clone());
+                                    let ep = res.to_crdt_entry(doc.basis_now(i, lock, stand));
                                     let _ = vlm_routes::persist_enhanced_prompt(
                                         self.folder(),
                                         &name,

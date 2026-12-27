@@ -1333,7 +1333,7 @@ mod tests {
             ((1080, 1350), None, (1056, 1344), (1080, 1350)),
             ((1536, 1024), None, (1536, 1024), (1536, 1024)),
             ((200, 300), None, (256, 384), (200, 300)),
-            ((1920, 1080), Some(1000.0), (5504, 3024), (5440, 3060)),
+            ((1920, 1080), Some(16.0), (5504, 3024), (5440, 3060)),
         ] {
             let hints = edit(source, megapixels).unwrap();
             assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");

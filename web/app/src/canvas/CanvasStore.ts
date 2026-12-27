@@ -45,6 +45,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { activeEnhancedModelKey, enhancerModeOf, readEnhancedMap, selectActiveEnhancedEntry } from "./enhancedEntry"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -1077,9 +1078,9 @@ export class CanvasStore {
   }
 
   private reauto(rec: NodeRecord): NodeRecord {
-    const { ratio: auto, from: autoFrom } = this.autoOf(rec)
-    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom) return rec
-    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom } }
+    const { ratio: auto, from: autoFrom, unread: autoUnread } = this.autoOf(rec)
+    if (auto === rec.ui.auto && autoFrom === rec.ui.autoFrom && autoUnread === rec.ui.autoUnread) return rec
+    const now: NodeRecord = { ...rec, ui: { ...rec.ui, auto, autoFrom, autoUnread } }
     this.commitRecord(now)
     if (reshapes(now)) {
       this.notify(now.localName)
@@ -1088,7 +1089,35 @@ export class CanvasStore {
     return now
   }
 
-  private autoOf(rec: NodeRecord): { ratio?: number; from?: string } {
+  /** What rewrites a prompt whose box doesn't say, by Settings. */
+  private rewriter = "qwen4"
+
+  setRewriter(setting: string) {
+    if (setting === this.rewriter) return
+    this.rewriter = setting
+    this.followAll()
+  }
+
+  /** The shape a render makes while none is set: the one the words ask for, else its own. */
+  private autoOf(rec: NodeRecord): { ratio?: number; from?: string; unread?: boolean } {
+    const usual = this.usualShapeOf(rec)
+    const control = rec.asset && fieldsOf(rec.asset, this.tools.get()).find((held) => held.type === "shape")
+    const mode = enhancerModeOf(String(valueIn(rec, "rewriter") ?? "").trim(), this.rewriter)
+    if (!usual.ratio || !control?.inferable || mode === "off") return usual
+    const key = activeEnhancedModelKey(rec.asset?.tool, valueIn(rec, "models"))
+    const rewrite = selectActiveEnhancedEntry(readEnhancedMap(valueIn(rec, "enhanced")), key, rec.asset?.basis, mode)
+    if (!rewrite) return { ...usual, unread: true }
+    const read = ratioOf(rewrite.inferred_params?.[control.field]?.value)
+    return read ? { ratio: heldTo(control, read), from: "your words" } : usual
+  }
+
+  /** The shape a box would have if its words asked for none. */
+  shapeWithoutWords(name: string): number | undefined {
+    const rec = this.get(name)
+    return rec && this.usualShapeOf(rec).ratio
+  }
+
+  private usualShapeOf(rec: NodeRecord): { ratio?: number; from?: string } {
     const asset = rec.asset
     const tools = this.tools.get()
     const fields = asset && makes(rec) ? fieldsOf(asset, tools) : []
@@ -1113,7 +1142,7 @@ export class CanvasStore {
           if (ratio) return { ratio: heldTo(control, ratio), from: slot.label.toLowerCase() }
         }
       }
-      return { ratio: heldTo(control, ratioOf(control.default) ?? 16 / 9) }
+      return { ratio: heldTo(control, ratioOf(control.default ?? control.usual) ?? 16 / 9) }
     }
     // Inherit aspect ratio on explicit slot inputs (e.g. upscale / remove_background) or `<edit:name>`
     // targets only; plain `<name>` references stay neutral 1:1 (Owner decision 2026-12-17).
@@ -1134,7 +1163,7 @@ export class CanvasStore {
       const ratio = shapeOf(mention, [kind])
       if (ratio) return { ratio: heldTo(control, ratio), from: `<${mention}>` }
     }
-    return { ratio: heldTo(control, ratioOf(control.default) ?? 1) }
+    return { ratio: heldTo(control, ratioOf(control.default ?? control.usual) ?? 1) }
   }
 
   mentionedPictures(name: string, mentions?: string[]): Ghost[] {

@@ -2947,9 +2947,9 @@ impl Calcifer {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
                 let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
-                    if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                    let read = ::api::param_inference::chosen_words(&applied);
+                    if !read.is_empty() {
+                        said = format!("{said} {read}");
                     }
                     asked.typed = typed;
                     asked.inferred_params = applied;

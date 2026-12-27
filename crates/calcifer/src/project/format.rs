@@ -12,6 +12,7 @@ use api::{
     error::{Error, Kind},
     calcifer::project::{Read, Timeline, Track, Warning},
     calcifer::tool::EDIT,
+    param_inference::Chosen,
 };
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -74,8 +75,8 @@ pub(crate) struct EnhancedPrompt {
     pub reused: Option<bool>,
     /// Preparation latency in milliseconds (`cl-1425` / `cl-1426`).
     pub timing_ms: Option<u64>,
-    /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
-    pub inferred_params: BTreeMap<String, Value>,
+    /// The settings it read from the words, and those it wasn't asked about as they were set by hand.
+    pub inferred_params: BTreeMap<String, Chosen>,
 }
 
 impl EnhancedPrompt {
@@ -131,6 +132,7 @@ impl EnhancedPrompt {
 const ACTIVE: &str = "active";
 /// `enhanced[model_key].basis`: what the draft was written from (`Doc::basis`).
 const BASIS: &str = "basis";
+const RATIO: &str = "aspect_ratio";
 
 /// Whether a rewrite written from `held` is one of what the box says `now`. One that was saved without a length and sound stands whatever they
 /// are: else finished takes of it would look outdated, and rendered again they'd be other videos (xs-291).
@@ -276,9 +278,9 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
             "inferred_params" => match v {
                 Value::Null => {}
                 Value::Object(obj) => {
-                    for (pk, pv) in obj {
-                        if !pk.trim().is_empty() && !pv.is_null() {
-                            ep.inferred_params.insert(pk.clone(), pv.clone());
+                    for (name, read) in obj {
+                        if let Ok(read) = serde_json::from_value::<Chosen>(read.clone()) {
+                            ep.inferred_params.insert(name.clone(), read);
                         }
                     }
                 }
@@ -289,6 +291,12 @@ fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Resu
             "beats" | "manual" => {}
             other => unknown.push(format!("enhanced.{model_key} has unknown field `{other}`.")),
         }
+    }
+    // Chosen without the person's words, by a build with #5939: the box asks for another.
+    let read = ep.inferred_params.len();
+    ep.inferred_params.retain(|_, read| read.value.is_null() || !read.said.is_empty());
+    if ep.inferred_params.len() < read {
+        ep.basis = None;
     }
     // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
     Ok((!ep.is_empty() || ep.active).then_some(ep))
@@ -1116,6 +1124,23 @@ impl Doc {
         !self.assets[i].skips_rewrite() && self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
     }
 
+    /// The basis of asset `i`'s rewrite where its ratio is set by hand to the very one that rewrite read from the words, as if it were
+    /// unset: its words are for that ratio already.
+    fn as_read(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
+        let asset = &self.assets[i];
+        let rewrite = asset.shown_enhanced()?;
+        let set = asset.written.as_ref().unwrap_or(&asset.inputs).get(RATIO)?;
+        if rewrite.inferred_params.get(RATIO)?.value != *set {
+            return None;
+        }
+        self.written_from(i, reads, false).filter(|basis| rewrite.basis.as_ref() == Some(basis))
+    }
+
+    /// The basis of a rewrite written for asset `i` now, whatever the one it has read: `basis`, with a ratio set by hand in it.
+    pub(super) fn basis_now(&self, i: usize, lock: &Lock, stand: &[Standing]) -> Option<String> {
+        self.basis(i, &self.reading(i, lock, stand)?)
+    }
+
     /// What an Enhanced draft of asset `i` is written from: its Original prompt,
     /// negative prompt, aspect ratio, edit_frame, tool/model/LoRA/rewriter settings,
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
@@ -1123,6 +1148,10 @@ impl Doc {
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
     /// After a `+` stand the length and sound that are set, as a rewrite is written for them too (`basis_holds`, cr-675).
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
+        self.written_from(i, reads, true)
+    }
+
+    fn written_from(&self, i: usize, reads: &[ReadNow], with_ratio: bool) -> Option<String> {
         let asset = &self.assets[i];
         let written = asset.written.as_ref().unwrap_or(&asset.inputs);
         let mut prompt = PRIMARY_PROMPT_FIELDS
@@ -1146,8 +1175,8 @@ impl Doc {
         if let Some(neg) = written.get(NEGATIVE_PROMPT_FIELD).filter(|v| !v.is_null()) {
             payload.insert(NEGATIVE_PROMPT_FIELD.to_owned(), neg.clone());
         }
-        if let Some(ar) = written.get("aspect_ratio").filter(|v| !v.is_null()) {
-            payload.insert("aspect_ratio".to_owned(), ar.clone());
+        if let Some(ar) = written.get(RATIO).filter(|v| with_ratio && !v.is_null()) {
+            payload.insert(RATIO.to_owned(), ar.clone());
         }
         if let Some(ef) = written.get("edit_frame").filter(|v| !v.is_null()) {
             payload.insert("edit_frame".to_owned(), ef.clone());
@@ -1517,7 +1546,7 @@ impl Doc {
     pub(crate) fn standing(&self, i: usize, lock: &Lock, done: &[Standing]) -> Standing {
         let asset = &self.assets[i];
         let reads = self.reading(i, lock, done);
-        let basis = reads.as_ref().and_then(|reads| self.basis(i, reads));
+        let basis = reads.as_ref().and_then(|reads| self.as_read(i, reads).or_else(|| self.basis(i, reads)));
         let enhanced = !asset.skips_rewrite()
             && asset
                 .shown_enhanced()
@@ -1673,7 +1702,7 @@ impl Doc {
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
-                inferred_params: ep.inferred_params.clone(),
+                inferred_params: ep.inferred_params.iter().filter(|(_, read)| !read.value.is_null()).map(|(name, read)| (name.clone(), read.clone())).collect(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -2556,6 +2585,33 @@ mod tests {
         assert!(holds(earlier, &unset) && holds(earlier, &silent) && holds(earlier, &basis(vec![("duration_s", json!(8))])));
         let square = basis(vec![("aspect_ratio", json!("1:1"))]);
         assert!(!holds(&unset, &square) && !holds(earlier, &square) && !basis_holds(None, Some(&unset)));
+    }
+
+    /// "square" is read as 1:1. Set by hand to just that, the box keeps its rewrite: its words are for a square already. Set to another
+    /// shape it needs other words.
+    #[test]
+    fn a_rewrite_stands_for_the_shape_it_read_from_the_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = Folder::at(dir.path());
+        let of = |ratio: Value, rewrite: Value| {
+            let fields = [("node_kind", json!("image")), ("tool", json!("qwen-image-2/image")), ("prompt", json!("a square picture of a cat")), ("aspect_ratio", ratio), (ENHANCED, json!({"qwen-image-2/image": rewrite}))];
+            let fields = fields.into_iter().filter(|(_, value)| !value.is_null()).map(|(field, value)| (field.to_owned(), value)).collect();
+            Doc::of(&folder, &Written { head: vec![], boxes: vec![Boxed { id: "s".into(), name: "shot".into(), fields, at: None }] }, &Lock::default()).unwrap()
+        };
+        let rewrite = |basis: &Option<String>, read: Value| json!({"prompt": "A cat sits.", "active": true, "basis": basis, "rewriter": "qwen4", "inferred_params": read});
+        let stands = |ratio: Value, rewrite: Value| of(ratio, rewrite).stand(&Lock::default())[0].enhanced;
+        let now = |ratio: Value| { let doc = of(ratio, json!({"prompt": "x"})); doc.basis_now(0, &Lock::default(), &doc.stand(&Lock::default())) };
+
+        let square = json!({"aspect_ratio": {"value": "1:1", "said": "square"}});
+        let read = rewrite(&now(Value::Null), square.clone());
+        assert!(stands(Value::Null, read.clone()) && stands(json!("1:1"), read.clone()) && !stands(json!("16:9"), read.clone()));
+        // The page compares what the box says with what the rewrite was written from.
+        assert_eq!(of(json!("1:1"), read).stand(&Lock::default())[0].basis, now(Value::Null));
+        // One written while the shape was set by hand is for that one alone.
+        let by_hand = rewrite(&now(json!("1:1")), json!({"aspect_ratio": {"value": null}}));
+        assert!(stands(json!("1:1"), by_hand.clone()) && !stands(Value::Null, by_hand));
+        // What a build with #5939 chose has no words: the box asks again.
+        assert!(!stands(Value::Null, rewrite(&now(Value::Null), json!({"aspect_ratio": "1:1"}))));
     }
 
     #[test]

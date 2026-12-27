@@ -678,6 +678,7 @@ pub(super) async fn enhance_asset(
             .active_model_key()
             .unwrap_or_else(|| format::model_key(tool_id, asset.made.get("models")));
         let current_basis = stand[i].basis.clone();
+        let basis_now = doc.basis_now(i, &lock, &stand);
         let effective_mode =
             crate::enhance::effective_enhancer_mode(&mode, &package, Some(&iface), &entrypoint);
         let fields = doc.inputs_of(i);
@@ -686,7 +687,7 @@ pub(super) async fn enhance_asset(
         if !asked.force
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
-            && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
+            && ::api::param_inference::still_fits(callable, &existing.inferred_params, &explicit_fields)
         {
             let mut reply = json!({
                 "status": "cached",
@@ -738,7 +739,7 @@ pub(super) async fn enhance_asset(
             entrypoint,
             iface,
             model_key,
-            current_basis,
+            (current_basis, basis_now),
             canonical,
             made,
             fields,
@@ -752,7 +753,7 @@ pub(super) async fn enhance_asset(
         entrypoint,
         iface,
         model_key,
-        current_basis,
+        (current_basis, basis_now),
         canonical,
         made,
         fields,
@@ -804,7 +805,7 @@ pub(super) async fn enhance_asset(
         }))),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
-                let entry = res.to_crdt_entry(current_basis.clone());
+                let entry = res.to_crdt_entry(basis_now);
                 let _ = persist_enhanced_prompt(
                     &project.folder,
                     &canonical_name,
