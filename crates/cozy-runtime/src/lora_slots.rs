@@ -478,7 +478,8 @@ pub(crate) fn request_adapters(
     plan: &strassen_model::EntrypointMountPlan,
     weights: &strassen_model::WeightSlots,
     store: &dyn strassen::author::WeightResolver,
-    (held, fingerprint): (&[WarmAdapterKey], Option<&[String]>),
+    caller_held: &[WarmAdapterKey],
+    held: &mut strassen_model::HeldAdapters<'_>,
 ) -> Result<Option<(strassen_model::ResolvedRequestAdapters, Vec<WarmAdapterKey>)>> {
     let caller = custom_caller_view(plan, weights)?;
     // The composed header hashes the ordered graph (including exact strengths)
@@ -487,8 +488,11 @@ pub(crate) fn request_adapters(
         .iter()
         .map(|(ck, component)| WarmAdapterKey::new(*component, &ck.id().sha256, "composed", 1.0))
         .collect();
-    let changed = key != held;
-    let resolved = resolve(hints, weights, fingerprint.filter(|_| !changed))
+    let changed = key != caller_held;
+    if changed {
+        held.let_go();
+    }
+    let resolved = resolve(hints, weights, held)
         .map_err(crate::plugin_host::model_error_to_strassen)?;
     let Some(mut resolved) = resolved else {
         return if changed {
@@ -1297,7 +1301,12 @@ mod tests {
         let plan = strassen_model::EntrypointMountPlan { default_slot: "model".into(), ..plan };
         let adapters = |weights: &strassen_model::WeightSlots, held: &[WarmAdapterKey], fingerprint: Option<&[String]>| {
             let resolve = h3.resolve_request_adapters.unwrap();
-            request_adapters("H3", resolve, &hints, &plan, weights, &mounted, (held, fingerprint)).unwrap()
+            let mut gone = 0;
+            let mut let_go = || gone += 1;
+            let mut old = strassen_model::HeldAdapters::new(fingerprint.map(<[String]>::to_vec), &mut let_go);
+            let resolved = request_adapters("H3", resolve, &hints, &plan, weights, &mounted, held, &mut old).unwrap();
+            assert_eq!(gone, i32::from(fingerprint.is_some() && resolved.is_some()), "what's held goes only when others come");
+            resolved
         };
         let (with, held) = adapters(&weights, &[], None).unwrap();
         assert_eq!(with.loras.deltas_for("mode_blocks.image.0.ff.linear_in").len(), 1);

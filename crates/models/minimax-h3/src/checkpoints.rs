@@ -345,6 +345,11 @@ pub struct LoadedUpscale2kOverlay {
     pub adapter_name: String,
 }
 
+/// The steps the upscale LoRA's own tables are for; None when it doesn't say.
+pub(crate) fn upscale_2k_layout(checkpoint: &Checkpoint) -> Result<Option<AdalnTableLayout>> {
+    parse_pdd8_adaln_layout(checkpoint, "fl2va_regenerate")
+}
+
 /// Stream-load the Open-H3-Regenerate-2K upscale refine overlay (on-disk `fl2va_regenerate`
 /// component: rank-576 merged LoRA + baked LMS Sharp AdaLN curve tables) directly from a TensorFS
 /// `Checkpoint`.
@@ -364,8 +369,7 @@ pub fn load_upscale_2k_overlay_from_checkpoint(
             "Regenerate-2K overlay checkpoint is missing required `{COMP_NAME}` component (available: {avail:?})"
         ))
     })?;
-    let layout = parse_pdd8_adaln_layout(checkpoint, COMP_NAME)?
-        .unwrap_or_else(|| fallback_layout.clone());
+    let layout = upscale_2k_layout(checkpoint)?.unwrap_or_else(|| fallback_layout.clone());
 
     let mut has_lora_tensors = false;
     let mut table_prefix: Option<&str> = None;

@@ -522,14 +522,40 @@ pub struct ResolvedRequestAdapters {
 
 /// Optional per-request custom adapter resolver hook on [`EntrypointPackage`].
 ///
-/// Receives `prev_fingerprint`: when the requested adapter stack matches `prev_fingerprint`,
-/// returns `Ok(None)` so warm sessions skip re-parsing safetensors and reuse already-baked GPU
-/// weights + cached resources with zero overhead!
+/// Asks [`HeldAdapters::serve`] with its fingerprint before it reads anything, and returns `Ok(None)` if they do: the warm
+/// session keeps them, merged as they are.
 pub type ResolveRequestAdaptersFn = fn(
     hints: &EntrypointPrepareHints,
     weights: &WeightSlots,
-    prev_fingerprint: Option<&[String]>,
+    held: &mut HeldAdapters<'_>,
 ) -> Result<Option<ResolvedRequestAdapters>>;
+
+/// The adapters a warm session holds from its last request.
+pub struct HeldAdapters<'a> {
+    fingerprint: Option<Vec<String>>,
+    drop: &'a mut dyn FnMut(),
+}
+
+impl<'a> HeldAdapters<'a> {
+    pub fn new(fingerprint: Option<Vec<String>>, drop: &'a mut dyn FnMut()) -> Self {
+        Self { fingerprint, drop }
+    }
+
+    /// Whether they are what `fingerprint` asks for. If not, they go now, so that the next ones aren't read into RAM beside them.
+    pub fn serve(&mut self, fingerprint: &[String]) -> bool {
+        let same = self.fingerprint.as_deref() == Some(fingerprint);
+        if !same {
+            self.let_go();
+        }
+        same
+    }
+
+    pub fn let_go(&mut self) {
+        if self.fingerprint.take().is_some() {
+            (self.drop)();
+        }
+    }
+}
 
 /// Staged input media file to register into `ArtifactStore` before invoking `#[entrypoint]`.
 #[derive(Debug, Clone)]

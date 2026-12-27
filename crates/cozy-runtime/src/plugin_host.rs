@@ -1021,6 +1021,16 @@ impl WarmEntrypointSession {
         &mut self.host
     }
 
+    /// Lets go of the last request's adapters before others are read: both at once can be more than the computer's RAM (cr-704).
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn let_go_of_adapters(&mut self) -> strassen_model::Result<()> {
+        self.active_adapters.clear();
+        self.custom_adapter_fingerprint = None;
+        self.custom_adapter_resources.clear();
+        self.active_loras = LoraSet::empty_arc();
+        self.host.sync_loras(&self.active_loras).map(drop)
+    }
+
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn engines(&self) -> Vec<Arc<Engine>> {
         vec![Arc::clone(self.host.engine())]
@@ -2247,15 +2257,22 @@ impl PluginHost {
 
             if let Some(resolve_custom) = pkg.resolve_request_adapters() {
                 let t_swap = Instant::now();
-                if let Some((resolved, caller)) = crate::lora_slots::request_adapters(
+                let store = Arc::clone(lease.host.store());
+                let (caller_held, fingerprint) = (lease.active_adapters.clone(), lease.custom_adapter_fingerprint.clone());
+                let mut gone = Ok(());
+                let mut let_go = || gone = lease.let_go_of_adapters();
+                let resolved = crate::lora_slots::request_adapters(
                     spec.title,
                     resolve_custom,
                     &call.hints,
                     &mount_plan,
                     &run_weights,
-                    lease.host.store().as_ref(),
-                    (&lease.active_adapters, lease.custom_adapter_fingerprint.as_deref()),
-                )? {
+                    store.as_ref(),
+                    &caller_held,
+                    &mut strassen_model::HeldAdapters::new(fingerprint, &mut let_go),
+                )?;
+                gone.map_err(model_error_to_strassen)?;
+                if let Some((resolved, caller)) = resolved {
                     lease
                         .host
                         .sync_loras(&resolved.loras)
@@ -2281,6 +2298,7 @@ impl PluginHost {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
                 if lease.active_adapters != requested_adapters {
                     let t_swap = Instant::now();
+                    lease.let_go_of_adapters().map_err(model_error_to_strassen)?;
                     let (combined, pdd_bundle) = crate::lora_slots::load_model_adapter_bundle(
                         spec.title,
                         &lora_slots,

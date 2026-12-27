@@ -573,7 +573,7 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
         let input = serde_json::json!({"prompt": {"text": "A tram."}, "turbo": with_turbo});
         let request = prepare_generate_request(&GenerateInput::from_wire_value(input).unwrap(), (None, None));
         let hints = EntrypointPrepareHints::typed("generate").with_prepared_state(request.unwrap());
-        let resolved = resolve_h3_request_adapters(&hints, &slots, None).unwrap().unwrap();
+        let resolved = resolve_h3_request_adapters(&hints, &slots, &mut strassen_model::HeldAdapters::new(None, &mut || {})).unwrap().unwrap();
         let bundle = Arc::clone(&resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]);
         let bundle = bundle.downcast::<H3RequestAdapterBundle>().unwrap();
         assert_eq!(
