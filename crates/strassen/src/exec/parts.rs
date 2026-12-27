@@ -361,44 +361,52 @@ mod tests {
     use crate::exec::kernels::ExecTarget;
     use crate::exec::planner::{ArenaSlice, CompiledPlan, HardwareBudget, PlanSearchPolicy, ScheduleOp, compile_plan_ladder_prepared_with_policy};
 
-    const CHANNELS: usize = 8;
-    const FRAMES: usize = 3;
-    const ROWS: usize = 13;
-    const WIDE: usize = 5;
+    #[derive(Clone, Copy)]
+    struct Size {
+        channels: usize,
+        frames: usize,
+        rows: usize,
+        wide: usize,
+    }
+
+    const SMALL: Size = Size { channels: 8, frames: 3, rows: 13, wide: 5 };
 
     /// As the network that enlarges MiniMax H3's latents: residual blocks with a scale and shift from outside, and convolutions
     /// along the frames.
-    fn network<'p>(net: &Net<'p>, xs: &[Value<'p>], along_frames_in: DType) -> AuthorResult<Value<'p>> {
+    fn network<'p>(net: &Net<'p>, xs: &[Value<'p>], size: Size) -> AuthorResult<Value<'p>> {
+        let Size { channels, frames, rows, wide } = size;
         let conv = |net: &Net<'p>, name: &str, x, out| net.conv3d(name, x, out, [3, 3, 3], [1, 1, 1], [1, 1, 1]);
-        let mut h = conv(net, "conv_in", xs[0], CHANNELS)?;
+        let mut h = conv(net, "conv_in", xs[0], channels)?;
         for n in 0..2 {
             h = net.block(2 * n, "blocks", |net| {
-                let y = conv(net, "conv_1", net.silu(net.group_norm("norm_1", h, 2, 1e-5)?)?, CHANNELS)?;
-                let y = net.reshape(net.permute(net.group_norm("norm_2", y, 2, 1e-5)?, &[0, 2, 3, 4, 1])?, [1, FRAMES * ROWS * WIDE, CHANNELS])?;
-                let (scale, shift) = (net.slice(xs[1], 1, 0, CHANNELS)?, net.slice(xs[1], 1, CHANNELS, CHANNELS)?);
-                let shift = net.expand(net.reshape(shift, [1, 1, CHANNELS])?, &[1, FRAMES * ROWS * WIDE, CHANNELS])?;
+                let y = conv(net, "conv_1", net.silu(net.group_norm("norm_1", h, 2, 1e-5)?)?, channels)?;
+                let y = net.reshape(net.permute(net.group_norm("norm_2", y, 2, 1e-5)?, &[0, 2, 3, 4, 1])?, [1, frames * rows * wide, channels])?;
+                let (scale, shift) = (net.slice(xs[1], 1, 0, channels)?, net.slice(xs[1], 1, channels, channels)?);
+                let shift = net.expand(net.reshape(shift, [1, 1, channels])?, &[1, frames * rows * wide, channels])?;
                 let y = net.add(net.gate_residual(y, y, scale, GateMode::Linear)?, shift)?;
-                let y = net.permute(net.reshape(y, [1, FRAMES, ROWS, WIDE, CHANNELS])?, &[0, 4, 1, 2, 3])?;
-                net.add(h, conv(net, "conv_2", net.silu(y)?, CHANNELS)?)
+                let y = net.permute(net.reshape(y, [1, frames, rows, wide, channels])?, &[0, 4, 1, 2, 3])?;
+                net.add(h, conv(net, "conv_2", net.silu(y)?, channels)?)
             })?;
             h = net.block(2 * n + 1, "blocks", |net| {
                 let dtype = net.desc(h)?.dtype;
                 let y = net.permute(net.silu(net.group_norm("norm", h, 2, 1e-5)?)?, &[0, 3, 4, 1, 2])?;
-                let y = net.cast(net.reshape(y, [ROWS * WIDE, CHANNELS, FRAMES])?, along_frames_in)?;
-                let y = net.conv1d("along", y, CHANNELS, 5, 1, 2, 2, 1, CHANNELS, 0, BiasMode::Required)?;
-                let y = net.permute(net.reshape(net.cast(y, dtype)?, [1, ROWS, WIDE, CHANNELS, FRAMES])?, &[0, 3, 4, 1, 2])?;
-                net.add(h, net.conv3d("mix", y, CHANNELS, [1, 1, 1], [1, 1, 1], [0, 0, 0])?)
+                let y = net.cast(net.reshape(y, [rows * wide, channels, frames])?, DType::F32)?;
+                let y = net.conv1d("along", y, channels, 5, 1, 2, 2, 1, channels, 0, BiasMode::Required)?;
+                let y = net.permute(net.reshape(net.cast(y, dtype)?, [1, rows, wide, channels, frames])?, &[0, 3, 4, 1, 2])?;
+                net.add(h, net.conv3d("mix", y, channels, [1, 1, 1], [1, 1, 1], [0, 0, 0])?)
             })?;
         }
         conv(net, "conv_out", net.silu(net.group_norm("norm_out", h, 2, 1e-5)?)?, 2)
     }
 
-    fn weights(dtype: DType) -> Arc<CheckpointWeightStore> {
+    fn weights(dtype: DType, channels: usize) -> Arc<CheckpointWeightStore> {
         let store = Arc::new(CheckpointWeightStore::new());
         let mut seed = 0;
         let mut put = |key: String, shape: &[usize], dtype: DType| {
             seed += 1;
-            let numbers: Vec<f32> = numbers(shape.iter().product(), seed).into_iter().map(|number| number / 4.0).collect();
+            // So that what goes through a layer stays of about the same size.
+            let into = shape[1..].iter().product::<usize>().max(1) as f32;
+            let numbers: Vec<f32> = numbers(shape.iter().product(), seed).into_iter().map(|number| number / into.sqrt()).collect();
             match dtype {
                 DType::Bf16 => store.insert_bf16("net", key, shape.to_vec(), &numbers).unwrap(),
                 _ => store.insert_f32("net", key, shape.to_vec(), &numbers).unwrap(),
@@ -408,35 +416,35 @@ mod tests {
             put(format!("{name}.weight"), weight, dtype);
             put(format!("{name}.bias"), &weight[..1], dtype);
         };
-        layer("conv_in", &[CHANNELS, 2, 3, 3, 3], dtype);
+        layer("conv_in", &[channels, 2, 3, 3, 3], dtype);
         for n in 0..2 {
             for name in ["norm_1", "norm_2"] {
-                layer(&format!("blocks.{}.{name}", 2 * n), &[CHANNELS], dtype);
+                layer(&format!("blocks.{}.{name}", 2 * n), &[channels], dtype);
             }
             for name in ["conv_1", "conv_2"] {
-                layer(&format!("blocks.{}.{name}", 2 * n), &[CHANNELS, CHANNELS, 3, 3, 3], dtype);
+                layer(&format!("blocks.{}.{name}", 2 * n), &[channels, channels, 3, 3, 3], dtype);
             }
-            layer(&format!("blocks.{}.norm", 2 * n + 1), &[CHANNELS], dtype);
-            layer(&format!("blocks.{}.along", 2 * n + 1), &[CHANNELS, 1, 5], DType::F32);
-            layer(&format!("blocks.{}.mix", 2 * n + 1), &[CHANNELS, CHANNELS, 1, 1, 1], dtype);
+            layer(&format!("blocks.{}.norm", 2 * n + 1), &[channels], dtype);
+            layer(&format!("blocks.{}.along", 2 * n + 1), &[channels, 1, 5], DType::F32);
+            layer(&format!("blocks.{}.mix", 2 * n + 1), &[channels, channels, 1, 1, 1], dtype);
         }
-        layer("norm_out", &[CHANNELS], dtype);
-        layer("conv_out", &[2, CHANNELS, 3, 3, 3], dtype);
+        layer("norm_out", &[channels], dtype);
+        layer("conv_out", &[2, channels, 3, 3, 3], dtype);
         store
     }
 
-    fn graph(dtype: DType) -> (OpGraph, Arc<CheckpointWeightStore>) {
-        let store = weights(dtype);
+    fn graph(dtype: DType, size: Size) -> (OpGraph, Arc<CheckpointWeightStore>) {
+        let store = weights(dtype, size.channels);
         let inputs = [
-            ("x", TensorDesc::contiguous(vec![1, 2, FRAMES, ROWS, WIDE], dtype)),
-            ("scale and shift", TensorDesc::contiguous(vec![1, 2 * CHANNELS], dtype)),
+            ("x", TensorDesc::contiguous(vec![1, 2, size.frames, size.rows, size.wide], dtype)),
+            ("scale and shift", TensorDesc::contiguous(vec![1, 2 * size.channels], dtype)),
         ];
-        (Net::record_with_slot("net", &inputs, store.as_ref(), |net, xs| network(net, xs, DType::F32)).unwrap(), store)
+        (Net::record_with_slot("net", &inputs, store.as_ref(), |net, xs| network(net, xs, size)).unwrap(), store)
     }
 
     #[test]
     fn parts_of_the_rows_make_what_the_whole_makes() {
-        let (graph, store) = graph(DType::F32);
+        let (graph, store) = graph(DType::F32, SMALL);
         let whole = result(&graph, &store);
         let count = |graph: &OpGraph, which: fn(&OpKind) -> bool| graph.nodes.iter().filter(|node| which(&node.op)).count();
         for parts in [2, 3, 4] {
@@ -448,14 +456,14 @@ mod tests {
             assert_eq!(count(&cut, |op| matches!(op, OpKind::GroupNorm { .. })), 7);
             assert!(result(&cut, &store) == whole, "{parts} parts");
         }
-        assert!(in_parts(&graph, ROWS + 1).is_none(), "a part has a row at least");
+        assert!(in_parts(&graph, SMALL.rows + 1).is_none(), "a part has a row at least");
     }
 
     /// Two whole values are enough, the one that is carried on and the one that is worked on, beside those of one part.
     #[test]
     fn a_network_in_parts_holds_two_whole_values() {
-        let (graph, _) = graph(DType::Bf16);
-        let whole = (2 * CHANNELS * FRAMES * ROWS * WIDE) as u64;
+        let (graph, _) = graph(DType::Bf16, SMALL);
+        let whole = (2 * SMALL.channels * SMALL.frames * SMALL.rows * SMALL.wide) as u64;
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
         let policy = PlanSearchPolicy { tight: true, ..PlanSearchPolicy::default() };
         let plan = |graph: &OpGraph| {
@@ -491,5 +499,50 @@ mod tests {
             }
         }
         assert!(tried >= 4, "{tried}");
+    }
+    /// On a card: with results over their operands the same bits, which tries each kernel that writes so, and in parts as close
+    /// as cuDNN's convolutions come for fewer rows.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn parts_of_the_rows_make_what_the_whole_makes_on_a_card() {
+        use crate::author::pipeline::compile_plan_for_with_policy;
+        use crate::engine::Engine;
+        use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend, WeightByteSource};
+        use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] parts_of_the_rows_make_what_the_whole_makes_on_a_card: no CUDA GPU");
+            return;
+        };
+        for size in [Size { channels: 64, frames: 9, rows: 40, wide: 24 }, Size { channels: 512, frames: 37, rows: 48, wide: 84 }] {
+            let (graph, store) = graph(DType::Bf16, size);
+            let run = |graph: &OpGraph, tight: bool| {
+                let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() });
+                backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+                let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+                let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { tight, ..PlanSearchPolicy::default() }).unwrap();
+                let plan = ladder.primary().unwrap();
+                let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();
+                let inputs: BTreeMap<_, Vec<u8>> = graph.inputs.iter().map(|&input| {
+                    let count = graph.value_desc(input).unwrap().numel().unwrap();
+                    (input, numbers(count, input.0).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect())
+                }).collect();
+                let begun = std::time::Instant::now();
+                let made = backend.execute_plan_with_graph_capture(graph, plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
+                eprintln!("{} channels, tight {tight}: {} nodes, {over} over an operand, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
+                made
+            };
+            let whole = run(&graph, false);
+            assert!(run(&graph, true) == whole, "results over their operands");
+            let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| f64::from(bf16_bits_to_f32(u16::from_le_bytes(*two)))).collect() };
+            let of_whole = numbers(&whole);
+            for parts in [2, 4, 8] {
+                let made = numbers(&run(&in_parts(&graph, parts).unwrap(), true));
+                let (error, signal) = made.iter().zip(&of_whole).fold((0.0, 0.0), |(error, signal), (a, b)| (error + (a - b).powi(2), signal + b.powi(2)));
+                let others = made.iter().zip(&of_whole).filter(|(a, b)| a != b).count();
+                let db = 10.0 * (signal / error).log10();
+                eprintln!("{parts} parts: {others} of {} numbers differ, {db:.1} dB", made.len());
+                assert!(others == 0 || db > 40.0, "{parts} parts: {db:.1} dB");
+            }
+        }
     }
 }
