@@ -1491,6 +1491,27 @@ async fn a_late_request_takes_no_run_from_the_open_project() {
     off(&api).await;
 }
 
+/// Two opens at its new place find it open at the old one. The one that gets to stop it only once the other is through takes nothing from
+/// the project that's open now, nor its run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_moved_project_is_stopped_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let (was, now) = (project(&temp.path().join("film"), "stopped-once"), temp.path().join("moved"));
+    let api = computer(temp.path());
+    vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
+    let going = asked_of(&api, &was, Some("away"));
+    let old = api.projects.open(&api, &was).unwrap();
+    std::fs::rename(&was, &now).unwrap();
+    let open = api.projects.open(&api, &now).unwrap();
+    drop(api.projects.store(&api, "stopped-once").await.unwrap());
+    stop(&api, &old).unwrap();
+    assert!(crate::lock(&api.calcifer.run_owners).contains_key(going.as_str()), "its run is let go");
+    assert!(Arc::ptr_eq(&open, &api.projects.open(&api, &now).unwrap()), "it's open twice");
+    drop(api.projects.store(&api, "stopped-once").await.unwrap());
+    drop((old, open));
+    off(&api).await;
+}
+
 /// The same with looks and opens by its id that go on all the while, from other threads, and a run on a machine that never answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_moved_again_and_again_stays_known() {
@@ -1518,10 +1539,10 @@ async fn a_project_moved_again_and_again_stays_known() {
         std::fs::rename(&at, &next).unwrap();
         at = next;
         drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
-        for _ in 0..20 {
+        for nth in 0..20 {
             // By its id, with the run that waits in it.
-            let there = api.projects.store(&api, "moved-often").await.map(|store| store.run(going.as_str()).unwrap().map(|run| (run.state, run.reason)));
-            if !matches!(&there, Ok(Some((state, _))) if *state != crate::store::State::Settled) { lost.push((round, format!("{there:?}"))); break; }
+            let there = api.projects.store(&api, "moved-often").await.map(|store| store.run(going.as_str()).unwrap().map(|run| (run.state, run.reason))).map_err(|error| error.code.clone());
+            if !matches!(&there, Ok(Some((state, _))) if *state != crate::store::State::Settled) { lost.push((round, nth, format!("{there:?}"))); }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }

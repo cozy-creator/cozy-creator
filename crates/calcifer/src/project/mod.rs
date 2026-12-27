@@ -276,6 +276,8 @@ pub(crate) struct Project {
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
     tasks: Mutex<Tasks>,
+    /// Held by the one that stops it (`stop`).
+    stopping: Mutex<()>,
     /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
     place: Option<std::fs::File>,
     /// Tells the walker something was asked.
@@ -676,6 +678,7 @@ impl Projects {
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
+                    stopping: Mutex::default(),
                     place,
                     asked: Notify::new(),
                     canceled: Notify::new(),
@@ -1559,14 +1562,18 @@ pub(crate) fn left(api: &Api, id: &str) {
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
 /// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
-fn stop(api: &Api, open: &Project) -> Result<(), Error> {
+/// Several may find it there at once: one stops it, the others wait for that, and none takes anything from what has opened since.
+fn stop(api: &Api, open: &Arc<Project>) -> Result<(), Error> {
+    let _one = open.stopping.lock().expect("stopping lock");
+    let still = api.projects.open.lock().expect("projects lock").get(&open.id).is_some_and(|now| now.as_ptr() == Arc::as_ptr(open));
+    if !still { return Ok(()); }
     left(api, &open.id);
     open.stops();
-    api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
+    api.projects.lingering.lock().expect("lingering lock").retain(|_, held| !Arc::ptr_eq(&held.project, open));
     crate::events::release_project_readers(&open.id);
     crate::events::project_closed(&open.id);
     open.folder.close_connections(false, Instant::now() + vault::LOCK_DRAIN)?;
-    api.projects.open.lock().expect("projects lock").remove(&open.id);
+    api.projects.open.lock().expect("projects lock").retain(|_, now| now.as_ptr() != Arc::as_ptr(open));
     Ok(())
 }
 
