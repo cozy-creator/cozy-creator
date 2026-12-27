@@ -558,7 +558,7 @@ pub struct AlphaMatte {
 impl AlphaMatte {
     /// Construct a validated [`AlphaMatte`] from `[H * W]` `f32` probabilities (clamped to `[0, 1]`,
     /// quantized via `round_ties_even`).
-    pub fn from_f32(width: usize, height: usize, alpha_f32: Vec<f32>) -> Result<Self> {
+    pub fn from_f32(width: usize, height: usize, mut alpha_f32: Vec<f32>) -> Result<Self> {
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| MediaError::Config("AlphaMatte dimension overflow".into()))?;
@@ -568,21 +568,14 @@ impl AlphaMatte {
                 alpha_f32.len()
             )));
         }
-        let mut clamped_f32 = Vec::with_capacity(pixels);
-        let mut alpha_u8 = Vec::with_capacity(pixels);
-        for v in alpha_f32 {
-            let c = if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            clamped_f32.push(c);
-            alpha_u8.push((c * 255.0).round_ties_even() as u8);
+        for a in &mut alpha_f32 {
+            *a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         }
+        let alpha_u8 = alpha_f32.iter().map(|&a| level(a)).collect();
         Ok(Self {
             width,
             height,
-            alpha_f32: clamped_f32,
+            alpha_f32,
             alpha_u8,
         })
     }
@@ -610,6 +603,12 @@ impl AlphaMatte {
     }
 }
 
+/// `(v * 255.0).round_ties_even()` for `v` in `0..=1`. From 2^23 on a float's last bits count whole numbers, so the sum rounds
+/// the same way, without a call for each pixel.
+fn level(v: f32) -> u8 {
+    (v * 255.0 + 8_388_608.0).to_bits() as u8
+}
+
 /// Build an RGBA8 cutout combining `image`'s RGB pixels with `alpha.alpha_u8`.
 pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbaImage> {
     image.validate()?;
@@ -624,10 +623,10 @@ pub fn composite_rgba_cutout(image: &RgbImage, alpha: &AlphaMatte) -> Result<Rgb
     let out_bytes = pixels
         .checked_mul(4)
         .ok_or_else(|| MediaError::Config("composite_rgba_cutout output bytes overflow".into()))?;
-    let mut rgba = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        rgba.extend_from_slice(px);
-        rgba.push(alpha.alpha_u8[i]);
+    let mut rgba = vec![0; out_bytes];
+    let given = image.data.as_chunks::<3>().0.iter().zip(&alpha.alpha_u8);
+    for (out, (&[r, g, b], &a)) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(given) {
+        *out = [r, g, b, a];
     }
     RgbaImage::new(image.width, image.height, rgba)
 }
@@ -647,15 +646,17 @@ pub fn composite_on_rgb(image: &RgbImage, alpha: &AlphaMatte, bg_rgb: [u8; 3]) -
     let out_bytes = pixels
         .checked_mul(3)
         .ok_or_else(|| MediaError::Config("composite_on_rgb output bytes overflow".into()))?;
-    let mut out = Vec::with_capacity(out_bytes);
-    for (i, px) in image.data.as_chunks::<3>().0.iter().enumerate() {
-        let a = u32::from(alpha.alpha_u8[i]);
-        let inv_a = 255 - a;
-        for c in 0..3 {
-            let blended = (u32::from(px[c]) * a + u32::from(bg_rgb[c]) * inv_a + 127) / 255;
-            out.push(blended as u8);
+    let mut out = vec![0; out_bytes];
+    let rows = image.data.par_chunks(image.width * 3).zip(alpha.alpha_u8.par_chunks(image.width));
+    out.par_chunks_mut(image.width * 3).zip(rows).for_each(|(out, (image, alpha))| {
+        let given = image.as_chunks::<3>().0.iter().zip(alpha);
+        for (out, (px, &a)) in out.as_chunks_mut::<3>().0.iter_mut().zip(given) {
+            let a = u16::from(a);
+            for c in 0..3 {
+                out[c] = ((u16::from(px[c]) * a + u16::from(bg_rgb[c]) * (255 - a) + 127) / 255) as u8;
+            }
         }
-    }
+    });
     RgbImage::new(image.width, image.height, out)
 }
 
@@ -873,12 +874,10 @@ impl ForegroundScratch {
             }
         }
 
-        // Up here a float's last bits count whole numbers, so the sum rounds as `round_ties_even` does, without its call.
-        let byte = |v: f32| (v * 255.0 + 8_388_608.0).to_bits() as u8;
         let mut out = vec![0; self.fronts[0].len() * 3];
         for (c, plane) in self.fronts.iter().enumerate() {
             for (pixel, &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(plane) {
-                pixel[c] = byte(v);
+                pixel[c] = level(v);
             }
         }
         out
