@@ -2701,10 +2701,20 @@ fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_st
 /// Two chats of a model that can't cut its state back, so each has two points, in turns. While one is answered, RAM is asked for all
 /// that didn't lie there before. What goes is the older point of a chat, not the only one of the other, from RAM or still on the device.
 /// Where the device has room for little more than one, RAM is asked as a question begins: then the point goes that it went on from.
+/// Or RAM has room for one and isn't asked: what leaves the device then takes only the places it lacks.
 #[test]
-fn two_chats_in_turns_both_stay_when_ram_is_asked_back() {
+fn two_chats_in_turns_both_stay() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Asked {
+        Within,
+        First,
+        Never,
+    }
+    use Asked::*;
     let (store, names) = weights();
-    for (eighths_on_device, as_it_begins) in [(18, false), (20, false), (22, false), (12, true)] {
+    for (eighths_on_device, eighths_in_ram, when) in
+        [(18, 99, Within), (20, 99, Within), (22, 99, Within), (12, 99, First), (13, 8, Never), (14, 8, Never)]
+    {
         let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
         let ram = varena::PinnedHostBudget::with_limit(1 << 30);
         session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
@@ -2736,17 +2746,18 @@ fn two_chats_in_turns_both_stay_when_ram_is_asked_back() {
         let chat = saved_size(host.session());
         let steps = host.session().peak_plan_vram_bytes();
         host.session_mut().backend_mut().config_mut().oom_limit_bytes = Some(steps + chat * eighths_on_device / 8);
+        ram.set_limit_bytes((chat * eighths_in_ram / 8) as usize);
         turn(host, &mut chats[1], usize::MAX, 0);
-        let (room, owed) = if as_it_begins { (usize::MAX, 1) } else { (ram.used_bytes(), 0) };
+        let (room, owed) = (if when == Within { ram.used_bytes() } else { usize::MAX }, usize::from(when == First));
         let mut asked = 0;
         for question in 0..6 {
             // The point saved last is before the last two words of the message then.
             let saved = chats[question % 2].len() - 10;
             let (cached, times) = turn(host, &mut chats[question % 2], room, owed);
-            assert_eq!(cached as usize, saved, "question {question}, {eighths_on_device}/8 of a chat on the device");
+            assert_eq!(cached as usize, saved, "question {question}, {eighths_on_device}/8 of a chat on the device, {eighths_in_ram}/8 in RAM");
             asked += times;
         }
-        assert!(asked >= 5, "RAM was asked {asked} times");
+        assert!(when == Never || asked >= 5, "RAM was asked {asked} times");
     }
 }
 

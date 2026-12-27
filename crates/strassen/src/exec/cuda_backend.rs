@@ -1623,7 +1623,8 @@ fn idle_to_host(
         let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
         for handle in saved.iter().rev() {
             let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
-            if takes_places && lacks_ram(&moved) && store.forget_saved(handle.byte_len(), if only_earlier { 0 } else { handle.byte_len() }) > 0 {
+            let lacking = handle.byte_len().saturating_sub(store.host_ram_budget().remaining_bytes() as u64).max(1);
+            if takes_places && lacks_ram(&moved) && store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
                 moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
             }
             if lacks_ram(&moved) {
