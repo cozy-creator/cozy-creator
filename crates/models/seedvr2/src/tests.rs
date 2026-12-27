@@ -311,6 +311,12 @@ fn prepare_upscale_image_sets_single_image_rgba_contract_and_migrated_config_des
     let mut slots = WeightSlots::new();
     slots.insert_checkpoint("model", v2_ckpt, None);
     let plan = pkg.build_mount_plan(&slots, &hints).unwrap().unwrap();
+    assert!(
+        plan.slots
+            .iter()
+            .any(|s| s.slot_name == crate::vae::VAE_BF16_FALLBACK_SLOT),
+        "SeedVR2 mount plan must register lazy BF16 fallback VAE slot"
+    );
     let eng = Engine::cpu(SmArch::Sm120);
     let mut host = HostAuthorSession::open_cpu(
         Arc::clone(&eng),
@@ -412,4 +418,225 @@ fn compute_720p_windows_matches_upstream_resized_round_and_span_trunc() {
             assert_eq!(plan.fwd_rows[plan.inv_rows[i] as usize] as usize, i);
         }
     }
+}
+
+#[test]
+fn seedvr2_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
+    use std::sync::Arc;
+    use strassen::author::CheckpointWeightStore;
+    use strassen::exec::WeightEncoding;
+    use strassen::toolkit::noise::Noise;
+    use crate::config::{SeedVr2VaeConfig, VAE_COMPONENT_NAME};
+    use crate::vae::{VAE_BF16_FALLBACK_SLOT, vae_decode_video, vae_encode_video};
+
+    let cfg = SeedVr2VaeConfig {
+        in_channels: 3,
+        out_channels: 3,
+        latent_channels: 2,
+        block_out_channels: [2, 2, 2, 2],
+        layers_per_block: 1,
+        norm_num_groups: 2,
+        norm_eps: 1e-6,
+        temporal_scale_num: 0,
+        spatial_downsample_factor: 8,
+        temporal_downsample_factor: 1,
+        slicing_sample_min_size: 4,
+        slicing_latent_min_size: 1,
+        scaling_factor: 1.0,
+    };
+    cfg.validate().unwrap();
+
+    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => {
+                panic!("expected CPU strassen future to resolve synchronously")
+            }
+        }
+    }
+
+    let c = 2usize;
+    let c_lat = cfg.latent_channels;
+    let populate_store = |with_fallback: bool| -> Arc<CheckpointWeightStore> {
+        let store = CheckpointWeightStore::new().with_strict_slots(true);
+        let ins = |key: &str, shape: Vec<usize>, v: f32| {
+            let n: usize = shape.iter().product();
+            store
+                .insert_f32(VAE_COMPONENT_NAME, key, shape, &vec![v; n])
+                .unwrap();
+        };
+        let ins_res = |pfx: &str| {
+            for n in ["norm1", "norm2"] {
+                ins(&format!("{pfx}.{n}.weight"), vec![c], 1.0);
+                ins(&format!("{pfx}.{n}.bias"), vec![c], 0.0);
+            }
+            for cv in ["conv1", "conv2"] {
+                ins(&format!("{pfx}.{cv}.weight"), vec![c, c, 3, 3, 3], 0.01);
+                ins(&format!("{pfx}.{cv}.bias"), vec![c], 0.0);
+            }
+        };
+        let ins_mid = |pfx: &str| {
+            ins_res(&format!("{pfx}.resnets.0"));
+            ins_res(&format!("{pfx}.resnets.1"));
+            ins(&format!("{pfx}.attentions.0.group_norm.weight"), vec![c], 1.0);
+            ins(&format!("{pfx}.attentions.0.group_norm.bias"), vec![c], 0.0);
+            for lin in ["to_q", "to_k", "to_v", "to_out.0"] {
+                ins(&format!("{pfx}.attentions.0.{lin}.weight"), vec![c, c], 0.05);
+                ins(&format!("{pfx}.attentions.0.{lin}.bias"), vec![c], 0.0);
+            }
+        };
+
+        // Overflow FP16 (> 65,504) at conv_in while remaining well within BF16 range (~1e6).
+        ins("encoder.conv_in.weight", vec![c, 3, 3, 3, 3], 1000.0);
+        ins("encoder.conv_in.bias", vec![c], 0.0);
+        for bi in 0..4 {
+            ins_res(&format!("encoder.down_blocks.{bi}.resnets.0"));
+            if bi < 3 {
+                ins(
+                    &format!("encoder.down_blocks.{bi}.downsamplers.0.conv.weight"),
+                    vec![c, c, 1, 3, 3],
+                    0.01,
+                );
+                ins(
+                    &format!("encoder.down_blocks.{bi}.downsamplers.0.conv.bias"),
+                    vec![c],
+                    0.0,
+                );
+            }
+        }
+        ins_mid("encoder.mid_block");
+        ins("encoder.conv_norm_out.weight", vec![c], 1.0);
+        ins("encoder.conv_norm_out.bias", vec![c], 0.0);
+        ins("encoder.conv_out.weight", vec![2 * c_lat, c, 3, 3, 3], 0.01);
+        ins("encoder.conv_out.bias", vec![2 * c_lat], 0.0);
+
+        ins("decoder.conv_in.weight", vec![c, c_lat, 3, 3, 3], 1000.0);
+        ins("decoder.conv_in.bias", vec![c], 0.0);
+        ins_mid("decoder.mid_block");
+        for bi in 0..4 {
+            for li in 0..=cfg.layers_per_block {
+                ins_res(&format!("decoder.up_blocks.{bi}.resnets.{li}"));
+            }
+            if bi < 3 {
+                ins(
+                    &format!("decoder.up_blocks.{bi}.upsamplers.0.upscale_conv.weight"),
+                    vec![c * 4, c, 1, 1, 1],
+                    0.01,
+                );
+                ins(
+                    &format!("decoder.up_blocks.{bi}.upsamplers.0.upscale_conv.bias"),
+                    vec![c * 4],
+                    0.0,
+                );
+                ins(
+                    &format!("decoder.up_blocks.{bi}.upsamplers.0.conv.weight"),
+                    vec![c, c, 3, 3, 3],
+                    0.01,
+                );
+                ins(
+                    &format!("decoder.up_blocks.{bi}.upsamplers.0.conv.bias"),
+                    vec![c],
+                    0.0,
+                );
+            }
+        }
+        ins("decoder.conv_norm_out.weight", vec![c], 1.0);
+        ins("decoder.conv_norm_out.bias", vec![c], 0.0);
+        ins("decoder.conv_out.weight", vec![3, c, 3, 3, 3], 0.01);
+        ins("decoder.conv_out.bias", vec![3], 0.0);
+
+        if with_fallback {
+            store
+                .mount_cast_slot(
+                    VAE_BF16_FALLBACK_SLOT,
+                    VAE_COMPONENT_NAME,
+                    WeightEncoding::Bf16,
+                    |_| true,
+                )
+                .unwrap();
+        }
+        store
+            .mount_cast_slot(
+                VAE_COMPONENT_NAME,
+                VAE_COMPONENT_NAME,
+                WeightEncoding::F16,
+                |_| true,
+            )
+            .unwrap();
+        Arc::new(store)
+    };
+
+    let budget = HardwareBudget {
+        usable_vram_bytes: 256 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 0.1,
+    };
+    let pixels = vec![100.0_f32; 3 * 1 * 8 * 8];
+    let latent = vec![100.0_f32; 1 * 1 * 1 * c_lat];
+
+    // Without BF16 fallback slot mounted, FP16 overflow surfaces loudly (never silent NaN pixels).
+    let no_fb_store = populate_store(false);
+    let mut sess_no_fb = AuthorSession::new(
+        Engine::cpu(SmArch::Sm120),
+        RequestSpec::new(1, OperationId::new("seedvr2", "vae_no_fb"), budget.clone()),
+    );
+    sess_no_fb.rebind_weights(no_fb_store);
+    let mut host = SessionRequestHost::new(&mut sess_no_fb);
+    let enc_err = with_request(&mut host, |req| {
+        block_on_ready(async {
+            let mut rng = Noise::seed(42);
+            vae_encode_video(req, &cfg, &pixels, 1, 8, 8, &mut rng).await
+        })
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        enc_err.contains("no BF16 fallback slot mounted"),
+        "expected FP16 encode overflow error, got: {enc_err}"
+    );
+    let dec_err = with_request(&mut host, |req| {
+        block_on_ready(vae_decode_video(req, &cfg, &latent, 1, 1, 1))
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(
+        dec_err.contains("no BF16 fallback slot mounted"),
+        "expected FP16 decode overflow error, got: {dec_err}"
+    );
+    drop(host);
+
+    // With lazy `vae_bf16` fallback mounted, both encode and decode retry cleanly in BF16.
+    let fb_store = populate_store(true);
+    let mut sess_fb = AuthorSession::new(
+        Engine::cpu(SmArch::Sm120),
+        RequestSpec::new(2, OperationId::new("seedvr2", "vae_fb"), budget),
+    );
+    sess_fb.rebind_weights(fb_store);
+    let mut host = SessionRequestHost::new(&mut sess_fb);
+    let (enc_out, t_lat, h_lat, w_lat) = with_request(&mut host, |req| {
+        block_on_ready(async {
+            let mut rng = Noise::seed(42);
+            vae_encode_video(req, &cfg, &pixels, 1, 8, 8, &mut rng).await
+        })
+    })
+    .expect("SeedVR2 encode must fall back to BF16 on FP16 overflow");
+    assert_eq!((t_lat, h_lat, w_lat), (1, 1, 1));
+    assert!(
+        enc_out.iter().all(|v| v.is_finite()),
+        "BF16 fallback encode output must be finite"
+    );
+
+    let (dec_out, t_out, h_out, w_out) = with_request(&mut host, |req| {
+        block_on_ready(vae_decode_video(req, &cfg, &latent, 1, 1, 1))
+    })
+    .expect("SeedVR2 decode must fall back to BF16 on FP16 overflow");
+    assert_eq!((t_out, h_out, w_out), (1, 8, 8));
+    assert!(
+        dec_out.iter().all(|v| v.is_finite()),
+        "BF16 fallback decode output must be finite"
+    );
 }

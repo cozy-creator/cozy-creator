@@ -18,7 +18,7 @@ use strassen::adapter::{InferenceProfile, has_outlier_key_gain};
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_components::vae::{
-    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_fp16,
     postprocess_decoded_nchw_f32, qwen_image_vae_decode_packed_on_request,
     qwen_image_vae_encode_packed_on_request,
 };
@@ -1720,7 +1720,7 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
             .map_err(|e| ModelError::Weights(format!("Qwen-Image VAE component `{comp}`: {e}")))?;
         let vae_cfg = QwenImage21VaeConfig::from_config(vae_comp)
             .map_err(|e| ModelError::Weights(format!("invalid Qwen-Image VAE config in `{comp}`: {e}")))?;
-        mount_qwen_image_vae_bf16(store, slot, Arc::clone(&ckpt), comp)
+        mount_qwen_image_vae_fp16(store, slot, Arc::clone(&ckpt), comp)
             .map_err(|e| ModelError::Weights(format!("mount Qwen-Image VAE slot `{slot}`: {e}")))?;
         Ok(vae_cfg)
     });

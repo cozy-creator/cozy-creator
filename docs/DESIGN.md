@@ -891,6 +891,17 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 | **`M3` 15 s Turbo (`109,130` tok)** | — *(ComfyUI FP8+Sol ref: `53.6 s` D / `19.4 s` S)* | `133.92 s` E2E (`18.87 s` D / `9.01 s` S) | **`78.00 s` warm** (`9.71 s` D / `4.70 s` S) | **`1.935×` (`96.8%` `2→4`)** (`5.52×` D / `4.13×` S vs ComfyUI `1× H100`) | `W2` vs `W4`: `SSIM 0.898 / 30.98 dB` |
 | **`M4` 5 s 30-step (`37,771` tok)** | — | — | **`65.96 s` E2E** (`48.67 s` DiT; `1.59 s` D / `1.02 s` S) | `1,428` graphlet replays, `20.2 GiB` peak/GPU | Clean 30-step full quality |
 
+#### F. `cr-709` & `cr-702` FP16 VAE Precision Defaults, Planned `cudnn_conv2d_f16_planned` & Non-Finite BF16 Fallback (`narsus`, RTX PRO 4500 Blackwell `sm120`)
+
+`OpKind::Conv2d` for `DType::Fp16` binds to `cudnn_conv2d_f16_ex` and routes its 256-B aligned `(nhwc_scratch, workspace)` split through Strassen's planner slice (`conv2d_f16_cudnn_bytes` + `cudnn_conv2d_f16_planned`), eliminating transient `TransientCudnnScratch` allocations during the `Ready -> Running` window with zero CUDA kernel ABI changes. Backed by full `vae_sweep` activation-range & F32-reference PSNR measurements on `sm120`:
+
+| VAE & Checkpoint | Peak Abs (Enc / Dec) | Headroom vs `65,504` | Decode vs F32 (`BF16` → `FP16`) | Default Policy (`cr-709`) |
+|---|---|---|---|---|
+| **`AutoencoderKLFlux2`** (`flux-3-klein`, `ideogram-4-6`) | `281.6` / `323.7` | `>202×` (`0` non-finite) | `61.80 dB` → **`79.10 dB` (`+17.30 dB`)** | **`FP16`** primary + zero-RAM lazy `vae_bf16` non-finite fallback (`mount_cast_slot`) |
+| **`H3ViTDecoder` Image** (`minimax-h3-image`, `p-h3-image`) | `61.0` / `288.6` | `>227×` (`0` non-finite) | `69.39 dB` (`66.53 ms`) → **`72.41 dB` (`59.57 ms`, `-10.5%`)** | **`full_fp16_blocks`** on unquantized image decoders (`post_quant_conv`/`proj_in`/`norm_out`/`proj_out` `F32`; quantized & video decoders unchanged) |
+| **`AutoencoderKLQwenImage21`** (`qwen-image-2`, `texture-fix-vae@0.3.0`) | `<= 48.3` / `<= 55.5` | `>1,180×` (`0` non-finite) | `54.86` → **`73.36 dB`** opaque; `47.45` → **`60.58 dB`** RGBA; `38.47` → **`55.88 dB`** flat-zero (`+13.1 to +18.5 dB`) | **`FP16`** primary + zero-RAM lazy `vae_bf16` non-finite fallback (guards legacy `qwen-image-2.1@0.1.0` RGBA) |
+| **`SeedVR2 CausalVideoVAE`** (`seedvr2-7b@0.1.1`) | `5,864` / `16,318` | `4.01×` (`0` non-finite) | `60.22 dB` → **`79.11 dB` (`+18.89 dB`)** | **`FP16`** primary + zero-RAM lazy `vae_bf16` tile-level non-finite fallback |
+
 ---
 
 ## 9. Developer Workflow, Pre-`v1.0` Versioning Policy & Release Operations

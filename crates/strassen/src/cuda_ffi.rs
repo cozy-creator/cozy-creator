@@ -6786,6 +6786,103 @@ impl StrassenKernelOps {
         check_cu("cudnn_conv2d_nhwc_prepare", rc)
     }
 
+    /// `(nhwc_scratch, workspace)` bytes cuDNN 9 needs for this FP16 NCHW Conv2d, or `None` when
+    /// cuDNN is not loaded or declines the shape. Builds (then reuses) the cached cuDNN plan with
+    /// zero GPU allocation, so preparation can size a planned workspace with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_f16_cudnn_bytes(
+        &self,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+    ) -> Option<(usize, usize)> {
+        let cudnn = self.sidecar.cudnn()?;
+        cudnn.conv2d_f16_ex?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        let i = |v: usize| c_int::try_from(v).ok();
+        let (ws, scratch) = query_cudnn_conv2d_ws_bytes(
+            cudnn,
+            true,
+            i(n)?,
+            i(c_in)?,
+            i(h_in)?,
+            i(w_in)?,
+            i(c_out)?,
+            i(kernel[0])?,
+            i(kernel[1])?,
+            i(stride[0])?,
+            i(stride[1])?,
+            i(pad[0])?,
+            i(pad[1])?,
+            1,
+            1,
+            false,
+        )?;
+        Some((scratch, ws))
+    }
+
+    /// One cuDNN 9 Tensor Core FP16 NCHW Conv2d launch on caller-planned NHWC scratch and
+    /// workspace (sized by [`Self::conv2d_f16_cudnn_bytes`]); never allocates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_conv2d_f16_planned(
+        &self,
+        x: CuDevicePtr,
+        w: CuDevicePtr,
+        y: CuDevicePtr,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+        scratch: &impl DeviceMemView,
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16_ex".into())
+        })?;
+        let func_ex = cudnn.conv2d_f16_ex.ok_or_else(|| {
+            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16_ex".into())
+        })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        // SAFETY: Caller supplies valid NCHW FP16 buffers and live, disjoint scratch and
+        // workspace slices on `stream`; the sidecar checks both sizes before launching.
+        let rc = unsafe {
+            func_ex(
+                x as *const c_void,
+                w as *const c_void,
+                y as *mut c_void,
+                n as c_int,
+                c_in as c_int,
+                h_in as c_int,
+                w_in as c_int,
+                c_out as c_int,
+                kernel[0] as c_int,
+                kernel[1] as c_int,
+                stride[0] as c_int,
+                stride[1] as c_int,
+                pad[0] as c_int,
+                pad[1] as c_int,
+                1,
+                1,
+                scratch.ptr() as *mut c_void,
+                scratch.bytes(),
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
+                stream.raw(),
+            )
+        };
+        check_cudnn_launch("cudnn_conv2d_f16_ex", CudnnLaunchResult::Status(rc))
+    }
+
     /// Run cuDNN 9 Tensor Core FP16 NCHW Conv2d (NHWC Graph fast path + tiled transpose).
     #[allow(clippy::too_many_arguments)]
     pub fn cudnn_conv2d_f16(

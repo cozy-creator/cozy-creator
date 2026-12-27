@@ -115,7 +115,8 @@ pub use image::{
     merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, planar_bf16_neg1_pos1_to_rgba8,
     plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file, rgb8_to_nchw_f32,
     rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgb_or_rgba_bytes_to_planar_f16_neg1_pos1,
+    rgba8_has_transparency, rgba8_to_nchw_neg1_1,
     rgba8_to_rgb8,
     split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
