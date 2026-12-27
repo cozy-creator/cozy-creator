@@ -7287,13 +7287,16 @@ impl Walk {
     }
 
     /// Take `key` of render `ask` ended with `error` before it had a run: a chat's is listed as a failed run's is, so its question stays
-    /// and can be asked again.
+    /// and can be asked again. One that a lock has just kept in line stays there alone (`chat_line::locked`).
     fn keep_question(&self, ask: &Ask, key: &str, name: &str, inputs: Option<&str>, error: &Error) -> Result<(), Error> {
         let Some(take) = ask.takes.iter().find(|take| take.key == key) else { return Ok(()) };
         let (Some(next), Some(doc)) = (&take.chat, self.project.read_for(ask)) else { return Ok(()) };
         let Some(i) = doc.find(&take.asset) else { return Ok(()) };
         let fields = doc.authoring_fields(i);
         let turn = chat::Turn { after: next.after.clone(), prompt: fields.get(&next.field).cloned().unwrap_or_default(), field: chat::other(&next.field), pasted: next.pasted.clone(), returned: next.returned.clone(), again: next.again, ..Default::default() };
+        if vault::hidden(&self.project.root) && chat_line::is_kept(&self.project, name, &turn)? {
+            return Ok(());
+        }
         let version = Version {
             id: key.to_owned(),
             number: take.number,

@@ -285,8 +285,9 @@ impl Walk {
                 }
                 Ok(None) if refused.is_none() => Ok(view.clone()),
                 Ok(None) => Err(too_long()),
-                // Stopped, or its machine went: the question is placed again, and all of this with it.
-                Err(error) if passes(&error) => Err(error),
+                // Stopped, or its machine went: the question is placed again, and all of this with it. What fails as its project
+                // locks isn't a summary that failed.
+                Err(error) if passes(&error) || stops(&self.project).await => Err(error),
                 Err(error) => {
                     if error.code != MACHINE_LOST {
                         let unsummed = Unsummed { why: inner(&error.message).to_owned(), tokens: room.tokens, stopped: false };
@@ -407,7 +408,7 @@ impl Walk {
             return match (ended.status, ended.reason) {
                 (Status::Completed, _) => Ok(ended.result.unwrap_or_default()),
                 _ if !wanted()? => Err(stopped()),
-                (Status::Canceled, _) if matches!(how, How::Ahead) || vault::hidden(&self.project.root) => Err(stopped()),
+                (Status::Canceled, _) if matches!(how, How::Ahead) || stops(&self.project).await => Err(stopped()),
                 (_, Some(reason)) => Err(Error::new(Kind::Unavailable, reason.code, reason.message)),
                 (_, None) => Err(Error::new(Kind::Unavailable, compaction::FAILED, "the run that did was stopped")),
             };
