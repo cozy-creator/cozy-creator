@@ -97,6 +97,11 @@ pub struct TextEncodeRequest {
     /// Optional right-padding multiple for hidden-state sequence length (e.g. `80`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pad_multiple: Option<usize>,
+    /// Optional constant position ID assigned to right-padded positions during in-graph padding
+    /// (e.g. `Some(1)` for Qwen3-VL / FLUX.3 Klein; `None` keeps sequential positions for
+    /// standard causal models like Qwen3 / FLUX.2 Klein).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pad_position_id: Option<i32>,
     /// Optional exclusive early-exit decoder layer cap (`0..max_layer`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_layer: Option<usize>,
@@ -162,6 +167,7 @@ impl TextEncodeRequest {
             system_prompt: None,
             packing: None,
             pad_multiple: None,
+            pad_position_id: None,
             max_layer: None,
             hf_hidden_state_index: false,
             include_final_norm: false,
@@ -198,6 +204,11 @@ impl TextEncodeRequest {
 
     pub fn with_pad_multiple(mut self, multiple: usize) -> Self {
         self.pad_multiple = Some(multiple);
+        self
+    }
+
+    pub fn with_pad_position_id(mut self, position_id: i32) -> Self {
+        self.pad_position_id = Some(position_id);
         self
     }
 

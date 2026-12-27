@@ -268,6 +268,9 @@ fn build_text_encode_request(
     if let Some(pad_to) = spec.pad_to {
         req.pad_multiple = Some(pad_to as usize);
     }
+    if let Some(pid) = spec.pad_position_id {
+        req.pad_position_id = Some(pid);
+    }
 
     match spec.template {
         Template::Raw => {

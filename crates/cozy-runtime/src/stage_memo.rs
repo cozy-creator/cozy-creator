@@ -45,7 +45,7 @@ use crate::model_need::{AnswerDemux, FrameSink, sink_of_request};
 use crate::plugin_host::native_te_adapter::TeBinding;
 
 /// Canonical stage identifier for BF16 text-encoder hidden states.
-pub const STAGE_TE_HIDDEN_STATES_BF16: &str = "cozy_runtime.te_hidden_states_bf16/1";
+pub const STAGE_TE_HIDDEN_STATES_BF16: &str = "cozy_runtime.te_hidden_states_bf16/2";
 /// Canonical stage identifier for F32 text-encoder hidden states (e.g. Fibo 2.0).
 pub const STAGE_TE_HIDDEN_STATES_F32: &str = "cozy_runtime.te_hidden_states_f32/1";
 
@@ -1192,6 +1192,7 @@ fn hash_te_request_key(
     }
 
     hash_opt_u64(h, req.pad_multiple.map(|v| v as u64));
+    hash_opt_u64(h, req.pad_position_id.map(|v| i64::from(v) as u64));
     hash_u64(h, req.drop_idx as u64);
     hash_bool(h, req.return_image_pad_mask);
     hash_opt_str(h, req.dtype.as_deref());
@@ -1539,9 +1540,10 @@ mod tests {
             key(STAGE_TE_HIDDEN_STATES_F32, N, &base_te, &q_inline_b)
         );
 
-        // 5. Different max_layer, drop_idx or resolved layers.
+        // 5. Different max_layer, drop_idx, pad_position_id, or resolved layers.
         assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_max_layer(29)));
         assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_drop_idx(34)));
+        assert_ne!(base_key, key(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q.clone().with_pad_position_id(1)));
         assert_ne!(
             base_key,
             StageMemoKey::for_text_encoding(STAGE_TE_HIDDEN_STATES_BF16, N, &base_te, &base_q, Some(&[9, 19, 29]))
