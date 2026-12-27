@@ -821,7 +821,10 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     let hear_source_audio = plan.hear_source_audio;
     let generate_audio = plan.generate_audio;
     let allow_any_audio = hear_source_audio || generate_audio;
+    // What it goes on from shows who's heard, so a sound needs no picture beside it.
+    let picked_up = plan.continuation.is_some() || plan.pickup.is_some();
     if allow_any_audio
+        && !picked_up
         && !plan.parsed_refs.is_empty()
         && !is_plate_edit
         && plan.parsed_refs.iter().all(|r| r.input.kind == RefKind::Audio)
@@ -910,9 +913,8 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 &SegmentCallOptions {
                     forced,
                     keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
-                    continues: plan.continuation.is_some()
-                        || plan.pickup.is_some()
-                        || plan.retake.is_some(),
+                    continues: picked_up || plan.retake.is_some(),
+                    picked_up,
                     allow_audio_conditioning: allow_any_audio,
                     generate_audio,
                 },
@@ -952,7 +954,8 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                     })
                 })
                 .collect();
-            if !final_refs.is_empty() {
+            let sounds_only = final_refs.iter().all(|r| r.kind == RefKind::Audio);
+            if !(final_refs.is_empty() || picked_up && sounds_only) {
                 let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
                 validate_reference_policy(&kinds)
                     .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
@@ -1458,6 +1461,7 @@ impl MinimaxH3Request {
                 forced,
                 keyframes: true,
                 continues: false,
+                picked_up: false,
                 allow_audio_conditioning: true,
                 generate_audio: true,
             },
@@ -2950,6 +2954,33 @@ mod tests {
         };
         assert_eq!(retake_req.target_trunk(), MinimaxH3Variant::Ref2va);
         assert_eq!(retake_req.effective_prompt, "She pauses and looks up at the clock tower.\n\nnon_diegetic_music:\nN/A");
+    }
+
+    /// A pickup needs no picture beside a sound: neither a new line for a take, whether it's heard itself or is an example, nor a later segment
+    /// of a long shot in which nobody is that the request has a picture of (`Goes::shows`). Without a take, and in a retake, it still does.
+    #[test]
+    fn a_pickup_takes_a_sound_alone() {
+        let prompt = json!({"text": "She says the words of <Line>.", "references": [{"key": "Line", "type": "audio", "file": "line"}]});
+        let sound = json!({"prompt": prompt, "duration_s": 5.0});
+        let refused = prepare_generate_request(&GenerateInput::from_wire_value(sound.clone()).unwrap(), (None, None)).unwrap_err();
+        let retake = json!({"video": "take", "start_s": 2.0, "end_s": 5.0, "prompt": prompt});
+        let retaken = prepare_retake_request(&RetakeInput::from_wire_value(retake).unwrap(), (None, None)).unwrap_err();
+        for refused in [refused, retaken] {
+            assert!(refused.to_string().contains("audio-only"), "{refused}");
+        }
+
+        for (more, itself) in [
+            (json!({"hear_source_audio": true, "generate_audio": false}), true),
+            (json!({}), false),
+            (json!({"prompt": {"text": "The street is empty.", "references": [{"key": "Song", "type": "audio", "file": "song", "began_s": 0.0}]}, "hear_source_audio": true, "generate_audio": false}), true),
+        ] {
+            let mut asked = sound.clone();
+            asked["pickup"] = json!({"take": {"type": "video", "file": "take", "own": true}, "out_frame": 120});
+            more.as_object().unwrap().iter().for_each(|(field, value)| asked[field] = value.clone());
+            let prepared = prepare_generate_request(&GenerateInput::from_wire_value(asked).unwrap(), (None, None));
+            let MinimaxH3PreparedRequest::Standard(req) = prepared.unwrap_or_else(|why| panic!("{more}: {why}")) else { panic!("expected Standard") };
+            assert_eq!((req.references.iter().map(|r| r.kind).collect::<Vec<_>>(), req.preserves_source_audio()), (vec![RefKind::Audio], itself), "{more}");
+        }
     }
 
     #[test]
