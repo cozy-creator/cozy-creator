@@ -218,6 +218,8 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             api.calcifer.machine_changed();
             until("it goes to the new one", &|| went(target, name)).await;
             assert_eq!((missed("Shot"), held(&project).len()), (None, 0));
+            // A run's own driver can put it back before the machine's end gets to it.
+            if n == 2 { assert!(!store.requeue_machine(name, "it ended", &|_| None).unwrap().is_empty()); }
             api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
             api.machines.place_unplaced().await;
             until("it waits as before", &|| missed("Shot").is_some()).await;
