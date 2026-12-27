@@ -19,7 +19,7 @@ const GOES_ON: &str = "The same take goes on without a cut. ";
 
 /// Deterministically derive a distinct per-segment seed for `go_idx` from `base_seed` (`cr-710`):
 /// segment `0` keeps `base_seed` verbatim, while `go_idx > 0` mixes `(base_seed, go_idx)` via
-/// SplitMix64 masked to JS/i64-safe 53-bit positive integers so segments 2..N never reuse
+/// SplitMix64 masked to JS/i64-safe 53-bit non-negative integers so segments 2..N never reuse
 /// identical initial Gaussian noise tensors.
 pub fn segment_seed(base_seed: u64, go_idx: usize) -> u64 {
     if go_idx == 0 {

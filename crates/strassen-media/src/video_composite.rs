@@ -1142,22 +1142,45 @@ fn finalize_window_frame(
         (dls, das, dbs)
     };
 
-    let (mut dls, mut das, mut dbs) = collect_ring(core_pad_sq, outer_r_sq);
-    if dls.len() < MIN_RING_PIXELS {
-        let widened_r = (outer_r * 1.5).max(outer_r + 8.0);
-        (dls, das, dbs) = collect_ring(0.0, widened_r * widened_r);
-    }
-    let raw_ring = if dls.len() >= MIN_RING_PIXELS {
-        let ramp = smoothstep01(
-            (dls.len().saturating_sub(MIN_RING_PIXELS) + 1) as f32
-                / ((2 * MIN_RING_PIXELS) as f32),
-        );
-        let dl = (interquartile_mean_f32(&mut dls) * ramp).clamp(-channel_cap, channel_cap);
-        let da = (interquartile_mean_f32(&mut das) * ramp).clamp(-channel_cap, channel_cap);
-        let db = (interquartile_mean_f32(&mut dbs) * ramp).clamp(-channel_cap, channel_cap);
-        Some([dl, da, db])
+    let (mut p_dls, mut p_das, mut p_dbs) = collect_ring(core_pad_sq, outer_r_sq);
+    let primary_len = p_dls.len();
+    let full_ring_pixels = 3 * MIN_RING_PIXELS;
+    let ring_ramp = |count: usize| {
+        smoothstep01(count.saturating_sub(MIN_RING_PIXELS) as f32 / ((2 * MIN_RING_PIXELS) as f32))
+    };
+    let clamped_iqm = |dls: &mut [f32], das: &mut [f32], dbs: &mut [f32], scale: f32| {
+        [
+            (interquartile_mean_f32(dls) * scale).clamp(-channel_cap, channel_cap),
+            (interquartile_mean_f32(das) * scale).clamp(-channel_cap, channel_cap),
+            (interquartile_mean_f32(dbs) * scale).clamp(-channel_cap, channel_cap),
+        ]
+    };
+
+    // Smoothly blend between the widened fallback ring and the primary boundary ring over
+    // `MIN_RING_PIXELS..3*MIN_RING_PIXELS` (`16..48` still pixels) so there is zero step
+    // discontinuity at `15 -> 16` or `47 -> 48` pixels (`cr-710`).
+    let raw_ring = if primary_len >= full_ring_pixels {
+        Some(clamped_iqm(&mut p_dls, &mut p_das, &mut p_dbs, 1.0))
     } else {
-        None
+        let widened_r = (outer_r * 1.5).max(outer_r + 8.0);
+        let (mut w_dls, mut w_das, mut w_dbs) = collect_ring(0.0, widened_r * widened_r);
+        let widened_len = w_dls.len();
+        if widened_len < MIN_RING_PIXELS {
+            None
+        } else {
+            let w_lab = clamped_iqm(&mut w_dls, &mut w_das, &mut w_dbs, ring_ramp(widened_len));
+            if primary_len >= MIN_RING_PIXELS {
+                let t = ring_ramp(primary_len);
+                let p_lab = clamped_iqm(&mut p_dls, &mut p_das, &mut p_dbs, 1.0);
+                Some([
+                    w_lab[0] * (1.0 - t) + p_lab[0] * t,
+                    w_lab[1] * (1.0 - t) + p_lab[1] * t,
+                    w_lab[2] * (1.0 - t) + p_lab[2] * t,
+                ])
+            } else {
+                Some(w_lab)
+            }
+        }
     };
 
     (alpha_u8, smoothed_grade, raw_ring, edited_frac)

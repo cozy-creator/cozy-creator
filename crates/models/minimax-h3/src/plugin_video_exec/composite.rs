@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
-use strassen_media::mux::{Mp4Reader, Mp4StreamWriterConfig};
+use strassen_media::mux::{Mp4Reader, Mp4StreamWriterConfig, transcode_mp4_video_copy_audio};
 use strassen_media::video_composite::{
     VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
     recommended_source_alignment,
@@ -61,6 +61,26 @@ pub(super) fn over_its_source(
             let why = files.iter().fold(err, |said, (path, name)| said.replace(&*path.to_string_lossy(), name));
             let report = VideoCompositeReport { bypassed: true, bypass_reason: Some(why), ..Default::default() };
             (edit, report, Some("the edit couldn't be laid over the source video, so it's here as H3 made it".into()))
+        }
+    }
+}
+
+/// Re-encode a CRF 8 `for_splicing()` intermediate MP4 into `writer` (`for_keeping()`, `veryfast`
+/// CRF 14, BT.709 `tv`, stream-copying any AAC audio) when `VideoCompositeMode::Auto` bypasses so
+/// bypassed deliveries are neither bloated nor rejected by `splice::WRITTEN` (`cr-710`).
+pub(super) fn finalize_bypassed_splicing_mp4(
+    edit: PathBuf,
+    writer: &Mp4StreamWriterConfig,
+) -> PathBuf {
+    let mut kept_cfg = writer.clone();
+    kept_cfg.output_path = edit.with_file_name("minimax-h3-kept.mp4");
+    match transcode_mp4_video_copy_audio(&edit, &kept_cfg) {
+        Ok(()) => kept_cfg.output_path,
+        Err(err) => {
+            tracing::warn!(
+                "bypassed composite transcode to keeping preset failed ({err}); delivering raw edit"
+            );
+            edit
         }
     }
 }
