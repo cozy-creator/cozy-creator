@@ -1269,47 +1269,14 @@ fn decode_klein_resume_checkpoint(
     Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source })
 }
 
-/// Build the deterministic FLUX.3 Klein flow-matching sampler (`FLUX3_ALPHA = 16.0`).
-///
-/// When `has_start_latent` is `true` (`upscale` / img2img with `denoise < 1.0`), starts from the
-/// canonical `Truncation::InsertSigma(denoise)` schedule and returns it verbatim whenever it
-/// already provides `>= 4` steps (preserving high-`denoise` Turbo runs `0.85..0.99` and 50-step
-/// Base schedules cleanly). Only when truncation collapses below 4 steps (low/medium `denoise`,
-/// including `0.10..=0.75` and default `0.35`) does it build a compact shifted sub-schedule of
-/// `ceil(denoise * steps).clamp(2, 4)` steps from `sigma = denoise` down to `0.0` along the
-/// `FLUX3_ALPHA = 16.0` shifted flow curve (`cr-709`, avoiding `#6112`'s 5-step latency
-/// regression reverted in `#6125`).
-pub fn build_klein_sampler(steps: usize, denoise: f64, has_start_latent: bool) -> Result<Sampler> {
-    let base_steps = steps.max(1);
-    let full = Sampler::new(
-        SamplerKind::Euler,
-        Grid::flow_match_shifted(base_steps, FLUX3_ALPHA)?,
-        PredictionKind::Velocity,
-    )?;
-    if !has_start_latent || !denoise.is_finite() || denoise >= 1.0 {
-        return Ok(full);
+/// Klein's schedule or, for a picture to start from, what's left of it at that `denoise`. An upscale takes one step, on purpose:
+/// four took 15.9 s instead of 5.2 (4 MP, RTX PRO 4500), and nobody has shown a better picture (cr-668, cr-709).
+fn klein_sampler(steps: usize, start_at: Option<f64>) -> Result<Sampler> {
+    let full = Sampler::new(SamplerKind::Euler, Grid::flow_match_shifted(steps.max(1), FLUX3_ALPHA)?, PredictionKind::Velocity)?;
+    match start_at {
+        Some(denoise) => full.truncated(Truncation::InsertSigma(denoise as f32)),
+        None => Ok(full),
     }
-    let s_max = denoise.clamp(1e-4, 1.0 - 1e-6);
-    let truncated = full.truncated(Truncation::InsertSigma(s_max as f32))?;
-    if truncated.num_steps() >= 4 {
-        return Ok(truncated);
-    }
-    let sub_steps = ((s_max * (base_steps as f64)).ceil() as usize).clamp(2, 4);
-    let alpha = FLUX3_ALPHA;
-    let t_start = s_max / (alpha - (alpha - 1.0) * s_max);
-    let mut sigmas = Vec::with_capacity(sub_steps + 1);
-    sigmas.push(s_max as f32);
-    for i in 1..sub_steps {
-        let t = t_start * ((sub_steps - i) as f64) / (sub_steps as f64);
-        let s = (alpha * t) / (1.0 + (alpha - 1.0) * t);
-        sigmas.push(s as f32);
-    }
-    sigmas.push(0.0_f32);
-    Sampler::new(
-        SamplerKind::Euler,
-        Grid::sigmas(sigmas, SigmaSpace::Flow)?,
-        PredictionKind::Velocity,
-    )
 }
 
 fn resolve_klein_attention(req: &Request<'_>, cfg: &Flux3KleinConfig) -> DenseAttention {
@@ -1346,7 +1313,7 @@ async fn run_klein_entrypoint<'r>(
     let policy = KleinPrefixOptPolicy::for_profile(req.inference_profile());
 
     // Precompute deterministic flow schedule & sinusoidal timestep tables (shared by fresh + resume).
-    let mut sampler = build_klein_sampler(layout.steps, layout.denoise, has_start_latent)?;
+    let mut sampler = klein_sampler(layout.steps, has_start_latent.then_some(layout.denoise))?;
     let steps_vec: Vec<StepInfo> = sampler.steps().collect();
     let t_sins: Vec<_> = steps_vec
         .iter()
@@ -1902,7 +1869,7 @@ async fn run_klein_entrypoint<'r>(
     } else {
         (rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
     };
-    req.set_output_meta("steps", serde_json::json!(sampler.num_steps()));
+    req.set_output_meta("steps", serde_json::json!(layout.steps));
     req.set_output_meta("guidance", serde_json::json!(layout.guidance_scale));
     finish_rgba8_webp_output(req, rgba_out, out_w, out_h, remaining_crop_box).await
 }
@@ -3874,71 +3841,12 @@ mod tests {
     }
 
     #[test]
-    fn upscale_sampler_multistep_shifted_schedule_and_unified_default_denoise() {
+    fn an_upscale_takes_one_step() {
         use cozy_plugin_spec::ModelInputs as _;
-
-        // 1. Default denoise constant matches catalog wire default (`0.35`).
-        assert_eq!(FLUX3_UPSCALE_DEFAULT_DENOISE, 0.35);
-        let parsed = UpscaleInput::from_wire_value(json!({"image": "img0"})).unwrap();
-        assert_eq!(parsed.denoise, FLUX3_UPSCALE_DEFAULT_DENOISE);
-
-        // 2. Low/medium denoise (`0.10..=0.75`) where `InsertSigma` collapses to `< 4` steps runs
-        //    the compact shifted sub-schedule of `ceil(denoise * steps).clamp(2, 4)` steps from
-        //    `denoise` down to `0.0` (never collapsing to 1 step for `denoise <= 0.5161` and
-        //    never exceeding 4 steps like #6112's 5-step latency regression).
-        for (denoise, expected_steps) in [
-            (0.10, 2usize),
-            (0.15, 3usize),
-            (0.35, 4usize),
-            (0.50, 4usize),
-            (0.60, 4usize),
-            (0.75, 4usize),
-        ] {
-            let sampler = build_klein_sampler(16, denoise, true).unwrap();
-            assert_eq!(
-                sampler.num_steps(),
-                expected_steps,
-                "upscale steps=16 denoise={denoise} expected {expected_steps} steps"
-            );
-            let sigmas = sampler.sigmas();
-            assert_eq!(sigmas.len(), expected_steps + 1);
-            assert!(
-                (sigmas[0] - denoise as f32).abs() < 1e-6,
-                "denoise={denoise}: sigmas[0]={} != {denoise}",
-                sigmas[0]
-            );
-            assert_eq!(sigmas[expected_steps], 0.0_f32);
-            assert!(
-                sigmas.windows(2).all(|w| w[0] > w[1]),
-                "denoise={denoise}: sigmas must strictly decrease: {sigmas:?}"
-            );
-        }
-
-        // 3. High denoise (`0.85..0.99`) on 16-step Turbo and 50-step Base (`denoise = 0.80`)
-        //    preserve the full canonical `InsertSigma` step counts (never collapsed to 4!).
-        for (steps, denoise, expected_steps) in [
-            (16usize, 0.85, 5usize),
-            (16usize, 0.95, 9usize),
-            (16usize, 0.99, 14usize),
-            (50usize, 0.80, 10usize),
-        ] {
-            let sampler = build_klein_sampler(steps, denoise, true).unwrap();
-            assert_eq!(
-                sampler.num_steps(),
-                expected_steps,
-                "steps={steps} denoise={denoise} must keep canonical truncated step count {expected_steps}"
-            );
-            let sigmas = sampler.sigmas();
-            assert!((sigmas[0] - denoise as f32).abs() < 1e-6);
-            assert_eq!(sigmas[expected_steps], 0.0_f32);
-            assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
-        }
-
-        // 4. Full schedule (no start latent / `denoise == 1.0`) stays the canonical 16-step
-        //    `FLUX3_ALPHA = 16.0` shifted schedule verbatim.
-        let full = build_klein_sampler(16, 1.0, false).unwrap();
-        assert_eq!(full.num_steps(), 16);
-        assert!((full.sigmas()[0] - 1.0).abs() < 1e-6);
-        assert_eq!(full.sigmas()[16], 0.0);
+        let asked = UpscaleInput::from_wire_value(json!({"image": "img0"})).unwrap();
+        assert_eq!(asked.denoise, FLUX3_UPSCALE_DEFAULT_DENOISE);
+        let sampler = klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, Some(asked.denoise)).unwrap();
+        assert_eq!(sampler.sigmas(), [asked.denoise as f32, 0.0]);
+        assert_eq!(klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, None).unwrap().num_steps(), 16);
     }
 }
