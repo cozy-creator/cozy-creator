@@ -2278,10 +2278,10 @@ mod tests {
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale.clone()).denoise_geometry(None);
         assert!(geometry.beside_steps_bytes > 0 && !geometry.length_counts, "{geometry:?}");
         assert!(geometry.sol_steps, "all its steps but the first use Sol");
-        // Those of 15 s need more than any window, and a shorter video has fewer.
-        upscale.video = MediaSource::Staged(dir.path().join("take-362.mp4"));
+        // Those of 15 s to 2160p need more than any window, and a shorter video has fewer.
+        (upscale.video, upscale.resolution) = (MediaSource::Staged(dir.path().join("take-362.mp4")), UpscaleResolution::R2160p);
         let geometry = MinimaxH3PreparedRequest::Upscale(upscale).denoise_geometry(None);
-        assert!(geometry.beside_steps_bytes > 5 << 30 && geometry.length_counts && geometry.sol_steps, "{geometry:?}");
+        assert!(geometry.beside_steps_bytes > 4 << 30 && geometry.length_counts && geometry.sol_steps, "{geometry:?}");
         // 5 s is the shortest video, so only its clip can be shorter.
         let shorter = |req: &MinimaxH3Request| MinimaxH3PreparedRequest::Standard(Box::new(req.clone())).denoise_geometry(None).length_counts;
         assert!(!shorter(&plain) && shorter(&with_clip));

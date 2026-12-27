@@ -2512,6 +2512,18 @@ impl OpKind {
         out
     }
 
+    /// The operands in whose place a card may write the result: its kernels read each number before they write there, or skip what
+    /// is there already. The planner takes one of them in a tight plan, if nothing reads it any more.
+    pub const fn may_write_over(&self) -> &'static [usize] {
+        match self {
+            Self::GroupNorm { .. }
+            | Self::GateResidual { .. }
+            | Self::WriteSlice { .. }
+            | Self::Elementwise(ElementwiseOp::Silu | ElementwiseOp::Add | ElementwiseOp::Mul) => &[0],
+            _ => &[],
+        }
+    }
+
     /// Encoding of the primary weight tensor (if any).
     pub fn weight_encoding(&self) -> Option<WeightEncoding> {
         self.primary_weight().map(|w| w.encoding)

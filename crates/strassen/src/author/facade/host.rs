@@ -154,6 +154,9 @@ pub enum MemoryPhase {
     /// So many bytes of RAM are needed from here on. If the machine hasn't as many, weights with a LoRA worked in go for them as far as
     /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
     NeedsRam { bytes: u64 },
+    /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
+    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    MayGoInParts(bool),
 }
 
 /// Host memory snapshot returned by [`Request::memory_phase`].

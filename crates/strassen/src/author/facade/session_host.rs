@@ -2626,6 +2626,10 @@ impl RequestHost for SessionRequestHost<'_> {
                 tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "RAM is needed; weights with a LoRA worked in go for what is short");
                 1
             }
+            MemoryPhase::MayGoInParts(yes) => {
+                self.session.may_go_in_parts = yes;
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,
