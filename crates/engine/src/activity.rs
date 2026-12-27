@@ -28,6 +28,8 @@ pub(crate) fn status_changes() -> tokio::sync::watch::Receiver<u64> {
 pub(crate) enum Kind {
     Download,
     Install,
+    /// A model removed to make room for another (cl-1762).
+    Remove,
 }
 
 impl Kind {
@@ -35,6 +37,7 @@ impl Kind {
         match self {
             Kind::Download => "download",
             Kind::Install => "install",
+            Kind::Remove => "remove",
         }
     }
 }
@@ -223,6 +226,65 @@ impl Objects {
             self.reached -= coming.reached;
         }
     }
+}
+
+/// Something that took a moment, so that nobody could see it going (`removed`).
+struct Finished {
+    kind: Kind,
+    subject: String,
+    release: String,
+    lane: String,
+    bytes: u64,
+    /// How long nothing had used it.
+    idle_ms: i64,
+    run: String,
+    at_ms: i64,
+}
+
+/// What `removed` said, newest first: an old one goes when a new one comes, or with the engine.
+static FINISHED: Mutex<VecDeque<Finished>> = Mutex::new(VecDeque::new());
+const FINISHED_KEPT: usize = 20;
+
+/// `gone`, which the store let go of, was removed for run `run` (its caller's id).
+pub(crate) fn removed(gone: &tensorfs::store::Evicted, run: &str) {
+    let name = gone.name.as_str();
+    let (model, lane) = name.split_once(' ').unwrap_or((name, ""));
+    let (subject, release) = model.split_once('@').unwrap_or((model, ""));
+    let mut finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    finished.push_front(Finished {
+        kind: Kind::Remove,
+        subject: subject.to_owned(),
+        release: release.to_owned(),
+        lane: lane.to_owned(),
+        bytes: gone.bytes,
+        idle_ms: gone.idle.as_millis() as i64,
+        run: run.to_owned(),
+        at_ms: crate::machine::lifecycle::now_ms(),
+    });
+    finished.truncate(FINISHED_KEPT);
+    drop(finished);
+    status_changed();
+}
+
+/// What is over, newest first; the runs it was for named to the machine's owner alone, and counted for others.
+pub(crate) fn finished(names: bool) -> Vec<v1::Operation> {
+    let finished = FINISHED.lock().unwrap_or_else(PoisonError::into_inner);
+    let row = |one: &Finished| v1::Operation {
+        id: format!("{} {} {} {}", one.kind.word(), one.subject, one.lane, one.at_ms),
+        kind: one.kind.word().into(),
+        subject: one.subject.clone(),
+        release: one.release.clone(),
+        lane: one.lane.clone(),
+        bytes_done: one.bytes,
+        bytes_total: one.bytes,
+        started_at_unix_ms: one.at_ms,
+        ended_at_unix_ms: one.at_ms,
+        used_ms: one.at_ms - one.idle_ms,
+        runs: names.then(|| one.run.clone()).into_iter().collect(),
+        unnamed: u32::from(!names),
+        ..Default::default()
+    };
+    finished.iter().map(row).collect()
 }
 
 static OPERATIONS: LazyLock<Mutex<Operations>> = LazyLock::new(Mutex::default);
@@ -535,7 +597,7 @@ pub(crate) fn ahead_of(run: &str, reads: impl Fn(&str) -> crate::others::Read) -
     };
     // A download is the machine's, said to every reader (cl-1205); an install is its project's.
     let what = match (kind, others.read) {
-        (Kind::Download, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
+        (Kind::Download | Kind::Remove, _) | (Kind::Install, Read::Project) => format!("{subject}'s {}", kind.word()),
         (Kind::Install, Read::Id) => "an install".to_owned(),
         (Kind::Install, Read::No) => return Some(format!("another project's install to finish{left}")),
     };
@@ -593,6 +655,9 @@ pub(crate) fn listed(mine: impl Fn(&str) -> bool) -> Vec<v1::Operation> {
                 bytes_per_s,
                 eta_s: seconds_left.get(id).copied(),
                 started_at_unix_ms: operation.started_at_ms,
+                ended_at_unix_ms: 0,
+                used_ms: 0,
+                lane: String::new(),
                 runs,
                 unnamed,
             })

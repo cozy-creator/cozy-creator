@@ -1277,6 +1277,11 @@ impl InProcessMachine {
         if let Ok(live) = self.live() { live.runs.service.engine.forget_gone_projects(Some(gone)); }
     }
 
+    /// `waited_for` says what the renders waiting for this machine read, whenever an old model may go for another (`reclaim::share`).
+    pub fn keeps(&self, waited_for: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *crate::reclaim::WAITED_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waited_for);
+    }
+
     /// Notifies the local machine that project `project`'s folder is gone.
     pub async fn project_gone(&self, project: &str) -> Result<(), InProcessError> {
         let live = self.live()?;

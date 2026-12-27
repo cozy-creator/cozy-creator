@@ -44,15 +44,26 @@ const RESERVE_INODES: u64 = 32;
 /// anything if the user has less than, say, 50GBs of free disc space on their hard drive"). A rental keeps only the reserve.
 pub(crate) const OWN_COMPUTER: u64 = 50_000_000_000;
 
+/// A model no run read for this long goes by itself there when another needs the room.
+const OLD: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
 /// The models of a person's own computer's store share its disk with all that's theirs. A rental's disk is there for them. Whoever opens
 /// that store says so to it, Calcifer too while no engine runs.
 pub fn share(store: &crate::storage::Store) {
-    store.share_disk(OWN_COMPUTER, stays);
+    store.share_disk(OWN_COMPUTER, OLD, stays);
 }
 
-/// Whether `model` goes only at a person's word, also if only a guess brought it: Qwen4 and H3's, and one that's only on this computer.
+/// The models that renders waiting in this computer's Calcifer read, as it says whenever it's asked: nothing of them is kept here.
+pub(crate) static WAITED_FOR: Mutex<Option<std::sync::Arc<dyn Fn() -> Vec<String> + Send + Sync>>> = Mutex::new(None);
+
+/// Whether `model` goes only at a person's word, however old it is: one that's only on this computer, Qwen4 and H3's, and what a render
+/// waits to read. What a run here reads is held by it.
 fn stays(model: &str) -> bool {
-    crate::storage::is_local(model) || api::builtins::stays(model)
+    let waited_for = || {
+        let asked = WAITED_FOR.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        asked.is_some_and(|asked| asked().iter().any(|name| name.eq_ignore_ascii_case(model)))
+    };
+    crate::storage::is_local(model) || api::builtins::stays(model) || waited_for()
 }
 
 /// One filesystem: its size and what is free on it.
@@ -612,11 +623,14 @@ pub(crate) fn room_freed(room: &tensorfs::store::retention::Room, letting: &Lett
 }
 
 /// What a download may take of what `store` holds: the models it could free (`frees`) with what nothing keeps; on a person's own
-/// computer, where no model goes for another unasked (cl-1762), only the latter (`Store::make_room_for_model`).
+/// computer only those that go unasked, and that no process holds (`Store::make_room_for_model`, cl-1762).
 fn reclaimable(store: &crate::storage::Store, letting: &Letting) -> u64 {
     *MEASURED_CUT.lock().unwrap() = store.cut().unwrap_or(0);
     let Ok(room) = store.room() else { return 0 };
-    if store.models_leave() > 0 { room.spare } else { room_freed(&room, letting) }
+    match store.models_leave() {
+        0 => room_freed(&room, letting),
+        _ => room.freed(|lane| lane.holders.is_empty() && store.goes_unasked(&lane.names, lane.used)),
+    }
 }
 
 static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
@@ -833,7 +847,7 @@ pub(crate) fn advice(store: &crate::storage::Store, missing: u64) -> String {
     match (measure(store.root()), store.models_leave()) {
         (Err(_), _) => String::new(),
         (Ok(disk), 0) => fuller(&disk, missing),
-        (Ok(disk), leaves) => format!(" {}{WAYS}", room::left(disk.available, leaves)),
+        (Ok(disk), leaves) => format!(" {}{WAYS}", room::Disk { free: disk.available, leaves, ..Default::default() }.left()),
     }
 }
 
@@ -843,7 +857,7 @@ pub(crate) fn no_room(store: &crate::storage::Store, missing: u64) -> String {
     match store.models_leave() {
         0 => format!("This render's models ({}) don't fit in the {} free on this machine's disk.{}", size(missing), size(free), advice(store, missing)),
         leaves => {
-            let (why, detail) = ::api::room::lacks(&::api::room::models(missing), "this computer", free, leaves);
+            let (why, detail) = room::Disk { free, leaves, ..Default::default() }.lacks(&::api::room::models(missing), "this computer");
             format!("{why} {detail}{WAYS}")
         }
     }
@@ -880,6 +894,14 @@ pub(crate) fn project_disk_full() -> Option<String> {
     let project = crate::private_io::current()?.view_root;
     let (free, leaves) = tensorfs::store::room_for_files(&project).ok()?;
     (free <= leaves).then(|| no_room_for_file(&project, 0, true))
+}
+
+/// How long a model wasn't used, as a person says it: days from two on, else hours and minutes.
+pub(crate) fn unused(idle: Duration) -> String {
+    match idle.as_secs() / 86_400 {
+        0 | 1 => api::calcifer::clock(idle.as_millis() as i64),
+        days => format!("{days} days"),
+    }
 }
 
 /// How `advice` names the disk to rent: a refusal that says it already has its advice (`advised`).
