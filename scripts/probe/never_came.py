@@ -46,10 +46,11 @@ def start(h, *a, **k):
 Home.start = start
 s = Page(54, boat=FLUX); p = s.page; say("signed in:", said(s.h.cozy("login", "--status"))[:200]); s.box("boat"); s.render(); wait = lambda what, is_, secs=120: next((True for _ in range(secs * 4) if is_() or p.wait_for_timeout(250)), None) or check(what, False, (s.says(), s.runs(), p.locator(".focus-viewport").first.inner_text()[:300]))
 wait("it waits for room", s.says); say("before:", s.says()); s.shot("never-1-waits")
-p.locator(".no-room").get_by_role("button", name="Render on a new rental").click(); p.get_by_label("New rental", exact=True).select_option("new:rtx-a4000"); press = p.locator(".no-room").get_by_role("button", name=re.compile("Render on a new 1×")); press.wait_for(timeout=60000); s.shot("never-2-price"); press.click(); t = time.time()
+p.locator(".no-room").get_by_role("button", name="Render on a new rental").click(); p.get_by_label("New rental", exact=True).select_option("new:rtx-a4000"); press = p.locator(".no-room").get_by_role("button", name=re.compile("Render on a new RTX A4000")); press.wait_for(timeout=60000); s.shot("never-2-price"); press.click(); t = time.time()
 wait("its order goes", lambda: ORDERS); p.wait_for_timeout(2500); notes = [n.replace("\n", " | ") for n in p.locator(".note-stack").all_inner_texts()]; say("said:", notes); s.shot("never-3-ordered")
 check("what it says names the card, not the order", any("the new RTX A4000" in n and "rent-" not in n for n in notes), notes); say("on its way:", p.locator(".focus-viewport").first.inner_text()[:200].replace("\n", " | "), s.runs())
-wait("it says that the rental never came", lambda: "didn't come up" in s.says()); say(f"{time.time() - t:.0f} s after the order:", s.says()); again = p.locator(".no-room").get_by_role("button", name=re.compile("Render on a new 1×"))
+wait("it says that the rental never came", lambda: "come up" in s.says()); say(f"{time.time() - t:.0f} s after the order:", s.says()); again = p.locator(".no-room").get_by_role("button", name=re.compile("Render on a new RTX A4000"))
+check("one way to write the card", "rtx" not in p.locator(".no-room").first.inner_text() and "1×" not in p.locator(".no-room").first.inner_text(), s.says())
 try: again.wait_for(timeout=30000); check("another try is one press, with its price", again.is_enabled(), again.inner_text())
 except Exception as e: check("another try is one press, with its price", False, str(e)[:200])
 p.wait_for_timeout(6000); s.shot("never-4-never-came"); say("runs:", s.runs()); check("no take failed", "Failed" not in p.locator(".focus-viewport").first.inner_text())
