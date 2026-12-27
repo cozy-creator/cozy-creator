@@ -200,6 +200,18 @@ pub(crate) enum StoreError {
     Flush(std::io::Error),
 }
 
+impl StoreError {
+    /// Whether the disk refused it (`db::by_disk`).
+    pub(crate) fn by_disk(&self) -> bool {
+        match self {
+            Self::Sqlite(error) => crate::project::by_disk(error),
+            Self::Protected(code) => code == crate::project::DISK_FAILED,
+            Self::Flush(_) => true,
+            _ => false,
+        }
+    }
+}
+
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
 fn machines_in(conn: &Connection) -> Result<Vec<MachineRow>> {

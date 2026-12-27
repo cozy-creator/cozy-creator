@@ -2265,7 +2265,8 @@ pub struct VaultChanged {
     /// The runs whose save a lock stopped while their remote machine didn't answer (cl-1060): still owed, saved when it answers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deferred: Vec<String>,
-    /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
+    /// What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers. Or that the
+    /// disk refuses to keep that it ended the project's renders (cl-1733).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<String>,
     /// Why what comes after the change couldn't be finished. The change itself is made: only this answer has its recovery secret.
