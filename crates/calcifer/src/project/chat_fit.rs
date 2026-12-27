@@ -363,7 +363,8 @@ impl Walk {
         let Asking { key, name, target, stands, how, .. } = *asking;
         let maker = model.package.maker()?.ok_or_else(|| Error::new(Kind::NotFound, compaction::FAILED, "its model isn't there"))?;
         let digest = hex::encode(Sha256::digest(json!([maker.target(), model.made, input]).to_string()));
-        let wanted = || self.folder().walk_now().map(|walk| stands(&walk.walk));
+        // Not while its project locks: that ends its run, and another would keep it open.
+        let wanted = || Ok::<_, Error>(!vault::hidden(&self.project.root) && stands(&self.folder().walk_now()?.walk));
         let mut n = 0;
         loop {
             let under = format!("compact-{}-{n}", &digest[..32]);
@@ -374,6 +375,9 @@ impl Walk {
                 }
                 Some(run) => (run, None),
                 None => {
+                    if !wanted()? {
+                        return Err(stopped());
+                    }
                     let priority = match how {
                         How::Question { waited: false, .. } => Priority::Normal,
                         How::Ahead if !self.project.sums.borrow().awaited(key) => Priority::Batch,
@@ -408,7 +412,7 @@ impl Walk {
             return match (ended.status, ended.reason) {
                 (Status::Completed, _) => Ok(ended.result.unwrap_or_default()),
                 _ if !wanted()? => Err(stopped()),
-                (Status::Canceled, _) if matches!(how, How::Ahead) || stops(&self.project).await => Err(stopped()),
+                (Status::Canceled, _) if matches!(how, How::Ahead) => Err(stopped()),
                 (_, Some(reason)) => Err(Error::new(Kind::Unavailable, reason.code, reason.message)),
                 (_, None) => Err(Error::new(Kind::Unavailable, compaction::FAILED, "the run that did was stopped")),
             };
