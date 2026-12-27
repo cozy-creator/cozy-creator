@@ -1459,12 +1459,38 @@ async fn a_late_open_takes_nothing_from_the_open_project() {
     off(&api).await;
 }
 
-/// The same with looks and opens by its id that go on all the while, from other threads.
+/// A request that began before the move takes up the project's runs for its old folder, after the open project let go of them: that one takes
+/// them up all the same, and the late one finds it where it is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_request_takes_no_run_from_the_open_project() {
+    let temp = tempfile::tempdir().unwrap();
+    let (was, now) = (project(&temp.path().join("film"), "taken-up-late"), temp.path().join("moved"));
+    let api = computer(temp.path());
+    vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
+    let going = asked_of(&api, &was, Some("away"));
+    let late = RunOwner::of(&api.projects.open(&api, &was).unwrap(), &api.calcifer);
+    let routed = |owner: &RunOwner| crate::lock(&api.calcifer.run_owners).insert(going.to_string(), Some(owner.clone()));
+    std::fs::rename(&was, &now).unwrap();
+    let open = api.projects.open(&api, &now).unwrap();
+    routed(&late);
+    for _ in 0..2 {
+        let store = api.projects.store(&api, "taken-up-late").await.unwrap();
+        let run = store.run(going.as_str()).unwrap().unwrap();
+        assert!(run.state != crate::store::State::Settled, "{:?}", run.reason);
+    }
+    assert!(crate::lock(&api.calcifer.run_owners)[going.as_str()].as_ref().unwrap().same_view(&RunOwner::of(&open, &api.calcifer)));
+    drop((late, open));
+    off(&api).await;
+}
+
+/// The same with looks and opens by its id that go on all the while, from other threads, and a run on a machine that never answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_moved_again_and_again_stays_known() {
     let temp = tempfile::tempdir().unwrap();
     let mut at = project(&temp.path().join("film"), "moved-often");
     let api = computer(temp.path());
+    vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
+    let going = asked_of(&api, &at, Some("away"));
     drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
     let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let looks: Vec<_> = (0..3).map(|_| {
@@ -1478,7 +1504,6 @@ async fn a_project_moved_again_and_again_stays_known() {
             while !over.load(std::sync::atomic::Ordering::Relaxed) { let _ = private_upload_root(&api, "moved-often"); }
         })
     })).collect();
-    let going = asked(&api, &at).await;
     let mut lost = vec![];
     for round in 0..40 {
         let next = temp.path().join(format!("moved_{round}"));
@@ -1487,14 +1512,13 @@ async fn a_project_moved_again_and_again_stays_known() {
         drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
         for _ in 0..20 {
             // By its id, with the run that waits in it.
-            let there = api.projects.store(&api, "moved-often").await.map(|store| store.run(going.as_str()).unwrap().map(|run| run.state));
-            if !matches!(there, Ok(Some(state)) if state != crate::store::State::Settled) { lost.push((round, format!("{there:?}"))); break; }
+            let there = api.projects.store(&api, "moved-often").await.map(|store| store.run(going.as_str()).unwrap().map(|run| (run.state, run.reason)));
+            if !matches!(&there, Ok(Some((state, _))) if *state != crate::store::State::Settled) { lost.push((round, format!("{there:?}"))); break; }
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     }
     over.store(true, std::sync::atomic::Ordering::Relaxed);
     looks.into_iter().for_each(|look| look.join().unwrap());
     assert!(lost.is_empty(), "unknown after its moves {lost:?}");
-    api.machines.local_up().await.unwrap();
     off(&api).await;
 }
