@@ -19,11 +19,11 @@ def again(): page.goto(p.cozy("open", "--json").json()["url"]); page.wait_for_ti
 def rents():
     """The rental's way with stand-in answers for what a Hub says: signed in, two cards, a price, an order. What does the page ask for, and what does it say? Nothing is rented."""
     asked, price = [], {"usd_micros_per_hour": 690000}
-    said = lambda r, more: dict(status=r.status, headers={k: v for k, v in r.headers.items() if k.lower() not in ("content-length", "content-encoding", "transfer-encoding")}, body=json.dumps({**r.json(), **more}))
-    def status(route): r = route.fetch(); route.fulfill(**said(r, {"signed_in": True}))
+    was = page.evaluate("async () => Promise.all(['/v1/status', '/v1/machines'].map(async (at) => { const r = await fetch(at, { headers: { 'Cozy-Client': 'page probe' } }); return [r.status, await r.json()] }))"); say("what it stands in for:", [w[0] for w in was], json.dumps(was[0][1])[:200])
+    status = lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps({**was[0][1], "signed_in": True}))
     def machines(route):
         if route.request.method == "POST": asked.append(("order", route.request.post_data, route.request.headers.get("idempotency-key"))); return route.fulfill(status=200, content_type="application/json", body=json.dumps({"machine": {"name": "calcite", "kind": "rental", "state": "booting", "rental_id": "calcite"}, "quote": quote, "replay": False}))
-        r = route.fetch(); route.fulfill(**said(r, {"signed_out": []}))
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({**was[1][1], "signed_out": []}))
     quote = {**price, "disk_gb": 200, "expected_hours": 1, "expected_download_gb": 30, "expected_total_usd_micros": 700000, "agreed": price}; width = lambda usd: [{"accelerator_count": 1, "price_usd_micros_per_hour": usd, "container_disk_gb": 200, "expected_price": {}}]
     page.route("**/v1/status", status); page.route("**/v1/machines", machines); page.route("**/v1/rental-skus", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps({"rental_skus": [{"name": "rtx-4090", "accelerator_model": "RTX 4090", "base_worker_profile": "", "vram_gb": 24, "widths": width(690000)}, {"name": "h100", "accelerator_model": "H100", "base_worker_profile": "", "vram_gb": 80, "widths": width(2390000)}]})))
     page.route("**/render-quotes", lambda r: (asked.append(("quote", r.request.post_data)), r.fulfill(status=200, content_type="application/json", body=json.dumps({"sku": "rtx-4090", "gpus": 1, "quote": quote})))[-1])
