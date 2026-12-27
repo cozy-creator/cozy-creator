@@ -2095,7 +2095,7 @@ pub struct Read {
     pub components: Vec<ReadComponent>,
 }
 
-/// One component of a checkpoint a function reads: its bytes, and of them those this machine lacks now.
+/// One component of a checkpoint: its bytes, and of them those this machine lacks now.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ReadComponent {
@@ -2113,10 +2113,16 @@ impl Read {
         if components.is_empty() || self.components.is_empty() {
             return Some((self.bytes, self.missing, self.drive));
         }
-        let parts: Vec<&ReadComponent> = self.components.iter().filter(|part| components.contains(&part.name)).collect();
-        let sum = |of: fn(&ReadComponent) -> u64| parts.iter().map(|part| of(part)).sum();
-        (parts.len() == components.len()).then(|| (sum(|part| part.bytes), sum(|part| part.missing), sum(|part| part.drive)))
+        parts(&self.components, components)
     }
+}
+
+/// Of the components `held` names, the bytes of those `asked`, of them those missing, and of those the ones on its machine's NFS drive;
+/// None when it doesn't name each of them.
+pub fn parts(held: &[ReadComponent], asked: &[String]) -> Option<(u64, u64, u64)> {
+    let parts: Vec<&ReadComponent> = held.iter().filter(|part| asked.contains(&part.name)).collect();
+    let sum = |of: fn(&ReadComponent) -> u64| parts.iter().map(|part| of(part)).sum();
+    (parts.len() == asked.len()).then(|| (sum(|part| part.bytes), sum(|part| part.missing), sum(|part| part.drive)))
 }
 
 /// What one completed root took: its width, its size as its input said, its compute, and what it spent putting weights on its
@@ -2316,6 +2322,10 @@ pub struct Checkpoint {
     /// Of those not held, the ones its machine's NFS drive holds (cl-1282).
     #[serde(skip_serializing_if = "is_zero")]
     pub drive_bytes: u64,
+    /// Of one held in part, each component: a call that reads one of them fetches what that one lacks (cl-1763). None: it is complete,
+    /// or its machine is older.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ReadComponent>,
 }
 
 /// Concise per-GPU residency & preemption summary carried on [`Gpu`] in [`StatusFrame`]

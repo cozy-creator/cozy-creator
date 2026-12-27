@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock};
 pub use crate::kernels::abi::{
     CozyInt8Prologue, CuFunction, CuModule, CuResult, CuStream,
     FnCozyFp8Quantize, FnCozyInt8Gemv, FnCozyInt8MmaSyncGemm, FnCozyInt8RotateQuantize,
-    FnCozyKernelsAbiVersion, FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
+    FnCozySvdqGemm, FnCozySvdqQuantize, FnStrassenCausalPad3dBf16F32,
     FnStrassenConv1dF32, FnStrassenConv8, FnStrassenConv8Quant, FnStrassenConvTranspose1dF32,
     FnStrassenCutlassFp8GemmEvtResGateSm120, FnStrassenCutlassFp8GemmEvtWorkspaceBytes,
     FnStrassenFp8Gemm, FnStrassenFusedBlocksWorkspaceBytes, FnStrassenFusedQkvNormRopeBf16,
@@ -32,7 +32,7 @@ pub use crate::kernels::abi::{
     FnStrassenWindowAttentionNa3d, KernelSidecarBundle, SIDECAR_ABI_VERSION, SIDECAR_SCHEMA_HASH,
     SidecarError, SidecarKernelCapability, SidecarManifest,
     StrassenCudnnSdpaDesc, StrassenGgmlBundle, StrassenGgmlFattnVecDesc, StrassenGgmlGdnDesc,
-    StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc, StrassenGgmlSsmConvDesc,
+    StrassenGgmlMmqDesc, StrassenGgmlMmvqDesc, StrassenGgmlRopeDesc,
     StrassenGgmlSsmConvStateDesc, StrassenGgmlTopkMoeDesc, StrassenLoraBakeDelta,
     StrassenQsaSparseAttnDesc,
 };
@@ -6443,54 +6443,6 @@ impl StrassenKernelOps {
             None,
             stream,
         )
-    }
-
-    /// Pre-build and cache a cuDNN 9 bottom-right causal SDPA execution plan OUTSIDE CUDA Graph capture.
-    #[allow(clippy::too_many_arguments)]
-    pub fn cudnn_sdpa_causal_prepare(
-        &self,
-        batch: i32,
-        heads: i32,
-        seq_q: i32,
-        seq_k: i32,
-        head_dim: i32,
-        q_seq_stride: i64,
-        k_seq_stride: i64,
-        v_seq_stride: i64,
-        o_seq_stride: i64,
-    ) -> Result<()> {
-        validate_causal_sdpa_dims("cudnn_sdpa_causal_prepare", batch, heads, seq_q, seq_k, head_dim)?;
-        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
-            )
-        })?;
-        let func = cudnn.sdpa_causal_prepare.ok_or_else(|| {
-            Error::Unsupported(
-                "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
-            )
-        })?;
-        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
-        // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
-        let rc = unsafe {
-            func(
-                batch,
-                heads,
-                seq_q,
-                seq_k,
-                head_dim,
-                q_seq_stride,
-                k_seq_stride,
-                v_seq_stride,
-                o_seq_stride,
-            )
-        };
-        if rc == 801 {
-            return Err(Error::Unsupported(format!(
-                "cudnn_sdpa_causal_prepare declined shape (B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})"
-            )));
-        }
-        check_cu("cudnn_sdpa_causal_prepare", rc)
     }
 
     /// Run cuDNN 9 bottom-right causal Flash SDPA (`row + (S_k - S_q) >= col`) with explicit
@@ -14172,27 +14124,6 @@ pub struct GgmlGdnLaunch {
     pub rq3: i32,
     pub kda: bool,
     pub allow_mma_prefill: bool,
-}
-
-/// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv`.
-#[derive(Debug, Clone, Copy)]
-pub struct GgmlSsmConvLaunch {
-    pub src0: CuDevicePtr,
-    pub src1: CuDevicePtr,
-    pub bias: Option<CuDevicePtr>,
-    pub dst: CuDevicePtr,
-    pub src0_nb0: i32,
-    pub src0_nb1: i32,
-    pub src0_nb2: i32,
-    pub src1_nb1: i32,
-    pub dst_nb0: i32,
-    pub dst_nb1: i32,
-    pub dst_nb2: i32,
-    pub nc: i32,
-    pub nr: i32,
-    pub n_t: i32,
-    pub n_s: i32,
-    pub apply_silu: bool,
 }
 
 /// Safe device-address launch parameters for `StrassenKernelOps::ggml_ssm_conv_state`.

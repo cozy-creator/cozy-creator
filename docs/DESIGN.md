@@ -173,6 +173,8 @@ For a composed adapter view, resolve the exact canonical tensor first. Use a bas
 
 When a weightless native entrypoint delegates work to public functions in other packages, Engine schedules each call separately. Only the calling entrypoint's compiled declarations authorize external calls. An installed manifest cannot add targets or substitute an installation for that built-in. Children open their own weights and inherit only model choices addressed to their own package and function. Typed media IDs can name original inputs and granted results. A digest alone grants no access.
 
+Calcifer's quote for such an entrypoint counts the models of the functions it calls in built-in packages, each model once, by the `needs` rule on each call. Where one entrypoint calls two functions of one name, the rule goes by `<package>/<function>`: `prompt-enhancer/enhance` calls `qwen4/ask` or `qwen3.5/ask` (cl-1763).
+
 When a native wrapper runs segment functions inside the parent process, Engine binds those functions' slots on the parent. It binds only those whose `needs` rule holds for the request: H3 `generate` gets one of its two trunks, never both. A model choice may name a slot, its path, the child's path, or that path behind the child's package, and Engine resolves each to one bound slot. It refuses two different choices for one slot, an unknown slot name, and a model or LoRA for a child's slot the request doesn't run, unless a bound slot takes the same one. It does not refuse or report a choice for one of the function's own slots that the request doesn't need: `_/fibo-2/image` with `turbo` on runs without a LoRA chosen for `full` (cr-485). A caller's LoRAs are appended to the package's own adapters on the mounted trunk.
 
 The output lane identifies a representation. A named recipe identifies the caller's conversion choice within that lane. A release can provide conversion data via the existing manifest, and a model remains usable without it. Preserve exact pins, defaults, declared conversion outputs, supported kinds and runtime refusals. Test changes against the actual published interface and resolved canonical names.
@@ -690,7 +692,7 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
         │     • `kv_scatter` -> `fattn-vec` (or `gdn` + `gdn_decay_gate`     │
         │       + `qsa_index_blocks` + `qsa_sparse_attention` on Qwen4 QSA)  │
         │     • Dense FFN `mmvq` OR `topk-moe` + `moe_weighted_sum`          │
-        │     • `strassen_ple_gather_conv_f32` (Qwen4 PLE layers)            │
+        │     • `ple_gate_value_f32` + dilated conv (Qwen4 PLE layers)       │
         │  3. Final RMSNorm+Q8_1 -> `lm_head` `mmvq`                         │
         │  4. Multi-SM `strassen_argmax_f32` (15.4 µs over 152k vocab)       │
         └───────────────────────────────┬────────────────────────────────────┘
@@ -715,10 +717,10 @@ Batch-1 LLM decode is strictly HBM memory-bandwidth bound. `qwen-lm` eliminates 
 | **Hyper-Connections** | `strassen_ggml_hc_pre_gated` + `strassen_ggml_hc_post_add` (`gated_stream_sum`, `gated_stream_add`) | `sk_ggml_cuda` | Parallel streams to one and back, each one kernel that rounds once (cr-515) |
 | **Norm of the streams** | `strassen_ggml_rms_norm`, ggml's own (`RmsNorm` with `streams > 1`); `strassen_ggml_grouped_rms_norm_q8_1` where the weight isn't F32 or is zero-centered | `sk_ggml_cuda` | `[tokens, streams, dim]` with a weight for each stream in one launch that rounds once; the weight isn't copied out for every token (cr-540) |
 | **Qwen4 Sparse Attention** | `lightning-indexer` + `top-k` + `strassen_ggml_qsa_pack_topk_blocks` + `strassen_qsa_sparse_attention` | `sk_ggml_cuda` + `sk_ggml_bridge` + `sk_exact` | Scores every pool of 4 tokens read so far (a captured step of up to 8 tokens: every pool there is room for), picks the 512 best via ggml's radix selection (ties broken by lowest pool ID), compacts and bitonic-sorts them ascending into `[seq_q, top_k_blocks + 2]` `I32`, then executes a true block-skipping GQA-grouped IEEE-754 FlashAttention kernel (`D ∈ {64,128,256}`, 0 B spill, Split-K decode + 0 B workspace prefill) with `O(1)` decode KV bandwidth at 32k–128k and continuous CUDA Graph replay across the 2,051-token boundary |
-| **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gather_conv_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding conv |
+| **Qwen4 MoE & PLE** | `topk-moe` + `moe_weighted_sum` + `strassen_ple_gate_value_f32` + `strassen_dilated_causal_conv1d_silu_f32` | `sk_ggml_cuda` + `sk_exact` | Top-K expert routing, zero-spill weighted combine, per-layer embedding gate and conv |
 | **Greedy Sampling** | Multi-SM `strassen_argmax_f32` | `sk_exact` | Two-stage 152k-vocab argmax in `15.4 µs` inside the graph; 4 B D2H per step |
 
-- **Zero-Spill Hybrid Kernels (`cr-401` M2C):** The four Qwen4 hybrid kernels (`kv_scatter`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gather_conv_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
+- **Zero-Spill Hybrid Kernels (`cr-401` M2C):** The four Qwen4 hybrid kernels (`kv_scatter`, `strassen_gdn_decay_gate`, `moe_weighted_sum`, `strassen_ple_gate_value_f32`) compile in `sk_exact` with 0 B `ptxas` register spills.
 - **Which form the weights have (`cr-526`):** llama.cpp's converter doesn't only rename Qwen3.5 and Qwen4: norms become `1 + w`, the delta net's value heads go round the key heads, the decay becomes `-exp(A_log)`. The checkpoint says which form it holds (`Component::gguf_values`: `cozy_gguf_canonical` in a v2 config, the `.gguf.json` record of an import), never the tensors' names, and the engine reads either as it is. A checkpoint whose norms contradict what it says is refused. Composed on another (`--base`), a component keeps saying it of the tensors it got. A LoRA for the delta net is refused on a GGUF's values, whose heads it doesn't match (`cr-537`).
 - **Tokenizer and rollback (`cr-417`, `cr-418`):**
   - `tokenizer.rs` implements HF-parity Split-regex and standalone GGUF BPE tokenization natively in Rust.

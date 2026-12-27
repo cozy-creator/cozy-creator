@@ -2855,7 +2855,8 @@ impl Runs {
         }
         // Its caller's rule said this request doesn't call it (cl-1103), so nothing of it came ahead: that rule's miss.
         let parent_key = self.service.engine.run_key(&parent.id);
-        if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| context.uncalled.contains(entrypoint)) {
+        let names = [entrypoint.to_owned(), needs::behind(&target.package, entrypoint)];
+        if self.contexts.lock().unwrap().get(&parent_key).is_some_and(|context| names.iter().any(|name| context.uncalled.contains(name))) {
             self.warn(&parent.id, "needs_rule_missed", &format!("{entrypoint} is called, though its caller's needs rule says this request doesn't call it, so its weights weren't fetched ahead. The rule is wrong for this request."));
         }
         let spec =
