@@ -1958,6 +1958,8 @@ struct Walker {
     unread: Vec<(String, Error)>,
     /// Jobs whose sending found out what their package makes: they have their turn again, read knowing that.
     again: HashSet<String>,
+    /// Jobs behind the nearest, which the last plan didn't look at, by id: they have no turn yet, and nothing is fetched ahead for them (cl-1791).
+    past: HashSet<usize>,
     /// The assets the project names now, as of its stamp.
     names: Option<(String, Arc<HashSet<String>>)>,
     /// Where each job not ready yet will most likely go, by its key, as the last plan placed it (cl-967).
@@ -6038,12 +6040,12 @@ impl Walk {
     fn ahead_jobs(&self) -> Vec<(String, String, Wanted)> {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let walker = self.project.walker.lock().expect("walker lock");
-        let Walker { graph, readings, placed, foreseen, unable, .. } = &*walker;
+        let Walker { graph, readings, placed, foreseen, unable, past, .. } = &*walker;
         let mut jobs = vec![];
         for id in graph.open_jobs() {
             let job = &graph.jobs[id];
-            // One none of whose machines can run it fetches nothing ahead anywhere (cl-1175, cl-1279).
-            if job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || unable.contains_key(&job.key) {
+            // One none of whose machines can run it fetches nothing ahead anywhere (cl-1175, cl-1279), nor does one past those that are planned.
+            if job.node == usize::MAX || job.state != walker::State::Waiting || matches!(job.kind, JobKind::Free) || unable.contains_key(&job.key) || past.contains(&id) {
                 continue;
             }
             let Some(ask) = walk.walk.asks.iter().find(|ask| ask.id == job.ask) else { continue };
@@ -6272,7 +6274,9 @@ impl Walk {
         moved
     }
 
-    /// Places the jobs not sent yet, the nearest `plan::PLANNED` of them (cl-967): every machine pictured from the Status it pushed, each
+    /// Places the jobs not sent yet (cl-967): the nearest `plan::PLANNED` for each set of machines, so that many for busy ones hold up none
+    /// for another; as many again of each priority, and of those not ready yet (cl-1791). What waits for a machine that can run it is
+    /// looked at beside them, as it holds up nothing either. Every machine is pictured from the Status it pushed, each
     /// job beginning once what it reads ends, ahead of it on each machine the runs sent there that it hasn't accepted yet. A ready job's
     /// place is where it goes at its turn; one waiting for another's output, where its weights are fetched ahead, else the first of its
     /// machines, as a ready one goes at its turn. A ready job waits for its package to say what it calls, but not for its install, which
@@ -6286,11 +6290,13 @@ impl Walk {
         let named = crate::prefetch::named(&self.folder().dir);
         let by_settings = self.host.api().machines.prompt_enhancer();
         let (unsent, ends, foreseen, going) = {
-            let walker = self.project.walker.lock().expect("walker lock");
+            let mut walker = self.project.walker.lock().expect("walker lock");
+            let mut past = HashSet::new();
             let graph = &walker.graph;
             // One being sent keeps what it was quoted and where it was placed.
             let going: HashSet<String> = (graph.open_jobs().into_iter()).filter(|&id| graph.jobs[id].state == walker::State::Going).map(|id| graph.jobs[id].key.clone()).collect();
             let ready: HashSet<usize> = graph.ready(usize::MAX).into_iter().collect();
+            let mut nearer: HashMap<(bool, v1::Priority, Vec<On>), usize> = HashMap::new();
             let unsent: Vec<Unsent> = (graph.open_jobs().into_iter())
                 .filter(|&id| graph.jobs[id].state == walker::State::Waiting)
                 .filter_map(|id| {
@@ -6310,12 +6316,24 @@ impl Walk {
                     }
                     Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
-                .take(plan::PLANNED)
+                .filter(|unsent| {
+                    if walker.unable.contains_key(&unsent.key) || walker.waiting.contains(&unsent.key) {
+                        return true;
+                    }
+                    let alike = nearer.entry((unsent.ready, unsent.priority, unsent.target.on.clone())).or_default();
+                    *alike += 1;
+                    let looks = *alike <= plan::PLANNED;
+                    if !looks {
+                        past.insert(unsent.id);
+                    }
+                    looks
+                })
                 .collect();
             // When the jobs they read that went already end, as their machines were quoted.
             let ends: HashMap<usize, Option<i64>> = (unsent.iter().flat_map(|unsent| unsent.needs.iter().copied()))
                 .filter_map(|need| Some((need, walker.sent.get(&graph.jobs[need].key)?.finish_at_ms)))
                 .collect();
+            walker.past = past;
             (unsent, ends, walker.foreseen.clone(), going)
         };
         if unsent.is_empty() {
@@ -6749,13 +6767,23 @@ impl Walk {
     /// The ready jobs, as many as there is room for, each given its turn; whether there were any.
     async fn turns<'a>(&'a self, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<bool, Error> {
         // A render joins the walk on its own task. What it brings during this round has its turn in the next, with a plan that knows it (cl-1788).
-        let ready: HashSet<usize> = self.project.walker.lock().expect("walker lock").graph.ready(usize::MAX).into_iter().collect();
+        let holds = |walker: &Walker| walker.unable.len() + walker.waiting.len();
+        let (mut ready, held_before): (HashSet<usize>, usize) = {
+            let walker = self.project.walker.lock().expect("walker lock");
+            (walker.graph.ready(usize::MAX).into_iter().collect(), holds(&walker))
+        };
         if ready.is_empty() {
             return Ok(false);
         }
         // Their quotes wait for their packages' installs off this turn: each has its turn once its quote is in (owner, cl-973). A
         // waiting job's is read statically meanwhile, so its machine fetches ahead (cl-905).
         let unquoted = self.plan(true).await;
+        // Of those the plan looked at, some may wait for a machine from now on: the next round looks past them.
+        let further = {
+            let walker = self.project.walker.lock().expect("walker lock");
+            ready.retain(|id| !walker.past.contains(id));
+            !walker.past.is_empty() && holds(&walker) > held_before
+        };
         self.quote_later(unquoted, work);
         let held = self.folder().lock()?;
         self.measuring(&held);
@@ -6897,7 +6925,7 @@ impl Walk {
         for act in acts {
             self.act(act, &mut together, work, first)?;
         }
-        Ok(moved)
+        Ok(moved || further)
     }
 
     fn settled(&self, ask: &str, asset: &str, key: &str) -> Result<(), Error> {

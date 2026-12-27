@@ -46,7 +46,7 @@ pub enum Kind {
 }
 
 /// Where a run goes: `local`, a machine's name, `any`, or `new:<sku>`, a new rental of that card.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS), ts(type = "string"))]
 #[serde(from = "String", into = "String")]
 pub enum On {
