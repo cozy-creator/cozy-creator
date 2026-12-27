@@ -549,7 +549,7 @@ impl Unsummed {
 
 /// Whether nothing goes on for `project` here: it's locking or closing, or its folder was moved.
 async fn stops(project: &Arc<Project>) -> bool {
-    !project.in_place() || vault::hidden(&project.root) || vault::admit_work(project).await.is_err()
+    !project.in_place() || vault::closes(project).await
 }
 
 /// Goes on with every summary `project` owes ahead of time, each in a task of its own.
