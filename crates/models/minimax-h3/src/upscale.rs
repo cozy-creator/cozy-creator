@@ -920,6 +920,18 @@ mod tests {
             let (planned, counted) = (ladder.primary().unwrap().arena.total_arena_bytes, latent_resizer_bytes(&cfg, 37, to));
             eprintln!("to {to:?}: {} MiB planned, {} counted", planned >> 20, counted >> 20);
             assert!(planned.abs_diff(counted) < 64 << 20, "{planned} for {counted}");
+            for parts in [4, 8, 16] {
+                let cut = strassen::exec::parts::in_parts(&graph, parts).unwrap();
+                let policy = strassen::exec::planner::PlanSearchPolicy { tight: true, ..Default::default() };
+                let of_its_own = |node: &strassen::exec::graph::OpNode, _: &_| {
+                    let made = cut.value_desc(node.outputs[0]).unwrap().byte_len().unwrap();
+                    Ok(if matches!(node.op, strassen::exec::graph::OpKind::Conv1d { .. }) { made } else { 1 << 20 })
+                };
+                let ladder = strassen::exec::planner::compile_plan_ladder_prepared_with_policy(&cut, ExecTarget::Sm89, &budget, policy, of_its_own).unwrap();
+                let (plan, value) = (ladder.primary().unwrap(), (2 * cfg.channels * 37 * to.0 * to.1) as u64);
+                strassen::exec::check::verify_schedule(&cut, plan).unwrap();
+                eprintln!("to {to:?} in {parts} parts: {} MiB planned, {:.2} values", plan.arena.total_arena_bytes >> 20, plan.arena.total_arena_bytes as f64 / value as f64);
+            }
             from = to;
         }
     }

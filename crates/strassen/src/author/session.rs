@@ -34,6 +34,7 @@ use crate::exec::executor::{
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::heads::{has_groups, in_groups};
+use crate::exec::parts::in_parts;
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -1990,7 +1991,7 @@ impl AuthorSession {
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
-    /// which it does; and the room for which they are the right ones. They're given up for others only once there's a block's
+    /// which it does, or what lies between its norms in the fewest parts of the rows; and the room for which they are the right ones. They're given up for others only once there's a block's
     /// weights more room than those need, so that two steps don't make each other change plans.
     fn plans_that_fit(&self, graph: &OpGraph) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
@@ -2002,14 +2003,17 @@ impl AuthorSession {
             Err(_) => None,
         };
         let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
-        for groups in [2, 4, 8] {
+        let (by_heads, by_rows) = (has_groups(graph), in_parts(graph, 4).is_some());
+        let ways = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
+        for (heads, count) in ways.chain([4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (false, parts))) {
             let Some(needs) = least(&plans) else { break };
             if needs <= room {
-                chosen_for.start = if groups > 2 || has_groups(graph) { needs } else { 0 };
+                chosen_for.start = needs;
                 break;
             }
-            let Some(cut) = in_groups(graph, groups) else { break };
-            tracing::info!(groups, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and its attention goes by groups of heads");
+            let Some(cut) = (if heads { in_groups(graph, count) } else { in_parts(graph, count) }) else { continue };
+            let by = if heads { "groups of heads" } else { "parts of the picture's rows" };
+            tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
             let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
             // Less than the whole needs, and no refusal in place of plans that run.
             if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {

@@ -1,0 +1,495 @@
+//! What lies between two group norms by parts of the picture's rows, for a network of norms and convolutions that doesn't fit
+//! whole (cr-681).
+//!
+//! A group norm needs all of its input. What comes between two of them needs little beside a row: a convolution the rows around
+//! it, the rest nothing. So each such stretch is computed for one part of the rows after the other, and each part's result goes
+//! to its rows of a value that is there already. Two values are then there whole at most. A part reads the true rows of its
+//! neighbours, so nothing is blended and there are no seams.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
+
+use super::graph::{ElementwiseOp, GraphFingerprint, NodeId, OpGraph, OpKind, TensorDesc, ValId};
+use super::heads::New;
+
+/// Where a value holds the picture's rows: so many numbers around them, so many rows, so many numbers in each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Rows {
+    outer: usize,
+    rows: usize,
+    inner: usize,
+}
+
+impl Rows {
+    fn of_axis(shape: &[usize], axis: usize) -> Self {
+        Self { outer: shape[..axis].iter().product(), rows: shape[axis], inner: shape[axis + 1..].iter().product() }
+    }
+
+    /// The axis of `shape` that holds the rows, and what it holds beside them: `before * rows * after`.
+    fn find(self, shape: &[usize]) -> Option<(usize, usize, usize)> {
+        let mut outer = 1;
+        for (axis, &len) in shape.iter().enumerate() {
+            let before = self.outer / outer;
+            if before == 0 {
+                break;
+            }
+            if before * outer == self.outer && len.is_multiple_of(before * self.rows) && len > 0 {
+                let after = len / (before * self.rows);
+                if after * shape[axis + 1..].iter().product::<usize>() == self.inner {
+                    return Some((axis, before, after));
+                }
+            }
+            outer *= len.max(1);
+        }
+        None
+    }
+
+    fn part_of(self, desc: &TensorDesc, rows: usize) -> Option<TensorDesc> {
+        let (axis, before, after) = self.find(&desc.shape)?;
+        let mut desc = desc.clone();
+        desc.shape[axis] = before * rows * after;
+        Some(TensorDesc::contiguous(desc.shape, desc.dtype))
+    }
+}
+
+/// The nodes between norms around one convolution or more, with the rows of each value they pass on.
+struct Stretch {
+    nodes: BTreeSet<usize>,
+    rows: BTreeMap<ValId, Rows>,
+    /// The last of them, the only one that others read.
+    last: usize,
+}
+
+struct Old<'g> {
+    graph: &'g OpGraph,
+    makers: BTreeMap<ValId, usize>,
+    readers: BTreeMap<ValId, BTreeSet<usize>>,
+}
+
+/// `graph` with what lies between its norms in so many parts, or `None` if nothing there can go in parts. Its inputs, outputs
+/// and states keep their numbers.
+pub fn in_parts(graph: &OpGraph, parts: usize) -> Option<OpGraph> {
+    if parts < 2 || !graph.states.is_empty() || !graph.growing.is_empty() || graph.ulysses_rank.world_size > 1 {
+        return None;
+    }
+    let old = Old::new(graph);
+    let mut stretches: Vec<Stretch> = Vec::new();
+    for at in 0..graph.nodes.len() {
+        if old.reach(at).is_some() && !stretches.iter().any(|stretch| stretch.nodes.contains(&at)) {
+            stretches.extend(old.stretch(at));
+        }
+    }
+    // Small ones stay whole: they don't decide what the network needs.
+    let size = |stretch: &Stretch| stretch.rows.keys().filter_map(|&value| old.desc(value).byte_len().ok()).max().unwrap_or(0);
+    let largest = stretches.iter().map(size).max()?;
+    let cuts: BTreeMap<usize, (Stretch, Place)> = stretches
+        .into_iter()
+        .filter(|stretch| size(stretch) >= largest / 4)
+        .filter_map(|stretch| old.place(&stretch, parts).map(|place| (stretch.last, (stretch, place))))
+        .collect();
+    if cuts.is_empty() {
+        return None;
+    }
+
+    let gone: BTreeSet<usize> = cuts.values().flat_map(|(stretch, _)| stretch.nodes.iter().copied()).collect();
+    let free = gone.iter().filter(|at| !cuts.contains_key(at)).flat_map(|&at| graph.nodes[at].outputs.iter().copied()).collect();
+    let mut new = New { values: graph.values.clone(), free, nodes: Vec::with_capacity(graph.nodes.len() * parts) };
+    let mut now_at = vec![0; graph.nodes.len()];
+    for (at, node) in graph.nodes.iter().enumerate() {
+        if let Some((stretch, place)) = cuts.get(&at) {
+            old.emit(&mut new, stretch, place, parts)?;
+        } else if !gone.contains(&at) {
+            now_at[at] = new.nodes.len();
+            new.nodes.push(node.clone());
+        }
+    }
+    if !new.free.is_empty() {
+        return None;
+    }
+    let mut cut = OpGraph { values: new.values, nodes: new.nodes, fingerprint: GraphFingerprint([0; 4]), ..graph.clone() };
+    for (at, node) in cut.nodes.iter_mut().enumerate() {
+        node.id = NodeId(at as u32);
+        for output in &node.outputs {
+            cut.values[output.index()].producer = Some(node.id);
+        }
+    }
+    for block in &mut cut.blocks {
+        block.enter_node = NodeId(now_at[block.enter_node.index()] as u32);
+        block.exit_node = NodeId(now_at[block.exit_node.index()] as u32);
+        block.is_stripeable = false;
+    }
+    cut.is_stripeable = false;
+    cut.fingerprint = cut.compute_fingerprint();
+    Some(cut)
+}
+
+/// Where the parts of a stretch's result go.
+enum Place {
+    /// Over the rows of a value of the same shape that nobody reads after this.
+    Over(ValId),
+    /// Joined at the end, as the result is small beside what it's made of.
+    Joined,
+}
+
+impl<'g> Old<'g> {
+    fn new(graph: &'g OpGraph) -> Self {
+        let (mut makers, mut readers) = (BTreeMap::new(), BTreeMap::<_, BTreeSet<_>>::new());
+        for (at, node) in graph.nodes.iter().enumerate() {
+            makers.extend(node.outputs.iter().map(|&output| (output, at)));
+            for &input in &node.inputs {
+                readers.entry(input).or_default().insert(at);
+            }
+        }
+        for &output in &graph.outputs {
+            readers.entry(output).or_default().insert(usize::MAX);
+        }
+        Self { graph, makers, readers }
+    }
+
+    fn desc(&self, value: ValId) -> &'g TensorDesc {
+        &self.graph.values[value.index()].desc
+    }
+
+    /// How many rows above and below a convolution over the picture reads for one, if it gives as many as it takes.
+    fn reach(&self, at: usize) -> Option<usize> {
+        match &self.graph.nodes[at].op {
+            OpKind::Conv2d { kernel: [k, _], stride: [1, _], padding: [pad, _], .. } | OpKind::Conv3d { kernel: [_, k, _], stride: [_, 1, _], padding: [_, pad, _], .. } => {
+                (*k == 2 * pad + 1).then_some(*pad)
+            }
+            _ => None,
+        }
+    }
+
+    /// The rows of every value of the node `at` that has them, if `value`'s are `rows` and the node goes by rows. The others
+    /// are the same for each row.
+    fn relate(&self, at: usize, value: ValId, rows: Rows) -> Option<Vec<(ValId, Rows)>> {
+        let node = &self.graph.nodes[at];
+        let &[output] = node.outputs.as_slice() else { return None };
+        if !node.state_in.is_empty() || !node.state_out.is_empty() || node.sequence_parallel || node.sequence_partitioned {
+            return None;
+        }
+        let (shape, made) = (|value: ValId| self.desc(value).shape.as_slice(), shape_len(self.desc(output))?);
+        let alike = |inputs: &[ValId]| Some(inputs.iter().chain([&output]).map(|&value| (value, rows)).collect::<Vec<_>>());
+        match &node.op {
+            _ if self.reach(at).is_some() => {
+                let of = |value: ValId| (value, Rows::of_axis(shape(value), shape(value).len() - 2));
+                let related = vec![of(node.inputs[0]), of(output)];
+                related.contains(&(value, rows)).then_some(related)
+            }
+            OpKind::Conv1d { .. } => {
+                let (0, before, after) = rows.find(shape(value))? else { return None };
+                let of = |value: ValId| (value, Rows { inner: after * shape(value)[1..].iter().product::<usize>(), ..rows });
+                (before == rows.outer).then(|| vec![of(node.inputs[0]), of(output)])
+            }
+            OpKind::Reshape { .. } => [node.inputs[0], output].iter().all(|&value| rows.find(shape(value)).is_some()).then(|| alike(&node.inputs)).flatten(),
+            OpKind::Permute { dims } => {
+                let (axis, 1, 1) = rows.find(shape(value))? else { return None };
+                let (from, to) = if value == output { (dims[axis], axis) } else { (axis, dims.iter().position(|&dim| dim == axis)?) };
+                Some(vec![(node.inputs[0], Rows::of_axis(shape(node.inputs[0]), from)), (output, Rows::of_axis(shape(output), to))])
+            }
+            OpKind::Expand { .. } => {
+                let (axis, _, _) = rows.find(shape(output))?;
+                (value == output && shape(node.inputs[0]).len() == shape(output).len() && shape(node.inputs[0])[axis] == 1).then(|| vec![(output, rows)])
+            }
+            OpKind::Cast { .. } | OpKind::Elementwise(ElementwiseOp::Silu | ElementwiseOp::Gelu | ElementwiseOp::Relu | ElementwiseOp::Scale(_)) => alike(&node.inputs[..1]),
+            OpKind::Elementwise(ElementwiseOp::Add | ElementwiseOp::Sub | ElementwiseOp::Mul) if node.inputs.iter().all(|&input| shape(input) == shape(output)) => {
+                alike(&node.inputs)
+            }
+            OpKind::GateResidual { .. } if node.inputs.len() == 3 && node.inputs[..2].iter().all(|&input| shape(input) == shape(output)) => {
+                // One gate for each picture of the batch, whatever its rows.
+                let one = shape_len(self.desc(node.inputs[2]))?;
+                (shape(output).len() == 3 && one * shape(output)[1] == made).then(|| alike(&node.inputs[..2])).flatten()
+            }
+            _ => None,
+        }
+    }
+
+    /// What lies between norms around the convolution `at`.
+    fn stretch(&self, at: usize) -> Option<Stretch> {
+        let input = self.graph.nodes[at].inputs[0];
+        let shape = &self.desc(input).shape;
+        let mut nodes = BTreeSet::from([at]);
+        let mut rows_of = BTreeMap::new();
+        let mut todo = self.relate(at, input, Rows::of_axis(shape, shape.len().checked_sub(2)?))?;
+        while let Some((value, rows)) = todo.pop() {
+            match rows_of.insert(value, rows) {
+                Some(before) if before == rows => continue,
+                Some(_) => return None,
+                None => {}
+            }
+            // What more than one node reads has to be there whole, and what makes it or reads it lies in another stretch.
+            let Some(&reader) = self.readers.get(&value).filter(|readers| readers.len() == 1).and_then(BTreeSet::first) else { continue };
+            for next in self.makers.get(&value).copied().into_iter().chain([reader]) {
+                if self.graph.nodes.get(next).is_some_and(|node| node.block == self.graph.nodes[at].block)
+                    && !nodes.contains(&next)
+                    && let Some(related) = self.relate(next, value, rows)
+                {
+                    nodes.insert(next);
+                    todo.extend(related);
+                }
+            }
+        }
+        // All of it is computed where its last node stands, so that has to be the only one whose result others read.
+        let last = *nodes.last()?;
+        let stays = |&node: &usize| self.graph.nodes[node].outputs.iter().all(|output| self.readers.get(output).is_some_and(|readers| readers.is_subset(&nodes)));
+        nodes.iter().all(|node| (*node == last) != stays(node)).then_some(Stretch { nodes: nodes.clone(), rows: rows_of, last })
+    }
+
+    /// The values that `stretch` reads and doesn't make, and that have rows.
+    fn sources(&self, stretch: &Stretch) -> Vec<ValId> {
+        stretch.rows.keys().copied().filter(|value| self.makers.get(value).is_none_or(|maker| !stretch.nodes.contains(maker))).collect()
+    }
+
+    /// Where the result of `stretch` goes in so many parts, or `None` if it had better stay whole.
+    fn place(&self, stretch: &Stretch, parts: usize) -> Option<Place> {
+        let result = self.graph.nodes[stretch.last].outputs[0];
+        let by_rows = |value: ValId| stretch.rows[&value].find(&self.desc(value).shape).is_some_and(|(_, before, _)| before == 1);
+        let sources = self.sources(stretch);
+        let rows = stretch.rows[&result].rows;
+        let reach: usize = stretch.nodes.iter().filter_map(|&at| self.reach(at)).sum();
+        if rows / parts <= reach || !sources.iter().chain([&result]).all(|&value| by_rows(value)) || sources.iter().any(|source| stretch.rows[source].rows != rows) {
+            return None;
+        }
+        let whole = |value: ValId| self.graph.inputs.contains(&value) || self.graph.outputs.contains(&value);
+        let over = sources.iter().copied().find(|&source| {
+            self.desc(source) == self.desc(result) && !whole(source) && self.readers[&source].iter().all(|&reader| reader <= stretch.last)
+        });
+        let size = |value: ValId| self.desc(value).byte_len().unwrap_or(u64::MAX);
+        let small = sources.iter().any(|&source| size(source) / 4 >= size(result));
+        over.map(Place::Over).or(small.then_some(Place::Joined))
+    }
+
+    /// Computes `stretch` in `parts` parts of its rows.
+    fn emit(&self, new: &mut New, stretch: &Stretch, place: &Place, parts: usize) -> Option<()> {
+        let last = &self.graph.nodes[stretch.last];
+        let result = last.outputs[0];
+        let all = stretch.rows[&result].rows;
+        let part = |n: usize| all * n / parts..all * (n + 1) / parts;
+        // The rows of each value that each part of the result needs.
+        let needs = |n: usize| {
+            let mut needs = BTreeMap::from([(result, part(n))]);
+            for &at in stretch.nodes.iter().rev() {
+                let node = &self.graph.nodes[at];
+                let (rows, reach) = (needs[&node.outputs[0]].clone(), self.reach(at).unwrap_or(0));
+                for input in node.inputs.iter().filter(|input| stretch.rows.contains_key(input)) {
+                    let wide = rows.start.saturating_sub(reach)..(rows.end + reach).min(all);
+                    let known = needs.entry(*input).or_insert_with(|| wide.clone());
+                    *known = known.start.min(wide.start)..known.end.max(wide.end);
+                }
+            }
+            needs
+        };
+        let needs: Vec<BTreeMap<ValId, Range<usize>>> = (0..parts).map(needs).collect();
+        let cut = |new: &mut New, from: ValId, of: ValId, held: &Range<usize>, rows: &Range<usize>| {
+            let (axis, _, after) = stretch.rows[&of].find(&self.desc(of).shape)?;
+            let start = (rows.start - held.start) * after;
+            Some(if held == rows { from } else { new.slice(last, from, axis, &(start..start + rows.len() * after)) })
+        };
+        let over = match place {
+            Place::Over(value) => Some(*value),
+            Place::Joined => None,
+        };
+        let (mut whole, mut made) = (over, Vec::new());
+        // What a part reads of the value it is written over is taken out before the part ahead of it is written.
+        let mut ahead = over.map(|value| cut(new, value, value, &(0..all), &needs[0][&value]));
+        for n in 0..parts {
+            let (needs, next) = (&needs[n], needs.get(n + 1));
+            let mut now: BTreeMap<ValId, ValId> = BTreeMap::new();
+            for source in self.sources(stretch) {
+                let taken = if Some(source) == over { ahead.take()?? } else { cut(new, source, source, &(0..all), &needs[&source])? };
+                now.insert(source, taken);
+            }
+            for &at in &stretch.nodes {
+                let node = &self.graph.nodes[at];
+                let output = node.outputs[0];
+                // A convolution is given its neighbours' rows as well, and what it makes of those falls away.
+                let held = if self.reach(at).is_some_and(|reach| reach > 0) { needs[&node.inputs[0]].clone() } else { needs[&output].clone() };
+                let desc = stretch.rows[&output].part_of(self.desc(output), held.len())?;
+                let op = match &node.op {
+                    OpKind::Reshape { .. } => OpKind::Reshape { target_shape: desc.shape.clone() },
+                    OpKind::Expand { .. } => OpKind::Expand { target_shape: desc.shape.clone() },
+                    op => op.clone(),
+                };
+                let mut inputs = Vec::with_capacity(node.inputs.len());
+                for &input in &node.inputs {
+                    inputs.push(match now.get(&input) {
+                        Some(&value) if needs[&input] == held => value,
+                        Some(&value) => cut(new, value, input, &needs[&input], &held)?,
+                        None => input,
+                    });
+                }
+                let value = new.push(node, op, inputs, vec![desc])[0];
+                now.insert(output, cut(new, value, output, &held, &needs[&output])?);
+            }
+            let (axis, _, after) = stretch.rows[&result].find(&self.desc(result).shape)?;
+            match (&mut whole, over) {
+                (Some(whole), Some(value)) => {
+                    let op = OpKind::WriteSlice { axes: vec![axis], const_starts: vec![Some(part(n).start * after)] };
+                    let inputs = vec![*whole, now[&result]];
+                    if let Some(next) = next {
+                        ahead = Some(cut(new, *whole, value, &(0..all), &next[&value]));
+                        *whole = new.push(last, op, inputs, vec![self.desc(result).clone()])[0];
+                    } else {
+                        new.node(last, op, inputs, vec![result]);
+                    }
+                }
+                _ => made.push(now[&result]),
+            }
+        }
+        if over.is_none() {
+            let (axis, _, _) = stretch.rows[&result].find(&self.desc(result).shape)?;
+            new.join(last, made, axis, result);
+        }
+        Some(())
+    }
+}
+
+fn shape_len(desc: &TensorDesc) -> Option<usize> {
+    desc.numel().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::author::net::{AuthorResult, BiasMode, Net, Value};
+    use crate::author::weights::CheckpointWeightStore;
+    use crate::exec::check::{AliasHazard, CheckError, verify_schedule};
+    use crate::exec::graph::{DType, GateMode};
+    use crate::exec::heads::tests::{numbers, result};
+    use crate::exec::kernels::ExecTarget;
+    use crate::exec::planner::{ArenaSlice, CompiledPlan, HardwareBudget, PlanSearchPolicy, ScheduleOp, compile_plan_ladder_prepared_with_policy};
+
+    const CHANNELS: usize = 8;
+    const FRAMES: usize = 3;
+    const ROWS: usize = 13;
+    const WIDE: usize = 5;
+
+    /// As the network that enlarges MiniMax H3's latents: residual blocks with a scale and shift from outside, and convolutions
+    /// along the frames.
+    fn network<'p>(net: &Net<'p>, xs: &[Value<'p>], along_frames_in: DType) -> AuthorResult<Value<'p>> {
+        let conv = |net: &Net<'p>, name: &str, x, out| net.conv3d(name, x, out, [3, 3, 3], [1, 1, 1], [1, 1, 1]);
+        let mut h = conv(net, "conv_in", xs[0], CHANNELS)?;
+        for n in 0..2 {
+            h = net.block(2 * n, "blocks", |net| {
+                let y = conv(net, "conv_1", net.silu(net.group_norm("norm_1", h, 2, 1e-5)?)?, CHANNELS)?;
+                let y = net.reshape(net.permute(net.group_norm("norm_2", y, 2, 1e-5)?, &[0, 2, 3, 4, 1])?, [1, FRAMES * ROWS * WIDE, CHANNELS])?;
+                let (scale, shift) = (net.slice(xs[1], 1, 0, CHANNELS)?, net.slice(xs[1], 1, CHANNELS, CHANNELS)?);
+                let shift = net.expand(net.reshape(shift, [1, 1, CHANNELS])?, &[1, FRAMES * ROWS * WIDE, CHANNELS])?;
+                let y = net.add(net.gate_residual(y, y, scale, GateMode::Linear)?, shift)?;
+                let y = net.permute(net.reshape(y, [1, FRAMES, ROWS, WIDE, CHANNELS])?, &[0, 4, 1, 2, 3])?;
+                net.add(h, conv(net, "conv_2", net.silu(y)?, CHANNELS)?)
+            })?;
+            h = net.block(2 * n + 1, "blocks", |net| {
+                let dtype = net.desc(h)?.dtype;
+                let y = net.permute(net.silu(net.group_norm("norm", h, 2, 1e-5)?)?, &[0, 3, 4, 1, 2])?;
+                let y = net.cast(net.reshape(y, [ROWS * WIDE, CHANNELS, FRAMES])?, along_frames_in)?;
+                let y = net.conv1d("along", y, CHANNELS, 5, 1, 2, 2, 1, CHANNELS, 0, BiasMode::Required)?;
+                let y = net.permute(net.reshape(net.cast(y, dtype)?, [1, ROWS, WIDE, CHANNELS, FRAMES])?, &[0, 3, 4, 1, 2])?;
+                net.add(h, net.conv3d("mix", y, CHANNELS, [1, 1, 1], [1, 1, 1], [0, 0, 0])?)
+            })?;
+        }
+        conv(net, "conv_out", net.silu(net.group_norm("norm_out", h, 2, 1e-5)?)?, 2)
+    }
+
+    fn weights(dtype: DType) -> Arc<CheckpointWeightStore> {
+        let store = Arc::new(CheckpointWeightStore::new());
+        let mut seed = 0;
+        let mut put = |key: String, shape: &[usize], dtype: DType| {
+            seed += 1;
+            let numbers: Vec<f32> = numbers(shape.iter().product(), seed).into_iter().map(|number| number / 4.0).collect();
+            match dtype {
+                DType::Bf16 => store.insert_bf16("net", key, shape.to_vec(), &numbers).unwrap(),
+                _ => store.insert_f32("net", key, shape.to_vec(), &numbers).unwrap(),
+            };
+        };
+        let mut layer = |name: &str, weight: &[usize], dtype| {
+            put(format!("{name}.weight"), weight, dtype);
+            put(format!("{name}.bias"), &weight[..1], dtype);
+        };
+        layer("conv_in", &[CHANNELS, 2, 3, 3, 3], dtype);
+        for n in 0..2 {
+            for name in ["norm_1", "norm_2"] {
+                layer(&format!("blocks.{}.{name}", 2 * n), &[CHANNELS], dtype);
+            }
+            for name in ["conv_1", "conv_2"] {
+                layer(&format!("blocks.{}.{name}", 2 * n), &[CHANNELS, CHANNELS, 3, 3, 3], dtype);
+            }
+            layer(&format!("blocks.{}.norm", 2 * n + 1), &[CHANNELS], dtype);
+            layer(&format!("blocks.{}.along", 2 * n + 1), &[CHANNELS, 1, 5], DType::F32);
+            layer(&format!("blocks.{}.mix", 2 * n + 1), &[CHANNELS, CHANNELS, 1, 1, 1], dtype);
+        }
+        layer("norm_out", &[CHANNELS], dtype);
+        layer("conv_out", &[2, CHANNELS, 3, 3, 3], dtype);
+        store
+    }
+
+    fn graph(dtype: DType) -> (OpGraph, Arc<CheckpointWeightStore>) {
+        let store = weights(dtype);
+        let inputs = [
+            ("x", TensorDesc::contiguous(vec![1, 2, FRAMES, ROWS, WIDE], dtype)),
+            ("scale and shift", TensorDesc::contiguous(vec![1, 2 * CHANNELS], dtype)),
+        ];
+        (Net::record_with_slot("net", &inputs, store.as_ref(), |net, xs| network(net, xs, DType::F32)).unwrap(), store)
+    }
+
+    #[test]
+    fn parts_of_the_rows_make_what_the_whole_makes() {
+        let (graph, store) = graph(DType::F32);
+        let whole = result(&graph, &store);
+        let count = |graph: &OpGraph, which: fn(&OpKind) -> bool| graph.nodes.iter().filter(|node| which(&node.op)).count();
+        for parts in [2, 3, 4] {
+            let cut = in_parts(&graph, parts).unwrap();
+            assert_eq!((&cut.inputs, &cut.outputs), (&graph.inputs, &graph.outputs));
+            // All but `conv_in`, which makes much of little. The norms stay whole.
+            assert_eq!(count(&cut, |op| matches!(op, OpKind::Conv3d { .. })), 1 + parts * 7);
+            assert_eq!(count(&cut, |op| matches!(op, OpKind::Conv1d { .. })), parts * 2);
+            assert_eq!(count(&cut, |op| matches!(op, OpKind::GroupNorm { .. })), 7);
+            assert!(result(&cut, &store) == whole, "{parts} parts");
+        }
+        assert!(in_parts(&graph, ROWS + 1).is_none(), "a part has a row at least");
+    }
+
+    /// Two whole values are enough, the one that is carried on and the one that is worked on, beside those of one part.
+    #[test]
+    fn a_network_in_parts_holds_two_whole_values() {
+        let (graph, _) = graph(DType::Bf16);
+        let whole = (2 * CHANNELS * FRAMES * ROWS * WIDE) as u64;
+        let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        let policy = PlanSearchPolicy { tight: true, ..PlanSearchPolicy::default() };
+        let plan = |graph: &OpGraph| {
+            let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |_, _| Ok(0)).unwrap();
+            ladder.primary().unwrap().clone()
+        };
+        // Each value takes a multiple of 256 bytes here, so of a small network a few more than its own.
+        let cut = in_parts(&graph, 6).unwrap();
+        let good = plan(&cut);
+        verify_schedule(&cut, &good).unwrap();
+        assert!(good.arena.total_arena_bytes < 3 * whole + 4096, "{} for values of {whole}", good.arena.total_arena_bytes);
+
+        // Over what is read once more, and over an input of the graph, nothing may be written.
+        let moved = |plan: &CompiledPlan, value: ValId, to: ArenaSlice| {
+            let mut plan = plan.clone();
+            let place = |slice: &mut ArenaSlice| (slice.offset, slice.len) = (to.offset, to.len);
+            place(plan.arena.value_slices.get_mut(&value).unwrap());
+            for op in &mut plan.schedule {
+                if let ScheduleOp::ComputeNode { input_slices, output_slices, .. } = op {
+                    input_slices.iter_mut().chain(output_slices).filter(|(of, _)| *of == value).for_each(|(_, slice)| place(slice));
+                }
+            }
+            plan
+        };
+        let mut tried = 0;
+        for (at, node) in cut.nodes.iter().enumerate() {
+            let Some(&over) = node.op.may_write_over().first().map(|&operand| &node.inputs[operand]) else { continue };
+            let read_later = cut.nodes[at + 1..].iter().any(|later| later.inputs.contains(&over));
+            if (read_later || cut.inputs.contains(&over)) && good.arena.value_slices[&over].len == good.arena.value_slices[&node.outputs[0]].len {
+                let bad = moved(&good, node.outputs[0], good.arena.value_slices[&over]);
+                assert!(matches!(verify_schedule(&cut, &bad), Err(CheckError::OverlappingArenaSlice { hazard: AliasHazard::War, .. })), "{} over {over}", node.name);
+                tried += 1;
+            }
+        }
+        assert!(tried >= 4, "{tried}");
+    }
+}
