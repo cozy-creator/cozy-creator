@@ -321,6 +321,14 @@ impl Store {
     /// `id`, called `name`, in `path`, opened at `used_at_ms` (none: when it was last, or now if it's new here); whether it was walking stands.
     /// The index holds nothing of an encrypted one but its folder (`stands_in`).
     pub(crate) fn project_opened(&self, id: &str, _name: &str, path: &Path, used_at_ms: Option<i64>, preferred: Option<&str>) -> Result<String> {
+        self.project_opened_while(id, path, used_at_ms, preferred, &|| true)
+    }
+
+    /// [`project_opened`](Self::project_opened), if `still` says that what was opened is in `path`: one that was moved meanwhile may have been
+    /// opened where it is now, and its old folder never takes that one's place. Asked with the index's turn held, so no such open comes between.
+    pub(crate) fn project_opened_while(&self, id: &str, path: &Path, used_at_ms: Option<i64>, preferred: Option<&str>, still: &dyn Fn() -> bool) -> Result<String> {
+        // Before anything else: a folder that's gone isn't encrypted either, and would be kept as a plain one's.
+        if !still() { return Err(StoreError::ProjectMoved); }
         if crate::project::vault::encrypted(path) { return self.unlocked_opened(id, folder(path), used_at_ms, preferred); }
         let path = folder(path);
         // Already so, as at nearly every open: read, the writer untouched (cl-1010: each open wrote it, and waited on whatever held the writer).
@@ -339,6 +347,7 @@ impl Store {
             return Ok(code);
         }
         self.write(|tx| {
+            if !still() { return Err(StoreError::ProjectMoved); }
             self.unlocked().retain(|one| one.id != id && one.path != path);
             // What stood in for it there while it was encrypted was this project: its last use stays.
             let was: i64 = tx.query_row("SELECT COALESCE(MAX(used_at_ms), 0) FROM projects WHERE id = ?1 OR path = ?2", params![id, path], |row| row.get(0))?;

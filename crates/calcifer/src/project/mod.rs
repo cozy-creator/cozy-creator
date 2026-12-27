@@ -500,6 +500,14 @@ impl Projects {
     }
 
     fn found(&self, api: &Arc<Api>, named: &str) -> Result<Arc<Project>, Refusal> {
+        match self.found_now(api, named) {
+            // It was moved just then: found where it is now, if it was opened there.
+            Err(Refusal(error)) if error.code == crate::private_io::MOVED_AWAY => self.found_now(api, named),
+            found => found,
+        }
+    }
+
+    fn found_now(&self, api: &Arc<Api>, named: &str) -> Result<Arc<Project>, Refusal> {
         if let Some(project) = self.open_now(named) {
             return Ok(project);
         }
@@ -513,7 +521,7 @@ impl Projects {
             return Err(Refusal(Error::new(Kind::NotFound, "project_unknown", said).next("cozy open")));
         }
         // Opened for a call: used now, which the index lists by.
-        api.calcifer.store().project_opened(&project.id, &identity(&project.folder.dir).1, &project.root, Some(now_ms()), Some(&project.code))?;
+        api.calcifer.store().project_opened_while(&project.id, &project.root, Some(now_ms()), Some(&project.code), &|| project.in_place()).map_err(|error| Refusal(not_opened(error)))?;
         used_now(api, &project.id);
         Ok(project)
     }
@@ -1411,6 +1419,9 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     let logical = vault::of_a_project(dir)?;
     refuse_own_folder(&logical)?;
     let encrypted = vault::encrypted(&logical);
+    // Whether it's still what is read here: moved while this goes on, it may be open where it is now before this ends.
+    let file = db_file(dir);
+    let still = || vault::encrypted(&logical) == encrypted && Folder::is_project(dir) && db_file(dir) == file;
     // An encrypted project's keybag's code: empty for one kept before codes were.
     let mut sealed = None;
     if encrypted {
@@ -1438,6 +1449,8 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
+    // Or it would take itself, where it is now, for its original, and be given another id there.
+    if !still() { return Err(not_opened(crate::store::StoreError::ProjectMoved)); }
     if let Some((original, at)) = copy_of {
         let said = format!("{} is a copy of {original} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), at.display());
         crate::private_io::diagnose(dir, || said.clone());
@@ -1454,7 +1467,7 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         }),
         None => kept_code.clone(),
     };
-    let code = reserve_code(store, &id, &name, &logical, wanted.as_deref())?;
+    let code = store.project_opened_while(&id, &logical, None, wanted.as_deref(), &still).map_err(not_opened)?;
     if encrypted { vault::keep_code(&logical, &code)?; }
     if kept.as_ref() != Some(&(id.clone(), name.clone())) || kept_code.as_deref() != Some(&code) {
         keep(Keep::Identity { id: &id, name: &name, code: &code })?;
@@ -1538,10 +1551,16 @@ fn refuse_own_folder(dir: &FsPath) -> Result<(), Error> {
 /// The index reserves the code atomically. If recording it in project.db fails, the next open
 /// recovers the index's assignment before answering with a public URL.
 fn reserve_code(store: &crate::store::Store, id: &str, name: &str, dir: &FsPath, preferred: Option<&str>) -> Result<String, Error> {
-    store.project_opened(id, name, dir, None, preferred).map_err(|error| match error {
+    store.project_opened(id, name, dir, None, preferred).map_err(not_opened)
+}
+
+/// Why the index doesn't have a project as it was opened.
+fn not_opened(error: crate::store::StoreError) -> Error {
+    match error {
         crate::store::StoreError::ProjectCode(message) => Error::new(Kind::Conflict, "project_code_conflict", message),
+        crate::store::StoreError::ProjectMoved => crate::private_io::moved_away("This project's folder was moved as Cozy opened it there. Open it where it is now."),
         other => Error::internal("calcifer_store", other.to_string()),
-    })
+    }
 }
 
 /// `wanted`, or the first of `wanted_2`, `wanted_3`, … no other project in the index has, in any case: what `-p` names it by. The

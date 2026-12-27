@@ -1365,7 +1365,28 @@ async fn a_moved_project_stays_known_though_an_earlier_look_missed_it() {
     off(&api).await;
 }
 
-/// The same with looks that go on all the while, from another thread.
+/// An open that began before a project was moved ends after it was opened where it is now: it doesn't put the old folder in its place, and
+/// whoever asked by its id finds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_open_doesnt_bring_a_moved_projects_old_folder_back() {
+    let temp = tempfile::tempdir().unwrap();
+    let (was, now) = (project(&temp.path().join("film"), "opened-late"), temp.path().join("moved"));
+    let api = computer(temp.path());
+    let late = api.projects.open(&api, &was).unwrap();
+    std::fs::rename(&was, &now).unwrap();
+    drop(api.projects.store(&api, now.to_str().unwrap()).await.unwrap());
+    let store = api.calcifer.store();
+    // How each of the two that write the index ends.
+    let ended = store.project_opened_while(&late.id, &was, None, Some(&late.code), &|| late.in_place());
+    assert!(matches!(ended, Err(crate::store::StoreError::ProjectMoved)), "{ended:?}");
+    assert_eq!(identify_loaded(&api, &was, &late.folder).err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
+    drop(late);
+    assert_eq!(store.known_project("opened-late").unwrap().map(|entry| entry.path), Some(now));
+    assert_eq!(api.projects.store(&api, "opened-late").await.unwrap().project_id(), "opened-late");
+    off(&api).await;
+}
+
+/// The same with looks and opens by its id that go on all the while, from other threads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_moved_again_and_again_stays_known() {
     let temp = tempfile::tempdir().unwrap();
@@ -1376,7 +1397,10 @@ async fn a_project_moved_again_and_again_stays_known() {
     let looks: Vec<_> = (0..3).map(|_| {
         let (api, over) = (api.clone(), over.clone());
         std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { indexed(&api).unwrap(); })
-    }).collect();
+    }).chain((0..2).map(|_| {
+        let (api, over) = (api.clone(), over.clone());
+        std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { let _ = private_upload_root(&api, "moved-often"); })
+    })).collect();
     let mut lost = vec![];
     for round in 0..40 {
         let next = temp.path().join(format!("moved_{round}"));
