@@ -1663,10 +1663,10 @@ fn build_qwen2_layout(
     is_staged: bool,
 ) -> strassen_model::Result<(Qwen2ResolvedLayout, ImageDitPrepareSummary)> {
     validate_megapixels(f.megapixels)?;
-    // In a picture made new it draws a person once for each picture of them, unless the prompt gives each person a place (cm-016).
-    // An edit gets a Character's two sheets as they are: from joined ones it mixes two Characters up with Turbo.
-    let edited = |r: &PromptReference| r.role.as_deref().is_some_and(|role| role.trim().eq_ignore_ascii_case("edit"));
-    if !f.upscale && f.edit_frame.is_none() && !f.prompt.references.iter().any(edited) {
+    // From Characters alone it draws a person once for each picture of them, unless the prompt gives each person a place (cm-016).
+    // Beside another picture their sheets go in as they are: from joined ones it mixes two Characters up with Turbo, and it isn't told
+    // which picture is the one to edit.
+    if !f.upscale && f.edit_frame.is_none() && f.prompt.references.iter().all(|r| r.character_sheet.is_some()) {
         f.body_sheets = join_character_sheets(&mut f.prompt);
     }
     let (prompt_text, mut references, edit) =
@@ -3226,8 +3226,8 @@ mod tests {
 
     /// What the model gets of a request as Calcifer's binder sends it: the layout, each reference's file with its body sheet's, and how many the run's record names.
     fn asked(entrypoint: &str, mut ask: serde_json::Value, text: &str, references: Vec<serde_json::Value>) -> (Qwen2ResolvedLayout, Vec<(&'static str, Option<&'static str>)>, usize) {
-        const FILES: [(&str, u32, u32); 6] =
-            [("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368), ("eve-coat", 3520, 2368), ("jay-face", 2048, 1024), ("bag", 800, 800)];
+        const FILES: [(&str, u32, u32); 5] =
+            [("scene", 1920, 1080), ("eve-face", 2048, 1024), ("eve-body", 3520, 2368), ("eve-coat", 3520, 2368), ("jay-face", 2048, 1024)];
         let mut staged = StagedInputs::default();
         for (n, (id, w, h)) in FILES.into_iter().enumerate() {
             let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path(id, MediaKind::Image, format!("/virtual/{id}.png").into());
@@ -3242,38 +3242,39 @@ mod tests {
         (layout, files, hints.output_meta.references.len())
     }
 
-    /// In a picture made new, a Character's two sheets go in as one picture, and the prompt's tags follow (cm-016).
+    /// A Character's two sheets go in as one picture, and the prompt's tags follow (cm-016).
     #[test]
     fn a_character_is_one_picture_and_the_prompt_counts_it_once() {
-        // Eve 2 is a copy of Eve in another Look: they share the file of the face sheet, and the plain picture is that file too.
+        // Eve 2 is a copy of Eve in another Look: they share the file of the face sheet.
         let (got, files, recorded) = asked(
             "image", json!({"aspect_ratio": "16:9", "megapixels": 2.0}),
-            "Picture 4 people: Eve (<image1>, <image2>), Eve 2 (<image3>, <image4>), Jay (<image5>), <image6>, and <image7> in a picture 3 metres wide.",
+            "Picture 4 people: Eve (<image1>, <image2>), Eve 2 (<image3>, <image4>) and Jay (<image5>) in a picture 3 metres wide.",
             vec![
                 sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body"), sheet("eve2", "face", "eve-face"), sheet("eve2", "body", "eve-coat"),
-                sheet("jay", "face", "jay-face"), plain("eve-face", "reference"), plain("bag", "reference"),
+                sheet("jay", "face", "jay-face"),
             ],
         );
         assert_eq!(
             got.effective_prompt,
-            "Picture 4 people: Eve (<image1>, <image1>), Eve 2 (<image2>, <image2>), Jay (<image3>), <image4>, and <image5> in a picture 3 metres wide."
+            "Picture 4 people: Eve (<image1>, <image1>), Eve 2 (<image2>, <image2>) and Jay (<image3>) in a picture 3 metres wide."
         );
-        assert_eq!(files, [("eve-face", Some("eve-body")), ("eve-face", Some("eve-coat")), ("jay-face", None), ("eve-face", None), ("bag", None)]);
-        assert_eq!(recorded, 7, "the run's record names every sheet");
+        assert_eq!(files, [("eve-face", Some("eve-body")), ("eve-face", Some("eve-coat")), ("jay-face", None)]);
+        assert_eq!(recorded, 5, "the run's record names every sheet");
         let eve = &got.references[0];
         assert_eq!((eve.src_width, eve.src_height), (1024 + 381, 1024));
         assert!((900_000..1_200_000).contains(&(eve.prep_width * eve.prep_height)), "{eve:?}");
     }
 
-    /// Where a picture is edited, extended or upscaled, the model gets the same as if nobody had said that two pictures are a Character's sheets.
+    /// Beside another picture, edited or not, the model gets the same as if nobody had said that two pictures are a Character's sheets.
     #[test]
-    fn an_edit_gets_a_characters_two_sheets_as_they_are() {
+    fn beside_another_picture_a_characters_two_sheets_go_in_as_they_are() {
         let eve = || vec![sheet("eve", "face", "eve-face"), sheet("eve", "body", "eve-body")];
         let image = json!({"aspect_ratio": "16:9", "megapixels": 2.0});
         let framed = json!({"aspect_ratio": "16:9", "megapixels": 2.0, "edit_frame": {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}});
         for (entrypoint, ask, text, references) in [
             ("image", image.clone(), "In <image1> is Eve (<image2>, <image3>).", [vec![plain("scene", "edit")], eve()].concat()),
-            ("image", image, "Put <image1> (<image2>) into <image3>.", [eve(), vec![plain("scene", "edit")]].concat()),
+            ("image", image.clone(), "Put <image1> (<image2>) into <image3>.", [eve(), vec![plain("scene", "edit")]].concat()),
+            ("image", image.clone(), "Eve (<image2>, <image3>) sits down in <image1>.", [vec![plain("scene", "reference")], eve()].concat()),
             ("image", framed, "In <image1> is Eve (<image2>, <image3>).", [vec![plain("scene", "edit")], eve()].concat()),
             ("upscale", json!({"image": "scene", "megapixels": 4.0}), "It shows <image1> (<image2>).", eve()),
         ] {
