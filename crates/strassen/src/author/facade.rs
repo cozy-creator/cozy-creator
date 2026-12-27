@@ -1482,18 +1482,11 @@ pub(crate) trait RequestHost {
     fn create_scalar_i64(&mut self, value: i64) -> AuthorResult<HandleRecord>;
     fn create_state(&mut self, initial_handle: u64) -> AuthorResult<(u64, u64, TensorDesc)>;
     fn state_handle(&self, state_id: u64, expected_version: u64) -> AuthorResult<u64>;
-    fn commit_state(
-        &mut self,
-        state_id: u64,
-        expected_version: u64,
-        next_handle: u64,
-    ) -> AuthorResult<u64>;
     fn commit_state_group(
         &mut self,
         updates: &[(u64, u64, u64)],
         optional_output: Option<u64>,
     ) -> AuthorResult<Vec<u64>>;
-    fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]);
     fn abort_state_group(&mut self, state_ids: &[u64], tentative_handles: &[u64]);
     fn drop_state(&mut self, state_id: u64);
     fn in_place_write_slice(
@@ -7989,17 +7982,6 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(binding.handle_id)
     }
 
-    fn commit_state(
-        &mut self,
-        state_id: u64,
-        expected_version: u64,
-        next_handle: u64,
-    ) -> AuthorResult<u64> {
-        let versions =
-            self.commit_state_group(&[(state_id, expected_version, next_handle)], None)?;
-        Ok(versions[0])
-    }
-
     fn commit_state_group(
         &mut self,
         updates: &[(u64, u64, u64)],
@@ -8100,10 +8082,6 @@ impl RequestHost for SessionRequestHost<'_> {
             }
         }
         Ok(committed.into_iter().map(|s| s.version).collect())
-    }
-
-    fn abort_state(&mut self, state_id: u64, tentative_handles: &[u64]) {
-        self.abort_state_group(&[state_id], tentative_handles);
     }
 
     fn abort_state_group(&mut self, state_ids: &[u64], tentative_handles: &[u64]) {

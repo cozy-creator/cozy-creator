@@ -35,7 +35,8 @@ use strassen::author::{
 };
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::{BakedWeightCacheStats, HardwareBudget, LiveBackendStats};
-use strassen::prelude::{DType, Image, Images, Part, Request, TensorDesc, TextDelta};
+use strassen::llm::prelude::{Part, TextDelta};
+use strassen::prelude::{DType, Image, Images, Request, TensorDesc};
 use strassen::tokenizer::Tokenizer;
 
 use crate::ctx::{EmittedSidecar, ExecOutcome, InvocationEnv, PreviewFrame, RunProgressSink};
@@ -1200,7 +1201,7 @@ impl HostAuthorSession {
     }
 
     /// Remove `role` from the `InvocationEnv::text_encoder()` bridge so `req.encode_text(role, ...)`
-    /// executes natively on-device via the linked `strassen::prelude::Lm` (e.g. `qwen3_vl`).
+    /// executes natively on-device via the linked `strassen::llm::prelude::Lm` (e.g. `qwen3_vl`).
     pub fn without_text_encoder_role(mut self, role: &str) -> Self {
         self.text_encoder_roles.remove(role);
         self
@@ -2142,10 +2143,8 @@ mod tests {
     use crate::text_encoder::TextEncoderService;
     use strassen::WeightResolver;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-    use strassen::prelude::{
-        Attn, Cache, Causal, GenerateOptions, Generated, ImageEncode, Kv, Lm, LmOut, Media, Ops,
-        Pos, TextEncode, Tokens, Toks,
-    };
+    use strassen::llm::prelude::{Cache, GenerateOptions, Generated, Kv, Lm, LmOut, Pos, Toks};
+    use strassen::prelude::{Attn, Causal, ImageEncode, Media, Ops, TextEncode, Tokens};
 
     fn test_stub_lm_forward<'g>(
         _o: &Ops<'g>,
@@ -2883,7 +2882,8 @@ mod tests {
             CozytensorsConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
             register_global_llm_arch,
         };
-        use strassen::prelude::{Kv, Lm, LmOut, Ops, Pos, Toks};
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::Ops;
         use tensorfs::format::{
             ALIGN, Body, ClassRef, Component, Dtype as CozyDtype, Header, Location, Metadata,
             Tensor as CozyTensor,

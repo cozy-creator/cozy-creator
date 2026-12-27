@@ -437,7 +437,7 @@ pub struct RunArtifactMeta {
     pub extra_doc_fields: BTreeMap<String, Value>,
     pub warnings: Vec<Value>,
     /// Optional declared text output selector (`"text"` or `"texts"`) used to route committed
-    /// streaming [`strassen::prelude::TextDelta`] events onto the matching IPC output field.
+    /// streaming [`strassen::llm::prelude::TextDelta`] events onto the matching IPC output field.
     pub text_output_field: Option<String>,
 }
 

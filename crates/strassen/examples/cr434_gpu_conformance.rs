@@ -67,12 +67,14 @@ use strassen::exec::{
 use strassen::internal::cuda_ffi::CudaDriver;
 #[cfg(feature = "cuda")]
 use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
+use strassen::llm::prelude::{
+    DraftPolicy, GenerateOptions, Penalties, Sampling, StopReason, Stream,
+};
 use strassen::prelude::{
-    Approx, Attn, Bounded, Causal, Children, DType, DraftPolicy, FfnAct, GenerateOptions,
-    Grid, Guidance, Guided, Image, Layout, Mod, Moe, MoeKeys, Norm, Operation, Ops, Penalties,
-    PredictionKind, Preds, Region, Router, RouterScore, Rows, Sampler, SamplerKind, Sampling,
-    SegKind, SeqLayout, SigmaSpace, StopReason, Stream, TensorDesc, Tile, TilePlan, TokenKind,
-    Tokenizer, Tokens, Window,
+    Approx, Attn, Bounded, Causal, Children, DType, FfnAct, Grid, Guidance, Guided, Image, Layout,
+    Mod, Moe, MoeKeys, Norm, Operation, Ops, PredictionKind, Preds, Region, Router, RouterScore,
+    Rows, Sampler, SamplerKind, SegKind, SeqLayout, SigmaSpace, TensorDesc, Tile, TilePlan,
+    TokenKind, Tokenizer, Tokens, Window,
 };
 use strassen::{Engine, HardwareBudget, SmArch};
 use strassen_kernels::{discover_sidecar_path, loaded_sidecar_identity, pins::sha256_file};
@@ -6922,6 +6924,7 @@ fn case_12_ulysses_two_rank(
 
 mod author_prelude_pkg {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     /// Qwen3-style transformer block dimensions for Case 13 (`int8.convrot` through `Request`).
