@@ -566,8 +566,8 @@ pub trait ExecBackend {
         self.drain_and_release_ephemeral();
     }
 
-    /// [`Self::drain_ephemeral_keep_pinned`] before the same plan is tried again, as something has left the GPU. The RAM that
-    /// weights are copied through stays, as none was lacking.
+    /// [`Self::drain_ephemeral_keep_pinned`] before another try, as the last one lacked memory on the GPU. The RAM that weights
+    /// are copied through stays, as none was lacking.
     fn drain_for_another_try(&mut self) {
         self.drain_ephemeral_keep_pinned();
     }
@@ -1667,6 +1667,8 @@ impl OomStepDownRunner {
             let short = backend.measured(short);
             if ends && !keeps_weights {
                 backend.drain_and_release_ephemeral();
+            } else if of_gpu {
+                backend.drain_for_another_try();
             } else {
                 backend.drain_ephemeral_keep_pinned();
             }
