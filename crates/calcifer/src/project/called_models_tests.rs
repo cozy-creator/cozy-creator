@@ -240,6 +240,57 @@ fn a_render_whose_rental_never_came_waits_as_before() {
     });
 }
 
+/// A prompt's rewrite that is lost again and again isn't asked without end (cl-1799). Its machine stays, and only its engine starts anew each
+/// time: the render goes on with the prompt as it was typed. It comes back though no rental failed to come: the render ends, and says why.
+#[test]
+fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let runs = |target: &str| {
+            let (rows, ..) = store.runs(&crate::store::RunFilter { limit: 20, ..Default::default() }).unwrap();
+            rows.into_iter().filter(|run| run.target.contains(target)).collect::<Vec<_>>()
+        };
+        // The one rewrite that's under way, once it's on the machine that stays.
+        let rewrite = async || soon(async {
+            loop {
+                let on_it = |run: &crate::store::RunRow| run.state != crate::store::State::Settled && run.machine.as_deref() == Some("stays");
+                if let Some(run) = runs("prompt-enhancer/enhance").into_iter().find(on_it) { return run; }
+                api.machines.place_unplaced().await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await;
+        rental(&api, "stays", 5, Some(1 << 40));
+        project.folder.set_machines(&["rental".into(), "stays".into()]).unwrap();
+        api.calcifer.machine_changed();
+        for attempt in 1..=3 {
+            let run = rewrite().await;
+            assert_eq!(run.attempt.max(1), attempt);
+            let begun = v1::RunState { number: 7, state: "running".into(), started_at_ms: crate::store::now_ms() as u64, ..Default::default() };
+            let taken = || {
+                store.mark_sent(run.id.as_str(), "stays").unwrap();
+                matches!(store.accept(run.id.as_str(), "stays", &begun).unwrap(), crate::store::Acceptance::Fresh(_))
+            };
+            soon(async { while !taken() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+            api.calcifer.requeue(&run.id, "stays has no record of it", false);
+        }
+        soon(async { while runs("minimax-h3").is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert_eq!(runs("prompt-enhancer/enhance").len(), 1);
+
+        renders(&api, &project, json!({"names": ["Boat"], "on": []})).await;
+        for _ in 0..=super::PLACED_AGAIN {
+            let back = v1::Reason { code: super::UNSENT.into(), message: "No machine can take it.".into(), ..Default::default() };
+            api.calcifer.fail(&rewrite().await.id, back).unwrap();
+        }
+        let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.failed.clone());
+        soon(async { while failed().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+        assert!(failed().unwrap().error.message.contains("No machine can take it."), "{:?}", failed().unwrap().error);
+        assert_eq!((runs("prompt-enhancer/enhance").len(), runs("p-h3-image").len()), (2 + super::PLACED_AGAIN as usize, 0));
+        api.down().await.unwrap();
+    });
+}
+
 /// A shot longer than H3 makes in one go needs Qwen4 as well, on its own machine, to divide its words. It waits for room for both together,
 /// says so, and can't go with its words as they are. One whose words are divided on its timeline needs no Qwen4, and goes meanwhile.
 #[test]

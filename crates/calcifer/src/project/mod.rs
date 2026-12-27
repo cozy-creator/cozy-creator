@@ -7198,15 +7198,6 @@ impl Walk {
                             }
                         }
                     }
-                    // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended: it has its turn
-                    // again, and the next plan says what it waits for (cl-1799).
-                    Err(error) if error.code == UNSENT => {
-                        let mut walker = self.project.walker.lock().expect("walker lock");
-                        if let Some(missed) = error.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
-                            walker.missed.insert(key.clone(), missed);
-                        }
-                        walker.graph.put_back(id);
-                    }
                     // Its machine went as it was sent (a pod releasing itself that second, cl-920): placed again, never failed.
                     Err(error) if GONE.contains(&error.code.as_str()) && self.place_again(&key) => {
                         self.say(Told::Said { message: format!("{name}: {}. Cozy is sending it to another machine.", inner(&error.message)), name: Some(name.clone()) });
@@ -8126,8 +8117,16 @@ impl Walk {
         match &sent {
             // The summary it waited for saw the stop first.
             Err(error) if error.code == chat_fit::STOPPED => return Ok(()),
-            // It has its turn again (`Done::Sent`), so it's still owed, also after a restart.
-            Err(error) if error.code == UNSENT => {}
+            // What it asked on its way, its prompt's rewrite or Auto's choice, came back from a machine that ended (cl-1799): it's still owed,
+            // has its turn again, and the next plan says what it waits for. As often as a new rental never comes, else a few times.
+            Err(error) if error.code == UNSENT && (error.metadata.is_some() || self.place_again(&key)) => {
+                let mut walker = self.project.walker.lock().expect("walker lock");
+                if let Some(missed) = error.metadata.clone().and_then(|missed| serde_json::from_value(missed).ok()) {
+                    walker.missed.insert(key.clone(), missed);
+                }
+                walker.again.insert(key.clone());
+                return Ok(());
+            }
             Err(_) => self.folder().update_walk(|walk| settle(&mut walk.walk))?,
             Ok(()) => {}
         }
@@ -9495,7 +9494,7 @@ fn chosen_models(chosen: &[v1::ModelChoice]) -> Map<String, Value> {
 }
 
 /// Whether `row`, which none of its machines can run any more, goes back to whoever asked for it, as `UNSENT` (cl-1799): a render to its
-/// walk (`Walk::roomless`), and what a render asks on its way too, its prompt's rewrite or Auto's choice (`Done::Sent`). Its box says why
+/// walk (`Walk::roomless`), and what a render asks on its way too, its prompt's rewrite or Auto's choice (`Walk::send`). Its box says why
 /// it waits and what can be done, as if it had never been sent. One that has made part of a long shot waits here, and goes on from there.
 pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> bool {
     let made = || api.calcifer.prompt(row).map_or(true, |prompt| prompt.goes.is_some_and(|goes| !goes.made.is_empty()));
