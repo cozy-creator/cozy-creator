@@ -1417,6 +1417,8 @@ pub(crate) mod follow_tests {
         let taken = begin(calcifer, id, "running");
         if taken {
             tell(calcifer, id, vec![v1::Event::Outcome(outcome)]).await;
+            // Its own driver still waits for the machine, and a lock waits for that one.
+            calcifer.wake(id);
         }
         taken
     }
