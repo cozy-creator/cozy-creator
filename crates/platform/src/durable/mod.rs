@@ -227,7 +227,7 @@ pub fn for_good(path: &Path) -> io::Result<()> {
 /// wait behind, a person's save too, and its own last flush takes as long. Linux only; elsewhere nothing.
 /// Each waits for its own file only, as waiting takes the disk's word for what it waited for: a failure here is the only one there is.
 /// The last flush succeeds, and what is kept of the file looks whole until it leaves memory.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Paced {
     /// Written, not yet started.
     open: Option<(u64, u64)>,
@@ -262,8 +262,12 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.elapsed() >= Self::WAIT {
+            turns.most = (turns.most - 1).max(4);
+        } else if turns.taken >= turns.most {
+            turns.most += 1;
+        }
         turns.taken -= 1;
-        turns.most = if self.0.elapsed() < Self::WAIT { (turns.most + 1).min(256) } else { (turns.most - 1).max(4) };
         drop(turns);
         TURNS.1.notify_all();
     }
@@ -273,7 +277,7 @@ impl Paced {
     const STEP: u64 = 8 << 20;
     const STEP_OF_MANY: u64 = 1 << 20;
 
-    /// For one of many writers, as a download's requests are: each waits for its steps at once, and takes turns with the others (`Turns`).
+    /// For a download's requests, and nobody else: a write that hangs keeps its turn. Each waits for its steps at once, and takes turns with the others (`Turns`).
     pub fn one_of_many() -> Self {
         Self { many: true, ..Self::default() }
     }
@@ -623,10 +627,12 @@ mod tests {
             paced.finish(&file).unwrap();
             assert_eq!((paced.open, paced.started), (None, None));
         }
-        // Each step was waited for, and none is left. Quick ones let more in, slow ones fewer.
+        // Each step was waited for, and none is left. Quick ones let more in once every turn is taken, slow ones fewer.
         let most = || { let turns = TURNS.0.lock().unwrap(); assert_eq!(turns.taken, 0); turns.most };
         let before = most();
         drop(Turn::take());
+        assert_eq!(most(), before);
+        drop((0..before).map(|_| Turn::take()).collect::<Vec<_>>());
         assert_eq!(most(), before + 1);
         for _ in 0..300 { Turn::take().0 -= Turn::WAIT; }
         assert_eq!(most(), 4);

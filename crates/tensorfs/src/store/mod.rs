@@ -1305,7 +1305,7 @@ pub struct Stretch {
     held: Arc<Mutex<Vec<(u64, u64)>>>,
     refused: Refused,
     path: PathBuf,
-    paced: durable::Paced,
+    pub(crate) paced: durable::Paced,
     /// Unflushed contiguous stretch pending write to `.held`.
     pending: Option<(u64, u64)>,
 }
@@ -1401,9 +1401,16 @@ impl Partial {
             held: self.held.clone(),
             refused: self.refused.clone(),
             path: self.temp.clone(),
-            paced: durable::Paced::one_of_many(),
+            paced: durable::Paced::default(),
             pending: None,
         }
+    }
+
+    /// As `writer`, for a request of a download: they take turns at the disk.
+    pub(crate) fn writer_of_many(&self) -> Stretch {
+        let mut writer = self.writer();
+        writer.paced = durable::Paced::one_of_many();
+        writer
     }
 
     /// Takes the file from every writer, once the writes under way are done.
