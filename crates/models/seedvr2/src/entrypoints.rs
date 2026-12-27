@@ -20,7 +20,7 @@ use strassen_media::image::{
 };
 use strassen_media::mask::bleed_foreground_rgb_into_transparent;
 use strassen_media::mux::Mp4Reader;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
+use strassen_media::resize::{RoundingMode, resize_bilinear_plane_u8};
 use strassen_model::{
     BoundaryWirePolicy, EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount,
     ModelError, Result as ModelResult, SlotMountKind, TypedEntrypointPackage, TypedPrepareCtx,
@@ -200,7 +200,7 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
     };
     let resized_alpha = has_alpha
         .then(|| {
-            resize_lanczos3_plane_u8(
+            resize_bilinear_plane_u8(
                 &alpha_plane,
                 iw,
                 ih,
