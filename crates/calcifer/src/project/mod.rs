@@ -619,7 +619,10 @@ impl Projects {
         self.let_go_replaced(api, dir)?;
         let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
             folder.knows(&api.packages);
+            let file = db_file(dir);
             let identified = identify_loaded(api, dir, folder)?;
+            // Moved in the moment since then: what's open where it is now goes on.
+            if db_file(dir) != file { return Err(not_opened(crate::store::StoreError::ProjectMoved)); }
             let id = &identified.id;
             // Open somewhere else: its folder was moved here, since a copy has an id of its own by now.
             let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)

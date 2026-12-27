@@ -1386,6 +1386,38 @@ async fn a_late_open_doesnt_bring_a_moved_projects_old_folder_back() {
     off(&api).await;
 }
 
+/// An open that's still at it finds its project where it was moved meanwhile, by hand or by a rename in Cozy: it doesn't take itself for a copy
+/// of that one, whose id and whose runs under way stay as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_open_leaves_a_moved_project_its_id_and_its_runs() {
+    for in_cozy in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let id = format!("moved-under-an-open-{in_cozy}");
+        let (was, now) = (project(&temp.path().join("film"), &id), temp.path().join("moved"));
+        let api = computer(temp.path());
+        let going = asked(&api, &was).await;
+        until(|| api.projects.now_open().is_empty()).await;
+        // As `Projects::open` goes, stopped before it asks which project it has.
+        let late = tokio::task::block_in_place(|| Folder::open_with(&was, api.machines.hubs.home(), |folder| {
+            // As a load that brings something up to date leaves it.
+            folder.update_lock(|_| ())?;
+            match in_cozy {
+                true => drop(vault::relocate(&api, &was, &vault::Relocation::Rename(now.clone()))?),
+                false => std::fs::rename(&was, &now).unwrap(),
+            }
+            assert_eq!(api.projects.open(&api, &now)?.id, id);
+            identify_loaded(&api, &was, folder).map(drop)
+        }));
+        let opened = api.projects.open(&api, &now).unwrap().id.clone();
+        // What a machine has of a project that's nowhere goes as the machine starts.
+        let got = (opened, stands(&api, &now, &going), nowhere(api.calcifer.store(), &id));
+        assert_eq!(got, (id.clone(), (crate::store::State::Queued, None), false), "renamed in Cozy: {in_cozy}");
+        assert_eq!(late.err().map(|why| why.code.to_string()).as_deref(), Some(crate::private_io::MOVED_AWAY));
+        assert_eq!(api.projects.store(&api, &id).await.unwrap().project_id(), id);
+        off(&api).await;
+    }
+}
+
 /// The same with looks and opens by its id that go on all the while, from other threads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_project_moved_again_and_again_stays_known() {
