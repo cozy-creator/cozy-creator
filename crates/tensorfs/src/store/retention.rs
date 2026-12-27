@@ -268,7 +268,7 @@ impl Store {
         if !self.cache {
             return Ok(true);
         }
-        let short = || shortfall(&self.root, incoming);
+        let short = || shortfall(&self.root, incoming, 0);
         if short()? == 0 {
             return Ok(true);
         }
@@ -317,11 +317,21 @@ impl Store {
     /// Frees room for `incoming` bytes now: cut fetches' partials, guesses, derived pages, then LRU
     /// unheld lanes until it fits. Never call from inside `on_short`.
     pub fn make_room(&self, incoming: u64) -> Result<Collected> {
+        self.room_made(incoming, 0, true)
+    }
+
+    /// `make_room` for a model's bytes. Where models leave more free than other writes do (`models_leave`), only what nobody chose
+    /// goes for them: cut fetches' partials, guesses, derived pages and what nothing refers to, never another model (cl-1762).
+    pub fn make_room_for_model(&self, incoming: u64) -> Result<Collected> {
+        self.room_made(incoming, self.models_leave(), self.models_leave() == 0)
+    }
+
+    fn room_made(&self, incoming: u64, leaves: u64, models: bool) -> Result<Collected> {
         if !self.cache {
             return Ok(Collected::default());
         }
         self.ensure_not_reconciling()?;
-        let short = || shortfall(&self.root, incoming);
+        let short = || shortfall(&self.root, incoming, leaves);
         let mut collections = self.gc_write();
         let mut all = Collected::default();
         if short()? > 0 {
@@ -338,7 +348,8 @@ impl Store {
             if need == 0 {
                 break;
             }
-            let collected = self.collect_locked(need, Duration::ZERO)?;
+            // Asked for 0, a collection drops no model: only what nothing refers to.
+            let collected = self.collect_locked(if models { need } else { 0 }, Duration::ZERO)?;
             let done = collected.uses.is_empty();
             all.add(collected);
             if done {
@@ -371,7 +382,7 @@ impl Store {
         for entry in list(&self.root.join("tmp"))? {
             if let Some(rest) = entry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("partial-")) {
                 let sha = rest.strip_suffix(".held").unwrap_or(rest);
-                if !active_partials.contains(sha) {
+                if !active_partials.contains_key(sha) {
                     spare += fs::metadata(&entry).map(|m| platform::durable::allocated(&m)).unwrap_or(0);
                 }
             }
@@ -492,10 +503,10 @@ fn local(model: &Model) -> bool {
     model.name.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("local/"))
 }
 
-/// Bytes missing for `incoming` and a reserve of 2% of the disk, within 1 to 10 GiB.
-fn shortfall(root: &Path, incoming: u64) -> Result<u64> {
+/// Bytes missing for `incoming` and a reserve of 2% of the disk, within 1 to 10 GiB, or `leaves` where that's more.
+fn shortfall(root: &Path, incoming: u64, leaves: u64) -> Result<u64> {
     let (free, reserve) = room_on(root)?;
-    Ok(reserve.saturating_add(incoming.max(1)).saturating_sub(free))
+    Ok(reserve.max(leaves).saturating_add(incoming.max(1)).saturating_sub(free))
 }
 
 /// The disk's free bytes under `root`, and the reserve no write takes: 2% of the disk, within 1 to 10 GiB.
@@ -590,6 +601,54 @@ mod tests {
         assert_eq!(store.collect_locked(0, Duration::MAX).unwrap().objects, 0, "what it's named after stays");
         store.used(&object.sha256, [&object]).unwrap();
         assert_eq!(fs::read_to_string(&record).unwrap(), format!("{}\n", object.sha256));
+    }
+
+    /// Below what models leave free no other model goes for one, only what nobody chose, and other writes don't mind it (cl-1762).
+    #[test]
+    fn a_model_that_has_no_room_costs_no_other_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let held = store.put_bytes(b"a model a person used").unwrap();
+        store.used(&held.sha256, [&held]).unwrap();
+        let left = store.put_bytes(b"what nothing refers to").unwrap();
+        store.leave_free_of_models(room_on(dir.path()).unwrap().0 + (1 << 30));
+
+        let model = ObjectRef::of(b"another model");
+        assert!(matches!(store.partial_of_model(&model), Err(super::super::Error::Low { incoming: 13, .. })));
+        store.make_room_for_model(model.length).unwrap();
+        assert!(store.holds(&held) && !store.holds(&left));
+        drop(store.partial(&model).unwrap());
+    }
+
+    /// Two that would fit alone and not together: one comes, however close they ask. One that was cut has its room still.
+    #[test]
+    fn models_asked_for_at_once_leave_free_together_what_one_does() {
+        const SIZE: u64 = 1 << 30;
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let object = |n: u8| ObjectRef { length: SIZE, ..ObjectRef::of(&[n]) };
+        let cut = object(9);
+        drop(store.partial(&cut).unwrap());
+        if store.cut(&cut) < SIZE {
+            return; // A disk that sets nothing aside.
+        }
+        store.leave_free_of_models(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2);
+
+        let together = std::sync::Barrier::new(8);
+        let come = std::thread::scope(|scope| {
+            let (store, together) = (&store, &together);
+            let ask = |n| scope.spawn(move || { together.wait(); store.partial_of_model(&object(n)).ok() });
+            let asked: Vec<_> = (0..8).map(ask).collect();
+            asked.into_iter().filter_map(|asked| asked.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(come.len(), 1);
+        // A whole one gets its name before it's let go: it takes no more room then.
+        let whole = (0..8).map(object).find(|object| store.active.lock().unwrap().partials.contains_key(&object.sha256)).unwrap();
+        fs::rename(dir.path().join("tmp").join(format!("partial-{}", whole.sha256)), dir.path().join("named")).unwrap();
+        assert_eq!(store.owed(), 0);
+        assert!(store.partial_of_model(&cut).is_ok());
+        assert!(matches!(store.partial_of_model(&object(8)), Err(super::super::Error::Low { .. })));
+        drop(come);
     }
 
     #[test]

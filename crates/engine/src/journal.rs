@@ -574,6 +574,9 @@ pub(crate) struct Account {
     pub has: u64,
     pub needs: u64,
     pub extras: u64,
+    /// The disk had no room for its needs, and none of them came for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
 }
 
 /// Weights arriving for a run (`access::meter`): their repositories, and the bytes here of their

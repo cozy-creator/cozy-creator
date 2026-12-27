@@ -603,7 +603,7 @@ fn picture(
             .collect(),
         environments,
         warm,
-        disk: disk(&identity.store),
+        disk: disk(&identity.store, lifecycle.models_leave()),
         models: models.models,
         webrtc: identity.webrtc_bound.map(|bound| {
             let cert_der = identity
@@ -632,7 +632,7 @@ fn picture(
     }
 }
 
-fn disk(path: &std::path::Path) -> Option<v1::Disk> {
+fn disk(path: &std::path::Path, models_leave: u64) -> Option<v1::Disk> {
     let disk = crate::reclaim::measure(path).ok()?;
     crate::reclaim::seen_free(disk.available);
     let usage = crate::reclaim::usage().unwrap_or_default();
@@ -643,7 +643,7 @@ fn disk(path: &std::path::Path) -> Option<v1::Disk> {
         environments_bytes: usage.environments,
         runtime_bytes: usage.runtime,
         runs_bytes: usage.runs,
-        reserve_bytes: disk.reserve(),
+        reserve_bytes: disk.reserve().max(models_leave),
         reclaimable_bytes: usage.reclaimable,
     })
 }

@@ -3690,6 +3690,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
         disk_runtime_bytes: frame.disk.as_ref().map_or(0, |d| d.runtime_bytes),
         disk_runs_bytes: frame.disk.as_ref().map_or(0, |d| d.runs_bytes),
         disk_room_bytes: frame.disk.as_ref().map_or(0, v1::Disk::room),
+        disk_leaves_bytes: frame.disk.as_ref().map_or(0, |d| d.reserve_bytes),
         disk_needs_bytes: (frame.disk.as_ref())
             .and_then(|d| d.short_of(frame.models.iter().map(|model| model.total_bytes).max().unwrap_or(0)))
             .unwrap_or(0),

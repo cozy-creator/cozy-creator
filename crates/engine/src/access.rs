@@ -529,6 +529,13 @@ impl Fetch {
         bytes
     }
 
+    /// What the disk has already of `lined`'s needed objects by downloads that were cut (`Store::cut`), each once.
+    pub(crate) fn cut(&self, lined: &Lined) -> u64 {
+        let mut seen = HashSet::new();
+        let absent = lined.wants.iter().flat_map(|(_, part)| &part.absent).filter(|object| seen.insert(&object.sha256));
+        absent.map(|object| self.machine.store().cut(object)).sum()
+    }
+
     /// Want what a call `needs` (cl-1102), before its executor reads it. What of `needed` isn't here (Y) comes next, in Runtime's
     /// Start-pass order, the smallest component first, held until the call ends: its run waits on that and nothing else. `room` is
     /// asked for Y's bytes before any is wanted: it frees them on the disk or refuses, and a refusal fails the call before it
@@ -537,7 +544,7 @@ impl Fetch {
     /// chunks already on disk are read into the page cache in the same order meanwhile, for any other only its tables (`read_ahead`).
     /// Answers what the machine had and fetches (`Account`), and each extra held back, in words.
     pub(crate) fn ahead(
-        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64) -> Result<(), String>,
+        self: &Arc<Self>, needs: &Needs, cold: bool, engine: &Arc<Engine>, room: &dyn Fn(u64, u64) -> Result<(), String>,
         extras: Option<(&dyn Fn(u32) -> u64, u64)>,
     ) -> io::Result<(Account, Vec<String>)> {
         self.read_ahead(&needs.needed, cold);
@@ -559,7 +566,7 @@ impl Fetch {
         // Its checkpoints are held from `lined` on: making room never evicts its own. What of it a download under way has taken its
         // room for (its early fetch's, cl-966) isn't asked for again (cl-1256: counted twice, a call that fit failed mid-download).
         let account = lined.account;
-        room(account.needs.saturating_sub(self.under_way(&lined))).map_err(|why| refuse(why))?;
+        room(account.needs.saturating_sub(self.under_way(&lined)), self.cut(&lined)).map_err(|why| refuse(why))?;
         let wanted: Vec<(u64, Lining)> = std::mem::take(&mut lined.wants).into_iter().filter(|(_, part)| !part.absent.is_empty()).collect();
         {
             let mut state = self.required.lock().unwrap();
@@ -585,7 +592,7 @@ impl Fetch {
                     if let Err(error) = result {
                         // A full disk says what fills it and the disk that would hold the call.
                         let advice = match error.code == Code::CAPACITY_EXHAUSTED {
-                            true => crate::reclaim::advice(fetch.store().root(), missing),
+                            true => crate::reclaim::advice(fetch.store(), missing),
                             false => String::new(),
                         };
                         state.failure.get_or_insert_with(|| failed(error.clone()).to_string() + &advice);
@@ -793,7 +800,7 @@ impl Fetch {
                 None => {
                     // What of its needs is here already, each object once.
                     let whole: u64 = (parts.iter().flat_map(|part| &part.objects)).filter(|o| all.insert(o.sha256.clone())).map(|o| o.length).sum();
-                    lined.account = Account { has: whole.saturating_sub(absent), needs: absent, extras: 0 };
+                    lined.account = Account { has: whole.saturating_sub(absent), needs: absent, ..Account::default() };
                     let new_holds: Vec<Arc<Hold>> = held
                         .iter()
                         .filter_map(|ck| storage::hold_checkpoint(self.store(), &ck.id().sha256).ok())
@@ -1238,7 +1245,7 @@ mod tests {
         {
             let mut state = fetch.required.lock().unwrap();
             state.pending = 1;
-            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.account = Account { needs: moss_bytes, ..Account::default() };
             state.band = priority::size_band(moss_bytes);
             state.wants.push(RequiredWant {
                 label: "moss text_encoder".into(),
@@ -1275,7 +1282,7 @@ mod tests {
         {
             let mut state = started_fetch.required.lock().unwrap();
             state.pending = 1;
-            state.account = Account { has: 0, needs: moss_bytes, extras: 0 };
+            state.account = Account { needs: moss_bytes, ..Account::default() };
             state.band = 4;
             state.wants.push(RequiredWant {
                 label: "child".into(),

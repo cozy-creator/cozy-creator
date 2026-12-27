@@ -1774,6 +1774,9 @@ pub struct MachineStatus {
     /// What a download may take there: free past the reserve, with what its store could free (`machine::Disk::room`, cl-1175).
     #[serde(default)]
     pub disk_room_bytes: u64,
+    /// What a download leaves free there (`machine::Disk::reserve_bytes`): 50 GB on a person's own computer (cl-1762).
+    #[serde(default)]
+    pub disk_leaves_bytes: u64,
     /// The room its usual models need, when it has less (`machine::Disk::short_of`): `cozy doctor` and the Machines panel warn. 0: it
     /// has room.
     #[serde(default)]

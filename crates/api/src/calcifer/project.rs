@@ -238,15 +238,43 @@ pub struct NoMachine {
     pub line: String,
 }
 
-/// A render waiting because none of its machines has room on its disk for its models (cl-1175).
+/// A render waiting because none of its machines has room on its disk for its models (cl-1175). It goes on by itself once there's room,
+/// or another machine that can run it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct NoRoom {
-    /// What it lacks, once: `This computer needs 671MB more disk space for its models: free that much and it renders here, or render it on a
-    /// new rental.`
+    /// What it lacks and what can be done, once: `This needs 37 GB of models, and this computer has room for 12 GB. 62 GB is free, and Cozy
+    /// leaves 50 GB free. Free 25 GB more and it renders here, or render it on a new rental.`
     pub line: String,
-    /// What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `671MB`.
+    /// Its first sentence alone, what it lacks.
+    pub why: String,
+    /// Its second, why there's no more room.
+    pub detail: String,
+    /// Then what can be done, but for the models to remove.
+    pub ways: String,
+    /// What the disk of the machine it would go to lacks for them, after all its store could free, as the line says it: `25 GB`. Empty: only
+    /// other downloads are taking the space.
     pub short: String,
+    /// The machine whose disk it is.
+    pub machine: String,
+    /// The models a person can remove from it for this one (`POST /v1/machines/{name}/models/remove`), least recently used first: none it
+    /// reads itself, and none that's only there (cl-1762). Empty on a disk too small for it even when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<Removable>,
+}
+
+/// A model a person can remove to make room: what goes with it, and when a run last read it (Unix ms; 0: not known).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Removable {
+    #[serde(rename = "repository")]
+    pub model: String,
+    /// Its name for people: `FLUX.3 Klein`.
+    pub label: String,
+    pub bytes: u64,
+    /// `bytes` as the line says bytes: `24 GB`.
+    pub size: String,
+    pub used_ms: i64,
 }
 
 /// `POST /v1/projects/{id}/cancel`: these assets' queued work dropped and their runs canceled, or `all`; and these takes, by id.

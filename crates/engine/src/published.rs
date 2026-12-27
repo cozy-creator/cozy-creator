@@ -482,7 +482,7 @@ impl Publisher {
         };
         // A disk that can't hold it says what fills it and what would.
         let mut prepared = patiently(&service.engine, &job, || self.work(service, actor, request, &job)).map_err(|(code, why)| match code {
-            "machine_disk_full" => (code, crate::reclaim::advised(&why, self.store.root(), 0)),
+            "machine_disk_full" => (code, crate::reclaim::advised(&why, &self.store, 0)),
             _ => (code, why),
         })?;
         // Its plan's checkpoints held before what its resolutions landed lets go.
@@ -643,7 +643,7 @@ impl Publisher {
     /// resolved it; else one of its commit's components, or its structure).
     #[allow(clippy::too_many_arguments)]
     fn pull(&self, source: &hub::Source, named: &Named, granted: Option<origin::Remote>, components: Option<&[String]>, order: u64, stop: Option<&Stop>,
-        room: Option<&dyn Fn(u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
+        room: Option<&dyn Fn(u64, u64) -> Result<(), String>>, bytes: &(dyn Fn(u64, u64) + Sync)) -> Result<(Landed, tensorfs::store::Checkpoint), Failure> {
         let _inventory = crate::held_models::ModelChange;
         let header = named.header()?;
         let remote = match granted {
@@ -761,9 +761,10 @@ impl Publisher {
                     return Err(refuse(format!("{} is not in the Hub's grant for {}", still_unlisted.id(), tree.id())));
                 }
             }
-            let absent: u64 = rest_refs.iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
+            let lacks = || rest_refs.iter().filter(|o| !self.store.holds(o));
+            let absent: u64 = lacks().map(|o| o.length).sum();
             if let Some(room) = room {
-                room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+                room(absent, lacks().map(|o| self.store.cut(o)).sum()).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
             }
             let order = origin::priority::with_absent(order, absent);
             let progress = Arc::new(Counted::default());
@@ -828,9 +829,11 @@ impl Publisher {
         }
         // Room for all it lacks first, the machine's own way: one object's at a time freed only a bake or a LoRA, never an
         // idle executor's models, and parallel admissions took it before the next (derived-disk 43857521603).
-        let absent: u64 = storage::chunks(&held, components.unwrap_or(&[])).iter().filter(|o| !self.store.holds(o)).map(|o| o.length).sum();
+        let chunks = storage::chunks(&held, components.unwrap_or(&[]));
+        let lacks = || chunks.iter().filter(|o| !self.store.holds(o));
+        let absent: u64 = lacks().map(|o| o.length).sum();
         if let Some(room) = room {
-            room(absent).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+            room(absent, lacks().map(|o| self.store.cut(o)).sum()).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
         }
         // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
         // missing bytes so a tiny LoRA never HOL-blocks behind a multi-GiB download (Owner decision 2026-12-13).
@@ -1099,7 +1102,7 @@ impl Publisher {
         structure: bool,
         order: u64,
         stop: Option<&Stop>,
-        room: &dyn Fn(u64) -> Result<(), String>,
+        room: &dyn Fn(u64, u64) -> Result<(), String>,
         warn: &dyn Fn(&str),
         bytes: &(dyn Fn(u64, u64) + Sync),
     ) -> Result<(Named, Landed), Refused> {
@@ -1112,7 +1115,7 @@ impl Publisher {
         let components = structure.then_some(&[][..]);
         let granted = granted.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Asked for room, it has the header.
-        let room = |absent| {
+        let room = |absent, cut| {
             let read = named.header().ok().and_then(|header| storage::structure(&self.store, &header.id()).ok());
             let runs = read.map_or(Ok(()), |(header, read)| match old(&read) {
                 true => Err(("model_outdated", outdated(&read, &header.id(), &named.model))),
@@ -1121,7 +1124,7 @@ impl Publisher {
             if let Err((_, why)) = runs {
                 warn(&why);
             }
-            room(absent)
+            room(absent, cut)
         };
         let (moved, _) = self.pull(source, &named, granted, components, order, stop, Some(&room), bytes).map_err(failed)?;
         Ok((named, moved))

@@ -163,6 +163,8 @@ pub(crate) struct Task {
     pub object: ObjectRef,
     origin: Arc<dyn Origin>,
     priority: AtomicU64,
+    /// Everyone who wants it wants it as a model's (`Want::model`).
+    model: AtomicBool,
     waiters: AtomicUsize,
     started: AtomicBool,
     /// Bytes here: those an earlier fetch left, and those arrived since.
@@ -1822,11 +1824,12 @@ impl Shared {
 
     /// A place in line for `object`, joining its task when one is open: at the more urgent of the two
     /// orders, an unstarted one's place in line and a started one's claim on the places that come free.
-    pub(crate) fn want(&self, object: &ObjectRef, origin: &Arc<dyn Origin>, priority: u64) -> Waiter {
+    pub(crate) fn want(&self, object: &ObjectRef, origin: &Arc<dyn Origin>, priority: u64, model: bool) -> Waiter {
         let mut queue = lock(&self.queue);
         let task = match queue.tasks.get(&object.sha256).cloned() {
             Some(task) => {
                 task.waiters.fetch_add(1, Ordering::AcqRel);
+                task.model.fetch_and(model, Ordering::AcqRel);
                 let was = task.priority.load(Ordering::Acquire);
                 if priority < was {
                     task.priority.store(priority, Ordering::Release);
@@ -1849,6 +1852,7 @@ impl Shared {
                     object: object.clone(),
                     origin: Arc::clone(origin),
                     priority: AtomicU64::new(priority),
+                    model: AtomicBool::new(model),
                     waiters: AtomicUsize::new(1),
                     started: AtomicBool::new(false),
                     received: AtomicU64::new(0),
@@ -2190,8 +2194,9 @@ impl Shared {
 
     /// The object's door, with what an earlier fetch left: those bytes count as here already.
     async fn admit(&self, task: &Task, claim: &Claim) -> Result<Arriving> {
-        let (store, object) = (Arc::clone(&self.store), task.object.clone());
-        let admission = tokio::task::spawn_blocking(move || store.partial(&object).map_err(crate::store::Error::refusal))
+        let (store, object, model) = (Arc::clone(&self.store), task.object.clone(), task.model.load(Ordering::Acquire));
+        let partial = move || if model { store.partial_of_model(&object) } else { store.partial(&object) };
+        let admission = tokio::task::spawn_blocking(move || partial().map_err(crate::store::Error::refusal))
             .await
             .map_err(|error| Refusal { code: Code::IO_FAILED, detail: error.to_string() })??;
         let held: u64 = admission.held().iter().map(|(a, b)| b - a).sum();
@@ -3089,7 +3094,7 @@ mod tests {
                 release: watch::channel(false).1,
                 located: Arc::new(Mutex::new(Vec::new())),
             });
-            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let waiter = shared.want(&obj, &origin, SOFTWARE, false);
             let task = waiter.task();
             let admission = store.partial(&obj).unwrap();
             let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3130,7 +3135,7 @@ mod tests {
                 release: watch::channel(false).1,
                 located: Arc::new(Mutex::new(Vec::new())),
             });
-            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let waiter = shared.want(&obj, &origin, SOFTWARE, false);
             let task = waiter.task();
 
             let addr = std::net::SocketAddr::from(([93, 184, 216, 34], 443));
@@ -3169,7 +3174,7 @@ mod tests {
                 release: watch::channel(false).1,
                 located: Arc::new(Mutex::new(Vec::new())),
             });
-            let waiter = shared.want(&obj, &origin, SOFTWARE);
+            let waiter = shared.want(&obj, &origin, SOFTWARE, false);
             let task = waiter.task();
             let admission = store.partial(&obj).unwrap();
             let (tx, _rx) = mpsc::unbounded_channel();
@@ -3269,7 +3274,7 @@ mod tests {
                 sha256: actual_pre.sha256.clone(),
                 length: actual_pre.length + 1,
             };
-            let waiter_pre = shared.want(&bad_pre, &origin, SOFTWARE);
+            let waiter_pre = shared.want(&bad_pre, &origin, SOFTWARE, false);
             let task_pre = waiter_pre.task();
             let permit_pre = shared.slots.take(SOFTWARE).await;
             let err_pre = shared.fetch(&task_pre, permit_pre).await.unwrap_err();
@@ -3285,7 +3290,7 @@ mod tests {
                 length: actual_post.length + 1,
             };
             let claim = store.claim(&bad_post).expect("claim should succeed");
-            let waiter_post = shared.want(&bad_post, &origin, SOFTWARE);
+            let waiter_post = shared.want(&bad_post, &origin, SOFTWARE, false);
             let task_post = waiter_post.task();
             let permit_post = shared.slots.take(SOFTWARE).await;
             let shared_post = Arc::clone(&shared);

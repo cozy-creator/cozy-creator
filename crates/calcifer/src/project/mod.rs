@@ -118,6 +118,7 @@ use axum::{
     routing::{delete, get, post, put},
 };
 use futures_util::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
+use ::api::canonical_prompt::EnhancerMode;
 use api::{
     calcifer::{AskedPrompt, Kind as RunKind, NoteLevel, On, Run, RunQuote, StagedInput, Status as RunStatus, SubmitRun, Warning},
     choices::{self, Choices},
@@ -1840,6 +1841,8 @@ struct Unsent {
     needs: Vec<usize>,
     ready: bool,
     priority: v1::Priority,
+    /// What rewrites its prompt.
+    rewriter: EnhancerMode,
 }
 
 /// Where a job whose turn is next goes: what each of its machines would do with it, and where the plan placed it.
@@ -1923,6 +1926,9 @@ struct HeldBack {
 
 impl HeldBack {
     fn line(&self) -> String { placement::unable_line(&self.offer, "render") }
+
+    /// What its box shows of it: its line, and what can be removed for it.
+    fn shows(&self) -> (String, Option<&[api::calcifer::project::Removable]>) { (self.line(), self.offer.roomless.as_ref().map(|disk| &*disk.models)) }
 }
 
 impl Walker {
@@ -4323,7 +4329,15 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
         let job = &graph.jobs[id];
         let run = runs.get(job.key.as_str()).copied();
         let held = walker.unable.get(&job.key).map(|held| &held.offer);
-        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| NoRoom { line: placement::no_room_line(short, "render"), short: crate::bytes(short.short_bytes as f64) });
+        let no_room = held.filter(|offer| offer.short_bytes > 0).map(|short| {
+            let (why, detail) = placement::no_room_why(short);
+            let models = short.roomless.as_ref().map(|disk| disk.models.clone()).unwrap_or_default();
+            let waits = short.roomless.as_ref().is_some_and(|disk| disk.waits);
+            NoRoom {
+                line: placement::no_room_line(short, "render"), why, detail, ways: placement::no_room_ways(short, "render"),
+                short: if waits { String::new() } else { ::api::room::bytes(short.short_bytes) }, machine: short.machine.to_string(), models,
+            }
+        });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
         let rewriting = run.is_none_or(|run| run == 0) && project.rewriting.lock().expect("rewriting lock").contains(&job.key);
         Queued { name: job.asset.clone(), running: run.is_some(), run: run.filter(|run| *run > 0), no_room, no_machine, rewriting }
@@ -5026,8 +5040,17 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
     Ok((job, package))
+}
+
+/// What rewrites the prompt of `asset`'s render `take`: its own, its box's, else what Settings say.
+fn rewriter_of(take: Option<&folder::Take>, asset: &format::Asset, by_settings: &EnhancerMode) -> EnhancerMode {
+    if take.is_some_and(|take| take.no_enhance) || asset.kind == format::TEXT {
+        return EnhancerMode::Off;
+    }
+    let chosen = take.and_then(|take| take.rewriter.as_deref()).or(asset.rewriter.as_deref());
+    chosen.and_then(EnhancerMode::parse_lenient).unwrap_or_else(|| by_settings.clone())
 }
 
 /// `placement::Job::files_bytes` of a run of an encrypted project: `function` of `package` with `request`, whose files are `read` (the
@@ -6147,6 +6170,7 @@ impl Walk {
         let Ok(walk) = self.folder().walk_now() else { return vec![] };
         let dir = self.folder().dir.display().to_string();
         let named = crate::prefetch::named(&self.folder().dir);
+        let by_settings = self.host.api().machines.prompt_enhancer();
         let (unsent, ends, foreseen, going) = {
             let walker = self.project.walker.lock().expect("walker lock");
             let graph = &walker.graph;
@@ -6161,7 +6185,8 @@ impl Walk {
                         return None;
                     }
                     let ask = walk.walk.asks.iter().find(|ask| ask.id == job.ask)?;
-                    let priority = ask.takes.iter().find(|take| take.key == job.key).map(folder::Take::priority).unwrap_or_default();
+                    let take = ask.takes.iter().find(|take| take.key == job.key);
+                    let priority = take.map(folder::Take::priority).unwrap_or_default();
                     let target = ask.goes(&job.key);
                     let reading = walker.readings.get(&ask.digest)?;
                     let asset = reading.doc.assets.get(job.node)?;
@@ -6169,7 +6194,7 @@ impl Walk {
                     if api::calcifer::tool::is_auto(&with) {
                         return None;
                     }
-                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority })
+                    Some(Unsent { id, key: job.key.clone(), asset: job.asset.clone(), ask: ask.id.clone(), target: target.clone(), with, made, needs: job.needs.clone(), ready: ready.contains(&id), priority, rewriter: rewriter_of(take, asset, &by_settings) })
                 })
                 .take(plan::PLANNED)
                 .collect();
@@ -6314,17 +6339,19 @@ impl Walk {
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
                 if let Some(offer) = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))) {
+                    let offer = &placement::keeping(offer, &crate::enhance::rewriters(&unsent.rewriter, &unsent.with));
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     let held = HeldBack { offer: offer.clone(), on: job.on.clone(), said: unsent.ready || said_already };
-                    rooms |= was.is_none_or(|was| was.line() != held.line());
+                    rooms |= was.is_none_or(|was| was.shows() != held.shows());
                     if unsent.ready {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
                                 info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
                             }
-                            roomless.push(Told::Warning { message: format!("{}: {}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
+                            let ways = if held.offer.short_bytes > 0 { placement::ways_out(&held.offer, now_ms()) } else { String::new() };
+                            roomless.push(Told::Warning { message: format!("{}: {}{ways}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
                         }
                     }
                     walker.unable.insert(unsent.key.clone(), held);
@@ -7382,14 +7409,7 @@ impl Walk {
             let take_no_enhance = next.take.as_ref().is_some_and(|t| t.no_enhance);
             let take_rewriter = next.take.as_ref().and_then(|t| t.rewriter.as_deref());
             let api = self.host.api();
-            let enhancer_mode = if take_no_enhance || asset.kind == format::TEXT {
-                ::api::canonical_prompt::EnhancerMode::Off
-            } else if let Some(raw) = take_rewriter.or(asset.rewriter.as_deref()) {
-                ::api::canonical_prompt::EnhancerMode::parse_lenient(raw)
-                    .unwrap_or_else(|| api.machines.prompt_enhancer())
-            } else {
-                api.machines.prompt_enhancer()
-            };
+            let enhancer_mode = rewriter_of(next.take.as_ref(), asset, &api.machines.prompt_enhancer());
             let chosen_rewriter = (take_no_enhance || take_rewriter.is_some() || asset.rewriter.is_some()).then(|| enhancer_mode.to_string());
             let auto_models = auto_plan.as_ref().and_then(|p| p.models_override.as_ref());
             let model_key = if is_auto {
@@ -7535,8 +7555,11 @@ impl Walk {
                 None => !mine.sent.contains(&name_key(&self.called(&key, &name))),
             });
             let refused = next.take.as_ref().and_then(|take| take.chat.as_ref()?.refused.clone());
-            // One key is one run: a question its model refused is asked again under another.
-            let under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
+            // One key is one run: a question its model refused is asked again under another, and so is what found no room on its machine.
+            let mut under = if refused.is_some() { format!("{key}-2") } else { key.clone() };
+            if let Some(times @ 1..) = next.take.as_ref().map(|take| take.roomless) {
+                under = format!("{under}-room-{times}");
+            }
             let chat = chat::prompt_of(&callable.request);
             let picks_up = pickup.is_some();
             // A chat goes on from an answer by its words, no frame of it.
@@ -8294,6 +8317,28 @@ impl Walk {
         Ok(again)
     }
 
+    /// Whether take `key`, whose `run` its machine refused as its disk has no room for the models, is owed again (cl-1762): its quote had
+    /// counted less than the machine says now, so it waits for that much room as any other take without room does.
+    fn roomless(&self, key: &str, run: &Run) -> Result<bool, Error> {
+        let needs = run.reason.as_ref().map_or(0, |reason| reason.needs_bytes);
+        let Some(frame) = run.machine.as_deref().filter(|_| needs > 0 && run.started_at_ms.is_none()).and_then(|machine| self.host.api().machines.frame(machine)) else { return Ok(false) };
+        let Some(job) = self.folder().walk_now()?.pending.get(key).map(|pending| pending.job_of(key).to_owned()) else { return Ok(false) };
+        match self.project.walker.lock().expect("walker lock").quotables.get_mut(&job) {
+            Some(quoted) => quoted.disk = Some(v1::DiskNeeds { worker_id: frame.node.worker_id, models_bytes: frame.node.models_bytes, bytes: needs }),
+            // Without its quote it would only be sent there again.
+            None => return Ok(false),
+        }
+        let mut again = false;
+        self.folder().update_walk(|walk| {
+            let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
+            let Some(take) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && owed.contains(&pending.ask)).and_then(|pending| pending.take.as_mut()) else { return };
+            take.roomless += 1;
+            again = true;
+            walk.owe_again(key);
+        })?;
+        Ok(again)
+    }
+
     /// The run sent under `key`, once it ended on its machine, into the project: its outputs listed as its asset's newest version in
     /// the lock, kept as files once they land, and read on its machine by their hashes until then. A run that did not complete is
     /// no version, with its reason, and is never run again this walk. What it listed, if its files are on their way.
@@ -8317,7 +8362,7 @@ impl Walk {
                 self.not_sent(&name);
                 return Ok(None);
             }
-            if self.refused(key, run)? {
+            if self.refused(key, run)? || self.roomless(key, run)? {
                 return Ok(None);
             }
             self.missed.lock().expect("missed lock").names.insert(name.clone());
@@ -9154,6 +9199,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             (Some(read), true) => files_bytes(read, function, &payload, row.spec.inputs.iter().map(|input| (input.media_type.as_str(), input.length))),
             _ => 0,
         },
+        disk: None,
         gpu,
         priority: row.spec.priority,
         on: set.to_vec(),
@@ -9206,7 +9252,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
@@ -9377,6 +9423,7 @@ mod audit_tests {
                 origin: "runtime".into(),
                 detail: "traceback line 1".into(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let err = failed_run_error("shot_1", &run, false);
@@ -9401,6 +9448,7 @@ mod audit_tests {
                 origin: "runtime".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let oom_err = failed_run_error("shot_2", &oom_run, false);
@@ -9415,6 +9463,7 @@ mod audit_tests {
                 origin: "machine".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let lost_err = failed_run_error("shot_3", &lost_run, true);
@@ -9430,6 +9479,7 @@ mod audit_tests {
                 origin: "request".into(),
                 detail: String::new(),
                 next: vec![],
+                ..Default::default()
             }),
         );
         let canceled_err = failed_run_error("shot_4", &canceled_run, false);
@@ -9509,6 +9559,7 @@ mod audit_tests {
             fits: true,
             refusal: None,
             short_bytes: 0,
+            roomless: None,
             width: 1,
             start_at_ms: Some(start),
             finish_at_ms: Some(finish),

@@ -176,7 +176,9 @@ export function FocusedViewport({ name, dropping, veil, onClose, onCopyVersion }
                 : version !== undefined
                   ? `v${version}`
                   : lookOnItsWay
-                    ? "Rendering"
+                    ? view.ui.noRoom || view.ui.noMachine || view.ui.waiting
+                      ? "Waiting"
+                      : "Rendering"
                     : null
             const labelText = activeLook ? (statusText ? `${activeLook.name} · ${statusText}` : activeLook.name) : statusText
             return labelText ? (

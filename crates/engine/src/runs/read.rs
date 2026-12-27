@@ -1839,6 +1839,9 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
+                if let (Some(reason), Some(account)) = (&mut outcome.reason, record.needs.filter(|account| account.refused)) {
+                    reason.needs_bytes = account.needs;
+                }
                 // All that is stored, whatever this follower was sent.
                 outcome.outputs = self.child_outcome(&record.id)?.outputs;
                 let measured = self.service.engine.measurements(&record.id).map_err(problem)?;

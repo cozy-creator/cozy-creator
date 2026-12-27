@@ -235,6 +235,8 @@ pub struct Want<'a> {
     pub components: Option<&'a [String]>,
     pub priority: u64,
     pub progress: Option<&'a Progress>,
+    /// They are a model's, and leave its room on the disk (`Store::partial_of_model`).
+    pub model: bool,
 }
 
 /// A pull's bytes: all it needs, and those here so far ([`Progress::done`]).
@@ -420,7 +422,7 @@ impl Fetcher {
                     }
                 }
                 false => {
-                    let waiter = self.shared.want(object, origin, want.priority);
+                    let waiter = self.shared.want(object, origin, want.priority, want.model);
                     if let Some(progress) = want.progress {
                         progress.arriving.lock().unwrap().insert(object.sha256.clone(), waiter.task());
                     }

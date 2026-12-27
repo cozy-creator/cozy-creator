@@ -138,6 +138,21 @@ fn moved(root: &Path) -> u64 {
     platform::durable::space(root).map_or(0, |space| space.free / (space.total / 100).max(1))
 }
 
+/// `listing` with when each of its models was last read: its checkpoints' records of use in the store at `root`, which a run's opening
+/// one touches (`Store::used`).
+fn last_used(root: &Path, seen: &Seen, mut listing: Listing) -> Listing {
+    let at = |object: &ObjectRef| {
+        let at = std::fs::metadata(root.join("uses").join(&object.sha256)).and_then(|record| record.modified()).ok()?;
+        Some(at.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis() as i64)
+    };
+    for (name, _, _, header, tree) in seen {
+        if let Some(model) = listing.models.iter_mut().find(|model| model.model == *name) {
+            model.used_ms = [at(header), at(tree)].into_iter().flatten().fold(model.used_ms, i64::max);
+        }
+    }
+    listing
+}
+
 /// `store`'s held models, and of what each lacks what `drive`, the machine's NFS drive, holds (cl-1282); none while it cannot be
 /// read.
 pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
@@ -147,7 +162,7 @@ pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
     }
     let changed = CHANGED.load(Ordering::Acquire);
     let read = ReadOnlyStore::open(root).map_err(storage::io_error).and_then(|ro| Ok((seen(&ro)?, ro)));
-    let (seen, ro) = match read {
+    let (now, ro) = match read {
         Ok(read) => read,
         Err(error) => {
             tracing::warn!("held models unreadable: {error}");
@@ -158,16 +173,17 @@ pub(crate) fn listing(store: &Store, drive: Option<&Arc<Machine>>) -> Listing {
     let stamp = Stamp { free: moved(root), changed, evicted };
     let mut last = LAST.lock().unwrap();
     if let Some((at, was, then, listing)) = last.as_ref() {
-        if at == root && *was == seen && *then == stamp {
-            return listing.clone();
+        if at == root && *was == now && *then == stamp {
+            return last_used(root, was, listing.clone());
         }
     }
-    let listing = list(store, &ro, &seen, drive).unwrap_or_else(|error| {
+    let listing = list(store, &ro, &now, drive).unwrap_or_else(|error| {
         tracing::warn!("held models unreadable: {error}");
         Listing::default()
     });
-    *last = Some((root.into(), seen, stamp, listing.clone()));
-    listing
+    let shown = last_used(root, &now, listing.clone());
+    *last = Some((root.into(), now, stamp, listing));
+    shown
 }
 
 fn ro_holds(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
