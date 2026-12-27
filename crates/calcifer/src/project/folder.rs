@@ -3144,7 +3144,7 @@ impl Folder {
 
     /// What a run landed at `dest`, of `digest`, kept in `files/` by hash: a hard link where the filesystem allows. In this order: what's
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
-    /// of that output was, which it answers: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
+    /// of that output was, which it answers if it's another file: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
     /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
     pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Vec<String>, Option<Error>), Error> {
@@ -3250,13 +3250,17 @@ impl Folder {
         if gone.is_empty() {
             return Ok(());
         }
-        let right = |rows: &mut Vec<RunFile>| match film {
+        let right = |rows: &mut Vec<RunFile>, film: Option<&str>| match film {
             Some(film) => rows.iter_mut().filter(|row| other(row)).for_each(|row| row.sha256 = film.to_owned()),
             None => rows.retain(|row| !other(row)),
         };
         self.act(|| {
-            self.update_walk(|walk| right(&mut walk.walk.landing))?;
-            self.update_lock(|lock| right(&mut lock.runs))
+            self.update_walk(|walk| right(&mut walk.walk.landing, film))?;
+            self.update_lock(|lock| {
+                // What its take has already isn't listed beside it.
+                let taken = lock.assets.values().flat_map(Asset::on_record).any(|version| lock.runs.iter().any(|row| other(row) && row.of(version)));
+                right(&mut lock.runs, film.filter(|_| !taken));
+            })
         })?;
         self.drop_unused(&gone)
     }

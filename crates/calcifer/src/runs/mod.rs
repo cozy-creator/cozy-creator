@@ -2709,6 +2709,11 @@ pub(crate) mod tests {
 
         /// Its description is divided already. `placed`: when "rental" is lost it may go to "second".
         async fn begun(dir: &std::path::Path, placed: bool) -> Self {
+            Self::begun_by(dir, placed, false).await
+        }
+
+        /// Asked by `cozy run`, or `boxed`: by Render on a box.
+        async fn begun_by(dir: &std::path::Path, placed: bool, boxed: bool) -> Self {
             use crate::{compute_machine::tests::FakeMachine, store::State};
             let (api, base, id) = film_of(offline(dir), dir).await;
             let mut told = std::collections::BTreeMap::new();
@@ -2723,18 +2728,30 @@ pub(crate) mod tests {
             }
             let keep = reqwest::Client::new().put(format!("{base}/v1/projects/{id}/machines")).header("idempotency-key", "kept").json(&serde_json::json!({"machines": ["rental", "second"]}));
             assert!(keep.send().await.unwrap().status().is_success());
-            let ask = RunRequest {
-                target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
-                input: serde_json::json!({"prompt": "A fox runs through snow.", "duration_s": 60, "seed": 7}).as_object().cloned(), ..Default::default()
+            let run = if boxed {
+                for (route, asked) in [
+                    ("assets", serde_json::json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A fox runs through snow.", "duration_s": 60}})),
+                    ("runs", serde_json::json!({"names": ["Walk"], "on": ["rental"], "seeds": [7]})),
+                ] {
+                    let answer = reqwest::Client::new().post(format!("{base}/v1/projects/{id}/{route}")).header("idempotency-key", route).json(&asked).send().await.unwrap();
+                    assert!(answer.status().is_success(), "{route}: {}", answer.text().await.unwrap());
+                }
+                run_that(&api, &id, "is the box's", |row| row.target.contains("minimax-h3/generate")).await.id
+            } else {
+                let ask = RunRequest {
+                    target: "minimax-h3/generate".into(), on: vec![super::On::Machine("rental".into())], project: Some(id.clone()),
+                    input: serde_json::json!({"prompt": "A fox runs through snow.", "duration_s": 60, "seed": 7}).as_object().cloned(), ..Default::default()
+                };
+                let asked = if placed { super::request_vlm(&api, "minute", ask, true).await.unwrap() } else { super::request(&api, "minute", ask).await.unwrap() };
+                assert!(asked.notes.iter().any(|note| note.message.contains("in 5 segments")), "{:?}", asked.notes);
+                asked.run.id
             };
-            let asked = if placed { super::request_vlm(&api, "minute", ask, true).await.unwrap() } else { super::request(&api, "minute", ask).await.unwrap() };
-            assert!(asked.notes.iter().any(|note| note.message.contains("in 5 segments")), "{:?}", asked.notes);
             let divide = run_that(&api, &id, "divides", |row| row.target.contains("prompt-enhancer/divide") && row.state == State::Accepted).await;
             let given: serde_json::Value = serde_json::from_str(divide.spec.payload.as_ref().unwrap().get()).unwrap();
             assert_eq!(given["segments"].as_array().unwrap().len(), 5, "{given}");
             let segments: Vec<_> = (1..=5).map(|n| serde_json::json!({"happens": format!("Step {n}"), "ends": format!("It stops at {n}")})).collect();
             api.calcifer.ended_here(&divide.id, Ok(serde_json::json!({"same": {"people": ["A red fox"], "place": "Deep snow"}, "segments": segments, "warnings": ["A line is lost."]})));
-            Self { api, id, run: asked.run.id, told }
+            Self { api, id, run, told }
         }
 
         fn store(&self) -> crate::store::RunStore<'_> {
@@ -2914,15 +2931,16 @@ pub(crate) mod tests {
     }
 
     /// The machine is lost, or the disk refuses the new film's flush, at each step of its landing: the run's film is always there as a file,
-    /// and once the run has ended, its project holds no other.
+    /// and once the run has ended, its project holds no other. For a box's shot, too, whose films the project lists elsewhere until its take is here.
     #[test]
     fn a_film_goes_only_when_another_took_its_place() {
         use crate::project::{Landed, landed, of_landing, vault::resolve_path};
         use crate::store::RunJournal as _;
         deep(async {
-            for (step, lost) in [("comes", true), ("in the project", true), ("in the project", false), ("in the record", true), ("in the record", false)] {
+            let steps = [("comes", true), ("in the project", true), ("in the project", false), ("in the record", true), ("in the record", false)];
+            for (boxed, (step, lost)) in [false, true].into_iter().flat_map(|boxed| steps.map(|step| (boxed, step))) {
                 let dir = tempfile::tempdir().unwrap();
-                let shot = Shooting::begun(dir.path(), false).await;
+                let shot = Shooting::begun_by(dir.path(), false, boxed).await;
                 shot.makes(1, &shot.sent(1, 1).await, &[]);
                 shot.makes(2, &shot.sent(2, 2).await, &["video"]);
                 shot.here(::api::calcifer::goes::LATENTS, 2, "latents 2").await;
@@ -2939,7 +2957,7 @@ pub(crate) mod tests {
                     std::fs::write(out.join("by-hand.mp4"), "film 2").unwrap();
                     let made = Landed { run_id: &row.id, run: row.number, target: &row.target, output: "video", index: 0, digest: &film.digest, measured: None };
                     let (kept, ..) = landed(of_landing(&row.out_dir).unwrap(), &made, &out.join("by-hand.mp4")).unwrap();
-                    assert_eq!(there(), "film 1", "{step}");
+                    assert_eq!(there(), "film 1", "{step}, {boxed}");
                     if step == "in the record" {
                         let recorded = shot.store().exported(shot.run.as_str(), &film.name, 0, film.rev, &kept, Default::default()).unwrap();
                         shot.api.calcifer.publish(&shot.run, recorded.unwrap().0);
@@ -2969,14 +2987,14 @@ pub(crate) mod tests {
                 }
                 let kept: Vec<usize> = (1..=films).collect();
                 shot.ended(films, &kept).await;
-                assert_eq!(there(), format!("film {films}"), "{step}, {lost}");
+                assert_eq!(there(), format!("film {films}"), "{step}, {lost}, {boxed}");
                 // Its latents, and no film but its own.
                 let files = resolve_path(of_landing(&row.out_dir).unwrap()).unwrap().join("files");
                 let held = || std::fs::read_dir(&files).unwrap().filter_map(|file| std::fs::read_to_string(file.unwrap().path()).ok()).filter(|text| text.starts_with("film")).collect::<Vec<_>>();
                 let tidy = tokio::time::timeout(std::time::Duration::from_secs(20), async {
                     while held() != [format!("film {films}")] { tokio::time::sleep(std::time::Duration::from_millis(20)).await; }
                 });
-                assert!(tidy.await.is_ok(), "{step}, {lost}: {:?}", held());
+                assert!(tidy.await.is_ok(), "{step}, {lost}, {boxed}: {:?}", held());
                 shot.api.down().await.unwrap();
             }
         });
