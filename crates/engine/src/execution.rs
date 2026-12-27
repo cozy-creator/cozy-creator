@@ -3134,6 +3134,15 @@ impl Engine {
         Ok(claimed)
     }
 
+    /// `dispatch_managed`'s claim, without its thread: the run is owned from the same moment on.
+    #[cfg(test)]
+    pub(crate) fn claim_owned_for_test(&self, id: &str) -> io::Result<bool> {
+        let mut owned = self.owned.lock();
+        let claimed = self.with_journal_coalesced(|j| j.claim(id, 1))?;
+        if claimed { owned.insert(self.run_key(id)); }
+        Ok(claimed)
+    }
+
     #[cfg(test)]
     pub(crate) fn mark_owned_for_test(&self, id: &str, owned: bool) {
         let key = self.run_key(id);

@@ -764,21 +764,28 @@ mod tests {
                 runs.settled(record);
             }
         }));
-        let running = |id: &str| {
+        let ready = |id: &str| {
             let run = engine.get(&accept(&runs, id, "", Some(&one))).unwrap();
-            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap();
-            assert!(engine.with_journal(|journal| journal.claim(&run.id, 1)).unwrap());
-            run.id
+            engine.bind_prepared(&run.id, run.invocation, "", Default::default(), None).unwrap().id
         };
+        // Its executor has it, so a pass that settles what nobody runs leaves it alone, whenever that comes.
+        let running = |id: &str| {
+            let run = ready(id);
+            assert!(engine.claim_owned_for_test(&run).unwrap());
+            engine.reconcile().unwrap();
+            run
+        };
+        let let_go = |run: String| { engine.mark_owned_for_test(&run, false); run };
         let ends: [(&str, &dyn Fn() -> String); 10] = [
-            ("finished", &|| engine.finish(&running("finished"), failed()).unwrap().id),
-            ("left by its executor", &|| { let run = running("left"); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
+            ("finished", &|| let_go(engine.finish(&running("finished"), failed()).unwrap().id)),
+            ("left by its executor", &|| { let run = let_go(running("left")); engine.reconcile().unwrap(); engine.cancel(&run, "actor").unwrap().id }),
             ("ended once its process has", &|| {
                 let run = running("outlived");
                 let mut process = std::process::Command::new("sleep").arg("600").spawn().unwrap();
                 let birth = platform::process::Birth::of(process.id()).unwrap();
                 engine.with_journal(|journal| journal.register_process(&run, birth.clone())).unwrap();
                 engine.defer_completion(&run, failed(), vec![birth]).unwrap();
+                let run = let_go(run);
                 engine.reconcile().unwrap();
                 assert!(!engine.get(&run).unwrap().state.terminal() && !writes());
                 process.kill().and_then(|()| process.wait()).unwrap();
@@ -791,13 +798,13 @@ mod tests {
                 let run = running("again");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
                 assert!(!engine.redeliver(&run).unwrap());
-                run
+                let_go(run)
             }),
             ("stopped as a worker has no memory for it", &|| {
                 let run = running("too large");
                 engine.with_journal(|journal| journal.cancel_observed(&run, "actor", None)).unwrap();
                 engine.wait_for_vram(&run, 1).unwrap();
-                run
+                let_go(run)
             }),
             ("answered from a memo", &|| {
                 let run = engine.get(&accept(&runs, "memo", "", Some(&one))).unwrap();
