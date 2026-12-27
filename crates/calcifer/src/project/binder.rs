@@ -2837,7 +2837,7 @@ mod tests {
             ("qwen-image-2", "image", json!({"prompt": "<Alice> sits down in <Plate>."})),
             ("qwen-image-2", "image", json!({"prompt": "<Alice> at sea.", "edit_frame": {"x": 0.0, "y": 0.25, "w": 1.0, "h": 0.5}})),
             ("qwen-image-2", "upscale", json!({"prompt": "<Alice> at sea.", "image": "<Plate>"})),
-            ("minimax-h3-image", "image", json!({"prompt": "<Alice> at sea."})),
+            ("minimax-h3-image", "generate", json!({"prompt": "<Alice> at sea."})),
             ("flux.3-klein", "image", json!({"prompt": "<Alice> at sea."})),
         ] {
             let (text, references) = run(package, function, more.clone());
