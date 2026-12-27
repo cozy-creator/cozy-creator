@@ -1136,6 +1136,13 @@ fn box_in(id: &str, record: &Value) -> Boxed {
     Boxed { id: id.to_owned(), name: text(record, "name"), fields, at: None }
 }
 
+/// What this Cozy knows of a box's record. What's in its fields goes with them (`Boxed`), known or not.
+const BOX: [&str; 5] = ["present", "name", "order", "fields", "field_order"];
+
+fn only(record: &Value, known: &[&str]) -> Value {
+    record.as_object().into_iter().flatten().filter(|(key, _)| known.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect::<Map<_, _>>().into()
+}
+
 fn box_record(order: usize, held: &Boxed) -> Value {
     json!({ "present": true, "name": held.name, "order": order, "fields": fields_of(held), "field_order": keys_of(&held.fields) })
 }
@@ -1394,7 +1401,7 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
             let unchanged = old.get(held.id.as_str()).is_some_and(|old| *old == held)
                 && boxes.get(&held.id).is_some_and(|row| present(row));
             if !unchanged {
-                let next = over(boxes.get(&held.id).map(Arc::as_ref), |was| Some(box_record(was["order"].as_u64()? as usize, &box_in(&held.id, was))), box_record(index, held));
+                let next = over(boxes.get(&held.id).map(Arc::as_ref), |was| Some(only(was, &BOX)), box_record(index, held));
                 boxes.insert(held.id.clone(), Arc::new(next));
             }
         }
@@ -1474,7 +1481,7 @@ fn changed_projection(before: &Stored, after: &Stored, ops: &[OpRow], previous: 
 }
 
 fn set_named(projection: &mut Projection, id: &str, name: &str) {
-    let named = over(root_value(projection, "identity"), |was| Some(json!({ "id": was["id"], "name": was["name"] })), json!({ "id": id, "name": name }));
+    let named = over(root_value(projection, "identity"), |was| Some(only(was, &["id", "name"])), json!({ "id": id, "name": name }));
     set_value(projection, "identity", named);
 }
 
@@ -2425,15 +2432,11 @@ fn asset_doc_value(
         map.insert("tombstone".into(), Value::Bool(true));
     }
     map.insert("versions".into(), Value::Object(versions));
-    over(previous, |was| Some(known_asset(was)), Value::Object(map))
+    over(previous, |was| Some(only(was, &ASSET)), Value::Object(map))
 }
 
 /// What this Cozy knows of an asset's record. Its versions are records of their own.
 const ASSET: [&str; 8] = ["present", "name", "kind", "deleted_ms", "held", "held_media", "tombstone", "versions"];
-
-fn known_asset(record: &Value) -> Value {
-    record.as_object().into_iter().flatten().filter(|(key, _)| ASSET.contains(&key.as_str())).map(|(key, value)| (key.clone(), value.clone())).collect::<Map<_, _>>().into()
-}
 
 // Keep legacy rows unchanged unless a deleted node pins several project files.
 fn put_media(map: &mut Map<String, Value>, asset: &Asset) {
@@ -2848,7 +2851,7 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
             map.insert("tombstone".into(), Value::Bool(true));
         }
         map.insert("versions".into(), Value::Object(versions));
-        records.insert(id, Arc::new(over(Some(&asset.won), |was| Some(known_asset(was)), Value::Object(map))));
+        records.insert(id, Arc::new(over(Some(&asset.won), |was| Some(only(was, &ASSET)), Value::Object(map))));
     }
     Ok(records)
 }
