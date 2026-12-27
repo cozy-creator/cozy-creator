@@ -474,7 +474,7 @@ fn drives_display(uuid: &str) -> bool {
     platform::gpu::cached_display_active(uuid).unwrap_or(false)
 }
 
-/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and its memory: read once.
+/// This host's distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`), never a build string, and the memory it may use: read once.
 fn host() -> &'static (String, u64) {
     static HOST: std::sync::OnceLock<(String, u64)> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
@@ -492,7 +492,7 @@ fn host() -> &'static (String, u64) {
             (true, false) => String::new(),
         };
         let os: String = os.chars().filter(|c| c.is_ascii_alphanumeric() || " ._()+/-".contains(*c)).take(64).collect();
-        (os, u64::try_from(platform::contain::host_memory::total()).unwrap_or(0))
+        (os, platform::contain::host_memory::computer().unwrap_or(0))
     })
 }
 
