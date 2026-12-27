@@ -1151,9 +1151,10 @@ impl Service {
                             self.waits_for(&key, &record, &reason, false, &mut waiting);
                             self.engine.waiting(&record.id, Some(reason))?;
                         }
-                        crate::access::Ready::Failed(error) => {
+                        crate::access::Ready::Failed(error, short) => {
                             let (code, reason) = crate::access::code_of(&error);
-                            let failed = self.engine.refuse(&record.id, code, reason.to_owned());
+                            let failure = crate::journal::Failure { needs_bytes: short, ..crate::journal::Failure::machine(code, reason) };
+                            let failed = self.engine.refuse_as(&record.id, failure);
                             if let Some(calls) = &calls { calls.ended(&record.id); }
                             failed?;
                         }

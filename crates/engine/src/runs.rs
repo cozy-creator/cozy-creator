@@ -1297,7 +1297,7 @@ impl Runs {
                     } else {
                         3
                     };
-                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message };
+                    let failure = Failure { status: 3, cause: 7, origin, code: code.into(), message, needs_bytes: 0 };
                     this.service.engine.end_preparation(&run, Outcome::Failed(failure)).map(drop)
                 }
             };
@@ -2354,7 +2354,8 @@ impl Runs {
             false => crate::reclaim::for_models(self.publisher.store())?.free(),
         };
         let lined = fetch.lined(reads, order.0, order.1, free)?;
-        room(lined.account.needs, fetch.cut(&lined))?;
+        let (under_way, cut) = fetch.set_aside(&lined);
+        room(lined.account.needs.saturating_sub(under_way), cut)?;
         for note in &lined.held_back {
             if let Err(error) = self.service.engine.append_warning(id, note) {
                 crate::private_io::warning(&self.service.engine, id, format_args!("{note} ({error})"));
@@ -2466,8 +2467,8 @@ impl Runs {
         };
         let lined = fetch.lined_sized(reads, &sure, &|rank| self.order_guess(id, rank), free)?;
         // What another download under way has taken its room for already isn't asked again (cl-1256).
-        let needed = lined.account.needs.saturating_sub(fetch.under_way(&lined));
-        let cut = fetch.cut(&lined);
+        let (under_way, cut) = fetch.set_aside(&lined);
+        let needed = lined.account.needs.saturating_sub(under_way);
         match ahead {
             false => self.service.room_for(id, needed, cut).map_err(|why| refused("machine_disk_full", why.trim_start_matches("machine_disk_full: ")))?,
             true if needed.saturating_sub(cut) > free => return Err(refused("machine_disk_full", crate::reclaim::no_room(self.publisher.store(), needed))),

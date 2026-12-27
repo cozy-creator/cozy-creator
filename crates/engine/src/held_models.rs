@@ -133,6 +133,11 @@ impl Drop for ModelChange {
     fn drop(&mut self) { changed(); }
 }
 
+/// What moves once the models held under `root` are to be read again.
+pub(crate) fn news(root: &Path) -> (u64, u64) {
+    (CHANGED.load(Ordering::Acquire), moved(root))
+}
+
 /// Where the disk under `root` stands, in hundredths of it free.
 fn moved(root: &Path) -> u64 {
     platform::durable::space(root).map_or(0, |space| space.free / (space.total / 100).max(1))

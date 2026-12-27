@@ -1839,8 +1839,10 @@ impl Runs {
             let Some(mut event) = log.event(event) else { continue };
             if let v1::Event::Outcome(outcome) = &mut event.event {
                 let record = self.record(actor, id)?;
-                if let (Some(reason), Some(account)) = (&mut outcome.reason, record.needs.filter(|account| account.refused)) {
-                    reason.needs_bytes = account.needs;
+                if let Some(reason) = &mut outcome.reason {
+                    let failure = record.failure.as_deref().and_then(|failure| crate::journal::Failure::decode(failure).ok());
+                    let before = record.needs.filter(|account| account.refused).map(|account| account.needs);
+                    reason.needs_bytes = before.or(failure.map(|failure| failure.needs_bytes)).unwrap_or(0);
                 }
                 // All that is stored, whatever this follower was sent.
                 outcome.outputs = self.child_outcome(&record.id)?.outputs;

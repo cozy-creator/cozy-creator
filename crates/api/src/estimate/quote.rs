@@ -456,14 +456,17 @@ fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
     }
 }
 
-/// The bytes of `model` its machine lands on its disk before a call of it runs (cl-1175): none while an idle executor holds it loaded; else
-/// what its held checkpoint lacks (`absent`), whatever a run of it read.
+/// The bytes of `model` its machine still has to find room for on its disk before a call of it runs (cl-1175): none while an idle executor
+/// holds it loaded; else what its held checkpoint lacks (`absent`), whatever a run of it read, but for what is being downloaded of it
+/// already, as one fetched ahead is, which no queue lists (cl-1762).
 fn lands(frame: &StatusFrame, model: &v1::ModelRef) -> u64 {
     let header = header(frame, model);
-    match frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
-        true => 0,
-        false => absent(frame, model).bytes,
+    if frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
+        return 0;
     }
+    let same = |operation: &&v1::Operation| operation.kind == "download" && !model.model.is_empty() && operation.subject.eq_ignore_ascii_case(&model.model);
+    let under_way: u64 = frame.activity.iter().filter(same).map(|operation| operation.bytes_total).sum();
+    absent(frame, model).bytes.saturating_sub(under_way)
 }
 
 /// Each of `job`'s models' `reads` not known yet (cl-967): the most a run of its function read of it on any of `frames`' machines.
@@ -981,6 +984,12 @@ mod tests {
         frame.queue = Some(vec![v1::Queued { bytes_left: 40, ..Default::default() }]);
         let quoted = quote(&frame, 1_000, &asks(22), &References::default()).remove(0);
         assert_eq!((quoted.short_bytes, quoted.fetch_bytes), (2, 22));
+        // Its own model, fetched ahead: that has taken its room and isn't in the list of models yet. Another's is no help.
+        for (subject, short) in [("org/model", 0), ("org/other", 18)] {
+            let coming = v1::Operation { kind: "download".into(), subject: subject.into(), bytes_done: 15, bytes_total: 22, ..Default::default() };
+            let frame = StatusFrame { disk: disk(54), activity: vec![coming], ..frame_with_gpus(1, 1, &[]) };
+            assert_eq!(quote(&frame, 1_000, &asks(22), &References::default())[0].short_bytes, short, "{subject}");
+        }
         // A machine that refused it says what it takes there, until it holds more than then; it says nothing of another machine.
         let told = |worker_id: &str| [EstimateJob { disk: Some(v1::DiskNeeds { worker_id: worker_id.into(), models_bytes: 100, bytes: 30 }), ..asks(22)[0].clone() }];
         for (worker, models_bytes, short) in [("here", 100, 1), ("elsewhere", 100, 0), ("here", 122, 0)] {

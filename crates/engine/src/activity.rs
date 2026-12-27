@@ -397,6 +397,8 @@ impl Drop for Waiting {
             operation.runs.remove(&self.run);
             return;
         }
+        // What came of it is among the store's models from here on, not among what is on its way (`held_models::news`).
+        crate::held_models::changed();
         // Its last wait, its run still named while it is listed this once.
         match operation.listed {
             true => drop(listed.remove(&self.id)),

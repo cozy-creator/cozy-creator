@@ -372,21 +372,13 @@ impl Store {
         let lanes = super::gc::lanes(&uses);
         let count = super::gc::keepers(&lanes);
         let kept: BTreeSet<&str> = count.keys().copied().collect();
-        let mut spare: u64 = objects
+        let spare: u64 = objects
             .iter()
             .filter(|(sha, _)| !kept.contains(sha.as_str()) && !roots.contains(*sha))
             .map(|(_, (length, _))| length)
             .sum::<u64>()
-            + crate::derived::spare(&self.root);
-        let active_partials = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
-        for entry in list(&self.root.join("tmp"))? {
-            if let Some(rest) = entry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("partial-")) {
-                let sha = rest.strip_suffix(".held").unwrap_or(rest);
-                if !active_partials.contains_key(sha) {
-                    spare += fs::metadata(&entry).map(|m| platform::durable::allocated(&m)).unwrap_or(0);
-                }
-            }
-        }
+            + crate::derived::spare(&self.root)
+            + self.cut()?;
         let lanes = lanes
             .iter()
             .map(|lane| RoomLane {
@@ -407,6 +399,16 @@ impl Store {
             .collect();
         let lengths = objects.into_iter().map(|(sha, (length, _))| (sha, length)).collect();
         Ok(Room { lanes, spare, lengths, roots })
+    }
+
+    /// What fetches that were cut have of the disk.
+    pub fn cut(&self) -> Result<u64> {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
+        let cut = |entry: &PathBuf| {
+            let rest = entry.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("partial-"));
+            rest.is_some_and(|rest| !active.contains_key(rest.strip_suffix(".held").unwrap_or(rest)))
+        };
+        Ok(list(&self.root.join("tmp"))?.iter().filter(|entry| cut(entry)).filter_map(|entry| fs::metadata(entry).ok()).map(|m| platform::durable::allocated(&m)).sum())
     }
 
     /// When a collection last removed an object (`stamp_eviction`).
@@ -628,10 +630,14 @@ mod tests {
         let (_writer, store) = super::super::test_store(dir.path());
         let object = |n: u8| ObjectRef { length: SIZE, ..ObjectRef::of(&[n]) };
         let cut = object(9);
-        drop(store.partial(&cut).unwrap());
-        if store.cut(&cut) < SIZE {
+        let open = store.partial(&cut).unwrap();
+        if store.set_aside(&cut) != (SIZE, 0) {
             return; // A disk that sets nothing aside.
         }
+        assert_eq!(store.cut().unwrap(), 0);
+        drop(open);
+        assert_eq!(store.set_aside(&cut), (0, SIZE));
+        assert!(store.cut().unwrap() >= SIZE);
         store.leave_free_of_models(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2);
 
         let together = std::sync::Barrier::new(8);

@@ -814,13 +814,12 @@ impl Store {
         })
     }
 
-    /// How much of the disk an earlier fetch of `object` that was cut has: what fetching it takes less, unless it goes for something else
-    /// (`make_room`). 0 with one under way.
-    pub fn cut(&self, object: &ObjectRef) -> u64 {
-        match self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.contains_key(&object.sha256) {
-            true => 0,
-            false => self.given(&object.sha256).unwrap_or(0).min(object.length),
-        }
+    /// How much of the disk a fetch of `object` has already, which fetching it takes less: one that has it open, be it only to end; and one
+    /// that was cut, whose room may go for something else (`make_room`).
+    pub fn set_aside(&self, object: &ObjectRef) -> (u64, u64) {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let given = self.given(&object.sha256).unwrap_or(0).min(object.length);
+        if active.partials.contains_key(&object.sha256) { (given, 0) } else { (0, given) }
     }
 
     /// The bytes the disk has set aside for the partial of `sha256`. None: it has none, or has just got its name (`install`).

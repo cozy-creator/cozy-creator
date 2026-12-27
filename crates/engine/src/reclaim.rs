@@ -602,6 +602,7 @@ pub(crate) fn room_freed(room: &tensorfs::store::retention::Room, letting: &Lett
 /// What a download may take of what `store` holds: the models it could free (`frees`) with what nothing keeps; on a person's own
 /// computer, where no model goes for another unasked (cl-1762), only the latter (`Store::make_room_for_model`).
 fn reclaimable(store: &crate::storage::Store, letting: &Letting) -> u64 {
+    *MEASURED_CUT.lock().unwrap() = store.cut().unwrap_or(0);
     let Ok(room) = store.room() else { return 0 };
     if store.models_leave() > 0 { room.spare } else { room_freed(&room, letting) }
 }
@@ -609,6 +610,8 @@ fn reclaimable(store: &crate::storage::Store, letting: &Letting) -> u64 {
 static USAGE: Mutex<Option<Usage>> = Mutex::new(None);
 /// The store's free bytes at the last measure.
 static MEASURED_FREE: Mutex<Option<u64>> = Mutex::new(None);
+/// What cut downloads had of the disk as `reclaimable` was last measured.
+static MEASURED_CUT: Mutex<u64> = Mutex::new(0);
 /// The disk's free bytes moved this far from the last measure: what fills it is measured again.
 const USAGE_MOVED: u64 = 64 << 20;
 /// What is asked of the reclaim thread: a whole measure (or the first sweep), and how many asks for `reclaimable` alone came since
@@ -633,6 +636,13 @@ pub(crate) fn usage() -> Option<Usage> {
 pub(crate) fn seen_free(free: u64) {
     if MEASURED_FREE.lock().unwrap().is_some_and(|measured| measured.abs_diff(free) >= USAGE_MOVED) {
         ask();
+    }
+}
+
+/// The same for what cut downloads have, which a download may take: one that is cut moves no free bytes (cl-1762).
+pub(crate) fn seen_cut(cut: u64) {
+    if MEASURED_CUT.lock().unwrap().abs_diff(cut) >= USAGE_MOVED {
+        ask_reclaimable();
     }
 }
 
@@ -845,10 +855,11 @@ const ELSEWHERE: &str = "run it on a rental";
 /// What a person can do on their own computer (cl-1762).
 const WAYS: &str = " Remove models you don't need, free other space, or run it on a rental.";
 
-/// `why`, with `advice` after it unless it has it.
+/// `why`, with `advice` after it unless it has it. Where models leave more free than other files do, that is why.
 pub(crate) fn advised(why: &str, store: &crate::storage::Store, missing: u64) -> String {
     match why.contains(RENT) || why.contains(ELSEWHERE) {
         true => why.to_owned(),
+        false if store.models_leave() > 0 => format!("This computer has no more room for models.{}", advice(store, missing)),
         false => format!("{why}{}", advice(store, missing)),
     }
 }

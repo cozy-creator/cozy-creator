@@ -659,10 +659,13 @@ impl Publisher {
             }
         };
         let stop = stop.cloned().unwrap_or_default();
-        let failed = |e: Refusal| match stop.is_cancelled() {
-            true => canceled(),
-            false => unsigned(source, refused("model_download_failed", e.clone()), &e),
+        let failed = |e: Refusal| match (stop.is_cancelled(), e.code) {
+            (true, _) => canceled(),
+            // Room was asked for before, and another download has taken it since (cl-1762).
+            (false, Code::CAPACITY_EXHAUSTED) => ("machine_disk_full", crate::reclaim::advised(&refused("", e).1, &self.store, 0)),
+            (false, _) => unsigned(source, refused("model_download_failed", e.clone()), &e),
         };
+        let aside = |lacks: &mut dyn Iterator<Item = &ObjectRef>| lacks.map(|o| self.store.set_aside(o)).fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
         let (started, subject) = (Instant::now(), named.shown());
         let failed = |e: Refusal| {
             storage::transport(&self.store, "pull-failed", &subject, &format!("origin={}: {e}", source.origin));
@@ -764,7 +767,8 @@ impl Publisher {
             let lacks = || rest_refs.iter().filter(|o| !self.store.holds(o));
             let absent: u64 = lacks().map(|o| o.length).sum();
             if let Some(room) = room {
-                room(absent, lacks().map(|o| self.store.cut(o)).sum()).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+                let (under_way, cut) = aside(&mut lacks());
+                room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
             }
             let order = origin::priority::with_absent(order, absent);
             let progress = Arc::new(Counted::default());
@@ -833,7 +837,8 @@ impl Publisher {
         let lacks = || chunks.iter().filter(|o| !self.store.holds(o));
         let absent: u64 = lacks().map(|o| o.length).sum();
         if let Some(room) = room {
-            room(absent, lacks().map(|o| self.store.cut(o)).sum()).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
+            let (under_way, cut) = aside(&mut lacks());
+            room(absent.saturating_sub(under_way), cut).map_err(|why| ("machine_disk_full", why.trim_start_matches("machine_disk_full: ").to_owned()))?;
         }
         // Re-band class-0 queued-root pulls (e.g. small LoRA adapters during resolve) by their exact
         // missing bytes so a tiny LoRA never HOL-blocks behind a multi-GiB download (Owner decision 2026-12-13).

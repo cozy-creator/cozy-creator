@@ -5176,8 +5176,10 @@ impl Engine {
 
     /// `fail_unstarted`, by a thread that others wait for: a project's own thread writes it, and until then the run counts as ended.
     pub(crate) fn refuse(self: &Arc<Self>, id: &str, code: &str, reason: impl Into<String>) -> io::Result<()> {
-        let Some(project) = self.of_project(id) else { return self.fail_unstarted(id, code, reason).map(drop) };
-        let failure = crate::journal::Failure::machine(code, reason);
+        self.refuse_as(id, crate::journal::Failure::machine(code, reason))
+    }
+    pub(crate) fn refuse_as(self: &Arc<Self>, id: &str, failure: crate::journal::Failure) -> io::Result<()> {
+        let Some(project) = self.of_project(id) else { return self.fail_as(id, failure).map(drop) };
         self.unwritten_ends.lock().unwrap().entry(self.run_key(id)).or_insert((Outcome::Failed(failure), vec![]));
         self.settle_later(project);
         Ok(())
@@ -6229,6 +6231,24 @@ pub(crate) mod tests {
             }
             assert_eq!(engine.get(&run).unwrap_err().kind(), io::ErrorKind::NotFound, "prepares: {prepares}, commits: {commits}");
         }
+    }
+
+    /// The dispatcher refuses a project's run for which the disk has no more room, and asks no folder: the project's thread writes it with
+    /// what the run still needs (cl-1762).
+    #[test]
+    fn a_projects_run_is_refused_with_what_it_still_needs() {
+        let (_dir, engine, project, was, _) = a_project_to_move();
+        let run = waits_in(&engine, "run", &project_open(&project, &was, 1));
+        let failure = crate::journal::Failure { needs_bytes: 5, ..crate::journal::Failure::machine("machine_disk_full", "no room") };
+        crate::private_journal::for_all(|| engine.refuse_as(&run, failure)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !engine.get(&run).unwrap().state.terminal() {
+            assert!(std::time::Instant::now() < until, "it isn't refused");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let ended = engine.get(&run).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        assert_eq!(crate::journal::Failure::decode(&ended.failure.unwrap()).unwrap().needs_bytes, 5);
     }
 
     /// A run ends while its project's folder is away and nobody has said that it's gone, or while it can't be read: its records stay, and
