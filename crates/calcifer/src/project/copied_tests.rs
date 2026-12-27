@@ -104,11 +104,11 @@ async fn asked(api: &Arc<Api>, root: &FsPath) -> crate::RunId {
 
 /// A run of the project recorded for `machine`, or waiting for one.
 pub(super) fn asked_of(api: &Arc<Api>, root: &FsPath, machine: Option<&str>) -> crate::RunId {
-    asked_as(api, root, machine, None)
+    asked_as(api, root, machine, None, vec![])
 }
 
-/// The same under `key`, which says whether it's a take's.
-fn asked_as(api: &Arc<Api>, root: &FsPath, machine: Option<&str>, key: Option<&str>) -> crate::RunId {
+/// The same under `key`, which says whether it's a take's, with `inputs` for its machine.
+pub(super) fn asked_as(api: &Arc<Api>, root: &FsPath, machine: Option<&str>, key: Option<&str>, inputs: Vec<(::api::ids::Digest, u64)>) -> crate::RunId {
     let project = api.projects.open(api, root).unwrap();
     let store = RunOwner::of(&project, &api.calcifer).store().unwrap();
     let mut bytes = [0u8; 12];
@@ -125,7 +125,7 @@ fn asked_as(api: &Arc<Api>, root: &FsPath, machine: Option<&str>, key: Option<&s
         spec: ::api::machine::RunSpec::default(),
         out_dir: landing(root),
         warnings: vec![],
-        inputs: vec![],
+        inputs,
         wants: None,
         agreed: None,
         stays: vec![],
@@ -724,7 +724,7 @@ async fn a_file_still_to_come_follows_its_moved_project() {
 
 /// A run of the project in `root` that this computer's machine has: a take's, if `key` is one's.
 fn taken(api: &Arc<Api>, root: &FsPath, key: Option<&str>) -> crate::RunId {
-    let id = asked_as(api, root, Some("local"), key);
+    let id = asked_as(api, root, Some("local"), key, vec![]);
     let owner = RunOwner::of(&api.projects.open(api, root).unwrap(), &api.calcifer);
     crate::lock(&api.calcifer.run_owners).insert(id.to_string(), Some(owner.clone()));
     let store = owner.store().unwrap();

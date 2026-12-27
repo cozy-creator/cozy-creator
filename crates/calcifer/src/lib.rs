@@ -4233,8 +4233,9 @@ impl Calcifer {
                 .is_some_and(|frame| frame.node.has_capability(v1::node_cap::CARRIED_OBJECTS));
         for (digest, length) in run.inputs.iter().copied() {
             let room = room.saturating_sub(carried.iter().map(|object: &v1::CarriedObject| object.data.len() as u64).sum());
+            // One that's damaged goes with the others, which says so (`damaged`).
             let read = match carries && length > 0 && length <= CARRIED_EACH.min(room) {
-                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| data.len() as u64 == length),
+                true => tokio::fs::read(input_root.join(hex::encode(digest.bytes()))).await.ok().filter(|data| Digest::of(data) == digest),
                 false => None,
             };
             match read {

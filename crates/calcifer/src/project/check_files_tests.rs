@@ -1,6 +1,6 @@
 //! `cozy status --check-files`, and a run whose input is damaged (cl-1771).
 use super::*;
-use super::{brought_tests::Away, copied_tests::{computer, off, project}};
+use super::{brought_tests::Away, copied_tests::{asked_as, computer, off, project, until}};
 use ::api::calcifer::project::{CheckFiles, DamagedFile, FilesToCheck};
 use ::api::machine as v1;
 
@@ -70,9 +70,36 @@ async fn a_damaged_file_says_which_machine_may_still_have_it() {
     off(&away.api).await;
 }
 
-/// A run whose input is damaged ends and says so, whether its files go together or alone: it isn't sent again for good.
+/// A run whose input is damaged ends, and its reason names the take: the file isn't sent again and again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_damaged_input_ends_its_run() {
+async fn a_run_whose_input_is_damaged_ends() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "a-damaged-input");
+    let api = computer(temp.path());
+    let open = api.projects.open(&api, &root).unwrap();
+    let bytes = vec![7; 300];
+    let made = take(&open, "shot", 1, &bytes);
+    damage(&made, &[0; 300]);
+    let digest = ::api::ids::Digest::of(&bytes);
+    let store = RunOwner::of(&open, &api.calcifer).store().unwrap();
+    // As `stage` leaves it: a second name of the project's file.
+    let staged = store.input_root().unwrap();
+    std::fs::create_dir_all(&staged).unwrap();
+    std::fs::hard_link(&made, staged.join(hex::encode(digest.bytes()))).unwrap();
+    vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
+    let run = asked_as(&api, &root, Some("away"), None, vec![(digest, 300)]);
+    drop(api.projects.store(&api, &open.id).await.unwrap());
+    let row = || store.run(run.as_str()).unwrap().unwrap();
+    until(|| row().state == crate::store::State::Settled).await;
+    let reason = row().reason.unwrap();
+    assert!(reason.code == "input_damaged" && reason.message.contains("shot.1"), "{reason:?}");
+    drop(store);
+    off(&api).await;
+}
+
+/// It's found out whether the files go together or alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_file_is_told_from_one_that_didnt_arrive() {
     let away = Away::of("damaged-input", "text/plain", b"x".to_vec()).await;
     let api = &away.api;
     let (sound, broken) = (take(&away.open, "shot", 1, b"a sound one"), take(&away.open, "shot", 2, b"a broken one"));
