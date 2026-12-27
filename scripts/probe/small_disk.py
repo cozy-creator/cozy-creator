@@ -12,14 +12,15 @@ for side in os.environ.get("SIDES", "rc mine").split():
     for kind in ("encrypted", "plain"):
         for mb in (96, 900):
             shutil.rmtree(T / "projects", ignore_errors=True); vol = Small(T / "projects", mb); tag = f"{side}, {kind}, a disk of {mb} MB"; p = Project(h, f"{side}-{kind}-{mb}", kind == "plain")
+            big = T / "big.json"; big.write_text(json.dumps({"input": "y" * 300000}))
             def go(text, wait=30):
-                t = time.time(); q = h.popen("run", f"{d}/module.wasm/echo", f"input={text}", "--json", cwd=p.dir)
+                t = time.time(); q = h.popen("run", f"{d}/module.wasm/echo", *(["--input", text] if text == big else [f"input={text}"]), "--json", cwd=p.dir)
                 while q.poll() is None and time.time() - t < wait: time.sleep(.2)
-                r = (p.runs() or [{}])[0]; return q, time.time() - t, r
+                r = (p.runs() or [{}])[0]; r.get("status") or say("    no run; it said:", re.sub(r"\s+", " ", "".join(q.communicate(timeout=5) or ()) if q.poll() is not None else "still going")[-700:]); return q, time.time() - t, r
             q, s, r = go("x" * 930); say(f"{tag}: {r.get('status')} after {s:.1f} s", f"{vol.free() * 1000:.0f} MB free", r.get("waiting") or ""); check(f"{tag}: the run is completed", r.get("status") == "completed", (r.get("status"), r.get("waiting"))) if side == "mine" else None
             if q.poll() is None: q.kill(); p.cozy("run", "cancel", r.get("number") or 1)
             if side == "mine" or mb == 900:
-                keep = max(mb / 50 / 1000 / 2, .001); vol.leave(keep); q, s, r = go("y" * 930, 12); say(f"{tag}, {vol.free() * 1000:.1f} MB free: {r.get('status')}, it says:", r.get("waiting") or r.get("reason")); held = r.get("status") not in ("completed", "failed")
+                keep = max(mb / 50 / 1000 / 2, .001); vol.leave(keep); q, s, r = go(big, 12); say(f"{tag}, {vol.free() * 1000:.1f} MB free: {r.get('status')}, it says:", r.get("waiting") or r.get("reason")); held = r.get("status") not in ("completed", "failed")
                 [f.unlink() for f in vol.at.glob("filler*")]; t = time.time()
                 while q.poll() is None and time.time() - t < 60: time.sleep(.3)
                 r = (p.runs() or [{}])[0]; say(f"{tag}: with room again: {r.get('status')} after {time.time() - t:.1f} s"); check(f"{tag}: nearly full it waits and says why, and goes on by itself", held and r.get("status") == "completed", r) if side == "mine" else None; q.poll() is None and q.kill()
