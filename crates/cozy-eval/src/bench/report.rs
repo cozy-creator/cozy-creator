@@ -28,6 +28,7 @@ use strassen_media::{RgbImage, decode_image_file_rgb};
 use super::arms::{self, ArmsCase};
 use super::cache::{BenchCache, eval_cache_key, kernel_ref_cache_key};
 use super::kept;
+use super::words;
 use super::schema::{
     BenchEvalScore, CacheRecord, EXACT_KERNEL_MIN_SSIM, EXACT_REF_KERNEL_ID, GPU_PROFILES,
     KERNEL_SETTINGS, KernelRefComparison, KernelSettingSpec, LOSSY_QUALITY_FLOOR_SSIM,
@@ -976,6 +977,9 @@ pub fn generate_report(
     });
     let comfy_records: Vec<_> = cache.list_records("comfyui")?.into_iter().filter(whole_gpu).collect();
     let versions: BTreeSet<_> = cozy_records.iter().filter_map(|rec| rec.cozy_version.clone()).collect();
+    // A row stands beside no other if nobody knows what its model read, or if that was a name such as `<ref1>`.
+    let (cozy_records, mut apart): (Vec<CacheRecord>, Vec<CacheRecord>) = cozy_records.into_iter().partition(|rec| words::of(rec).is_some());
+    apart.sort_by(|a, b| (&a.cozy_version, &a.model, &a.case_id).cmp(&(&b.cozy_version, &b.model, &b.case_id)));
     let versions = Vec::from_iter(versions);
 
     let model_specs: BTreeMap<String, ModelBenchSpec> = default_model_specs()
@@ -1240,6 +1244,12 @@ pub fn generate_report(
             )
         });
 
+        // The old row stands only beside one whose model read the same.
+        let (old_raw, other_words) = match (old_raw, cur_raw) {
+            (Some(old), Some(cur)) if !words::same(old, cur) => (None, Some(old)),
+            (Some(old), None) if official_pe.or(qwen4_pe).is_some() => (None, Some(old)),
+            _ => (old_raw, None),
+        };
         let Some(sample) = cur_raw.or(old_raw).or(qwen4_pe).or(official_pe) else {
             continue;
         };
@@ -1259,6 +1269,7 @@ pub fn generate_report(
             qwen4_pe.and_then(|r| copy_blob_to_assets(cache, &assets_dir, r, &mut copied_assets));
         let arms = [cur_raw, official_pe, qwen4_pe];
         let kept = arms.map(|rec| kept::of_record(rec?, case, model_specs.get(model)));
+        let other_words = other_words.map(|old| [Some(old), cur_raw].map(|rec| rec.and_then(words::of)));
 
         reg_rows.push(json!({
             "model": model,
@@ -1274,6 +1285,7 @@ pub fn generate_report(
             "qwen4_pe": qwen4_pe.map(|r| record_to_report_json(r, q4_asset, eval_by_record_key.get(&r.cache_key))),
             "official_kept": kept[1],
             "qwen4_kept": kept[2],
+            "other_words": other_words,
         }));
         if case.is_none() {
             continue;
@@ -1430,6 +1442,12 @@ pub fn generate_report(
         };
         if replace {
             slot.insert(ks, rec);
+        }
+    }
+
+    for by_kernel in kernel_groups_map.values_mut() {
+        if let Some(exact) = by_kernel.get(EXACT_REF_KERNEL_ID).copied() {
+            by_kernel.retain(|_, rec| words::same(rec, exact));
         }
     }
 
@@ -1697,6 +1715,8 @@ pub fn generate_report(
             "cache": refreshed_status,
         },
         "integrity_warnings": integrity_warnings,
+        "apart": apart.iter().map(|rec| json!({"model": rec.model, "model_name": model_display_name(&rec.model, &model_specs), "case_id": rec.case_id, "arm": rec.arm,
+            "cozy_version": rec.cozy_version, "gpu_sku": rec.gpu_sku})).collect::<Vec<_>>(),
         "kernel_alerts": kernel_alerts,
         "fal_rows": fal_rows,
         "reg_rows": reg_rows,
@@ -2103,8 +2123,12 @@ function speedBadge(row) {
   return `<span class="badge ${cls}">${row.speed_verdict.toUpperCase()}${row.speedup_vs_comfy ? ` · ${row.speedup_vs_comfy}×` : ''}</span>`;
 }
 
-function renderArmCard(label, rec, kept) {
-  if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">Missing</span></div></div>`;
+// What an empty raw card says: there may be a row that's set aside for its words.
+const absent = (r, version) => r.other_words && version === DATA.old_version ? 'Read other words'
+  : DATA.apart.some(a => a.model === r.model && a.case_id === r.case_id && a.arm === 'raw' && a.cozy_version === version) ? 'Set aside: see Overview' : 'Missing';
+
+function renderArmCard(label, rec, kept, missing = 'Missing') {
+  if (!rec) return `<div class="arm"><div class="arm-title"><span>${esc(label)}</span><span class="badge neutral">${esc(missing)}</span></div></div>`;
   const media = rec.asset
     ? (rec.media_kind === 'video'
         ? `<video controls muted loop src="${esc(rec.asset)}"></video>`
@@ -2177,7 +2201,9 @@ function renderArmCard(label, rec, kept) {
     <h2>Cozy vs ComfyUI Speed Matrix (Cozy / ComfyUI warm median)</h2>
     ${matrixHtml}
     <h2>Kernel Dispatch &amp; Residency Alerts</h2>
-    ${alertsHtml}`;
+    ${alertsHtml}
+    ${DATA.apart.length ? `<h2>Saved Rows Beside No Other</h2><details class="card"><summary>${DATA.apart.length} with pictures: their model read names such as &lt;ref1&gt; in place of its labels, or nobody kept what it read</summary>
+      <pre>${DATA.apart.map(a => esc(`${a.cozy_version ?? 'unknown'} · ${a.model_name} · ${a.case_id} · ${a.arm} · ${a.gpu_sku ?? 'unknown'}`)).join('\n')}</pre></details>` : ''}`;
 })();
 
 (function renderFal() {
@@ -2198,7 +2224,7 @@ function renderArmCard(label, rec, kept) {
         <div class="prompt-box">${esc(r.prompt)}</div>
         ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
         <div class="arm-grid">
-          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy)}
+          ${renderArmCard('Cozy (' + (r.cozy?.cozy_version || DATA.current_version || 'current') + ')', r.cozy, undefined, absent(r, DATA.current_version))}
           ${renderArmCard('fal.ai (' + (r.fal?.fal_endpoint || 'oracle') + ')', r.fal)}
         </div>
       </div>`).join('') : `<div class="empty">No fal.ai comparison records found.</div>`;
@@ -2231,9 +2257,10 @@ function renderArmCard(label, rec, kept) {
         </div>
         <div class="prompt-box">${esc(r.prompt)}</div>
         ${r.refs.length ? `<div class="refs">${r.refs.map(u => `<img src="${esc(u)}" data-zoom-src="${esc(u)}">`).join('')}</div>` : ''}
+        ${r.other_words ? `<details><summary>The old row isn't shown beside this: its model read other words</summary><pre>${r.other_words.map((w, i) => `${i ? 'Current' : 'Old'}: ${esc(w ?? 'no raw row')}`).join('\n\n')}</pre></details>` : ''}
         <div class="arm-grid">
-          ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw)}
-          ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw)}
+          ${renderArmCard('Old Cozy (' + DATA.old_version + ' raw)', r.old_raw, undefined, absent(r, DATA.old_version))}
+          ${renderArmCard('Current Cozy (' + DATA.current_version + ' raw)', r.cur_raw, undefined, absent(r, DATA.current_version))}
           ${renderArmCard('Official / Native PE', r.official_pe, r.official_kept)}
           ${renderArmCard('Qwen-4 PE (Cozy Custom)', r.qwen4_pe, r.qwen4_kept)}
         </div>
@@ -2583,6 +2610,54 @@ mod tests {
             assert_eq!((&row["speed_verdict"], &row["speedup_vs_comfy"]), (&json!("sizes_differ"), &Value::Null), "{case}");
             assert_eq!((&row["cozy"]["width"], &row["comfyui"]["width"]), (&json!(64), &json!(32)), "{case}");
         }
+    }
+
+    /// An old and a current row of a case stand side by side only if their models read the same. One with a name in place of its label, or from
+    /// before rows kept what was read, stands beside none, nor beside fal.ai's.
+    #[test]
+    fn rows_whose_models_read_other_words_arent_set_side_by_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(tmp.path().join("cache")).unwrap();
+        let png = strassen_media::encode_png_rgb(&[90; 32 * 32 * 3], 32, 32).unwrap();
+        let blob = cache.put_blob_bytes(&png, "png").unwrap().1;
+        let put = |case: &str, version: Option<&str>, sent: &str, read: Option<&str>| {
+            let mut rec = base_record(&format!("{case}-{}", version.unwrap_or("fal")), case, version.unwrap_or_default());
+            if version.is_none() {
+                (rec.track, rec.arm, rec.cozy_version) = ("fal".to_owned(), "fal".to_owned(), None);
+            }
+            (rec.prompt_sent, rec.output_blob) = (sent.to_owned(), Some(blob.clone()));
+            rec.ref_paths = if case == "text" { vec![] } else { vec![blob.clone()] };
+            if let Some(read) = read {
+                let record = json!({"result": {"prompt": read}});
+                words::keep(&mut rec.metadata, "flux.3-klein/image", sent, Some(&record));
+            }
+            cache.put_record(&rec).unwrap();
+        };
+        let (old, new) = (Some("0.29.0"), Some("0.30.0"));
+        let typed = "Edit <edit:ref1>: a scarf";
+        put("text", old, "a fox", None);
+        put("text", new, "a fox", Some("a fox"));
+        put("same", old, typed, Some("Edit image 1: a scarf"));
+        put("same", new, typed, Some("Edit image 1: a  scarf\n"));
+        put("before", old, typed, None);
+        put("before", new, typed, Some("Edit image 1: a scarf"));
+        put("other", old, typed, Some("Image 1 with a scarf"));
+        put("other", new, typed, Some("Edit image 1: a scarf"));
+        put("names", new, typed, Some(typed));
+        for case in ["same", "names"] {
+            put(case, None, "Edit the input image: a scarf", None);
+        }
+
+        let cfg = BenchReportConfig { skip_eval: true, ..BenchReportConfig::default() };
+        let summary = generate_report(&cache, &tmp.path().join("report"), &cfg, &BenchScorers::none()).unwrap();
+        let data: Value = serde_json::from_slice(&fs::read(&summary.data_json).unwrap()).unwrap();
+        let row = |tab: &str, case: &str| data[tab].as_array().unwrap().iter().find(|row| row["case_id"] == case).cloned().unwrap_or_default();
+        let pair = |case: &str| (row("reg_rows", case)["old_raw"].is_object(), row("reg_rows", case)["cur_raw"].is_object());
+        assert_eq!(["text", "same", "before", "other", "names"].map(pair), [(true, true), (true, true), (false, true), (false, true), (false, false)]);
+        assert_eq!(row("reg_rows", "other")["other_words"], json!(["Image 1 with a scarf", "Edit image 1: a scarf"]));
+        assert_eq!((row("fal_rows", "same")["cozy"].is_object(), row("fal_rows", "names")["cozy"].is_object()), (true, false));
+        let apart: Vec<_> = data["apart"].as_array().unwrap().iter().map(|row| row["case_id"].as_str().unwrap()).collect();
+        assert_eq!(apart, ["before", "names"]);
     }
 
     #[test]
