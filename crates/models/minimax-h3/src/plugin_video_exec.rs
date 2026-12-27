@@ -4694,12 +4694,16 @@ async fn run_latent_resizer_pass_on_request(
         )?)
         .await?;
     let target_hw = (dst_h_lat, dst_w_lat);
+    // All frames at once is the only way there is, so where that doesn't fit whole it goes in parts.
+    let _ = req.memory_phase(MemoryPhase::MayGoInParts(true));
     let y_dev = req
         .compute(&(&x_dev, &s_dev), |ops, (x, s)| {
             let sc = ops.slot(LATENT_UPSCALER_SLOT)?;
             forward_latent_resizer_3d(&sc, resizer_cfg, x, s, target_hw)
         })
-        .await?;
+        .await;
+    let _ = req.memory_phase(MemoryPhase::MayGoInParts(false));
+    let y_dev = y_dev?;
     let out_h = req.readback(&y_dev).await?;
 
     let out_shape: [usize; 5] = out_h.shape().try_into().map_err(|_| AuthorError::InvalidShape {

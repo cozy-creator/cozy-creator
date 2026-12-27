@@ -18350,6 +18350,8 @@ impl LiveExecBackend {
                 let mut shorter = (0..base.len().min(update.len())).filter(|&axis| base[axis] != update[axis]);
                 if let (Some(axis), None, true) = (shorter.next(), shorter.next(), base.len() == update.len())
                     && axis_starts[axis] + update[axis] <= base[axis]
+                    && base[..axis].iter().product::<usize>() > 1
+                    && (0..base.len()).all(|other| other == axis || axis_starts[other] == 0)
                 {
                     // Rows of a picture lie in one piece for each frame of each channel. All of them go in one copy.
                     let row = base[axis + 1..].iter().product::<usize>() * base_desc.dtype.byte_size();

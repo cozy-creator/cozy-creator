@@ -637,8 +637,8 @@ pub struct AuthorSession {
     fits: HashMap<ExecutableKey, Fit>,
     /// This request's graphs that have [`Ways`].
     ways: HashMap<GraphFingerprint, Ways>,
-    /// Whether this request tries something smaller itself if a step lacks memory (`MemoryPhase::HasSmaller`).
-    pub(super) caller_has_smaller: bool,
+    /// Whether this request's steps may go in parts of the picture's rows (`MemoryPhase::MayGoInParts`).
+    pub(super) may_go_in_parts: bool,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
     draft_head: DraftHead,
@@ -979,7 +979,7 @@ impl AuthorSession {
             ),
             fits: HashMap::new(),
             ways: HashMap::new(),
-            caller_has_smaller: false,
+            may_go_in_parts: false,
             running_fit: true,
             draft_head: DraftHead::default(),
             #[cfg(test)]
@@ -2028,13 +2028,9 @@ impl AuthorSession {
             Err(_) => None,
         };
         let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
-        let (by_heads, by_rows) = (has_groups(graph), has_parts(graph));
+        let (by_heads, by_rows) = (has_groups(graph), self.may_go_in_parts && has_parts(graph));
         let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
-        let parts = [4, 8, 16].into_iter().filter(|_| by_rows && !self.caller_has_smaller).map(|parts| (false, parts));
-        if by_rows && let Some(needs) = least(&plans) {
-            // Else a plan made while the caller had something smaller would stay when it no longer has.
-            chosen_for.start = needs.min(room);
-        }
+        let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (false, parts));
         for (heads, count) in groups.chain(parts) {
             let Some(needs) = least(&plans) else { break };
             if needs <= room {
@@ -2077,7 +2073,7 @@ impl AuthorSession {
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
         self.ways.clear();
-        self.caller_has_smaller = false;
+        self.may_go_in_parts = false;
         self.backend.others_stay = false;
         self.ends_prompt = false;
         let plans = &self.plan_cache.entries;
@@ -2978,24 +2974,23 @@ mod tests {
         assert_eq!(session.plan_cache_misses(), 1);
     }
 
-    /// A decoder whose tiles can still be halved is refused, and halves them, before one of its tiles goes in parts.
+    /// A decoder that has tiles is refused, and takes smaller ones. Only who says that it has nothing smaller goes in parts.
     #[test]
-    fn a_network_goes_in_parts_where_its_caller_has_nothing_smaller() {
+    fn a_network_goes_in_parts_only_where_its_caller_says_so() {
         use crate::exec::parts::tests::{Size, graph};
         let (graph, store) = graph(crate::DType::F32, Size { channels: 64, frames: 9, rows: 64, wide: 32 });
         let mut spec = make_spec(1, 25.0, 1);
         spec.hw_budget.usable_vram_bytes = 1 << 30;
         let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
         session.rebind_weights(store);
-        let norms_and_nodes = |session: &mut AuthorSession| {
+        let nodes_and_bytes = |session: &mut AuthorSession| {
             session.resolve_compiled(&graph).map(|(plans, ..)| (plans.ladder.graph.nodes.len(), plans.ladder.least_bytes().unwrap()))
         };
-        let (whole, needs) = norms_and_nodes(&mut session).unwrap();
+        let (whole, needs) = nodes_and_bytes(&mut session).unwrap();
         session.spec.hw_budget.usable_vram_bytes = needs - 1;
-        session.caller_has_smaller = true;
-        assert!(norms_and_nodes(&mut session).is_err());
-        session.caller_has_smaller = false;
-        let (in_parts, less) = norms_and_nodes(&mut session).unwrap();
+        assert!(nodes_and_bytes(&mut session).is_err());
+        session.may_go_in_parts = true;
+        let (in_parts, less) = nodes_and_bytes(&mut session).unwrap();
         assert!(in_parts > whole && less < needs, "{in_parts} nodes for {whole}, {less} bytes for {needs}");
     }
 
