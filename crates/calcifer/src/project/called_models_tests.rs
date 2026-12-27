@@ -223,16 +223,19 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             assert_eq!(held(&project), waits);
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
-        // One that was asked on the new machine alone waits as well.
+        // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
         reached_by_nobody("for-boat-alone", 4);
         renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
         until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
         api.calcifer.machine_ended("for-boat-alone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
         api.machines.place_unplaced().await;
-        until("it waits too", &|| held(&project).len() == 2 && missed("Boat").is_some()).await;
+        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
+        until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
+        assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
+            this runs without one: render it on a new rental.");
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
-        assert!(project.walker.lock().unwrap().missed.is_empty());
+        assert!(missed("Shot").is_none());
         api.down().await.unwrap();
     });
 }
