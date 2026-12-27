@@ -636,6 +636,8 @@ fn join_copy(
 }
 
 #[cfg(test)]
+mod encoder_tests;
+#[cfg(test)]
 mod rebind_tests;
 #[cfg(test)]
 mod travel_tests;
@@ -3235,75 +3237,26 @@ impl LiveExecBackend {
         }
 
         #[cfg(not(feature = "cuda"))]
-        let _ = (allow_graph_capture, has_distributed_ulysses);
-
-        #[cfg(feature = "cuda")]
         {
-            let has_weight_h2d = plan
-                .schedule
-                .iter()
-                .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
-            let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
-            // An output that leaves goes to memory made for this run, which a graph captured now couldn't find next time.
-            let capturable = self.config.enable_cuda_graphs && graph.leaving.is_empty();
-
-            // Distributed Ulysses SP (`world_size > 1`): route through per-segment CUDA graphlets
-            // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
-            // so EVERY inter-attention ComputeRun gets full planner-verified `ScheduleOptPlan`
-            // fusions (Pass B fused Modulate+INT8 quant, Pass E segmented broadcast / gate_residual,
-            // SwiGLU fusion), the plan's kept receipt, and CUDA Graphlet replay (`cr-469`), while
-            // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
-            if has_distributed_ulysses {
-                let capture_enabled = allow_graph_capture && capturable;
-                return self.execute_cuda_streaming_graphlets_with_bindings(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    build_ordered,
-                    capture_enabled,
-                );
-            }
-
-            // Unified CUDA FullResident execution: route FullResident CUDA plans through the
-            // exact same fused compute schedule whether CUDA graph capture is enabled or disabled
-            // (eager mode or non-capture-safe prefill/verify) so eager and CUDA-graph replay
-            // execute under an identical precision/fusion policy (`cr-445`).
-            if plan.residency_mode == ResidencyMode::FullResident && !has_weight_h2d {
-                let capture_enabled =
-                    allow_graph_capture && capturable && all_capture_safe;
-                return self.execute_cuda_graphed_with_bindings(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    build_ordered,
-                    capture_enabled,
-                );
-            }
-
-            if allow_graph_capture
-                && self.config.enable_cuda_graphs
-                && (has_weight_h2d
-                    || matches!(
-                        plan.residency_mode,
-                        ResidencyMode::PartialResidentPin { .. }
-                            | ResidencyMode::FullDoubleBuffered { .. }
-                            | ResidencyMode::SingleSlot
-                    ))
-            {
-                return self.execute_cuda_streaming_graphlets_with_bindings(
-                    graph,
-                    plan,
-                    inputs,
-                    output_bindings,
-                    build_ordered,
-                    capturable,
-                );
-            }
+            let _ = (allow_graph_capture, has_distributed_ulysses);
+            execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
         }
 
-        execute_plan_inner(graph, plan, self, inputs, output_bindings, build_ordered)
+        // Every plan runs the steps it merges, captured or not: unmerged they'd round otherwise, and what's computed would
+        // depend on how much room there was, or on whether graphs are captured (`cr-445`, `cr-699`).
+        #[cfg(feature = "cuda")]
+        {
+            // An output that leaves goes to memory made for this run, which a graph captured now couldn't find next time.
+            let captures = allow_graph_capture && self.config.enable_cuda_graphs && graph.leaving.is_empty();
+            let whole = plan.residency_mode == ResidencyMode::FullResident
+                && !plan.schedule.iter().any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
+            if whole && !has_distributed_ulysses {
+                let captures = captures && plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
+                return self.execute_cuda_graphed_with_bindings(graph, plan, inputs, output_bindings, build_ordered, captures);
+            }
+            // In parts between the copies of streamed blocks, and between NCCL's collectives, which run on `comm_stream` (`cr-469`).
+            self.execute_cuda_streaming_graphlets_with_bindings(graph, plan, inputs, output_bindings, build_ordered, captures)
+        }
     }
 
     fn load_host_weight_ref(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {

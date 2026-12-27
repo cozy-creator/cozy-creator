@@ -3960,6 +3960,15 @@ impl OpGraph {
         rooms.collect()
     }
 
+    /// Whether it reads a text once, as an encoder does: its attention keeps nothing for a next step.
+    pub(crate) fn reads_once(&self) -> bool {
+        let mut keeps = self.nodes.iter().filter_map(|node| match node.op {
+            OpKind::KvAttention { has_prefix, .. } => Some(has_prefix),
+            _ => None,
+        });
+        keeps.next() == Some(false) && !keeps.any(|keeps| keeps)
+    }
+
     /// The packed weights of every mixture, how many experts they are, and its slots.
     pub(crate) fn expert_weights(&self) -> impl Iterator<Item = (&MoeExpertWeights, usize, Option<&ExpertSlots>)> + Clone {
         self.nodes.iter().filter_map(|node| match &node.op {

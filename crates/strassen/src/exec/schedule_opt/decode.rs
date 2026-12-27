@@ -738,9 +738,10 @@ pub fn estimate_full_resident_decode_scratch(
     }))
 }
 
-/// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing.
+/// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing, and for a text
+/// that's read once: only a whole plan has this room, and an encoder's states mustn't depend on which plan it got.
 pub fn full_resident_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
-    if arena.target == ExecTarget::CpuRef {
+    if arena.target == ExecTarget::CpuRef || graph.reads_once() {
         return DecodeScratchPlan::default();
     }
     decode_scratch(graph, graph.nodes.iter().zip(&arena.kernel_choices).map(|(node, choice)| (node, choice.kernel_id.as_str())))
@@ -4339,13 +4340,9 @@ pub(super) fn plan_analyzed_fusions(
         if add_d.dtype != DType::Bf16 || f32_val_slot.contains_key(&outs_add[0].0) {
             continue;
         }
+        // Not into the next block: where blocks are streamed its norm's weight isn't there yet, and every plan has to round alike.
         let mut op_norm = idx + 1;
-        while op_norm < end_op
-            && (base.skip_ops.contains(&op_norm)
-                || get_compute(op_norm).is_some_and(|(n, _, _, _, _)| {
-                    matches!(n.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_))
-                }))
-        {
+        while op_norm < end_op && base.skip_ops.contains(&op_norm) {
             op_norm += 1;
         }
         if !in_range(op_norm)

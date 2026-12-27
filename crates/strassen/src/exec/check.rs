@@ -4019,15 +4019,8 @@ fn verify_decode_fusions(
             return Err(err(&sub, "op_norm must follow op_add".to_owned()));
         }
         for mid in (op_add + 1)..ar.op_norm {
-            if opt.skip_ops.contains(&mid) {
-                continue;
-            }
-            let (nm, _, _, _, _, _) = compute_at(mid, &sub)?;
-            if !matches!(nm.op, OpKind::BlockEnter(_) | OpKind::BlockExit(_)) {
-                return Err(err(
-                    &sub,
-                    format!("illegal op {mid} ({:?}) between Add and RmsNorm", nm.op.tag()),
-                ));
+            if !opt.skip_ops.contains(&mid) {
+                return Err(err(&sub, format!("op {mid} stands between Add and RmsNorm")));
             }
         }
         let (n_norm, _, _, _, _, _) = compute_at(ar.op_norm, &sub)?;

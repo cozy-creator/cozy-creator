@@ -1879,7 +1879,7 @@ pub fn plan_residency_ladder_with_policy(
         let decode_scratch_vmm = if mode == ResidencyMode::FullResident && tiers.is_empty() {
             let bytes = full_resident_decode_scratch(graph, tier_arena).total_bytes();
             let need = round_vmm_window(bytes)?;
-            let fits = checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap;
+            let fits = bytes > 0 && checked_add_u64(peak_total, need, "peak + decode scratch")? <= cap;
             if fits {
                 rounding += need - bytes;
             }
