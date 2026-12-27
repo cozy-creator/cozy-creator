@@ -193,6 +193,7 @@ impl Runs {
             crate::sealed_vault::within_scope(scope.to_owned(), || {
                 let _ = self.service.engine.reconcile();
                 let _ = crate::objects::restore(&self.service.engine);
+                self.service.engine.finish_purges();
                 if let Some(pool) = self.service.pool() {
                     let _ = pool.wasm_packages().sweep_stale_leases_in_current_scope(&self.service.engine, Some(scope));
                 }

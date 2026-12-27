@@ -19,6 +19,7 @@ mod compute_machine;
 mod cozy;
 mod display_label;
 mod doing;
+mod elsewhere;
 mod enhance;
 mod eta;
 mod events;
@@ -946,7 +947,7 @@ impl Calcifer {
         if !owners.get(owner.project_id()).is_some_and(|open| open.is(&owner)) { owners.insert(owner.project_id().into(), owner.open(false, known)); }
     }
 
-    fn owner_of(&self, id: &str) -> Option<project::RunOwner> {
+    pub(crate) fn owner_of(&self, id: &str) -> Option<project::RunOwner> {
         lock(&self.project_owners).get(id).and_then(project::OpenProject::owner)
     }
 
