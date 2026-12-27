@@ -10,7 +10,7 @@ pub use strassen_media::tiling::{
     CausalTemporalWindow as TemporalWindow, LatentStats, TileGridPlan, blend_f32, concat_axis_f32,
     f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    stitch_tiles_f32,
 };
 
 use crate::Result;

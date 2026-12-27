@@ -105,6 +105,12 @@ pub fn live_host_admission_allows(bytes: usize) -> bool {
     host_admission_allows(host_ledger::admission(&now), bytes)
 }
 
+/// How much of `bytes` the machine has no RAM for right now, less the OS reserve.
+pub fn live_host_shortage(bytes: u64) -> u64 {
+    let room = host_ledger::admission(&host_ledger::budget());
+    if room == i64::MAX { 0 } else { bytes.saturating_add_signed(room.saturating_neg()) }
+}
+
 /// Whether the machine has enough RAM for what is in it right now, less the OS reserve.
 pub fn live_host_ram_suffices() -> bool {
     host_ledger::admission(&host_ledger::budget()) >= 0

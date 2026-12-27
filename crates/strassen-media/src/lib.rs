@@ -173,14 +173,14 @@ pub use resize::{
 };
 pub use tiling::{
     AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow,
-    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan,
+    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan, TileNumbers, TileRow,
     blend_f32, blend_temporal_windows, compute_tile_ranges, concat_axis_f32,
     crossfade_rgb8_overlap, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
     round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, temporal_blend_weights,
+    stitch_tiles_f32, temporal_blend_weights,
     tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
