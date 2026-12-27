@@ -1449,7 +1449,7 @@ impl Objects {
                 format!(
                     "This machine's disk doesn't have room for this {} file.{}",
                     crate::reclaim::size(length),
-                    crate::reclaim::advice(storage.root(), length)
+                    crate::reclaim::measure(storage.root()).map_or_else(|_| String::new(), |disk| crate::reclaim::fuller(&disk, length))
                 ),
             ),
             _ => refusal,

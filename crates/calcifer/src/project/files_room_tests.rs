@@ -198,6 +198,54 @@ fn a_waiting_render_goes_to_the_machines_named_now() {
     });
 }
 
+/// A machine that refuses a render as its disk has no room for the models, though its quote had counted less, leaves it waiting, not failed:
+/// for as much room as that machine says it takes. It's sent again once there is (cl-1762).
+#[test]
+fn a_render_its_machine_has_no_disk_room_for_waits_for_it() {
+    deep(async {
+        const GIB: u64 = 1 << 30;
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _vault) = stage(root.path(), 1 << 50);
+        let free = |free: u64| {
+            let mut frame = api.machines.frame("rental").unwrap();
+            frame.node.worker_id = "rental's".into();
+            frame.disk = Some(v1::Disk { total_bytes: 500 * GIB, free_bytes: free * GIB, reserve_bytes: 50 * GIB, ..Default::default() });
+            api.machines.stream_test_frame("rental", frame);
+            api.calcifer.machine_changed();
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(300), waited).await.unwrap_or_else(|_| panic!("never: {what}"));
+        };
+        free(75);
+        let nodes = json!({"nodes": {"shot": {TOOL: {"prompt": "A boat leaves."}, "rewriter": "off"}}});
+        let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(nodes.to_string()))).await.unwrap().0;
+        assert!(applied.errors.is_empty() && applied.conflicts.is_empty(), "{applied:?}");
+        let ask = serde_json::from_value(json!({"names": ["shot"], "on": ["rental"]})).unwrap();
+        super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+        let sent = || project.folder.walk_now().unwrap().pending.values().map(|pending| pending.run).find(|run| *run > 0);
+        until("it's sent", &|| sent().is_some()).await;
+
+        let (first, store) = (sent().unwrap(), api.projects.store(&api, &project.id).await.unwrap());
+        let run = store.run_by_number(first).unwrap().unwrap();
+        store.place(run.id.as_str(), "rental").unwrap();
+        store.mark_sent(run.id.as_str(), "rental").unwrap();
+        store.accept(run.id.as_str(), "rental", &v1::RunState { id: run.id.to_string(), number: run.number, state: "preparing".into(), ..Default::default() }).unwrap();
+        let reason = v1::Reason { code: "machine_disk_full".into(), message: "The models for this take 28GB.".into(), needs_bytes: 26 * GIB, ..Default::default() };
+        let refused = v1::Outcome { status: "failed".into(), reason: Some(reason), ..Default::default() };
+        api.calcifer.publish(&run.id, store.settle(run.id.as_str(), &refused, 1).unwrap());
+
+        let short = || project.walker.lock().unwrap().unable.values().next().map(|held| held.offer.short_bytes);
+        until("it waits for the room", &|| short() == Some(GIB)).await;
+        assert!(sent().is_none() && project.jobs.board().ended.is_none());
+        assert!(project.folder.lock().unwrap().asset("shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
+        free(76);
+        until("it's sent again", &|| sent().is_some_and(|run| run != first)).await;
+        api.down().await.unwrap();
+    });
+}
+
 /// Asked for again on a machine that's still starting, or on any, a waiting render goes there as a new one would (cl-1676): what
 /// held it back on the first machine no longer does.
 #[test]

@@ -1868,6 +1868,7 @@ fn execute_in_process_scoped(
                 engine.finish(
                     id,
                     Outcome::Failed(Failure {
+                        needs_bytes: 0,
                         status: 2,
                         cause: 1,
                         origin: 2,
@@ -2000,6 +2001,7 @@ fn execute_in_process_scoped(
                 engine.finish(
                     id,
                     Outcome::Failed(Failure {
+                        needs_bytes: 0,
                         status: 2,
                         cause: 1,
                         origin: 1,
@@ -2043,6 +2045,7 @@ fn execute_in_process_scoped(
                         engine.finish(
                             id,
                             Outcome::Failed(Failure {
+                                needs_bytes: 0,
                                 status: 2,
                                 cause: 1,
                                 origin: 2,
@@ -2128,6 +2131,7 @@ fn execute_in_process_scoped(
             engine.finish(
                 id,
                 Outcome::Failed(Failure {
+                    needs_bytes: 0,
                     status: 2,
                     cause: 1,
                     origin,

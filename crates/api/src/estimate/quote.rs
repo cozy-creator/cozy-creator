@@ -456,14 +456,17 @@ fn fetches(frame: &StatusFrame, function: &str, model: &v1::ModelRef) -> Fetch {
     }
 }
 
-/// The bytes of `model` its machine lands on its disk before a call of it runs (cl-1175): none while an idle executor holds it loaded; else
-/// what its held checkpoint lacks (`absent`), whatever a run of it read.
+/// The bytes of `model` its machine still has to find room for on its disk before a call of it runs (cl-1175): none while an idle executor
+/// holds it loaded; else what its held checkpoint lacks (`absent`), whatever a run of it read, but for what is being downloaded of it
+/// already, as one fetched ahead is, which no queue lists (cl-1762).
 fn lands(frame: &StatusFrame, model: &v1::ModelRef) -> u64 {
     let header = header(frame, model);
-    match frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
-        true => 0,
-        false => absent(frame, model).bytes,
+    if frame.node.resident.iter().any(|resident| resident.checkpoints.contains(&header)) {
+        return 0;
     }
+    let same = |operation: &&v1::Operation| operation.kind == "download" && !model.model.is_empty() && operation.subject.eq_ignore_ascii_case(&model.model);
+    let under_way: u64 = frame.activity.iter().filter(same).map(|operation| operation.bytes_total).sum();
+    absent(frame, model).bytes.saturating_sub(under_way)
 }
 
 /// Each of `job`'s models' `reads` not known yet (cl-967): the most a run of its function read of it on any of `frames`' machines.
@@ -652,7 +655,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
     let mut assigned_vram_by_fn: HashMap<String, usize> = HashMap::new();
     let mut warm: HashSet<String> = queue.iter().map(|root| root.function.clone()).filter(|function| !function.is_empty()).collect();
     // What a download may take on its disk, and what its queue still brings into it.
-    let room = frame.disk.as_ref().map_or(u64::MAX, v1::Disk::room);
+    let lacks = |bytes| frame.disk.as_ref().map_or(0, |disk| disk.lacks(bytes));
     let mut coming: u64 = queue.iter().map(|root| root.bytes_left).sum();
     let lost = frame.gpus.iter().any(|gpu| !gpu.out_of_service.is_empty());
     // Each code's install, once, after those ahead of it.
@@ -767,8 +770,13 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // sent there, so none of them starts to download. Judged by what the machine lands before the run, never by what a run read.
         let coming_here = |model: &&v1::ModelRef| !line.lands.contains_key(&model.model);
         let lands: u64 = job.models.iter().filter(coming_here).map(|model| lands(frame, model)).sum();
-        if lands.saturating_add(coming) > room {
-            quote.short_bytes = lands.saturating_add(coming) - room;
+        // What it said itself they take, as long as it holds no more than then: a hundredth more is what it read to say so.
+        let told = job.disk.as_ref().filter(|told| told.worker_id == frame.node.worker_id && frame.node.models_bytes <= told.models_bytes + told.bytes / 100);
+        let lands = told.map_or(lands, |told| lands.max(told.bytes));
+        // One that brings nothing is short of nothing, however little is free.
+        let short = if lands > 0 { lacks(lands.saturating_add(coming)) } else { 0 };
+        if short > 0 {
+            (quote.short_bytes, quote.fetch_bytes) = (short, lands);
             quote.refusal = refused("machine_disk_full", "its disk has no room for its models".into());
             asked.push((None, quote));
             continue;
@@ -959,6 +967,35 @@ mod tests {
             let quoted = quote(&machine(room), 1_000, &asks(files), &refs).remove(0);
             assert_eq!(quoted.fits, fits, "{room:?} {files}");
             assert_eq!(quoted.refusal.map(|refusal| refusal.code), (!fits).then(|| MEMORY_SMALL.to_owned()));
+        }
+    }
+
+    /// Under what a disk keeps free, what is missing of that counts too (cl-1762); what brings nothing goes on.
+    #[test]
+    fn a_disk_under_its_reserve_is_short_of_that_too() {
+        let disk = |free_bytes| Some(v1::Disk { total_bytes: 500, free_bytes, reserve_bytes: 50, ..Default::default() });
+        let asks = |bytes| [EstimateJob { models: vec![v1::ModelRef { checkpoint: "sha256:a".into(), bytes, model: "org/model".into(), ..Default::default() }], ..sample_job(0) }];
+        for (free, bytes, short) in [(80, 22, 0), (72, 22, 0), (71, 22, 1), (34, 22, 38), (34, 0, 0)] {
+            let quoted = quote(&StatusFrame { disk: disk(free), ..frame_with_gpus(1, 1, &[]) }, 1_000, &asks(bytes), &References::default()).remove(0);
+            assert_eq!((quoted.short_bytes, quoted.fits), (short, short == 0), "{free} {bytes}");
+        }
+        // What comes ahead of it takes room too, and isn't its own.
+        let mut frame = StatusFrame { disk: disk(110), ..frame_with_gpus(1, 1, &[]) };
+        frame.queue = Some(vec![v1::Queued { bytes_left: 40, ..Default::default() }]);
+        let quoted = quote(&frame, 1_000, &asks(22), &References::default()).remove(0);
+        assert_eq!((quoted.short_bytes, quoted.fetch_bytes), (2, 22));
+        // Its own model, fetched ahead: that has taken its room and isn't in the list of models yet. Another's is no help.
+        for (subject, short) in [("org/model", 0), ("org/other", 18)] {
+            let coming = v1::Operation { kind: "download".into(), subject: subject.into(), bytes_done: 15, bytes_total: 22, ..Default::default() };
+            let frame = StatusFrame { disk: disk(54), activity: vec![coming], ..frame_with_gpus(1, 1, &[]) };
+            assert_eq!(quote(&frame, 1_000, &asks(22), &References::default())[0].short_bytes, short, "{subject}");
+        }
+        // A machine that refused it says what it takes there, until it holds more than then; it says nothing of another machine.
+        let told = |worker_id: &str| [EstimateJob { disk: Some(v1::DiskNeeds { worker_id: worker_id.into(), models_bytes: 100, bytes: 30 }), ..asks(22)[0].clone() }];
+        for (worker, models_bytes, short) in [("here", 100, 1), ("elsewhere", 100, 0), ("here", 122, 0)] {
+            let mut frame = StatusFrame { disk: disk(79), ..frame_with_gpus(1, 1, &[]) };
+            (frame.node.worker_id, frame.node.models_bytes) = ("here".into(), models_bytes);
+            assert_eq!(quote(&frame, 1_000, &told(worker), &References::default())[0].short_bytes, short, "{worker} {models_bytes}");
         }
     }
 

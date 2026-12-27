@@ -890,6 +890,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
                 None => refused,
             });
         }
+        runs.service.let_go_of(&model);
         let result = runs.service.engine.store.remove_cached_model(&model)
             .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
         if result.removed {

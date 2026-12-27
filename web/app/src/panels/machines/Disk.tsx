@@ -1,6 +1,6 @@
 import type { Machine, MachineStatus } from "../../api/calcifer"
 import { Section } from "../common"
-import { bytes } from "../format"
+import { diskBytes as bytes } from "../format"
 
 /** Nearly full (cl-1100, cl-1175): its room for downloads (free past what Cozy keeps free, with the models nothing uses, which a download
  *  clears) is less than its usual models need, as Calcifer judges it. Null when it isn't, or doesn't say. */
@@ -56,8 +56,7 @@ export function Disk({ machine, status }: { machine: Machine; status: MachineSta
       )}
       {full && (
         <p className="disk-full">
-          Nearly full: {bytes(full.room)} of room for models, and its usual models need {bytes(full.needs)}. A render whose models don't fit
-          waits: {machine.kind === "rental" ? "rent a machine with a bigger disk" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer`}, or render on a new rental.
+          Nearly full: there's room for {bytes(full.room)} of models{status.disk_leaves_bytes ? `, as Cozy leaves ${bytes(status.disk_leaves_bytes)} free` : ""}. A render whose models don't fit waits: {machine.kind === "rental" ? "rent a machine with a bigger disk" : `free up space on ${machine.kind === "local" ? "this" : "that"} computer`}, or render on a new rental.
         </p>
       )}
     </Section>
