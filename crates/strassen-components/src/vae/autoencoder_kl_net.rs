@@ -24,7 +24,7 @@ use tensorfs::format::{Component, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
 use strassen::diffusion::convert_bytes_to_f32;
-use crate::vae::vae_bf16_fallback_slot;
+use crate::vae::{in_fp16_or_bf16, vae_bf16_fallback_slot};
 use crate::{Error, Result};
 
 fn default_in_channels() -> u64 {
@@ -530,12 +530,12 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
 /// Mount a `cozytensors/2` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
 /// `store` under `slot`:
 /// - For `AutoencoderKLFlux2` (`vae_cfg.variant == VaeVariant::Flux2`, including BN-stripped
-///   variants such as Ideogram 4.6, `cr-709`): aligns non-BN weights lazily to
+///   variants such as Ideogram 4.6, `cr-709`): converts non-BN weights once to
 ///   `WeightEncoding::F16` (zero-copy for native F16 checkpoints; `+17.30 dB` PSNR over BF16 with
-///   `>202×` headroom below `65,504`) AND registers a zero-RAM lazy `BF16` fallback slot under
-///   [`vae_bf16_fallback_slot`] so any extreme non-finite FP16 encode/decode retries cleanly in BF16.
+///   `>202×` headroom below `65,504`) AND registers a `BF16` slot for [`in_fp16_or_bf16`] under
+///   [`vae_bf16_fallback_slot`], which costs nothing until it's read.
 /// - For non-Flux2 `AutoencoderKL` checkpoints (e.g. SDXL): preserves native BF16/F16 weights
-///   verbatim and lazily casts F32 non-BN weights to BF16 so CUDA `group_norm` binds cleanly.
+///   verbatim and converts F32 non-BN weights once to BF16 so CUDA `group_norm` binds cleanly.
 /// - Mounts exact F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm parameters on both the
 ///   primary and BF16 fallback slots when `cfg.has_batch_norm` and `bn.running_mean`/`bn.running_var`
 ///   are present.
@@ -576,15 +576,14 @@ pub fn mount_autoencoder_kl_slot(
 
     let fallback_slot = (vae_cfg.variant == VaeVariant::Flux2).then(|| vae_bf16_fallback_slot(slot));
     if let Some(ref fb_slot) = fallback_slot {
-        // Register lazy BF16 fallback BEFORE casting primary to F16 so F32 checkpoints cast
-        // directly F32 -> BF16 on demand without double rounding and with 0 B RAM at mount.
+        // Before the slot's own weights are converted, so that these come from the checkpoint's and are rounded once.
         store.mount_cast_slot(fb_slot, slot, WeightEncoding::Bf16, |k| {
             !k.starts_with("bn.")
         })?;
-        store.mount_cast_slot(slot, slot, WeightEncoding::F16, |k| !k.starts_with("bn."))?;
+        store.convert_slot(slot, WeightEncoding::F16, |k| !k.starts_with("bn."))?;
     } else {
-        // Non-Flux2 (e.g. SDXL): CUDA `group_norm` supports BF16/FP16 only; lazily cast F32
-        // non-BN weights to BF16 while preserving native BF16/F16 weights verbatim.
+        // Non-Flux2 (e.g. SDXL): CUDA `group_norm` supports BF16/FP16 only, so F32 non-BN weights go to BF16 and native
+        // BF16/F16 ones stay verbatim.
         let stored_f32: std::collections::BTreeSet<&str> = comp
             .tensors
             .iter()
@@ -592,9 +591,7 @@ pub fn mount_autoencoder_kl_slot(
             .map(|t| t.key.as_str())
             .collect();
         if !stored_f32.is_empty() {
-            store.mount_cast_slot(slot, slot, WeightEncoding::Bf16, |k| {
-                stored_f32.contains(k)
-            })?;
+            store.convert_slot(slot, WeightEncoding::Bf16, |k| stored_f32.contains(k))?;
         }
     }
 
@@ -955,18 +952,6 @@ fn is_oom_or_infeasible(err: &AuthorError) -> bool {
     )
 }
 
-fn bf16_fallback_slot_if_fp16(
-    req: &Request<'_>,
-    vae_slot: &str,
-    probe_key: &str,
-) -> Option<String> {
-    if req.weight_encoding(Some(vae_slot), probe_key) != Some(WeightEncoding::F16) {
-        return None;
-    }
-    let fb = vae_bf16_fallback_slot(vae_slot);
-    (req.weight_encoding(Some(&fb), probe_key) == Some(WeightEncoding::Bf16)).then_some(fb)
-}
-
 async fn encode_autoencoder_kl_nchw_on_slot<'r>(
     req: &mut Request<'r>,
     rgb_dev: &Tensor<'r>,
@@ -1043,26 +1028,12 @@ pub async fn encode_autoencoder_kl_nchw_adaptive<'r>(
 ) -> AuthorResult<Tensor<'r>> {
     cfg.validate()?;
     let rgb_dev = req.import(rgb_nchw).await?;
-    let latent_nchw = encode_autoencoder_kl_nchw_on_slot(req, &rgb_dev, vae_slot, cfg).await?;
-    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "encoder.conv_in.weight")
-        && !req.readback(&latent_nchw).await?.is_finite()
-    {
-        drop(latent_nchw);
-        tracing::warn!(
-            slot = vae_slot,
-            fallback_slot = %fb_slot,
-            "AutoencoderKLFlux2 FP16 encode produced non-finite values; retrying in BF16"
-        );
-        let retry = encode_autoencoder_kl_nchw_on_slot(req, &rgb_dev, &fb_slot, cfg).await?;
-        if !req.readback(&retry).await?.is_finite() {
-            return Err(AuthorError::InvalidOp {
-                op: "encode_autoencoder_kl_nchw_adaptive".into(),
-                detail: "AutoencoderKLFlux2 encode produced non-finite values in both FP16 and BF16".into(),
-            });
-        }
-        return Ok(retry);
-    }
-    Ok(latent_nchw)
+    in_fp16_or_bf16(req, vae_slot, "encoder.conv_in.weight", "AutoencoderKL's encoder", async |req, slot| {
+        let latent = encode_autoencoder_kl_nchw_on_slot(req, &rgb_dev, slot, cfg).await?;
+        let finite = req.readback(&latent).await?.is_finite();
+        Ok((latent, finite))
+    })
+    .await
 }
 
 async fn decode_autoencoder_kl_nchw_tiled<'r>(
@@ -1168,29 +1139,12 @@ pub async fn decode_autoencoder_kl_nchw_adaptive<'r>(
             detail: format!("expected non-empty 4D NCHW latent, got {shape:?}"),
         });
     }
-    let host = decode_autoencoder_kl_nchw_on_slot(req, latent_nchw, vae_slot, cfg).await?;
-    if host.is_finite() {
-        return Ok(host);
-    }
-    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight") {
-        tracing::warn!(
-            slot = vae_slot,
-            fallback_slot = %fb_slot,
-            "AutoencoderKLFlux2 FP16 decode produced non-finite pixels; retrying in BF16"
-        );
-        let retry = decode_autoencoder_kl_nchw_on_slot(req, latent_nchw, &fb_slot, cfg).await?;
-        if !retry.is_finite() {
-            return Err(AuthorError::InvalidOp {
-                op: "decode_autoencoder_kl_nchw_adaptive".into(),
-                detail: "AutoencoderKLFlux2 decode produced non-finite pixels in both FP16 and BF16".into(),
-            });
-        }
-        return Ok(retry);
-    }
-    Err(AuthorError::InvalidOp {
-        op: "decode_autoencoder_kl_nchw_adaptive".into(),
-        detail: "AutoencoderKLFlux2 decode produced non-finite pixels".into(),
+    in_fp16_or_bf16(req, vae_slot, "decoder.conv_in.weight", "AutoencoderKL's decoder", async |req, slot| {
+        let host = decode_autoencoder_kl_nchw_on_slot(req, latent_nchw, slot, cfg).await?;
+        let finite = host.is_finite();
+        Ok((host, finite))
     })
+    .await
 }
 
 /// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
@@ -1253,29 +1207,12 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<HostTensor> {
     cfg.validate()?;
-    let host = decode_flux2_tokens_on_slot(req, tokens, rows, cols, vae_slot, cfg).await?;
-    if host.is_finite() {
-        return Ok(host);
-    }
-    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight") {
-        tracing::warn!(
-            slot = vae_slot,
-            fallback_slot = %fb_slot,
-            "AutoencoderKLFlux2 FP16 token decode produced non-finite pixels; retrying in BF16"
-        );
-        let retry = decode_flux2_tokens_on_slot(req, tokens, rows, cols, &fb_slot, cfg).await?;
-        if !retry.is_finite() {
-            return Err(AuthorError::InvalidOp {
-                op: "decode_flux2_tokens_adaptive".into(),
-                detail: "AutoencoderKLFlux2 decode produced non-finite pixels in both FP16 and BF16".into(),
-            });
-        }
-        return Ok(retry);
-    }
-    Err(AuthorError::InvalidOp {
-        op: "decode_flux2_tokens_adaptive".into(),
-        detail: "AutoencoderKLFlux2 decode produced non-finite pixels".into(),
+    in_fp16_or_bf16(req, vae_slot, "decoder.conv_in.weight", "AutoencoderKLFlux2's decoder", async |req, slot| {
+        let host = decode_flux2_tokens_on_slot(req, tokens, rows, cols, slot, cfg).await?;
+        let finite = host.is_finite();
+        Ok((host, finite))
     })
+    .await
 }
 
 fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
@@ -1731,7 +1668,7 @@ mod tests {
         let cfg = mount_autoencoder_kl_slot(&store, "vae", ck, "vae").unwrap();
         assert!(cfg.has_batch_norm);
 
-        // Flux2 primary slot lazily aligns all non-BN dense weights to F16 (`cr-709`).
+        // Flux2's own slot has all non-BN dense weights in F16 (`cr-709`).
         assert_eq!(
             store.resolve("vae", "decoder.conv_out.weight").unwrap().encoding,
             WeightEncoding::F16
@@ -1940,6 +1877,20 @@ mod tests {
                 req, rgb_ht, "vae", &cfg,
             ))?;
             let enc_out = block_on_ready(req.readback(&enc_dev))?;
+
+            // 4. A convolution that cuDNN doesn't take in FP16 goes the same way; one that BF16 doesn't take either is said.
+            let declined = || PlanError::KernelDeclined { kernel_id: "cudnn_conv2d_f16_ex".into(), node_name: "conv_in".into() };
+            let probe = "decoder.conv_in.weight";
+            let on = block_on_ready(in_fp16_or_bf16(req, "vae", probe, "a decoder", async |_, slot| match slot {
+                "vae" => Err(AuthorError::Exec(declined().into())),
+                slot => Ok((slot.to_owned(), true)),
+            }))?;
+            assert_eq!(on, "vae_bf16");
+            let err = block_on_ready(in_fp16_or_bf16(req, "vae", probe, "a decoder", async |_, _| {
+                Err::<((), bool), _>(AuthorError::Plan(declined()))
+            }))
+            .unwrap_err();
+            assert!(err.is_declined(), "{err}");
             Ok::<_, AuthorError>((raw_finite, dec_out, enc_out))
         })
         .unwrap();

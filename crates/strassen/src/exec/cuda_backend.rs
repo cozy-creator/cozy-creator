@@ -9104,8 +9104,8 @@ fn causal_pad3d_reference(x: &[f32], x_shape: &[usize], [n, t, h, w, c]: [usize;
     // One pixel beyond an edge is the second one inside it, or nothing.
     let inside = |at: usize, before: usize, size: usize| {
         let mirrored = at.abs_diff(before);
-        let mirrored = if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored };
-        (padding.mirror || (before..before + size).contains(&at)).then_some(mirrored)
+        (padding.mirror || (before..before + size).contains(&at))
+            .then(|| if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored })
     };
     let mut out = Vec::with_capacity(n * t * h * w * c);
     for at in 0..n * t * h * w {
@@ -12785,9 +12785,11 @@ impl LiveExecBackend {
                     *stride,
                     *padding,
                 );
-                f16_conv2d_workspace_bytes(cudnn)
-                    .map(|b| b as u64)
-                    .ok_or_else(|| Error::Unsupported("cuDNN f16 conv2d declined".into()))
+                let bytes = f16_conv2d_workspace_bytes(cudnn).ok_or_else(|| PlanError::KernelDeclined {
+                    kernel_id: choice.kernel_id.clone(),
+                    node_name: node.name.clone(),
+                })?;
+                Ok(bytes as u64)
             }
             (
                 "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
@@ -17117,9 +17119,9 @@ impl LiveExecBackend {
                             .conv2d_f16_cudnn_bytes(
                                 batch, c_in, h_in, w_in, c_out, *kernel, *stride, *padding,
                             )
-                            .ok_or_else(|| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: "cuDNN FP16 Conv2d declined shape".to_owned(),
+                            .ok_or_else(|| PlanError::KernelDeclined {
+                                kernel_id: "cudnn_conv2d_f16_ex".to_owned(),
+                                node_name: node.name.clone(),
                             })?;
                         let (scratch_span, ws_span) =
                             f16_conv2d_cudnn_spans(need, len).ok_or_else(|| ExecError::Backend {

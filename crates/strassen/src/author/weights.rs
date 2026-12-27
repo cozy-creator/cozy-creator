@@ -1274,6 +1274,63 @@ impl CheckpointWeightStore {
         Ok(self)
     }
 
+    /// Convert each dense-float weight of `slot` that `should_convert` to `encoding`, by up to eight threads, and keep it: for
+    /// weights that go to the card again and again. A slot that's rarely read takes [`Self::mount_cast_slot`], which converts at
+    /// each load and keeps nothing.
+    pub fn convert_slot(
+        &self,
+        slot: &str,
+        encoding: WeightEncoding,
+        should_convert: impl Fn(&str) -> bool,
+    ) -> AuthorResult<&Self> {
+        let held: Vec<(String, WeightEntry)> = {
+            let st = self.state.read().unwrap_or_else(|e| e.into_inner());
+            if !st.slots.contains(slot) {
+                return Err(AuthorError::UnknownSlot { slot: slot.to_owned() });
+            }
+            let keys: BTreeSet<&String> = (st.entries.keys().chain(st.overrides.keys()))
+                .filter(|(s, _)| s == slot)
+                .map(|(_, key)| key)
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| Some((key.clone(), st.get(slot, key)?.clone())))
+                .filter(|(key, entry)| {
+                    let from = entry.meta.encoding;
+                    from != encoding && dense_float_elem_bytes(from).is_some() && should_convert(key)
+                })
+                .collect()
+        };
+        let convert = |(key, entry): &(String, WeightEntry)| -> AuthorResult<Vec<u8>> {
+            let (source, from) = match &entry.source {
+                EntrySource::CastDense { inner, src_encoding, .. } => (inner.as_ref(), *src_encoding),
+                source => (source, entry.meta.encoding),
+            };
+            Ok(cast_dense_float_bytes(load_raw_source(source, key)?, from, encoding, key)?)
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(held.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let converted = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        std::iter::from_fn(|| held.get(next.fetch_add(1, Ordering::Relaxed)))
+                            .map(|weight| Ok((weight, convert(weight)?)))
+                            .collect::<AuthorResult<Vec<_>>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                .collect::<AuthorResult<Vec<_>>>()
+        })?;
+        for ((key, entry), bytes) in converted.into_iter().flatten() {
+            let meta = WeightMeta { bytes: bytes.len() as u64, encoding, shape: entry.meta.shape.clone() };
+            self.insert_entry(slot.to_owned(), key.clone(), meta, bytes)?;
+        }
+        Ok(self)
+    }
+
     /// Mount a lazy dense-float (`F32`/`F16`/`Bf16`) cast view of `src_slot` under `dst_slot`.
     ///
     /// For every tensor in `src_slot` where `should_cast(&key)` returns `true` and the weight is
@@ -1524,8 +1581,10 @@ impl CheckpointWeightStore {
         bytes: Vec<u8>,
     ) -> AuthorResult<&Self> {
         let meta = WeightMeta::new(bytes.len() as u64, encoding).with_shape(shape);
-        let slot = slot.into();
-        let key = key.into();
+        self.insert_entry(slot.into(), key.into(), meta, bytes)
+    }
+
+    fn insert_entry(&self, slot: String, key: String, meta: WeightMeta, bytes: Vec<u8>) -> AuthorResult<&Self> {
         let (affects_adapters, cache) = {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             st.slots.insert(slot.clone());
@@ -4859,6 +4918,19 @@ mod tests {
         let vals = [1.0009765625_f32, -2.5, 100_000.0, 0.125];
         store.insert_f32("vae", "decoder.conv_in.weight", [4], &vals).unwrap();
         store.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+
+        // A slot converted once keeps its weights, and gives a view made before it the checkpoint's own.
+        let kept = CheckpointWeightStore::new();
+        kept.insert_f32("vae", "decoder.conv_in.weight", [2, 2], &vals).unwrap();
+        kept.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+        kept.mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |k| !k.starts_with("bn.")).unwrap();
+        kept.convert_slot("vae", WeightEncoding::F16, |k| !k.starts_with("bn.")).unwrap();
+        let converted = kept.resolve("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!((converted.encoding, converted.bytes, converted.shape), (WeightEncoding::F16, 8, Some(vec![2, 2])));
+        assert_eq!(kept.read_f32("vae", "decoder.conv_in.weight").unwrap()[0], vals[0]);
+        assert_eq!(kept.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(kept.read_f32("vae_bf16", "decoder.conv_in.weight").unwrap()[2], 99_840.0);
+        assert!(kept.convert_slot("other", WeightEncoding::F16, |_| true).is_err());
 
         // Cast primary slot in-place F32 -> F16 (excluding `bn.*`), then build BF16 fallback from it.
         // Because `mount_cast_slot` unwraps `CastDense`, the BF16 fallback casts directly from raw F32

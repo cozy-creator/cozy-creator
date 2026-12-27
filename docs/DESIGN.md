@@ -893,16 +893,17 @@ Three bottlenecks were resolved in `cr-469`: (1) `cozy-model-catalog` `minimax-h
 | **`M3` 15 s Turbo (`109,130` tok)** | — *(ComfyUI FP8+Sol ref: `53.6 s` D / `19.4 s` S)* | `133.92 s` E2E (`18.87 s` D / `9.01 s` S) | **`78.00 s` warm** (`9.71 s` D / `4.70 s` S) | **`1.935×` (`96.8%` `2→4`)** (`5.52×` D / `4.13×` S vs ComfyUI `1× H100`) | `W2` vs `W4`: `SSIM 0.898 / 30.98 dB` |
 | **`M4` 5 s 30-step (`37,771` tok)** | — | — | **`65.96 s` E2E** (`48.67 s` DiT; `1.59 s` D / `1.02 s` S) | `1,428` graphlet replays, `20.2 GiB` peak/GPU | Clean 30-step full quality |
 
-#### F. `cr-709` & `cr-702` FP16 VAE Precision Defaults, Planned `cudnn_conv2d_f16_planned` & Non-Finite BF16 Fallback (`narsus`, RTX PRO 4500 Blackwell `sm120`)
+#### F. The precision of the picture VAEs (`cr-709`, `cr-702`)
 
-`OpKind::Conv2d` for `DType::Fp16` binds to `cudnn_conv2d_f16_ex` and routes its 256-B aligned `(nhwc_scratch, workspace)` split through Strassen's planner slice (`conv2d_f16_cudnn_bytes` + `cudnn_conv2d_f16_planned`), eliminating transient `TransientCudnnScratch` allocations during the `Ready -> Running` window with zero CUDA kernel ABI changes. Backed by full `vae_sweep` activation-range & F32-reference PSNR measurements on `sm120`:
+FP16 keeps three bits more than BF16, so a decoded picture is nearer to F32, and overflows above 65,504. Each FP16 VAE therefore has a second slot, `<slot>_bf16`, which costs nothing until it's read: a result that isn't finite, or a 2D convolution cuDNN doesn't take in FP16, runs again there (`vae::in_fp16_or_bf16`). SeedVR2, whose convolutions are 3D, does so for each tile, and only for a result that isn't finite. The FP16 weights are converted once when the VAE is mounted and kept (`CheckpointWeightStore::convert_slot`). FP16 `Conv2d` runs on cuDNN in the workspace its plan has for it (`cudnn_conv2d_f16_planned`) and has no other kernel. The first figures are from an RTX PRO 4500, `sm120`, with one portrait, one cut-out and one blank picture. The ranges are from an RTX 4090, `sm89`: eight pictures at 1 MP, SeedVR2's at 1080p, Klein's also two at 4 MP, against PyTorch in F32. The worst of each is a chessboard of single pixels.
 
-| VAE & Checkpoint | Peak Abs (Enc / Dec) | Headroom vs `65,504` | Decode vs F32 (`BF16` → `FP16`) | Default Policy (`cr-709`) |
+| VAE | here | its makers | decoded, against F32 (BF16, FP16) | highest value (encoder, decoder) |
 |---|---|---|---|---|
-| **`AutoencoderKLFlux2`** (`flux-3-klein`, `ideogram-4-6`) | `281.6` / `323.7` | `>202×` (`0` non-finite) | `61.80 dB` → **`79.10 dB` (`+17.30 dB`)** | **`FP16`** primary + zero-RAM lazy `vae_bf16` non-finite fallback (`mount_cast_slot`) |
-| **`H3ViTDecoder` Image** (`minimax-h3-image`, `p-h3-image`) | `61.0` / `288.6` | `>227×` (`0` non-finite) | `69.39 dB` (`66.53 ms`) → **`72.41 dB` (`59.57 ms`, `-10.5%`)** | **`full_fp16_blocks`** on unquantized image decoders (`post_quant_conv`/`proj_in`/`norm_out`/`proj_out` `F32`; quantized & video decoders unchanged) |
-| **`AutoencoderKLQwenImage21`** (`qwen-image-2`, `texture-fix-vae@0.3.0`) | `<= 48.3` / `<= 55.5` | `>1,180×` (`0` non-finite) | `54.86` → **`73.36 dB`** opaque; `47.45` → **`60.58 dB`** RGBA; `38.47` → **`55.88 dB`** flat-zero (`+13.1 to +18.5 dB`) | **`FP16`** primary + zero-RAM lazy `vae_bf16` non-finite fallback (guards legacy `qwen-image-2.1@0.1.0` RGBA) |
-| **`SeedVR2 CausalVideoVAE`** (`seedvr2-7b@0.1.1`) | `5,864` / `16,318` | `4.01×` (`0` non-finite) | `60.22 dB` → **`79.11 dB` (`+18.89 dB`)** | **`FP16`** primary + zero-RAM lazy `vae_bf16` tile-level non-finite fallback |
+| `AutoencoderKLFlux2`, FLUX.3 Klein | FP16 | F32 (BFL `flux-3-image-klein` `bfc8889a44`, `src/flux3/pipeline.py:54`; Diffusers `flux3.md:26`) | 61.8 dB, 79.1 dB; 45.4 to 64.3, 62.7 to 81.5 | 324, 388 |
+| the same, Ideogram 4.6 | FP16 | BF16 (`ideogram4.6` `8d4685de27`, `run_inference.py:277`; Diffusers `pipeline_ideogram4_6.py:66`) | as above | as above |
+| `AutoencoderKLQwenImage21`, `texture-fix-vae@0.3.0` | FP16 | BF16 (Diffusers `qwenimage21.md:26`) | opaque 54.9 dB, 73.4 dB; RGBA 47.5 dB, 60.6 dB; 31.7 to 68.4, 48.9 to 84.4 | 52, 56; `qwen-image-2.1@0.1.0` overflows on transparent pictures, up to 3.7 million (`cr-728`) |
+| SeedVR2's `CausalVideoVAE` | FP16, as before | BF16 | 60.2 dB, 79.1 dB; 47.8 to 61.3, 64.4 to 79.7 | 7,158, 20,729: three times below the limit |
+| H3's picture decoder (H3-Image, P-H3-Image) | the weights' type; the sum from block to block, `norm1/2` and `scale1/2` in F32 (`cr-666`) | H3-Image the same (Diffusers `autoencoder_kl_minimax_h3_image.py:527`); P-H3-Image only the encoder, `quant_conv` and `proj_out` in F32 (`autoencoder_kl_p_image_oss.py:509`) | | |
 
 ---
 

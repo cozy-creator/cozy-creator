@@ -429,8 +429,7 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                                 ))
                             })?;
                         store
-                            .mount_cast_slot(
-                                VAE_COMPONENT_NAME,
+                            .convert_slot(
                                 VAE_COMPONENT_NAME,
                                 strassen::exec::WeightEncoding::F16,
                                 |_| true,

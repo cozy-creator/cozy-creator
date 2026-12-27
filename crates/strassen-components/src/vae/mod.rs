@@ -8,10 +8,42 @@
 pub mod autoencoder_kl_net;
 pub mod qwen_image_net;
 
-/// Conventional lazy BF16 fallback weight slot paired with a primary FP16 VAE slot (`cr-709`).
+use strassen::exec::WeightEncoding;
+use strassen::prelude::{AuthorError, AuthorResult, Request};
+
+/// The slot that holds an FP16 VAE's weights in BF16, for [`in_fp16_or_bf16`].
 #[inline]
 pub fn vae_bf16_fallback_slot(slot: &str) -> String {
     format!("{slot}_bf16")
+}
+
+/// What `run` makes on `slot`, a VAE. An FP16 one whose values outgrow the type, or that has a convolution cuDNN doesn't take in it,
+/// runs again on its BF16 slot. `run` says beside its result whether it's finite.
+pub(crate) async fn in_fp16_or_bf16<'r, T>(
+    req: &mut Request<'r>,
+    slot: &str,
+    probe_key: &str,
+    what: &str,
+    run: impl AsyncFn(&mut Request<'r>, &str) -> AuthorResult<(T, bool)>,
+) -> AuthorResult<T> {
+    let not_finite = || AuthorError::InvalidOp { op: what.to_owned(), detail: "it produced values that aren't finite".into() };
+    let failed = match run(req, slot).await {
+        Ok((made, true)) => return Ok(made),
+        Ok((_, false)) => not_finite(),
+        Err(err) if err.is_declined() => err,
+        Err(err) => return Err(err),
+    };
+    let fallback = vae_bf16_fallback_slot(slot);
+    if req.weight_encoding(Some(slot), probe_key) != Some(WeightEncoding::F16)
+        || req.weight_encoding(Some(&fallback), probe_key) != Some(WeightEncoding::Bf16)
+    {
+        return Err(failed);
+    }
+    tracing::warn!(slot, fallback = %fallback, "{what} in FP16: {failed}; it runs again in BF16");
+    match run(req, &fallback).await? {
+        (made, true) => Ok(made),
+        (_, false) => Err(not_finite()),
+    }
 }
 
 pub use autoencoder_kl_net::{
@@ -25,8 +57,8 @@ pub use qwen_image_net::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_LATENTS_MEAN, QWEN_IMAGE_RGB_LATENTS_STD,
     QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
     QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_SCALE_FACTOR, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD,
-    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_bf16,
-    mount_qwen_image_vae_fp16, postprocess_decoded_nchw_f32, qwen_image_vae_decode,
+    QwenImage21VaeConfig, QwenImageVaeConfig, QwenImageVaeVariant, mount_qwen_image_vae_fp16,
+    postprocess_decoded_nchw_f32, qwen_image_vae_decode,
     qwen_image_vae_decode_packed_on_request, qwen_image_vae_decode_raw, qwen_image_vae_encode,
     qwen_image_vae_encode_moments, qwen_image_vae_encode_packed_on_request,
 };
