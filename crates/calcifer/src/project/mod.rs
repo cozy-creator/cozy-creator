@@ -12,7 +12,7 @@ mod canvas;
 mod chat;
 mod chat_fit;
 mod check_files;
-pub(crate) use check_files::damaged_file;
+pub(crate) use check_files::unless_sound;
 mod chat_line;
 mod chat_work;
 pub(crate) mod code;
@@ -1048,6 +1048,16 @@ impl Holding {
                 Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
+        }
+    }
+
+    /// That file and its hash, remembered in `memo`, for `field` of a run: a damaged one isn't taken.
+    pub(crate) async fn sound_file(&self, field: &str, written: &str, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Some(path) = self.file(written).await? else { return Ok(None) };
+        let digest = api::digests::of(memo, &path)?;
+        match check_files::named_for(&path).filter(|saved| *saved != digest) {
+            Some(saved) => Err(check_files::damaged(field, &path, &saved)),
+            None => Ok(Some((path, digest))),
         }
     }
 

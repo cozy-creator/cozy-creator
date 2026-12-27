@@ -131,18 +131,16 @@ impl Terms {
         }
     }
 
-    /// The file `text` names by content or as sent, here now, and its digest; none when it names none.
-    async fn file(&self, text: &str) -> Result<Option<(PathBuf, Digest)>, Error> {
+    /// The file `text` names by content or as sent, here now, and its digest, for `field`; none when it names none.
+    async fn file(&self, field: &str, text: &str) -> Result<Option<(PathBuf, Digest)>, Error> {
         let held = |digest: Digest| self.held(&digest).map(|path| (path, digest));
         if let Some(found) = text.parse().ok().and_then(held) {
             return Ok(Some(found));
         }
-        if let Some(path) = match &self.project {
-            Some(project) => project.file(text).await?,
-            None => None,
-        } {
-            let digest = api::digests::of(self.digests.as_deref(), &path)?;
-            return Ok(Some((path, digest)));
+        if let Some(project) = &self.project
+            && let Some(found) = project.sound_file(field, text, self.digests.as_deref()).await?
+        {
+            return Ok(Some(found));
         }
         Ok(match self.sent(text) {
             Some(Sent::File(digest)) => held(digest),
@@ -387,7 +385,7 @@ impl Binder<'_> {
                 return Err(shape());
             }
             let text = value.as_str().ok_or_else(shape)?;
-            let Some((path, digest)) = self.terms.file(text).await? else {
+            let Some((path, digest)) = self.terms.file(&format!("{name}'s {kind}"), text).await? else {
                 return Err(usage("reference_file_missing", format!("references: {name}'s {kind}, {text}, isn't a file sent with this run or one Cozy has."))
                     .remedy("A relative path in an --input file starts at that file's folder; one on the command line starts at the working directory."));
             };
@@ -887,7 +885,7 @@ impl Binder<'_> {
                 let remote = resolved.machine.is_some().then_some(resolved);
                 (path, digest, sniffed, remote)
             } else {
-                let (path, digest) = match (self.terms.file(&named).await?, self.terms.sent(&named)) {
+                let (path, digest) = match (self.terms.file(&field, &named).await?, self.terms.sent(&named)) {
                     (Some(found), _) => found,
                     (None, Some(Sent::Tree(_))) => return Err(invalid("asset_not_a_file", format!("{field}: {named} is a folder, not a file"))),
                     (None, Some(Sent::File(_))) | (None, None) if named.starts_with("sha256:") || self.terms.sent(&named).is_some() => {

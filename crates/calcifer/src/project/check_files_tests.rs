@@ -87,6 +87,9 @@ async fn a_run_whose_input_is_damaged_ends() {
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::hard_link(&made, staged.join(hex::encode(digest.bytes()))).unwrap();
     vault::locking_tests::silent_machine(&api, "away", temp.path().join("away.key")).await;
+    // As every engine does, it takes small files together.
+    let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..Default::default() };
+    api.machines.stream_test_frame("away", v1::StatusFrame { node, ..Default::default() });
     let run = asked_as(&api, &root, Some("away"), None, vec![(digest, 300)]);
     drop(api.projects.store(&api, &open.id).await.unwrap());
     let row = || store.run(run.as_str()).unwrap().unwrap();
@@ -94,6 +97,25 @@ async fn a_run_whose_input_is_damaged_ends() {
     let reason = row().reason.unwrap();
     assert!(reason.code == "input_damaged" && reason.message.contains("shot.1"), "{reason:?}");
     drop(store);
+    off(&api).await;
+}
+
+/// `cozy run` with a project's file by its hash takes a sound one, and says the same of a damaged one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_by_hand_takes_no_damaged_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "damaged-by-hand");
+    let api = computer(temp.path());
+    let open = api.projects.open(&api, &root).unwrap();
+    let file = take(&open, "shot", 4, b"what it was");
+    let sha256 = ::api::ids::Digest::of(b"what it was");
+    let holding = Holding::new(api.calcifer.clone(), root.clone());
+    let memo = temp.path().join("digests");
+    let ask = || async { holding.sound_file("image", &sha256.to_string(), Some(&memo)).await };
+    assert_eq!(ask().await.unwrap().unwrap(), (file.clone(), sha256));
+    damage(&file, b"what is it?");
+    let why = ask().await.unwrap_err();
+    assert!(why.code == "input_damaged" && why.message.starts_with("image can't be used: the file of shot.4 is damaged on this computer (files/"), "{why:?}");
     off(&api).await;
 }
 
@@ -115,7 +137,7 @@ async fn a_damaged_file_is_told_from_one_that_didnt_arrive() {
         send(&sound, b"a sound one").await.unwrap();
         let ended = send(&broken, b"a broken one").await.unwrap_err();
         let crate::link::LinkError::Refused { code, message, remedy, next } = ended else { panic!("{ended:?}") };
-        assert_eq!((code.as_str(), remedy.as_deref()), ("input_damaged", Some("Render shot.2 again, or put a sound copy of the file in its place")));
+        assert_eq!((code.as_str(), remedy.as_deref()), ("input_damaged", Some("Render shot.2 again, or put a sound copy of the file in its place.")));
         assert!(message.starts_with("image can't be used: the file of shot.2 is damaged on this computer (files/") && next == ["cozy status --check-files"], "{message}");
     }
     off(api).await;

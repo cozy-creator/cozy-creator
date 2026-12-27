@@ -402,19 +402,9 @@ struct Lacking {
 /// Why no machine takes the file at `path`: it doesn't hold the bytes it was saved with. Asked again, the same ones would go again, for
 /// good. None: it does, or it can't be read now.
 async fn damaged(digest: Digest, path: &Path, name: &str) -> Option<LinkError> {
-    let (path, digest) = (path.to_owned(), digest.to_string());
-    let (file, of) = tokio::task::spawn_blocking(move || project::damaged_file(&path, &digest)).await.ok()??;
-    let (whose, again) = match of.first() {
-        None => (String::new(), "Add it again".to_owned()),
-        Some(first) if first.starts_with("run ") => (format!(" of {first}"), format!("Do {first} again")),
-        Some(first) => (format!(" of {}", of.join(" and ")), format!("Render {first} again")),
-    };
-    Some(LinkError::Refused {
-        code: "input_damaged".into(),
-        message: format!("{name} can't be used: the file{whose} is damaged on this computer ({file}). Its bytes aren't the ones it was saved with"),
-        remedy: Some(format!("{again}, or put a sound copy of the file in its place")),
-        next: vec!["cozy status --check-files".into()],
-    })
+    let (path, name) = (path.to_owned(), name.to_owned());
+    let why = tokio::task::spawn_blocking(move || project::unless_sound(&name, &path, &digest)).await.ok()??;
+    Some(LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() })
 }
 
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).

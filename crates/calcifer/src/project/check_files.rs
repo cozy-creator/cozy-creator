@@ -1,6 +1,6 @@
 //! Whether a project's files still hold the bytes they're named for (`cozy status --check-files`, cl-1771). It reads, and changes nothing.
 use super::*;
-use ::api::calcifer::project::{CheckFiles, DamagedFile, FilesChecked, FilesToCheck};
+use ::api::{calcifer::project::{CheckFiles, DamagedFile, FilesChecked, FilesToCheck}, ids::Digest};
 
 /// What one request reads, or one file larger than that: whoever asks shows how far it is after each.
 const TURN: u64 = if cfg!(test) { 8 } else { 256 << 20 };
@@ -70,13 +70,32 @@ fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
     lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
 }
 
-/// Which file the one staged at `path` is, `sha256`, and what of its project it's of, if it's damaged. None: it isn't, or can't be read now.
-pub(crate) fn damaged_file(path: &FsPath, sha256: &str) -> Option<(String, Vec<String>)> {
-    if folder::hash(path).ok()? == sha256 { return None; }
-    let named = || {
+/// Why the file at `path`, saved as `sha256`, can't be what a run reads as `name`: it's damaged. None: it isn't, or can't be read now.
+pub(crate) fn unless_sound(name: &str, path: &FsPath, sha256: &Digest) -> Option<Error> {
+    (folder::hash(path).ok()? != sha256.to_string()).then(|| damaged(name, path, sha256))
+}
+
+/// The hash that the file at `path` of a project is named by. None: it isn't named by one.
+pub(super) fn named_for(path: &FsPath) -> Option<Digest> {
+    path.parent().filter(|dir| dir.ends_with(folder::FILES))?;
+    format!("sha256:{}", path.file_stem()?.to_str()?).parse().ok()
+}
+
+/// The file at `path`, saved as `sha256`, is damaged, so `name` of a run can't be read: which file of its project it is, of what, and what helps.
+pub(super) fn damaged(name: &str, path: &FsPath, sha256: &Digest) -> Error {
+    let sha256 = sha256.to_string();
+    let known = || {
         let root = vault::logical(&source_project(path).ok()??);
         let lock = Folder::at(&vault::resolve_path(&root).ok()?).lock().ok()?;
-        Some((lock.files.get(sha256)?.path.clone(), used_by(&lock, sha256)))
+        Some((lock.files.get(&sha256)?.path.clone(), used_by(&lock, &sha256)))
     };
-    Some(named().unwrap_or_else(|| (path.display().to_string(), vec![])))
+    let (file, of) = known().unwrap_or_else(|| (path.display().to_string(), vec![]));
+    let (whose, again) = match of.first() {
+        None => (String::new(), "Add it again".to_owned()),
+        Some(first) if first.starts_with("run ") => (format!(" of {first}"), format!("Do {first} again")),
+        Some(first) => (format!(" of {}", of.join(" and ")), format!("Render {first} again")),
+    };
+    Error::new(Kind::Validation, "input_damaged", format!("{name} can't be used: the file{whose} is damaged on this computer ({file}). Its bytes aren't the ones it was saved with."))
+        .remedy(format!("{again}, or put a sound copy of the file in its place."))
+        .next("cozy status --check-files")
 }
