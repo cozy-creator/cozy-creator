@@ -308,7 +308,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
         let wants = doing.asks.unwrap_or_else(|| Wants { what: functions::meant(&call.name, &arguments), ..Wants::default() });
         // Their no stands until they write again.
         if wants.of.values().any(|name| refused.contains(&(call.name.clone(), name_key(name)))) {
-            let output = format!("The person said no to this: {}. They weren't asked again.", wants.what);
+            let output = format!("Not done: the person said no to this: {}. They weren't asked again.", wants.what);
             return keep(project, answer, &call.id, did(Did::failed(output, "Not asked again: you said no"))).map(|_| true);
         }
         project.folder.act(|| match owed(project, answer, call, false)? {
@@ -322,9 +322,9 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
             Some(Asked::Yes) => {}
             Some(asked) => {
                 let stopped = |call: &&Called| now.work.asked.get(&call.id).is_some_and(|asked| *asked != Asked::Yes);
-                let last = now.turn.own().all(|other| other.id == call.id || now.turn.did.contains_key(&other.id));
-                let left: Vec<String> = now.turn.own().filter(|_| last).filter(stopped).flat_map(|call| functions::boxes_given(&Value::String(call.arguments.clone()))).collect();
-                return keep(project, answer, &call.id, did(asked.not_done(&what, &left))).map(|_| true);
+                let last = now.turn.own().filter(stopped).all(|other| other.id == call.id || now.turn.did.contains_key(&other.id));
+                let named = now.turn.own().filter(|_| last).filter(stopped).flat_map(|call| functions::boxes_given(&Value::String(call.arguments.clone())));
+                return keep(project, answer, &call.id, did(asked.not_done(&what, &functions::still_there(project, named)?))).map(|_| true);
             }
             None => return judged(api, project, answer, now).await,
         }
