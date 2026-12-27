@@ -99,7 +99,7 @@ export function selectActiveEnhancedEntry(
 ): EnhancedEntry | undefined {
   if (!modelKey || !basis || enhancerMode === "off") return undefined
   const held = lookupEnhancedForModelKey(enhancedMap, modelKey)
-  if (!held || held.active === false) return undefined
+  if (!held || held.active !== true) return undefined
   if (held.rewriter !== enhancerMode) return undefined
   // One saved without a length and sound stands for any (`basis_holds`, cr-675).
   const plus = basis.indexOf("+")
@@ -265,6 +265,7 @@ export function EnhancedPromptDrawer({
     if (!tool || serverTool !== tool) return
     if (tool === prevToolRef.current) return
     prevToolRef.current = tool
+    setNote(null)
     if (enhancerMode === "off" || waits || !prompt.trim() || !store.projectId) return
     if (entry) {
       lastRequestedRef.current = reqKey

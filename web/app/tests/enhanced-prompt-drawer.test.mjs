@@ -110,6 +110,11 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
         basis: "basis-3",
         rewriter: "qwen4",
       },
+      "p-h3-image/generate": {
+        prompt: "Inactive wire entry with omitted active field must never be returned.",
+        basis: "basis-4",
+        rewriter: "qwen4",
+      },
     }
 
     // Switched optimistically from minimax-h3-image to qwen-image-2 while basis is still basis-1:
@@ -118,9 +123,9 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       selectActiveEnhancedEntry(enhancedMap, "qwen-image-2/image", "basis-1", "qwen4"),
       undefined,
     )
-    // Switched to a model with no enhanced entry yet while basis is still basis-1:
+    // Switched to a model with no active enhanced entry (omitted active on wire = inactive):
     assert.equal(
-      selectActiveEnhancedEntry(enhancedMap, "p-h3-image/generate", "basis-1", "qwen4"),
+      selectActiveEnhancedEntry(enhancedMap, "p-h3-image/generate", "basis-4", "qwen4"),
       undefined,
     )
     // Matching model key + basis + rewriter returns ONLY that model's entry:
