@@ -228,8 +228,7 @@ fn slice_mod<'g>(ops: &Ops<'g>, mod_row: Value<'g>, d: usize) -> Result<ModTripl
     })
 }
 
-fn expand_mod<'g>(ops: &Ops<'g>, mod_row: Value<'g>, d: usize, seq: usize) -> Result<ModTriple<'g>> {
-    let m = slice_mod(ops, mod_row, d)?;
+fn expand_mod<'g>(ops: &Ops<'g>, m: ModTriple<'g>, d: usize, seq: usize) -> Result<ModTriple<'g>> {
     Ok(ModTriple {
         shift: ops.expand(m.shift, &[seq, d])?, scale: ops.expand(m.scale, &[seq, d])?,
         gate: ops.expand(m.gate, &[seq, d])?, rows: Rows::Full,
@@ -309,19 +308,6 @@ fn run_mode_blocks<'g>(
     Ok(h)
 }
 
-fn build_joint_inputs<'g>(
-    ops: &Ops<'g>, img_h: Value<'g>, txt_h: Value<'g>, ref_pair: Option<(Value<'g>, Value<'g>)>,
-    single_mod_img: Value<'g>, single_mod_txt: Value<'g>, d: usize,
-) -> Result<(Value<'g>, ModTriple<'g>)> {
-    let (img_m, txt_m) = (expand_mod(ops, single_mod_img, d, ops.shape(img_h)?[0])?, expand_mod(ops, single_mod_txt, d, ops.shape(txt_h)?[0])?);
-    if let Some((ref_h, single_mod_ref)) = ref_pair {
-        let ref_m = expand_mod(ops, single_mod_ref, d, ops.shape(ref_h)?[0])?;
-        Ok((ops.concat(&[img_h, txt_h, ref_h], 0)?, concat_mods(ops, &[img_m, txt_m, ref_m])?))
-    } else {
-        Ok((ops.concat(&[img_h, txt_h], 0)?, concat_mods(ops, &[img_m, txt_m])?))
-    }
-}
-
 /// What one pass reads beside the picture: its text, its references, and the positions of all of it.
 struct Pass<'g> {
     txt_h: Value<'g>,
@@ -338,12 +324,20 @@ fn run_joint_blocks_and_head<'g, const N: usize>(
     attention: &DenseAttention, cfg: &Flux3KleinConfig,
 ) -> Result<[Value<'g>; N]> {
     let (d, img_tokens) = (cfg.dim, ops.shape(img_h)?[0]);
-    let joint = |pass: &Pass<'g>| build_joint_inputs(ops, img_h, pass.txt_h, pass.ref_pair, single_mod_img, pass.single_mod_txt, d);
-    let mut joints = passes.iter().map(joint).collect::<Result<Vec<_>>>()?;
+    let mut joints = Vec::with_capacity(N);
+    for pass in &passes {
+        // The picture, the text and the references, each with one shift, scale and gate for all of its rows.
+        let parts = [Some((img_h, single_mod_img)), Some((pass.txt_h, pass.single_mod_txt)), pass.ref_pair];
+        let rows = parts.iter().flatten().map(|&(h, _)| h).collect::<Vec<_>>();
+        let mods = parts.iter().flatten().map(|&(h, row)| Ok((slice_mod(ops, row, d)?, ops.shape(h)?[0]))).collect::<Result<Vec<_>>>()?;
+        joints.push((ops.concat(&rows, 0)?, mods));
+    }
     for idx in 0..cfg.num_single_blocks {
         ops.block(idx, "single_transformer_blocks", |blk| {
-            for ((h, joint_mod), pass) in joints.iter_mut().zip(&passes) {
-                *h = klein_parallel_block(blk, *h, *joint_mod, pass.cos, pass.sin, idx, attention, cfg)?;
+            for ((h, mods), pass) in joints.iter_mut().zip(&passes) {
+                // Spread over the rows here and not once for all blocks, or they'd take room on the card throughout.
+                let spread = mods.iter().map(|&(one, rows)| expand_mod(blk, one, d, rows)).collect::<Result<Vec<_>>>()?;
+                *h = klein_parallel_block(blk, *h, concat_mods(blk, &spread)?, pass.cos, pass.sin, idx, attention, cfg)?;
             }
             Ok(())
         })?;
@@ -570,8 +564,8 @@ mod tests {
         }
     }
 
-    /// Shift, scale and gate of the single blocks are cut out of one small value, which has to stay until the last
-    /// block for none of the three to be written out for every token.
+    /// Shift, scale and gate of the single blocks are cut out of one small value and spread in each block, and none of the
+    /// three is written out for every token.
     #[test]
     fn a_step_at_its_real_width_writes_no_modulation_out() {
         let cfg = Flux3KleinConfig::distilled();
@@ -590,7 +584,7 @@ mod tests {
             let ladder = compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20)).unwrap();
             ladder.primary().unwrap().segment_opts.iter().map(|s| s.plan.segmented_broadcast.len()).sum::<usize>()
         });
-        assert_eq!(streamed, [3; 4]);
+        assert_eq!(streamed, [3 * cfg.num_single_blocks; 4]);
     }
 
     /// 4 MP from five references, with the attention in groups of heads as where a step doesn't fit whole (cr-619): every plan
