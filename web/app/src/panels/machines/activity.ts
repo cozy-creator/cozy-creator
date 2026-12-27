@@ -220,6 +220,8 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   send: { mark: "upload", word: "Upload", nameless: "Another project's files" },
   encrypt: { mark: "install", word: "Encrypting", nameless: "A project" },
   decrypt: { mark: "install", word: "Decrypting", nameless: "A project" },
+  sync: { mark: "upload", word: "Syncing", nameless: "A project" },
+  publish: { mark: "upload", word: "Publishing", nameless: "A package" },
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   other: { mark: "install", word: "Working", nameless: "This machine" },
 }

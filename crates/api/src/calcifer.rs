@@ -1888,6 +1888,10 @@ pub enum OperationKind {
     Send,
     Encrypt,
     Decrypt,
+    /// An encrypted project and its copy on another computer are brought in step, or the copy comes here.
+    Sync,
+    /// A package goes to the Hub.
+    Publish,
     /// This computer's Cozy.
     Update,
     /// What a newer machine does and this Cozy has no word for.
@@ -1915,6 +1919,8 @@ impl std::fmt::Display for OperationKind {
             Self::Send => "upload",
             Self::Encrypt => "encryption",
             Self::Decrypt => "decryption",
+            Self::Sync => "sync",
+            Self::Publish => "publication",
             Self::Update => "update",
             Self::Other => "operation",
         })

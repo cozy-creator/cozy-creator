@@ -2455,7 +2455,7 @@ display_label?: string, };
 /**
  * What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
  */
-export type OperationKind = "download" | "install" | "result" | "send" | "encrypt" | "decrypt" | "update" | "other";
+export type OperationKind = "download" | "install" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "other";
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
