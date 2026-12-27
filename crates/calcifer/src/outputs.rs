@@ -310,7 +310,8 @@ impl Calcifer {
         let Ok(run) = self.record(&row) else { return Ok(()) };
         for item in run.output.iter().filter(|item| item.stays && item.path.is_none()) {
             let Some(sha256) = &item.sha256 else { continue };
-            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length) {
+            let name = file_name(run.number, &item.name, item.index, &item.media_type);
+            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length, &name) {
                 export_warning(&row, format_args!("output {} not in its project lock: {why}", item.name));
             }
         }

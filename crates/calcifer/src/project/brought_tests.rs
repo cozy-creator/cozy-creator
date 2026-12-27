@@ -30,7 +30,7 @@ impl Away {
         let kept = ::api::machine::Product { output: "kept".into(), rev: 1, length: bytes.len() as u64, digest: digest.clone(), media_type: media_type.into(), ..Default::default() };
         store.settle(run.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![kept], ..Default::default() }, 1).unwrap();
         drop(store);
-        open.folder.stays(&digest, "away", bytes.len() as u64).unwrap();
+        api.calcifer.note_stays(&run).unwrap();
         Self { api, open, told, bytes, digest, _temp: temp }
     }
 
@@ -132,11 +132,25 @@ async fn a_file_is_finished_by_what_it_holds() {
     off(&away.api).await;
 }
 
-/// Named by its hash, it's found by the name it lands under, which has its ending.
+/// What reads a file that stays elsewhere takes its name, then has it fetched: it lands under that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_stays_has_the_name_it_lands_under() {
+    let away = Away::of("the-name-it-lands-under", "video/mp4", b"the finished video".to_vec()).await;
+    away.sends().send(away.bytes(0..away.bytes.len())).unwrap();
+    let noted = away.open.folder.lock().unwrap().files[&away.digest].clone();
+    assert_eq!((noted.media(), noted.stays(), away.open.folder.file_exists(&noted.path)), (Some("video"), true, false));
+    assert_eq!(away.brings().await.unwrap(), Ok(()));
+    away.whole();
+    assert!(away.open.folder.file_exists(&noted.path), "{}", noted.path);
+    off(&away.api).await;
+}
+
+/// Named by its hash, it's found by the name it lands under, also if it was noted without its ending, as Cozy did before cl-1773.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_named_by_its_hash_is_found_as_it_lands() {
     let away = Away::of("found-as-it-lands", "text/plain", b"the finished picture".to_vec()).await;
     away.sends().send(away.bytes(0..away.bytes.len())).unwrap();
+    away.open.folder.stays(&away.digest, "away", away.bytes.len() as u64, "").unwrap();
     let holding = Holding::new(away.api.calcifer.clone(), away.open.root.clone());
     let found = crate::private_io::context(away.scope(), holding.file(&away.digest)).await.unwrap().unwrap();
     assert!(found.extension().is_some() && std::fs::read(&found).is_ok_and(|here| here == away.bytes), "{}", found.display());

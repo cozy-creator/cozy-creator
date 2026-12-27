@@ -1290,16 +1290,14 @@ impl Lock {
         self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.files().next().is_some())
     }
 
-    /// `sha256` is on `machine`, and not here: for good, or with `name`, on its way here as the file that makes.
-    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: Option<&str>) {
-        let path = file_of(sha256, Path::new(name.unwrap_or_default()));
+    /// `sha256` is on `machine`, and not here: for good, or `coming`. `name` is the file it lands as: what reads it goes by that name, and has
+    /// it fetched by it.
+    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: &str, coming: bool) {
+        let path = file_of(sha256, Path::new(name));
         let ext = path.rsplit_once('.').map(|(_, ext)| format!(".{ext}")).unwrap_or_default();
         let held = self.files.entry(sha256.to_owned()).or_default();
-        if name.is_none() || !held.stays() {
-            (held.machine, held.length) = (machine.to_owned(), length);
-            if name.is_some() {
-                held.ext = ext;
-            }
+        if !coming || !held.stays() {
+            (held.machine, held.length, held.ext) = (machine.to_owned(), length, ext);
         }
         // Whole as `fill` makes a row: a reader bound before the next fill finds its hash and where it lands (cl-815).
         held.sha256 = sha256.to_owned();
@@ -3239,8 +3237,8 @@ impl Folder {
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
-    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64) -> Result<(), Error> {
-        self.update_lock(|lock| lock.away(sha256, machine, length, None))
+    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
+        self.update_lock(|lock| lock.away(sha256, machine, length, name, false))
     }
 
     /// The file `sha256` as the project has it, here or kept by a machine: nothing need come for it.
@@ -4301,7 +4299,7 @@ mod audit_tests {
         folder.update_lock(|lock| {
             lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
         }).unwrap();
-        folder.stays(&sha, "m1", 20).unwrap();
+        folder.stays(&sha, "m1", 20, "text.txt").unwrap();
         let copied = |to: &str| {
             let to = dir.path().join(to);
             rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
