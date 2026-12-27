@@ -60,6 +60,17 @@ pub fn resolve_guide(caller_guide: Option<&str>, target_model: Option<&str>) -> 
     DEFAULT_FALLBACK_GUIDE.to_owned()
 }
 
+/// Whether `target_model` declares a JSON prompting dialect (`prompting.dialect == "json"`),
+/// such as Ideogram 4.6.
+pub fn target_uses_json_dialect(target_model: Option<&str>) -> bool {
+    let Some(target) = target_model.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let (pkg, _) = split_target_model(target);
+    cozy_model_catalog::find_spec(&pkg)
+        .is_some_and(|spec| spec.prompting.dialect.eq_ignore_ascii_case("json"))
+}
+
 /// Fully resolved official native prompt-rewriter execution plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OfficialPlan {
@@ -499,26 +510,72 @@ fn raw_prompt_leaks_json(raw_prompt: &str, expected_keys: &[&str]) -> bool {
     })
 }
 
+fn parse_hex4(s: &str) -> Option<u16> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 || !bytes[..4].iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    u16::from_str_radix(&s[..4], 16).ok()
+}
+
 fn unescape_loose_json_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('/') => out.push('/'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
+    let mut rest = raw;
+    while let Some(ch) = rest.chars().next() {
+        rest = &rest[ch.len_utf8()..];
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        let Some(esc) = rest.chars().next() else {
+            out.push('\\');
+            break;
+        };
+        rest = &rest[esc.len_utf8()..];
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            '/' => out.push('/'),
+            'b' => out.push('\u{0008}'),
+            'f' => out.push('\u{000C}'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'u' => {
+                if let Some(code) = parse_hex4(rest) {
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        if let Some(after_low) = rest[4..].strip_prefix("\\u")
+                            && let Some(low) = parse_hex4(after_low)
+                            && (0xDC00..=0xDFFF).contains(&low)
+                        {
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10)
+                                    | (u32::from(low) - 0xDC00));
+                            if let Some(decoded) = char::from_u32(cp) {
+                                out.push(decoded);
+                                rest = &after_low[4..];
+                                continue;
+                            }
+                        }
+                        out.push_str("\\u");
+                        out.push_str(&rest[..4]);
+                        rest = &rest[4..];
+                    } else if let Some(decoded) = char::from_u32(u32::from(code)) {
+                        out.push(decoded);
+                        rest = &rest[4..];
+                    } else {
+                        out.push_str("\\u");
+                        out.push_str(&rest[..4]);
+                        rest = &rest[4..];
+                    }
+                } else {
+                    out.push_str("\\u");
+                }
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
         }
     }
     out
@@ -1054,5 +1111,18 @@ mod tests {
             "A red panda riding a skateboard through autumn leaves."
         );
         assert_eq!(plain.aspect_ratio, None);
+
+        // 6. Loose JSON recovery decodes `\uXXXX` BMP escapes and UTF-16 surrogate pairs
+        //    while leaving malformed or unpaired surrogate escapes intact without panicking.
+        let loose_unicode = unwrap_native_output_structured(
+            mm_spec,
+            r#"{"expanded_caption": "Caf\u00e9 sign reading "OPEN" \u2014 \u4e2d\u6587 \uD83D\uDE00", "aspect_ratio": "16:9"}"#,
+        );
+        assert_eq!(loose_unicode.prompt, r#"Café sign reading "OPEN" — 中文 😀"#);
+        assert_eq!(loose_unicode.aspect_ratio.as_deref(), Some("16:9"));
+        assert_eq!(
+            unescape_loose_json_string(r"\uD83Dabc\uDE00\u12\u中文"),
+            r"\uD83Dabc\uDE00\u12\u中文"
+        );
     }
 }

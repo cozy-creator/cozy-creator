@@ -247,13 +247,27 @@ fn parse_inferable_params(raw: &[Value]) -> Vec<InferableParamSpec> {
 
 /// Append a compact JSON-envelope addendum to the system prompt when user-unset inferable
 /// invocation parameters are present (`xs-291`).
-fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -> String {
+fn append_inferable_params_addendum(
+    guide: &str,
+    specs: &[InferableParamSpec],
+    json_dialect: bool,
+) -> String {
     let mut out = String::from(guide.trim_end());
+    if json_dialect {
+        out.push_str(
+            "\n\n## Structured Output & Parameter Inference\n\
+             Because optional invocation parameters are unset, place the JSON prompt object matching the guide above under `\"prompt\"` alongside `\"params\"`, and respond with ONLY this single valid JSON object (no markdown fences, no commentary):\n\
+             {\"prompt\": {<JSON prompt object matching the guide above>}, \"params\": {<optional key:value overrides>}}\n\n",
+        );
+    } else {
+        out.push_str(
+            "\n\n## Structured Output & Parameter Inference\n\
+             Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
+             {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n",
+        );
+    }
     out.push_str(
-        "\n\n## Structured Output & Parameter Inference\n\
-         Because optional invocation parameters are unset, override any plain-text-only output rule above and respond with ONLY a single valid JSON object (no markdown fences, no commentary):\n\
-         {\"prompt\": \"<final enhanced prompt following the guide above>\", \"params\": {<optional key:value overrides>}}\n\n\
-         Rules for `params`:\n\
+        "Rules for `params`:\n\
          - ONLY include a key from the list below when the user's prompt clearly implies a specific value; omit any parameter not clearly implied (or return `{}` if none apply).\n\
          - Use exact valid values matching each parameter's type, choices, or bounds.\n\
          - Never drop any media labels (`<Picture 1>`, `<image1>`, `image 1`) from `prompt`.\n\n\
@@ -271,17 +285,47 @@ fn holds_envelope(text: &str) -> bool {
     official::holds_json_envelope(text, &["prompt", "params"])
 }
 
+/// Whether `obj` matches an Ideogram 4.6 JSON prompt schema (`text_to_image_v1` or
+/// `image_to_image_v1`).
+fn is_ideogram_json_prompt(obj: &Map<String, Value>) -> bool {
+    let is_t2i = obj
+        .get("high_level_description")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        && obj
+            .get("compositional_deconstruction")
+            .and_then(Value::as_object)
+            .is_some_and(|m| !m.is_empty());
+    let is_i2i = obj
+        .get("instruction_caption")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    is_t2i || is_i2i
+}
+
 fn extract_structured_reply_fields(
     reply: &Map<String, Value>,
     specs: &[InferableParamSpec],
+    allow_object_prompt: bool,
 ) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
-    let prompt = reply
-        .get("prompt")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or("enhancer returned a JSON object without a non-empty string \"prompt\"")?
-        .to_owned();
+    let prompt = match reply.get("prompt") {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("enhancer returned a JSON object without a non-empty string \"prompt\"");
+            }
+            trimmed.to_owned()
+        }
+        Some(Value::Object(obj))
+            if !obj.is_empty() && (allow_object_prompt || is_ideogram_json_prompt(obj)) =>
+        {
+            serde_json::to_string(obj)
+                .map_err(|_| "enhancer returned an unserializable JSON object \"prompt\"")?
+        }
+        _ => {
+            return Err("enhancer returned a JSON object without a non-empty string \"prompt\"");
+        }
+    };
     let params = (reply
         .get("params")
         .and_then(Value::as_object)
@@ -295,25 +339,59 @@ fn extract_structured_reply_fields(
     Ok((prompt, params))
 }
 
+fn extract_last_structured_envelope(
+    text: &str,
+    allow_object_prompt: bool,
+) -> Option<Map<String, Value>> {
+    let mut best = None;
+    for (idx, ch) in text.char_indices() {
+        if ch != '{' {
+            continue;
+        }
+        let mut de = serde_json::Deserializer::from_str(&text[idx..]).into_iter::<Value>();
+        if let Some(Ok(Value::Object(map))) = de.next()
+            && map.get("params").is_some_and(Value::is_object)
+            && match map.get("prompt") {
+                Some(Value::String(s)) => !s.trim().is_empty(),
+                Some(Value::Object(obj)) => {
+                    !obj.is_empty() && (allow_object_prompt || is_ideogram_json_prompt(obj))
+                }
+                _ => false,
+            }
+        {
+            best = Some(map);
+        }
+    }
+    best
+}
+
 /// The prompt and the sanitized `params` of a structured reply. Tries strict full-string JSON
-/// first, then falls back to `extract_last_json_object_with_any_key` when Qwen-4 wraps a valid
-/// structured envelope (`{"prompt": "...", "params": {...}}`) in brief prose. Plain text without
-/// any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so raw JSON
-/// never leaks into diffusion models and stray `{"prompt": "..."}` quotes inside prose sentences
-/// are never fished out as prompts.
+/// first (accepting bare Ideogram JSON prompt objects with empty `params`, as well as envelopes
+/// whose `"prompt"` is a non-empty string or JSON prompt object), then falls back to scanning for
+/// a prose-wrapped valid structured envelope (`{"prompt": ..., "params": {...}}`). Plain text
+/// without any JSON envelope is returned as-is; anything else is rejected as a failed rewrite so
+/// raw malformed JSON never leaks into diffusion models and stray `{"prompt": "..."}` quotes
+/// inside prose sentences are never fished out as prompts.
 fn parse_qwen4_structured_reply(
     raw: &str,
     specs: &[InferableParamSpec],
+    allow_object_prompt: bool,
 ) -> std::result::Result<(String, BTreeMap<String, Value>), &'static str> {
     let cleaned = api::think::strip_think_blocks(raw);
     let text = strip_markdown_fence(&cleaned);
     if let Ok(Value::Object(reply)) = serde_json::from_str::<Value>(text) {
-        return extract_structured_reply_fields(&reply, specs);
+        if !reply.contains_key("prompt")
+            && !reply.contains_key("params")
+            && is_ideogram_json_prompt(&reply)
+        {
+            let compact = serde_json::to_string(&reply)
+                .map_err(|_| "enhancer returned an unserializable JSON prompt object")?;
+            return Ok((compact, BTreeMap::new()));
+        }
+        return extract_structured_reply_fields(&reply, specs, allow_object_prompt);
     }
-    if let Some(reply) = api::param_inference::extract_last_json_object_with_any_key(text, &["prompt"])
-        && reply.get("params").is_some_and(Value::is_object)
-    {
-        return extract_structured_reply_fields(&reply, specs);
+    if let Some(reply) = extract_last_structured_envelope(text, allow_object_prompt) {
+        return extract_structured_reply_fields(&reply, specs, allow_object_prompt);
     }
     if holds_envelope(text) {
         return Err("enhancer returned a malformed JSON envelope");
@@ -327,6 +405,9 @@ const ONCE_MORE_PLAIN: &str = "Your last answer could not be used. Answer with t
 /// What the second request for a structured JSON rewrite says after the guide.
 const ONCE_MORE_STRUCTURED: &str = "Your last answer could not be used. Respond with ONLY the single valid JSON object {\"prompt\": \"...\", \"params\": {...}} matching the schema above (no markdown fences, no commentary, no notes, no analysis, nothing in bold, no negative prompt). Inside `prompt`, keep every required media label and word for word what the user put in quotation marks.";
 
+/// What the second request for a structured JSON-dialect rewrite says after the guide.
+const ONCE_MORE_STRUCTURED_JSON: &str = "Your last answer could not be used. Respond with ONLY the single valid JSON object {\"prompt\": {...}, \"params\": {...}} where `prompt` is the JSON prompt object matching the guide above (no markdown fences, no commentary, no notes, no analysis, nothing in bold, no negative prompt). Inside `prompt`, keep every required media label and word for word what the user put in quotation marks.";
+
 fn retry_reason(err: &AuthorError) -> &str {
     match err {
         AuthorError::InvalidOp { detail, .. } => detail.as_str(),
@@ -335,14 +416,19 @@ fn retry_reason(err: &AuthorError) -> &str {
 }
 
 /// The prompt of Qwen4's `answer` to `canonical`, if a render can go by it, and the settings that `specs` ask for.
-fn usable(canonical: &CanonicalPrompt, answer: &ChildCallResponse, specs: &[InferableParamSpec]) -> Result<(String, BTreeMap<String, Value>)> {
+fn usable(
+    canonical: &CanonicalPrompt,
+    answer: &ChildCallResponse,
+    specs: &[InferableParamSpec],
+    allow_object_prompt: bool,
+) -> Result<(String, BTreeMap<String, Value>)> {
     let unusable = |detail: String| AuthorError::InvalidOp { op: "enhance_invalid".into(), detail };
     check_finish_reason(answer.finish_reason.as_deref())?;
     let raw = answer.raw_text();
     let (prompt, params) = match specs {
         [] => (raw.to_owned(), BTreeMap::new()),
         _ if api::think::has_unclosed_think_block(raw) => return Err(unusable("enhancer returned an unclosed <think> block".into())),
-        _ => parse_qwen4_structured_reply(raw, specs).map_err(|why| unusable(why.to_owned()))?,
+        _ => parse_qwen4_structured_reply(raw, specs, allow_object_prompt).map_err(|why| unusable(why.to_owned()))?,
     };
     let prompt = validate_enhanced_output(canonical, &prompt).map_err(|why| unusable(why.to_string()))?;
     if holds_notes(&prompt) {
@@ -638,10 +724,11 @@ pub mod ops {
             // Default `"qwen4"` mode (and fallback when `mode == "official"` targets a model
             // without a declared native rewriter): resolve `PROMPT_GUIDE.md` -> invoke `_/qwen4/ask` -> validate.
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
+            let json_dialect = official::target_uses_json_dialect(input.target_model.as_deref());
             let system = if inferable_specs.is_empty() {
                 guide
             } else {
-                append_inferable_params_addendum(&guide, &inferable_specs)
+                append_inferable_params_addendum(&guide, &inferable_specs, json_dialect)
             };
             let user_json = serde_json::to_string_pretty(&canonical)
                 .unwrap_or_else(|_| canonical.prompt.clone());
@@ -684,6 +771,8 @@ pub mod ops {
                 } else {
                     let retry_guidance = if inferable_specs.is_empty() {
                         ONCE_MORE_PLAIN
+                    } else if json_dialect {
+                        ONCE_MORE_STRUCTURED_JSON
                     } else {
                         ONCE_MORE_STRUCTURED
                     };
@@ -697,7 +786,12 @@ pub mod ops {
                 let env = ChildCallEnvelope::new(Value::Object(payload.clone()))
                     .with_models(build_child_model_override("model", &checkpoint, &input.loras))
                     .with_saved(saved_files.clone());
-                match usable(&canonical, &req.spawn(QWEN4_ASK_OP, env).await?, &inferable_specs) {
+                match usable(
+                    &canonical,
+                    &req.spawn(QWEN4_ASK_OP, env).await?,
+                    &inferable_specs,
+                    json_dialect,
+                ) {
                     Ok((prompt, params)) => {
                         return Ok(EnhanceOutput {
                             prompt,
@@ -797,7 +891,9 @@ mod tests {
                 call.payload["payload"]["system"]
                     .as_str()
                     .is_some_and(|system| {
-                        system.contains(ONCE_MORE_PLAIN) || system.contains(ONCE_MORE_STRUCTURED)
+                        system.contains(ONCE_MORE_PLAIN)
+                            || system.contains(ONCE_MORE_STRUCTURED)
+                            || system.contains(ONCE_MORE_STRUCTURED_JSON)
                     })
             });
             let response = self.response.lock().unwrap();
@@ -1716,5 +1812,104 @@ N/A";
         assert_eq!(ph3_seeded_calls[0].payload["payload"]["seed"], json!(123));
         assert_eq!(ph3_seeded_calls[0].payload["payload"]["temperature"], json!(0.35));
         assert_eq!(ph3_seeded_calls[0].payload["payload"]["top_p"], json!(0.9));
+    }
+
+    #[test]
+    fn enhance_ideogram_json_dialect_accepts_object_prompt_and_bare_ideogram_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inferable = json!([{
+            "name": "aspect_ratio",
+            "type": "aspect_ratio",
+            "min_ratio": 0.16666666666666666,
+            "max_ratio": 6.0
+        }]);
+        let req_t2i = json!({
+            "prompt": "a wide poster reading OPEN in red neon",
+            "mode": "official",
+            "target_model": "ideogram-4-6/image",
+            "inferable_params": inferable,
+        });
+
+        // 1. JSON object under `"prompt"` + inferred `"params"` succeeds cleanly and system
+        //    addendum instructs JSON-dialect wrapping (without affecting non-JSON guides).
+        let t2i_obj = json!({
+            "high_level_description": "A wide red neon poster reading OPEN at night.",
+            "compositional_deconstruction": {
+                "background": "Deep matte charcoal wall.",
+                "elements": [{"type": "text", "text": "OPEN", "desc": "Glowing red neon letters centered."}]
+            }
+        });
+        let envelope = json!({ "prompt": t2i_obj, "params": { "aspect_ratio": "16:9" } }).to_string();
+        let (ok, calls) = run_enhance_with_mock(
+            req_t2i.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [envelope], "finish_reason": "stop" }),
+        );
+        let out: EnhanceOutput =
+            serde_json::from_value(ok.expect("object prompt must succeed for ideogram-4-6")).unwrap();
+        assert_eq!(out.rewriter, "qwen4");
+        assert_eq!(serde_json::from_str::<Value>(&out.prompt).unwrap(), t2i_obj);
+        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert!(
+            calls[0].payload["payload"]["system"]
+                .as_str()
+                .unwrap()
+                .contains(r#"{"prompt": {<JSON prompt object matching the guide above>}"#)
+        );
+
+        // 2. Bare T2I Ideogram JSON object without `"prompt"`/`"params"` succeeds with empty params.
+        let (bare_ok, _) = run_enhance_with_mock(
+            req_t2i.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [t2i_obj.to_string()], "finish_reason": "stop" }),
+        );
+        let bare_out: EnhanceOutput =
+            serde_json::from_value(bare_ok.expect("bare T2I Ideogram JSON must succeed")).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&bare_out.prompt).unwrap(), t2i_obj);
+        assert!(bare_out.params.is_empty());
+
+        // 3. Bare I2I `instruction_caption` Ideogram JSON object preserves `image 1` label check.
+        let req_i2i = json!({
+            "prompt": "make image 1 snowy",
+            "target_model": "ideogram-4-6/generate",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "image 1",
+                "asset": "sha256:1111"
+            }],
+            "inferable_params": inferable,
+        });
+        let i2i_obj = json!({
+            "instruction_caption": {
+                "high_level_instruction": "Add falling winter snow across image 1.",
+                "content_change_instructions": [{"type": "background_variation", "desc": "Cover the street in image 1 with fresh snow."}],
+                "content_that_stay_the_same": [{"type": "object_reference:object_same", "desc": "Keep buildings in image 1 unchanged."}],
+                "style_change_instructions": [],
+                "style_that_stay_the_same": []
+            }
+        });
+        let (i2i_ok, _) = run_enhance_with_mock(
+            req_i2i,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [i2i_obj.to_string()], "finish_reason": "stop" }),
+        );
+        let i2i_out: EnhanceOutput =
+            serde_json::from_value(i2i_ok.expect("bare I2I Ideogram JSON must succeed")).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&i2i_out.prompt).unwrap(), i2i_obj);
+        assert!(i2i_out.params.is_empty());
+
+        // 4. Empty JSON object under `"prompt"` is still rejected cleanly.
+        let (empty_err, _) = run_enhance_with_mock(
+            req_t2i,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [r#"{"prompt":{},"params":{"aspect_ratio":"16:9"}}"#], "finish_reason": "stop" }),
+        );
+        assert!(empty_err.is_err(), "empty object prompt must be rejected");
     }
 }

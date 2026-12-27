@@ -14,6 +14,9 @@ use strassen_media::edit_preserve::{
 };
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
+use strassen_media::resize::{
+    RoundingMode, resize_lanczos3_rgb8, resize_lanczos_rgba8_premultiplied,
+};
 
 use crate::{ModelError, Result};
 
@@ -403,6 +406,16 @@ pub fn prepare_conditioned_edit_frame_rgb_with_fill(
     };
     let cond_rgb = if cond_dims == canvas_dims {
         full.rgb
+    } else if outpaint_mask.is_some() || !aspect_ratio_mismatches(cw, ch, cond_dims.0, cond_dims.1) {
+        resize_lanczos3_rgb8(
+            &full.rgb,
+            cw as usize,
+            ch as usize,
+            cond_dims.0 as usize,
+            cond_dims.1 as usize,
+            RoundingMode::HalfAwayFromZero,
+        )
+        .map_err(|e| ef_err(e.to_string()))?
     } else {
         prepare_edit_frame_with_options(
             rgb, sw, sh, frame, cond_dims.0, cond_dims.1, DEFAULT_EDIT_FRAME_FEATHER_PX, fill,
@@ -459,6 +472,27 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
     };
     let (vlm_rgb, vae_rgba) = if cond_dims == canvas_dims {
         (full_rgb.rgb, full_rgba)
+    } else if outpaint_mask.is_some() || !aspect_ratio_mismatches(cw, ch, cond_dims.0, cond_dims.1) {
+        (
+            resize_lanczos3_rgb8(
+                &full_rgb.rgb,
+                cw as usize,
+                ch as usize,
+                cond_dims.0 as usize,
+                cond_dims.1 as usize,
+                RoundingMode::HalfAwayFromZero,
+            )
+            .map_err(|e| ef_err(e.to_string()))?,
+            resize_lanczos_rgba8_premultiplied(
+                &full_rgba,
+                cw as usize,
+                ch as usize,
+                cond_dims.0 as usize,
+                cond_dims.1 as usize,
+                RoundingMode::TiesToEven,
+            )
+            .map_err(|e| ef_err(e.to_string()))?,
+        )
     } else {
         (
             prepare_edit_frame_with_options(
@@ -761,6 +795,69 @@ mod tests {
         let framed_rgba = prepare_conditioned_edit_frame_rgba(&rgba, (64, 64), (128, 64), (128, 64), &ef, false, "test").unwrap();
         assert_eq!((framed_rgba.vlm_rgb.len(), framed_rgba.vae_rgba.len()), (128 * 64 * 3, 128 * 64 * 4));
         assert!(framed_rgba.outpaint_mask.is_some() && framed_rgba.edit_source.is_none());
+    }
+
+    #[test]
+    fn conditioned_edit_frame_preserves_fractional_overlap_on_16px_vs_32px_grid() {
+        // Ideogram 4.6 Workflow (1) pure outpaint: 16-px output canvas `1168x896` vs 32-px
+        // conditioning grid `1152x896`. Resampling `full` directly keeps the normalized source
+        // footprint `[ox/cw, (ox+ow)/cw]` aligned with `edit_source`/`outpaint_mask` instead of
+        // stripping 16 px solely from the open margin (12+ px seam shift).
+        let (sw, sh) = (896u32, 896u32);
+        let (cw, ch) = (1168u32, 896u32);
+        let (cond_w, cond_h) = (1152u32, 896u32);
+        let green_rgb = [20u8, 220, 20].repeat((sw * sh) as usize);
+        let green_rgba = [20u8, 220, 20, 255].repeat((sw * sh) as usize);
+        let mid_y = (ch / 2) as usize;
+
+        for (label, frame) in [
+            ("right_only", EditFrame::rect(0.0, 0.0, 1.3, 1.0).with_preserve_interior(true)),
+            ("left_only", EditFrame::rect(-0.3, 0.0, 1.3, 1.0).with_preserve_interior(true)),
+        ] {
+            let rgb_res = prepare_conditioned_edit_frame_rgb_with_fill(
+                &green_rgb, (sw, sh), (cw, ch), (cond_w, cond_h), &frame, true, OutpaintFill::White, "test",
+            )
+            .unwrap();
+            let rgba_res = prepare_conditioned_edit_frame_rgba_with_fill(
+                &green_rgba, (sw, sh), (cw, ch), (cond_w, cond_h), &frame, true, OutpaintFill::White, "test",
+            )
+            .unwrap();
+            assert_eq!(rgb_res.overlap_rect, rgba_res.overlap_rect);
+            let (ox, _, ow, _) = rgb_res.overlap_rect;
+            let want_lo = f64::from(ox) / f64::from(cw);
+            let want_hi = f64::from(ox + ow) / f64::from(cw);
+
+            let find_green_span = |buf: &[u8], stride_ch: usize| -> (usize, usize) {
+                let row = &buf[mid_y * (cond_w as usize) * stride_ch..(mid_y + 1) * (cond_w as usize) * stride_ch];
+                let mut first = None;
+                let mut last = 0usize;
+                for x in 0..(cond_w as usize) {
+                    let r = row[x * stride_ch];
+                    let g = row[x * stride_ch + 1];
+                    if g > 150 && r < 128 {
+                        if first.is_none() {
+                            first = Some(x);
+                        }
+                        last = x + 1;
+                    }
+                }
+                (first.expect("green overlap present"), last)
+            };
+
+            for (kind, (lo, hi)) in [
+                ("cond_rgb", find_green_span(&rgb_res.cond_rgb, 3)),
+                ("vlm_rgb", find_green_span(&rgba_res.vlm_rgb, 3)),
+                ("vae_rgba", find_green_span(&rgba_res.vae_rgba, 4)),
+            ] {
+                let got_lo = (lo as f64) / f64::from(cond_w);
+                let got_hi = (hi as f64) / f64::from(cond_w);
+                let tol = 1.5 / f64::from(cond_w);
+                assert!(
+                    (got_lo - want_lo).abs() <= tol && (got_hi - want_hi).abs() <= tol,
+                    "{label}/{kind}: normalized overlap [{got_lo:.5}, {got_hi:.5}] drifted from [{want_lo:.5}, {want_hi:.5}]"
+                );
+            }
+        }
     }
 
     #[test]

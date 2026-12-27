@@ -27,7 +27,7 @@ use strassen_media::edit_frame::{
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::image::rgba8_to_rgb8;
-use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
+use strassen_media::resize::{RoundingMode, cover_crop_region, resize_bilinear_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     compress_staged_ref_latents, compute_aspect_snapped_size, concat_optional_tensors,
@@ -1403,11 +1403,50 @@ fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
     ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame))
 }
-/// Gives `rgba` the alpha of `picture`, resized to it.
-fn keep_outline(rgba: &mut [u8], (out_w, out_h): (usize, usize), picture: &[u8], (w, h): (usize, usize)) -> Result<()> {
-    let alpha: Vec<u8> = picture.as_chunks::<4>().0.iter().map(|px| px[3]).collect();
-    let alpha = resize_lanczos3_plane_u8(&alpha, w, h, out_w, out_h, RoundingMode::TiesToEven)
-        .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::keep_outline".into(), detail: e.to_string() })?;
+/// Gives `rgba` the alpha of `picture`, cover-cropped and resized monotonically to match
+/// `resize_rgba8_and_white_rgb8` pixel-for-pixel without Lanczos ringing.
+fn keep_outline(
+    rgba: &mut [u8],
+    (out_w, out_h): (usize, usize),
+    picture: &[u8],
+    (w, h): (usize, usize),
+) -> Result<()> {
+    let err = |e: strassen_media::MediaError| AuthorError::InvalidOp {
+        op: "qwen_image_2::keep_outline".into(),
+        detail: e.to_string(),
+    };
+    let expected_in = w.checked_mul(h).and_then(|px| px.checked_mul(4));
+    let expected_out = out_w.checked_mul(out_h).and_then(|px| px.checked_mul(4));
+    if expected_in != Some(picture.len()) || expected_out != Some(rgba.len()) {
+        return Err(AuthorError::InvalidOp {
+            op: "qwen_image_2::keep_outline".into(),
+            detail: format!(
+                "invalid RGBA buffer lengths: src={} for {w}x{h}, dst={} for {out_w}x{out_h}",
+                picture.len(),
+                rgba.len()
+            ),
+        });
+    }
+    let region = cover_crop_region(w, h, out_w, out_h).map_err(err)?;
+    let mut cropped_alpha = Vec::with_capacity(region.width * region.height);
+    for row in 0..region.height {
+        let start = ((region.y + row) * w + region.x) * 4;
+        let row_bytes = &picture[start..start + region.width * 4];
+        cropped_alpha.extend(row_bytes.as_chunks::<4>().0.iter().map(|px| px[3]));
+    }
+    let alpha = if region.width == out_w && region.height == out_h {
+        cropped_alpha
+    } else {
+        resize_bilinear_plane_u8(
+            &cropped_alpha,
+            region.width,
+            region.height,
+            out_w,
+            out_h,
+            RoundingMode::TiesToEven,
+        )
+        .map_err(err)?
+    };
     for (px, alpha) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha) {
         px[3] = alpha;
     }
@@ -1954,6 +1993,35 @@ mod tests {
         let half = [[0, 0, 0, 0], [0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 255]].concat();
         keep_outline(&mut made, (4, 4), &half, (2, 2)).unwrap();
         assert!(made.chunks_exact(16).all(|row| row[3] == 0 && row[15] == 255 && row[7] < row[11]));
+
+        // Cover-crop alpha alignment (`1920x1080 -> 1344x768`, `cr-729`): conditioning cover-crops
+        // 15 px off left & right (`x=15..1905`); an opaque cutout starting at `x=105` lands at
+        // `dst_x = (105 - 15) * 1344 / 1890 = 64` in BOTH conditioned RGB and `keep_outline` alpha,
+        // monotonically with zero Lanczos ringing.
+        let (sw, sh, dw, dh) = (1920usize, 1080usize, 1344usize, 768usize);
+        let mut src = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            for x in 105..sw {
+                let off = (y * sw + x) * 4;
+                src[off..off + 4].copy_from_slice(&[240, 30, 30, 255]);
+            }
+        }
+        let (cond_rgba, _) = resize_rgba8_and_white_rgb8(
+            &src, sw as u32, sh as u32, dw as u32, dh as u32, RoundingMode::TiesToEven, "test",
+        )
+        .unwrap();
+        let mut out = cond_rgba.clone();
+        for px in out.as_chunks_mut::<4>().0 {
+            px[3] = 128;
+        }
+        keep_outline(&mut out, (dw, dh), &src, (sw, sh)).unwrap();
+        let mid_row = (dh / 2) * dw;
+        let alpha_row: Vec<u8> = (0..dw).map(|x| out[(mid_row + x) * 4 + 3]).collect();
+        let cond_edge = (0..dw).position(|x| cond_rgba[(mid_row + x) * 4 + 3] >= 128).unwrap();
+        let outline_edge = alpha_row.iter().position(|&a| a >= 128).unwrap();
+        assert_eq!(cond_edge, 64);
+        assert_eq!(outline_edge, cond_edge, "keep_outline alpha edge must align pixel-for-pixel with cover-cropped RGB");
+        assert!(alpha_row.windows(2).all(|w| w[0] <= w[1]), "monotone bilinear alpha must have zero Lanczos ringing");
 
         assert_eq!(
             calculate_qwen2_reference_dimensions(1500, 2000).unwrap(),

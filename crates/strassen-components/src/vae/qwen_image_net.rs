@@ -783,6 +783,11 @@ fn is_oom_or_infeasible(err: &AuthorError) -> bool {
     )
 }
 
+#[inline]
+fn encode_tile_overlap_px(tile_px: usize, scale: usize) -> usize {
+    (64usize / scale * scale).min((tile_px / 2) / scale * scale)
+}
+
 fn build_2d_tile_plan(
     name: &'static str,
     src_h: usize,
@@ -819,6 +824,14 @@ fn build_2d_tile_plan(
     let mut tiles = Vec::with_capacity(ys.len() * xs.len());
     for &(y, th) in &ys {
         for &(x, tw) in &xs {
+            assert!(
+                scale_den > 0
+                    && y.is_multiple_of(scale_den)
+                    && x.is_multiple_of(scale_den)
+                    && th.is_multiple_of(scale_den)
+                    && tw.is_multiple_of(scale_den),
+                "tile ({y},{x},{th},{tw}) in {name} is not aligned to scale_den={scale_den}"
+            );
             let src = Region::rect_2d(y, x, th, tw);
             let dst = Region::rect_2d(
                 y * scale_num / scale_den,
@@ -891,7 +904,7 @@ async fn qwen_encode_packed_on_slot<'r>(
     loop {
         log_tile_step_down(rank, false, attempt, (1, tried), (1, Some(tile_px)), &lacked);
         (attempt, tried) = (attempt + 1, Some(tile_px));
-        let ov_px = (64usize / scale * scale).min(tile_px / 2);
+        let ov_px = encode_tile_overlap_px(tile_px, scale);
         let plan = build_2d_tile_plan(
             "qwen_vae_encode_2d",
             h,
@@ -1678,5 +1691,55 @@ mod tests {
         assert!(dec_host.is_finite(), "BF16 fallback decode must be finite");
         assert_eq!(enc_host.dtype(), DType::Bf16);
         assert!(enc_host.is_finite(), "BF16 fallback encode must be finite");
+    }
+
+    #[test]
+    fn encode_tile_plan_aligns_origins_to_scale_on_narrow_odd_multiples() {
+        for (scale, cases) in [
+            (16usize, &[(16usize, 512usize), (48, 512), (80, 512), (112, 512), (512, 48)][..]),
+            (8usize, &[(24usize, 256usize), (40, 256)][..]),
+        ] {
+            for &(h, w) in cases {
+                let min_tile = (scale * 16).min(h).min(w).max(scale);
+                let mut tile_px = (512usize / scale * scale).max(min_tile);
+                loop {
+                    let ov_px = encode_tile_overlap_px(tile_px, scale);
+                    assert_eq!(ov_px % scale, 0, "ov_px={ov_px} not aligned to scale={scale}");
+                    let plan = build_2d_tile_plan(
+                        "qwen_vae_encode_2d",
+                        h,
+                        w,
+                        tile_px.min(h),
+                        tile_px.min(w),
+                        ov_px,
+                        ov_px,
+                        1,
+                        scale,
+                    );
+                    let (h_lat, w_lat) = (h / scale, w / scale);
+                    let mut covered = vec![false; h_lat * w_lat];
+                    for tile in &plan.tiles {
+                        let (y, x) = (tile.src.origin[0], tile.src.origin[1]);
+                        let (th, tw) = (tile.src.extent[0], tile.src.extent[1]);
+                        assert_eq!((y % scale, x % scale, th % scale, tw % scale), (0, 0, 0, 0));
+                        assert_eq!(tile.dst.origin, vec![y / scale, x / scale]);
+                        assert_eq!(tile.dst.extent, vec![th / scale, tw / scale]);
+                        for dy in 0..tile.dst.extent[0] {
+                            for dx in 0..tile.dst.extent[1] {
+                                covered[(tile.dst.origin[0] + dy) * w_lat + (tile.dst.origin[1] + dx)] = true;
+                            }
+                        }
+                    }
+                    assert!(
+                        covered.iter().all(|&c| c),
+                        "incomplete tile coverage for {h}x{w} scale={scale} tile_px={tile_px}"
+                    );
+                    if tile_px == min_tile {
+                        break;
+                    }
+                    tile_px = ((tile_px / 2) / scale * scale).max(min_tile);
+                }
+            }
+        }
     }
 }
