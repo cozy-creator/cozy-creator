@@ -1151,6 +1151,9 @@ mod tests {
 
         for id in ["_/qwen4", "_/qwen3.5"] {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing spec {id}"));
+            // A slot that names `model` alone leaves out what reads Qwen4's pictures.
+            let whole = spec.entrypoints.iter().filter_map(|e| e.slots).flatten().all(|slot| slot.components.is_empty() && slot.component_use.is_empty());
+            assert_eq!(whole, id == "_/qwen4");
             let doc = spec.to_package_manifest_json();
             let recipes = doc["recipes"]
                 .as_array()

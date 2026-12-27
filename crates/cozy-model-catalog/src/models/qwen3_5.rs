@@ -195,9 +195,6 @@ const INCLUDE: &[&str] = &[
     "model.blk.*.ssm_out.weight",
     "model.blk.*.ffn_[gud]*.weight",
     "model.layers.*.mlp.experts.*_proj.weight",
-    "model.mtp.attn_[qkvo]*.weight",
-    "model.mtp.ffn_[gud]*.weight",
-    "model.mtp.layers.*_proj.weight",
 ];
 
 const fn qwen35_recipe(
@@ -227,28 +224,9 @@ const fn qwen35_recipe(
     }
 }
 
-const RECIPES: &[RecipeSpec] = &[
-    qwen35_recipe(
-        "q8_0",
-        "Q8_0",
-        "sha256:8a669ee46731f7bb770123fe4d4840809797765897384377616c81a5da82686c",
-        &[],
-    ),
-    qwen35_recipe(
-        "q4_k",
-        "Q4_K",
-        "sha256:8757b4875ffb4757f0cc1575aa9592374150dfb2495745182bdc73321ae7bf3a",
-        &[
-            ("model.blk.*.ffn_*_shexp.weight", "ggml.q8_0"),
-            ("model.layers.*.mlp.shared_expert.*", "ggml.q8_0"),
-            ("model.mtp.ffn_*_shexp.weight", "ggml.q8_0"),
-            ("model.mtp.layers.*.mlp.shared_expert.*", "ggml.q8_0"),
-            ("model.blk.*.ffn_*", "ggml.q4_k"),
-            ("model.layers.*.mlp.*", "ggml.q4_k"),
-            ("model.mtp.ffn_*", "ggml.q4_k"),
-            ("model.mtp.layers.*.mlp.*", "ggml.q4_k"),
-        ],
-    ),
+pub(super) const RECIPES: &[RecipeSpec] = &[
+    qwen35_recipe("q8_0", "Q8_0", "sha256:8015befa22b458a5df8ca19d3fb2c64a62226ef95e005d11a608c21eca18d6a8", &[]),
+    qwen35_recipe("q4_k", "Q4_K", "sha256:26eab08a942f0aa9e0b3dad99d90bccf91a83e31dc346e4c47604af552fd2509", &[("model.blk.*.ffn_*", "ggml.q4_k"), ("model.layers.*.mlp.*", "ggml.q4_k")]),
 ];
 
 /// Canonical specification for `_/qwen3.5`.
