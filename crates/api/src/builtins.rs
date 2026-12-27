@@ -1059,6 +1059,8 @@ mod tests {
             ("qwen-image-2", &["int8", "w4a8"][..]),
             ("p-h3-image", &["fp8", "int8", "nvfp4"][..]),
             ("minimax-h3", &["bf16", "fp8", "int8", "nvfp4"][..]),
+            ("seedvr2", &["fp8", "int8"][..]),
+            ("relayvsr", &["fp8", "int8"][..]),
         ] {
             let doc = find(pkg).expect("strassen builtin").interface_value();
             let lanes: HashSet<&str> = doc["recipes"]

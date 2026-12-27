@@ -358,6 +358,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            canvas_expansion: None,
         }
     }
 
@@ -512,6 +513,7 @@ mod tests {
             duration_s: None,
             generate_audio: None,
             hear_source_audio: None,
+            canvas_expansion: None,
         };
 
         let single = resolve_official_plan(

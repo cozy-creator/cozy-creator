@@ -1651,7 +1651,7 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
     cold_s = None
     warm_times_s = []
     peak_mib = 0.0
-    last_out = None
+    first_out = None
     last_stages = {}
     last_steps = []
     try:
@@ -1667,7 +1667,7 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
             else:
                 warm_times_s.append(res["e2e_s"])
             peak_mib = max(peak_mib, float(res.get("peak_vram_mib") or 0.0))
-            last_out = res["output_path"]
+            first_out = first_out or res["output_path"]
             last_stages = res.get("stages_s") or {}
             last_steps = res.get("steps_ms") or []
     finally:
@@ -1677,7 +1677,7 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
         "warm_times_s": warm_times_s,
         "warm_median_s": round(statistics.median(warm_times_s), 3) if warm_times_s else cold_s,
         "peak_vram_mib": peak_mib,
-        "output_path": last_out,
+        "output_path": first_out,
         "stages_s": last_stages,
         "steps_ms": last_steps,
     }
@@ -1748,7 +1748,7 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
     cold_s = None
     warm_times_s = []
     peak_mib = 0.0
-    last_out = None
+    first_out = None
     last_w = JOB.get("width")
     last_h = JOB.get("height")
     last_stages = {}
@@ -1813,7 +1813,7 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
                 cold_s = e2e
             else:
                 warm_times_s.append(e2e)
-            last_out = str(out_p)
+            first_out = first_out or str(out_p)
             last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
             last_steps = steps_ms
 
@@ -1871,7 +1871,7 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
                 cold_s = e2e
             else:
                 warm_times_s.append(e2e)
-            last_out = str(out_p)
+            first_out = first_out or str(out_p)
             last_stages = {"load": load_s if it == 0 else 0.0, "encode": enc_s, "denoise": den_s, "decode": dec_s}
             last_steps = steps_ms
 
@@ -1883,7 +1883,7 @@ def run_direct_model(model: str, flags: list[str]) -> dict:
         "warm_times_s": warm_times_s,
         "warm_median_s": round(statistics.median(warm_times_s), 3) if warm_times_s else cold_s,
         "peak_vram_mib": peak_mib,
-        "output_path": last_out,
+        "output_path": first_out,
         "width": last_w,
         "height": last_h,
         "stages_s": last_stages,

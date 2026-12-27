@@ -2,6 +2,7 @@
 //! area mask downsampling, `padding_mask_crop` bounding boxes, latent/pixel compositors,
 //! and soft `AlphaMatte` background compositing.
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::image::{RgbImage, RgbaImage};
@@ -662,6 +663,429 @@ pub fn composite_on_white(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbIma
     composite_on_rgb(image, alpha, [255, 255, 255])
 }
 
+/// Default coarse box-blur window width for [`refine_foreground_rgb`] (`ZhengPeng7/BiRefNet`
+/// `FB_blur_fusion_foreground_estimator_2`, `r = 90`).
+const DEFAULT_FOREGROUND_REFINE_RADIUS: usize = 90;
+/// Default fine refinement box-blur window width (`r = 6`).
+const DEFAULT_FOREGROUND_REFINE_FINE_RADIUS: usize = 6;
+/// Process images above ~8 MP in overlapping horizontal strips so 16–50 MP images stay bounded
+/// in host RAM instead of allocating 11 full-resolution `f32` planes at once.
+const FOREGROUND_REFINE_STRIP_THRESHOLD_PIXELS: usize = 8_000_000;
+/// Target core pixel budget per horizontal strip (~4 MP, clamped to `[256, 1024]` core rows).
+const FOREGROUND_REFINE_STRIP_TARGET_PIXELS: usize = 4_000_000;
+
+/// In-place O(W·H) separable 1D box blur of a `[height * width]` plane with window width `ksize`
+/// (`cv2.blur` anchor semantics, exact `f64` prefix/sliding sums, `count_include_pad = false`),
+/// reusing caller-supplied `tmp` (`len == width * height`) and thread-local row prefix buffers to
+/// avoid per-row heap allocations and minimize peak host RAM.
+fn box_blur_plane_f32_ksize_in_place(
+    buf: &mut [f32],
+    tmp: &mut [f32],
+    width: usize,
+    height: usize,
+    ksize: usize,
+) {
+    if ksize <= 1 || width == 0 || height == 0 {
+        return;
+    }
+    let left = ksize / 2;
+    let right = (ksize - 1) - left;
+    let src: &[f32] = buf;
+    tmp.par_chunks_mut(width)
+        .enumerate()
+        .for_each_init(
+            || vec![0.0_f64; width + 1],
+            |prefix, (y, dst_row)| {
+                let row = y * width;
+                prefix[0] = 0.0;
+                for x in 0..width {
+                    prefix[x + 1] = prefix[x] + f64::from(src[row + x]);
+                }
+                for (x, slot) in dst_row.iter_mut().enumerate().take(width) {
+                    let lo = x.saturating_sub(left);
+                    let hi = x.saturating_add(right).min(width - 1);
+                    let count = (hi - lo + 1) as f64;
+                    *slot = ((prefix[hi + 1] - prefix[lo]) / count) as f32;
+                }
+            },
+        );
+
+    let mut col_sum = vec![0.0_f64; width];
+    let init_hi = right.min(height - 1);
+    for r in 0..=init_hi {
+        let row = &tmp[r * width..(r + 1) * width];
+        for (x, &v) in row.iter().enumerate() {
+            col_sum[x] += f64::from(v);
+        }
+    }
+    for y in 0..height {
+        let lo = y.saturating_sub(left);
+        let hi = y.saturating_add(right).min(height - 1);
+        if y > 0 {
+            let prev_lo = (y - 1).saturating_sub(left);
+            let prev_hi = (y - 1).saturating_add(right).min(height - 1);
+            if lo > prev_lo {
+                let row = &tmp[prev_lo * width..(prev_lo + 1) * width];
+                for (x, &v) in row.iter().enumerate() {
+                    col_sum[x] -= f64::from(v);
+                }
+            }
+            if hi > prev_hi {
+                let row = &tmp[hi * width..(hi + 1) * width];
+                for (x, &v) in row.iter().enumerate() {
+                    col_sum[x] += f64::from(v);
+                }
+            }
+        }
+        let inv_count = 1.0 / ((hi - lo + 1) as f64);
+        let dst_row = &mut buf[y * width..(y + 1) * width];
+        for (x, slot) in dst_row.iter_mut().enumerate() {
+            *slot = (col_sum[x] * inv_count) as f32;
+        }
+    }
+}
+
+/// One in-place pass of `FB_blur_fusion_foreground_estimator` (`Photoroom/fast-foreground-estimation`
+/// / `ZhengPeng7/BiRefNet/image_proc.py`): updates `fg_planes` and `bg_planes` in-place to
+/// `(estimated_F_planes, blurred_B_planes)` while reusing `blur_a` and `tmp` scratch planes.
+#[allow(clippy::too_many_arguments)]
+fn fb_blur_fusion_pass_in_place(
+    img_planes: &[Vec<f32>; 3],
+    fg_planes: &mut [Vec<f32>; 3],
+    bg_planes: &mut [Vec<f32>; 3],
+    alpha: &[f32],
+    blur_a: &mut [f32],
+    tmp: &mut [f32],
+    width: usize,
+    height: usize,
+    ksize: usize,
+) {
+    const EPS: f32 = 1e-5;
+    let pixels = width * height;
+    for i in 0..pixels {
+        blur_a[i] = alpha[i].clamp(0.0, 1.0);
+    }
+    box_blur_plane_f32_ksize_in_place(blur_a, tmp, width, height, ksize);
+
+    for c in 0..3 {
+        let img = &img_planes[c];
+        let fa = &mut fg_planes[c];
+        let b1a = &mut bg_planes[c];
+        for i in 0..pixels {
+            let a = alpha[i].clamp(0.0, 1.0);
+            fa[i] *= a;
+            b1a[i] *= 1.0 - a;
+        }
+        box_blur_plane_f32_ksize_in_place(&mut fa[..pixels], tmp, width, height, ksize);
+        box_blur_plane_f32_ksize_in_place(&mut b1a[..pixels], tmp, width, height, ksize);
+        for i in 0..pixels {
+            let ba = blur_a[i].clamp(0.0, 1.0);
+            let bf = (fa[i].max(0.0) / (ba + EPS)).clamp(0.0, 1.0);
+            let bb = (b1a[i].max(0.0) / ((1.0 - ba) + EPS)).clamp(0.0, 1.0);
+            let a = alpha[i].clamp(0.0, 1.0);
+            let f_val = bf + a * (img[i] - a * bf - (1.0 - a) * bb);
+            fa[i] = f_val.clamp(0.0, 1.0);
+            b1a[i] = bb;
+        }
+    }
+}
+
+/// Fast O(W·H) foreground color decontamination (`FB_blur_fusion_foreground_estimator_2`,
+/// matching `ZhengPeng7/BiRefNet/image_proc.py` / `Photoroom/fast-foreground-estimation`) with
+/// configurable coarse (`r1 = 90`) and fine (`r2 = 6`) separable box-blur passes.
+///
+/// Processes tall/high-resolution images in horizontal strips of `strip_height` core rows with
+/// vertical overlap `halo = coarse_radius + fine_radius` (>= `r1` = 90 px, exceeding the combined
+/// two-pass vertical support `r1/2 + r2/2`), producing exact parity with full-frame execution while
+/// keeping peak host RAM bounded on 16–50 MP images.
+fn refine_foreground_rgb_with_radii(
+    image: &RgbImage,
+    alpha: &AlphaMatte,
+    coarse_radius: usize,
+    fine_radius: usize,
+    strip_height: usize,
+) -> Result<RgbImage> {
+    image.validate()?;
+    alpha.validate()?;
+    if image.width != alpha.width || image.height != alpha.height {
+        return Err(MediaError::Config(format!(
+            "refine_foreground_rgb dimension mismatch: image {}x{} vs alpha {}x{}",
+            image.width, image.height, alpha.width, alpha.height
+        )));
+    }
+    let width = image.width;
+    let height = image.height;
+    let pixels = width * height;
+    let core_h = strip_height.max(1).min(height);
+    // Vertical overlap covering the full receptive field of Pass 1 (`coarse_radius`) followed by
+    // Pass 2 (`fine_radius`), guaranteeing zero seam error against full-frame execution.
+    let halo = coarse_radius.saturating_add(fine_radius);
+    let max_strip_h = core_h.saturating_add(halo.saturating_mul(2)).min(height);
+    let max_strip_pixels = width * max_strip_h;
+
+    let mut img_planes = [
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+    ];
+    let mut fg_planes = [
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+    ];
+    let mut bg_planes = [
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+        vec![0.0_f32; max_strip_pixels],
+    ];
+    let mut blur_a = vec![0.0_f32; max_strip_pixels];
+    let mut tmp = vec![0.0_f32; max_strip_pixels];
+    let mut out = vec![0u8; pixels * 3];
+
+    let mut y0 = 0usize;
+    while y0 < height {
+        let y1 = (y0 + core_h).min(height);
+        let src_y0 = y0.saturating_sub(halo);
+        let src_y1 = (y1 + halo).min(height);
+        let strip_h = src_y1 - src_y0;
+        let strip_pixels = width * strip_h;
+
+        let src_rgb = &image.data[src_y0 * width * 3..src_y1 * width * 3];
+        for (i, px) in src_rgb.as_chunks::<3>().0.iter().enumerate() {
+            let r = f32::from(px[0]) / 255.0;
+            let g = f32::from(px[1]) / 255.0;
+            let b = f32::from(px[2]) / 255.0;
+            img_planes[0][i] = r;
+            img_planes[1][i] = g;
+            img_planes[2][i] = b;
+            fg_planes[0][i] = r;
+            fg_planes[1][i] = g;
+            fg_planes[2][i] = b;
+            bg_planes[0][i] = r;
+            bg_planes[1][i] = g;
+            bg_planes[2][i] = b;
+        }
+        let strip_alpha = &alpha.alpha_f32[src_y0 * width..src_y1 * width];
+
+        fb_blur_fusion_pass_in_place(
+            &img_planes,
+            &mut fg_planes,
+            &mut bg_planes,
+            strip_alpha,
+            &mut blur_a[..strip_pixels],
+            &mut tmp[..strip_pixels],
+            width,
+            strip_h,
+            coarse_radius,
+        );
+        fb_blur_fusion_pass_in_place(
+            &img_planes,
+            &mut fg_planes,
+            &mut bg_planes,
+            strip_alpha,
+            &mut blur_a[..strip_pixels],
+            &mut tmp[..strip_pixels],
+            width,
+            strip_h,
+            fine_radius,
+        );
+
+        let local_y0 = y0 - src_y0;
+        let local_y1 = y1 - src_y0;
+        let local_start = local_y0 * width;
+        let local_end = local_y1 * width;
+        let dst_slice = &mut out[y0 * width * 3..y1 * width * 3];
+        for (dst_px, i) in dst_slice.as_chunks_mut::<3>().0.iter_mut().zip(local_start..local_end) {
+            dst_px[0] = (fg_planes[0][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+            dst_px[1] = (fg_planes[1][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+            dst_px[2] = (fg_planes[2][i].clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+        }
+
+        y0 = y1;
+    }
+
+    RgbImage::new(width, height, out)
+}
+
+/// Fast O(W·H) foreground color decontamination (`r = 90` followed by `r = 6` refine, matching
+/// `ZhengPeng7/BiRefNet/image_proc.py::refine_foreground`).
+///
+/// Removes background color spill from semi-transparent edges (hair, fur, glass) while leaving
+/// opaque (`alpha == 1.0`) interior pixels unchanged. Above ~8 MP, executes in overlapping
+/// horizontal strips to keep peak host RAM bounded.
+pub fn refine_foreground_rgb(image: &RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
+    let strip_height = if image
+        .width
+        .checked_mul(image.height)
+        .is_some_and(|px| px > FOREGROUND_REFINE_STRIP_THRESHOLD_PIXELS)
+    {
+        (FOREGROUND_REFINE_STRIP_TARGET_PIXELS / image.width.max(1)).clamp(256, 1024)
+    } else {
+        image.height.max(1)
+    };
+    refine_foreground_rgb_with_radii(
+        image,
+        alpha,
+        DEFAULT_FOREGROUND_REFINE_RADIUS,
+        DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
+        strip_height,
+    )
+}
+
+/// Dilate/bleed visible foreground RGB (`alpha > 0`) outward into fully transparent (`alpha == 0`)
+/// pixels via O(W·H) isotropic 8-neighbor multi-source BFS averaging.
+///
+/// Preserves every `alpha > 0` pixel identically while ensuring transparent regions carry smooth
+/// nearby foreground colors instead of black/garbage RGB that would otherwise bleed across edges
+/// during Lanczos resampling or VAE/DiT restoration.
+pub fn bleed_foreground_rgb_into_transparent(
+    image: &RgbImage,
+    alpha_u8: &[u8],
+) -> Result<RgbImage> {
+    image.validate()?;
+    let width = image.width;
+    let height = image.height;
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| MediaError::Config("bleed_foreground_rgb dimension overflow".into()))?;
+    if alpha_u8.len() != pixels {
+        return Err(MediaError::Config(format!(
+            "bleed_foreground_rgb alpha length {} != expected {} ({width}x{height})",
+            alpha_u8.len(),
+            pixels
+        )));
+    }
+
+    let mut known = vec![false; pixels];
+    let mut known_count = 0usize;
+    for (i, &a) in alpha_u8.iter().enumerate() {
+        if a > 0 {
+            known[i] = true;
+            known_count += 1;
+        }
+    }
+    if known_count == 0 || known_count == pixels {
+        return Ok(image.clone());
+    }
+
+    let mut out = image.data.clone();
+    let mut queued = vec![false; pixels];
+    let mut frontier: Vec<usize> = Vec::new();
+    let w_i = width as isize;
+    let h_i = height as isize;
+
+    for y in 0..height {
+        for x in 0..width {
+            let idx = y * width + x;
+            if known[idx] {
+                continue;
+            }
+            let mut has_known_neighbor = false;
+            'nbr: for dy in -1..=1isize {
+                let ny = y as isize + dy;
+                if ny < 0 || ny >= h_i {
+                    continue;
+                }
+                for dx in -1..=1isize {
+                    if dy == 0 && dx == 0 {
+                        continue;
+                    }
+                    let nx = x as isize + dx;
+                    if nx < 0 || nx >= w_i {
+                        continue;
+                    }
+                    if known[ny as usize * width + nx as usize] {
+                        has_known_neighbor = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if has_known_neighbor {
+                queued[idx] = true;
+                frontier.push(idx);
+            }
+        }
+    }
+
+    let mut updates: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut next_frontier: Vec<usize> = Vec::new();
+    while !frontier.is_empty() {
+        updates.clear();
+        for &idx in &frontier {
+            let y = (idx / width) as isize;
+            let x = (idx % width) as isize;
+            let (mut sr, mut sg, mut sb, mut cnt) = (0u32, 0u32, 0u32, 0u32);
+            for dy in -1..=1isize {
+                let ny = y + dy;
+                if ny < 0 || ny >= h_i {
+                    continue;
+                }
+                for dx in -1..=1isize {
+                    if dy == 0 && dx == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    if nx < 0 || nx >= w_i {
+                        continue;
+                    }
+                    let nidx = ny as usize * width + nx as usize;
+                    if known[nidx] {
+                        let base = nidx * 3;
+                        sr += u32::from(out[base]);
+                        sg += u32::from(out[base + 1]);
+                        sb += u32::from(out[base + 2]);
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt > 0 {
+                let half = cnt / 2;
+                updates.push((
+                    idx,
+                    [
+                        ((sr + half) / cnt) as u8,
+                        ((sg + half) / cnt) as u8,
+                        ((sb + half) / cnt) as u8,
+                    ],
+                ));
+            }
+        }
+        next_frontier.clear();
+        for &(idx, rgb) in &updates {
+            let base = idx * 3;
+            out[base..base + 3].copy_from_slice(&rgb);
+            known[idx] = true;
+        }
+        for &(idx, _) in &updates {
+            let y = (idx / width) as isize;
+            let x = (idx % width) as isize;
+            for dy in -1..=1isize {
+                let ny = y + dy;
+                if ny < 0 || ny >= h_i {
+                    continue;
+                }
+                for dx in -1..=1isize {
+                    if dy == 0 && dx == 0 {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    if nx < 0 || nx >= w_i {
+                        continue;
+                    }
+                    let nidx = ny as usize * width + nx as usize;
+                    if !known[nidx] && !queued[nidx] {
+                        queued[nidx] = true;
+                        next_frontier.push(nidx);
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+
+    RgbImage::new(width, height, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -707,5 +1131,168 @@ mod tests {
         let cutout = composite_rgba_cutout(&img, &matte).unwrap();
         assert_eq!(cutout.data[3], 0);
         assert_eq!(cutout.data[11], 255);
+    }
+
+    #[test]
+    fn refine_foreground_eliminates_dark_and_red_halo_spill_on_white() {
+        // Bright cream/white subject on pure red and pure black backgrounds with a 2-pixel
+        // semi-transparent hair edge (`alpha = 0.5`).
+        let (w, h) = (64usize, 64usize);
+        let fg_true = [245.0_f32, 240.0_f32, 220.0_f32];
+        for (label, bg_true) in [
+            ("red_bg", [220.0_f32, 10.0_f32, 10.0_f32]),
+            ("black_bg", [0.0_f32, 0.0_f32, 0.0_f32]),
+        ] {
+            let mut alpha_f32 = vec![0.0_f32; w * h];
+            let mut rgb = vec![0u8; w * h * 3];
+            for y in 0..h {
+                for x in 0..w {
+                    let a = if x < 28 {
+                        1.0_f32
+                    } else if x < 30 {
+                        0.5_f32
+                    } else {
+                        0.0_f32
+                    };
+                    let idx = y * w + x;
+                    alpha_f32[idx] = a;
+                    for c in 0..3 {
+                        let obs = a * fg_true[c] + (1.0 - a) * bg_true[c];
+                        rgb[idx * 3 + c] = obs.round() as u8;
+                    }
+                }
+            }
+            let src = RgbImage::new(w, h, rgb).unwrap();
+            let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
+
+            let raw_white = composite_on_white(&src, &matte).unwrap();
+            let refined = refine_foreground_rgb(&src, &matte).unwrap();
+            let refined_white = composite_on_white(&refined, &matte).unwrap();
+
+            // Opaque foreground interior (`alpha == 1.0`) is preserved verbatim.
+            let interior = (32 * w + 10) * 3;
+            assert_eq!(
+                &refined.data[interior..interior + 3],
+                &src.data[interior..interior + 3],
+                "{label}: opaque interior must be exact"
+            );
+
+            // Expected clean composite of true foreground on white at alpha = 0.5:
+            // `0.5 * fg_true + 0.5 * 255` = [250, 248, 238].
+            let edge = (32 * w + 28) * 3;
+            let expected: [f32; 3] = [
+                0.5 * fg_true[0] + 0.5 * 255.0,
+                0.5 * fg_true[1] + 0.5 * 255.0,
+                0.5 * fg_true[2] + 0.5 * 255.0,
+            ];
+            let raw_err: f32 = (0..3)
+                .map(|c| (f32::from(raw_white.data[edge + c]) - expected[c]).abs())
+                .fold(0.0, f32::max);
+            let ref_err: f32 = (0..3)
+                .map(|c| (f32::from(refined_white.data[edge + c]) - expected[c]).abs())
+                .fold(0.0, f32::max);
+            assert!(
+                raw_err > 50.0,
+                "{label}: expected severe raw halo spill (>50), got {raw_err}"
+            );
+            assert!(
+                ref_err <= 3.0,
+                "{label}: expected refined edge within 3/255 of true composite (got err={ref_err}, refined={:?}, expected={expected:?})",
+                &refined_white.data[edge..edge + 3]
+            );
+        }
+    }
+
+    #[test]
+    fn refine_foreground_striped_matches_full_frame_across_strip_seams() {
+        // Non-uniform colorful foreground over a dark/green gradient background with curved soft
+        // alpha edges crossing multiple horizontal strip boundaries (r1=90, r2=6).
+        let (w, h) = (128usize, 260usize);
+        let mut alpha_f32 = vec![0.0_f32; w * h];
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let cx = x as f32 - 64.0;
+                let cy = (y as f32 - 130.0) * 0.6;
+                let dist = (cx * cx + cy * cy).sqrt();
+                let a = ((44.0 - dist) / 14.0).clamp(0.0, 1.0);
+                let fg = [
+                    (210.0 + (x as f32 * 0.3)).clamp(0.0, 255.0),
+                    (180.0 + (y as f32 * 0.25)).clamp(0.0, 255.0),
+                    (140.0 + ((x + y) as f32 * 0.2)).clamp(0.0, 255.0),
+                ];
+                let bg = [
+                    (15.0 + (y as f32 * 0.15)).clamp(0.0, 255.0),
+                    (90.0 + (x as f32 * 0.4)).clamp(0.0, 255.0),
+                    (20.0 + (y as f32 * 0.1)).clamp(0.0, 255.0),
+                ];
+                let idx = y * w + x;
+                alpha_f32[idx] = a;
+                for c in 0..3 {
+                    rgb[idx * 3 + c] = (a * fg[c] + (1.0 - a) * bg[c]).round() as u8;
+                }
+            }
+        }
+        let src = RgbImage::new(w, h, rgb).unwrap();
+        let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
+
+        let full = refine_foreground_rgb_with_radii(
+            &src,
+            &matte,
+            DEFAULT_FOREGROUND_REFINE_RADIUS,
+            DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
+            h,
+        )
+        .unwrap();
+        let striped = refine_foreground_rgb_with_radii(
+            &src,
+            &matte,
+            DEFAULT_FOREGROUND_REFINE_RADIUS,
+            DEFAULT_FOREGROUND_REFINE_FINE_RADIUS,
+            48,
+        )
+        .unwrap();
+
+        let max_diff = full
+            .data
+            .iter()
+            .zip(striped.data.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "striped refine_foreground_rgb diverged from full-frame by {max_diff} u8 levels (expected <= 1)"
+        );
+    }
+
+    #[test]
+    fn bleed_foreground_rgb_fills_all_transparent_pixels_without_altering_foreground() {
+        let (w, h) = (16usize, 16usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let mut alpha = vec![0u8; w * h];
+        for y in 6..10 {
+            for x in 6..10 {
+                let idx = y * w + x;
+                alpha[idx] = if y == 6 { 128 } else { 255 };
+                rgb[idx * 3] = 200;
+                rgb[idx * 3 + 1] = 150;
+                rgb[idx * 3 + 2] = 100;
+            }
+        }
+        let img = RgbImage::new(w, h, rgb.clone()).unwrap();
+        let bled = bleed_foreground_rgb_into_transparent(&img, &alpha).unwrap();
+        for i in 0..(w * h) {
+            let px = &bled.data[i * 3..i * 3 + 3];
+            if alpha[i] > 0 {
+                assert_eq!(px, &rgb[i * 3..i * 3 + 3], "visible pixel {i} changed");
+            } else {
+                assert_eq!(
+                    px,
+                    &[200, 150, 100],
+                    "transparent pixel {i} should inherit uniform foreground RGB"
+                );
+            }
+        }
     }
 }

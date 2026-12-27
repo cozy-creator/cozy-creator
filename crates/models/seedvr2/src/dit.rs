@@ -60,8 +60,8 @@ pub fn compute_720p_windows(
     let [t, h, w] = size;
     let [r_nt, r_nh, r_nw] = num_windows;
     let scale = ((45.0_f64 * 80.0_f64) / ((h * w).max(1) as f64)).sqrt();
-    let resized_h = (h as f64 * scale).round().max(1.0) as usize;
-    let resized_w = (w as f64 * scale).round().max(1.0) as usize;
+    let resized_h = (h as f64 * scale).round_ties_even().max(1.0) as usize;
+    let resized_w = (w as f64 * scale).round_ties_even().max(1.0) as usize;
     let wh = resized_h.div_ceil(r_nh.max(1)).max(1);
     let ww = resized_w.div_ceil(r_nw.max(1)).max(1);
     let wt = t.min(30).div_ceil(r_nt.max(1)).max(1);

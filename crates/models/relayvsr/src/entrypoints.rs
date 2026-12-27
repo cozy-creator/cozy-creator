@@ -14,9 +14,7 @@ use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
-use strassen_media::aspect::{
-    CanvasOrientation, ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio,
-};
+use strassen_media::aspect::{ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio};
 use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::mux::Mp4Reader;
 use strassen_model::entrypoint_pkg::{
@@ -134,7 +132,6 @@ fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolve
                 p.height as usize,
                 resolution,
                 aspect_ratio,
-                CanvasOrientation::AutoRotate,
             )
             .is_ok_and(|(fitted, canvas)| {
                 fitted.0 <= p.width as usize
@@ -207,7 +204,6 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         src_h,
         options.resolution,
         options.aspect_ratio,
-        CanvasOrientation::AutoRotate,
     )
     .map_err(media_author_err)?;
     let is_bypass = fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
@@ -332,7 +328,6 @@ fn prepare_upscale(
             p.height as usize,
             resolved.resolution,
             resolved.aspect_ratio,
-            CanvasOrientation::AutoRotate,
         ) {
             hints.output_meta.width = if p.is_bypass { p.width } else { canvas.0 as u32 };
             hints.output_meta.height = if p.is_bypass { p.height } else { canvas.1 as u32 };
@@ -360,7 +355,7 @@ fn relayvsr_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     preferred_components: vec![WAN_COMPONENT_NAME.into()],
                     expected_arch: Some(COZY_ARCH_RELAYVSR_WAN),
                     allow_fallback_component: false,
-                    align_dense_float_to: Some(|_| DType::Bf16),
+                    align_dense_float_to: Some(WanVsrConfig::dense_weight_dtype),
                     key_filter: None,
                     validate_config_json: None,
                     extract_slot_config: Some(slot_config_extractor(WanVsrConfig::from_config)),

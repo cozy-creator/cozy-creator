@@ -178,7 +178,7 @@ impl Link {
         range: (u64, u64),
         rev: u64,
     ) -> Result<Output, Error> {
-        self.machine.read_output(lane, fresh, target, range, rev).await
+        self.machine.read_output(lane, fresh, target, range, rev % ::api::calcifer::goes::REVISIONS).await
     }
 
     /// Sends `runs` as one admission (`POST /v1/runs/batch`; one run is a batch of one), with `objects` they read: each one's

@@ -439,7 +439,7 @@ impl Machines {
             agreed: None,
             stays: vec![],
             placed: false,
-            prompt: Default::default(),
+            prompt: Default::default(), goes: None,
             on: On::Machine(m.name.clone()),
             hub,
             kind: wire::Kind::Update,
