@@ -398,6 +398,56 @@ pub(super) fn meant(name: &str, arguments: &Value) -> String {
     function(name).map_or("do that", |function| function.does).replace("{}", named.unwrap_or("a box"))
 }
 
+/// What a call would take from a person: `does` that to the box `name`, of `kind`.
+pub(super) struct Takes {
+    /// `delete`, or `write over the prompt of`.
+    pub does: String,
+    pub name: String,
+    pub kind: String,
+}
+
+impl Takes {
+    pub(super) fn said(&self) -> String {
+        format!("{} the box {} ({})", self.does, self.name, self.kind)
+    }
+}
+
+/// The boxes a call was given, by `name` or `names`.
+pub(super) fn boxes_given(arguments: &Value) -> Vec<String> {
+    let given = object(arguments).unwrap_or_default();
+    let names = given.get("name").into_iter().chain(given.get("names").and_then(Value::as_array).into_iter().flatten());
+    names.filter_map(Value::as_str).map(|name| plainly(name).to_owned()).collect()
+}
+
+/// What a call of `name` with `arguments` by a chat would take from a person, for its model to judge: a box deleted, or words in one written
+/// over, unless the chat made or wrote just that for the message it's answering, which `edit` names.
+pub(super) fn takes(project: &Project, edit: &str, name: &str, arguments: &Value) -> Result<Option<Takes>, Error> {
+    let Ok(args) = function(name).and_then(|function| Args::of(function, arguments)) else { return Ok(None) };
+    let (folder, read) = (&project.folder, project.folder.node_snapshot()?);
+    let Some(held) = args.named("name").and_then(|named| read.written.get(named)) else { return Ok(None) };
+    let its = |field| history::is_chats(folder, edit, held, field);
+    let does = match name {
+        "delete_box" if !its(None) || read.lock.asset(&held.name).is_some_and(|made| !made.versions.is_empty()) => "delete".to_owned(),
+        "write_box" => {
+            let prose = folder.prose(held.get("tool"));
+            let given = args.given.get("fields").and_then(Value::as_object).into_iter().flatten().chain(args.given.iter().filter(|(key, _)| ABOUT.contains(&key.as_str())));
+            let words = |field: &str| held.get(field).and_then(Value::as_str).filter(|words| prose.has(field) && !words.trim().is_empty());
+            let mut over: Vec<&str> = given.filter(|(field, value)| words(field).is_some_and(|words| value.as_str() != Some(words)) && !its(Some(field))).map(|(field, _)| field.as_str()).collect();
+            // Another tool leaves out what it has no field for, whoever set that.
+            let has = held.get("tool").and_then(Value::as_str).filter(|has| !has.trim().is_empty());
+            if has.zip(args.named("tool")).is_some_and(|(has, asked)| node::plain(has) != node::plain(asked)) && !held.fields.iter().all(|(field, _)| its(Some(field))) {
+                over.push("tool");
+            }
+            if over.is_empty() {
+                return Ok(None);
+            }
+            format!("write over the {} of", history::listing(&over))
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Takes { does, name: held.name.clone(), kind: nodes::view(held, &read.lock, folder).kind.to_string() }))
+}
+
 /// What a call was `given`, its box `from`, as its `name` or `names` say it, called `to` now.
 pub(super) fn renamed(given: &mut Value, from: &str, to: &str) {
     let names = |given: &mut Value| if given.as_str().is_some_and(|named| name_key(plainly(named)) == name_key(from)) { *given = to.into() };

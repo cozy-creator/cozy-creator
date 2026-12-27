@@ -10,6 +10,7 @@ mod apply;
 mod assets;
 mod canvas;
 mod chat;
+mod chat_asked;
 mod chat_fit;
 mod chat_line;
 mod chat_work;
