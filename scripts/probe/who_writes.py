@@ -23,10 +23,13 @@ def rows(db):
     for (t,) in c.execute("SELECT name FROM sqlite_schema WHERE type='table'").fetchall():
         try: out[t] = set(map(repr, c.execute(f"SELECT * FROM {t}").fetchall()))
         except Exception as e: out[t] = {str(e)}
-    where = dict(c.execute("SELECT pageno, name FROM dbstat").fetchall()) if True else {}
+    try: where = dict(c.execute("SELECT pageno, name FROM dbstat").fetchall())
+    except Exception as e: where = {}
     return out, where
 def frames(wal):
-    b = wal.read_bytes(); size = struct.unpack(">I", b[8:12])[0]; salt = b[16:24]; at = 32; out = []
+    b = wal.read_bytes()
+    if len(b) < 32: return []
+    size = struct.unpack(">I", b[8:12])[0]; salt = b[16:24]; at = 32; out = []
     while at + 24 + size <= len(b) and b[at + 8:at + 16] == salt: page, commit = struct.unpack(">II", b[at:at + 8]); out.append((page, commit)); at += 24 + size
     return out
 h = Home("home-mine", os.environ["COZY_MINE"]); h.start(); built(h, T / "mine" / "paint", "paint-mine"); vol = Small(T / "projects", 900); p = Project(h, "who", True); picture = T / "given.png"; picture.write_bytes(PNG + os.urandom(3_000_000))
