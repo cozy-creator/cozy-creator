@@ -468,15 +468,15 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 - **Layer-Granular VMM Streaming:** Multi-billion-parameter checkpoints (including 121.9 GiB `ltx-2.5` video weights) stream block-by-block through pinned host staging while Rung 2 immediately reclaims finished blocks behind the active layer.
 - **Algorithmic Activation Striping (`ec13cc33c3`):** the `ActivationStriped` tier (§2.4) cuts a step that is made only of row-by-row operations into exact stripes, with the same bits. With attention in it a step isn't cut there, but by groups of heads.
 - **Attention by groups of heads (`cr-619`):** each head attends by itself, so Q, K and V needn't all be there at once. If a step doesn't fit whole, the session plans it with each attention in 2, 4 or 8 groups of heads and takes the first that fits (`exec::heads::in_groups`, `Session::plans_that_fit`). It rewrites the recorded graph, so no model does anything for it. Each projection makes only its group's rows of the weight (`WeightRef::rows`), from a quarter of the sequence at a time, and the norm before it is made again for each of those. The projection behind the attention needs all heads of a row, so it goes by rows. With weights in 8 bits the result is the same bit for bit; with weights in 16 it rounds differently, as cuBLASLt takes other tiles for the smaller parts. Sequences under 8,192 rows and several GPUs keep whole attention. In such a step, whatever a GPU never writes gets no room (`OpGraph::unwritten`): shift, scale and gate that repeat one row per segment, where only their own block reads them, and norms that go straight to 8 bits for the projections behind them. And a long value that only slices read is cut into all of them at once, so that it's gone before they're used.
-- **What MiniMax H3 needs (`cr-619`, 2026-12-26):** in int8 with Turbo at 1344×768, `standard`, with nothing else on the GPU. A run that needs more than the GPU can give is refused within seconds, and says how much it needs. All of it was measured before #6062 and #6106, which changed H3's steps and upscales, so the times can differ now.
+- **What MiniMax H3 needs (`cr-619`, 2026-12-26):** in int8 with Turbo at 1344×768, `standard`, with nothing else on the GPU. A run that needs more than the GPU can give is refused within seconds, and says how much it needs. All of it was measured before #6062, #6106 and #6109, which changed H3's steps, upscales and decoding, so the times can differ now. Rows with † still decoded in F32. Since #6109 a video decodes in 16 bits, 15 s in 33.5 s instead of 52.8 (RTX PRO 4500).
 
   | | GPU memory limit | measured |
   |---|---|---|
   | 5 s from text | 6 GiB | 59 s (RTX 5090) |
-  | 15 s from text | 5 GiB | 370 s; 365 to 383 s at 6 GiB, 342 s with the whole card (RTX 4090 at 450 W, up to 92 °C), the same file each time. Another program really held the rest of the card; no 6 GB card was tried |
+  | 15 s from text † | 5 GiB | 370 s; 365 to 383 s at 6 GiB, 342 s with the whole card (RTX 4090 at 450 W, up to 92 °C), the same file each time. Another program really held the rest of the card; no 6 GB card was tried |
   | 5 s, `generate` with a 5 s clip as reference | 6 GiB | 240 s (RTX 4090 at 350 W) |
   | 5 s, `edit` of a 5 s clip with two pictures | 10 GiB, less not tried | 273 s (RTX 5090) |
-  | 5 s, `generate` with a 15 s clip | 8 GiB, less not tried | 907 s (RTX 4090 at 450 W) |
+  | 5 s, `generate` with a 15 s clip † | 8 GiB, less not tried | 907 s (RTX 4090 at 450 W) |
   | 15 s, `generate` with a 15 s clip | 10 GiB, with nothing else on the card: 2 MiB stay free | 1,492 s; 1,471 s at 12 GiB (RTX 4090 at 450 W), the same file |
   | 5 s, `upscale` to 2160p | 10 GiB | 731 s (RTX 4090 at 350 W) |
 
