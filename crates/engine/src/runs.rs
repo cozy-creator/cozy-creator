@@ -4009,22 +4009,32 @@ mod model_need_tests {
         let opens = || open_private(&runs, &project, &marker.token, "actor").unwrap();
         opens();
         let accepted = || engine.read_journal(|journal| journal.private_active_ids(&project.project_id)).unwrap();
-        std::thread::scope(|threads| {
-            // Whoever asks the folder waits for its answer here, until the run is accepted.
-            let silent = Silent::at(&view);
+        // Whoever asks the folder waits for its answer here, until the run is accepted. One that got all its answers before that has ended, or
+        // was refused as two shared one, and another is sent.
+        let silent = Silent::at(&view);
+        let goes = |n: usize| std::thread::scope(|threads| {
             let spec = Spec { local_private: Some(project.clone()), journaled: b"{}".to_vec(), ..asked_of("", json!({}), &[], (true, "")) };
-            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", "run", spec)).map(drop));
-            loop {
-                let mut asks = silent.looked();
-                if !accepted().is_empty() {
-                    std::fs::remove_file(&at).unwrap();
-                    break;
+            let sent = threads.spawn(|| crate::private_io::within(Some(project.clone()), || runs.submit("actor", &format!("run{n}"), spec)).map(drop));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let caught = loop {
+                assert!(std::time::Instant::now() < until, "nobody asks for the folder of a run that was accepted");
+                match silent.looks() {
+                    Ok(_asks) if !accepted().is_empty() => {
+                        std::fs::remove_file(&at).unwrap();
+                        break true;
+                    }
+                    Ok(mut asks) => {
+                        silent.again();
+                        std::io::Write::write_all(&mut asks, &held).unwrap();
+                    }
+                    Err(_) if sent.is_finished() && accepted().is_empty() => break false,
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 }
-                silent.again();
-                std::io::Write::write_all(&mut asks, &held).unwrap();
-            }
-            sent.join().unwrap().unwrap();
+            };
+            let _ = sent.join().unwrap();
+            caught
         });
+        assert!((0..100).any(goes), "each run ended before its folder went");
         let run = accepted().remove(0);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while engine.owns_key(&engine.run_key(&run)) {
@@ -4032,9 +4042,13 @@ mod model_need_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         std::fs::write(&at, &held).unwrap();
-        opens();
-        // Taken up, it ends: nothing it was sent with says what to run.
-        assert_eq!(engine.get(&run).unwrap().state, crate::journal::State::Failed);
+        // Taken up, it ends: nothing it was sent with says what to run. One that opens the project just as the run is let go finds it open, and
+        // the next one takes the run up.
+        while engine.get(&run).unwrap().state != crate::journal::State::Failed {
+            assert!(std::time::Instant::now() < until, "nothing took it up: {:?}", engine.get(&run).unwrap().state);
+            opens();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// `package`, or H3 under that name, installed over `local/` checkpoints of one or two small tensors each: no Hub, no GPU.
