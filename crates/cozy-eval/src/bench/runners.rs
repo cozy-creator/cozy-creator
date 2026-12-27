@@ -1062,12 +1062,11 @@ fn resolve_megapixels_value(
 
 /// `case` at the size that our arm makes of it: a model has a least and a most number of pixels, so it can be another than was asked for.
 pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCase {
-    // The grid of the models that have such a bound.
-    const GRID: f64 = 32.0;
     let mut case = case.clone();
     let target = model.cozy_target_for_case(&case);
     let callable = lookup_builtin_callable(target);
-    if let (Some(w), Some(h)) = (case.width, case.height)
+    let canvas = target.split('/').next().and_then(api::builtins::find).and_then(|b| b.spec.canvas);
+    if let (Some(w), Some(h), Some(canvas)) = (case.width, case.height, canvas)
         && let Some(sent) = callable
             .as_ref()
             .and_then(|c| resolve_megapixels_value(target, c.field("megapixels")?, w, h)?.as_f64())
@@ -1075,7 +1074,8 @@ pub(crate) fn at_our_size(model: &ModelBenchSpec, case: &PromptCase) -> PromptCa
         let asked = f64::from(w) * f64::from(h) / strassen_media::BINARY_MEGAPIXEL;
         // It's sent in hundredths.
         if (sent - asked).abs() > 0.01 {
-            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / GRID).round().max(1.0) * GRID) as u32;
+            let grid = f64::from(canvas.grid);
+            let side = |px: u32| ((f64::from(px) * (sent / asked).sqrt() / grid).round().max(1.0) * grid) as u32;
             (case.width, case.height) = (Some(side(w)), Some(side(h)));
         }
     }

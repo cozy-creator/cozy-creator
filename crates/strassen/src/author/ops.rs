@@ -1910,9 +1910,9 @@ impl<'g> Ops<'g> {
         )
     }
     /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
-    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `edges` mirrored pixels
-    /// to the left, right, top and bottom, and the sum with `residual` after it. On a card, padding takes a number of
-    /// channels that 8 divides.
+    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `front` zero frames ahead,
+    /// `edges` mirrored pixels to the left, right, top and bottom, and the sum with `residual` after it. On a card, norm and
+    /// padding take a number of channels that 8 divides.
     #[allow(clippy::too_many_arguments)]
     pub fn causal_conv3d(
         &self,
@@ -1921,11 +1921,12 @@ impl<'g> Ops<'g> {
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
+        front: usize,
         edges: [usize; 4],
         pre_norm: Option<PreNorm<'_>>,
         residual: Option<Value<'g>>,
     ) -> AuthorResult<Value<'g>> {
-        self.net.causal_conv3d(name, x, out_channels, kernel, stride, edges, pre_norm, residual)
+        self.net.causal_conv3d(name, x, out_channels, kernel, stride, front, edges, pre_norm, residual)
     }
     pub fn qk_norm_rope(
         &self,
