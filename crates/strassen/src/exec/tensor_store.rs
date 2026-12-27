@@ -1617,8 +1617,9 @@ impl DeviceTensorStore {
         idle.into_iter().map(|(is_latest, _, id, len)| (is_latest, id, len)).collect()
     }
 
-    pub(crate) fn saved_bytes_in_ram(&self) -> u64 {
-        self.saved_in_ram().iter().map(|(.., bytes)| bytes).sum()
+    /// The bytes of those, or `only_earlier` points'.
+    pub(crate) fn saved_bytes_in_ram(&self, only_earlier: bool) -> u64 {
+        self.saved_in_ram().into_iter().filter(|&(is_latest, ..)| !(is_latest && only_earlier)).map(|(.., bytes)| bytes).sum()
     }
 
     /// Drops what only saved chats have in RAM, [in this order](Self::saved_in_ram): earlier points until `bytes` are free there, then

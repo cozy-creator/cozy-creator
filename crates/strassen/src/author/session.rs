@@ -3005,6 +3005,34 @@ mod tests {
         }
     }
 
+    /// RAM has room for one, and another chat's point lies there. The running chat's older point leaves the card, alone or with its
+    /// last one. Only an edit of the last message needs the older one, so it takes the place of none but another one like it.
+    #[test]
+    fn an_earlier_point_takes_no_other_chats_place() {
+        for (leaving, other_is_earlier, kept) in
+            [(1, false, [false, true, true]), (1, true, [true, true, false]), (2, false, [false, true, false])]
+        {
+            let (mut session, graph, [earlier, latest, running], _) = two_saved_chats(1);
+            session.backend_mut().config_mut().oom_limit_bytes = None;
+            let state = graph.value_desc(graph.inputs[0]).unwrap().clone();
+            let other = session.import_tensor(state, &vec![0; BLOCK as usize]).unwrap();
+            session.retain_saved(&other, 10).unwrap();
+            session.release_tensor(&other).unwrap();
+            let store = session.backend_mut().tensor_store_and_engine_mut().0;
+            store.evict_to_host_ram_cpu(&other).unwrap();
+            let earlier_points = [Some(&earlier), other_is_earlier.then_some(&other)];
+            store.set_earlier_points(earlier_points.into_iter().flatten().map(DeviceTensorId::id).collect());
+
+            session.keep_running([running.id()].into_iter());
+            session.backend_mut().set_retain_pinned_within_budget(true);
+            session.backend_mut().config_mut().oom_limit_bytes = Some((3 - leaving) * BLOCK);
+            session.backend_mut().idle_tensors_make_way(0);
+            assert_eq!(session.stats().host_ram_tier_bytes, BLOCK);
+            assert_eq!([&earlier, &latest, &other].map(|saved| session.tensor_store().has(saved)), kept, "{leaving} leave");
+            assert!(session.tensor_store().has(&running));
+        }
+    }
+
     /// Without room in RAM a saved chat is forgotten for a model with experts, which would be loaded again for every token. Another
     /// one takes a smaller plan, and for a question's step blocks leave that its answer reads: they're loaded sooner than a chat is read.
     #[test]

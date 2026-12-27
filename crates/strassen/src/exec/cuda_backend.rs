@@ -1614,20 +1614,23 @@ fn idle_to_host(
     may_forget: bool,
 ) -> Result<(), ExecError> {
     let idle = store.evict_lru_to_host_ram_candidates_excluding(bytes, protected_ids, in_use);
-    // Saved chats take the place of those used longer ago, if that is room for all that leave now. Which finds none is forgotten,
-    // the one used last least of all, and read again.
+    // Saved chats take the place of those used longer ago, if that is room for all that leave now, but an earlier point of a chat
+    // only that of others like it. Which finds none is forgotten, the one used last least of all, and read again.
     let (saved, others): (Vec<_>, Vec<_>) = idle.into_iter().partition(|handle| may_forget && store.is_only_saved(handle));
-    let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
-    let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram();
-    for handle in saved.iter().rev() {
-        let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
-        if takes_places && lacks_ram(&moved) && store.forget_saved(handle.byte_len(), handle.byte_len()) > 0 {
-            moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
-        }
-        if lacks_ram(&moved) {
-            *total += store.forget_on_device(handle).unwrap_or(0);
-        } else {
-            moved?;
+    let (earlier, latest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|handle| store.is_earlier_point(handle.id()));
+    for (saved, only_earlier) in [(latest, false), (earlier, true)] {
+        let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
+        let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
+        for handle in saved.iter().rev() {
+            let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            if takes_places && lacks_ram(&moved) && store.forget_saved(handle.byte_len(), if only_earlier { 0 } else { handle.byte_len() }) > 0 {
+                moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            }
+            if lacks_ram(&moved) {
+                *total += store.forget_on_device(handle).unwrap_or(0);
+            } else {
+                moved?;
+            }
         }
     }
     all_to_host(engine, store, stats, others.iter(), total)
@@ -2133,7 +2136,7 @@ impl LiveExecBackend {
         }
         let needed: u64 = layers.iter().map(ExpertLayer::bytes_in_ram).sum();
         let lacking = needed.saturating_sub(self.ram_for_experts());
-        if !(1..=self.tensor_store.saved_bytes_in_ram()).contains(&lacking) {
+        if !(1..=self.tensor_store.saved_bytes_in_ram(false)).contains(&lacking) {
             return false;
         }
         let forgotten = self.forget_saved(lacking, lacking);
@@ -2513,7 +2516,7 @@ impl LiveExecBackend {
     /// than on a computer on which nothing else runs.
     pub(crate) fn most_ram_for_experts(&self) -> u64 {
         let computer = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
-        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram()).min(computer)
+        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram(false)).min(computer)
     }
 
     pub(crate) fn tensor_store_has_forgotten(&mut self) -> bool {
