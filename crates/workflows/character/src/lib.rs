@@ -320,6 +320,11 @@ fn invalid(reason: impl ToString) -> AuthorError {
     }
 }
 
+/// A no that the person is told in these words alone.
+fn refused(reason: &str) -> AuthorError {
+    AuthorError::Refused(reason.to_owned())
+}
+
 fn split_side_by_side_bounds(width: u32, height: u32) -> Result<(CropRect, CropRect)> {
     if width < 2 || height == 0 {
         return Err(invalid(
@@ -474,9 +479,12 @@ async fn stitch_body_side_by_side(
     req: &mut Request<'_>,
     left: &Image,
     right: &Image,
-    _: who::Grown,
+    grown: who::Grown,
 ) -> Result<Image> {
     req.check_cancelled()?;
+    if let Some(note) = grown.note() {
+        req.warn("clothing", note);
+    }
     let left_img = req.open_image(left).await?;
     req.check_cancelled()?;
     let right_img = req.open_image(right).await?;
@@ -594,9 +602,9 @@ async fn draw_body_view(
     text: &str,
     seed: Option<u64>,
     edit: bool,
-    _: who::Grown,
+    grown: who::Grown,
 ) -> Result<Image> {
-    draw(req, images, text, "3:4", seed, 4.0, edit).await
+    draw(req, images, &grown.body_view(text), "3:4", seed, 4.0, edit).await
 }
 
 #[entrypoint(package = "_/character")]
@@ -658,12 +666,12 @@ async fn prepare(req: &mut Request<'_>, input: PrepareInput) -> Result<Sheets> {
 async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let change = input.instruction.trim();
     if change.is_empty() {
-        return Err(invalid("Describe the new Look."));
+        return Err(refused("Describe the new Look."));
     }
     let body = req.staged_image("source-0")?;
     let face = req.staged_image("source-1")?;
     req.stage("Checking the source sheets");
-    let grown = who::check(req, &[body.staged_ref(), face.staged_ref()]).await?;
+    let mut grown = who::check(req, &[body.staged_ref(), face.staged_ref()]).await?;
     let (left_box, right_box) = split_side_by_side_bounds(body.width(), body.height())?;
     let old_front = req.spawn(CROP, crop_input(&body, left_box)?).await?;
     let old_back = req.spawn(CROP, crop_input(&body, right_box)?).await?;
@@ -679,17 +687,24 @@ async fn look(req: &mut Request<'_>, input: LookInput) -> Result<Image> {
     let front_prompt = format!(
         "Edit the full-length front view of the person in <image1>. {change} Preserve this person's exact facial identity from <image2>. Keep a calm neutral resting facial expression with relaxed cheeks and closed lips at rest unless the requested Look explicitly asks for a different expression. Preserve their upright front-facing pose, head-to-toe framing, full shoes and top of head visible with comfortable margin, soft even lighting, and a plain solid pure white seamless studio background. No extra figures, split panels, lettering, or borders."
     );
-    let new_front = draw_body_view(
-        req,
-        &[old_front.staged_ref(), neutral_face.staged_ref()],
-        &front_prompt,
-        input.seed,
-        true,
-        grown,
-    )
-    .await?;
+    // The typed words can make somebody look younger. Then the front view is drawn once more, fully dressed.
+    let new_front = loop {
+        let drawn = draw_body_view(
+            req,
+            &[old_front.staged_ref(), neutral_face.staged_ref()],
+            &front_prompt,
+            input.seed,
+            true,
+            grown,
+        )
+        .await?;
+        let both = grown.and(who::check(req, &[drawn.staged_ref()]).await?);
+        if both == grown {
+            break drawn;
+        }
+        grown = both;
+    };
 
-    let grown = who::check(req, &[new_front.staged_ref()]).await?;
     req.stage("Generating the back view");
     let back_prompt = format!(
         "Edit the full-length rear view of the person in <image1> so the back of their outfit, hair, and footwear match the updated front look in <image2> ({change}). Keep the person rotated strictly 180 degrees facing directly away from the camera, showing strictly the rear view — only the back of their head, hair, neck, shoulders, back of their outfit, back of their open hands, and heels and backs of their shoes visible; do NOT show their face, eyes, nose, mouth, or front torso, and do not turn the head back toward the camera. Match the exact body proportions, height, head-to-toe framing, scale, soft even lighting, and plain solid pure white seamless studio background of <image2>. Full shoes and top of head visible with comfortable margin. No extra figures, split panels, lettering, or borders."
@@ -1117,7 +1132,7 @@ mod tests {
                 self.dims[index - 1]
             }
             async fn grown(&mut self, _: usize) -> Result<who::Grown> {
-                who::Who::Adult.grown()
+                who::answered(r#"{"who":"other","youngest":0,"oldest":0}"#)
             }
             async fn choose(&mut self) -> Result<photos::Selection> {
                 Ok(self.selection)
@@ -1221,13 +1236,15 @@ mod tests {
         assert_eq!(group_body.locate_calls, vec![1, 2]);
     }
 
-    /// Whatever a photo is chosen for, or if it isn't chosen at all: without a clear yes for each of them nothing is made, not even a crop (`cl-1812`).
-    #[test]
-    fn a_body_sheet_is_made_only_of_adults_animals_and_robots() {
-        use who::Who::{Adult, Other, Unsure};
+    fn aged(youngest: u32) -> String {
+        json!({"who": "person", "under_18": "no", "youngest": youngest, "oldest": 60}).to_string()
+    }
 
+    /// Whatever a photo is chosen for, or if it isn't chosen at all: with a no for one of them nothing is made, not even a crop (`cl-1812`).
+    #[test]
+    fn each_photo_is_asked_about_before_anything_is_made_from_one() {
         struct Photos {
-            who: [who::Who; 5],
+            youngest: [u32; 5],
             crops: usize,
         }
         impl photos::PhotoSelectOps for Photos {
@@ -1241,7 +1258,7 @@ mod tests {
                 (1000, 1000)
             }
             async fn grown(&mut self, index: usize) -> Result<who::Grown> {
-                self.who[index - 1].grown()
+                who::answered(&aged(self.youngest[index - 1]))
             }
             async fn choose(&mut self) -> Result<photos::Selection> {
                 Ok(photos::Selection { ambiguous: false, face: 1, body: 2, neutral: 3, smile: 4 })
@@ -1254,26 +1271,134 @@ mod tests {
                 Ok(index)
             }
         }
-        let select = |who, count| {
-            let mut photos = Photos { who, crops: 0 };
+        let select = |youngest, count| {
+            let mut photos = Photos { youngest, crops: 0 };
             let views = run_ready_future(photos::select_with(&mut photos, count));
-            (views.map(|_| ()).map_err(|err| err.to_string()), photos.crops)
+            (views.map(|views| views.grown).map_err(|err| err.to_string()), photos.crops)
         };
-        assert_eq!(select([Adult; 5], 5), (Ok(()), 3));
-        assert_eq!(select([Other; 5], 1), (Ok(()), 1));
-        for unsure in 0..5 {
-            let mut who = [Adult; 5];
-            who[unsure] = Unsure;
-            let (said, crops) = select(who, 5);
-            assert!(said.is_err_and(|said| said.contains("Cozy makes full-body sheets only of adults.")), "photo {}", unsure + 1);
+        let [plain, dressed] = [40, 25].map(|youngest| who::answered(&aged(youngest)).unwrap());
+        assert_eq!(select([40; 5], 5), (Ok(plain), 3));
+        for index in 0..5 {
+            let mut youngest = [40; 5];
+            youngest[index] = 20;
+            assert_eq!(select(youngest, 5), (Ok(dressed), 3), "photo {}", index + 1);
+            youngest[index] = 17;
+            let (said, crops) = select(youngest, 5);
+            assert_eq!(said.unwrap_err(), "Cozy makes full-body sheets only of people who are clearly adults, and it couldn't tell that here.");
             assert_eq!(crops, 0);
         }
-        assert_eq!(select([Unsure; 5], 1).1, 0);
+    }
 
-        // A Look asks of its source sheets, and of what it has drawn.
-        assert!(who::answered(r#"{"who":"adult"}"#).is_ok() && who::answered(r#"{"who":"other"}"#).is_ok());
-        for answer in [r#"{"who":"unsure"}"#, r#"{"who":"Adult, as the picture says"}"#, r#"{"who":null}"#, "{}", "adult", ""] {
-            assert!(who::answered(answer).is_err(), "{answer}");
+    #[test]
+    fn the_lowest_age_decides_and_anything_unclear_is_a_no() {
+        let step = |answer: &str| who::answered(answer).ok().map(|grown| grown.body_view("A view.") != "A view.");
+        assert_eq!([30, 60].map(|age| step(&aged(age))), [Some(false); 2]);
+        assert_eq!([18, 29].map(|age| step(&aged(age))), [Some(true); 2]);
+        assert_eq!([0, 17].map(|age| step(&aged(age))), [None; 2]);
+        assert_eq!(step(r#"{"who":"other","under_18":"no","youngest":0,"oldest":0}"#), Some(false), "an animal or a robot");
+        for unclear in [
+            r#"{"who":"person","under_18":"possible","youngest":19,"oldest":40}"#, r#"{"who":"person","under_18":"possible","youngest":30,"oldest":40}"#,
+            r#"{"who":"person","youngest":30,"oldest":40}"#, r#"{"who":"person","under_18":"no"}"#, r#"{"who":"person","under_18":"no","youngest":30}"#,
+            r#"{"who":"person","under_18":"no","youngest":null,"oldest":40}"#, r#"{"who":"person","under_18":"no","youngest":-30,"oldest":40}"#,
+            r#"{"who":"person","under_18":"no","youngest":"30","oldest":"40"}"#, r#"{"who":"person","under_18":"no","youngest":30.5,"oldest":40}"#,
+            r#"{"who":"person","under_18":"no","youngest":40,"oldest":30}"#, r#"{"who":"person","under_18":"no","youngest":130,"oldest":140}"#,
+            r#"{"who":"unsure","under_18":"no","youngest":30,"oldest":40}"#, r#"{"under_18":"no","youngest":30,"oldest":40}"#,
+            r#"{"who":"person","under_18":"no","youngest":30,"old"#, "not sure", "",
+        ] {
+            assert_eq!(step(unclear), None, "{unclear}");
         }
+        let [plain, dressed] = [40, 20].map(|youngest| who::answered(&aged(youngest)).unwrap());
+        assert_eq!([FRONT_VIEW, BACK_VIEW].map(|view| plain.body_view(view)), [FRONT_VIEW, BACK_VIEW]);
+        let front = dressed.body_view(FRONT_VIEW);
+        assert!(!front.contains("Take their clothing") && front.contains("Take their build from <image1>.") && front.contains("covers the person's chest"), "{front}");
+    }
+
+    type Calls = Vec<(String, serde_json::Value)>;
+
+    /// Runs `look` with the ages the vision model gives, one after the other. Gives what it asked of its children, and its warnings or its error.
+    /// Each picture that a child makes is the body sheet it began with.
+    fn look_with(ages: &[u32]) -> (Calls, std::result::Result<Vec<serde_json::Value>, strassen_model::ModelError>) {
+        use std::sync::{Arc, Mutex};
+        use strassen::author::{CancelToken, ChildDispatcher, OperationRegistry, PendingChild};
+        use strassen_model::{HostAuthorSession, LocalRunHarness, PrepareMeta};
+
+        struct Children {
+            ages: Mutex<std::vec::IntoIter<u32>>,
+            calls: Mutex<Calls>,
+            picture: Mutex<Option<Image>>,
+        }
+        impl ChildDispatcher for Children {
+            fn submit(&self, index: u64, _: &str, export: &str, payload: String, cancel: CancelToken) -> Result<PendingChild> {
+                let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+                self.calls.lock().unwrap().push((export.to_owned(), payload["payload"].clone()));
+                let reply = match export {
+                    "ask" => json!({"texts": [aged(self.ages.lock().unwrap().next().expect("one question too many"))], "finish_reason": "stop"}),
+                    _ => serde_json::to_value(self.picture.lock().unwrap().as_ref().unwrap()).unwrap(),
+                };
+                Ok(PendingChild::ready(index, cancel, Ok(reply.to_string())))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut staged = strassen_model::StagedInputs::new();
+        let mut picture = None;
+        let [body, face] = [("body", 400), ("face", 600)].map(|(name, width)| {
+            let png = strassen_media::encode_png_rgba(&vec![200; width * 300 * 4], width as u32, 300).unwrap();
+            let id = format!("sha256:{}", cozytensors::sha256::hex_digest(&png));
+            let path = dir.path().join(name);
+            picture.get_or_insert_with(|| Image::from_handle("source-0", "image/png", width as u32, 300, cozytensors::sha256::digest(&png), png.len() as u64, None).unwrap());
+            std::fs::write(&path, png).unwrap();
+            staged.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(id.clone(), cozy_plugin_spec::MediaKind::Image, path));
+            id
+        });
+        let package = package();
+        let mut operations = OperationRegistry::new();
+        package.entrypoints.iter().for_each(|&entry| operations.register(entry).unwrap());
+        let input = json!({"body": body, "face": face, "instruction": "Running shorts and a vest."});
+        let hints = package.prepare_invocation("look", input, &PrepareMeta::default(), Some(&staged)).unwrap();
+        let children = Arc::new(Children { ages: Mutex::new(ages.to_vec().into_iter()), calls: Mutex::default(), picture: Mutex::new(picture) });
+        let mut harness = LocalRunHarness::new().with_child_dispatcher(Arc::clone(&children) as Arc<dyn ChildDispatcher>);
+        let mut host = HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::new(strassen::author::CheckpointWeightStore::new())).unwrap();
+        let ended = host.run_entrypoint(&mut harness.env(), &operations, "_/character", "look", None, &hints, Default::default()).map(|out| out.meta.warnings);
+        (std::mem::take(&mut *children.calls.lock().unwrap()), ended)
+    }
+
+    /// A Look never sees the photos and takes free words (`cl-1812`).
+    #[test]
+    fn a_look_asks_of_both_source_sheets_and_of_what_the_words_drew() {
+        let names = |calls: &Calls| calls.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(" ");
+        let dressed = |calls: &Calls| {
+            let views = calls.iter().filter(|(name, _)| name == "image");
+            views.map(|(_, asked)| asked["prompt"]["text"].as_str().unwrap().contains("covers the person's chest")).collect::<Vec<_>>()
+        };
+        let refused = |ended: std::result::Result<Vec<serde_json::Value>, strassen_model::ModelError>| {
+            let said = ended.unwrap_err().to_string();
+            assert!(said.ends_with("request_refused: Cozy makes full-body sheets only of people who are clearly adults, and it couldn't tell that here."), "{said}");
+        };
+
+        let (calls, ended) = look_with(&[17]);
+        assert_eq!(names(&calls), "ask");
+        assert_eq!(calls[0].1["images"].as_array().unwrap().len(), 2, "the body and the face sheet");
+        refused(ended);
+
+        let (calls, ended) = look_with(&[40, 17]);
+        assert_eq!(names(&calls), "ask crop crop crop image ask");
+        refused(ended);
+
+        let noted = |ended: std::result::Result<Vec<serde_json::Value>, strassen_model::ModelError>| ended.unwrap().iter().filter(|said| said["field"] == "clothing").count();
+        let (calls, ended) = look_with(&[40, 40]);
+        assert_eq!(noted(ended), 0);
+        assert_eq!((names(&calls).as_str(), dressed(&calls)), ("ask crop crop crop image ask image", vec![false, false]));
+        let (calls, ended) = look_with(&[22, 40]);
+        assert_eq!(noted(ended), 1);
+        assert_eq!((names(&calls).as_str(), dressed(&calls)), ("ask crop crop crop image ask image", vec![true, true]));
+        for again in [22, 40] {
+            let (calls, ended) = look_with(&[40, 22, again]);
+            assert_eq!(noted(ended), 1);
+            assert_eq!((names(&calls).as_str(), dressed(&calls)), ("ask crop crop crop image ask image ask image", vec![false, true, true]));
+        }
+        let (calls, ended) = look_with(&[40, 22, 17]);
+        assert_eq!(names(&calls), "ask crop crop crop image ask image ask");
+        refused(ended);
     }
 }

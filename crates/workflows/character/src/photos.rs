@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    CROP, CropInput, CropRect, ask, invalid,
+    CROP, CropInput, CropRect, ask, invalid, refused,
     who::{self, Grown},
 };
 use cozy_plugin_spec::StagedMedia;
@@ -63,7 +63,7 @@ fn selection_schema(count: usize) -> Value {
     })
 }
 
-pub(super) fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     serde_json::from_str(text)
         .map_err(|_| invalid("The vision model returned an incomplete photo analysis. Try again."))
 }
@@ -89,7 +89,7 @@ pub(super) fn crop_spec_for_head(
     bounds: [f64; 4],
 ) -> Result<HeadCropSpec> {
     if width == 0 || height == 0 || !bounds.iter().all(|v| (0.0..=1000.0).contains(v)) {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let w = f64::from(width);
     let h = f64::from(height);
@@ -103,7 +103,7 @@ pub(super) fn crop_spec_for_head(
     let head_w = right - left;
     let head_h = bottom - top;
     if head_w < HEAD_CROP_MIN_PX || head_h < HEAD_CROP_MIN_PX {
-        return Err(invalid("No usable face crop. Add a closer portrait."));
+        return Err(refused("No usable face crop. Add a closer portrait."));
     }
     let low_res = head_w < HEAD_CROP_WARN_PX || head_h < HEAD_CROP_WARN_PX;
     let pad = (head_w.max(head_h) * HEAD_CROP_PAD_RATIO).round();
@@ -181,11 +181,12 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
 ) -> Result<SelectedViews<O::Crop>> {
     // Each photo is asked about before anything is made from one, also those that aren't chosen then (`cl-1812`).
     ops.stage("Checking the reference photos");
-    let mut grown = Err(invalid(ONE_PERSON));
+    let mut grown: Option<Grown> = None;
     for index in 1..=count {
-        grown = Ok(ops.grown(index).await?);
+        let found = ops.grown(index).await?;
+        grown = Some(grown.map_or(found, |sofar| sofar.and(found)));
     }
-    let grown = grown?;
+    let grown = grown.ok_or_else(|| refused(ONE_PERSON))?;
     let chosen = if count == 1 {
         Selection {
             ambiguous: false,
@@ -204,7 +205,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             .iter()
             .any(|n| *n > count)
     {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
 
     let mut located_people: BTreeMap<usize, usize> = BTreeMap::new();
@@ -216,7 +217,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     let face_found = ops.locate(chosen.face).await?;
     located_people.insert(chosen.face, face_found.people);
     if face_found.people != 1 {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let (face_w, face_h) = ops.photo_dims(chosen.face);
     let face_spec = crop_spec_for_head(face_w, face_h, face_found.head)?;
@@ -316,7 +317,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             }
         };
         if body_people != 1 {
-            return Err(invalid(ONE_PERSON));
+            return Err(refused(ONE_PERSON));
         }
     }
 
@@ -403,7 +404,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
 
 pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views> {
     if count == 0 {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let sources = (0..count)
         .map(|i| req.staged_image(&format!("source-{i}")))
