@@ -179,14 +179,25 @@ fn causal_conv3d_binds_to_the_cards_kernels() {
             let x = TensorDesc::contiguous(case.x.to_vec(), dtype);
             let mut inputs = vec![("x", x.clone())];
             if case.sum {
-                inputs.push(("sum", x));
+                inputs.push(("sum", x.clone()));
             }
-            let graph = Net::record_multi(&inputs, &weights, |net, v| Ok(vec![case.fused(net, v[0], v.get(1).copied())?])).unwrap();
-            for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
-                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(4 << 20)).unwrap();
+            let mut graphs = vec![Net::record_multi(&inputs, &weights, |net, v| Ok(vec![case.fused(net, v[0], v.get(1).copied())?])).unwrap()];
+            // Two pieces, the second behind the frames the first one kept.
+            if case.kernel[0] > 1 && !case.mirror {
+                graphs.push(
+                    Net::record_multi(&[("x", x)], &weights, |net, v| {
+                        let (one, kept) = case.piece(net, v[0], Before::First, 2, None)?;
+                        let (two, kept) = case.piece(net, v[0], Before::Given(kept.expect("kept")), 2, None)?;
+                        Ok(vec![one, two, kept.expect("kept")])
+                    })
+                    .unwrap(),
+                );
+            }
+            for (graph, target) in graphs.iter().flat_map(|graph| [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120].map(|target| (graph, target))) {
+                let ladder = compile_plan_ladder_prepared(graph, target, &budget, |_, _| Ok(4 << 20)).unwrap();
                 for plan in ladder.plans().unwrap() {
                     assert!(format!("{plan:?}").contains(kernel), "{case:?} on {target} doesn't run {kernel}");
-                    bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("{case:?} on {target}: {e}"));
+                    bind_cuda_plan(graph, plan).unwrap_or_else(|e| panic!("{case:?} on {target}: {e}"));
                 }
             }
         }
@@ -206,5 +217,30 @@ fn an_input_with_its_own_padding_is_only_convolved() {
         })
         .unwrap();
     assert_eq!(out[0].shape(), [1, 3, 4, 5, 8]);
+    close(case, &out[0], &out[1]);
+}
+
+/// A picture's checkpoint holds its kernels without the axis of time. The op takes them as they are, and gives what the
+/// 2D ops give with channels first.
+#[test]
+fn a_pictures_kernel_needs_no_axis_of_time() {
+    let case = Case { x: [2, 1, 6, 7, 8], out: 8, kernel: [1, 3, 3], stride: [1, 1, 1], edges: AROUND, mirror: false, norm: true, sum: true };
+    let store = Arc::new(CheckpointWeightStore::new());
+    for (seed, (key, mut shape)) in (1..).zip(case.weights()) {
+        if key == "conv.weight" {
+            shape.remove(2);
+        }
+        store.insert_f32("model", key, shape.clone(), &numbers(shape.iter().product(), seed)).unwrap();
+    }
+    let x = HostTensor::from_f32(&numbers(case.x.iter().product(), 7), case.x.to_vec()).unwrap();
+    let (out, _) = HostNet::new(Engine::cpu(SmArch::Sm89), store, OperationId::new("test", "causal_conv3d"))
+        .run(&[("x", &x)], None, |net, v| {
+            let first = net.permute(net.reshape(v[0], [2, 6, 7, 8])?, &[0, 3, 1, 2])?;
+            let apart = net.silu(net.group_norm("norm", first, GROUPS, EPS)?)?;
+            let apart = net.add(net.conv2d("conv", apart, 8, [3, 3], [1, 1], [1, 1])?, first)?;
+            let apart = net.reshape(net.permute(apart, &[0, 2, 3, 1])?, [2, 1, 6, 7, 8])?;
+            Ok(vec![case.piece(net, v[0], Before::Zeros, 0, Some(v[0]))?.0, apart])
+        })
+        .unwrap();
     close(case, &out[0], &out[1]);
 }

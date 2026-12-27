@@ -149,10 +149,12 @@ fn causal_conv<'g>(
 fn encoder_conv_in<'g>(vae: &Ops<'g>, state: &mut CausalConvState<'g>, x: Value<'g>, out_c: usize) -> AuthorResult<Value<'g>> {
     let key = "encoder.conv_in";
     let x = vae.permute(x, &[0, 2, 3, 4, 1])?;
-    let first = vae.slice(x, 1, 0, 1)?;
     let x = match state.kept(key)? {
         Some(kept) => vae.concat(&[kept, x], 1)?,
-        None => vae.concat(&[first, first, x], 1)?,
+        None => {
+            let first = vae.slice(x, 1, 0, 1)?;
+            vae.concat(&[first, first, x], 1)?
+        }
     };
     let keep = state.keep(3, 1);
     if keep > 0 {
