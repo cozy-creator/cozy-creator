@@ -52,13 +52,17 @@ pub(super) async fn check(State(api): State<Arc<Api>>, Path(id): Path<String>, Q
     let (mut done, wrong) = told.await.map_err(|_| Refusal(Error::internal("check_files", "The check of the files broke off.")))?;
     if wrong.is_empty() { return Ok(Json(done)); }
     let scope = crate::private_io::of_output(&landing(&project.root)).map_err(Refusal)?;
+    // This computer's machine has the same file under a second name, not another copy.
+    let others = api.calcifer.store().machines().map_err(Refusal::from)?.into_iter().map(|machine| machine.name).filter(|name| name != "local").collect::<Vec<_>>();
+    let host = Host::new(&api);
     for (sha256, why) in wrong {
-        let made = api.calcifer.project_store(&project.id).and_then(|store| store.find_output_by_digest(&sha256)).map_err(Refusal::from)?;
-        // This computer's machine has the same file under a second name, not another copy.
-        let machine = match made.and_then(|(run, _)| run.machine).filter(|machine| machine != "local") {
-            Some(machine) => crate::private_io::context(scope.clone(), Host::new(&api).fetchable(&sha256, &machine)).await.then_some(machine),
-            None => None,
-        };
+        let mut machine = None;
+        for other in &others {
+            if crate::private_io::context(scope.clone(), host.fetchable(&sha256, other)).await {
+                machine = Some(other.clone());
+                break;
+            }
+        }
         done.damaged.push(DamagedFile { path: lock.files[&sha256].path.clone(), why, of: used_by(&lock, &sha256), machine });
     }
     Ok(Json(done))

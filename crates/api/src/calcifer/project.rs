@@ -1818,7 +1818,7 @@ pub struct DamagedFile {
     /// The takes it's a file of, `shot_1.3`, and the runs that left it here, `run 12`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub of: Vec<String>,
-    /// The machine that made it, if that one may still have it.
+    /// Another computer's machine that made it and may still have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
