@@ -858,22 +858,31 @@ impl CozyRunner {
     }
 
     fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
-        let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
-        if let Some(path) = dir {
-            cmd.current_dir(path);
-        }
-        let out = cmd.args(["run", "show", run_id, "--full", "--json"])
-            .output()
-            .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
-        if !out.status.success() {
-            return Err(EvalError::Runner(format!(
-                "cozy run show {run_id} exited {:?}",
-                out.status.code()
-            )));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str::<Value>(stdout.trim()).map_err(EvalError::Json)
+        show_run(&self.cfg.cozy_bin, run_id, dir)
     }
+}
+
+/// A run's whole record, by its name, its number in the project of `dir`, or its id.
+pub(super) fn show_run(cozy_bin: &Path, run: &str, dir: Option<&Path>) -> Result<Value> {
+    let mut cmd = cozy_cmd(cozy_bin);
+    if let Some(path) = dir {
+        cmd.current_dir(path);
+    }
+    let out = cmd
+        .args(["run", "show", run, "--full", "--json"])
+        .output()
+        .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said = serde_json::from_str::<Value>(stdout.trim());
+    if !out.status.success() {
+        // With `--json` it says why on stdout.
+        let why = match said.as_ref().ok().and_then(|said| said["error"]["message"].as_str()) {
+            Some(why) => why.to_owned(),
+            None => tail_chars(&combine_run_diagnostics(&stdout, &String::from_utf8_lossy(&out.stderr)), 300),
+        };
+        return Err(EvalError::Runner(format!("cozy run show {run}: {why}")));
+    }
+    said.map_err(EvalError::Json)
 }
 
 fn receipt_steps(show: &Value) -> Option<u32> {
