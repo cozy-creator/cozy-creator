@@ -1307,7 +1307,6 @@ mod tests {
             total_steps: 8,
             global_seq_len: 16_384,
             protected_prefix: 64,
-            sink_k_tokens: 64,
             attn_policy: AttentionPolicy::from_sparse_schedule(
                 h3_turbo_sparse_schedule(InferenceProfile::Fast),
                 InferenceProfile::Fast,
@@ -1411,7 +1410,6 @@ mod tests {
                     total_steps: 8,
                     global_seq_len: rows,
                     protected_prefix: text + audio,
-                    sink_k_tokens: text + audio,
                     attn_policy: policy.clone(),
                     outlier_key_blocks: vec![false; cfg.num_layers],
                     sequence_parallel: false,

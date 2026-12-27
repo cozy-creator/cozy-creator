@@ -48,19 +48,15 @@ use crate::{
 /// MiniMax-H3 blocks that always run dense (never sparse Sol).
 pub const H3_DENSE_LAYERS: &[usize] = &[0, 1];
 
-/// Canonical MiniMax-H3 Turbo Sol sparse schedule (`3+4+1` Fast / `2+6` Aggressive, `cr-678`).
-///
-/// Moving one dense step from Step 3 (`σ = 0.95 → 0.92`, `2.9%` of sigma) to Step 7
-/// (`σ = 0.63 → 0.00`, `63.2%` of sigma) preserves the 4-dense + 4-sparse step budget while
-/// resolving fine hair strands and micro-detail densely on the final step.
+/// Canonical MiniMax-H3 Turbo Sol sparse schedule (`4+4` Fast / `2+6` Aggressive).
 pub const fn h3_turbo_sparse_schedule(profile: InferenceProfile) -> SparseAttentionSchedule {
-    let (dense_first_steps, dense_last_steps) = match profile {
-        InferenceProfile::Aggressive => (2, 0),
-        _ => (3, 1),
+    let dense_first_steps = match profile {
+        InferenceProfile::Aggressive => 2,
+        _ => 4,
     };
     SparseAttentionSchedule {
         dense_first_steps,
-        dense_last_steps,
+        dense_last_steps: 0,
         tau_x100: 100,
         dense_layers: H3_DENSE_LAYERS,
         outlier_layers: &[],
@@ -2299,8 +2295,7 @@ impl MinimaxH3PreparedRequest {
         let sol_steps = match self {
             Self::Standard(r) => {
                 let schedule = if r.turbo { h3_turbo_sparse_schedule } else { h3_regular_sparse_schedule };
-                let sched = schedule(profile);
-                r.steps > sched.dense_first_steps.saturating_add(sched.dense_last_steps)
+                r.steps > schedule(profile).dense_first_steps
             }
             Self::Upscale(_) => true,
             Self::Orbit(_) => true,
@@ -2991,10 +2986,10 @@ mod tests {
     /// `fast` is what `draft` was, by another name (xs-222): each quality keeps its profile, its schedules and what it leaves out of a clip.
     #[test]
     fn each_quality_asks_the_engine_for_the_same_as_before() {
-        for (quality, profile, dense_first, dense_last, upscale_tau, thins_clips) in [
-            ("fast", InferenceProfile::Aggressive, [2, 6, 0], [0, 0, 0], 175, true),
-            ("standard", InferenceProfile::Fast, [3, 10, 1], [1, 0, 0], 100, false),
-            ("full", InferenceProfile::Quality, [3, 10, 1], [1, 0, 0], 100, false),
+        for (quality, profile, dense_steps, upscale_tau, thins_clips) in [
+            ("fast", InferenceProfile::Aggressive, [2, 6, 0], 175, true),
+            ("standard", InferenceProfile::Fast, [4, 10, 1], 100, false),
+            ("full", InferenceProfile::Quality, [4, 10, 1], 100, false),
         ] {
             let video = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": quality })).unwrap();
             assert_eq!(prepare_generate_request(&video, (None, None)).unwrap().default_profile(), profile);
@@ -3002,36 +2997,11 @@ mod tests {
             let shot = prepare_regenerate_shot_request(&RegenerateShotInput::from_wire_value(shot).unwrap()).unwrap();
             assert_eq!(shot.default_profile(), profile);
             let schedules = [h3_turbo_sparse_schedule(profile), h3_regular_sparse_schedule(profile), h3_upscale_sparse_schedule(profile)];
-            assert_eq!(
-                (
-                    schedules.map(|schedule| schedule.dense_first_steps),
-                    schedules.map(|schedule| schedule.dense_last_steps),
-                    schedules[2].tau_x100,
-                ),
-                (dense_first, dense_last, upscale_tau),
-                "{quality}"
-            );
+            assert_eq!((schedules.map(|schedule| schedule.dense_first_steps), schedules[2].tau_x100), (dense_steps, upscale_tau), "{quality}");
             assert_eq!(crate::ref2va::clip_pruning(profile).is_some(), thins_clips, "{quality}");
         }
         let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
         assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
-    }
-
-    #[test]
-    fn h3_turbo_sol_schedule_uses_3_4_1_fast_and_2_6_0_aggressive() {
-        let fast = h3_turbo_sparse_schedule(InferenceProfile::Fast);
-        assert_eq!(fast.dense_first_steps, 3);
-        assert_eq!(fast.dense_last_steps, 1);
-        assert_eq!(fast.tau_x100, 100);
-        assert_eq!(fast.dense_layers, H3_DENSE_LAYERS);
-        assert!(fast.outlier_layers.is_empty());
-
-        let agg = h3_turbo_sparse_schedule(InferenceProfile::Aggressive);
-        assert_eq!(agg.dense_first_steps, 2);
-        assert_eq!(agg.dense_last_steps, 0);
-        assert_eq!(agg.tau_x100, 100);
-        assert_eq!(agg.dense_layers, H3_DENSE_LAYERS);
-        assert!(agg.outlier_layers.is_empty());
     }
 
     #[test]
