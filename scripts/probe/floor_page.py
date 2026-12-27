@@ -1,0 +1,28 @@
+"""cl-1762 in the page, on a real 500 GB disk."""
+from floor_lib import *
+from playwright.sync_api import sync_playwright
+SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True)
+PROMPT = {"prompt": "a wooden sailing boat leaves the harbour at dawn"}
+QWEN, FLUX = {"kind": "image", "rewriter": "off", "qwen-image-2/image": PROMPT}, {"kind": "image", "rewriter": "off", "flux.3-klein/image": PROMPT}
+class Page:
+    def __init__(s, free, **boxes):
+        s.h, s.errors, s.bad, s.told = Home("home", os.environ["COZY_MINE"]), [], [], []; s.vol = Vol(T / "disk", 500)
+        s.h.cozy("config", "set", "machine.store", s.vol.at / "store"); s.vol.leave(free); s.h.start(); s.p = Project(s.h, "harbour", True); s.p.cozy("machine", "use", "local")
+        for name, box in boxes.items(): o = subprocess.run([s.h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=s.h.env(), input=json.dumps({name: box}), text=True, capture_output=True); say(name, o.returncode, (o.stdout + o.stderr)[-120:].strip())
+        s.pw = sync_playwright().start(); s.chrome = s.pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = s.chrome.new_page(viewport={"width": 1440, "height": 900})
+        s.page.on("console", lambda m: m.type == "error" and s.errors.append(m.text[:300])); s.page.on("response", lambda r: r.status >= 500 and s.bad.append((r.status, r.url)))
+        s.page.goto(s.p.cozy("open", "--json").json()["url"]); s.page.locator(".canvas-root").wait_for(timeout=30000); s.base = s.page.url.split("?")[0].rstrip("/")
+    def box(s, name): s.page.goto(f"{s.base}/nodes/{name}"); s.page.get_by_role("button", name="Render", exact=True).first.wait_for(timeout=30000)
+    def render(s): s.page.get_by_role("button", name="Render", exact=True).first.click(); say("Render pressed")
+    def says(s):
+        note = s.page.locator(".no-room")
+        try: return " | ".join(w for w in note.first.inner_text(timeout=1000).split("\n") if w.strip()) if note.count() else ""
+        except Exception: return ""
+    def shot(s, name): s.page.wait_for_timeout(500); s.page.screenshot(path=str(SHOTS / f"{name}.png")); say("picture", name)
+    def coming(s): return [(a.get("display_label") or a["subject"], round(a["bytes_done"] / 1e9, 1), round(a["bytes_total"] / 1e9, 1)) for a in (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or [] if a["bytes_total"] > 1e8]
+    def runs(s): return [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:220]) for r in s.p.runs() or []]
+    def queued(s): return {q.get("name"): (q.get("no_room") or {}).get("line", "") for q in (s.p.cozy("status", "--json").json() or {}).get("queue") or []}
+    def end(s):
+        for r in s.p.runs() or []: r["status"] in ("queued", "in_progress") and s.p.cozy("run", "cancel", r["name"], "-y")
+        say("5xx:", s.bad, "console:", s.errors[:5]); s.page.close(); s.chrome.close(); s.pw.stop(); s.h.kill(); finish()
+def ran(runs): return [r for r in runs if "requires a CUDA device" in r[2]]
