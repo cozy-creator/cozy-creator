@@ -6,7 +6,7 @@ def full(at):
     f = Path(at) / "filler"; subprocess.run(["sudo", "sh", "-c", f"dd if=/dev/zero of={f} bs=1M status=none; dd if=/dev/zero of={f}2 bs=4k status=none; sync"], capture_output=True); v = os.statvfs(at); return v.f_bavail * v.f_frsize
 def free(at): subprocess.run(["sudo", "sh", "-c", f"rm -f {at}/filler {at}/filler2; sync"])
 for turn in range(2):
-    for side in ("rc", "mine"):
+    for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]).exists()]:
         if not os.path.exists(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]): continue
         tag = f"{side} {turn}"; h, disk, p, root = project(side, f"full{turn}", "encrypted"); at = T / "projects"; package(h) if not (T / "pkg/interface.json").exists() else None
         w = p.cozy("run", f"{T}/pkg/module.wasm/spin", "input=spin", "--detach", "--json"); number = re.search(r'"number":(\d+)', w.out); number = number and number[1]
