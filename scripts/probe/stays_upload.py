@@ -10,8 +10,8 @@ def signed_in(h):
 data = T / "data"; data.mkdir()
 for n in range(6): f = data / f"clip{n}.bin"; f.write_bytes(bytes([n + 1]) * 64); os.truncate(f, 800_000_000)
 for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]).exists()]:
-    h = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); vol = Vol(T / f"disk-{side}", 500); store = vol.at / "store"; h.cozy("config", "set", "machine.store", store); vol.leave(120); h.start()
-    o = h.cozy("model", "install", OLD, "--on", "local", "--json"); check(f"{side}: {OLD} is here", o.code == 0, o); at = time.time() - 40 * 86400
+    h = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); vol = Vol(h.dir / "cache", 500); vol.leave(120); h.start()
+    o = h.cozy("model", "install", OLD, "--on", "local", "--json"); check(f"{side}: {OLD} is here", o.code == 0, o); store = next(vol.at.rglob("blobs")).parent; at = time.time() - 40 * 86400
     for f in (store / "uses").iterdir(): f.is_file() and not f.name.startswith(".") and os.utime(f, (at, at))
     big = lambda: sorted(p.stat().st_size for p in (store / "blobs").rglob("*") if p.is_file() and p.stat().st_size > 5e7); weights = [n for n in big() if n != 800_000_000]
     h.kill(); h.cozy("config", "set", "hub_url", AT); signed_in(h); h.start(); vol.leave(12); o = h.cozy("dataset", "push", data, "a/trial", "--json", timeout=600); said = ((o.json() or {}).get("error") or {})
