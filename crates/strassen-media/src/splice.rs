@@ -117,7 +117,7 @@ pub fn splice_video(source: &Path, part: &Path, output: &Path, at: SpliceAt) -> 
     Ok(Spliced { video, seams, encoded_again })
 }
 
-/// The `libx264` preset and CRF that `splice_video` writes with, and those a model's video comes in (`Mp4StreamWriterConfig::for_keeping`).
+/// The `libx264` preset and CRF that Cozy's videos are written with (`Mp4StreamWriterConfig::for_keeping`), and those a model's were until cr-696.
 pub(crate) const WRITTEN: [(&str, u8); 2] = [("veryfast", 14), ("ultrafast", 18)];
 
 /// Runs FFmpeg on `args`.
