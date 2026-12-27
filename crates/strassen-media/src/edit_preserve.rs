@@ -39,8 +39,8 @@ pub const KEEP_MAX_UPSCALE: f64 = 1.25;
 pub const KEEP_MEASURE_SIDE: usize = 512;
 /// Minimum normalized edge-correlation gain before applying alignment warp (`keep.py::ALIGNED_GAIN`).
 pub const KEEP_ALIGNED_GAIN: f64 = 0.02;
-/// How far a result's farthest corner may lie from its original's, as a part of the longer side, and still count as drift. Edits whose framing
-/// stays lie within 1.6 % (Qwen-Image; the other models within 0.9 %), ones framed anew beyond 7 % (cr-667).
+/// How far a result's farthest corner may lie from its original's, each direction as a part of its own side, and still count as drift. Edits whose
+/// framing stays lie within 1.7 %, ones framed anew beyond 2.6 %, most of them beyond 7 % (cr-667: 184 results of all image models).
 pub const KEEP_MAX_MOVE: f64 = 0.02;
 /// CIE76 ΔE threshold above which a blurred region counts as edited (`keep.py::CHANGED_DELTA_E`).
 pub const KEEP_CHANGED_DELTA_E: f32 = 10.0;
@@ -409,8 +409,8 @@ fn compute_keep_plan(
     let aligned_identity = sx == 1.0 && sy == 1.0 && tx == 0.0 && ty == 0.0;
     let scale = (sx * sy).sqrt();
     let shift = (tx * (width as f64) * 0.5, ty * (height as f64) * 0.5);
-    let corner = (((sx - 1.0).abs() + tx.abs()) * width as f64 * 0.5).hypot(((sy - 1.0).abs() + ty.abs()) * height as f64 * 0.5);
-    if corner > cfg.max_move * width.max(height) as f64 {
+    let corner = (((sx - 1.0).abs() + tx.abs()) * 0.5).hypot(((sy - 1.0).abs() + ty.abs()) * 0.5);
+    if corner > cfg.max_move {
         return Ok(KeepPlan::Bypass { reason: "the framing changed".into(), scale, shift });
     }
 
@@ -1529,22 +1529,12 @@ fn read_at_free(i: usize, n: usize, scale: f64, shift: f64) -> f64 {
     (scale * (2.0 * (i as f64 + 0.5) / side - 1.0) + shift + 1.0) * side * 0.5 - 0.5
 }
 
-/// The same within the picture. `stretch` spreads a strip at the edge, eight times as wide as what's missing beyond it, over the gap; else the last
-/// row or column fills it.
+/// The same within the picture: beyond an edge `mirror` turns back, so that no row or column repeats there; else the last one does.
 #[inline]
-fn read_at(i: usize, n: usize, scale: f64, shift: f64, stretch: bool) -> f64 {
-    let (end, stretch) = (n - 1, stretch && n > 2);
-    let at = |i: usize| read_at_free(i, n, scale, shift);
-    let strip = |missing: f64| ((8.0 * missing).ceil() as usize).clamp(1, (end / 2).max(1));
-    let (before, after) = (-at(0), at(end) - end as f64);
-    let read = if stretch && before > 0.0 && i < strip(before) {
-        i as f64 / strip(before) as f64 * at(strip(before))
-    } else if stretch && after > 0.0 && end - i < strip(after) {
-        end as f64 - (end - i) as f64 / strip(after) as f64 * (end as f64 - at(end - strip(after)))
-    } else {
-        at(i)
-    };
-    read.clamp(0.0, end as f64)
+fn read_at(i: usize, n: usize, scale: f64, shift: f64, mirror: bool) -> f64 {
+    let (at, end) = (read_at_free(i, n, scale, shift), (n - 1) as f64);
+    let read = if !mirror { at } else if at < 0.0 { -at } else if at > end { 2.0 * end - at } else { at };
+    read.clamp(0.0, end)
 }
 
 #[inline]
@@ -1582,20 +1572,20 @@ fn warp_chw(
     let mut out = vec![0.0_f32; channels * hw];
     let max_y = (h - 1) as isize;
     let max_x = (w - 1) as isize;
-    let inside = matches!(mode, WarpMode::Bicubic);
+    let mirror = matches!(mode, WarpMode::Bicubic);
 
     match mode {
         WarpMode::Bilinear => {
             let mut x_lut = Vec::with_capacity(w);
             for ix in 0..w {
-                let fx = read_at(ix, w, sx, tx, inside);
+                let fx = read_at(ix, w, sx, tx, mirror);
                 let x0 = fx.floor() as usize;
                 let x1 = (x0 + 1).min(w - 1);
                 let wx = (fx - x0 as f64) as f32;
                 x_lut.push((x0, x1, wx));
             }
             for iy in 0..h {
-                let fy = read_at(iy, h, sy, ty, inside);
+                let fy = read_at(iy, h, sy, ty, mirror);
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(h - 1);
                 let wy = (fy - y0 as f64) as f32;
@@ -1619,7 +1609,7 @@ fn warp_chw(
         WarpMode::Bicubic => {
             let mut x_lut = Vec::with_capacity(w);
             for ix in 0..w {
-                let fx = read_at(ix, w, sx, tx, inside);
+                let fx = read_at(ix, w, sx, tx, mirror);
                 let x_base = fx.floor() as isize;
                 let dx = (fx - x_base as f64) as f32;
                 let wx = [
@@ -1643,7 +1633,7 @@ fn warp_chw(
                     .par_chunks_exact_mut(w)
                     .enumerate()
                     .for_each(|(iy, dst_row)| {
-                        let fy = read_at(iy, h, sy, ty, inside);
+                        let fy = read_at(iy, h, sy, ty, mirror);
                         let y_base = fy.floor() as isize;
                         let dy = (fy - y_base as f64) as f32;
                         let wy = [
@@ -3433,9 +3423,14 @@ mod tests {
     /// cr-667: a result that shows another part of the scene, or shows it nearer, is no edit in place. It's left as it was made, whatever it shares.
     #[test]
     fn a_result_framed_anew_is_left_as_it_was_made() {
-        let (w, h) = (512usize, 384usize);
-        let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
-        for (what, x, y, zoom) in [("13 % to the side and 16 % down", 34.0, 38.0, 1.0), ("a quarter to the side", 228.0, 100.0, 1.0), ("2.7 % to the side", 114.0, 100.0, 1.0), ("nearer", 111.5, 108.6, 1.03)] {
+        for (what, (w, h), x, y, zoom) in [
+            ("13 % to the side and 16 % down", (512usize, 384usize), 34.0, 38.0, 1.0),
+            ("a quarter to the side", (512, 384), 228.0, 100.0, 1.0),
+            ("2.7 % to the side", (512, 384), 114.0, 100.0, 1.0),
+            ("nearer", (512, 384), 111.5, 108.6, 1.03),
+            ("7 % down, of a wide picture", (1024, 256), 100.0, 118.0, 1.0),
+        ] {
+            let original = SourceImage::rgb8(w, h, seen(w, h, 100.0, 100.0, 1.0)).unwrap();
             let result = seen(w, h, x, y, zoom);
             let (out, kept) = preserve_unchanged_rgb8(&original, &result, w, h, &measured_small()).unwrap();
             assert_eq!((kept.skipped.as_deref(), kept.fraction), (Some("the framing changed"), 0.0), "{what}: {kept:?}");
@@ -3462,6 +3457,16 @@ mod tests {
                 let four = [row(i, i + 1), row(h - 2 - i, h - 1 - i), column(i, i + 1), column(w - 2 - i, w - 1 - i)];
                 assert!(four.iter().all(|off| *off > 0.5), "{dx},{dy}: a row or column repeats, {i} from the edge: {four:?}");
             }
+            // And from where the gap ends the edit is in its right place, as well as the search finds it.
+            let right = seen(w, h, 100.0, 100.0, 1.0);
+            let beside = |x: usize, y: usize, kx: isize, ky: isize| {
+                let i = (y.wrapping_add_signed(ky) * w + x.wrapping_add_signed(kx)) * 3;
+                out[(y * w + x) * 3].abs_diff(255 - right[i]) as u64 + out[(y * w + x) * 3 + 1].abs_diff(right[i + 1]) as u64
+            };
+            let across = |xs: std::ops::Range<usize>| (-8..=8).min_by_key(|&k| xs.clone().flat_map(|x| (20..h - 20).map(move |y| (x, y))).map(|(x, y)| beside(x, y, k, 0)).sum::<u64>()).unwrap();
+            let down = |ys: std::ops::Range<usize>| (-8..=8).min_by_key(|&k| ys.clone().flat_map(|y| (20..w - 20).map(move |x| (x, y))).map(|(x, y)| beside(x, y, 0, k)).sum::<u64>()).unwrap();
+            let moved = [across(8..18), across(w - 18..w - 8), down(8..18), down(h - 18..h - 8)];
+            assert!(moved.iter().all(|k| k.abs() <= 2), "{dx},{dy}: the edit lies beside its place at left, right, top, bottom: {moved:?}");
             for (x, y) in [(256usize, 192usize), (150, 120), (380, 270)] { assert_eq!(out[(y * w + x) * 3..][..3], original.pixels[(y * w + x) * 3..][..3], "{dx},{dy} at {x},{y}"); }
         }
     }
