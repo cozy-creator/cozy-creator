@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::author::needs::SlotConfig;
 use crate::author::net::{AuthorError, AuthorResult, Index, Value};
 use crate::author::ops::{Ops, Seq};
+use crate::author::text::TokenKind;
 use crate::author::tool_calls::CallForm;
 use crate::exec::graph::{DType, OpGraph, WeightEncoding};
 
@@ -321,8 +322,12 @@ pub struct HostTableCtx<'a> {
     pub cols: usize,
     pub dtype: DType,
     pub history_ids: &'a [u32],
+    /// Token kinds parallel to `history_ids` (same length, or empty if unavailable).
+    pub history_kinds: &'a [TokenKind],
     pub cursor: usize,
     pub token_ids: &'a [u32],
+    /// Token kinds parallel to `token_ids[..valid_rows]` (or empty for pure text decode steps).
+    pub token_kinds: &'a [TokenKind],
     pub valid_rows: usize,
 }
 

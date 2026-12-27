@@ -485,13 +485,16 @@ where
                 in_handles.push(whid);
             } else if let Some(hs) = host_table_reqs.iter().find(|p| p.name == name) {
                 let tok_u32: Vec<u32> = ids_i32.iter().map(|&x| x.max(0) as u32).collect();
+                let tok_kinds = &tokens.kinds()[..valid_len.min(tokens.kinds().len())];
                 let raw = gather_host_table_bytes(
                     host.weight_resolver(),
                     role,
                     &hs.spec,
                     &[],
+                    &[],
                     0,
                     &tok_u32,
+                    tok_kinds,
                     valid_len,
                 )?;
                 let ht = HostTensor::from_raw(
@@ -609,8 +612,10 @@ pub(super) fn gather_host_table_bytes(
     role: &str,
     spec: &HostTableSpec,
     history_ids: &[u32],
+    history_kinds: &[TokenKind],
     cursor: usize,
     token_ids: &[u32],
+    token_kinds: &[TokenKind],
     valid_rows: usize,
 ) -> AuthorResult<Vec<u8>> {
     let raw = (spec.gather)(&HostTableCtx {
@@ -621,8 +626,10 @@ pub(super) fn gather_host_table_bytes(
         cols: spec.cols,
         dtype: spec.dtype,
         history_ids,
+        history_kinds,
         cursor,
         token_ids,
+        token_kinds,
         valid_rows,
     })?;
     let expected = token_ids

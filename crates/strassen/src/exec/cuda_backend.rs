@@ -7457,7 +7457,7 @@ impl LiveExecBackend {
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         let (g_dst, cast_g_back) = if let Some(p) = g_f32_opt {
             (p, false)
-        } else if plan.act_dtype == DType::F32 {
+        } else if plan.out_dtype == DType::F32 {
             (g_out_arena, false)
         } else {
             let p = cursor;
@@ -7485,7 +7485,7 @@ impl LiveExecBackend {
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
             if let Some(p) = beta_f32_opt {
                 (Some(b_in), Some(p), None)
-            } else if plan.act_dtype == DType::F32 {
+            } else if plan.out_dtype == DType::F32 {
                 (Some(b_in), Some(bo_arena), None)
             } else {
                 let p = cursor;
@@ -7510,13 +7510,13 @@ impl LiveExecBackend {
             )
             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         if cast_g_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(g_dst, g_out_arena, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
         }
         if let Some((src_p, dst_p)) = cast_beta_back {
-            let code = dtype_to_cast_code(plan.act_dtype)?;
+            let code = dtype_to_cast_code(plan.out_dtype)?;
             cuda.ops()
                 .cast_dtype(src_p, dst_p, numel as i64, 0, code, stream)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -12483,6 +12483,10 @@ impl LiveExecBackend {
                 },
             ) => {
                 let q = input(0, 4)?;
+                let k = input(1, 4)?;
+                let v = input(2, 4)?;
+                let g = input(3, 3)?;
+                let b = input(4, 3)?;
                 let seq = q.shape[1];
                 let qk_b = (seq * (*num_k_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
                 let v_b = (seq * (*num_v_heads) * (*head_dim) * 4).next_multiple_of(256) as u64;
@@ -12492,28 +12496,38 @@ impl LiveExecBackend {
                 } else {
                     ((*num_v_heads) * (*head_dim) * (*head_dim) * 4).next_multiple_of(256) as u64
                 };
-                let cast_b = if q.dtype == DType::F32 {
-                    0
-                } else {
-                    qk_b.saturating_mul(2)
-                        .saturating_add(v_b.saturating_mul(2))
-                        .saturating_add(gb_b.saturating_mul(2))
-                };
+                let mut cast_b = 0u64;
+                if q.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if k.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(qk_b);
+                }
+                if v.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(v_b.saturating_mul(2));
+                }
+                if g.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
+                if b.dtype != DType::F32 {
+                    cast_b = cast_b.saturating_add(gb_b);
+                }
                 Ok(cast_b.saturating_add(zero_state_b))
             }
             ("gdn_decay_gate_workspace_bytes", OpKind::GdnDecayGate { .. }) => {
                 let alpha = graph
                     .value_desc(node.inputs[0])
                     .ok_or_else(|| refuse("missing gdn_decay_gate alpha input".to_owned()))?;
-                if alpha.dtype == DType::F32 {
-                    Ok(0)
-                } else {
-                    let n = alpha
-                        .numel()
-                        .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
-                    let buf = (n * 4).next_multiple_of(256) as u64;
-                    Ok(buf.saturating_mul(2))
-                }
+                let out = graph
+                    .value_desc(node.outputs[0])
+                    .ok_or_else(|| refuse("missing gdn_decay_gate output".to_owned()))?;
+                let n = alpha
+                    .numel()
+                    .map_err(|e| refuse(format!("gdn_decay_gate numel: {e}")))?;
+                let buf = (n * 4).next_multiple_of(256) as u64;
+                let need = u64::from(alpha.dtype != DType::F32)
+                    + u64::from(out.dtype != DType::F32);
+                Ok(buf.saturating_mul(need))
             }
             ("argmax_workspace_bytes", OpKind::Argmax) => {
                 let x = input(0, 1)?;
@@ -20787,78 +20801,43 @@ impl LiveExecBackend {
                 let v_f32_in = state.f32_val_ptrs.get(&input_slices[2].0).copied();
                 let g_f32_in = state.f32_val_ptrs.get(&input_slices[3].0).copied();
                 let b_f32_in = state.f32_val_ptrs.get(&input_slices[4].0).copied();
-                let (q_f32, k_f32, v_f32, g_f32, b_f32, dst_f32) = if q_desc.dtype == DType::F32 {
-                    (
-                        q_f32_in.map_or_else(|| in_ptr(0), Ok)?,
-                        k_f32_in.map_or_else(|| in_ptr(1), Ok)?,
-                        v_f32_in.map_or_else(|| in_ptr(2), Ok)?,
-                        g_f32_in.map_or_else(|| in_ptr(3), Ok)?,
-                        b_f32_in.map_or_else(|| in_ptr(4), Ok)?,
-                        y_out_ptr,
-                    )
+                let out_desc = output_descs[0];
+                let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
+                let v_b = (v_numel * 4).next_multiple_of(256) as u64;
+                let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
+                let mut ensure_f32 = |idx: usize,
+                                      f32_opt: Option<CuDevicePtr>,
+                                      numel: usize,
+                                      bytes: u64|
+                 -> Result<CuDevicePtr, ExecError> {
+                    if let Some(p) = f32_opt {
+                        return Ok(p);
+                    }
+                    let dt = input_descs[idx].dtype;
+                    if dt == DType::F32 {
+                        return in_ptr(idx);
+                    }
+                    let src_code = dtype_to_cast_code(dt)?;
+                    let p = ws_cursor;
+                    ws_cursor += bytes;
+                    cuda.ops()
+                        .cast_dtype(in_ptr(idx)?, p, numel as i64, src_code, 0, stream)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    Ok(p)
+                };
+                let q_f32 = ensure_f32(0, q_f32_in, qk_numel, qk_b)?;
+                let k_f32 = ensure_f32(1, k_f32_in, qk_numel, qk_b)?;
+                let v_f32 = ensure_f32(2, v_f32_in, v_numel, v_b)?;
+                let g_f32 = ensure_f32(3, g_f32_in, gb_numel, gb_b)?;
+                let b_f32 = ensure_f32(4, b_f32_in, gb_numel, gb_b)?;
+                let dst_f32 = if let Some(p) = y_f32_out {
+                    p
+                } else if out_desc.dtype == DType::F32 {
+                    y_out_ptr
                 } else {
-                    let src_code = dtype_to_cast_code(q_desc.dtype)?;
-                    let qk_b = (qk_numel * 4).next_multiple_of(256) as u64;
-                    let v_b = (v_numel * 4).next_multiple_of(256) as u64;
-                    let gb_b = (gb_numel * 4).next_multiple_of(256) as u64;
-                    let qp = if let Some(p) = q_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(0)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let kp = if let Some(p) = k_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += qk_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(1)?, p, qk_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let vp = if let Some(p) = v_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(2)?, p, v_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let gp = if let Some(p) = g_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(3)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let bp = if let Some(p) = b_f32_in {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += gb_b;
-                        cuda.ops()
-                            .cast_dtype(in_ptr(4)?, p, gb_numel as i64, src_code, 0, stream)
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                        p
-                    };
-                    let dp = if let Some(p) = y_f32_out {
-                        p
-                    } else {
-                        let p = ws_cursor;
-                        ws_cursor += v_b;
-                        p
-                    };
-                    (qp, kp, vp, gp, bp, dp)
+                    let p = ws_cursor;
+                    ws_cursor += v_b;
+                    p
                 };
                 let row = |i: usize, heads: usize| {
                     let stride = state.f32_val_strides.get(&input_slices[i].0).copied();
@@ -20945,8 +20924,8 @@ impl LiveExecBackend {
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                     }
                 }
-                if q_desc.dtype != DType::F32 && y_f32_out.is_none() {
-                    let dst_code = dtype_to_cast_code(q_desc.dtype)?;
+                if out_desc.dtype != DType::F32 && y_f32_out.is_none() {
+                    let dst_code = dtype_to_cast_code(out_desc.dtype)?;
                     cuda.ops()
                         .cast_dtype(dst_f32, y_out_ptr, v_numel as i64, 0, dst_code, stream)
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -20955,7 +20934,7 @@ impl LiveExecBackend {
                     let eb = if y_f32_out.is_some() {
                         4
                     } else {
-                        q_desc.dtype.byte_size()
+                        out_desc.dtype.byte_size()
                     };
                     let row_bytes = (*num_v_heads) * (*head_dim) * eb;
                     let pad_off = (valid_rows * row_bytes) as u64;
@@ -20972,6 +20951,7 @@ impl LiveExecBackend {
                 dt_bias,
             } => {
                 let in_desc = input_descs[0];
+                let out_desc = output_descs[0];
                 let numel = in_desc.numel().map_err(|e| ExecError::Backend {
                     context: node.name.clone(),
                     detail: e.to_string(),
@@ -20995,7 +20975,7 @@ impl LiveExecBackend {
                 };
                 let a_log_code = enc_code(a_log.encoding)?;
                 let dt_bias_code = enc_code(dt_bias.encoding)?;
-                if in_desc.dtype == DType::F32 {
+                if in_desc.dtype == DType::F32 && out_desc.dtype == DType::F32 {
                     cuda.ops()
                         .gdn_decay_gate(
                             a_ptr,
@@ -21014,17 +20994,27 @@ impl LiveExecBackend {
                 } else {
                     let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
-                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha"
+                        detail: "CUDA gdn_decay_gate requires workspace for non-F32 alpha/out"
                             .to_owned(),
                     })?;
-                    let ws_base = ptr_of(ws)?;
+                    let mut ws_cursor = ptr_of(ws)?;
                     let buf_b = (numel * 4).next_multiple_of(256) as u64;
-                    let a_f32 = ws_base;
-                    let g_f32 = ws_base + buf_b;
-                    let code = dtype_to_cast_code(in_desc.dtype)?;
-                    cuda.ops()
-                        .cast_dtype(a_ptr, a_f32, numel as i64, code, 0, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    let a_f32 = if in_desc.dtype == DType::F32 {
+                        a_ptr
+                    } else {
+                        let p = ws_cursor;
+                        ws_cursor += buf_b;
+                        let code = dtype_to_cast_code(in_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(a_ptr, p, numel as i64, code, 0, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                        p
+                    };
+                    let g_f32 = if out_desc.dtype == DType::F32 {
+                        out_ptr
+                    } else {
+                        ws_cursor
+                    };
                     cuda.ops()
                         .gdn_decay_gate(
                             a_f32,
@@ -21040,9 +21030,13 @@ impl LiveExecBackend {
                             stream,
                         )
                         .map_err(|e| map_strassen_err(&node.name, 0, e))?;
-                    cuda.ops()
-                        .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
-                        .map_err(|e| map_strassen_err(&node.name, 0, e))
+                    if out_desc.dtype != DType::F32 {
+                        let code = dtype_to_cast_code(out_desc.dtype)?;
+                        cuda.ops()
+                            .cast_dtype(g_f32, out_ptr, numel as i64, 0, code, stream)
+                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                    }
+                    Ok(())
                 }
             }
             OpKind::GatedStreamSum { scale } => {
@@ -35070,6 +35064,139 @@ mod qwen4_primitives_tests {
         let y_pad_full = run(&g_pad, &plan_pad, &mut be, seq_q);
         let y_zero_full = run(&g_zero, &plan_zero, &mut be, seq_q);
         assert_eq!(y_pad_full, y_zero_full);
+    }
+
+    #[test]
+    fn delta_net_and_gdn_decay_gate_mixed_f32_prefill_binds_sm89_sm120_and_matches_cpu() {
+        // cr-672 [P1-5]: Verify DeltaNet accepts F32 (q, k, gate, beta) with Bf16 (v, y) and
+        // GdnDecayGate accepts F32/Bf16 alpha -> F32 gate without BF16 round-trip on both CPU ref
+        // and CUDA Sm89 / Sm120 plan binding.
+        let store = Arc::new(CheckpointWeightStore::new());
+        let (seq, hk, hv, d) = (12usize, 2usize, 4usize, 16usize);
+        store
+            .insert_f32("model", "ssm_a_log", [hv], &[-1.25, -0.5, 0.35, 1.1])
+            .unwrap();
+        store
+            .insert_f32("model", "ssm_dt.bias", [hv], &[0.1234, -0.5678, 0.9123, -0.2345])
+            .unwrap();
+
+        let g = Net::record_multi(
+            &[
+                ("q", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("k", TensorDesc::contiguous(vec![1, seq, hk, d], DType::F32)),
+                ("v", TensorDesc::contiguous(vec![1, seq, hv, d], DType::Bf16)),
+                ("alpha", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("beta_raw", TensorDesc::contiguous(vec![1, seq, hv], DType::Bf16)),
+                ("state", TensorDesc::contiguous(vec![1, hv, d, d], DType::F32)),
+                ("vlen", TensorDesc::contiguous(vec![1], DType::I64)),
+            ],
+            store.as_ref(),
+            |net, xs| {
+                let alpha_f32 = net.cast(xs[3], DType::F32)?;
+                let gate = net.gdn_decay_gate(alpha_f32, "ssm_a_log", "ssm_dt.bias")?;
+                let beta = net.sigmoid(net.cast(xs[4], DType::F32)?)?;
+                let (y, st_out) = net.delta_net_op(
+                    "gdn",
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    gate,
+                    beta,
+                    Some(xs[5]),
+                    xs[6],
+                    false,
+                    None,
+                )?;
+                Ok(vec![y, st_out, gate])
+            },
+        )
+        .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 32 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = crate::exec::planner::compile_plan_ladder_prepared(
+                &g,
+                target,
+                &budget,
+                |_, _| Ok(1 << 20),
+            )
+            .unwrap();
+            let plan = ladder.primary().unwrap();
+            crate::exec::cuda_bind::bind_cuda_plan(&g, plan)
+                .unwrap_or_else(|e| panic!("mixed F32 DeltaNet bind_cuda_plan({target:?}) failed: {e}"));
+        }
+
+        // Verify CPU execution preserves strict F32 precision in `gate` (strictly finer than BF16).
+        let ladder_cpu = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget).unwrap();
+        let plan_cpu = ladder_cpu.primary().unwrap();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        be.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
+        let f32_bytes = |n: usize, s: f32| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| (((i % 13) as f32 - 6.0) * s).to_le_bytes())
+                .collect()
+        };
+        let f32_to_bf16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            ((bits.wrapping_add(0x7fff).wrapping_add((bits >> 16) & 1)) >> 16) as u16
+        };
+        let bf16_to_f32 = |u: u16| -> f32 { f32::from_bits(u32::from(u) << 16) };
+        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter()
+                .flat_map(|&v| f32_to_bf16(v).to_le_bytes())
+                .collect()
+        };
+        let alpha_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.17 - 2.0).sin())
+            .collect();
+        let beta_vals: Vec<f32> = (0..seq * hv)
+            .map(|i| ((i as f32) * 0.23 - 1.0).cos())
+            .collect();
+        let v_vals: Vec<f32> = (0..seq * hv * d)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let out = execute_plan(
+            &g,
+            plan_cpu,
+            &mut be,
+            &BTreeMap::from([
+                (g.inputs[0], f32_bytes(seq * hk * d, 0.05)),
+                (g.inputs[1], f32_bytes(seq * hk * d, 0.04)),
+                (g.inputs[2], bf16_bytes(&v_vals)),
+                (g.inputs[3], bf16_bytes(&alpha_vals)),
+                (g.inputs[4], bf16_bytes(&beta_vals)),
+                (g.inputs[5], vec![0u8; hv * d * d * 4]),
+                (g.inputs[6], (seq as i64).to_le_bytes().to_vec()),
+            ]),
+        )
+        .unwrap();
+        let got_g: Vec<f32> = out.outputs[&g.outputs[2]]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let a_log = [-1.25_f32, -0.5, 0.35, 1.1];
+        let dt_bias = [0.1234_f32, -0.5678, 0.9123, -0.2345];
+        let mut max_f32_err = 0.0_f32;
+        let mut max_vs_bf16_roundtrip = 0.0_f32;
+        for (i, &g_val) in got_g.iter().enumerate() {
+            let h = i % hv;
+            let a_in = bf16_to_f32(f32_to_bf16(alpha_vals[i]));
+            let exp_g = -a_log[h].exp() * stable_softplus_f32(a_in + dt_bias[h]);
+            max_f32_err = max_f32_err.max((g_val - exp_g).abs());
+            let bf16_rt = bf16_to_f32(f32_to_bf16(exp_g));
+            max_vs_bf16_roundtrip = max_vs_bf16_roundtrip.max((g_val - bf16_rt).abs());
+        }
+        assert!(max_f32_err < 1e-6, "gate must match exact F32 decay (max_err={max_f32_err})");
+        assert!(
+            max_vs_bf16_roundtrip > 1e-4,
+            "gate must retain sub-BF16 F32 precision (diff from bf16 roundtrip={max_vs_bf16_roundtrip})"
+        );
     }
 }
 

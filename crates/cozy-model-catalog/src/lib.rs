@@ -1184,4 +1184,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn qwen4_and_qwen3_5_recipe_fingerprints_match_canonical_plan_sha256() {
+        use sha2::{Digest, Sha256};
+
+        fn sort_json(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let mut out = serde_json::Map::with_capacity(map.len());
+                    for k in keys {
+                        out.insert(k.clone(), sort_json(&map[k]));
+                    }
+                    serde_json::Value::Object(out)
+                }
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(sort_json).collect())
+                }
+                other => other.clone(),
+            }
+        }
+
+        for id in ["_/qwen4", "_/qwen3.5"] {
+            let spec = find_spec(id).unwrap_or_else(|| panic!("missing spec {id}"));
+            let doc = spec.to_package_manifest_json();
+            let recipes = doc["recipes"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{id} manifest missing recipes array"));
+            assert_eq!(recipes.len(), 2, "{id} must expose q8_0 and q4_k recipes");
+            for recipe in recipes {
+                let name = recipe["name"].as_str().expect("recipe name");
+                let fp = recipe["fingerprint"].as_str().expect("recipe fingerprint");
+                let canonical = serde_json::to_string(&sort_json(&recipe["plan"]))
+                    .expect("serialize canonical recipe plan");
+                let digest = Sha256::digest(canonical.as_bytes());
+                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                let expected = format!("sha256:{hex}");
+                assert_eq!(
+                    fp, expected,
+                    "{id} recipe {name:?} fingerprint must equal canonical sorted compact JSON SHA-256 of plan ({canonical})"
+                );
+            }
+        }
+    }
 }
