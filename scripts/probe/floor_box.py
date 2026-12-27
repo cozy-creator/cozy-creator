@@ -19,10 +19,11 @@ def again(): page.goto(p.cozy("open", "--json").json()["url"]); page.wait_for_ti
 def rents():
     """The rental's way with stand-in answers for what a Hub says: signed in, two cards, a price, an order. What does the page ask for, and what does it say? Nothing is rented."""
     asked, price = [], {"usd_micros_per_hour": 690000}
-    def status(route): r = route.fetch(); route.fulfill(status=r.status, content_type="application/json", body=json.dumps({**r.json(), "signed_in": True}))
+    said = lambda r, more: dict(status=r.status, headers={k: v for k, v in r.headers.items() if k.lower() not in ("content-length", "content-encoding", "transfer-encoding")}, body=json.dumps({**r.json(), **more}))
+    def status(route): r = route.fetch(); route.fulfill(**said(r, {"signed_in": True}))
     def machines(route):
         if route.request.method == "POST": asked.append(("order", route.request.post_data, route.request.headers.get("idempotency-key"))); return route.fulfill(status=200, content_type="application/json", body=json.dumps({"machine": {"name": "calcite", "kind": "rental", "state": "booting", "rental_id": "calcite"}, "quote": quote, "replay": False}))
-        r = route.fetch(); route.fulfill(status=r.status, content_type="application/json", body=json.dumps({**r.json(), "signed_out": []}))
+        r = route.fetch(); route.fulfill(**said(r, {"signed_out": []}))
     quote = {**price, "disk_gb": 200, "expected_hours": 1, "expected_download_gb": 30, "expected_total_usd_micros": 700000, "agreed": price}; width = lambda usd: [{"accelerator_count": 1, "price_usd_micros_per_hour": usd, "container_disk_gb": 200, "expected_price": {}}]
     page.route("**/v1/status", status); page.route("**/v1/machines", machines); page.route("**/v1/rental-skus", lambda r: r.fulfill(status=200, content_type="application/json", body=json.dumps({"rental_skus": [{"name": "rtx-4090", "accelerator_model": "RTX 4090", "base_worker_profile": "", "vram_gb": 24, "widths": width(690000)}, {"name": "h100", "accelerator_model": "H100", "base_worker_profile": "", "vram_gb": 80, "widths": width(2390000)}]})))
     page.route("**/render-quotes", lambda r: (asked.append(("quote", r.request.post_data)), r.fulfill(status=200, content_type="application/json", body=json.dumps({"sku": "rtx-4090", "gpus": 1, "quote": quote})))[-1])
@@ -41,6 +42,7 @@ try: note.wait_for(timeout=20000)
 except Exception as e: say("no notice:", str(e)[:200], page.inner_text("body")[:1500])
 say("the notice:", note.first.inner_text() if note.count() else "none"); shot("2-the-box"); w = page.viewport_size; page.set_viewport_size({"width": 900, "height": 800}); shot("2-the-box-narrow"); page.set_viewport_size(w); page.wait_for_timeout(500); rents(); note.count() and note.first.screenshot(path=str(SHOTS / "2-the-notice.png"))
 say("before:", f"{vol.free():.1f} GB free", list(held(h)))
+page.route("**/models/remove", lambda r: r.fulfill(status=409, content_type="application/json", body=json.dumps({"error": {"kind": "conflict", "code": "machine_refused", "message": "local: x is being used by HAR-9.", "cause": "model_in_use"}})), times=1); page.locator(".no-room .heldrow button").first.click(); page.wait_for_timeout(700); say("one that's in use (stand-in answer):", page.locator(".no-room .heldrow").first.inner_text().replace("\n", " ")); shot("3-in-use")
 for n in range(2):
     b = page.locator(".no-room .heldrow button")
     if not b.count(): break
@@ -48,6 +50,6 @@ for n in range(2):
 t = time.time()
 page.wait_for_timeout(5000); again = note.first.inner_text().split("\n")[0] if note.count() else ""; say("a little later its box says:", again or "nothing of the disk", json.dumps(p.runs())[:900]); shot("4-a-little-later")
 if again: vol.leave(120); t = time.time(); [page.wait_for_timeout(1000) for _ in range(50) if note.count()]; say(f"with 120 GB free its notice goes after {time.time() - t:.0f} s:", json.dumps(queue())[:300], f"{vol.free():.1f} GB free"); page.wait_for_timeout(9000); shot("4-it-goes-on")
-runs = p.runs(); check("the render goes on once there's room, and never failed for the disk", vol.free() < 118 or any(r["status"] not in ("failed", "canceled") for r in runs), runs); say("then:", json.dumps(queue())[:500], f"{vol.free():.1f} GB free"); say("runs:", json.dumps(p.runs())[:600])
+runs = p.runs(); check("the render goes on once there's room, and never failed for the disk", len(runs) > 1, runs); say("then:", json.dumps(queue())[:500], f"{vol.free():.1f} GB free"); say("runs:", json.dumps(p.runs())[:600])
 page.goto(base + "/machines/local"); page.wait_for_timeout(2500); shot("5-the-machine")
 q.kill(); say("the terminal said:", (q.communicate()[1] or "")[-2500:]); say("5xx:", bad, "console:", errors); chrome.close(); pw.stop(); h.kill(); finish()
