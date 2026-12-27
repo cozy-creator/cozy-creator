@@ -10,26 +10,30 @@ use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind}
 use strassen::exec::ExecError;
 use strassen::prelude::*;
 use strassen_media::mux::{
-    Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
-    mux_rgb8_mp4_bytes,
+    Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, VideoColorRange,
+    ffmpeg_available, mux_rgb8_mp4_bytes,
 };
 use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{ModelError, WeightSlots};
 
-use super::adapters::{BoundH3Plate, H3RequestAdapterBundle, resolve_h3_request_adapters};
+use super::adapters::{
+    BoundH3Plate, H3RequestAdapterBundle, finish_h3_adapter_resolution, resolve_h3_request_adapters,
+};
 use super::audio::{
-    H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
+    H3_AUDIO_DEFAULT_HOP, decode_audio_source_range, extract_h3_carried_audio_lead_in,
+    locked_audio_clip_window, locked_audio_deliver_offset_s, sound_for_latents, with_source_sound,
 };
 use super::av_context::export_h3_av_context_sidecar;
-use super::composite::over_its_source;
+use super::composite::{finalize_bypassed_splicing_mp4, over_its_source};
 use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor, decode_all_reference_media,
-    first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op, resolve_video_source_grid,
-    ticks_before,
+    DecodedRefMedia, H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor,
+    decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
+    resolve_pickup_locked_audio_pcm, resolve_video_source_grid, should_build_white_margin_guide,
+    slice_h3_delivered_audio, ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
 use crate::continuation::{
@@ -89,6 +93,17 @@ fn a_pickup_hears_its_sound_from_the_first_delivered_frame_on() {
     let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "She sings on."}})).unwrap();
     let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else { panic!() };
     assert_eq!(first_delivered_frame(&req, Carry::NONE, false, None), 0);
+    // Regression (`cr-710`): `head == 0` on retake or joined pickup must never underflow.
+    assert_eq!(first_delivered_frame(&req, Carry::NONE, true, None), 0);
+    req.pickup = Some(crate::plugin_video_req::PickupRequest {
+        take_video: None,
+        start_s: 4.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    });
+    assert_eq!(first_delivered_frame(&req, Carry::NONE, false, None), 0);
+    req.pickup = None;
     for frames in CONTEXT_FRAMES {
         let carried = Carry::new(frames, true).unwrap();
         let pickup = |joined| crate::plugin_video_req::PickupRequest { take_video: None, start_s: 4.0, carry_frames: frames, carry_audio: true, joined };
@@ -182,7 +197,7 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     for (args, out) in [(&picture[..], &video), (&[&picture[..], &sound].concat(), &source)] {
         assert!(std::process::Command::new("ffmpeg").args(args).arg(out).status().unwrap().success());
     }
-    let (with_sound, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+    let (with_sound, warning) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
     assert_eq!(warning, None);
     assert!(Mp4Reader::probe(&with_sound).unwrap().has_audio);
 
@@ -194,7 +209,7 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     tracing::subscriber::with_default(to_log, || {
         for broken in [&unknown_codec[..], b"no video"] {
             fs::write(&source, broken).unwrap();
-            let (kept, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+            let (kept, warning) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
             assert_eq!(kept, video);
             assert_eq!(Mp4Reader::probe(&kept).unwrap().frame_count, Some(24));
             assert_eq!(warning.as_deref(), Some("the source's sound couldn't be added, so it's missing here"));
@@ -685,13 +700,259 @@ fn bound_h3_plate_push_strips_plate_prefixes_for_tensors_and_module_alphas() {
     };
     let mut stack = H3AdapterStack::new();
     bound.push(&mut stack).expect("plate prefixes must strip cleanly and match transformer_ref");
-    let set = stack.into_lora_set();
+    let set = stack.into_lora_set().unwrap();
     let dq = set.deltas_for("transformer_blocks.0.attn.to_q");
     let dk = set.deltas_for("transformer_blocks.0.attn.to_k");
     assert_eq!(dq.len(), 1);
     assert_eq!(dk.len(), 1);
     assert_eq!(dq[0].effective_scale, PlateMode::VfxEdit.default_strength() * 4.0);
     assert_eq!(dk[0].effective_scale, PlateMode::VfxEdit.default_strength() * 6.0);
+}
+
+#[test]
+fn bound_h3_plate_push_loads_comfyui_kohya_fused_qkv_swiglu_and_handles_curves_lokr_and_self_suppression() {
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
+
+    use crate::checkpoints::load_upscale_2k_overlay_from_checkpoint;
+    use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, MODALITY_VIDEO_TAG};
+    use crate::plates::{H3AdapterKind, load_h3_adapter_safetensors};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = tensorfs::store::Store::shared(dir.path()).unwrap();
+
+    let make_t = |key: &str, dtype: Dtype, shape: Vec<u64>, offset: u64, length: u64| Tensor {
+        key: key.into(),
+        dtype,
+        shape,
+        body: Body::Data(Location { chunk: 0, offset, length }),
+    };
+    let build_f32_ck = |comp_name: &str, tensors_spec: &[(&str, Vec<u64>, Vec<f32>)]| {
+        let mut blob = Vec::new();
+        let mut tf_tensors = Vec::with_capacity(tensors_spec.len());
+        for (key, shape, vals) in tensors_spec {
+            let aligned = blob.len().next_multiple_of(4096);
+            blob.resize(aligned, 0);
+            let offset = blob.len() as u64;
+            for v in vals {
+                blob.extend_from_slice(&v.to_le_bytes());
+            }
+            tf_tensors.push(make_t(key, Dtype::F32, shape.clone(), offset, (vals.len() * 4) as u64));
+        }
+        let chunk = store.put_bytes(&blob).unwrap();
+        let comp = Component {
+            name: comp_name.into(),
+            class: ClassRef::new("peft", "1", "Adapter"),
+            config: Config::new(),
+            tensors: tf_tensors,
+            ..Default::default()
+        };
+        let hdr = Header::new(vec![chunk], None, vec![comp], Metadata::new()).unwrap();
+        let id = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
+        store.checkpoint_by_digest(&id.sha256).unwrap()
+    };
+
+    let primary_bytes = vec![0u8; 4096 * 5];
+    let primary_chunk = store.put_bytes(&primary_bytes).unwrap();
+    let primary_comp = Component {
+        name: "transformer_ref".into(),
+        class: ClassRef::new("cozy", "1", "MiniMaxH3Transformer3DModel"),
+        config: Config::new(),
+        tensors: vec![
+            make_t("transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![2, 2], 0, 8),
+            make_t("transformer_blocks.0.attn.to_k.weight", Dtype::BF16, vec![2, 2], 4096, 8),
+            make_t("transformer_blocks.0.attn.to_v.weight", Dtype::BF16, vec![2, 2], 4096 * 2, 8),
+            make_t("transformer_blocks.0.ff.net.0.proj.weight", Dtype::BF16, vec![4, 2], 4096 * 3, 16),
+            make_t("transformer_blocks.0.ff.net.2.weight", Dtype::BF16, vec![2, 4], 4096 * 4, 16),
+        ],
+        ..Default::default()
+    };
+    let primary_hdr = Header::new(vec![primary_chunk], None, vec![primary_comp], Metadata::new()).unwrap();
+    let primary_id = store.put_bytes(&primary_hdr.to_cbor().unwrap()).unwrap();
+    let primary_ck = store.checkpoint_by_digest(&primary_id.sha256).unwrap();
+
+    // 1. Unconverted ComfyUI (`diffusion_model.blocks.0.attn.qkv_proj`, `mlp.fc1`) +
+    //    Kohya (`lora_unet_blocks_0_mlp_fc2`) plate checkpoint.
+    let plate_ck = build_f32_ck(
+        "lora",
+        &[
+            ("diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", vec![1, 2], vec![1.0, 2.0]),
+            (
+                "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight",
+                vec![6, 1],
+                vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
+            ),
+            ("diffusion_model.blocks.0.mlp.fc1.lora_A.weight", vec![1, 2], vec![1.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc1.lora_B.weight", vec![4, 1], vec![1.0, 2.0, 3.0, 4.0]),
+            ("lora_unet_blocks_0_mlp_fc2.lora_down.weight", vec![1, 4], vec![1.0, 0.0, 0.0, 1.0]),
+            ("lora_unet_blocks_0_mlp_fc2.lora_up.weight", vec![2, 1], vec![7.0, 8.0]),
+        ],
+    );
+    let bound = BoundH3Plate {
+        mode: PlateMode::CharacterSwap,
+        checkpoint: &plate_ck,
+        primary: &primary_ck,
+    };
+    let mut stack = H3AdapterStack::new();
+    bound
+        .push(&mut stack)
+        .expect("ComfyUI/Kohya fused qkv_proj, mlp.fc1, and lora_unet_ plate must load cleanly");
+    let set = stack.into_lora_set().unwrap();
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_q")[0].up, [10.0, 20.0].as_slice());
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_k")[0].up, [30.0, 40.0].as_slice());
+    assert_eq!(set.deltas_for("transformer_blocks.0.attn.to_v")[0].up, [50.0, 60.0].as_slice());
+    // SwiGLU half-swap: [1, 2, 3, 4] -> [3, 4, 1, 2].
+    assert_eq!(
+        set.deltas_for("transformer_blocks.0.ff.net.0.proj")[0].up,
+        [3.0, 4.0, 1.0, 2.0].as_slice()
+    );
+    assert_eq!(set.deltas_for("transformer_blocks.0.ff.net.2")[0].up, [7.0, 8.0].as_slice());
+
+    // 2. LoKr plate & LoKr-only Regenerate-2K checkpoints must fail loudly with `Error::Unsupported`.
+    let lokr_plate_ck = build_f32_ck(
+        "lora",
+        &[
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w1.weight", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w2.weight", vec![1, 2], vec![2.0, 3.0]),
+        ],
+    );
+    let mut lokr_stack = H3AdapterStack::new();
+    let lokr_plate_err = BoundH3Plate {
+        mode: PlateMode::VfxEdit,
+        checkpoint: &lokr_plate_ck,
+        primary: &primary_ck,
+    }
+    .push(&mut lokr_stack)
+    .unwrap_err();
+    assert!(
+        matches!(lokr_plate_err, strassen::Error::Unsupported(_))
+            && lokr_plate_err.to_string().contains("LoKr"),
+        "expected Unsupported LoKr plate error, got {lokr_plate_err:?}"
+    );
+
+    let mut small_cfg = MinimaxH3Config::fl2va();
+    small_cfg.num_layers = 1;
+    small_cfg.hidden_size = 2;
+    let layout = AdalnTableLayout::new(vec![0.0_f32], vec![(0, MODALITY_VIDEO_TAG)]).unwrap();
+
+    let lokr_reg_ck = build_f32_ck(
+        "fl2va_regenerate",
+        &[
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w1.weight", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("diffusion_model.blocks.0.mlp.fc2.lokr_w2.weight", vec![1, 2], vec![2.0, 3.0]),
+        ],
+    );
+    let lokr_reg_err = load_upscale_2k_overlay_from_checkpoint(&lokr_reg_ck, &small_cfg, &layout)
+        .err()
+        .expect("LoKr-only fl2va_regenerate must fail loudly, never silently return None");
+    assert!(
+        matches!(lokr_reg_err, strassen::Error::Unsupported(_))
+            && lokr_reg_err.to_string().contains("LoKr"),
+        "expected Unsupported LoKr upscale error, got {lokr_reg_err:?}"
+    );
+
+    // 3. Same-overlay self-curve suppression in `load_upscale_2k_overlay_from_checkpoint`:
+    //    when `fl2va_regenerate` carries pre-baked `norm_out.table` + `adaln_proj.table` AND
+    //    its own `adaln_curve`, curves must NOT be re-emitted (`base + 2 * curve`).
+    let self_baked_reg_ck = build_f32_ck(
+        "fl2va_regenerate",
+        &[
+            ("norm_out.table", vec![1, 2, 2], vec![0.0; 4]),
+            ("transformer_blocks.0.adaln_proj.table", vec![1, 6, 2], vec![11.0; 12]),
+            ("transformer_blocks.0.adaln_curve.table", vec![2, 2], vec![1.0, 0.0, 0.0, 1.0]),
+            ("transformer_blocks.0.adaln_curve.lora_A.weight", vec![1, 2], vec![1.0, 0.0]),
+            ("transformer_blocks.0.adaln_curve.lora_B.weight", vec![36, 1], vec![2.0; 36]),
+        ],
+    );
+    let reg_ov =
+        load_upscale_2k_overlay_from_checkpoint(&self_baked_reg_ck, &small_cfg, &layout).unwrap();
+    assert!(reg_ov.adaln_tables.is_some());
+    assert!(
+        reg_ov.adaln_curves.is_none(),
+        "self-baked fl2va_regenerate overlay must suppress its own adaln_curves"
+    );
+
+    // 4. `PrecomputedAdalnTables::apply_adaln_curves` vs `AdalnPrunedHostTables::with_adaln_curves`
+    //    parity & `finish_h3_adapter_resolution` baking curves once into `AdalnPrunedHostTables`.
+    let curve_bytes = strassen_model::encode_f32_safetensors(
+        &BTreeMap::new(),
+        &[
+            ("adaln_t_table", &[2, 2][..], &[1.0f32, 0.0, 0.0, 1.0][..]),
+            ("blocks.0.adaln_proj.linear.lora_A.weight", &[1, 2][..], &[1.0f32, 0.0][..]),
+            ("blocks.0.adaln_proj.linear.lora_B.weight", &[36, 1][..], &[2.0f32; 36][..]),
+        ],
+        1 << 20,
+    )
+    .unwrap();
+    let curve_loaded =
+        load_h3_adapter_safetensors("curve_only", H3AdapterKind::User, &curve_bytes, 0.5).unwrap();
+    let mut curve_stack = H3AdapterStack::new();
+    curve_stack.push(curve_loaded);
+    let curve_parts = curve_stack.into_parts();
+    assert!(curve_parts.has_adaln_curves());
+
+    let base_tables = Arc::new(
+        AdalnPrunedHostTables::new(layout, 2, vec![0.0; 4], vec![vec![10.0; 12]]).unwrap(),
+    );
+    let curves_arc = Arc::new(curve_parts.adaln_curves);
+    let parity_layout = AdalnTableLayout::new(
+        vec![0.0_f32, 0.25_f32, 1.0_f32],
+        vec![(0, 0), (1, 1), (2, 2)],
+    )
+    .unwrap();
+    let parity_base_rows = vec![10.0_f32; 3 * 12];
+    let pruned_parity = AdalnPrunedHostTables::new(
+        parity_layout,
+        2,
+        vec![0.0; 3 * 4],
+        vec![parity_base_rows.clone()],
+    )
+    .unwrap()
+    .with_adaln_curves(&curves_arc)
+    .unwrap();
+    let mut precomputed_parity = crate::runner::PrecomputedAdalnTables {
+        hidden_size: 2,
+        timestep_to_idx: BTreeMap::from([
+            (crate::runner::canonical_f32_bits(0.0), 0),
+            (crate::runner::canonical_f32_bits(0.25), 1),
+            (crate::runner::canonical_f32_bits(1.0), 2),
+        ]),
+        norm_out_f32: vec![0.0; 3 * 4],
+        pair_to_row: BTreeMap::from([((0, 0), 0), ((1, 1), 1), ((2, 2), 2)]),
+        block_rows_f32: vec![parity_base_rows],
+    };
+    precomputed_parity.apply_adaln_curves(&curves_arc).unwrap();
+    for (t, tag) in [(0.0_f32, 0u8), (0.25, 1), (1.0, 2)] {
+        assert_eq!(
+            precomputed_parity.lookup_block_row(0, t, tag).unwrap(),
+            pruned_parity.lookup_block_row(0, t, tag).unwrap(),
+            "PrecomputedAdalnTables and AdalnPrunedHostTables curve parity mismatch at t={t}, tag={tag}"
+        );
+    }
+
+    let resolved = finish_h3_adapter_resolution(
+        vec!["curve_test".into()],
+        Arc::new(curve_parts.lora_set),
+        Some(curves_arc),
+        H3RequestAdapterBundle {
+            adaln_tables: Some(base_tables),
+            ..Default::default()
+        },
+        &small_cfg,
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = resolved.resources[H3_ADAPTER_BUNDLE_RESOURCE_KEY]
+        .downcast_ref::<H3RequestAdapterBundle>()
+        .unwrap();
+    // Curve delta = 0.5 * (2.0 * 1.0) = +1.0 added onto base 10.0 -> 11.0!
+    assert!(bundle.adaln_curves.is_none(), "baked curves must not be double-applied");
+    let baked_row = bundle
+        .adaln_tables
+        .as_ref()
+        .unwrap()
+        .lookup_block_row(0, 0.0, MODALITY_VIDEO_TAG)
+        .unwrap();
+    assert!(baked_row.iter().all(|&v| (v - 11.0).abs() < 1e-6), "got {baked_row:?}");
 }
 
 #[test]
@@ -925,6 +1186,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: None,
             lends_voice: false,
             is_edit: true,
+            preserve_white_margin: false,
         },
         H3ReferenceInput {
             kind: RefKind::Image,
@@ -932,6 +1194,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: None,
             lends_voice: false,
             is_edit: false,
+            preserve_white_margin: false,
         },
         H3ReferenceInput {
             kind: RefKind::Video,
@@ -939,13 +1202,14 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: Some(false),
             lends_voice: false,
             is_edit: false,
+            preserve_white_margin: false,
         },
     ];
 
     // Missing plate_src must fail loudly.
-    assert!(decode_all_reference_media(&refs, None, pw, ph, 512).is_err());
+    assert!(decode_all_reference_media(&refs, None, pw, ph, 512, None).is_err());
 
-    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512).unwrap();
+    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512, None).unwrap();
     assert_eq!(decoded.len(), 3);
     assert_eq!((decoded[0].kind, decoded[0].num_frames, decoded[0].width, decoded[0].height), (RefKind::Image, 1, 128, 96));
     // Frame 0 is red (R >> B), proving PlateOpening decoded frame 0, not later blue frames.
@@ -957,4 +1221,420 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
     );
     assert_eq!((decoded[1].kind, decoded[1].num_frames, decoded[1].width, decoded[1].height), (RefKind::Image, 1, 160, 96));
     assert_eq!((decoded[2].kind, decoded[2].num_frames, decoded[2].width, decoded[2].height), (RefKind::Video, 12, 96, 64));
+}
+
+#[test]
+fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
+    let sr = H3_AUDIO_SAMPLING_RATE as usize; // 32_000
+    // 30 s ramp where sample value == sample index so any 0:00 restart is immediately obvious.
+    let total = 30 * sr;
+    let left: Vec<f32> = (0..total).map(|i| i as f32).collect();
+    let right: Vec<f32> = (0..total).map(|i| -(i as f32)).collect();
+    let inline = MediaSource::InlineAudio {
+        left,
+        right,
+        sample_rate: H3_AUDIO_SAMPLING_RATE,
+    };
+
+    // Segment 2 pickup at frame 294 (`start_s = 12.25 s`), carrying 22 frames (`22/24 s`).
+    let pick_joined = PickupRequest {
+        take_video: None,
+        start_s: 294.0 / 24.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    };
+    let (clip_start_s, lead_pad) = locked_audio_clip_window(&pick_joined, 22);
+    assert_eq!(lead_pad, 0);
+    assert!((clip_start_s - (272.0 / 24.0)).abs() < 1e-9);
+    // Delivered mux offset backs up by 1 frame (splice overlap) from `start_s`: `(293/24) s`.
+    let deliver_off_joined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 21);
+    assert!((deliver_off_joined - (293.0 / 24.0)).abs() < 1e-9);
+    // Unjoined pickup delivers starting right at `start_s = 294/24 s`.
+    let deliver_off_unjoined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 22);
+    assert!((deliver_off_unjoined - (294.0 / 24.0)).abs() < 1e-9);
+    // Non-pickup starts at 0.0 s.
+    assert_eq!(locked_audio_deliver_offset_s(None, 0, 0), 0.0);
+    // Very early pickup (`start_s = 10/24 < 22/24`) decodes from 0.0 s and left-pads 12 frames.
+    let pick_early = PickupRequest {
+        take_video: None,
+        start_s: 10.0 / 24.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    };
+    let (early_start, early_pad) = locked_audio_clip_window(&pick_early, 22);
+    assert_eq!(early_start, 0.0);
+    assert_eq!(early_pad, 16_000); // 12/24 s * 32_000 = 16_000 samples
+
+    // `decode_audio_source_range` slices exact segment-2 window instead of restarting at 0:00.
+    let (seg2_l, seg2_r) = decode_audio_source_range(&inline, clip_start_s, 13.0).unwrap();
+    let expected_start_sample = (clip_start_s * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
+    assert_eq!(seg2_l[0], expected_start_sample as f32);
+    assert_eq!(seg2_r[0], -(expected_start_sample as f32));
+    assert_eq!(seg2_l.len(), 13 * sr);
+
+    // Seeking past EOF of a valid shorter track returns 1-hop silence instead of panicking.
+    let (past_l, past_r) = decode_audio_source_range(&inline, 45.0, 5.0).unwrap();
+    assert_eq!((past_l.len(), past_r.len()), (H3_AUDIO_DEFAULT_HOP, H3_AUDIO_DEFAULT_HOP));
+    assert!(past_l.iter().all(|&v| v == 0.0) && past_r.iter().all(|&v| v == 0.0));
+
+    // `decode_all_reference_media` offsets locked `<Audio 1>` while keeping `lends_voice` refs at 0.0 s!
+    let refs = vec![
+        H3ReferenceInput {
+            kind: RefKind::Audio,
+            source: inline.clone(),
+            has_audio: Some(true),
+            lends_voice: false,
+            is_edit: false,
+            preserve_white_margin: false,
+        },
+        H3ReferenceInput {
+            kind: RefKind::Audio,
+            source: inline,
+            has_audio: Some(true),
+            lends_voice: true,
+            is_edit: false,
+            preserve_white_margin: false,
+        },
+    ];
+    let decoded = decode_all_reference_media(&refs, None, 1344, 768, 512, Some((12.0, 5.0))).unwrap();
+    assert_eq!(decoded[0].audio_start_s, 12.0);
+    assert_eq!(decoded[0].audio_stereo.as_ref().unwrap().0[0], (12 * sr) as f32);
+    assert_eq!(decoded[1].audio_start_s, 0.0);
+    assert_eq!(decoded[1].audio_stereo.as_ref().unwrap().0[0], 0.0);
+}
+
+#[test]
+fn with_source_sound_respects_nonzero_start_s_on_later_segments() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("seg2.mp4");
+    let source = dir.path().join("track.wav");
+    // 1 s video, 3 s audio: first 1.5 s silent, second 1.5 s strong 440 Hz tone!
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=1"])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "aevalsrc=0.4*sin(2*PI*440*t)*gte(t\\,1.5)|0.4*sin(2*PI*440*t)*gte(t\\,1.5):s=32000:d=3.0",
+                "-ac", "2", "-c:a", "pcm_s16le",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Segment 1 (`start_s = 0.0`, `1.0 s`) gets the silent first second.
+    let (seg1, warn1) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
+    assert_eq!(warn1, None);
+    let pcm1 = Mp4Reader::read_audio_stereo_f32(&seg1, 32_000, None, None).unwrap();
+    let rms1 = (pcm1.left.iter().map(|v| v * v).sum::<f32>() / pcm1.left.len().max(1) as f32).sqrt();
+    assert!(rms1 < 0.01, "segment 1 (0..1s) should be silent, got rms={rms1}");
+
+    // Segment 2 (`start_s = 1.75`, `1.0 s`) gets the 440 Hz tone instead of restarting at 0:00!
+    let (seg2, warn2) = with_source_sound(video, &source, 1.75, 1.0, false, &BTreeMap::new());
+    assert_eq!(warn2, None);
+    let pcm2 = Mp4Reader::read_audio_stereo_f32(&seg2, 32_000, None, None).unwrap();
+    let rms2 = (pcm2.left.iter().map(|v| v * v).sum::<f32>() / pcm2.left.len().max(1) as f32).sqrt();
+    assert!(rms2 > 0.20, "segment 2 (1.75..2.75s) must carry the 440 Hz tone, got rms={rms2}");
+}
+
+#[test]
+fn slice_h3_delivered_audio_separates_joined_splice_and_unjoined_continuation_contracts() {
+    let make_pcm = |n: usize| -> (Vec<f32>, Vec<f32>) {
+        let l: Vec<f32> = (0..n).map(|i| (i + 1) as f32).collect();
+        let r: Vec<f32> = (0..n).map(|i| -((i + 1) as f32)).collect();
+        (l, r)
+    };
+
+    // 1. Standalone 362-frame clip (`splice = None`, `export_av_context = false`):
+    //    `audio_ticks(362) = 603 -> 482_400` samples, video = `482_667` -> pads 267-sample sub-tick tail.
+    let (l362, r362) = make_pcm(603 * 800);
+    let meta362 = H3PostDenoiseMeta {
+        effective_num_frames: 362,
+        deliver_start_frame: 0,
+        deliver_end_frame: 362,
+        carried_frames: 0,
+        carried_audio: false,
+        entry_audio_offset: Rational::ZERO,
+        splice: None,
+        retake_warnings: Vec::new(),
+    };
+    let (standalone_l, standalone_r) =
+        slice_h3_delivered_audio(&l362, &r362, &meta362, false, 0, false);
+    assert_eq!((standalone_l.len(), standalone_r.len()), (482_667, 482_667));
+    assert_eq!(standalone_l[0], 1.0);
+    assert_eq!(standalone_l[482_399], 482_400.0);
+    assert!(
+        standalone_l[482_400..].iter().all(|&v| v == 0.0),
+        "standalone 267-sample sub-tick tail must zero-pad cleanly"
+    );
+
+    // 2. Unjoined 3-segment `ContinuationPlan` chain (`362 + 289 + 289 = 940` frames, `splice = None`):
+    //    Seg 1 exporting unjoined audio does NOT zero-pad (no 8.33 ms silence dropout before Seg 2);
+    //    Seg 2 (`entry = -1/3`, exporting) starts 266 samples early (`29_067..414_400`);
+    //    Seg 3 (`entry = -1/3`, final) pads only the final 267-sample tail (`29_067..414_667`).
+    //    Sum = `482_400 + 385_333 + 385_600 = 1_253_333 == round(940 * 32000 / 24)` exact!
+    let (u1_l, _) = slice_h3_delivered_audio(&l362, &r362, &meta362, true, 22, true);
+    assert_eq!(u1_l.len(), 482_400, "unjoined exporting Seg 1 must not pad a silence dropout");
+    let (l311, r311) = make_pcm(518 * 800);
+    let meta311_unjoined = H3PostDenoiseMeta {
+        effective_num_frames: 311,
+        deliver_start_frame: 22,
+        deliver_end_frame: 311,
+        carried_frames: 22,
+        carried_audio: true,
+        entry_audio_offset: Rational::from_ratio_const(-1, 3),
+        splice: None,
+        retake_warnings: Vec::new(),
+    };
+    let (u2_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_unjoined, true, 22, true);
+    assert_eq!(u2_l.len(), 385_333);
+    assert_eq!(u2_l[0], 29_068.0);
+    assert_eq!(*u2_l.last().unwrap(), 414_400.0);
+    let (u3_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_unjoined, false, 0, false);
+    assert_eq!(u3_l.len(), 385_600);
+    assert_eq!(u3_l[0], 29_068.0);
+    assert_eq!(u3_l[385_332], 414_400.0);
+    assert!(u3_l[385_333..].iter().all(|&v| v == 0.0));
+    assert_eq!(u1_l.len() + u2_l.len() + u3_l.len(), 1_253_333);
+
+    // 3. Joined 5-segment 60s shot (`splice = Some`): `align_context_rows` already shifted carried
+    //    audio by `+entry_audio_offset`, so target tick `(5/3) * 21 = 35` (`sample 28_000`) ALWAYS
+    //    matches video frame 21 across Seg 2 (`entry = 0`), Seg 3–5 (`entry = -1/3`), and after a
+    //    124-frame (`exit = +1/3`) clip (`entry = +1/3`), with zero crossfade phase shift!
+    let meta311_joined_base = H3PostDenoiseMeta {
+        effective_num_frames: 311,
+        deliver_start_frame: 21,
+        deliver_end_frame: 311,
+        carried_frames: 22,
+        carried_audio: true,
+        entry_audio_offset: Rational::ZERO,
+        splice: Some(strassen_media::splice::SpliceAt {
+            start_s: 294.0 / 24.0,
+            end_s: None,
+            overlap_s: 1.0 / 24.0,
+        }),
+        retake_warnings: Vec::new(),
+    };
+    for entry in [
+        Rational::ZERO,
+        Rational::from_ratio_const(-1, 3),
+        Rational::from_ratio_const(1, 3),
+    ] {
+        let meta = H3PostDenoiseMeta { entry_audio_offset: entry, ..meta311_joined_base.clone() };
+        let (sl, sr) = slice_h3_delivered_audio(&l311, &r311, &meta, true, 22, true);
+        assert_eq!((sl.len(), sr.len()), (386_667, 386_667), "entry={entry}");
+        assert_eq!(
+            sl[0], 28_001.0,
+            "joined splice must lock to exact frame 21 (sample 28_000) without entry_adj shift (entry={entry})"
+        );
+        assert_eq!(sl[386_399], 414_400.0);
+        assert!(sl[386_400..].iter().all(|&v| v == 0.0));
+    }
+
+    // 4. Joined retake (`deliver = [21..180)`, `entry = -1/3`): exact `[28_000..240_000)` = `212_000` samples.
+    let meta_retake = H3PostDenoiseMeta {
+        effective_num_frames: 219,
+        deliver_start_frame: 21,
+        deliver_end_frame: 180,
+        carried_frames: 22,
+        carried_audio: true,
+        entry_audio_offset: Rational::from_ratio_const(-1, 3),
+        splice: Some(strassen_media::splice::SpliceAt {
+            start_s: 4.0,
+            end_s: Some(10.0),
+            overlap_s: 1.0 / 24.0,
+        }),
+        retake_warnings: Vec::new(),
+    };
+    let (rt_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta_retake, false, 0, false);
+    assert_eq!(rt_l.len(), 212_000);
+    assert_eq!(rt_l[0], 28_001.0);
+    assert_eq!(*rt_l.last().unwrap(), 240_000.0);
+}
+
+#[test]
+fn locked_video_ref_pickup_audio_seeks_to_pickup_window_and_matches_delivery_offset() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ref_video = dir.path().join("ref_video.mp4");
+    // 3 s reference video: silent 0.0..1.5 s, loud stereo 440 Hz tone 1.5..3.0 s.
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=3.0",
+                "-f", "lavfi", "-i",
+                "aevalsrc=0.4*sin(2*PI*440*t)*gte(t\\,1.5)|0.4*sin(2*PI*440*t)*gte(t\\,1.5):s=32000:d=3.0",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "192k",
+            ])
+            .arg(&ref_video)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let input = H3ReferenceInput {
+        kind: RefKind::Video,
+        source: MediaSource::Staged(ref_video.clone()),
+        has_audio: Some(true),
+        lends_voice: false,
+        is_edit: false,
+        preserve_white_margin: false,
+    };
+    // Stage 1 decoded `<Video 1>` starting at `0:00` (silent opening second).
+    let dr = DecodedRefMedia {
+        kind: RefKind::Video,
+        width: 160,
+        height: 96,
+        num_frames: 24,
+        fps: 24.0,
+        rgb_frames: vec![0; 24 * 160 * 96 * 3],
+        audio_stereo: Some((vec![0.0; 32_000], vec![0.0; 32_000])),
+        audio_start_s: 0.0,
+    };
+    // Pickup at `start_s = 2.5 s` with `head = 22` frames (`~0.9167 s`) -> clip window starts at `~1.583 s`,
+    // squarely inside the 440 Hz tone!
+    let pick = PickupRequest {
+        take_video: None,
+        start_s: 2.5,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    };
+    let (pcm_l, pcm_r) = resolve_pickup_locked_audio_pcm(&input, &dr, &pick, 22, 39)
+        .unwrap()
+        .expect("locked <Video 1> on pickup must resolve stereo PCM");
+    assert_eq!(pcm_l.len(), pcm_r.len());
+    let first_sec = pcm_l.len().min(32_000);
+    let rms = (pcm_l[..first_sec].iter().map(|v| v * v).sum::<f32>() / first_sec as f32).sqrt();
+    assert!(
+        rms > 0.15,
+        "locked <Video 1> Stage 3 pickup audio must seek to ~1.58s tone instead of restarting at 0:00 (got rms={rms})"
+    );
+    // Stage 6 delivery offset matches `pickup.start_s - 1/24` cleanly.
+    let deliver_off = locked_audio_deliver_offset_s(Some(&pick), 22, 21);
+    assert!((deliver_off - (2.5 - 1.0 / 24.0)).abs() < 1e-6);
+}
+
+#[test]
+fn bypassed_composite_transcodes_splicing_crf8_to_keeping_and_stays_splice_compatible() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let raw_crf8 = dir.path().join("minimax-h3-out.mp4");
+    let (w, h) = (320u32, 192u32);
+    let n_frames = 48usize;
+    let rgb: Vec<u8> = (0..n_frames)
+        .flat_map(|f| {
+            (0..h as usize).flat_map(move |y| {
+                (0..w as usize).flat_map(move |x| {
+                    [
+                        ((x * 3 + f * 11) & 0xff) as u8,
+                        ((y * 5 + f * 7) & 0xff) as u8,
+                        (((x ^ y) + f * 13) & 0xff) as u8,
+                    ]
+                })
+            })
+        })
+        .collect();
+    let audio: Vec<f32> = (0..(n_frames * 32_000 / 24))
+        .map(|i| 0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 32_000.0).sin())
+        .collect();
+
+    // Intermediate written with CRF 8 `for_splicing()` video + AAC (`lossless_audio = false`).
+    let keeping_cfg = Mp4StreamWriterConfig::new(&raw_crf8, w, h)
+        .with_fps(24)
+        .with_color_range(VideoColorRange::Limited)
+        .with_metadata_tag("title", "cozy-runtime minimax-h3")
+        .for_keeping();
+    let mut splicing_cfg = keeping_cfg.clone().for_splicing();
+    splicing_cfg.lossless_audio = false;
+    let mut writer = Mp4StreamWriter::start(splicing_cfg, Some((&audio, &audio))).unwrap();
+    writer.push_rgb8_chunk(&rgb, n_frames).unwrap();
+    writer.finish().unwrap();
+    let crf8_bytes = fs::metadata(&raw_crf8).unwrap().len();
+
+    let kept_path = finalize_bypassed_splicing_mp4(raw_crf8.clone(), &keeping_cfg);
+    assert_ne!(kept_path, raw_crf8);
+    let kept_bytes = fs::metadata(&kept_path).unwrap().len();
+    assert!(
+        kept_bytes < crf8_bytes,
+        "transcoded keeping MP4 ({kept_bytes} B) should be smaller than CRF 8 ultrafast intermediate ({crf8_bytes} B)"
+    );
+    let probe = Mp4Reader::probe(&kept_path).unwrap();
+    assert_eq!((probe.width, probe.height, probe.frame_count), (w, h, Some(n_frames as u64)));
+    assert!(probe.has_audio, "AAC audio must be stream-copied cleanly");
+    assert_eq!(probe.color_range.as_deref(), Some("tv"));
+
+    // Verify `splice_video` stream-copies the transcoded keeping MP4 (`encoded_again.is_none()`).
+    let part_path = dir.path().join("part.mp4");
+    let part_frames = 49usize;
+    let part_rgb = vec![120u8; part_frames * w as usize * h as usize * 3];
+    let part_audio = vec![0.1f32; part_frames * 32_000 / 24];
+    let mut pw = Mp4StreamWriter::start(
+        Mp4StreamWriterConfig::new(&part_path, w, h)
+            .with_fps(24)
+            .with_color_range(VideoColorRange::Limited)
+            .for_splicing(),
+        Some((&part_audio, &part_audio)),
+    )
+    .unwrap();
+    pw.push_rgb8_chunk(&part_rgb, part_frames).unwrap();
+    pw.finish().unwrap();
+
+    let spliced_out = dir.path().join("spliced.mp4");
+    let spliced = strassen_media::splice::splice_video(
+        &kept_path,
+        &part_path,
+        &spliced_out,
+        strassen_media::splice::SpliceAt {
+            start_s: 2.0,
+            end_s: None,
+            overlap_s: 1.0 / 24.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        spliced.encoded_again, None,
+        "transcoded bypassed composite MP4 must stay splice::WRITTEN-compatible (zero re-encode on subsequent joins)"
+    );
+}
+
+#[test]
+fn white_margin_guide_skips_preserve_white_margin_orbit_refs() {
+    let base_ref = H3ReferenceInput {
+        kind: RefKind::Image,
+        source: MediaSource::InlineRgb { width: 64, height: 64, rgb: vec![255; 64 * 64 * 3] },
+        has_audio: Some(false),
+        lends_voice: false,
+        is_edit: false,
+        preserve_white_margin: false,
+    };
+    assert!(should_build_white_margin_guide(true, &base_ref));
+    assert!(!should_build_white_margin_guide(false, &base_ref));
+
+    let orbit_white = H3ReferenceInput { preserve_white_margin: true, ..base_ref.clone() };
+    assert!(
+        !should_build_white_margin_guide(true, &orbit_white),
+        "Orbit white-backdrop <Picture 1> must skip white-margin pruning"
+    );
+
+    let edit_ref = H3ReferenceInput { is_edit: true, ..base_ref };
+    assert!(!should_build_white_margin_guide(true, &edit_ref));
 }

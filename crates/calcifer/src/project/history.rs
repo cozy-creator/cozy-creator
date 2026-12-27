@@ -228,6 +228,19 @@ fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("a history row serializes")
 }
 
+/// `now` as it's written over `was`, the same entry as stored, with what this Cozy doesn't know of it (`unknown`).
+pub(super) fn over(was: &db::OpRow, now: &db::OpRow) -> db::OpRow {
+    fn part<T: Serialize + serde::de::DeserializeOwned>(was: &str, now: &str) -> String {
+        serde_json::from_str::<T>(now).map_or_else(|_| now.to_owned(), |now| super::unknown::over(Some(was), &now))
+    }
+    db::OpRow {
+        by: part::<By>(&was.by, &now.by),
+        changes: part::<Vec<Change>>(&was.changes, &now.changes),
+        undone: now.undone.as_ref().map(|now| was.undone.as_ref().map_or_else(|| now.clone(), |was| part::<Undone>(was, now))),
+        ..now.clone()
+    }
+}
+
 /// The changes of `rows`, oldest first, that name a box by the name it had after the last of them, as they are now that each box is
 /// `called` another, by the key of that name. Read from the last back: before it was renamed, or added, the name was another's.
 pub(super) fn renamed_in(rows: Vec<db::OpRow>, mut called: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -1289,7 +1302,7 @@ fn wanted<T>(way: Way, before: T, after: T) -> T {
 /// has left the project.
 fn lapsed(folder: &Folder, lock: &Lock, back: &Boxed) -> bool {
     let now = now_ms();
-    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || held.files().next().is_none()) {
+    if lock.deleted_box(&back.name, &back.id).is_some_and(|held| held.lapsed(now) || !held.holds()) {
         return true;
     }
     if super::media_refs::of_box(back).iter().any(|digest| lock.files.get(digest).is_none_or(|file| folder.missing(file))) {

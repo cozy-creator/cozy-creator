@@ -625,11 +625,11 @@ fn with_axis(desc: &TensorDesc, axis: usize, len: usize) -> TensorDesc {
 }
 
 /// The graph that is written.
-struct New {
-    values: Vec<ValueInfo>,
+pub(super) struct New {
+    pub(super) values: Vec<ValueInfo>,
     /// Numbers of values that are gone. The new ones take them first, as a plan gives room to every value there is.
-    free: Vec<ValId>,
-    nodes: Vec<OpNode>,
+    pub(super) free: Vec<ValId>,
+    pub(super) nodes: Vec<OpNode>,
 }
 
 impl New {
@@ -643,19 +643,19 @@ impl New {
         id
     }
 
-    fn node(&mut self, like: &OpNode, op: OpKind, inputs: Vec<ValId>, outputs: Vec<ValId>) {
-        let copies = matches!(op, OpKind::Slice { .. } | OpKind::Expand { .. } | OpKind::Concat { .. } | OpKind::Reshape { .. });
+    pub(super) fn node(&mut self, like: &OpNode, op: OpKind, inputs: Vec<ValId>, outputs: Vec<ValId>) {
+        let copies = matches!(op, OpKind::Slice { .. } | OpKind::WriteSlice { .. } | OpKind::Expand { .. } | OpKind::Concat { .. } | OpKind::Reshape { .. });
         let precision = if copies { PrecisionReq::exact_dense() } else { like.precision };
         self.nodes.push(OpNode { op, inputs, outputs, precision, ..like.clone() });
     }
 
-    fn push(&mut self, like: &OpNode, op: OpKind, inputs: Vec<ValId>, descs: Vec<TensorDesc>) -> Vec<ValId> {
+    pub(super) fn push(&mut self, like: &OpNode, op: OpKind, inputs: Vec<ValId>, descs: Vec<TensorDesc>) -> Vec<ValId> {
         let outputs: Vec<_> = descs.into_iter().map(|desc| self.value(like, desc)).collect();
         self.node(like, op, inputs, outputs.clone());
         outputs
     }
 
-    fn slice(&mut self, like: &OpNode, value: ValId, axis: usize, part: &Range<usize>) -> ValId {
+    pub(super) fn slice(&mut self, like: &OpNode, value: ValId, axis: usize, part: &Range<usize>) -> ValId {
         let desc = with_axis(&self.values[value.index()].desc, axis, part.len());
         self.push(like, OpKind::Slice { axis, start: part.start, len: part.len() }, vec![value], vec![desc])[0]
     }
@@ -678,13 +678,13 @@ impl New {
         into
     }
 
-    fn join(&mut self, like: &OpNode, parts: Vec<ValId>, axis: usize, into: ValId) {
+    pub(super) fn join(&mut self, like: &OpNode, parts: Vec<ValId>, axis: usize, into: ValId) {
         self.node(like, OpKind::Concat { axis, update_in0_tail: false, has_snap_out: false }, parts, vec![into]);
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
@@ -706,11 +706,11 @@ mod tests {
     const WIDTH: usize = 8;
     const HIDDEN: usize = 16;
 
-    fn numbers(count: usize, seed: u32) -> Vec<f32> {
+    pub(in crate::exec) fn numbers(count: usize, seed: u32) -> Vec<f32> {
         (0..count as u32).map(|i| ((i + 1).wrapping_mul(2_654_435_761).wrapping_add(seed) >> 8) as f32 / (1 << 23) as f32 - 1.0).collect()
     }
 
-    fn result(graph: &OpGraph, store: &Arc<CheckpointWeightStore>) -> Vec<Vec<u8>> {
+    pub(in crate::exec) fn result(graph: &OpGraph, store: &Arc<CheckpointWeightStore>) -> Vec<Vec<u8>> {
         let budget = HardwareBudget { usable_vram_bytes: 1 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
         let ladder = compile_plan_ladder(graph, ExecTarget::CpuRef, &budget).unwrap();
         let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));

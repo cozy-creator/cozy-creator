@@ -1735,13 +1735,23 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         && input_slices.get(i).is_some_and(|(_, in_s)| {
                             in_s.offset == out_slice.offset && in_s.len == out_slice.len
                         });
+                    // Over an operand that is read here for the last time, and by nothing else in this step.
+                    let over = node.op.may_write_over().iter().filter(|_| i == 0).filter_map(|&at| input_slices.get(at).map(|(val, s)| (at, val, s))).find(
+                        |&(at, val, s)| {
+                            (s.offset, s.len) == (out_slice.offset, out_slice.len)
+                                && !graph.inputs.contains(val)
+                                && input_slices.iter().enumerate().all(|(other, (_, o))| {
+                                    other == at || o.offset + o.len <= s.offset || s.offset + s.len <= o.offset
+                                })
+                        },
+                    );
                     for (&live_val, live_slice) in &live_slices {
                         let exact_same_slice =
                             live_slice.offset == out_slice.offset && live_slice.len == out_slice.len;
                         if is_readonly_reshape_alias && exact_same_slice {
                             continue;
                         }
-                        if is_inplace_qknorm_alias
+                        if (is_inplace_qknorm_alias || over.is_some())
                             && exact_same_slice
                             && last_use_compute_pos.get(&live_val).copied().unwrap_or(0) <= c_pos
                         {

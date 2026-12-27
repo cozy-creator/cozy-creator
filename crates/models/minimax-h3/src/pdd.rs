@@ -18,7 +18,9 @@ use strassen::adapter::{LoraAdapter, SafetensorsArchive};
 use strassen_model::{canonical_f32_bits, decode_checkpoint_tensor_f32};
 use tensorfs::store::Checkpoint;
 
-use crate::plates::{H3AdapterKind, load_h3_adapter_safetensors_prefixed};
+use crate::plates::{
+    H3AdalnCurveDelta, H3AdalnCurveStack, H3AdapterKind, load_h3_adapter_safetensors_prefixed,
+};
 use crate::{
     H3_KEYFRAME_NOISE_AUG, H3_PDD_BLOCK_SIZE, H3_PDD_NUM_STEPS, H3DualSchedule, MinimaxH3Error,
     MinimaxH3Variant, Result,
@@ -666,6 +668,29 @@ impl AdalnPrunedHostTables {
         let stride = 2 * self.hidden_size;
         Ok(&self.norm_out_table[row * stride..(row + 1) * stride])
     }
+
+    /// Return a new [`AdalnPrunedHostTables`] with active per-block [`H3AdalnCurveStack`] deltas
+    /// baked into every `(block_idx, timestep, modality_tag)` row (`cr-712`).
+    pub fn with_adaln_curves(&self, curves: &H3AdalnCurveStack) -> Result<Self> {
+        if curves.is_empty() {
+            return Ok(self.clone());
+        }
+        curves.validate_against_model(self.block_tables.len(), self.hidden_size)?;
+        let mut out = self.clone();
+        let stride = 6 * self.hidden_size;
+        for (block_idx, tbl) in out.block_tables.iter_mut().enumerate() {
+            for (row_idx, &(t_row, tag)) in self.layout.block_keys.iter().enumerate() {
+                let timestep = self.layout.timesteps[t_row];
+                if let Some(delta) = curves.eval_delta(block_idx, timestep, tag)? {
+                    let dst = &mut tbl[row_idx * stride..(row_idx + 1) * stride];
+                    for (v, d) in dst.iter_mut().zip(delta.iter()) {
+                        *v += *d;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 // ============================================================================
@@ -883,6 +908,7 @@ pub struct Pdd8TurboOverlay {
     pub model_ref: String,
     pub schedule: Pdd8Schedule,
     pub lora: LoraAdapter,
+    pub adaln_curves: BTreeMap<usize, H3AdalnCurveDelta>,
     pub heads: PddOutputHeads,
     pub adaln_layout: AdalnTableLayout,
 }
@@ -916,6 +942,7 @@ impl Pdd8TurboOverlay {
             model_ref: model_ref.into(),
             schedule,
             lora,
+            adaln_curves: BTreeMap::new(),
             heads,
             adaln_layout,
         })
@@ -948,14 +975,16 @@ impl Pdd8TurboOverlay {
             lora_prefix,
         )?;
         let heads = PddOutputHeads::from_safetensors_bytes(&name, bytes, head_prefix)?;
-        Self::new(
+        let mut overlay = Self::new(
             trunk,
             H3_PDD8_DEFAULT_REF,
             Pdd8Schedule::canonical()?,
             loaded.adapter,
             heads,
             adaln_layout,
-        )
+        )?;
+        overlay.adaln_curves = loaded.adaln_curves;
+        Ok(overlay)
     }
 }
 

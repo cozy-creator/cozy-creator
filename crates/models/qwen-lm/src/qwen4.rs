@@ -333,7 +333,9 @@ impl Qwen4Config {
                     .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
                     .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
                     .unwrap_or(default_qwen4_eos_id()),
-                image_token_id: opt_u32(ple_obj, "image_token_id"),
+                image_token_id: opt_u32(ple_obj, "image_token_id")
+                    .or_else(|| opt_u32(text_obj, "image_token_id"))
+                    .or_else(|| opt_u32(root_obj, "image_token_id")),
                 layer_multipliers,
                 head_offsets,
                 head_vocab_sizes: opt_u64_vec(ple_obj, "head_vocab_sizes"),
@@ -1678,5 +1680,61 @@ mod tests {
                 "ple.image_token_id={fallback_img_id:?} must fall back to ple.eos_token_id on media rows"
             );
         }
+    }
+
+    #[test]
+    fn qwen4_nested_ple_config_falls_back_image_token_id_to_text_and_root() {
+        let base_ple = |extra_ple: &str, text_img: Option<u32>, root_img: Option<u32>| {
+            let mut text_obj = serde_json::json!({
+                "vocab_size": 248320,
+                "hidden_size": 2048,
+                "num_hidden_layers": 4,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "ple": {
+                    "layers": [1],
+                    "ngram_size": 3,
+                    "heads_per_ngram": 1,
+                    "layer_multipliers": [23703573157769u64, 20109073645365u64, 8052911324071u64],
+                    "head_offsets": [0u64, 10000000u64],
+                    "head_vocab_sizes": [10000000u64, 10000000u64]
+                }
+            });
+            if !extra_ple.is_empty() {
+                let extra: serde_json::Value = serde_json::from_str(extra_ple).unwrap();
+                for (k, v) in extra.as_object().unwrap() {
+                    text_obj["ple"][k] = v.clone();
+                }
+            }
+            if let Some(id) = text_img {
+                text_obj["image_token_id"] = serde_json::json!(id);
+            }
+            let mut root = serde_json::json!({ "text_config": text_obj });
+            if let Some(id) = root_img {
+                root["image_token_id"] = serde_json::json!(id);
+            }
+            Qwen4Config::from_hf_config_json(&serde_json::to_vec(&root).unwrap()).unwrap()
+        };
+
+        // 1. Explicit `ple.image_token_id` wins over `text_config` and root.
+        let c1 = base_ple(r#"{"image_token_id": 248099}"#, Some(248056), Some(248055));
+        assert_eq!(c1.ple.as_ref().unwrap().image_token_id, Some(248099));
+
+        // 2. Omitted in nested `ple` falls back to `text_config.image_token_id`.
+        let c2 = base_ple("", Some(248056), Some(248055));
+        assert_eq!(c2.ple.as_ref().unwrap().image_token_id, Some(248056));
+
+        // 3. Omitted in both nested `ple` and `text_config` falls back to root `image_token_id`.
+        let c3 = base_ple("", None, Some(248055));
+        assert_eq!(c3.ple.as_ref().unwrap().image_token_id, Some(248055));
+
+        // 4. Omitted everywhere yields `None`.
+        let c4 = base_ple("", None, None);
+        assert_eq!(c4.ple.as_ref().unwrap().image_token_id, None);
     }
 }

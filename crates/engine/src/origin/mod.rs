@@ -738,7 +738,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Store::shared(dir.path().join("store")).unwrap());
-        store.share_disk(crate::reclaim::measure(dir.path()).unwrap().available + GIB, |_| false);
+        store.share_disk(crate::reclaim::measure(dir.path()).unwrap().available + GIB, Duration::ZERO, |_| false);
         let put = |bytes: &[u8]| {
             let object = ObjectRef::of(bytes);
             std::fs::write(dir.path().join(&object.sha256), bytes).unwrap();

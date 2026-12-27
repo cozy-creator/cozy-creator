@@ -9,6 +9,7 @@
 //! and fused shifted-inward `Ops::window_attention_3d`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use strassen::author::rope::{NdRope, NdRopeTables, RopeAxisSpec, RopeLayout};
 use strassen::prelude::*;
@@ -19,6 +20,10 @@ use crate::config::{WAN_COMPONENT_NAME, WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig};
 const WAN_VMM_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 /// Threshold above which the persistent GPU memory pool allocates dedicated 2 MiB-aligned VMM ranges.
 const WAN_VMM_LARGE_ALLOC_THRESHOLD: u64 = 1024 * 1024;
+/// Default host RAM budget (`4 GiB`) for `HostStreamed` prior KV tensors before transparently
+/// spilling overflow tensors to a private temporary directory (prevents 35+ GiB host OOM on
+/// `1080p -> 2160p` upscales, `cr-711`).
+pub const DEFAULT_HOST_KV_RAM_BUDGET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Storage residency mode for [`WanKvRing`]'s `context`-slot unrotated KV ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,6 +143,59 @@ pub struct WanStaticPromptState<'r> {
     pub block_mod6: Vec<Tensor<'r>>,
 }
 
+#[derive(Debug)]
+enum HostKvTensor {
+    Ram(HostTensor),
+    Spilled { path: PathBuf, desc: TensorDesc },
+}
+
+impl HostKvTensor {
+    fn load(&self) -> AuthorResult<HostTensor> {
+        match self {
+            Self::Ram(t) => Ok(t.clone()),
+            Self::Spilled { path, desc } => {
+                let bytes = std::fs::read(path).map_err(|e| {
+                    AuthorError::Strassen(strassen::Error::Runtime(format!(
+                        "failed to read spilled WanVSR KV tensor {}: {e}",
+                        path.display()
+                    )))
+                })?;
+                HostTensor::from_raw(desc.clone(), bytes)
+            }
+        }
+    }
+
+    fn take(self, host_ram_bytes: &mut u64) -> AuthorResult<HostTensor> {
+        match self {
+            Self::Ram(t) => {
+                *host_ram_bytes = host_ram_bytes.saturating_sub(t.bytes().len() as u64);
+                Ok(t)
+            }
+            Self::Spilled { path, desc } => {
+                let bytes = std::fs::read(&path).map_err(|e| {
+                    AuthorError::Strassen(strassen::Error::Runtime(format!(
+                        "failed to read spilled WanVSR KV tensor {}: {e}",
+                        path.display()
+                    )))
+                })?;
+                let _ = std::fs::remove_file(&path);
+                HostTensor::from_raw(desc, bytes)
+            }
+        }
+    }
+
+    fn drop_storage(self, host_ram_bytes: &mut u64) {
+        match self {
+            Self::Ram(t) => {
+                *host_ram_bytes = host_ram_bytes.saturating_sub(t.bytes().len() as u64);
+            }
+            Self::Spilled { path, .. } => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Unrotated key/value ring cache holding up to `context` (`4`) recent keyframes across all
 /// `WanVSR` transformer layers in upstream slot order (`slot = f % context`), plus cached device
 /// RoPE tables to skip redundant H2D transfers on warm keyframes.
@@ -148,8 +206,18 @@ pub struct WanKvRing<'r> {
     storage_mode: WanKvRingStorageMode,
     /// `gpu_slots[slot][block_idx] = (k, v)` when `storage_mode == GpuResident`.
     gpu_slots: Vec<Vec<(Tensor<'r>, Tensor<'r>)>>,
-    /// `host_slots[slot][block_idx] = (k, v)` when `storage_mode == HostStreamed`.
-    host_slots: Vec<Vec<(HostTensor, HostTensor)>>,
+    /// `host_slots[slot][block_idx] = Some((k, v))` when `storage_mode == HostStreamed`.
+    host_slots: Vec<Vec<Option<(HostKvTensor, HostKvTensor)>>>,
+    /// Maximum host RAM bytes retained in `HostKvTensor::Ram` before spilling to `spill_dir`.
+    host_ram_budget_bytes: u64,
+    /// Current live bytes resident in `HostKvTensor::Ram`.
+    host_ram_bytes: u64,
+    /// Optional parent directory for spill files (e.g. request `work_dir`).
+    spill_parent: Option<PathBuf>,
+    /// Lazily-created private temp directory holding spilled host KV tensors (cleaned on `Drop`).
+    spill_dir: Option<tempfile::TempDir>,
+    /// Monotonic counter naming spilled KV files cleanly without collisions.
+    spill_seq: u64,
     /// Cached device RoPE `(cos, sin)` keyed by `(ph, pw, frames)`.
     rope_cache: HashMap<(usize, usize, Vec<usize>), (Tensor<'r>, Tensor<'r>)>,
 }
@@ -169,8 +237,25 @@ impl<'r> WanKvRing<'r> {
             storage_mode,
             gpu_slots: Vec::with_capacity(context),
             host_slots: Vec::with_capacity(context),
+            host_ram_budget_bytes: DEFAULT_HOST_KV_RAM_BUDGET_BYTES,
+            host_ram_bytes: 0,
+            spill_parent: None,
+            spill_dir: None,
+            spill_seq: 0,
             rope_cache: HashMap::new(),
         })
+    }
+
+    /// Override the host RAM budget before `HostStreamed` spills tensors to temporary disk files.
+    pub fn with_host_ram_budget(mut self, budget_bytes: u64) -> Self {
+        self.host_ram_budget_bytes = budget_bytes;
+        self
+    }
+
+    /// Set an optional parent directory for `HostStreamed` spill files (falls back to OS tempdir).
+    pub fn with_spill_parent(mut self, parent: Option<PathBuf>) -> Self {
+        self.spill_parent = parent;
+        self
     }
 
     #[inline]
@@ -186,6 +271,125 @@ impl<'r> WanKvRing<'r> {
     #[inline]
     pub fn storage_mode(&self) -> WanKvRingStorageMode {
         self.storage_mode
+    }
+
+    #[inline]
+    pub fn host_ram_bytes(&self) -> u64 {
+        self.host_ram_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_dir_path(&self) -> Option<&std::path::Path> {
+        self.spill_dir.as_ref().map(|d| d.path())
+    }
+
+    fn ensure_spill_dir(&mut self) -> AuthorResult<&std::path::Path> {
+        if self.spill_dir.is_none() {
+            let dir = match self.spill_parent.as_deref().filter(|p| p.is_dir()) {
+                Some(parent) => tempfile::Builder::new()
+                    .prefix("relayvsr-kv-")
+                    .tempdir_in(parent),
+                None => tempfile::Builder::new().prefix("relayvsr-kv-").tempdir(),
+            }
+            .map_err(|e| {
+                AuthorError::Strassen(strassen::Error::Runtime(format!(
+                    "failed to create WanVSR KV spill directory: {e}"
+                )))
+            })?;
+            self.spill_dir = Some(dir);
+        }
+        Ok(self.spill_dir.as_ref().expect("spill_dir").path())
+    }
+
+    fn store_host_tensor(&mut self, tensor: HostTensor) -> AuthorResult<HostKvTensor> {
+        let len = tensor.bytes().len() as u64;
+        if self.host_ram_bytes.saturating_add(len) <= self.host_ram_budget_bytes {
+            self.host_ram_bytes = self.host_ram_bytes.saturating_add(len);
+            return Ok(HostKvTensor::Ram(tensor));
+        }
+        let dir = self.ensure_spill_dir()?.to_path_buf();
+        let seq = self.spill_seq;
+        self.spill_seq = self.spill_seq.wrapping_add(1);
+        let path = dir.join(format!("kv_{seq:08}.bin"));
+        if let Err(e) = std::fs::write(&path, tensor.bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
+                "failed to spill WanVSR KV tensor ({len} B) to {}: {e}",
+                path.display()
+            ))));
+        }
+        Ok(HostKvTensor::Spilled {
+            path,
+            desc: tensor.desc().clone(),
+        })
+    }
+
+    pub(crate) fn prepare_host_write_slot(&mut self, write_slot: usize, num_layers: usize) {
+        if self.host_slots.len() <= write_slot {
+            self.host_slots.resize_with(write_slot + 1, Vec::new);
+        }
+        for pair in self.host_slots[write_slot].drain(..) {
+            if let Some((k, v)) = pair {
+                k.drop_storage(&mut self.host_ram_bytes);
+                v.drop_storage(&mut self.host_ram_bytes);
+            }
+        }
+        self.host_slots[write_slot].resize_with(num_layers, || None);
+    }
+
+    pub(crate) fn store_host_layer(
+        &mut self,
+        write_slot: usize,
+        layer: usize,
+        k: HostTensor,
+        v: HostTensor,
+    ) -> AuthorResult<()> {
+        let hk = self.store_host_tensor(k)?;
+        let hv = match self.store_host_tensor(v) {
+            Ok(hv) => hv,
+            Err(err) => {
+                hk.drop_storage(&mut self.host_ram_bytes);
+                return Err(err);
+            }
+        };
+        if let Some((old_k, old_v)) = self.host_slots[write_slot][layer].replace((hk, hv)) {
+            old_k.drop_storage(&mut self.host_ram_bytes);
+            old_v.drop_storage(&mut self.host_ram_bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read_host_layer(
+        &mut self,
+        slot_idx: usize,
+        layer: usize,
+        evict: bool,
+    ) -> AuthorResult<(HostTensor, HostTensor)> {
+        if evict {
+            let (hk, hv) = self.host_slots[slot_idx][layer].take().ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "WanKvRing::read_host_layer".into(),
+                    detail: format!("missing host KV slot {slot_idx} layer {layer}"),
+                }
+            })?;
+            let k = match hk.take(&mut self.host_ram_bytes) {
+                Ok(k) => k,
+                Err(err) => {
+                    hv.drop_storage(&mut self.host_ram_bytes);
+                    return Err(err);
+                }
+            };
+            let v = hv.take(&mut self.host_ram_bytes)?;
+            Ok((k, v))
+        } else {
+            let (hk, hv) = self.host_slots[slot_idx][layer].as_ref().ok_or_else(|| {
+                AuthorError::InvalidOp {
+                    op: "WanKvRing::read_host_layer".into(),
+                    detail: format!("missing host KV slot {slot_idx} layer {layer}"),
+                }
+            })?;
+            Ok((hk.load()?, hv.load()?))
+        }
     }
 
     /// Global keyframe indices participating in attention for the keyframe currently being
@@ -745,6 +949,10 @@ pub async fn wan_keyframe_forward<'r>(
                     flat_prior.push(rv.clone());
                 }
             }
+            // Drop stale VRAM tensors in `write_slot` before recording the next keyframe.
+            if ring.gpu_slots.len() > write_slot {
+                ring.gpu_slots[write_slot].clear();
+            }
             let cfg_c = cfg.clone();
             let prior_indices_c = prior_slot_indices.clone();
             let inputs = (
@@ -833,24 +1041,23 @@ pub async fn wan_keyframe_forward<'r>(
                 })
                 .await?;
 
-            // 2. Block-by-block streaming: import ONLY block `i`'s prior KV slots from host RAM,
-            //    run block `i`, readback new unrotated `(k_cur, v_cur)` to host RAM, and drop GPU KV.
-            if ring.context() > 1 && ring.host_slots.len() <= write_slot {
-                ring.host_slots.resize_with(write_slot + 1, Vec::new);
+            // 2. Block-by-block streaming: import ONLY block `i`'s prior KV slots from host RAM or
+            //    spill storage, immediately evicting the slot that will be overwritten on the next
+            //    keyframe (`(f + 1) % context` once `f + 1 >= context`) so at most `context - 1`
+            //    slots ever live in host RAM / spill storage simultaneously (`cr-711`).
+            let evict_slot = (ring.context() > 1 && f + 1 >= ring.context())
+                .then_some((f + 1) % ring.context());
+            if ring.context() > 1 {
+                ring.prepare_host_write_slot(write_slot, num_layers);
             }
-            let mut new_host_slot = if ring.context() > 1 {
-                Vec::with_capacity(num_layers)
-            } else {
-                Vec::new()
-            };
 
             for i in 0..num_layers {
                 req.check_cancelled()?;
                 let mut prior_dev = Vec::with_capacity(prior_slot_indices.len() * 2);
                 for &s_idx in &prior_slot_indices {
-                    let (ref hk, ref hv) = ring.host_slots[s_idx][i];
-                    prior_dev.push(req.import(hk.clone()).await?);
-                    prior_dev.push(req.import(hv.clone()).await?);
+                    let (hk, hv) = ring.read_host_layer(s_idx, i, evict_slot == Some(s_idx))?;
+                    prior_dev.push(req.import(hk).await?);
+                    prior_dev.push(req.import(hv).await?);
                 }
                 let cfg_b = cfg.clone();
                 let prior_indices_b = prior_slot_indices.clone();
@@ -899,13 +1106,10 @@ pub async fn wan_keyframe_forward<'r>(
                 if ring.context() > 1 {
                     let hk = req.readback(&k_cur).await?;
                     let hv = req.readback(&v_cur).await?;
-                    new_host_slot.push((hk, hv));
+                    ring.store_host_layer(write_slot, i, hk, hv)?;
                 }
                 drop(k_cur);
                 drop(v_cur);
-            }
-            if ring.context() > 1 {
-                ring.host_slots[write_slot] = new_host_slot;
             }
 
             // 3. Final output head (`norm_out` + `proj_out` + unpatchify + `noise - velocity`).

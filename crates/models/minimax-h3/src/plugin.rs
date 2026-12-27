@@ -238,7 +238,7 @@ fn finalize_h3_hints(
         }
         MinimaxH3PreparedRequest::Upscale(u) => {
             hints.output_meta.prompt = u.prompt.clone();
-            hints.output_meta.seed = u.effective_seed();
+            hints.output_meta.seed = u.seed;
             hints.output_meta.audio_sample_rate = H3_AUDIO_SAMPLING_RATE;
         }
     }

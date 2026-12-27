@@ -26,6 +26,8 @@ use super::{
 pub(crate) const ALL: &str = "all";
 /// What the platform reads of an asset. Any other key is an input.
 const PLATFORM: [&str; 13] = ["tool", "approved", "description", "models", "lora", NODE_KIND, ASSET_TYPE, VIDEO_TIMELINE, SELECTED_VERSION, SELECTED_VERSION_ID, STARRED, ENHANCED, REWRITER];
+/// What's said of what a newer Cozy wrote.
+const UPDATE: &str = "Update Cozy to use it.";
 /// What goes on a function's first call, beside its input.
 const MADE: [&str; 2] = ["models", "lora"];
 pub(super) const KINDS: [&str; 3] = ["image", "video", "audio"];
@@ -136,12 +138,10 @@ pub(super) fn basis_holds(held: Option<&str>, now: Option<&str>) -> bool {
     held == now || held.is_some() && held == now.and_then(|now| Some(now.split_once('+')?.0))
 }
 
+/// The rewrites somebody sends. A field that this Cozy doesn't know is a slip there, and said.
 pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, EnhancedPrompt>, Error> {
     let mut out = BTreeMap::new();
-    let Some(value) = value else { return Ok(out) };
-    if value.is_null() {
-        return Ok(out);
-    }
+    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(out) };
     let Some(entries) = value.as_object() else {
         return Err(invalid(
             ENHANCED,
@@ -152,112 +152,146 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
         if model_key.trim().is_empty() {
             return Err(invalid(ENHANCED, "enhanced model keys must be non-empty strings.".into()));
         }
-        if entry.is_null() {
-            continue;
+        let mut unknown = vec![];
+        let rewrite = rewrite_in(model_key, entry, &mut unknown)?;
+        if let Some(said) = unknown.pop() {
+            return Err(invalid(ENHANCED, said));
         }
-        let Some(fields) = entry.as_object() else {
-            return Err(invalid(
-                ENHANCED,
-                format!("enhanced.{model_key} must be an object with optional prompt and negative_prompt strings."),
-            ));
-        };
-        let mut ep = EnhancedPrompt::default();
-        for (k, v) in fields {
-            match k.as_str() {
-                "prompt" => match v {
-                    Value::Null => {}
-                    Value::String(s) => {
-                        if !s.trim().is_empty() {
-                            ep.prompt = Some(s.trim_end().to_owned());
-                        }
-                    }
-                    _ => {
-                        return Err(invalid(
-                            ENHANCED,
-                            format!("enhanced.{model_key}.prompt must be a string or null."),
-                        ));
-                    }
-                },
-                "negative_prompt" => match v {
-                    Value::Null => {}
-                    Value::String(s) => {
-                        if !s.trim().is_empty() {
-                            ep.negative_prompt = Some(s.trim_end().to_owned());
-                        }
-                    }
-                    _ => {
-                        return Err(invalid(
-                            ENHANCED,
-                            format!("enhanced.{model_key}.negative_prompt must be a string or null."),
-                        ));
-                    }
-                },
-                ACTIVE => match v {
-                    Value::Null => {}
-                    Value::Bool(on) => ep.active = *on,
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.active must be true, false or null."))),
-                },
-                BASIS => match v {
-                    Value::Null => {}
-                    Value::String(basis) if !basis.trim().is_empty() => ep.basis = Some(basis.trim().to_owned()),
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.basis must be a string or null."))),
-                },
-                "rewriter" => match v {
-                    Value::Null => {}
-                    Value::String(s) if !s.trim().is_empty() => ep.rewriter = Some(s.trim().to_owned()),
-                    Value::String(_) => {}
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter must be a string or null."))),
-                },
-                "rewriter_label" => match v {
-                    Value::Null => {}
-                    Value::String(s) if !s.trim().is_empty() => ep.rewriter_label = Some(s.trim().to_owned()),
-                    Value::String(_) => {}
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter_label must be a string or null."))),
-                },
-                "checkpoint" => match v {
-                    Value::Null => {}
-                    Value::String(s) if !s.trim().is_empty() => ep.checkpoint = Some(s.trim().to_owned()),
-                    Value::String(_) => {}
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.checkpoint must be a string or null."))),
-                },
-                "reused" => match v {
-                    Value::Null => {}
-                    Value::Bool(b) => ep.reused = Some(*b),
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.reused must be a boolean or null."))),
-                },
-                "timing_ms" => match v {
-                    Value::Null => {}
-                    Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
-                },
-                "inferred_params" => match v {
-                    Value::Null => {}
-                    Value::Object(obj) => {
-                        for (pk, pv) in obj {
-                            if !pk.trim().is_empty() && !pv.is_null() {
-                                ep.inferred_params.insert(pk.clone(), pv.clone());
-                            }
-                        }
-                    }
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
-                },
-                // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
-                // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
-                "beats" | "manual" => {}
-                other => {
-                    return Err(invalid(
-                        ENHANCED,
-                        format!("enhanced.{model_key} has unknown field `{other}`."),
-                    ));
-                }
-            }
-        }
-        // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
-        if !ep.is_empty() || ep.active {
-            out.insert(model_key.clone(), ep);
-        }
+        out.extend(rewrite.map(|rewrite| (model_key.clone(), rewrite)));
     }
     Ok(out)
+}
+
+/// The rewrites a box holds, as far as this Cozy can read them, and the models of those it can't: a newer one may have written them (cl-1692).
+pub(super) fn enhanced_held(value: Option<&Value>) -> (BTreeMap<String, EnhancedPrompt>, Vec<String>) {
+    let (mut out, mut unread) = (BTreeMap::new(), vec![]);
+    for (model_key, entry) in value.and_then(Value::as_object).into_iter().flatten() {
+        match rewrite_in(model_key, entry, &mut vec![]) {
+            Ok(rewrite) => out.extend(rewrite.map(|rewrite| (model_key.clone(), rewrite))),
+            Err(_) => unread.push(model_key.clone()),
+        }
+    }
+    (out, unread)
+}
+
+/// `next`, a box's rewrites, written over those it `held`, with what a newer Cozy said of each that's still the same rewrite.
+pub(super) fn enhanced_over(held: &Value, mut next: Value) -> Value {
+    let known = enhanced_to_value(&enhanced_held(Some(held)).0);
+    for (model_key, next) in next.as_object_mut().into_iter().flatten() {
+        if let (Some(was), Some(known)) = (held.get(model_key), known.get(model_key))
+            && known.get("prompt") == next.get("prompt")
+        {
+            super::unknown::keep(was, known, next);
+        }
+    }
+    // Nobody could send one that isn't read here.
+    if let Some(next) = next.as_object_mut() {
+        for model_key in enhanced_held(Some(held)).1 {
+            next.entry(&model_key).or_insert_with(|| held[&model_key].clone());
+        }
+    }
+    next
+}
+
+/// One rewrite, None for an empty one that isn't shown, and in `unknown` what's said of its fields that this Cozy doesn't know.
+fn rewrite_in(model_key: &str, entry: &Value, unknown: &mut Vec<String>) -> Result<Option<EnhancedPrompt>, Error> {
+    if entry.is_null() {
+        return Ok(None);
+    }
+    let Some(fields) = entry.as_object() else {
+        return Err(invalid(
+            ENHANCED,
+            format!("enhanced.{model_key} must be an object with optional prompt and negative_prompt strings."),
+        ));
+    };
+    let mut ep = EnhancedPrompt::default();
+    for (k, v) in fields {
+        match k.as_str() {
+            "prompt" => match v {
+                Value::Null => {}
+                Value::String(s) => {
+                    if !s.trim().is_empty() {
+                        ep.prompt = Some(s.trim_end().to_owned());
+                    }
+                }
+                _ => {
+                    return Err(invalid(
+                        ENHANCED,
+                        format!("enhanced.{model_key}.prompt must be a string or null."),
+                    ));
+                }
+            },
+            "negative_prompt" => match v {
+                Value::Null => {}
+                Value::String(s) => {
+                    if !s.trim().is_empty() {
+                        ep.negative_prompt = Some(s.trim_end().to_owned());
+                    }
+                }
+                _ => {
+                    return Err(invalid(
+                        ENHANCED,
+                        format!("enhanced.{model_key}.negative_prompt must be a string or null."),
+                    ));
+                }
+            },
+            ACTIVE => match v {
+                Value::Null => {}
+                Value::Bool(on) => ep.active = *on,
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.active must be true, false or null."))),
+            },
+            BASIS => match v {
+                Value::Null => {}
+                Value::String(basis) if !basis.trim().is_empty() => ep.basis = Some(basis.trim().to_owned()),
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.basis must be a string or null."))),
+            },
+            "rewriter" => match v {
+                Value::Null => {}
+                Value::String(s) if !s.trim().is_empty() => ep.rewriter = Some(s.trim().to_owned()),
+                Value::String(_) => {}
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter must be a string or null."))),
+            },
+            "rewriter_label" => match v {
+                Value::Null => {}
+                Value::String(s) if !s.trim().is_empty() => ep.rewriter_label = Some(s.trim().to_owned()),
+                Value::String(_) => {}
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.rewriter_label must be a string or null."))),
+            },
+            "checkpoint" => match v {
+                Value::Null => {}
+                Value::String(s) if !s.trim().is_empty() => ep.checkpoint = Some(s.trim().to_owned()),
+                Value::String(_) => {}
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.checkpoint must be a string or null."))),
+            },
+            "reused" => match v {
+                Value::Null => {}
+                Value::Bool(b) => ep.reused = Some(*b),
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.reused must be a boolean or null."))),
+            },
+            "timing_ms" => match v {
+                Value::Null => {}
+                Value::Number(n) if n.as_u64().is_some() => ep.timing_ms = n.as_u64(),
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.timing_ms must be an integer or null."))),
+            },
+            "inferred_params" => match v {
+                Value::Null => {}
+                Value::Object(obj) => {
+                    for (pk, pv) in obj {
+                        if !pk.trim().is_empty() && !pv.is_null() {
+                            ep.inferred_params.insert(pk.clone(), pv.clone());
+                        }
+                    }
+                }
+                _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
+            },
+            // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
+            // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
+            "beats" | "manual" => {}
+            other => unknown.push(format!("enhanced.{model_key} has unknown field `{other}`.")),
+        }
+    }
+    // A shown draft emptied by hand stays shown: the box shows it, and Original's words go.
+    Ok((!ep.is_empty() || ep.active).then_some(ep))
 }
 
 pub(crate) fn enhanced_to_value(map: &BTreeMap<String, EnhancedPrompt>) -> Value {
@@ -673,11 +707,6 @@ impl Doc {
             defaults.insert(section.clone(), Value::Object(filled));
         }
         let declared = top.get("assets").and_then(Value::as_object).unwrap_or(&empty);
-        for body in declared.values().filter_map(Value::as_object) {
-            node_kind(body.get(NODE_KIND))?;
-            asset_type(body.get(ASSET_TYPE))?;
-            enhanced_map(body.get(ENHANCED))?;
-        }
         for name in &listed {
             named(&read_as(name))?;
         }
@@ -713,9 +742,24 @@ impl Doc {
                 doc.warn(&name, said);
             }
         }
+        for i in 0..doc.assets.len() {
+            let unread = lock.asset(&doc.assets[i].name).map_or(0, |held| held.unread.len());
+            if unread > 0 {
+                let (name, takes) = (doc.assets[i].name.clone(), if unread == 1 { "a take that this Cozy can't read, so it isn't shown. It's kept as it is.".to_owned() } else { format!("{unread} takes that this Cozy can't read, so they aren't shown. They're kept as they are.") });
+                doc.warn(&name, format!("{name} has {takes} {UPDATE}"));
+            }
+        }
         doc.inline();
         doc.resolve();
         Ok(doc)
+    }
+
+    /// What `read` makes of a word of box `name`. One that this Cozy doesn't know is said, and the box goes on without it.
+    fn known<'v>(&mut self, name: &str, what: &str, value: Option<&'v Value>, read: impl Fn(Option<&'v Value>) -> Result<Option<&'v str>, Error>) -> Option<&'v str> {
+        read(value).unwrap_or_else(|_| {
+            self.warn(name, format!("{name}'s {what} is {}, which this Cozy doesn't know. It's kept as it is. {UPDATE}", text_of(value)));
+            None
+        })
     }
 
     /// An asset of the project, after defaults, what it approved read. A name taken: the first stands.
@@ -724,7 +768,7 @@ impl Doc {
         if key == ALL {
             self.warn(name, format!("{name} is called `{ALL}`, which means every box when you cancel, so canceling it cancels everything."));
         }
-        let mut body = match written {
+        let body = match written {
             Value::Object(body) => body.clone(),
             Value::Null => Map::new(),
             _ => {
@@ -735,8 +779,8 @@ impl Doc {
         let target = text_of(body.get("tool")).trim().to_owned();
         let tool = (!target.is_empty()).then(|| plain_tool(&target, folder));
         let node_kind = if tool.as_deref() == Some(EDIT) { Some("video".to_owned()) }
-            else { node_kind(body.get(NODE_KIND)).expect("node kind was validated").map(str::to_owned) };
-        let asset_type = asset_type(body.get(ASSET_TYPE)).expect("asset type was validated").map(str::to_owned);
+            else { self.known(name, "kind", body.get(NODE_KIND), |value| node_kind(value)).map(str::to_owned) };
+        let asset_type = self.known(name, "type", body.get(ASSET_TYPE), |value| asset_type(value)).map(str::to_owned);
         let selected_version = selected_version(body.get(SELECTED_VERSION)).ok().flatten();
         let selected_version_id = selected_version_id(body.get(SELECTED_VERSION_ID)).ok().flatten();
         let mut pin = None;
@@ -793,7 +837,10 @@ impl Doc {
         let hollow = body.is_empty() || tool.as_deref().is_none_or(|tool| made_here(tool) && kind_made_here(tool).is_none());
         self.index.insert(key, self.assets.len());
         let starred = body.get(STARRED).and_then(Value::as_bool).unwrap_or(false);
-        let enhanced = enhanced_map(body.get(ENHANCED)).expect("enhanced was validated");
+        let (enhanced, unread) = enhanced_held(body.get(ENHANCED));
+        for model_key in unread {
+            self.warn(name, format!("{name} has a rewritten prompt for {model_key} that this Cozy can't read, so it isn't used. It's kept as it is. {UPDATE}"));
+        }
         let rewriter = rewriter_choice(body.get(REWRITER)).ok().flatten();
         self.assets.push(Asset { name: name.to_owned(), id: String::new(), kind, node_kind, asset_type, video_timeline: body.get(VIDEO_TIMELINE).cloned(), selected_version, selected_version_id, tool_makes: tool.as_ref().is_some_and(|tool| lock.makes.contains_key(tool)), tool, target, made, inputs, written: None, enhanced, rewriter, shown_enhanced_inlined: None, inlined: vec![], text, own, description, pin, starred, hollow, reads: vec![] });
     }
@@ -1856,7 +1903,7 @@ pub(super) fn approved_file(approved: Option<&Value>, lock: &Lock) -> Option<Str
 /// Only its first media may initialize an approval. An explicit unpin stays unpinned.
 pub(super) fn can_initialize_approval(folder: &Folder, name: &str) -> Result<bool, Error> {
     let approved = folder.reading_boxes(|written| written.get(name).and_then(|held| held.get("approved")).cloned())?;
-    folder.reading_lock(|lock| approved_file(approved.as_ref(), lock).is_none() && lock.asset(name).is_none_or(|held| held.on_record().next().is_none()))
+    folder.reading_lock(|lock| approved_file(approved.as_ref(), lock).is_none() && lock.asset(name).is_none_or(|held| !held.has_versions()))
 }
 
 /// The sha256 a file pin's value names, or how it fails, to follow "{name}'s {field}".
@@ -2036,8 +2083,9 @@ mod tests {
                 at: None,
             }],
         };
-        let err = Doc::of(&Folder::at(dir.path()), &invalid_written, &Lock::default()).err().unwrap();
-        assert_eq!(err.code, ASSET_TYPE);
+        let doc = Doc::of(&Folder::at(dir.path()), &invalid_written, &Lock::default()).unwrap();
+        assert_eq!(doc.assets[0].asset_type, None);
+        assert!(doc.warnings.iter().any(|warning| warning.message.contains("invalid_kind")), "it's said on its box");
     }
 
     #[test]

@@ -2691,6 +2691,131 @@ pub(crate) mod tests {
         });
     }
 
+    /// Two pictures, Mara and a stage: their names, bytes and digests.
+    fn pictures() -> [(&'static str, Vec<u8>, String); 2] {
+        use base64::Engine as _;
+        [
+            ("Mara", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="),
+            ("Stage", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="),
+        ].map(|(name, picture)| {
+            let bytes = base64::engine::general_purpose::STANDARD.decode(picture).unwrap();
+            let digest = ::api::ids::Digest::of(&bytes).to_string();
+            (name, bytes, digest)
+        })
+    }
+
+    /// `text` with Mara and the stage as its references, in that order, called `keys`. `edited`: which one has the role.
+    fn with_pictures(text: &str, keys: [&str; 2], edited: Option<usize>) -> serde_json::Value {
+        let references: Vec<_> = pictures().iter().enumerate().map(|(n, (_, _, file))| {
+            serde_json::json!({"key": keys[n], "type": "image", "file": file, "role": if edited == Some(n) { "edit" } else { "reference" }})
+        }).collect();
+        serde_json::json!({"text": text, "references": references})
+    }
+
+    /// The payload that goes to a machine for `prompt`: words are a box's, beside boxes with the two pictures, and an object is a run's.
+    /// `as_written`: the model's own. Else its rewriter's.
+    async fn sent(tool: &str, prompt: &serde_json::Value, as_written: bool) -> serde_json::Value {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
+        up(&api, dir.path(), "rental");
+        let mut nodes = json!({"Shot": {"kind": "image", (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
+        for (name, bytes, file) in pictures() {
+            super::files::hold_in(&api, &id, &bytes).unwrap();
+            nodes[name] = json!({"kind": "image", "takes": [{"file": file}]});
+        }
+        let post = |route: &str, asked: Value| {
+            reqwest::Client::new().post(format!("{base}/v1/projects/{id}/{route}")).header("idempotency-key", route).json(&asked).send()
+        };
+        let applied = post("apply", json!({"nodes": nodes})).await.unwrap().text().await.unwrap();
+        assert!(applied.contains("\"applied\":true"), "{applied}");
+        let asking = match (prompt, as_written) {
+            (Value::String(_), true) => tokio::spawn(post("runs", json!({"names": ["Shot"], "on": ["rental"], "no_enhance": true}))),
+            (Value::String(_), false) => tokio::spawn(post("assets/Shot/enhance", json!({"on": ["rental"]}))),
+            _ => tokio::spawn(post("runs/submit", json!({"target": tool, "on": ["rental"], "no_enhance": as_written, "input": {"prompt": prompt}}))),
+        };
+        let run = run_that(&api, &id, "is sent", |row| match as_written {
+            true => row.target.contains(tool) && row.state == crate::store::State::Accepted,
+            false => rewrites(row),
+        }).await;
+        asking.abort();
+        let payload = serde_json::from_str(run.spec.payload.as_ref().unwrap().get()).unwrap();
+        api.down().await.unwrap();
+        payload
+    }
+
+    /// One request, by a box and by a run that brings its pictures in its prompt: the rewriter is asked the same, and the model too where
+    /// nothing is rewritten (cl-1804).
+    #[test]
+    fn a_box_and_a_run_send_the_same_request() {
+        use serde_json::{Value, json};
+        const WORDS: &str = "<Mara> takes the seat of the woman in <edit:Stage>. Nobody but <mara> wears a hat.";
+        let read = |payload: &Value| {
+            let references = payload["prompt"]["references"].as_array().unwrap().iter();
+            (payload["prompt"]["text"].clone(), references.map(|one| (one["file"].clone(), one["role"].clone())).collect::<Vec<_>>())
+        };
+        deep(async move {
+            let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
+            for (tool, words) in [
+                ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
+                ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+                ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+            ] {
+                let rewriter = sent(tool, &by_box, false).await;
+                assert_eq!(sent(tool, &by_run, false).await, rewriter, "{tool}, its rewriter");
+                assert_eq!(rewriter["prompt"], words);
+                let model = read(&sent(tool, &by_box, true).await);
+                assert_eq!(read(&sent(tool, &by_run, true).await), model, "{tool}, itself");
+                assert_eq!(model.0, words);
+                // As an SDK's types spell it, and as a map.
+                if tool.contains("klein") {
+                    let [(_, _, mara), (_, _, stage)] = pictures();
+                    for references in [
+                        json!([{"name": "Mara", "media": mara, "role": null}, {"name": "Stage", "media": stage}]),
+                        json!({"Mara": {"media": mara}, "Stage": {"file": stage}}),
+                    ] {
+                        let by_sdk = json!({"text": WORDS, "references": references});
+                        assert_eq!(sent(tool, &by_sdk, false).await, rewriter, "{by_sdk}, its rewriter");
+                        assert_eq!(read(&sent(tool, &by_sdk, true).await).0, words, "{by_sdk}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Words that hold a label already are for the order their run gives, so that stays, and a name beside one gets its label in it. A run
+    /// asked again from what it was sent goes as it is. Two edited pictures are refused before anything is sent, as a box's are.
+    #[test]
+    fn a_runs_labels_stand_for_the_order_it_gives() {
+        deep(async {
+            let klein = "flux.3-klein/image";
+            // The second one's names look like labels.
+            for (tool, prompt, words) in [
+                (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
+                ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
+            ] {
+                let first = sent(tool, &prompt, true).await["prompt"].take();
+                assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");
+                assert_eq!(sent(tool, &first, true).await["prompt"], first, "{tool}, asked again");
+            }
+
+            let beside = with_pictures("Put <Mara>'s coat on the person in image 2.", ["Mara", "Stage"], Some(1));
+            let mut wanted = beside.clone();
+            wanted["text"] = "Put image 1's coat on the person in image 2.".into();
+            assert_eq!(sent(klein, &beside, true).await["prompt"], wanted);
+
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            up(&api, dir.path(), "rental");
+            pictures().iter().for_each(|(_, bytes, _)| drop(super::files::hold_in(&api, &id, bytes).unwrap()));
+            let input = serde_json::json!({"prompt": with_pictures("<edit:Mara> on <edit:Stage>.", ["Mara", "Stage"], None)}).as_object().cloned();
+            let ask = RunRequest { target: klein.into(), on: vec![super::On::Machine("rental".into())], project: Some(id), input, ..Default::default() };
+            assert_eq!(super::request(&api, "two", ask).await.unwrap_err().code, "multiple_edit_targets");
+            api.down().await.unwrap();
+        });
+    }
+
     /// A shot of a minute being made, asked on the machine "rental".
     struct Shooting {
         api: std::sync::Arc<crate::api::Api>,
@@ -2805,7 +2930,7 @@ pub(crate) mod tests {
             let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
             let words = sent_prompt(&sent);
             assert!(words.contains(&format!("Step {n}.")) && words.contains("A red fox. Deep snow."), "{words}");
-            assert_eq!(payload["seed"], 7);
+            assert_eq!(payload["seed"], ::api::calcifer::goes::segment_seed(7, n - 1));
             if n > 1 {
                 assert_eq!(payload["pickup"]["out_frame"], Self::ENDS[n - 2], "{payload}");
                 let film = Self::hash(&format!("film {}", n - 1));

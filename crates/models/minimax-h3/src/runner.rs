@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::adapter::{AttentionBackend, AttentionPolicy, has_outlier_key_gain};
+use strassen::adapter::{AttentionBackend, AttentionPolicy};
 use strassen::author::{
     BiasMode, CheckpointWeightStore, ProbeWeightResolver, derive_manifest_from_graphs,
 };
@@ -20,6 +20,7 @@ use strassen::prelude::*;
 pub use strassen_model::canonical_f32_bits;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout, PddOutputHeads};
+use crate::plates::H3AdalnCurveStack;
 use crate::ref2va::Ref2VaPackedPlan;
 use crate::{
     H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, H3DualSchedule, MinimaxH3Config, MinimaxH3Error,
@@ -61,15 +62,18 @@ pub fn detect_outlier_key_blocks(
     slot: &str,
     num_layers: usize,
 ) -> Vec<bool> {
-    (0..num_layers)
-        .map(|i| {
-            let key = format!("transformer_blocks.{i}.attn.norm_k.weight");
-            store
-                .read_f32(slot, &key)
-                .ok()
-                .is_some_and(|vals| has_outlier_key_gain(&vals))
-        })
-        .collect()
+    let mut flags = vec![false; num_layers];
+    for idx in strassen_model::detect_outlier_qk_norm_layers(
+        store,
+        slot,
+        "transformer_blocks",
+        num_layers,
+        &["norm_k"],
+        false,
+    ) {
+        flags[idx] = true;
+    }
+    flags
 }
 
 #[inline]
@@ -277,12 +281,7 @@ pub struct H3DitBlockSpec {
 }
 
 impl H3DitBlockSpec {
-    #[cfg(test)]
     pub(crate) fn block_attention_approx(&self, blk_idx: usize) -> Approx {
-        self.block_attention_approx_with_sink_q(blk_idx, None)
-    }
-
-    fn block_attention_approx_with_sink_q(&self, blk_idx: usize, sink_q: Option<usize>) -> Approx {
         let has_outlier = self
             .outlier_key_blocks
             .get(blk_idx)
@@ -302,14 +301,7 @@ impl H3DitBlockSpec {
             && self.protected_prefix < self.global_seq_len;
 
         if use_sol {
-            match sink_q {
-                Some(sq) => Approx::sol_block_sparse_asymmetric(
-                    sq,
-                    self.protected_prefix,
-                    self.attn_policy.tau,
-                ),
-                None => Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau),
-            }
+            Approx::sol_block_sparse(self.protected_prefix, self.attn_policy.tau)
         } else if matches!(self.attn_policy.backend, AttentionBackend::Int8Mma)
             || matches!(
                 self.attn_policy.dense_step_backend,
@@ -323,22 +315,6 @@ impl H3DitBlockSpec {
     }
 }
 
-/// Per-block KV cache execution mode for [`forward_h3_single_dit_block`].
-#[derive(Clone, Copy)]
-pub(crate) enum H3BlockKvMode<'g> {
-    /// Standard full-sequence attention over `[0..s_r)`.
-    None,
-    /// Full-sequence attention returning post-RoPE `(K_U, V_U)` sliced at `[u_start..u_start+u_len)`.
-    Capture { u_start: usize, u_len: usize },
-    /// Live-sequence attention over `[P | TV]`, splicing cached post-RoPE `(k_u, v_u)` between
-    /// protected prefix `P` (`[0..p_len)`) and target video `TV` (`[p_len..s_r)`).
-    Reuse {
-        p_len: usize,
-        k_u: Value<'g>,
-        v_u: Value<'g>,
-    },
-}
-
 #[allow(clippy::too_many_arguments)]
 fn forward_h3_block_attention<'g>(
     blk: &Ops<'g>,
@@ -349,8 +325,7 @@ fn forward_h3_block_attention<'g>(
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
     approx: Approx,
-    kv_mode: H3BlockKvMode<'g>,
-) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
     let inner = cfg.attn_inner_dim() as usize;
     let heads = cfg.num_attention_heads as usize;
@@ -375,34 +350,8 @@ fn forward_h3_block_attention<'g>(
     if spec.sequence_parallel {
         attn_spec = attn_spec.with_sequence_parallel(spec.global_seq_len);
     }
-    let (sdpa, captured_kv) = match kv_mode {
-        H3BlockKvMode::None => (attn.attention(q, &[(k, v)], &attn_spec)?, None),
-        H3BlockKvMode::Capture { u_start, u_len } => {
-            let k_u = blk.slice(k, 1, u_start, u_len)?;
-            let v_u = blk.slice(v, 1, u_start, u_len)?;
-            let out = attn.attention(q, &[(k, v)], &attn_spec)?;
-            (out, Some((k_u, v_u)))
-        }
-        H3BlockKvMode::Reuse { p_len, k_u, v_u } => {
-            let out = if p_len == 0 {
-                attn.sdpa_with_kv_prefix(q, Some((k_u, v_u)), (k, v), &attn_spec)?
-            } else {
-                let tv_len = s_r.saturating_sub(p_len);
-                let k_p = blk.slice(k, 1, 0, p_len)?;
-                let v_p = blk.slice(v, 1, 0, p_len)?;
-                if tv_len == 0 {
-                    attn.attention(q, &[(k_p, v_p), (k_u, v_u)], &attn_spec)?
-                } else {
-                    let k_tv = blk.slice(k, 1, p_len, tv_len)?;
-                    let v_tv = blk.slice(v, 1, p_len, tv_len)?;
-                    attn.attention(q, &[(k_p, v_p), (k_u, v_u), (k_tv, v_tv)], &attn_spec)?
-                }
-            };
-            (out, None)
-        }
-    };
-    let o = attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)?;
-    Ok((o, captured_kv))
+    let sdpa = attn.attention(q, &[(k, v)], &attn_spec)?;
+    attn.linear("to_out.0", blk.reshape(sdpa, [s_r, inner])?, h)
 }
 
 fn forward_h3_swiglu_down<'g>(
@@ -422,10 +371,8 @@ fn forward_h3_swiglu_down<'g>(
     }
 }
 
-/// Shared single-block MiniMax-H3 DiT forward pass (`Ops<'g>`) used by both full-sequence
-/// [`forward_h3_dit_blocks`] and H3-Image's per-layer 3-tier [`strassen::KvCache`] denoising.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forward_h3_single_dit_block<'g>(
+fn forward_h3_single_dit_block<'g>(
     ops: &Ops<'g>,
     cfg: &MinimaxH3Config,
     spec: &H3DitBlockSpec,
@@ -434,17 +381,12 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
     adaln_step: Value<'g>,
     rope_cos: Value<'g>,
     rope_sin: Value<'g>,
-    kv_mode: H3BlockKvMode<'g>,
-) -> AuthorResult<(Value<'g>, Option<(Value<'g>, Value<'g>)>)> {
+) -> AuthorResult<Value<'g>> {
     let s_r = ops.shape(packed_hidden)?[0];
     let h = cfg.hidden_size as usize;
     let ff = cfg.ffn_dim as usize;
     let num_segs = spec.segments.len();
-    let sink_q_override = match kv_mode {
-        H3BlockKvMode::Reuse { p_len, .. } => Some(p_len),
-        H3BlockKvMode::None | H3BlockKvMode::Capture { .. } => None,
-    };
-    let approx = spec.block_attention_approx_with_sink_q(blk_idx, sink_q_override);
+    let approx = spec.block_attention_approx(blk_idx);
     let cur = packed_hidden;
 
     ops.block(blk_idx, "transformer_blocks", |blk| {
@@ -516,8 +458,8 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 };
 
             let n1 = modulate_folded(cur, 0, 1)?;
-            let (o, captured_kv) = forward_h3_block_attention(
-                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
+            let o = forward_h3_block_attention(
+                blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
             )?;
             let h_mid = gate_res_folded(cur, o, 2)?;
 
@@ -583,7 +525,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 }
                 blk.concat(&chunks, 0)?
             };
-            return Ok((gate_res_folded(h_mid, ff_out, 5)?, captured_kv));
+            return gate_res_folded(h_mid, ff_out, 5);
         }
 
         let mut n1_parts = Vec::with_capacity(num_segs);
@@ -608,8 +550,8 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
             blk.concat(&n1_parts, 0)?
         };
 
-        let (o, captured_kv) = forward_h3_block_attention(
-            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx, kv_mode,
+        let o = forward_h3_block_attention(
+            blk, cfg, spec, n1, s_r, rope_cos, rope_sin, approx,
         )?;
 
         // Segment-wise gated attention residual + FFN:
@@ -648,7 +590,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 Rows::PerBatch,
                 GateMode::Linear,
             )?;
-            Ok((blk.reshape(out_3d, [seg.len, h])?, captured_kv))
+            blk.reshape(out_3d, [seg.len, h])
         } else {
             let mut h_segs = Vec::with_capacity(num_segs);
             let mut n2_parts = Vec::with_capacity(num_segs);
@@ -715,7 +657,7 @@ pub(crate) fn forward_h3_single_dit_block<'g>(
                 )?;
                 out_parts.push(blk.reshape(out_3d, [seg.len, h])?);
             }
-            Ok((blk.concat(&out_parts, 0)?, captured_kv))
+            blk.concat(&out_parts, 0)
         }
     })
 }
@@ -737,7 +679,7 @@ pub fn forward_h3_dit_blocks<'g>(
 ) -> AuthorResult<Value<'g>> {
     let mut cur = packed_hidden;
     for i in 0..cfg.num_layers {
-        let (next, _) = forward_h3_single_dit_block(
+        cur = forward_h3_single_dit_block(
             ops,
             cfg,
             spec,
@@ -746,9 +688,7 @@ pub fn forward_h3_dit_blocks<'g>(
             adaln_step,
             rope_cos,
             rope_sin,
-            H3BlockKvMode::None,
         )?;
-        cur = next;
     }
     Ok(cur)
 }
@@ -2120,6 +2060,31 @@ impl PrecomputedAdalnTables {
         let stride = 6 * self.hidden_size;
         Ok(&self.block_rows_f32[layer_idx][compact * stride..(compact + 1) * stride])
     }
+
+    /// Add active per-block [`H3AdalnCurveStack`] deltas into every precomputed `(block, t, tag)` row (`cr-712`).
+    pub fn apply_adaln_curves(&mut self, curves: &H3AdalnCurveStack) -> Result<()> {
+        if curves.is_empty() {
+            return Ok(());
+        }
+        curves.validate_against_model(self.block_rows_f32.len(), self.hidden_size)?;
+        let mut idx_to_t = vec![0.0_f32; self.timestep_to_idx.len()];
+        for (&bits, &idx) in &self.timestep_to_idx {
+            idx_to_t[idx] = f32::from_bits(bits);
+        }
+        let stride = 6 * self.hidden_size;
+        for (block_idx, rows) in self.block_rows_f32.iter_mut().enumerate() {
+            for (&(t_idx, tag), &compact) in &self.pair_to_row {
+                let timestep = idx_to_t[t_idx];
+                if let Some(delta) = curves.eval_delta(block_idx, timestep, tag)? {
+                    let dst = &mut rows[compact * stride..(compact + 1) * stride];
+                    for (v, d) in dst.iter_mut().zip(delta.iter()) {
+                        *v += *d;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Source of per-step AdaLN modulation tensors: hoisted precomputed tables (`Full`) or
@@ -2131,6 +2096,20 @@ pub enum H3AdalnSource {
 }
 
 impl H3AdalnSource {
+    /// Apply active [`H3AdalnCurveStack`] deltas to either hoisted or pruned AdaLN tables (`cr-712`).
+    pub fn with_adaln_curves(self, curves: &H3AdalnCurveStack) -> Result<Self> {
+        if curves.is_empty() {
+            return Ok(self);
+        }
+        match self {
+            Self::Precomputed(mut pre) => {
+                pre.apply_adaln_curves(curves)?;
+                Ok(Self::Precomputed(pre))
+            }
+            Self::Tables(tbls) => Ok(Self::Tables(Arc::new(tbls.with_adaln_curves(curves)?))),
+        }
+    }
+
     /// Load pruned `norm_out.table` + `transformer_blocks.{i}.adaln_proj.table` directly out of
     /// a mounted [`CheckpointWeightStore`] slot (used by `AdalnPruned` image/video checkpoints).
     pub fn from_store_tables(

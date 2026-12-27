@@ -213,7 +213,8 @@ pub fn ideogram46_latent_norm_host_tensors() -> Result<(HostTensor, HostTensor, 
 
 /// Denormalize Ideogram 4.6 output tokens (`[1, grid_h * grid_w, 128]` or `[grid_h * grid_w, 128]`
 /// in `(ph=2, pw=2, C=32)` order) in strict FP32 and unpatchify directly to raw Flux2 KL VAE
-/// latent NCHW `[1, 32, grid_h * 2, grid_w * 2]` in `DType::Bf16` (ZERO Flux2 BN round-trip).
+/// latent NCHW `[1, 32, grid_h * 2, grid_w * 2]` in `DType::F32` (ZERO Flux2 BN round-trip and
+/// ZERO BF16 mantissa crushing before FP16 VAE decode).
 pub fn ideogram46_tokens_to_latent_nchw_ops<'g>(
     ops: &Ops<'g>,
     tokens: Value<'g>,
@@ -248,8 +249,7 @@ pub fn ideogram46_tokens_to_latent_nchw_ops<'g>(
     let denorm = ops.add(ops.mul(f32_tok, sc)?, sh)?;
     let r5 = ops.reshape(denorm, [grid_h, grid_w, p, p, c_ae])?;
     let p5 = ops.permute(r5, &[4, 0, 2, 1, 3])?;
-    let nchw = ops.reshape(p5, [1, c_ae, grid_h * p, grid_w * p])?;
-    ops.cast(nchw, DType::Bf16)
+    ops.reshape(p5, [1, c_ae, grid_h * p, grid_w * p])
 }
 
 /// Normalize raw Flux2 KL VAE posterior mean NCHW `[1, 32, latent_h, latent_w]` in strict FP32

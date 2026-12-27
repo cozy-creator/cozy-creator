@@ -1057,13 +1057,9 @@ impl Machine {
     }
 
     /// Immediately purges a terminal run's artifacts, input/output blobs, staging/scratch, and
-    /// journal rows on the machine. Tolerates `404` for older engines that do not serve this route.
+    /// journal rows on the machine, and one it doesn't know too. A `404` is an engine that can't.
     pub(crate) async fn purge_artifacts(&self, id: &str) -> Result<(), Error> {
-        match self.send(|| self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await {
-            Ok(_) => Ok(()),
-            Err(Error::Refused { status: 404, .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.send(|| self.request(Method::DELETE, path::RUN_ARTIFACTS, &[id])).await.map(drop)
     }
 
     /// Marks exported outputs as durably saved on the client (`POST /v1/outputs/saved`) so

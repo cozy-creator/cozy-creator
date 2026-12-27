@@ -61,7 +61,7 @@ registerHooks({
   },
 })
 
-const { doingGpus, doingOf, gpuLabel, operationCancelTargets, operationName, operationWords, resolvedRunGpus, segmentByGpu } = await import(
+const { doingGpus, doingOf, gpuLabel, onlyBrings, operationCancelTargets, operationName, operationWords, resolvedRunGpus, segmentByGpu } = await import(
   "../src/panels/machines/activity.ts"
 )
 
@@ -450,6 +450,14 @@ describe("what Calcifer does itself (cl-1761)", () => {
     assert.deepEqual([operationName(result, new Map([[11, "fox"]])), operationName(result), operationName(does("result", { unnamed: 1 }))], ["fox", "ALPHA-11", "Another project's result"])
     assert.deepEqual([operationWords(result), operationWords(does("result", { unnamed: 1 })), operationWords(does("encrypt"))], ["12MB of 40MB", "", ""])
     assert.equal(operationWords(does("send", { subject: "Files for fox", bytes_done: 1e6, bytes_total: 2e6 })), "1.0MB of 2.0MB · ahead of your render")
+  })
+
+  it("has one row for a model that's fetched by itself, and names no run in it (cl-1762)", () => {
+    const fetched = (more) => does("download", { bytes_done: 1e9, bytes_total: 8e9, runs: [4], ...more })
+    const words = (more) => operationWords(fetched(more)).split(" · ").slice(1)
+    assert.deepEqual([words({ names: ["org/model@1"] }), words({ names: ["ALPHA-4"], project: "alpha" }), words({ runs: [], unnamed: 1 })], [[], ["for run ALPHA-4"], ["for 1 job"]])
+    const job = { kind: "warm", number: 4 }
+    assert.deepEqual([onlyBrings(job, fetched()), onlyBrings(job, undefined), onlyBrings({ ...job, kind: "call", project_id: "alpha" }, fetched())], [true, false, false])
   })
 
   it("offers no cancel for a result, whose run has ended", () => {

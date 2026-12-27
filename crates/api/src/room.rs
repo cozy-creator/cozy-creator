@@ -37,23 +37,39 @@ pub fn undivided(divider: &str) -> String {
     format!("{divider} divides a shot this long over its segments: without that, all you describe would happen again in each of them.")
 }
 
-/// What is needed (`models`) and the room for it on the computer `here`; and why there's no more: what is `free`, and what Cozy `leaves`.
-pub fn lacks(needed: &str, here: &str, free: u64, leaves: u64) -> (String, String) {
-    let room = match free.saturating_sub(leaves) {
-        0 => "no more room".to_owned(),
-        room => format!("room for {}", bytes(room)),
-    };
-    (format!("{needed}, and {here} has {room}."), left(free, leaves))
+/// A disk as a render that needs models finds it: what is `free`, what Cozy `clears` for it by itself, what other downloads under way still
+/// `take` of it, and what Cozy `leaves` free there.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Disk {
+    pub free: u64,
+    pub clears: u64,
+    pub taken: u64,
+    pub leaves: u64,
 }
 
-/// The same where it's others' downloads that take the room.
-pub fn waits(needed: &str, free: u64, leaves: u64) -> (String, String) {
-    (format!("{needed}, and other downloads are taking the space."), left(free, leaves))
-}
+impl Disk {
+    /// What is needed (`models`) and the room for it on the computer `here`; and why there's no more.
+    pub fn lacks(&self, needed: &str, here: &str) -> (String, String) {
+        let room = match (self.free + self.clears).saturating_sub(self.leaves + self.taken) {
+            0 => "no more room".to_owned(),
+            room => format!("room for {}", bytes(room)),
+        };
+        (format!("{needed}, and {here} has {room}."), self.left())
+    }
 
-/// Why there's no more room.
-pub fn left(free: u64, leaves: u64) -> String {
-    format!("{} is free, and Cozy leaves {} free.", bytes(free), bytes(leaves))
+    /// The same where it would fit but for those downloads.
+    pub fn waits(&self, needed: &str) -> (String, String) {
+        (format!("{needed}, and other downloads are taking the space."), Disk { taken: 0, ..*self }.left())
+    }
+
+    /// Why there's no more room.
+    pub fn left(&self) -> String {
+        // Said once it explains the sum: a tenth of a gigabyte doesn't.
+        let more = |n: u64, says: String| if n < 1_000_000_000 { String::new() } else { says };
+        let clears = more(self.clears, format!(", {} more can be cleared", bytes(self.clears)));
+        let taken = more(self.taken, format!(", other downloads take {}", bytes(self.taken)));
+        format!("{} is free{clears}{taken}, and Cozy leaves {} free.", bytes(self.free), bytes(self.leaves))
+    }
 }
 
 /// The same for a disk of `total` bytes that couldn't hold it even when empty.

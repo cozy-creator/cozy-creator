@@ -172,6 +172,11 @@ impl Written {
                 value = json!(normalized);
             }
             end_trimmed(&mut value);
+            if field == ENHANCED
+                && let Some(was) = held.get(ENHANCED)
+            {
+                value = super::format::enhanced_over(was, value);
+            }
             if held.get(&field).map_or(value.is_null(), |now| canonical(now) == canonical(&value)) {
                 continue;
             }
@@ -187,7 +192,10 @@ impl Written {
     /// A tool going on a picture, `holds`, starts by reading it where `start` says.
     pub(crate) fn with_tool(&self, name: &str, tool: &str, holds: Option<u32>, start: Option<Start>, words: &Words, fields: &mut Map<String, Value>) -> Result<(), Error> {
         let held = self.get(name).ok_or_else(|| unknown(name))?.map();
-        let kind = super::format::node_kind(fields.get(NODE_KIND).or_else(|| held.get(NODE_KIND)))?;
+        let kind = match fields.get(NODE_KIND) {
+            Some(kind) => super::format::node_kind(Some(kind))?,
+            None => super::format::node_kind(held.get(NODE_KIND)).ok().flatten(),
+        };
         let media = kind.is_some_and(|kind| kind != TEXT);
         let from = words.from.as_deref().unwrap_or(TEXT);
         let to = if tool.is_empty() { Some(TEXT) } else { words.to.as_deref() };

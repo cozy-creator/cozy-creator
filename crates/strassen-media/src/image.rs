@@ -1259,44 +1259,44 @@ pub(crate) fn bf16_neg1_1_to_u8_lut() -> &'static [u8; 65_536] {
 }
 
 /// Convert RGB8 (`src_channels == 3`) or straight RGBA8 (`src_channels == 4`) directly to planar
-/// `[dst_channels, H, W]` BF16 little-endian bytes in `[-1, 1]`, compositing straight alpha over
-/// white when narrowing `4 -> 3` channels and preserving FP32 normalization before RNE BF16
-/// rounding with zero intermediate full-image allocations.
-pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
+/// `[dst_channels, H, W]` 16-bit half-float little-endian bytes in `[-1, 1]`, compositing straight
+/// alpha over white when narrowing `4 -> 3` channels and preserving FP32 normalization before RNE
+/// half-float rounding with zero intermediate full-image allocations.
+fn rgb_or_rgba_bytes_to_planar_half_neg1_pos1(
     pixels: &[u8],
     src_channels: usize,
     dst_channels: usize,
     width: u32,
     height: u32,
+    lut: &[[u8; 2]; 256],
+    label: &str,
 ) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(MediaError::Geometry(format!(
-            "rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1 requires positive dims, got {width}x{height}"
+            "{label} requires positive dims, got {width}x{height}"
         )));
     }
     if !matches!(src_channels, 3 | 4) || !matches!(dst_channels, 3 | 4) {
         return Err(MediaError::Geometry(format!(
-            "planar BF16 expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}"
+            "{label} expects channels in {{3, 4}}, got {src_channels} -> {dst_channels}"
         )));
     }
     let hw = (width as usize)
         .checked_mul(height as usize)
-        .ok_or_else(|| MediaError::Geometry("planar BF16 pixel overflow".into()))?;
+        .ok_or_else(|| MediaError::Geometry(format!("{label} pixel overflow")))?;
     let expected_in = hw
         .checked_mul(src_channels)
-        .ok_or_else(|| MediaError::Geometry("planar BF16 input byte overflow".into()))?;
+        .ok_or_else(|| MediaError::Geometry(format!("{label} input byte overflow")))?;
     let out_bytes = hw
         .checked_mul(dst_channels)
         .and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| MediaError::Geometry("planar BF16 output byte overflow".into()))?;
+        .ok_or_else(|| MediaError::Geometry(format!("{label} output byte overflow")))?;
     if pixels.len() != expected_in {
         return Err(MediaError::Geometry(format!(
-            "planar BF16 {width}x{height}x{src_channels} expects {expected_in} bytes, got {}",
+            "{label} {width}x{height}x{src_channels} expects {expected_in} bytes, got {}",
             pixels.len()
         )));
     }
-    let lut: [[u8; 2]; 256] =
-        std::array::from_fn(|b| f32_to_bf16_bits(f32::from(b as u8) / 127.5 - 1.0).to_le_bytes());
     let one = lut[255];
     let (mut out, plane) = (vec![0u8; out_bytes], hw * 2);
     for i in 0..hw {
@@ -1324,6 +1324,49 @@ pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
         }
     }
     Ok(out)
+}
+
+pub fn rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let lut: [[u8; 2]; 256] =
+        std::array::from_fn(|b| f32_to_bf16_bits(f32::from(b as u8) / 127.5 - 1.0).to_le_bytes());
+    rgb_or_rgba_bytes_to_planar_half_neg1_pos1(
+        pixels,
+        src_channels,
+        dst_channels,
+        width,
+        height,
+        &lut,
+        "rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1",
+    )
+}
+
+/// Convert interleaved RGB8 or RGBA8 bytes into planar FP16 CHW bytes normalized to `[-1, 1]`.
+/// Preserves all 256 8-bit levels without BF16's 7-bit mantissa truncation.
+pub fn rgb_or_rgba_bytes_to_planar_f16_neg1_pos1(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>> {
+    let lut: [[u8; 2]; 256] = std::array::from_fn(|b| {
+        crate::tiling::f32_to_f16_bits(f32::from(b as u8) / 127.5 - 1.0).to_le_bytes()
+    });
+    rgb_or_rgba_bytes_to_planar_half_neg1_pos1(
+        pixels,
+        src_channels,
+        dst_channels,
+        width,
+        height,
+        &lut,
+        "rgb_or_rgba_bytes_to_planar_f16_neg1_pos1",
+    )
 }
 
 /// Fast single-pass planar `[-1, 1]` BF16 CHW (`[C, H, W]` little-endian bytes) to packed RGBA8

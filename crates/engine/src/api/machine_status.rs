@@ -433,6 +433,7 @@ async fn pictured(
             .unwrap_or_default();
         crate::reclaim::seen_cut(runs.service.engine.store.cut().unwrap_or(0));
         let mut frame = picture(&identity, held, resident, &overlays);
+        frame.finished = crate::activity::finished(actor.owns_machine);
         if let Some((sha256, schema_hash)) = pool.as_deref().map(|pool| pool.sidecar_identity()) {
             frame.node.sidecar_sha256 = sha256;
             frame.node.sidecar_schema_hash = schema_hash;

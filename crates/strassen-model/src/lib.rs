@@ -38,8 +38,9 @@ pub use crate::adapters::{
     encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
     load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
     load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
-    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora, read_pdd_plan,
-    safetensors_read_i32, validate_lora_adapter_against_component, validate_lora_against_component,
+    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora,
+    read_checkpoint_component_alphas, read_pdd_plan, safetensors_read_i32,
+    validate_lora_adapter_against_component, validate_lora_against_component,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -58,6 +59,7 @@ pub use crate::diffusion::{
     STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedRefLatentRank, SupportedPolicies,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, build_rgb8_spatial_guides, bytes_to_vae_bf16_nchw,
+    bytes_to_vae_f16_nchw,
     canonical_f32_bits, compress_staged_ref_latents, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     encode_image_dit_prompt, enter_text_encode_stage, estimate_reference_tokens,
@@ -105,9 +107,11 @@ pub use crate::llm_worker::{
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{
     CanvasSizeSpec, ConditionedEditFrameRgb, ConditionedEditFrameRgba, ImageCanvasSpec,
-    ResolvedBaseCanvas, active_primary_edit_frame, apply_in_place_edit_snapback_rgb8,
-    apply_in_place_edit_snapback_rgba8, apply_primary_edit_frame_rgb, author_edit_frame,
-    load_full_res_edit_snapback_source, patch_token_count,
+    InPlaceEditSnapback, ResolvedBaseCanvas, active_primary_edit_frame,
+    apply_in_place_edit_snapback_rgb8, apply_in_place_edit_snapback_rgba8,
+    apply_primary_edit_frame_rgb, author_edit_frame, catalog_edit_frame, crop_rgba8_box,
+    load_full_res_edit_snapback_source, maybe_apply_in_place_edit_snapback_rgb8,
+    maybe_apply_in_place_edit_snapback_rgba8, patch_token_count,
     prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
     prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
     should_apply_in_place_edit_snapback,
@@ -124,7 +128,8 @@ pub use crate::prepare::{
 };
 pub use crate::step_checkpoint::{
     FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_ref_grids_tokens,
+    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
+    validate_ref_grids_tokens,
 };
 pub use crate::text_encoder::{
     ChatTemplate, NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest,
@@ -149,9 +154,9 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, mount_encoded_conv3d_on_store, permute_5d_conv3d_cl_to_cf,
-    prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
-    should_permute_5d_conv3d_cl_to_cf,
+    detect_outlier_qk_norm_layers, load_checkpoint_tokenizer, mount_encoded_conv3d_on_store,
+    permute_5d_conv3d_cl_to_cf, prefetch_checkpoint_needs,
+    serialize_component_tensors_to_safetensors, should_permute_5d_conv3d_cl_to_cf,
 };
 
 #[cfg(test)]

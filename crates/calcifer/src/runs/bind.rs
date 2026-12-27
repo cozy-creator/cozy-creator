@@ -299,6 +299,11 @@ pub(crate) async fn bind(
     let positional = binder.read_terms(&inputs)?;
     binder.primary(positional)?;
     binder.loras()?;
+    for field in &callable.request.fields {
+        if let Some(value) = binder.document.get_mut(&field.name) {
+            crate::project::binder::respell(&field.ty, value);
+        }
+    }
     let mut files = binder.attach().await?;
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
