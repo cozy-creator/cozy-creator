@@ -845,9 +845,12 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
 /// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
 /// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
 fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
-    let left = api.calcifer.store().projects_gone(gone).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    went(api, &left);
-    Ok(left.len() == gone.len())
+    let store = api.calcifer.store();
+    let left = store.projects_gone(gone).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    let all = left.len() == gone.len();
+    // One that was opened somewhere else while the index let it go is followed there.
+    went(api, &left.into_iter().filter(|id| !matches!(store.known_project(id), Ok(Some(_)))).collect::<Vec<_>>());
+    Ok(all)
 }
 
 /// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
