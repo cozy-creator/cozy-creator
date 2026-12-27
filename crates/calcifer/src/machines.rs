@@ -519,7 +519,7 @@ impl Machines {
             self.local_row()?;
         }
         let rows = self.store().live_machines().map_err(internal)?;
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let mut machines = Vec::new();
         let listed = |r: &&MachineRow| r.state != MachineState::Ended && (here || r.kind != MachineKind::Local);
         for row in rows.iter().filter(listed) {
@@ -1773,10 +1773,21 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
+    /// Whether `name` is ready and runs nothing. What it's just stopping doesn't count (cl-1766): one look at the runs says both, or one
+    /// that ends between two would count as work.
+    pub(crate) fn idle(&self, name: &str) -> bool {
+        let picture = || {
+            let row = self.store().machine(name).map_err(internal)?;
+            let load = self.calcifer.machine_load(true).map_err(internal)?;
+            row.map(|row| self.picture_for_with_load(&row, &[], &load)).transpose()
+        };
+        picture().ok().flatten().is_some_and(|machine| machine.state == MachineState::Ready && machine.running == 0)
+    }
+
     /// The machine, its installs and downloads naming those of `projects`' own runs that wait on each: never another project's, nor a
     /// locked one's, which are counted (`operation`).
     pub(crate) fn picture_for(&self, row: &MachineRow, projects: &[String]) -> Result<Machine, Error> {
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         self.picture_for_with_load(row, projects, &load)
     }
 
@@ -2967,7 +2978,7 @@ impl Machines {
     /// memory is capped: as in the render set, it runs only what names it (cl-920).
     fn fitting(&self, gpus: u32) -> Result<Option<String>, Error> {
         let store = self.store();
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let queues: Vec<(String, Vec<v1::Queued>)> =
             lock(&self.seen).iter().filter_map(|(name, seen)| Some((name.clone(), seen.frame.as_ref()?.queue.clone()?))).collect();
         let others: HashMap<String, u32> =

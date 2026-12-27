@@ -1289,10 +1289,11 @@ impl Calcifer {
         self.machine_now(name).ok().flatten().map_or_else(|| name.to_owned(), |row| row.name)
     }
 
-    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only.
-    pub(crate) fn machine_load(&self) -> store::Result<HashMap<String, (u32, u32)>> {
+    /// Each machine's function runs (accepted, waiting) across Calcifer's journal and every open project's: counts only. `stays`: without
+    /// those that are just being stopped.
+    pub(crate) fn machine_load(&self, stays: bool) -> store::Result<HashMap<String, (u32, u32)>> {
         let mut load = HashMap::new();
-        for journal in self.each_store(|store| store.machine_load())? {
+        for journal in self.each_store(|store| store.machine_load(stays))? {
             for (machine, (running, queued)) in journal {
                 let sum: &mut (u32, u32) = load.entry(self.machine_name_now(&machine)).or_default();
                 *sum = (sum.0 + running, sum.1 + queued);

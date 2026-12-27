@@ -352,6 +352,8 @@ struct CalciferRunGuard {
     api: Arc<Api>,
     id: RunId,
     ended: bool,
+    /// Given up after its run is canceled.
+    _turn: Option<crate::enhance::Turn>,
 }
 
 impl Drop for CalciferRunGuard {
@@ -707,7 +709,7 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line } = place;
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -731,6 +733,7 @@ pub(crate) async fn run_json_call(
             priority > ::api::machine::Priority::Batch,
             cancel,
             in_line,
+            turn,
         )
         .await?;
         asked.result_value().await
@@ -795,6 +798,7 @@ async fn ask_calcifer_run(
         req.allow_rent,
         req.cancel,
         None,
+        None,
     )
     .await
 }
@@ -816,6 +820,7 @@ async fn submit_internal_run(
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
+    turn: Option<crate::enhance::Turn>,
 ) -> Result<Asked, Error> {
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
@@ -828,27 +833,13 @@ async fn submit_internal_run(
     if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
-        // placement to already-ready, currently idle machines: what is being stopped there, as this box's last rewrite once its words
-        // changed, holds up nothing (cl-1766).
-        let stopping = |machine: &str| api.calcifer.each_store(|store| store.stopping(machine)).map_or(0, |held| held.iter().sum::<u32>());
-        let idle_ready: Vec<String> = api
-            .machines
-            .list(false)
-            .await
-            .map(|list| {
-                list.machines
-                    .into_iter()
-                    .filter(|m| m.state == ::api::calcifer::MachineState::Ready && (m.running == 0 || m.running <= stopping(&m.name)))
-                    .map(|m| m.name)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // placement to already-ready, currently idle machines.
         if effective_on.contains(&On::Any) {
             effective_on.clear();
         }
         // Of its project's machines, when it names none.
         effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
-        effective_on.retain(|on| matches!(on, On::Machine(name) if idle_ready.contains(name)));
+        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
         if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
@@ -896,11 +887,11 @@ async fn submit_internal_run(
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
-        let (owner, ask) = (api.clone(), ask.clone());
+        let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default()); }
-            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
+            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner, _turn: turn };
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
