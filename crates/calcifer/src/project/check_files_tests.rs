@@ -76,10 +76,10 @@ async fn a_damaged_file_says_which_machine_may_still_have_it() {
     off(&away.api).await;
 }
 
-/// A run whose input is damaged ends, and its reason names the take: the file isn't sent again and again. Once a sound copy is in its place, the
-/// next run goes, though it was staged before; and if only the staged one is damaged, a run puts it right by itself.
+/// Runs whose input is damaged end, all that read it, and their reason names the take: the file isn't sent again and again. Once a sound copy is
+/// in its place, the next run goes; and if only the staged one is damaged or gone, a run puts it right by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_whose_input_is_damaged_ends() {
+async fn runs_whose_input_is_damaged_end() {
     let temp = tempfile::tempdir().unwrap();
     let root = project(&temp.path().join("film"), "a-damaged-input");
     let api = computer(temp.path());
@@ -94,25 +94,37 @@ async fn a_run_whose_input_is_damaged_ends() {
     // As every engine does, it takes small files together.
     let node = v1::NodeStatus { phase: v1::NodePhase::Ready, version: ::api::RELEASE.into(), capabilities: vec![v1::node_cap::OBJECTS_BATCH.into()], ..Default::default() };
     api.machines.stream_test_frame("away", v1::StatusFrame { node, ..Default::default() });
-    let run = async |state: crate::store::State| {
-        let objects = stage();
+    let send = async |objects: Vec<(::api::ids::Digest, u64)>| {
         let run = asked_as(&api, &root, Some("away"), None, objects);
         drop(api.projects.store(&api, &open.id).await.unwrap());
+        run
+    };
+    let comes_to = async |run: crate::RunId, state: crate::store::State| {
         let row = || store.run(run.as_str()).unwrap().unwrap();
         until(|| row().state == state).await;
         row().reason.clone()
     };
     use crate::store::State::{Accepted, Settled};
-    stage();
+    let objects = stage();
     damage(&made, &[0; 300]);
-    let reason = run(Settled).await.unwrap();
-    assert!(reason.code == "input_damaged" && reason.message.contains("shot.1"), "{reason:?}");
-    replace(&made, &bytes);
-    run(Accepted).await;
+    // The first of them finds it damaged, the others find nothing there.
+    let takes = [send(objects.clone()).await, send(objects.clone()).await, send(objects.clone()).await];
+    for run in takes {
+        let reason = comes_to(run, Settled).await.unwrap();
+        assert!(reason.code == "input_damaged" && reason.message.contains("shot.1"), "{reason:?}");
+    }
     let staged = inputs.join(hex::encode(digest.bytes()));
+    assert!(!staged.exists());
+    replace(&made, &bytes);
+    comes_to(send(stage()).await, Accepted).await;
+    // Only the staged one is damaged, then gone.
     replace(&staged, &[0; 300]);
-    run(Accepted).await;
+    comes_to(send(objects.clone()).await, Accepted).await;
     assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+    std::fs::remove_file(&staged).unwrap();
+    comes_to(send(objects).await, Accepted).await;
+    assert_eq!(std::fs::read(&staged).unwrap(), bytes);
+    assert_eq!(std::fs::read_dir(&inputs).unwrap().count(), 1, "nothing is left beside it");
     drop(store);
     off(&api).await;
 }

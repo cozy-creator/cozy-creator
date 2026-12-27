@@ -401,15 +401,12 @@ struct Lacking {
     staged: bool,
 }
 
-/// What a run's input staged at `path` comes to that its machine didn't take. Damaged, the run ends: asked again, the same bytes would go again,
-/// for good. Put right from the project's file, it's sent again. None: it's sound, or that can't be told now.
-async fn damaged(digest: Digest, path: &Path, name: &str) -> Option<LinkError> {
-    let (path, input) = (path.to_owned(), name.to_owned());
-    match tokio::task::spawn_blocking(move || project::put_right(&input, &path, &digest)).await.ok()? {
-        Err(why) => Some(LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() }),
-        Ok(true) => Some(LinkError::Unanswered(format!("{name} was read from the project again"))),
-        Ok(false) => None,
-    }
+/// [`project::put_right`] for a run's input `name`, staged at `path`. A damaged one ends its run: asked again, the same bytes would go again,
+/// for good.
+async fn put_right(digest: Digest, path: &Path, name: &str) -> Result<bool, LinkError> {
+    let (path, name) = (path.to_owned(), name.to_owned());
+    let right = tokio::task::spawn_blocking(move || project::put_right(&name, &path, &digest)).await.unwrap_or(Ok(false));
+    right.map_err(|why| LinkError::Refused { code: why.code.clone(), message: project::inner(&why.message).to_owned(), remedy: why.remedy.clone(), next: why.next.clone() })
 }
 
 /// How a carry lands what a machine lacks (`Calcifer::lacking_to`).
@@ -4274,6 +4271,10 @@ impl Calcifer {
                 Lacking { digest: *digest, length: *length, path, name, held, staged: true }
             })
             .collect();
+        // Gone, as another run found it damaged: made anew, or this one ends too. Nothing else would say so: a batch only breaks off.
+        for object in &lacking {
+            if !object.path.exists() { put_right(object.digest, &object.path, &object.name).await?; }
+        }
         let transfer = source.then(|| {
             let bytes: u64 = lacking.iter().map(|item| item.length.saturating_sub(v1::held_bytes(&item.held))).sum();
             (bytes, Instant::now())
@@ -4518,9 +4519,8 @@ impl Calcifer {
             let landed = link.write_many(sent, carry.background).await?;
             tracing::info!(machine, "{} objects ({size}) landed in one request in {} ms", batched.len(), began.elapsed().as_millis());
             if let Some((object, _)) = batched.iter().zip(&landed).find(|(object, held)| !whole(held, object.length)) {
-                let asked_again = || LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name));
-                let damaged = if object.staged { damaged(object.digest, &object.path, &object.name).await } else { None };
-                return Err(damaged.unwrap_or_else(asked_again));
+                if object.staged { put_right(object.digest, &object.path, &object.name).await?; }
+                return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
             }
         }
         for Lacking { digest, length, path, name, held, staged } in alone {
@@ -4568,8 +4568,8 @@ impl Calcifer {
                 }
             }
             let others = matches!(&written, Err(LinkError::Refused { code, .. }) if code == "object_digest_mismatch");
-            if staged && others && let Some(damaged) = damaged(digest, &path, &name).await {
-                return Err(damaged);
+            if staged && others && put_right(digest, &path, &name).await? {
+                return Err(LinkError::Unanswered(format!("{name} is read from the project again")));
             }
             written?;
         }

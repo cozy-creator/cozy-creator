@@ -79,32 +79,46 @@ fn used_by(lock: &Lock, sha256: &str) -> Vec<String> {
     lock.assets.values().flat_map(of).chain(lock.runs.iter().filter(|file| file.sha256 == sha256).map(|file| format!("run {}", file.run))).collect()
 }
 
-/// A run's input `name`, staged at `path` as `sha256`, that its machine didn't take. A damaged one goes, or every later run would read it, though
-/// the project's file was put right: it's made anew from that one if it's sound (true), else Err says that it's damaged. False: it's sound, or
-/// can't be told now, as a lock waits for the project.
+/// A run's input `name`, staged at `path` as `sha256`, that its machine didn't take, or that isn't there. If it's damaged or gone, it's made anew
+/// from the project's file (true). If that one isn't sound either, it goes, so that a sound file put in place is what the next run reads, and Err
+/// says so. False: it's sound, or can't be told now, as a lock waits for the project.
 pub(crate) fn put_right(name: &str, path: &FsPath, sha256: &Digest) -> Result<bool, Error> {
     let Ok(root) = source_project(path).map(|root| root.map(|root| vault::logical(&root))) else { return Ok(false) };
     // Now or not at all: a lock that waits for the project waits for this run as well.
     let read = root.as_ref().map(|root| vault::try_admit_root(root).ok().flatten());
     if matches!(read, Some(None)) { return Ok(false); }
     let stop = || root.as_ref().is_some_and(|root| vault::lock_waiting(root));
-    let sound = |at: &FsPath| folder::hash_unless(at, &stop).ok().flatten().map(|got| got == sha256.to_string());
+    let gone = |at: &FsPath| std::fs::symlink_metadata(at).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let sound = |at: &FsPath| if gone(at) { Some(false) } else { folder::hash_unless(at, &stop).ok().flatten().map(|got| got == sha256.to_string()) };
     if sound(path) != Some(false) { return Ok(false); }
     let file = root.as_ref().and_then(|root| {
         let folder = Folder::at(&vault::resolve_path(root).ok()?);
         folder.path(&folder.lock().ok()?.files.get(&sha256.to_string())?.path)
     });
-    let whole = file.as_ref().map(|file| sound(file));
-    if whole == Some(None) && file.as_ref().is_some_and(|file| file.exists()) { return Ok(false); }
-    let _ = std::fs::remove_file(path);
-    match (file, path.parent()) {
-        (Some(file), Some(inputs)) if whole == Some(Some(true)) => {
-            let length = std::fs::metadata(&file).map_or(0, |file| file.len());
-            let again = std::fs::hard_link(&file, path).is_ok() || crate::copy_checked(inputs, &crate::StagedInput { path: file, digest: *sha256, length }, path).is_ok();
-            Ok(again)
+    match file.map(|file| (sound(&file), file)) {
+        Some((None, _)) => Ok(false),
+        Some((Some(true), file)) => staged_anew(&file, path, sha256).map(|()| true)
+            .map_err(|why| Error::new(Kind::Unavailable, "project_io", format!("{name} couldn't be read from the project again: {why}."))),
+        _ => {
+            let _ = std::fs::remove_file(path);
+            Err(damaged(name, path, sha256))
         }
-        _ => Err(damaged(name, path, sha256)),
     }
+}
+
+/// `file` under the name `path` as well, in the place of what has it: other runs read that name too, so it's never missing.
+fn staged_anew(file: &FsPath, path: &FsPath, sha256: &Digest) -> Result<(), String> {
+    let inputs = path.parent().ok_or("it has no folder")?;
+    let linked = tempfile::Builder::new().make_in(inputs, |at| std::fs::hard_link(file, at)).and_then(|link| {
+        let at = link.path().to_owned();
+        let named = link.into_temp_path().persist(path).map_err(|error| error.error);
+        // A rename onto a name of the same file does nothing, and leaves both.
+        let _ = std::fs::remove_file(at);
+        named
+    });
+    if linked.is_ok() { return Ok(()); }
+    let length = std::fs::metadata(file).map_err(|error| error.to_string())?.len();
+    crate::copy_checked(inputs, &crate::StagedInput { path: file.to_owned(), digest: *sha256, length }, path).map_err(|error| error.to_string())
 }
 
 /// The file at `path`, saved as `sha256`, is damaged, so `name` of a run can't be read: which file of its project it is, of what, and what helps.
