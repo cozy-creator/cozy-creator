@@ -374,9 +374,10 @@ fn a_calcifer_starts_after_the_power_loss() {
         }
         let made = run.output.first().and_then(|item| fs::read(item.path.as_ref()?).ok());
         let film = api.projects.open(&api, &live.join("film")).unwrap();
-        let on_the_list = run.output.first().and_then(|item| item.sha256.as_ref()).is_some_and(|made| {
-            let files = film.folder.lock().unwrap().files;
-            files.values().any(|file| file.sha256 == made.to_string() && film.folder.file_exists(&file.path))
+        // By what the file is: the record of a run that didn't end names no checksum (cl-1776).
+        let on_the_list = made.as_ref().is_some_and(|made: &Vec<u8>| {
+            let (digest, files) = (api::ids::Digest::of(made).to_string(), film.folder.lock().unwrap().files);
+            files.values().any(|file| file.sha256 == digest && film.folder.file_exists(&file.path))
         });
         let went_on = WentOn {
             knew,
