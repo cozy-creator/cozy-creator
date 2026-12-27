@@ -1116,6 +1116,9 @@ mod tests {
             fn photo_dims(&self, index: usize) -> (u32, u32) {
                 self.dims[index - 1]
             }
+            async fn grown(&mut self, _: usize) -> Result<who::Grown> {
+                who::Who::Adult.grown()
+            }
             async fn choose(&mut self) -> Result<photos::Selection> {
                 Ok(self.selection)
             }
@@ -1149,7 +1152,6 @@ mod tests {
                         people: 1,
                         head: [350.0, 200.0, 650.0, 500.0],
                         expression: "other".into(),
-                        who: who::Who::Adult,
                     }),
                 ),
                 (2, Err(invalid("transient locate failure"))),
@@ -1159,7 +1161,6 @@ mod tests {
                         people: 1,
                         head: [490.0, 100.0, 510.0, 120.0], // 9.6x12.8px < 24px
                         expression: "smile".into(),
-                        who: who::Who::Adult,
                     }),
                 ),
                 (
@@ -1168,7 +1169,6 @@ mod tests {
                         people: 1,
                         head: [0.0, 0.0, 10.0, 10.0], // wide body shot, head too tiny to crop, still 1 person!
                         expression: "other".into(),
-                        who: who::Who::Adult,
                     }),
                 ),
             ]),
@@ -1200,7 +1200,6 @@ mod tests {
                         people: 1,
                         head: [350.0, 200.0, 650.0, 500.0],
                         expression: "neutral".into(),
-                        who: who::Who::Adult,
                     }),
                 ),
                 (
@@ -1209,7 +1208,6 @@ mod tests {
                         people: 2,
                         head: [0.0, 0.0, 0.0, 0.0],
                         expression: "other".into(),
-                        who: who::Who::Adult,
                     }),
                 ),
             ]),
@@ -1242,11 +1240,14 @@ mod tests {
             fn photo_dims(&self, _: usize) -> (u32, u32) {
                 (1000, 1000)
             }
+            async fn grown(&mut self, index: usize) -> Result<who::Grown> {
+                self.who[index - 1].grown()
+            }
             async fn choose(&mut self) -> Result<photos::Selection> {
                 Ok(photos::Selection { ambiguous: false, face: 1, body: 2, neutral: 3, smile: 4 })
             }
-            async fn locate(&mut self, index: usize) -> Result<photos::Head> {
-                Ok(photos::Head { people: 1, head: [350.0, 200.0, 650.0, 500.0], expression: "other".into(), who: self.who[index - 1] })
+            async fn locate(&mut self, _: usize) -> Result<photos::Head> {
+                Ok(photos::Head { people: 1, head: [350.0, 200.0, 650.0, 500.0], expression: "other".into() })
             }
             async fn crop(&mut self, index: usize, _: CropRect) -> Result<usize> {
                 self.crops += 1;
