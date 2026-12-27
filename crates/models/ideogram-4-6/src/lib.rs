@@ -12,7 +12,7 @@
 //!   tokens) and automatic feathered tile step-down under 6 GiB VRAM caps.
 //! - 12-step CFG-free ascending logit-normal Euler (`V4_6_TURBO_12`) with `cr-497` step-boundary
 //!   pause/resume, `cr-665` Workflow (1)/(2) `edit_frame`, `cr-667` drift-less localized edit
-//!   snapback, and upstream pixel-space `diff_snapback` for explicit masks.
+//!   snapback. An edit is stretched to multiples of 32 and back, as in the original, so it lies on its source.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -23,7 +23,6 @@
 pub mod config;
 pub mod entrypoints;
 pub mod model;
-pub mod snapback;
 
 pub use config::{
     IDEOGRAM46_ADALN_DIM, IDEOGRAM46_DEFAULT_ALPHA, IDEOGRAM46_DEFAULT_MEGAPIXELS,
@@ -58,8 +57,4 @@ pub use model::{
     ideogram46_sinusoidal_host_tensor, ideogram46_step_forward,
     ideogram46_tokens_to_latent_nchw_ops, ideogram46_unpatchify_denorm_f32,
     record_ideogram46_full_graph, record_ideogram46_step_graph,
-};
-pub use snapback::{
-    SNAPBACK_DEFAULT_BLUR, SNAPBACK_DEFAULT_CHANGE_THR, SNAPBACK_DEFAULT_FEATHER, SnapbackParams,
-    diff_snapback,
 };
