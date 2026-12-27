@@ -6,7 +6,7 @@ class Small(Vol):
         s.at, s.image = at, T / f"{at.name}-{mb}.ext4"; at.mkdir(parents=True, exist_ok=True); subprocess.run(["truncate", "-s", f"{mb}M", str(s.image)], check=True); sudo("mkfs.ext4", "-q", "-m", "0", s.image); sudo("mount", "-o", "loop", s.image, at); sudo("chown", os.getuid(), at)
     def end(s): sudo("fuser", "-km", s.at) if False else None; time.sleep(.5); subprocess.run(["sudo", "umount", "-l", str(s.at)])
 shutil.copytree(HERE, T / "src", dirs_exist_ok=True); d = T / "pkg"; d.mkdir(); shutil.copy(HERE / "one.wasm", d / "module.wasm") if False else None
-for side in os.environ.get("SIDES", "rc mine").split():
+for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]).exists()]:
     h = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); h.start()
     if not (d / "module.wasm").exists(): subprocess.run([sys.executable, "-c", f"import wasmtime; open({str(d / 'module.wasm')!r}, 'wb').write(wasmtime.wat2wasm(open({str(HERE / 'echo.wat')!r}).read()))"], check=True); (d / "cozy.toml").write_text('[package]\nname = "journeys/echo"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + "".join(f'[[functions]]\nname = "{n}"\naccelerator = false\n[functions.request]\nfields = [{{ name = "input", type = "str", wire = "required" }}]\n[functions.result]\nfields = [{{ name = "input", type = "str" }}]\n\n' for n in ("echo", "spin"))); o = h.cozy("package", "build", d, "--json"); check("the package builds", o.code == 0, o); shutil.copy(d / "manifest.json", d / "interface.json")
     for kind in ("encrypted", "plain"):
