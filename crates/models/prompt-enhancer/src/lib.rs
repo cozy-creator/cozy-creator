@@ -403,7 +403,7 @@ fn append_inferable_params_addendum(guide: &str, specs: &[InferableParamSpec]) -
 
 /// Whether `text` holds the asked-for object or a part of it, however it's quoted.
 fn holds_envelope(text: &str) -> bool {
-    official::holds_json_envelope(text, &["prompt", "params", "selected_slots"])
+    official::holds_json_envelope(text, &["prompt", "params"])
 }
 
 fn extract_structured_reply_fields(
@@ -446,8 +446,7 @@ fn parse_qwen4_structured_reply(
         return extract_structured_reply_fields(&reply, specs);
     }
     if let Some(reply) = api::param_inference::extract_last_json_object_with_any_key(text, &["prompt"])
-        && (reply.get("params").is_some_and(Value::is_object)
-            || reply.get("selected_slots").is_some_and(Value::is_array))
+        && reply.get("params").is_some_and(Value::is_object)
     {
         return extract_structured_reply_fields(&reply, specs);
     }
@@ -744,7 +743,10 @@ pub mod ops {
                         cozy_plugin_spec::NativeOutputUnwrapSpec::JsonField(_)
                             | cozy_plugin_spec::NativeOutputUnwrapSpec::LastJsonObject { .. }
                     );
-                    if expects_json && res.prompt.is_empty() && !raw.trim().is_empty() {
+                    if expects_json
+                        && res.prompt.is_empty()
+                        && !api::think::strip_think_blocks(raw).trim().is_empty()
+                    {
                         return Err(AuthorError::InvalidOp {
                             op: "enhance_invalid".into(),
                             detail: "official enhancer returned a malformed JSON envelope".into(),
@@ -1440,9 +1442,9 @@ mod tests {
         assert_eq!(out.prompt, r#"A glowing storefront sign reading "OPEN" at dusk."#);
         assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
 
-        // 2. Irrecoverably broken JSON envelope is rejected as enhance_invalid (never leaked raw).
+        // 2. Irrecoverably broken JSON envelope is rejected as malformed JSON (never leaked raw).
         let (err, _) = run_enhance_with_mock(
-            req,
+            req.clone(),
             StagedInputs::new(),
             dir.path().to_path_buf(),
             json!({
@@ -1450,7 +1452,27 @@ mod tests {
                 "finish_reason": "stop"
             }),
         );
-        assert!(err.is_err(), "broken official JSON envelope must fail cleanly, got {err:?}");
+        let err_msg = err.expect_err("broken official JSON envelope must fail cleanly").to_string();
+        assert!(
+            err_msg.contains("malformed JSON envelope"),
+            "expected malformed JSON diagnostic, got {err_msg}"
+        );
+
+        // 3. Think-only response still reports empty output (not malformed JSON).
+        let (empty_err, _) = run_enhance_with_mock(
+            req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["<think>only reasoning</think>   "],
+                "finish_reason": "stop"
+            }),
+        );
+        let empty_msg = empty_err.expect_err("think-only official response must fail").to_string();
+        assert!(
+            empty_msg.contains("empty output"),
+            "think-only response must report empty output, got {empty_msg}"
+        );
     }
 
     #[test]
