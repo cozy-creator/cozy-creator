@@ -61,6 +61,9 @@ export type ModelTarget =
   | "flux.3-klein/image"
   | "flux.3-klein/quantize"
   | "flux.3-klein/upscale"
+  | "ideogram-4-6/generate"
+  | "ideogram-4-6/image"
+  | "ideogram-4-6/quantize"
   | "minimax-h3/edit"
   | "minimax-h3/fl2va_segment"
   | "minimax-h3/generate"
@@ -117,6 +120,11 @@ export const MODEL_TARGETS = {
     image: "flux.3-klein/image",
     quantize: "flux.3-klein/quantize",
     upscale: "flux.3-klein/upscale",
+  },
+  ideogram_4_6: {
+    generate: "ideogram-4-6/generate",
+    image: "ideogram-4-6/image",
+    quantize: "ideogram-4-6/quantize",
   },
   minimax_h3: {
     edit: "minimax-h3/edit",
@@ -280,6 +288,39 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     output: "image",
     internal: false,
     aliases: ["flux-3-klein", "flux3-klein"],
+  },
+  "ideogram-4-6/generate": {
+    target: "ideogram-4-6/generate",
+    package: "ideogram-4-6",
+    function: "generate",
+    title: "Ideogram 4.6",
+    summary: "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
+  },
+  "ideogram-4-6/image": {
+    target: "ideogram-4-6/image",
+    package: "ideogram-4-6",
+    function: "image",
+    title: "Ideogram 4.6",
+    summary: "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
+    runtime: "strassen",
+    output: "image",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
+  },
+  "ideogram-4-6/quantize": {
+    target: "ideogram-4-6/quantize",
+    package: "ideogram-4-6",
+    function: "quantize",
+    title: "Ideogram 4.6",
+    summary: "The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).",
+    runtime: "strassen",
+    output: "multi",
+    internal: false,
+    aliases: ["ideogram-4.6", "ideogram46"],
   },
   "minimax-h3/edit": {
     target: "minimax-h3/edit",
@@ -783,6 +824,33 @@ export interface Flux3KleinUpscaleRequest {
   megapixels?: 2 | 4;
   denoise?: number;
   seed?: number | null;
+}
+
+/** Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing. */
+export interface Ideogram46GenerateRequest {
+  prompt?: ModelPromptInput;
+  aspect_ratio?: string | null;
+  megapixels?: number | null;
+  seed?: number | null;
+  steps?: number | null;
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+}
+
+/** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
+export interface Ideogram46ImageRequest {
+  prompt?: ModelPromptInput;
+  aspect_ratio?: string | null;
+  megapixels?: 1 | 2 | 4 | 8 | 16;
+  seed?: number | null;
+  edit_frame?: null | { x: number; y: number; w: number; h: number; preserve_interior?: boolean };
+}
+
+/** Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`). */
+export interface Ideogram46QuantizeRequest {
+  lane: string;
+  package: string;
+  release: string;
+  recipe?: string;
 }
 
 /** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
@@ -1344,6 +1412,9 @@ export interface ModelRequestMap {
   "flux.3-klein/image": Flux3KleinImageRequest;
   "flux.3-klein/quantize": Flux3KleinQuantizeRequest;
   "flux.3-klein/upscale": Flux3KleinUpscaleRequest;
+  "ideogram-4-6/generate": Ideogram46GenerateRequest;
+  "ideogram-4-6/image": Ideogram46ImageRequest;
+  "ideogram-4-6/quantize": Ideogram46QuantizeRequest;
   "minimax-h3/edit": MinimaxH3EditRequest;
   "minimax-h3/fl2va_segment": MinimaxH3Fl2vaSegmentRequest;
   "minimax-h3/generate": MinimaxH3GenerateRequest;
@@ -1438,6 +1509,11 @@ export interface CozyModels {
     readonly quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
   };
+  readonly ideogram_4_6: {
+    readonly generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+  };
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -1517,6 +1593,11 @@ export function createModels(client: CozyClient): CozyModels {
       image: <TJson = JsonValue>(input?: Flux3KleinImageRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/image", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: Flux3KleinQuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/quantize", { ...options, input: toRawInput(input) }),
       upscale: <TJson = JsonValue>(input: Flux3KleinUpscaleRequest, options?: ModelCallOptions) => client.run<TJson>("flux.3-klein/upscale", { ...options, input: toRawInput(input) }),
+    },
+    ideogram_4_6: {
+      generate: <TJson = JsonValue>(input?: Ideogram46GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/generate", { ...options, input: toRawInput(input) }),
+      image: <TJson = JsonValue>(input?: Ideogram46ImageRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/image", { ...options, input: toRawInput(input) }),
+      quantize: <TJson = JsonValue>(input: Ideogram46QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("ideogram-4-6/quantize", { ...options, input: toRawInput(input) }),
     },
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),

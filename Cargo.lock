@@ -877,7 +877,6 @@ dependencies = [
 name = "cozy-model-catalog"
 version = "0.30.0-dev"
 dependencies = [
- "aws-lc-rs",
  "cozy-plugin-spec",
  "serde",
  "serde_json",
@@ -922,6 +921,7 @@ dependencies = [
  "cozy-wasm-host",
  "executor-api",
  "flux-3-klein",
+ "ideogram-4-6",
  "minimax-h3",
  "platform",
  "prompt-enhancer",
@@ -2082,6 +2082,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 
 [[package]]
+name = "ideogram-4-6"
+version = "0.30.0-dev"
+dependencies = [
+ "cozy-model-catalog",
+ "cozy-plugin-spec",
+ "qwen-lm",
+ "serde",
+ "serde_json",
+ "strassen",
+ "strassen-components",
+ "strassen-media",
+ "strassen-model",
+ "tempfile",
+ "tensorfs",
+ "tracing",
+]
+
+[[package]]
 name = "idna"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2513,11 +2531,9 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "minimax-h3"
 version = "0.30.0-dev"
 dependencies = [
- "base64",
  "cozy-model-catalog",
  "cozy-plugin-spec",
  "qwen-lm",
- "rayon",
  "serde",
  "serde_json",
  "strassen",

@@ -2,16 +2,11 @@
 //! Developer API (`Ops<'g>` + `Request<'r>`), shared across `minimax-h3`, `minimax-h3-image`,
 //! `p-h3-image`, and `orbit` / Regenerate-2K.
 
-use std::time::Instant;
-
 use serde::{Deserialize, Serialize};
-use strassen::author::PreNorm;
+use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::prelude::*;
-
-use strassen_media::tiling::{
-    CausalTemporalEncodePlan as TemporalEncodePlan, LatentStats, TileGridPlan, concat_axis_f32,
-    round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, stitch_tiles_f32,
-};
+use strassen_media::tiling::{LatentStats, round_trip_f16_slice, sample_posterior_f32};
+use strassen_model::tiled_vae::{FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, encode_causal_3d_tiled, frames_of_whole};
 
 use crate::video_vae::tiling::{
     CLIP_LENGTH, CONDITION_POSTERIOR_SEED, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN,
@@ -120,7 +115,8 @@ fn conv_in<'g>(ops: &Ops<'g>, x: Value<'g>, out_channels: usize) -> AuthorResult
         let size = ops.shape(x)?[axis];
         x = ops.concat(&[ops.slice(x, axis, 1, 1)?, x, ops.slice(x, axis, size - 2, 1)?], axis)?;
     }
-    ops.causal_conv3d("conv_in", x, out_channels, [3, 3, 3], [1, 1, 1], 0, [0; 4], None, None)
+    let with = CausalConv3d { before: Before::Included, ..CausalConv3d::default() };
+    ops.causal_conv3d("conv_in", x, out_channels, [3, 3, 3], with).map(|(y, _)| y)
 }
 
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 Causal 3D VAE Encoder clip
@@ -135,6 +131,10 @@ pub fn forward_h3_vae_encoder_clip<'g>(
     let first_ch = cfg.block_out_channels[0];
     let moments_ch = 2 * cfg.latent_channels;
     let norm = |name| Some(PreNorm { name, groups: cfg.norm_num_groups, eps: cfg.norm_eps });
+    let conv = |ops: &Ops<'g>, name: &str, x, out_ch, kernel, stride, edges, pre_norm, residual| {
+        let with = CausalConv3d { stride, edges, mirror: true, pre_norm, residual, ..CausalConv3d::default() };
+        ops.causal_conv3d(name, x, out_ch, kernel, with).map(|(y, _)| y)
+    };
 
     let mut h = conv_in(&enc, x, first_ch)?;
     let mut in_ch = first_ch;
@@ -146,44 +146,43 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                 let skip = if in_ch == out_ch {
                     h
                 } else {
-                    r.causal_conv3d("conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], 0, [0; 4], None, None)?
+                    conv(&r, "conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?
                 };
-                let y = r.causal_conv3d("conv1", h, out_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm1"), None)?;
-                h = r.causal_conv3d("conv2", y, out_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm2"), Some(skip))?;
+                let y = conv(&r, "conv1", h, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm1"), None)?;
+                h = conv(&r, "conv2", y, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm2"), Some(skip))?;
                 in_ch = out_ch;
             }
             if tf * sf > 1 {
                 let edges = if sf == 2 { [0, 1, 0, 1] } else { [0; 4] };
-                h = blk.sub("downsamplers.0").causal_conv3d("conv", h, out_ch, [3, 3, 3], [tf, sf, sf], 2, edges, None, None)?;
+                h = conv(&blk.sub("downsamplers.0"), "conv", h, out_ch, [3, 3, 3], [tf, sf, sf], edges, None, None)?;
             }
             Ok(h)
         })?;
     }
-    let h = enc.causal_conv3d("conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm_out"), None)?;
-    let h = ops.causal_conv3d("quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], 0, [0; 4], None, None)?;
+    let h = conv(&enc, "conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm_out"), None)?;
+    let h = conv(ops, "quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?;
     ops.permute(h, &[0, 4, 1, 2, 3])
 }
 
-async fn encode_on_card<'r>(req: &mut Request<'r>, slot: &str, cfg: &H3VaeEncoderConfig, x: &Tensor<'r>) -> Result<Tensor<'r>> {
-    Ok(req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x)).await?)
-}
-
-async fn run_encoder_clip_untiled(
-    req: &mut Request<'_>,
-    slot: &str,
+fn h3_encode_plan(
     cfg: &H3VaeEncoderConfig,
-    data_f32: &[f32],
-    shape: [usize; 5],
-    act_dtype: DType,
-) -> Result<(Vec<f32>, [usize; 5])> {
-    let x = req.import(HostTensor::from_f32_as(data_f32, shape.to_vec(), act_dtype)?).await?;
-    let out = encode_on_card(req, slot, cfg, &x).await?;
-    let out = req.readback(&out).await?;
-    let shape = out
-        .shape()
-        .try_into()
-        .map_err(|_| MinimaxH3Error::Geometry(format!("expected 5D moments, got {:?}", out.shape())))?;
-    Ok((out.to_f32()?, shape))
+    clip_length: usize,
+    token_drop: usize,
+    use_tiling: bool,
+) -> TiledVaeEncodePlan {
+    TiledVaeEncodePlan {
+        in_channels: cfg.in_channels,
+        spatial_ratio: cfg.spatial_compression_ratio(),
+        clip_length,
+        token_drop,
+        tile_size_px: use_tiling.then_some(cfg.tile_size),
+        min_overlap_px: cfg.min_overlap,
+        tile_batch_size: cfg.tile_batch_size,
+        blend_mode: SpatialBlendMode::EndpointRamp,
+        allow_oom_tile_halving: false,
+        min_tile_px: cfg.tile_size,
+        max_oom_retries: 0,
+    }
 }
 
 /// Encode one clip `[B, 3, T, H, W]` with optional spatial `256×256` tiling + linear ramp stitch.
@@ -196,75 +195,11 @@ pub async fn encode_h3_vae_clip_f32(
     act_dtype: DType,
     use_tiling: bool,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    req.check_cancelled()?;
-    let [b, c, t, h, w] = shape;
-    if c != cfg.in_channels {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "H3VaeEncoder channels {c} != {}",
-            cfg.in_channels
-        )));
-    }
-    if !use_tiling {
-        return run_encoder_clip_untiled(req, slot, cfg, ncthw, shape, act_dtype).await;
-    }
-    let ratio = cfg.spatial_compression_ratio();
-    if !h.is_multiple_of(ratio) || !w.is_multiple_of(ratio) {
-        return Err(MinimaxH3Error::Geometry(format!(
-            "H3VaeEncoder spatial dims ({h}, {w}) must be divisible by {ratio}"
-        )));
-    }
-    let grid = TileGridPlan::build(h, w, cfg.tile_size, cfg.min_overlap, ratio)?;
-    if grid.num_tiles() == 1 {
-        return run_encoder_clip_untiled(req, slot, cfg, ncthw, shape, act_dtype).await;
-    }
-
-    let mut tile_coords = Vec::with_capacity(grid.num_tiles());
-    for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
-        for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
-            tile_coords.push((ys, yl, xs, xl));
-        }
-    }
-
-    // The clip goes to the card once and one graph cuts it there. The graph that encodes is the same for every tile.
-    let clip = req.import(HostTensor::from_f32_as(ncthw, shape.to_vec(), act_dtype)?).await?;
-    let batch = if t == 1 && grid.all_tiles_same_size() { cfg.tile_batch_size } else { 1 };
-    let cut = req
-        .compute_many(&clip, |ops, clip| {
-            let tile = |&(ys, yl, xs, xl): &(usize, usize, usize, usize)| ops.slice(ops.slice(clip, 3, ys, yl)?, 4, xs, xl);
-            let together = |tiles: &[(usize, usize, usize, usize)]| match tiles {
-                [one] => tile(one),
-                _ => ops.concat(&tiles.iter().map(tile).collect::<AuthorResult<Vec<_>>>()?, 0),
-            };
-            tile_coords.chunks(batch).map(together).collect()
-        })
-        .await?;
-    drop(clip);
-    let mut encoded_tiles: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(tile_coords.len());
-    // Reading back a row at a time costs the card no wait worth naming, and a run that's stopped waits for no more than that.
-    for row in cut.chunks(grid.num_cols()) {
-        req.check_cancelled()?;
-        let mut encoded = Vec::with_capacity(row.len());
-        for tiles in row {
-            encoded.push(encode_on_card(req, slot, cfg, tiles).await?);
-        }
-        for host in req.readback_many(&encoded.iter().collect::<Vec<_>>()).await? {
-            let (values, shape) = (host.to_f32()?, host.shape().to_vec());
-            for at in (0..shape[0]).step_by(b) {
-                encoded_tiles.push(slice_axis_f32(&values, &shape, 0, at, b)?);
-            }
-        }
-    }
-
-    let num_cols = grid.num_cols();
-    let mut rows = Vec::with_capacity(grid.num_rows());
-    for r in 0..grid.num_rows() {
-        rows.push(encoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
-    }
-    let lat_y_ov = grid.y.latent_overlaps(ratio)?;
-    let lat_x_ov = grid.x.latent_overlaps(ratio)?;
-    let (stitched, st_sh) = stitch_tiles_f32(&rows, &lat_y_ov, &lat_x_ov)?;
-    let st5: [usize; 5] = st_sh.try_into().unwrap();
-    Ok((stitched, st5))
+    let plan = h3_encode_plan(cfg, shape[2].max(1), 0, use_tiling);
+    Ok(encode_causal_3d_tiled(req, &plan, &mut frames_of_whole(ncthw, shape), shape, act_dtype, "", async |req, x| {
+        req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x)).await
+    })
+    .await?)
 }
 
 /// Default progress stage emitted per 17-frame clip during multi-frame H3 VAE encoding.
@@ -286,7 +221,7 @@ pub async fn encode_h3_vae_moments_f32(
         req,
         slot,
         cfg,
-        &mut of_whole(ncthw, shape),
+        &mut frames_of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,
@@ -294,15 +229,6 @@ pub async fn encode_h3_vae_moments_f32(
     )
     .await
 }
-
-/// A clip's frames out of a video that is there whole.
-fn of_whole(ncthw: &[f32], shape: [usize; 5]) -> impl FnMut(usize, usize) -> Result<Vec<f32>> + '_ {
-    move |start, count| Ok(slice_axis_f32(ncthw, &shape, 2, start, count)?.0)
-}
-
-/// The numbers `[1, 3, count, H, W]` of `count` frames from a given one on. Asked for a clip's at a time, in order, so nobody has to hold
-/// the video.
-pub type FramesOfClip<'a> = dyn FnMut(usize, usize) -> Result<Vec<f32>> + 'a;
 
 /// Same as [`encode_h3_vae_moments_f32`] with an explicit progress stage label (e.g.
 /// `"encoding reference video"` or `"encoding_draft"`).
@@ -317,76 +243,20 @@ pub async fn encode_h3_vae_moments_f32_with_stage(
     use_tiling: bool,
     progress_stage: &str,
 ) -> Result<(Vec<f32>, [usize; 5])> {
-    req.check_cancelled()?;
-    let num_frames = shape[2];
-    let plan = TemporalEncodePlan::build(num_frames, cfg.clip_length, cfg.token_drop)?;
-    if plan.single_frame {
-        return encode_h3_vae_clip_f32(req, slot, cfg, &frames(0, num_frames)?, shape, act_dtype, use_tiling).await;
-    }
-
-    let t_start = Instant::now();
-    if !progress_stage.is_empty() {
-        req.stage(progress_stage);
-    }
-
-    let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(plan.num_clips);
-    for c in 0..plan.num_clips {
-        req.check_cancelled()?;
-        let start = c * plan.clip_length;
-        let available = num_frames.saturating_sub(start).min(plan.clip_length);
-        let head = frames(start, available)?;
-        let head_sh = [shape[0], shape[1], available, shape[3], shape[4]];
-        let (clip, csh) = if available == plan.clip_length {
-            (head, head_sh.to_vec())
-        } else {
-            let pad = plan.clip_length - available;
-            let (last_f, last_sh) = slice_axis_f32(&head, &head_sh, 2, available - 1, 1)?;
-            let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + pad);
-            parts.push((head.as_slice(), head_sh.as_slice()));
-            for _ in 0..pad {
-                parts.push((last_f.as_slice(), last_sh.as_slice()));
-            }
-            concat_axis_f32(&parts, 2)?
-        };
-        let csh5: [usize; 5] = csh.try_into().unwrap();
-        let (m, msh) =
-            encode_h3_vae_clip_f32(req, slot, cfg, &clip, csh5, act_dtype, use_tiling).await?;
-        clip_moments.push((m, msh.to_vec()));
-        req.progress(c + 1, plan.num_clips, progress_stage);
-    }
-
-    let (all_m, all_sh) = if clip_moments.len() == 1 {
-        clip_moments.into_iter().next().unwrap()
-    } else {
-        let refs: Vec<(&[f32], &[usize])> =
-            clip_moments.iter().map(|(d, s)| (d.as_slice(), s.as_slice())).collect();
-        concat_axis_f32(&refs, 2)?
-    };
-
-    let result = if plan.token_drop > 0 {
-        let t_lat = all_sh[2];
-        if t_lat <= plan.token_drop {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "encoded latent length {t_lat} <= token_drop {}",
-                plan.token_drop
-            )));
-        }
-        let (trimmed, tr_sh) = slice_axis_f32(&all_m, &all_sh, 2, 0, t_lat - plan.token_drop)?;
-        (trimmed, tr_sh.try_into().unwrap())
-    } else {
-        (all_m, all_sh.try_into().unwrap())
-    };
-    tracing::info!(
-        num_frames,
-        num_clips = plan.num_clips,
-        clip_length = plan.clip_length,
-        height = shape[3],
-        width = shape[4],
-        use_tiling,
-        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
-        "H3VaeEncoder multi-frame encode complete"
-    );
-    Ok(result)
+    let plan = h3_encode_plan(cfg, cfg.clip_length, cfg.token_drop, use_tiling);
+    Ok(encode_causal_3d_tiled(
+        req,
+        &plan,
+        frames,
+        shape,
+        act_dtype,
+        progress_stage,
+        async |req, x| {
+            req.compute(x, |ops, x| forward_h3_vae_encoder_clip(&ops.slot(slot)?, cfg, x))
+                .await
+        },
+    )
+    .await?)
 }
 
 /// Full MiniMax-H3 condition-encoding pipeline (`encode_vae_condition`):
@@ -407,7 +277,7 @@ pub async fn encode_h3_vae_condition_f32(
         req,
         slot,
         cfg,
-        &mut of_whole(ncthw, shape),
+        &mut frames_of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,

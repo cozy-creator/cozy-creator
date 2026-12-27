@@ -33,12 +33,13 @@ pub mod weights;
 
 pub use crate::adapters::{
     AdapterStackCache, ComposedCheckpointLora, LoadedComposedPddAdapters, LoadedPddOverlay,
-    PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, assemble_lokr_factor,
+    LoraRowTransform, PDD_HEADS_KEY, PDD_SLOT, PddPlan, PeftParseOptions, assemble_lokr_factor,
     checkpoint_has_pdd_markers, decode_checkpoint_tensor_f32, decode_checkpoint_tensor_i32,
     encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
     load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
     load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
-    read_pdd_plan, safetensors_read_i32,
+    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora, read_pdd_plan,
+    safetensors_read_i32, validate_lora_adapter_against_component, validate_lora_against_component,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -109,7 +110,6 @@ pub use crate::geometry::{
     load_full_res_edit_snapback_source, patch_token_count,
     prepare_conditioned_edit_frame_rgb, prepare_conditioned_edit_frame_rgb_with_fill,
     prepare_conditioned_edit_frame_rgba, prepare_conditioned_edit_frame_rgba_with_fill,
-    preserve_outpaint_rgb_as_rgba8, preserve_outpaint_rgba8,
     should_apply_in_place_edit_snapback,
 };
 pub use crate::staged_media::{
@@ -132,9 +132,9 @@ pub use crate::text_encoder::{
 };
 pub use crate::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    DistributedMp4Sink, SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan,
+    DistributedMp4Sink, FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, TiledVaeOomPolicy, TiledVaePlan,
     decode_spatial_tiled_with_oom_retry, decode_tiled_distributed, decode_tiled_distributed_to_mp4,
-    feather_1d, probe_and_prepare_vram,
+    encode_causal_3d_tiled, feather_1d, frames_of_whole, probe_and_prepare_vram,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).
@@ -149,8 +149,9 @@ pub use crate::weights::{
     INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
-    load_checkpoint_tokenizer, prefetch_checkpoint_needs,
-    serialize_component_tensors_to_safetensors,
+    load_checkpoint_tokenizer, mount_encoded_conv3d_on_store, permute_5d_conv3d_cl_to_cf,
+    prefetch_checkpoint_needs, serialize_component_tensors_to_safetensors,
+    should_permute_5d_conv3d_cl_to_cf,
 };
 
 #[cfg(test)]

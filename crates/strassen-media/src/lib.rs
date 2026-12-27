@@ -76,8 +76,8 @@ impl MediaError {
 
 pub use aspect::{
     AspectGridSpec, BINARY_MEGAPIXEL, ResolutionTier, bound_short_edge, fit_video_canvas,
-    parse_aspect_pair, parse_reduced_aspect_ratio, picture_size, resolve_standard_aspect_ratio,
-    size_at_area, size_in_range, snap_to_multiple,
+    fit_video_canvas_by_area, parse_aspect_pair, parse_reduced_aspect_ratio, picture_size,
+    resolve_standard_aspect_ratio, size_at_area, size_in_range, snap_to_multiple,
 };
 pub use color::{ColorCorrection, correct_frame_chw_f32, correct_frame_chw_f32_masked};
 pub use edit_frame::{
@@ -135,7 +135,7 @@ pub use mask::{
 #[cfg(feature = "ffmpeg")]
 pub use async_mux::ThreadedMp4Muxer;
 pub use audio::{DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA, LogMelConfig, ResampleWindow, StftPadMode, bessel_i0, fft_radix2_in_place, fft_radix2_in_place_f64, hann_window_periodic, kaiser_sinc_filter1d, resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32};
-pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_bicubic_rgb8, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
+pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
 pub use mux::{
     AudioCrossfadePhase, AudioSpliceSide, DecodedAudioStereoF32, ShotCutConfig, blend_rgb8_frame,
     crossfade_audio_equal_power, crossfade_audio_planar, crossfade_audio_stereo_f32,
@@ -161,7 +161,7 @@ pub use resize::{
     downsample_rgb8_max_pixels, fit_crop_rgba8_to_grid, fit_cropped_grid_dims,
     fit_pad_rgba8_to_grid, fit_padded_grid_dims, fit_resize_rgba8_lanczos, letterbox_rgb8,
     pad_rgb8, pad_rgba8, replicate_pad_nchw_f32, resize_area_chw_f32,
-    resize_bicubic_interleaved_f32, resize_bilinear_planes_f32,
+    resize_bicubic_interleaved_f32, resize_bicubic_rgb8, resize_bilinear_planes_f32,
     resize_bilinear_rgb8, resize_cover_crop_bicubic_interleaved_f32,
     resize_cover_crop_lanczos3_chw_f32, resize_cover_crop_plane_u8, resize_cover_crop_rgb8,
     resize_cover_crop_rgba8, resize_lanczos3_chw_f32, resize_lanczos3_plane_u8,

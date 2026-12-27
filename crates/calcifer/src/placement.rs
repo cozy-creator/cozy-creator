@@ -341,6 +341,9 @@ pub(crate) struct Job {
     pub preferred_machines: Vec<String>,
     /// Its prompt's rewrite, once that was refused for want of room (`rewrite_without_room`).
     pub rewrite: Option<Rewrite>,
+    /// What divides its words over its `goes`, on its own machine before the first (`goes::DIVIDER`): its name, and the models it reads.
+    /// None: it's made in one, or the words are divided already.
+    pub divider: Option<Arc<(String, Vec<v1::ModelRef>)>>,
 }
 
 /// A render's rewrite of its prompt, as its machines are quoted it.
@@ -412,6 +415,8 @@ pub(crate) struct Roomless {
     pub rewriter: Option<String>,
     /// The same rewriter where it's here and not offered (`keeping`): without a rewrite it could be removed.
     pub kept: Option<String>,
+    /// What divides the job's words over its goes, where that's among the models it needs (`divided_on`).
+    pub divider: Option<String>,
 }
 
 impl Roomless {
@@ -421,7 +426,7 @@ impl Roomless {
         let disk = frame.disk.as_ref().filter(|disk| disk.reserve_bytes > 0)?;
         let mut held = Roomless {
             total: disk.total_bytes, free: disk.free_bytes + disk.reclaimable_bytes, leaves: disk.reserve_bytes, needs,
-            waits: disk.lacks(needs) == 0, models: vec![], own: vec![], rewriter: None, kept: None,
+            waits: disk.lacks(needs) == 0, models: vec![], own: vec![], rewriter: None, kept: None, divider: None,
         };
         if held.never() {
             return Some(held);
@@ -1179,15 +1184,18 @@ pub(crate) fn no_room_why(offer: &Offer) -> (String, String) {
     let Some(disk) = offer.roomless.as_deref() else {
         return (format!("There's {} too little disk space for this on {here}.", room::bytes(offer.short_bytes)), String::new());
     };
-    let needed = match &disk.rewriter {
-        Some(rewriter) => room::rewriter(rewriter, disk.needs),
-        None => room::models(disk.needs),
+    let needed = match (&disk.rewriter, &disk.divider) {
+        (Some(rewriter), _) => room::rewriter(rewriter, disk.needs),
+        (_, Some(divider)) => room::divided(divider, disk.needs),
+        _ => room::models(disk.needs),
     };
-    match (disk.never(), disk.waits) {
+    let (why, detail) = match (disk.never(), disk.waits) {
         (true, _) => room::never(&needed, &here, disk.total, disk.leaves),
         (_, true) => room::waits(&needed, disk.free, disk.leaves),
         _ => room::lacks(&needed, &here, disk.free, disk.leaves),
-    }
+    };
+    let undivided = disk.divider.as_deref().map(|divider| format!(" {}", room::undivided(divider))).unwrap_or_default();
+    (why, detail + &undivided)
 }
 
 /// What can be done for `offer`'s job, but for the models to remove (`removals`).
@@ -1267,6 +1275,16 @@ pub(crate) fn rewrite_without_room(job: &Job, pictures: &[Picture], now: i64) ->
         disk.rewriter = Some(rewrite.rewriter.clone());
     }
     Some(short)
+}
+
+/// Those of `job`'s machines that have room for what divides its words beside its own models, as its run needs both there. None has: why.
+pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRef>), pictures: &[Picture], now: i64) -> (Option<Offer>, Vec<On>) {
+    let both = Job { models: [&job.models[..], &models[..]].concat(), ..job.clone() };
+    let on = pictures.iter().filter(|picture| job.on.contains(&picture.on));
+    let mut short: Vec<Offer> = on.flat_map(|picture| quote(picture, &[asked(&both, Prior::default())], now)).filter(|offer| offer.short_bytes > 0).collect();
+    let roomy: Vec<On> = job.on.iter().filter(|on| !short.iter().any(|offer| offer.machine == **on)).cloned().collect();
+    short.iter_mut().filter_map(|offer| offer.roomless.as_mut()).for_each(|disk| Arc::make_mut(disk).divider = Some(divider.clone()));
+    (roomless(&short).filter(|_| roomy.is_empty()).cloned(), roomy)
 }
 
 /// What a job says that only a machine with no GPU could take, where nothing measured says it runs without one (cl-1279), once: why,

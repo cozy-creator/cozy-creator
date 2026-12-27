@@ -16,7 +16,7 @@ pub use decoder::{
     prepare_h3_video_tiled_plan, resolve_h3_vae_tile_batch_size,
 };
 pub use encoder::{
-    FramesOfClip, H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
+    H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_clip_f32,
     encode_h3_vae_condition_f32, encode_h3_vae_condition_f32_with_stage,
     encode_h3_vae_moments_f32, encode_h3_vae_moments_f32_with_stage, forward_h3_vae_encoder_clip,
 };

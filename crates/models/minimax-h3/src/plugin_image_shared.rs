@@ -19,9 +19,7 @@ use strassen_media::edit_frame::{
     aspect_ratio_mismatches, crop_unpadded_overlap_rgb8, overlap_patches,
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
-use strassen_media::edit_preserve::{
-    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-};
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, encode_image_dit_prompt, outpaint_early_clamp_steps,
@@ -261,6 +259,10 @@ impl H3ImageCheckpointKind {
     }
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct H3ImageResumeMeta {
     pub(crate) first_step: usize,
@@ -276,6 +278,8 @@ pub(crate) struct H3ImageResumeMeta {
     pub(crate) ref_compressed_coords: Option<Vec<CompressedRefCoords>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) primary_ref_rope_offset: Option<(u32, u32)>,
+    #[serde(default = "default_true")]
+    pub(crate) outpaint_paste: bool,
 }
 
 pub(crate) struct H3ImageResumeState {
@@ -1784,6 +1788,9 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     pub(crate) decode_op_name: &'a str,
     pub(crate) output_tap_name: &'a str,
     pub(crate) output_format: ImageFormat,
+    /// Whether Workflow (1) pure outpaint pastes original interior pixels (`true`) or performs
+    /// colour-only matching (`false`, when source was upscaled `> 1.25x`).
+    pub(crate) outpaint_paste: bool,
     /// Optional `(primary_ref_artifact_id, edit_frame, model_label)` for automatic drift-less
     /// localized edit snapback (`cr-667`) on in-place `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) in_place_snapback: Option<(&'a str, Option<EditFrame>, &'a str)>,
@@ -1822,11 +1829,10 @@ pub(crate) async fn decode_and_finish_h3_image(
 
     let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
     let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        preserve_unchanged_rgb8_masked(
-            src, Some(mask), &chunk.data, out_w as usize, out_h as usize, &KeepUnchangedConfig::default(),
-        )
-        .map_err(|e| invalid_op("preserve_unchanged_rgb8_masked", e))?
-        .0
+        let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
+        paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
+            .map_err(|e| invalid_op("paste_original_rgba8", e))?;
+        strassen_media::image::rgba8_to_rgb8(&rgba)
     } else if let Some((ref_artifact_id, edit_frame, model_label)) = spec.in_place_snapback {
         let src = load_full_res_edit_snapback_source(
             req,
@@ -1986,6 +1992,7 @@ mod tests {
             ref_grids: vec![(2, 4)],
             ref_compressed_coords: None,
             primary_ref_rope_offset: None,
+            outpaint_paste: false,
         };
         let base_expect = |can_inherit_canvas: bool, allow_outpaint: bool| H3ImageResumeExpect {
             op: "test::resume",
@@ -2033,6 +2040,7 @@ mod tests {
         .unwrap();
         assert_eq!((lat_h, lat_w), (2, 4));
         assert_eq!((dec_h3.next_step, dec_h3.meta.first_step), (2, 0));
+        assert!(!dec_h3.meta.outpaint_paste, "outpaint_paste=false must round-trip through checkpoint");
         assert_eq!(dec_h3.meta.token_tags, vec![1, 0]);
         assert_eq!(dec_h3.state, state);
         assert!(dec_h3.audio_state.is_none());
@@ -2067,6 +2075,7 @@ mod tests {
             ref_grids: vec![],
             ref_compressed_coords: None,
             primary_ref_rope_offset: None,
+            outpaint_paste: true,
         };
         let ph3_expect = H3ImageResumeExpect {
             expected_first_step: 2,
@@ -2473,6 +2482,7 @@ mod tests {
                                 ref_grids: vec![(2, 2)],
                                 ref_compressed_coords: None,
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,
@@ -2634,6 +2644,7 @@ mod tests {
                                 ref_grids: vec![],
                                 ref_compressed_coords: None,
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,
@@ -3487,6 +3498,7 @@ mod tests {
                                 ref_grids: vec![(4, 4)],
                                 ref_compressed_coords: Some(coords_c),
                                 primary_ref_rope_offset: None,
+                                outpaint_paste: true,
                             },
                             None,
                             None,

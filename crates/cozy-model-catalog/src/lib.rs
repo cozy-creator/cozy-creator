@@ -96,10 +96,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_all_14_unique_builtin_models() {
-        assert_eq!(CATALOG.len(), 14);
-        assert_eq!(ALL_SPECS.len(), 14);
-        assert_eq!(strassen_specs().count(), 11);
+    fn catalog_contains_all_15_unique_builtin_models() {
+        assert_eq!(CATALOG.len(), 15);
+        assert_eq!(ALL_SPECS.len(), 15);
+        assert_eq!(strassen_specs().count(), 12);
         assert_eq!(llm_specs().count(), 3);
 
         let mut ids = HashSet::new();
@@ -198,6 +198,21 @@ mod tests {
             (16, 64, 4096)
         );
         assert_eq!((canvas.max_mp, canvas.default_mp), (4.0, 4.0));
+        assert!(
+            !spec
+                .recipes
+                .iter()
+                .any(|r| r.name == "svdq_nvfp4" || r.lane == "svdq-nvfp4"),
+            "dead Python svdq_nvfp4 recipe must be removed (cr-709)"
+        );
+        let quant_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
+        assert!(
+            !quant_ep
+                .weights_outputs
+                .iter()
+                .any(|w| w.output_id == "svdq-nvfp4"),
+            "dead svdq-nvfp4 weights_output must be removed (cr-709)"
+        );
         let recipe = spec.recipes.iter().find(|r| r.name == "nvfp4").unwrap();
         assert_eq!(recipe.plan.components, ["transformer", "text_encoder"]);
         assert_eq!(recipe.plan.encoding, "int8.convrot");
@@ -215,6 +230,14 @@ mod tests {
         assert_eq!(
             find_spec("flux-3-klein").map(|s| s.id),
             Some("_/flux.3-klein")
+        );
+        assert_eq!(
+            find_spec("ideogram-4.6").map(|s| s.id),
+            Some("_/ideogram-4-6")
+        );
+        assert_eq!(
+            find_spec_by_application("ideogram_4_6:app").map(|s| s.id),
+            Some("_/ideogram-4-6")
         );
         assert_eq!(
             find_spec("_/flux.3-klein@0.13.2").map(|s| s.id),
@@ -756,10 +779,7 @@ mod tests {
         let spec = &models::minimax_h3_image::SPEC;
         let doc = spec.to_package_manifest_json();
         let emitted_recipes = doc["recipes"].as_array().expect("minimax-h3-image manifest recipes");
-        for (lane, expected_fp) in [
-            ("int8", "sha256:c7a5150efd168a3ea1878fe9babd4e1840e53842d860b9385f296eb635929e97"),
-            ("nvfp4", "sha256:f7b433b0cb3fc9997563f13df6e7a0492a3fc125cf92055e116f13dc2a7cc645"),
-        ] {
+        for lane in ["int8", "nvfp4"] {
             let recipe = spec
                 .recipes
                 .iter()
@@ -778,18 +798,25 @@ mod tests {
                     .all(|pat| !pat.starts_with("vae_decoder.")),
                 "minimax-h3-image `{lane}` recipe must exclude `vae_decoder.*` patterns"
             );
-            assert_eq!(
-                recipe.fingerprint, expected_fp,
-                "minimax-h3-image `{lane}` recipe fingerprint must match updated canonical plan JSON"
-            );
             let emitted = emitted_recipes
                 .iter()
                 .find(|r| r["lane"] == lane)
                 .unwrap_or_else(|| panic!("missing emitted `{lane}` recipe"));
-            assert_eq!(emitted["fingerprint"], expected_fp);
             assert_eq!(emitted["plan"]["components"], json!(["transformer"]));
             let canonical_plan = serde_json::to_string(&emitted["plan"]).unwrap();
             assert!(!canonical_plan.contains("vae_decoder"), "{lane} canonical plan leaked vae_decoder: {canonical_plan}");
+        }
+        let nvfp4 = spec.recipes.iter().find(|r| r.lane == "nvfp4").expect("nvfp4 recipe");
+        for blk in 0..=2 {
+            let pat = format!("transformer.transformer_blocks.{blk}.ff.net.2.weight");
+            assert!(
+                nvfp4
+                    .plan
+                    .encodings
+                    .iter()
+                    .any(|&(p, e)| p == pat && e == "int8.convrot"),
+                "minimax-h3-image nvfp4 recipe must protect {pat} in int8.convrot (cr-709)"
+            );
         }
 
         let generate = spec.entrypoint("generate").expect("generate entrypoint");
@@ -812,33 +839,6 @@ mod tests {
 
     #[test]
     fn qwen_image_2_canvas_recommended_steps_and_strict_quant_recipes() {
-        use sha2::{Digest, Sha256};
-
-        fn canonical_compact_json(v: &serde_json::Value) -> String {
-            match v {
-                serde_json::Value::Object(map) => {
-                    let mut keys: Vec<&String> = map.keys().collect();
-                    keys.sort();
-                    let parts: Vec<String> = keys
-                        .into_iter()
-                        .map(|k| {
-                            format!(
-                                "{}:{}",
-                                serde_json::to_string(k).unwrap(),
-                                canonical_compact_json(&map[k])
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", parts.join(","))
-                }
-                serde_json::Value::Array(items) => {
-                    let parts: Vec<String> = items.iter().map(canonical_compact_json).collect();
-                    format!("[{}]", parts.join(","))
-                }
-                other => serde_json::to_string(other).unwrap(),
-            }
-        }
-
         let spec = &models::qwen_image_2::SPEC;
         let canvas = spec.canvas.expect("qwen-image-2 canvas policy");
         assert_eq!(
@@ -881,22 +881,6 @@ mod tests {
             );
         }
 
-        let doc = spec.to_package_manifest_json();
-        let recipes_json = doc["recipes"].as_array().expect("recipes array");
-        assert_eq!(recipes_json.len(), 2);
-        for recipe_json in recipes_json {
-            let name = recipe_json["name"].as_str().unwrap();
-            let canonical_plan = canonical_compact_json(&recipe_json["plan"]);
-            let digest = Sha256::digest(canonical_plan.as_bytes());
-            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-            let expected_fp = format!("sha256:{hex}");
-            assert_eq!(
-                recipe_json["fingerprint"].as_str(),
-                Some(expected_fp.as_str()),
-                "qwen-image-2 recipe {name} fingerprint must match sha256(canonical_json(plan))"
-            );
-        }
-
         let quantize_ep = spec.entrypoint("quantize").expect("quantize entrypoint");
         assert_eq!(quantize_ep.export, None, "non-calibrated quantize uses default export");
         assert_eq!(quantize_ep.accelerator, Some(false), "CPU quantize does not require GPU");
@@ -913,6 +897,10 @@ mod tests {
             .map(|w| w.output_id)
             .collect();
         assert_eq!(out_ids, ["int8", "w4a8"]);
+
+        let ideogram = models::ideogram_4_6::SPEC.recipes;
+        assert_eq!(ideogram.len(), 2);
+        assert!(ideogram.iter().all(|recipe| recipe.plan.components == ["transformer"]));
     }
 
     #[test]
@@ -984,58 +972,6 @@ mod tests {
                     .iter()
                     .any(|pat| glob_match(pat, &format!("{comp}.{key}")))
         };
-
-        // Canonical sorted compact JSON SHA-256 fingerprint of each emitted recipe `plan`.
-        fn canonical_json_value(v: &serde_json::Value) -> serde_json::Value {
-            match v {
-                serde_json::Value::Object(map) => {
-                    let sorted: std::collections::BTreeMap<String, serde_json::Value> = map
-                        .iter()
-                        .map(|(k, val)| (k.clone(), canonical_json_value(val)))
-                        .collect();
-                    serde_json::Value::Object(sorted.into_iter().collect())
-                }
-                serde_json::Value::Array(arr) => {
-                    serde_json::Value::Array(arr.iter().map(canonical_json_value).collect())
-                }
-                other => other.clone(),
-            }
-        }
-        fn plan_sha256(plan: &serde_json::Value) -> String {
-            let canonical = serde_json::to_string(&canonical_json_value(plan))
-                .expect("serialize canonical recipe plan");
-            let digest = aws_lc_rs::digest::digest(
-                &aws_lc_rs::digest::SHA256,
-                canonical.as_bytes(),
-            );
-            let mut hex = String::with_capacity("sha256:".len() + 64);
-            hex.push_str("sha256:");
-            for b in digest.as_ref() {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{b:02x}");
-            }
-            hex
-        }
-        for spec in [&models::seedvr2::SPEC, &models::relayvsr::SPEC] {
-            let doc = spec.to_package_manifest_json();
-            let recipes = doc["recipes"].as_array().expect("manifest recipes array");
-            assert_eq!(recipes.len(), spec.recipes.len());
-            for (raw, recipe) in recipes.iter().zip(spec.recipes.iter()) {
-                let expected = plan_sha256(&raw["plan"]);
-                assert_eq!(
-                    recipe.fingerprint, expected,
-                    "{} recipe `{}` fingerprint must match canonical sha256(plan)",
-                    spec.id, recipe.name
-                );
-                assert_eq!(
-                    raw["fingerprint"].as_str(),
-                    Some(expected.as_str()),
-                    "{} manifest recipe `{}` fingerprint must match canonical sha256(plan)",
-                    spec.id,
-                    recipe.name
-                );
-            }
-        }
 
         // SeedVR2: ONLY `dit` block attention & MLP linear weights are quantized.
         assert_eq!(models::seedvr2::SPEC.recipes.len(), 2);
@@ -1128,50 +1064,51 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_and_qwen3_5_recipe_fingerprints_match_canonical_plan_sha256() {
-        use sha2::{Digest, Sha256};
-
-        fn sort_json(value: &serde_json::Value) -> serde_json::Value {
-            match value {
-                serde_json::Value::Object(map) => {
-                    let mut keys: Vec<&String> = map.keys().collect();
-                    keys.sort();
-                    let mut out = serde_json::Map::with_capacity(map.len());
-                    for k in keys {
-                        out.insert(k.clone(), sort_json(&map[k]));
-                    }
-                    serde_json::Value::Object(out)
-                }
-                serde_json::Value::Array(items) => {
-                    serde_json::Value::Array(items.iter().map(sort_json).collect())
-                }
-                other => other.clone(),
-            }
-        }
-
+    fn qwen4_comes_whole_and_both_language_models_have_two_recipes() {
         for id in ["_/qwen4", "_/qwen3.5"] {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing spec {id}"));
             // A slot that names `model` alone leaves out what reads Qwen4's pictures.
             let whole = spec.entrypoints.iter().filter_map(|e| e.slots).flatten().all(|slot| slot.components.is_empty() && slot.component_use.is_empty());
             assert_eq!(whole, id == "_/qwen4");
-            let doc = spec.to_package_manifest_json();
-            let recipes = doc["recipes"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{id} manifest missing recipes array"));
-            assert_eq!(recipes.len(), 2, "{id} must expose q8_0 and q4_k recipes");
-            for recipe in recipes {
-                let name = recipe["name"].as_str().expect("recipe name");
-                let fp = recipe["fingerprint"].as_str().expect("recipe fingerprint");
-                let canonical = serde_json::to_string(&sort_json(&recipe["plan"]))
-                    .expect("serialize canonical recipe plan");
-                let digest = Sha256::digest(canonical.as_bytes());
-                let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-                let expected = format!("sha256:{hex}");
-                assert_eq!(
-                    fp, expected,
-                    "{id} recipe {name:?} fingerprint must equal canonical sorted compact JSON SHA-256 of plan ({canonical})"
-                );
+            assert_eq!(spec.recipes.iter().map(|recipe| recipe.name).collect::<Vec<_>>(), ["q8_0", "q4_k"], "{id}");
+        }
+    }
+
+    /// Of every model. A recipe that runs code of its own, a hook or a calibrator, has none.
+    #[test]
+    fn a_recipes_fingerprint_is_the_sha256_of_its_plan() {
+        use sha2::{Digest, Sha256};
+
+        fn sorted(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut entries: Vec<_> = map.iter().map(|(key, value)| (key.clone(), sorted(value))).collect();
+                    entries.sort_by(|a, b| a.0.cmp(&b.0));
+                    serde_json::Value::Object(entries.into_iter().collect())
+                }
+                serde_json::Value::Array(items) => items.iter().map(sorted).collect(),
+                other => other.clone(),
             }
         }
+
+        let (mut checked, mut wrong) = (0, vec![]);
+        for spec in ALL_SPECS {
+            let doc = spec.to_package_manifest_json();
+            for recipe in doc["recipes"].as_array().into_iter().flatten() {
+                let plan = &recipe["plan"];
+                let expected = if plan.get("hook").is_some() || recipe.get("calibrate").is_some() {
+                    String::new()
+                } else {
+                    let digest = Sha256::digest(sorted(plan).to_string());
+                    format!("sha256:{}", digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+                };
+                checked += 1;
+                if recipe["fingerprint"] != expected.as_str() {
+                    wrong.push(format!("{} {}: {expected}", spec.id, recipe["name"]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "these recipes need another fingerprint:\n{}", wrong.join("\n"));
+        assert!(checked >= 20, "only {checked} recipes");
     }
 }

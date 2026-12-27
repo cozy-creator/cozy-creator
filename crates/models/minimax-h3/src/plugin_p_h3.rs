@@ -731,6 +731,7 @@ async fn run_ph3_entrypoint<'r>(
                 ref_grids,
                 ref_compressed_coords,
                 primary_ref_rope_offset,
+                outpaint_paste: true,
             },
             outpaint_mask.as_deref(),
             raw_edit_source.as_ref(),
@@ -773,6 +774,7 @@ async fn run_ph3_entrypoint<'r>(
             decode_op_name: "ph3_vae_decode",
             output_tap_name: TAP_PH3_OUTPUT,
             output_format: norm.output_format,
+            outpaint_paste: true,
             in_place_snapback,
         },
     )

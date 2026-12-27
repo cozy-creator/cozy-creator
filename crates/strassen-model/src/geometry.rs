@@ -10,11 +10,10 @@ use strassen_media::edit_frame::{
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
 };
 use strassen_media::edit_preserve::{
-    KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
-    preserve_unchanged_rgba8_masked, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    SourceImage, snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
 };
 use strassen_media::fit::SizeRule;
-use strassen_media::image::{composite_rgba8_over_white, rgb8_to_rgba8, rgba8_to_rgb8};
+use strassen_media::image::composite_rgba8_over_white;
 
 use crate::{ModelError, Result};
 
@@ -416,41 +415,6 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
     Ok(ConditionedEditFrameRgba { vlm_rgb, vae_rgba, outpaint_mask, overlap_rect, edit_source })
 }
 
-/// Apply masked outpaint source preservation to a decoded RGBA8 canvas using RGB8 source pixels.
-pub fn preserve_outpaint_rgb_as_rgba8(
-    rgba_full: Vec<u8>,
-    width: u32,
-    height: u32,
-    outpaint_mask: Option<&[u8]>,
-    edit_source: Option<&SourceImage>,
-    op: &str,
-) -> strassen::prelude::Result<Vec<u8>> {
-    let (Some(mask), Some(src)) = (outpaint_mask, edit_source) else { return Ok(rgba_full); };
-    let rgb = rgba8_to_rgb8(&rgba_full);
-    let (preserved, _) = preserve_unchanged_rgb8_masked(
-        src, Some(mask), &rgb, width as usize, height as usize, &KeepUnchangedConfig::default(),
-    )
-    .map_err(|e| author_op_err(op.to_owned(), e))?;
-    Ok(rgb8_to_rgba8(&preserved))
-}
-
-/// Apply masked outpaint source preservation to a decoded RGBA8 canvas using RGBA8 source pixels.
-pub fn preserve_outpaint_rgba8(
-    rgba: Vec<u8>,
-    width: u32,
-    height: u32,
-    outpaint_mask: Option<&[u8]>,
-    edit_source: Option<&SourceImage>,
-    op: &str,
-) -> strassen::prelude::Result<Vec<u8>> {
-    let (Some(mask), Some(src)) = (outpaint_mask, edit_source) else { return Ok(rgba); };
-    Ok(preserve_unchanged_rgba8_masked(
-        src, Some(mask), rgba, width as usize, height as usize, &KeepUnchangedConfig::default(),
-    )
-    .map_err(|e| author_op_err(op.to_owned(), e))?
-    .0)
-}
-
 /// Returns `true` when automatic drift-less localized edit snapback (`cr-667`) should run after
 /// VAE decode for an in-place image edit across `_/minimax-h3-image`, `_/p-h3-image`,
 /// `_/qwen-image-2`, and `_/flux.3-klein`.
@@ -674,9 +638,6 @@ mod tests {
         let framed_rgba = prepare_conditioned_edit_frame_rgba(&rgba, (64, 64), (128, 64), (128, 64), &ef, false, "test").unwrap();
         assert_eq!((framed_rgba.vlm_rgb.len(), framed_rgba.vae_rgba.len()), (128 * 64 * 3, 128 * 64 * 4));
         assert!(framed_rgba.outpaint_mask.is_some() && framed_rgba.edit_source.is_none());
-
-        assert_eq!(preserve_outpaint_rgba8(vec![1, 2, 3, 255], 1, 1, None, None, "t").unwrap(), vec![1, 2, 3, 255]);
-        assert_eq!(preserve_outpaint_rgb_as_rgba8(vec![1, 2, 3, 255], 1, 1, None, None, "t").unwrap(), vec![1, 2, 3, 255]);
     }
 
     #[test]

@@ -30,11 +30,13 @@ use crate::prompt_format as h3_prompt;
 use crate::ref2va::{DeterministicNormalRng, GaussianRng, Ref2VaPackedPlan, trim_stereo_audio_latent_ticks};
 use crate::runner::{H3TextCondInput, denoise_h3_ref2va_on_request};
 use crate::upscale::{
-    H3_LATENT_UPSCALER_MAX_SCALE, H3_VIDEO_LATENT_MEAN, H3_VIDEO_LATENT_STD, LatentResizer3DConfig,
-    Upscale2kPlan, UpscaleResolution, blend_temporal_windows, forward_latent_resizer_3d,
+    H3_LATENT_UPSCALER_MAX_SCALE, LatentResizer3DConfig, Upscale2kPlan, UpscaleResolution,
+    blend_temporal_windows, forward_latent_resizer_3d,
 };
 use crate::video_vae::decoder::Rgb8FrameChunk;
-use crate::video_vae::tiling::{LatentStats, normalize_rgb8_frames_to_ncthw};
+use crate::video_vae::tiling::{
+    H3_VIDEO_LATENTS_MEAN, h3_video_latent_stats, normalize_rgb8_frames_to_ncthw,
+};
 use crate::{
     H3_AUDIO_SAMPLING_RATE, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS,
     H3_VAE_SPATIAL_COMPRESSION, H3DualSchedule, align_num_frames, audio_latent_num_frames,
@@ -194,13 +196,7 @@ async fn run_latent_resizer_pass_on_request(
         + ((dst_w_lat as f32) / (lat_shape[4] as f32)))
         * 0.5_f32)
         .min(H3_LATENT_UPSCALER_MAX_SCALE);
-    let normalize_stats = (v_channels == H3_VIDEO_LATENT_MEAN.len()).then(|| {
-        LatentStats::new(
-            H3_VIDEO_LATENT_MEAN.to_vec(),
-            H3_VIDEO_LATENT_STD.to_vec(),
-        )
-        .expect("canonical 24-channel H3_VIDEO_LATENT_MEAN/STD are valid")
-    });
+    let normalize_stats = (v_channels == H3_VIDEO_LATENTS_MEAN.len()).then(h3_video_latent_stats);
 
     let mut input_vals = lat_vals.to_vec();
     if let Some(ref stats) = normalize_stats {
@@ -259,7 +255,7 @@ async fn encode_upscale_draft_video_on_request(
         req,
         &meta.video_enc_cfg,
         meta.video_enc_dtype,
-        &mut |_, count| frames.next(count),
+        &mut |_, count| frames.next(count).map_err(|e| e.into_author_error("frames of the draft")),
         aligned_frames,
         draft_h,
         draft_w,
