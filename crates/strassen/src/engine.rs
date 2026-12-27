@@ -381,10 +381,17 @@ impl Drop for CudaEngineInner {
 struct GraphBytes {
     of_slot: BTreeMap<usize, u64>,
     code: u64,
-    /// The largest graph until now, as the next may be as large. At most the driver's room, as another program may take memory in between.
-    largest: u64,
+    /// What the graph before took, as the next is likely to take as much.
+    last: u64,
     free_at_begin: Option<usize>,
 }
+
+/// Another program may take memory between two readings, and that looks like ours. So a reading counts for no more than this, and
+/// all code together for no more than that: a kernel of MiniMax H3's took 2 MiB, one of its graphs 4.
+#[cfg(feature = "cuda")]
+const CODE_AT_ONCE: u64 = 8 << 20;
+#[cfg(feature = "cuda")]
+const CODE_IN_ALL: u64 = 32 << 20;
 
 #[cfg(feature = "cuda")]
 impl fmt::Debug for CudaEngineInner {
@@ -1233,7 +1240,11 @@ impl CudaEngineInner {
     /// Whether another graph, as large as the largest until now, leaves the driver what it needs for a kernel's first launch
     /// (`varena::DRIVER_ROOM_BYTES`). For a graph that is worth it, idle things leave the card first.
     fn has_room_for_a_graph(&self, worth_room: bool) -> bool {
-        let needs = (self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).largest as usize).max(1);
+        // Of the first nothing is known yet.
+        let needs = match self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner()).last {
+            0 => varena::DRIVER_ROOM_BYTES / 4,
+            last => last as usize,
+        };
         let fits = || self.varena_device.room_for_graphs() >= needs;
         fits() || worth_room
             && self
@@ -1333,9 +1344,9 @@ impl CudaEngineInner {
         if let (Some(before), Some(after)) = (before, self.free_now()) {
             let mut bytes = self.graph_bytes.lock().unwrap_or_else(|e| e.into_inner());
             let code = bytes.free_at_begin.take().map_or(0, |begin| begin.saturating_sub(before)) as u64;
-            let took = before.saturating_sub(after) as u64;
-            bytes.code += code;
-            bytes.largest = bytes.largest.max(took.min(varena::DRIVER_ROOM_BYTES as u64));
+            let took = (before.saturating_sub(after) as u64).min(varena::DRIVER_ROOM_BYTES as u64);
+            bytes.code = (bytes.code + code.min(CODE_AT_ONCE)).min(CODE_IN_ALL);
+            bytes.last = took;
             bytes.of_slot.insert(slot, took);
             let owner = self.varena_owner.id();
             self.varena_device.debit_external_vram(varena::ExternalVramKind::GraphExec, owner, bytes.of_slot.values().sum());

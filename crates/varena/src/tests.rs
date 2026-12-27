@@ -2918,9 +2918,16 @@ fn graphs_and_code_lie_in_the_slack_but_for_the_drivers_room() {
     assert_eq!(mgr.driver_room_bytes() - unused, DRIVER_ROOM_BYTES, "beside a full plan the driver keeps its room");
     // Then no more graphs where the plan needs the rest again, but some where it leaves more than the driver needs.
     assert_eq!(mgr.room_for_graphs(), unused - DRIVER_ROOM_BYTES);
-    let more = mgr.alloc_persistent(unused - 50 * MIB, 1).unwrap();
-    assert_eq!(mgr.room_for_graphs(), 0);
-    mgr.free_persistent(more, 1).unwrap();
+    // On a card that is shared as well, a user's own, where what is really free decides beside the ceiling.
+    for shared in [false, true] {
+        mgr.set_shared(shared);
+        assert_eq!(mgr.free_bytes(), unused);
+        let more = mgr.alloc_persistent(unused - 50 * MIB, 1).unwrap();
+        assert_eq!(mgr.room_for_graphs(), 0);
+        mgr.free_persistent(more, 1).unwrap();
+        mgr.trim_fast().unwrap();
+    }
+    mgr.set_shared(false);
     mgr.free_persistent(model, 1).unwrap();
     mgr.trim_fast().unwrap();
     assert_eq!(mgr.tracked_resident_bytes(), 0);

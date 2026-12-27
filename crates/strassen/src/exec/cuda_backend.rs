@@ -1488,6 +1488,9 @@ pub struct LiveExecBackend {
     #[cfg(feature = "cuda")]
     cuda_state: Option<CudaExecState>,
     declined_captures: DeclinedCaptureCache,
+    /// varena's room when the driver lacked some and nothing could go for it.
+    #[cfg(feature = "cuda")]
+    nothing_to_give: Option<u64>,
     tensor_store: DeviceTensorStore,
     allocations_at_ready: u64,
     cost_tracker: RunCostTracker,
@@ -1619,6 +1622,8 @@ impl LiveExecBackend {
             #[cfg(feature = "cuda")]
             cuda_state,
             declined_captures: DeclinedCaptureCache::default(),
+            #[cfg(feature = "cuda")]
+            nothing_to_give: None,
             tensor_store: DeviceTensorStore::with_device_ordinal(device_ordinal),
             allocations_at_ready: 0,
             cost_tracker: RunCostTracker::default(),
@@ -3603,6 +3608,7 @@ impl LiveExecBackend {
         // capture that the very next block would immediately retire and destroy (`cr-612`).
         let effective_capture = capture_enabled && !evicted_during_prepare;
         if !effective_capture {
+            self.leave_driver_room(graph.fingerprint);
             super::cancel::check()?;
             self.run_schedule_compute_only(graph, plan)?;
             let cuda = self
@@ -3908,7 +3914,6 @@ impl LiveExecBackend {
         let t_prep = Instant::now();
         self.prepare(graph, plan)?;
         self.prepare_device_outputs(graph, plan, output_bindings)?;
-        self.leave_driver_room(graph.fingerprint);
         let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
@@ -4086,26 +4091,30 @@ impl LiveExecBackend {
         })
     }
 
-    /// Before a step that launches more than captured graphs: leaves the driver what it needs for a kernel's first launch, also
-    /// where another program has taken it since the last step. Graphs go first, those of other steps before this one's, and then
-    /// idle weights.
+    /// Before kernels are launched other than by a captured graph: leaves the driver what it needs for a first launch, also where
+    /// another program has taken it. Below half of that, graphs go one after the other, those of other steps first, and then idle
+    /// weights, until all of it is free. Where nothing came, it isn't tried again before varena's room changes.
     #[cfg(feature = "cuda")]
     fn leave_driver_room(&mut self, running: GraphFingerprint) {
         let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) else { return };
         let lacks = || varena::DRIVER_ROOM_BYTES.saturating_sub(pool.driver_room_bytes());
         let missing = lacks();
-        if missing == 0 {
+        if missing <= varena::DRIVER_ROOM_BYTES / 2 || self.nothing_to_give == Some(pool.room_epoch()) {
             return;
         }
-        for others in [true, false] {
-            let Some(state) = self.cuda_state.as_mut().filter(|_| lacks() > 0) else { break };
-            let go = if others { state.graphlets.invalidate_others(running) } else { state.graphlets.invalidate_all() };
-            self.engine.destroy_graph_slots(&go);
+        let mut graphs = 0;
+        while lacks() > 0
+            && let Some(lease) = self.cuda_state.as_mut().and_then(|state| state.graphlets.take_one(running))
+        {
+            self.engine.destroy_graph_slots(&[lease]);
+            graphs += 1;
         }
         if lacks() > 0 {
             let _ = pool.reclaim(lacks());
         }
-        tracing::info!(missing_mib = missing >> 20, still_missing_mib = lacks() >> 20, "made room for what the driver needs");
+        let still = lacks();
+        self.nothing_to_give = (still > 0).then(|| pool.room_epoch());
+        tracing::info!(missing_mib = missing >> 20, graphs, still_missing_mib = still >> 20, "made room for what the driver needs");
     }
 
     #[cfg(feature = "cuda")]
@@ -4161,6 +4170,7 @@ impl LiveExecBackend {
             return Ok(());
         }
 
+        self.leave_driver_room(plan.graph_fingerprint);
         // L1: Remember declined graphlet captures per `(plan_layout_digest, seg_idx)` so a segment
         // that declined once is executed eagerly on subsequent steps without re-recording!
         if self.is_capture_declined(plan_layout_digest, Some(seg_idx)) {

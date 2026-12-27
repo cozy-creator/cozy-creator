@@ -1737,12 +1737,15 @@ impl GpuMemoryManager {
     /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`). Graphs and code lie in the slack as far as it holds
     /// them beside [`DRIVER_ROOM_BYTES`], so that a plan which fits goes on fitting once it's captured.
     pub fn usable_capacity_bytes(&self) -> usize {
-        let in_slack = self
-            .graphs_and_code_bytes
-            .load(Ordering::Acquire)
-            .min(self.safety_slack_bytes().saturating_sub(DRIVER_ROOM_BYTES));
+        let in_slack = self.safety_slack_bytes() - self.slack_left_bytes();
         self.effective_ceiling_bytes()
             .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire).saturating_sub(in_slack))
+    }
+
+    /// The slack without the graphs and code that lie in it: what has to stay really free beside everything else.
+    fn slack_left_bytes(&self) -> usize {
+        let slack = self.safety_slack_bytes();
+        slack - self.graphs_and_code_bytes.load(Ordering::Acquire).min(slack.saturating_sub(DRIVER_ROOM_BYTES))
     }
 
     /// What the driver itself can still take here, for graphs, kernels' code and local memory: what is really free, and with a
@@ -1756,8 +1759,7 @@ impl GpuMemoryManager {
     /// What more captured graphs may take here: what the slack still holds of them, and of what is free beyond that all but the
     /// driver's room. A plan that fills the card needs the rest again in its next step.
     pub fn room_for_graphs(&self) -> usize {
-        let in_slack = self.safety_slack_bytes().saturating_sub(DRIVER_ROOM_BYTES);
-        let left_there = in_slack.saturating_sub(self.graphs_and_code_bytes.load(Ordering::Acquire));
+        let left_there = self.slack_left_bytes().saturating_sub(DRIVER_ROOM_BYTES);
         let unused = self.usable_capacity_bytes().saturating_sub(self.tracked_resident_bytes());
         let beyond = unused.saturating_sub(DRIVER_ROOM_BYTES);
         self.driver_room_bytes().saturating_sub(DRIVER_ROOM_BYTES).min(left_there + beyond)
@@ -1813,7 +1815,7 @@ impl GpuMemoryManager {
         if !self.is_shared() {
             return None;
         }
-        let slack = self.safety_slack_bytes();
+        let slack = self.slack_left_bytes();
         let (driver_free_raw, driver_total) = match self.backend.mem_info() {
             Ok(info) => info,
             Err(_) => {
@@ -1857,7 +1859,7 @@ impl GpuMemoryManager {
     /// external VRAM debits (`var-047`, `var-048`), refreshing the device ceiling from the live
     /// driver reading with zero extra ioctls.
     pub fn free_bytes(&self) -> usize {
-        let slack = self.safety_slack_bytes();
+        let slack = self.slack_left_bytes();
         let live_driver_free = match self.backend.mem_info() {
             Ok((free, total)) => {
                 self.refresh_unaccounted_external_from_driver(free, total);
