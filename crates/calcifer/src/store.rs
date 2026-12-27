@@ -383,10 +383,7 @@ pub(crate) struct RunRow {
 impl RunRow {
     /// The id its machine knows it by: its own, then `<id>~<attempt>` for each time it is sent again (moved, retried).
     pub(crate) fn sent_id(&self) -> Sent {
-        Sent(match self.attempt {
-            0 | 1 => self.id.to_string(),
-            attempt => format!("{}~{attempt}", self.id),
-        })
+        Sent::of(self.id.as_str(), self.attempt)
     }
 
     /// The built-in it runs, its machine's own; none for any other code.
@@ -407,6 +404,18 @@ pub(crate) struct Sent(String);
 impl Sent {
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// One noted before.
+    pub(crate) fn kept(id: String) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn of(id: &str, attempt: u32) -> Self {
+        Self(match attempt {
+            0 | 1 => id.to_owned(),
+            attempt => format!("{id}~{attempt}"),
+        })
     }
 
     #[cfg(test)]
@@ -1972,6 +1981,16 @@ pub(crate) trait RunJournal {
         })
     }
 
+    /// The run's outputs that are `KEPT` on its machine.
+    fn outputs_kept_there(&self, run: &str) -> Result<Vec<OutputRow>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {OUTPUT_COLUMNS} FROM outputs WHERE run = ?1 AND {KEPT}"
+            ))?;
+            Ok(statement.query_map([run], output_row)?.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// True when the run has any `stays` entries keeping outputs pinned on its machine.
     fn has_stays(&self, run: &str) -> Result<bool> {
         self.journal_read(|conn| {
@@ -3005,6 +3024,10 @@ pub(super) const OWED: &str = "outputs.exported_rev IS NOT outputs.rev AND outpu
     AND NOT EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run
         AND (json_each.value = outputs.name OR json_each.value = '*')
         AND held.machine IS NOT 'local')";
+
+/// An output that its machine keeps because its tool does so (latents), not because somebody asked for it, and that isn't here.
+pub(super) const KEPT: &str = "outputs.done AND outputs.exported_rev IS NOT outputs.rev AND outputs.failed_rev IS NOT outputs.rev AND outputs.checkpoint IS NULL
+    AND EXISTS (SELECT 1 FROM runs held, json_each(held.stays) WHERE held.id = outputs.run AND json_each.value = outputs.name)";
 
 const OUTPUT_COLUMNS: &str = "name, idx, rev, length, digest, media_type, done, path, exported_rev,
     CASE WHEN failed_rev = rev THEN export_error END, checkpoint, run, cozy_project_root()";

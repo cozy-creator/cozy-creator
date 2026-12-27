@@ -11,8 +11,7 @@
 //!   `Distributed::broadcast_plan`, `Drop`-safe background Rayon stitching bounded by
 //!   `with_bounded_media_pool`, and direct P2P `send_bytes` / `recv_bytes` (`<= 64 MiB` chunks).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -26,9 +25,10 @@ use strassen_media::mux::{
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, ffmpeg_available,
 };
 use strassen_media::tiling::{
-    CausalTemporalDecodePlan, Rgb8FrameChunk, TileGridPlan, blend_f32, concat_axis_f32,
-    denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32, slice_axis_f32,
-    stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32, with_bounded_media_pool,
+    AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, Rgb8FrameChunk, TileGridPlan,
+    blend_f32, concat_axis_f32, denormalize_ncthw_to_rgb8_frames, pad_temporal_latents_f32,
+    slice_axis_f32, stitch_batched_tiles_16bit_to_ncthw_f32, stitch_tiles_f32,
+    with_bounded_media_pool,
 };
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
@@ -1462,14 +1462,12 @@ where
 }
 
 // ============================================================================
-// 5. Atomic Distributed Tiled VAE Decode -> MP4 Sink
+// 5. Distributed Tiled VAE Decode -> MP4 Sink
 // ============================================================================
-
-static STAGING_MP4_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Rank-0 MP4 streaming sink configuration for [`decode_tiled_distributed_to_mp4`].
 pub struct DistributedMp4Sink<'a> {
-    /// Final MP4 destination path, published atomically via rename only after verified mux finish.
+    /// Its `output_path` lies in a folder of the run's own: a file there is overwritten, and gone if the run fails.
     pub mp4_cfg: Mp4StreamWriterConfig,
     /// Optional stereo F32 PCM (`(left, right)`) aligned to `[deliver_start_frame..deliver_end_frame)`.
     pub audio: Option<(&'a [f32], &'a [f32])>,
@@ -1502,107 +1500,36 @@ impl<'a> DistributedMp4Sink<'a> {
     }
 }
 
-/// RAII guard unlinking a private staging MP4 file on drop unless disarmed after atomic rename.
-struct StagingMp4Guard {
-    path: Option<PathBuf>,
-}
+/// Deletes an MP4 that never got finished.
+struct UnfinishedMp4(Option<PathBuf>);
 
-impl StagingMp4Guard {
-    fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_deref().expect("StagingMp4Guard active")
-    }
-
-    fn disarm(&mut self) {
-        self.path = None;
-    }
-}
-
-impl Drop for StagingMp4Guard {
+impl Drop for UnfinishedMp4 {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
+        if let Some(path) = self.0.take() {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-fn make_staging_mp4_path(final_path: &Path, nonce: u64, attempt: usize) -> PathBuf {
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stem = final_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
-        .unwrap_or("video");
-    let pid = std::process::id();
-    parent.join(format!(".{stem}.part-{pid}-{nonce}-{attempt}.mp4"))
+fn start_mp4(cfg: &Mp4StreamWriterConfig, audio: Option<(&[f32], &[f32])>) -> AuthorResult<Mp4StreamWriter> {
+    let path = &cfg.output_path;
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Err(tiled_err("decode_tiled_distributed_to_mp4", format!("the MP4 needs a file to go to, not {path:?}")));
+    }
+    Mp4StreamWriter::start(cfg.clone(), audio).map_err(|e| tiled_err("Mp4StreamWriter::start", e))
 }
 
-fn validate_final_mp4_path(final_path: &Path) -> AuthorResult<()> {
-    if final_path.as_os_str().is_empty() {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            "MP4 output path must not be empty",
-        ));
-    }
-    if final_path.as_os_str().as_encoded_bytes().contains(&0) {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            "MP4 output path contains NUL byte",
-        ));
-    }
-    if let Ok(meta) = std::fs::symlink_metadata(final_path) {
-        if meta.file_type().is_symlink() {
-            return Err(tiled_err(
-                "decode_tiled_distributed_to_mp4",
-                format!("refusing to publish MP4 to symlink {}", final_path.display()),
-            ));
-        }
-        if meta.file_type().is_dir() {
-            return Err(tiled_err(
-                "decode_tiled_distributed_to_mp4",
-                format!(
-                    "refusing to publish MP4 to existing directory {}",
-                    final_path.display()
-                ),
-            ));
-        }
-    }
-    let parent = final_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        return Err(tiled_err(
-            "decode_tiled_distributed_to_mp4",
-            format!("MP4 output parent directory {} does not exist", parent.display()),
-        ));
-    }
-    Ok(())
-}
-
-/// Active rank-0 streaming MP4 state.
-///
-/// Field drop order is load-bearing: `writer` MUST drop before `staging_guard` so `ffmpeg` exits
-/// and closes its file handle before the staging `.part-*.mp4` file is unlinked.
+/// Active rank-0 streaming MP4 state. `writer` drops before `unfinished`, so that ffmpeg has ended when its file goes.
 struct ActiveMp4Sink<'a> {
-    final_output_path: PathBuf,
     mp4_cfg: Mp4StreamWriterConfig,
     audio: Option<(&'a [f32], &'a [f32])>,
     deliver_start_u32: u32,
     deliver_end_u32: u32,
     sample_frames_u32: u32,
     expected_delivered: usize,
-    nonce: u64,
-    attempt: usize,
     slicer: DeliveredFrameSlicer,
     writer: Option<Mp4StreamWriter>,
-    staging_guard: Option<StagingMp4Guard>,
+    unfinished: UnfinishedMp4,
 }
 
 impl<'a> ActiveMp4Sink<'a> {
@@ -1632,30 +1559,18 @@ impl<'a> ActiveMp4Sink<'a> {
         let sample_frames_u32 = u32::try_from(sample_frames).map_err(|_| {
             tiled_err("decode_tiled_distributed_to_mp4", "sample_frames overflows u32")
         })?;
-        let final_output_path = sink.mp4_cfg.output_path.clone();
-        validate_final_mp4_path(&final_output_path)?;
-
-        let nonce = STAGING_MP4_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging_path = make_staging_mp4_path(&final_output_path, nonce, 0);
-        let mut staging_cfg = sink.mp4_cfg.clone();
-        staging_cfg.output_path = staging_path.clone();
-        let staging_guard = StagingMp4Guard::new(staging_path);
-        let writer = Mp4StreamWriter::start(staging_cfg, sink.audio)
-            .map_err(|e| tiled_err("Mp4StreamWriter::start", e))?;
+        let writer = start_mp4(&sink.mp4_cfg, sink.audio)?;
 
         Ok(Self {
-            final_output_path,
+            unfinished: UnfinishedMp4(Some(sink.mp4_cfg.output_path.clone())),
             mp4_cfg: sink.mp4_cfg,
             audio: sink.audio,
             deliver_start_u32,
             deliver_end_u32,
             sample_frames_u32,
             expected_delivered: deliver_end - deliver_start,
-            nonce,
-            attempt: 0,
             slicer: DeliveredFrameSlicer::new(deliver_start_u32, deliver_end_u32, sample_frames_u32),
             writer: Some(writer),
-            staging_guard: Some(staging_guard),
         })
     }
 
@@ -1665,22 +1580,13 @@ impl<'a> ActiveMp4Sink<'a> {
             self.deliver_end_u32,
             self.sample_frames_u32,
         );
-        // Drop previous writer (stopping ffmpeg) BEFORE unlinking the previous staging file.
+        // The ffmpeg before has to end first: the next one writes to the same file.
         drop(self.writer.take());
-        drop(self.staging_guard.take());
-        self.attempt += 1;
-        let staging_path = make_staging_mp4_path(&self.final_output_path, self.nonce, self.attempt);
-        let mut staging_cfg = self.mp4_cfg.clone();
-        staging_cfg.output_path = staging_path.clone();
-        let staging_guard = StagingMp4Guard::new(staging_path);
-        let writer = Mp4StreamWriter::start(staging_cfg, self.audio)
-            .map_err(|e| tiled_err("Mp4StreamWriter::start", format!("retry failed: {e}")))?;
-        self.writer = Some(writer);
-        self.staging_guard = Some(staging_guard);
+        self.writer = Some(start_mp4(&self.mp4_cfg, self.audio)?);
         Ok(())
     }
 
-    fn finish_and_publish(mut self) -> AuthorResult<Mp4WriteSummary> {
+    fn finish(mut self) -> AuthorResult<Mp4WriteSummary> {
         let delivered = self
             .slicer
             .finish()
@@ -1691,42 +1597,24 @@ impl<'a> ActiveMp4Sink<'a> {
                 format!("delivered {delivered} frames != expected {}", self.expected_delivered),
             ));
         }
-        let mut summary = self
+        let summary = self
             .writer
             .take()
             .expect("Mp4StreamWriter active on finish")
             .finish_verified(self.expected_delivered)
             .map_err(|e| tiled_err("Mp4StreamWriter::finish_verified", e))?;
-        validate_final_mp4_path(&self.final_output_path)?;
-        let mut guard = self
-            .staging_guard
-            .take()
-            .expect("StagingMp4Guard active on finish");
-        std::fs::rename(guard.path(), &self.final_output_path).map_err(|e| {
-            tiled_err(
-                "atomic_publish_mp4",
-                format!(
-                    "rename {} -> {} failed: {e}",
-                    guard.path().display(),
-                    self.final_output_path.display()
-                ),
-            )
-        })?;
-        guard.disarm();
-        summary.output_path = self.final_output_path;
+        self.unfinished.0 = None;
         Ok(summary)
     }
 }
 
-/// Distributed temporal+spatial tiled VAE decode streaming directly into an atomically published
-/// BT.709 H.264/AAC MP4 sink on rank 0 (and returning `Ok(None)` on followers).
+/// Distributed temporal+spatial tiled VAE decode streaming directly into a BT.709 H.264/AAC MP4 on rank 0 (and returning
+/// `Ok(None)` on followers).
 ///
-/// Validates frame range, ffmpeg availability, and output parent upfront (signalling
-/// `all_true(false)` on distributed rank-0 error so followers never hang), runs `Mp4StreamWriter`
-/// on the request thread to preserve `Sign::of_this_run()` progress accounting, resets slicer +
-/// staging MP4 atomically on any collective rank-0/follower OOM retry, and publishes
-/// `mp4_cfg.output_path` via atomic `fs::rename` ONLY after `slicer.finish()` and
-/// `writer.finish_verified()` both succeed.
+/// Validates frame range, ffmpeg availability, and output path upfront (signalling `all_true(false)` on distributed rank-0
+/// error so followers never hang), runs `Mp4StreamWriter` on the request thread to preserve `Sign::of_this_run()` progress
+/// accounting, and starts slicer and MP4 anew on any collective rank-0/follower OOM retry. The file is deleted unless
+/// `slicer.finish()` and `writer.finish_verified()` both succeed.
 #[allow(clippy::too_many_arguments)]
 pub async fn decode_tiled_distributed_to_mp4<'r, 'm, S, F>(
     req: &mut Request<'r>,
@@ -1861,14 +1749,395 @@ where
     .await?;
 
     match mp4_state.mp4.take() {
-        Some(mp4) => Ok(Some(mp4.finish_and_publish()?)),
+        Some(mp4) => Ok(Some(mp4.finish()?)),
         None => Ok(None),
     }
+}
+
+// ============================================================================
+// 6. Causal-3D Temporal + Spatial Tiled VAE Encode with Optional OOM Retry
+// ============================================================================
+
+/// Model-agnostic causal-3D temporal + 2D spatial tiled VAE encode plan (`cr-499`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiledVaeEncodePlan {
+    pub in_channels: usize,
+    pub spatial_ratio: usize,
+    pub clip_length: usize,
+    pub token_drop: usize,
+    /// `None` = single untiled encode; `Some(px)` = 2D spatial tile size in pixels.
+    pub tile_size_px: Option<usize>,
+    pub min_overlap_px: usize,
+    pub tile_batch_size: usize,
+    pub blend_mode: SpatialBlendMode,
+    pub allow_oom_tile_halving: bool,
+    pub min_tile_px: usize,
+    pub max_oom_retries: usize,
+}
+
+impl TiledVaeEncodePlan {
+    fn step_down_on_oom(&self, t: usize, pix_h: usize, pix_w: usize) -> Option<Self> {
+        let ratio = self.spatial_ratio.max(1);
+        let grid = self
+            .tile_size_px
+            .and_then(|px| TileGridPlan::build(pix_h, pix_w, px, self.min_overlap_px, ratio).ok());
+        let cur_batch = match &grid {
+            Some(g) if t == 1 && g.all_tiles_same_size() => {
+                self.tile_batch_size.min(g.num_tiles()).max(1)
+            }
+            _ => 1,
+        };
+        if cur_batch > 1 {
+            return Some(Self {
+                tile_batch_size: (cur_batch / 2).max(1),
+                ..self.clone()
+            });
+        }
+        if !self.allow_oom_tile_halving {
+            return None;
+        }
+        let floor_px = self
+            .min_tile_px
+            .max(ratio.saturating_mul(2))
+            .div_ceil(ratio)
+            .saturating_mul(ratio);
+        let cur_tile_px = self.tile_size_px.unwrap_or_else(|| pix_h.max(pix_w));
+        if cur_tile_px <= floor_px {
+            return None;
+        }
+        let next_tile_px = (((cur_tile_px / 2).max(floor_px) / ratio) * ratio).max(floor_px);
+        if next_tile_px >= cur_tile_px {
+            return None;
+        }
+        let max_ov = ((next_tile_px / 2) / ratio) * ratio;
+        let next_overlap = if self.min_overlap_px < next_tile_px
+            && self.min_overlap_px.is_multiple_of(ratio)
+        {
+            self.min_overlap_px.min(max_ov)
+        } else {
+            max_ov
+        };
+        Some(Self {
+            tile_size_px: Some(next_tile_px),
+            min_overlap_px: next_overlap,
+            tile_batch_size: 1,
+            ..self.clone()
+        })
+    }
+}
+
+fn latent_grid_for_encode(grid: &TileGridPlan, ratio: usize) -> AuthorResult<TileGridPlan> {
+    let scale_axis = |a: &AxisTilePlan| -> AuthorResult<AxisTilePlan> {
+        let overlaps = a
+            .latent_overlaps(ratio)
+            .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+        Ok(AxisTilePlan {
+            starts: a.starts.iter().map(|&s| s / ratio).collect(),
+            lengths: a.lengths.iter().map(|&l| l / ratio).collect(),
+            overlaps,
+        })
+    };
+    Ok(TileGridPlan {
+        y: scale_axis(&grid.y)?,
+        x: scale_axis(&grid.x)?,
+    })
+}
+
+async fn encode_causal_3d_clip_once<'r, F>(
+    req: &mut Request<'r>,
+    plan: &TiledVaeEncodePlan,
+    ncthw: &[f32],
+    shape: [usize; 5],
+    act_dtype: DType,
+    encode_tile_batch: &mut F,
+) -> AuthorResult<(Vec<f32>, [usize; 5])>
+where
+    F: AsyncFnMut(&mut Request<'r>, &Tensor<'r>) -> AuthorResult<Tensor<'r>>,
+{
+    req.check_cancelled()?;
+    let [b, c, t, h, w] = shape;
+    if c != plan.in_channels {
+        return Err(tiled_err(
+            "encode_causal_3d_tiled",
+            format!("input channels {c} != expected {}", plan.in_channels),
+        ));
+    }
+    let ratio = plan.spatial_ratio;
+    let grid = if let Some(tile_px) = plan.tile_size_px {
+        if ratio == 0 || !h.is_multiple_of(ratio) || !w.is_multiple_of(ratio) {
+            return Err(tiled_err(
+                "encode_causal_3d_tiled",
+                format!("spatial dims ({h}, {w}) must be divisible by spatial_ratio {ratio}"),
+            ));
+        }
+        let g = TileGridPlan::build(h, w, tile_px, plan.min_overlap_px, ratio)
+            .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+        (g.num_tiles() > 1).then_some(g)
+    } else {
+        None
+    };
+
+    let Some(grid) = grid else {
+        let x = req
+            .import(HostTensor::from_f32_as(ncthw, shape.to_vec(), act_dtype)?)
+            .await?;
+        let out = encode_tile_batch(req, &x).await?;
+        let host = req.readback(&out).await?;
+        let out_sh: [usize; 5] = host.shape().try_into().map_err(|_| {
+            tiled_err(
+                "encode_causal_3d_tiled",
+                format!("expected 5D encoded moments, got {:?}", host.shape()),
+            )
+        })?;
+        return Ok((host.to_f32()?, out_sh));
+    };
+
+    let mut tile_coords = Vec::with_capacity(grid.num_tiles());
+    for (&ys, &yl) in grid.y.starts.iter().zip(grid.y.lengths.iter()) {
+        for (&xs, &xl) in grid.x.starts.iter().zip(grid.x.lengths.iter()) {
+            tile_coords.push((ys, yl, xs, xl));
+        }
+    }
+
+    // Upload the clip once and slice tiles on-device so every tile shares one recorded graph.
+    let clip = req
+        .import(HostTensor::from_f32_as(ncthw, shape.to_vec(), act_dtype)?)
+        .await?;
+    let batch = if t == 1 && grid.all_tiles_same_size() {
+        plan.tile_batch_size.max(1)
+    } else {
+        1
+    };
+    let cut = req
+        .compute_many(&clip, |ops, clip| {
+            let tile = |&(ys, yl, xs, xl): &(usize, usize, usize, usize)| {
+                ops.slice(ops.slice(clip, 3, ys, yl)?, 4, xs, xl)
+            };
+            let together = |tiles: &[(usize, usize, usize, usize)]| match tiles {
+                [one] => tile(one),
+                _ => ops.concat(
+                    &tiles.iter().map(tile).collect::<AuthorResult<Vec<_>>>()?,
+                    0,
+                ),
+            };
+            tile_coords.chunks(batch).map(together).collect()
+        })
+        .await?;
+    drop(clip);
+
+    let mut encoded_tiles: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(tile_coords.len());
+    for row in cut.chunks(grid.num_cols().max(1)) {
+        req.check_cancelled()?;
+        let mut encoded = Vec::with_capacity(row.len());
+        for tiles in row {
+            encoded.push(encode_tile_batch(req, tiles).await?);
+        }
+        for host in req
+            .readback_many(&encoded.iter().collect::<Vec<_>>())
+            .await?
+        {
+            let (values, sh) = (host.to_f32()?, host.shape().to_vec());
+            for at in (0..sh[0]).step_by(b) {
+                encoded_tiles.push(
+                    slice_axis_f32(&values, &sh, 0, at, b)
+                        .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?,
+                );
+            }
+        }
+    }
+
+    let lat_grid = latent_grid_for_encode(&grid, ratio)?;
+    let (stitched, st_sh) = stitch_decoded_tile_list(&encoded_tiles, &lat_grid, plan.blend_mode)?;
+    let st5: [usize; 5] = st_sh.try_into().map_err(|_| {
+        tiled_err(
+            "encode_causal_3d_tiled",
+            "stitched encoded moments were not 5D",
+        )
+    })?;
+    Ok((stitched, st5))
+}
+
+async fn encode_causal_3d_clip_with_oom_retry<'r, F>(
+    req: &mut Request<'r>,
+    plan: &mut TiledVaeEncodePlan,
+    ncthw: &[f32],
+    shape: [usize; 5],
+    act_dtype: DType,
+    encode_tile_batch: &mut F,
+) -> AuthorResult<(Vec<f32>, [usize; 5])>
+where
+    F: AsyncFnMut(&mut Request<'r>, &Tensor<'r>) -> AuthorResult<Tensor<'r>>,
+{
+    let (mut relieved, mut attempt) = (false, 0usize);
+    loop {
+        req.check_cancelled()?;
+        match encode_causal_3d_clip_once(req, plan, ncthw, shape, act_dtype, encode_tile_batch)
+            .await
+        {
+            Ok(out) => return Ok(out),
+            Err(err) if is_cancelled_error(&err) => return Err(err),
+            Err(err) if err.is_oom() && attempt < plan.max_oom_retries => {
+                req.check_cancelled()?;
+                let stepped = plan.step_down_on_oom(shape[2], shape[3], shape[4]);
+                if stepped.is_none() && relieved {
+                    return Err(err);
+                }
+                let next_tiles = stepped
+                    .as_ref()
+                    .map_or((plan.tile_batch_size, plan.tile_size_px), |n| {
+                        (n.tile_batch_size, n.tile_size_px)
+                    });
+                log_tile_step_down(
+                    req.distributed().rank().rank,
+                    false,
+                    attempt,
+                    (plan.tile_batch_size, plan.tile_size_px),
+                    next_tiles,
+                    &err,
+                );
+                relieved = true;
+                let _ = req.memory_phase(MemoryPhase::PreDecode {
+                    min_free_bytes: 0,
+                    aggressive: true,
+                });
+                if let Some(next) = stepped {
+                    *plan = next;
+                }
+                attempt += 1;
+            }
+            Err(other) => return Err(other),
+        }
+    }
+}
+
+/// Encode a 1-frame image (`T == 1`) or multi-frame video (`T >= 1`) through a causal-3D VAE
+/// encoder in `clip_length`-frame chunks (tail-padded with the final frame), with on-device 2D
+/// spatial tiling, [`SpatialBlendMode`] / [`feather_1d`] stitching, trailing `token_drop`
+/// trimming, cancellation checks, per-clip progress reporting, and optional OOM tile-halving.
+pub async fn encode_causal_3d_tiled<'r, F>(
+    req: &mut Request<'r>,
+    plan: &TiledVaeEncodePlan,
+    ncthw: &[f32],
+    shape: [usize; 5],
+    act_dtype: DType,
+    progress_stage: &str,
+    mut encode_tile_batch: F,
+) -> AuthorResult<(Vec<f32>, [usize; 5])>
+where
+    F: AsyncFnMut(&mut Request<'r>, &Tensor<'r>) -> AuthorResult<Tensor<'r>>,
+{
+    req.check_cancelled()?;
+    let expected_elems = shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| tiled_err("encode_causal_3d_tiled", "input shape overflow"))?;
+    if ncthw.len() != expected_elems {
+        return Err(tiled_err(
+            "encode_causal_3d_tiled",
+            format!("input len {} != shape {shape:?} ({expected_elems})", ncthw.len()),
+        ));
+    }
+    let num_frames = shape[2];
+    let temp_plan = CausalTemporalEncodePlan::build(num_frames, plan.clip_length, plan.token_drop)
+        .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+    let mut active_plan = plan.clone();
+    if temp_plan.single_frame {
+        return encode_causal_3d_clip_with_oom_retry(
+            req,
+            &mut active_plan,
+            ncthw,
+            shape,
+            act_dtype,
+            &mut encode_tile_batch,
+        )
+        .await;
+    }
+
+    let t_start = Instant::now();
+    if !progress_stage.is_empty() {
+        req.stage(progress_stage);
+    }
+
+    let mut clip_moments: Vec<(Vec<f32>, Vec<usize>)> = Vec::with_capacity(temp_plan.num_clips);
+    for c in 0..temp_plan.num_clips {
+        req.check_cancelled()?;
+        let start = c * temp_plan.clip_length;
+        let available = num_frames.saturating_sub(start).min(temp_plan.clip_length);
+        let (clip, csh) = if available == temp_plan.clip_length {
+            slice_axis_f32(ncthw, &shape, 2, start, temp_plan.clip_length)
+                .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?
+        } else {
+            let pad = temp_plan.clip_length - available;
+            let (head, head_sh) = slice_axis_f32(ncthw, &shape, 2, start, available)
+                .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+            let (last_f, last_sh) = slice_axis_f32(ncthw, &shape, 2, num_frames - 1, 1)
+                .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+            let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + pad);
+            parts.push((head.as_slice(), head_sh.as_slice()));
+            for _ in 0..pad {
+                parts.push((last_f.as_slice(), last_sh.as_slice()));
+            }
+            concat_axis_f32(&parts, 2).map_err(|e| tiled_err("encode_causal_3d_tiled", e))?
+        };
+        let csh5: [usize; 5] = csh.try_into().expect("sliced clip is 5D");
+        let (m, msh) = encode_causal_3d_clip_with_oom_retry(
+            req,
+            &mut active_plan,
+            &clip,
+            csh5,
+            act_dtype,
+            &mut encode_tile_batch,
+        )
+        .await?;
+        clip_moments.push((m, msh.to_vec()));
+        req.progress(c + 1, temp_plan.num_clips, progress_stage);
+    }
+
+    let (all_m, all_sh) = if clip_moments.len() == 1 {
+        clip_moments.into_iter().next().unwrap()
+    } else {
+        let refs: Vec<(&[f32], &[usize])> = clip_moments
+            .iter()
+            .map(|(d, s)| (d.as_slice(), s.as_slice()))
+            .collect();
+        concat_axis_f32(&refs, 2).map_err(|e| tiled_err("encode_causal_3d_tiled", e))?
+    };
+
+    let result = if temp_plan.token_drop > 0 {
+        let t_lat = all_sh[2];
+        if t_lat <= temp_plan.token_drop {
+            return Err(tiled_err(
+                "encode_causal_3d_tiled",
+                format!(
+                    "encoded latent length {t_lat} <= token_drop {}",
+                    temp_plan.token_drop
+                ),
+            ));
+        }
+        let (trimmed, tr_sh) = slice_axis_f32(&all_m, &all_sh, 2, 0, t_lat - temp_plan.token_drop)
+            .map_err(|e| tiled_err("encode_causal_3d_tiled", e))?;
+        (trimmed, tr_sh.try_into().expect("trimmed moments are 5D"))
+    } else {
+        (all_m, all_sh.try_into().expect("moments are 5D"))
+    };
+    tracing::info!(
+        num_frames,
+        num_clips = temp_plan.num_clips,
+        clip_length = temp_plan.clip_length,
+        height = shape[3],
+        width = shape[4],
+        tiled = active_plan.tile_size_px.is_some(),
+        total_ms = format_args!("{:.2}", t_start.elapsed().as_secs_f64() * 1000.0),
+        "causal-3d tiled VAE encode complete"
+    );
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, VecDeque};
+    use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
     use std::time::Duration;
@@ -2403,7 +2672,7 @@ mod tests {
     }
 
     #[test]
-    fn distributed_mp4_sink_recovers_from_follower_oom_rejects_empty_and_publishes_atomically() {
+    fn distributed_mp4_sink_recovers_from_follower_oom_rejects_empty_and_leaves_no_unfinished_file() {
         use strassen_media::mux::{Mp4AudioConfig, Mp4Reader};
 
         if !ffmpeg_available() {
@@ -2441,7 +2710,7 @@ mod tests {
         };
 
         // (a) W=2 follower OOM triggers collective retry resetting slicer & MP4 writer with exact
-        //     non-duplicate sliced frame count, audio, and 0 leftover staging `.part-*` files.
+        //     non-duplicate sliced frame count and audio.
         let dir_ok = tempfile::tempdir().unwrap();
         let out_ok = dir_ok.path().join("ok.mp4");
         let (deliver_start, deliver_end) = (5usize, total_frames - 4);
@@ -2509,7 +2778,7 @@ mod tests {
         assert_eq!(list_dir_entries(dir_ok.path()), vec!["ok.mp4".to_owned()]);
 
         // (b) Zero-delivered-frame and out-of-range windows fail fast on W=2 without hanging
-        //     followers and without creating output or staging files.
+        //     followers and without creating a file.
         for (s, e) in [(0usize, 0usize), (10, 10), (0, total_frames + 1)] {
             let dir_bad = tempfile::tempdir().unwrap();
             let out_bad = dir_bad.path().join("bad.mp4");
@@ -2540,11 +2809,10 @@ mod tests {
             assert!(list_dir_entries(dir_bad.path()).is_empty());
         }
 
-        // (c) Zero partial file published at `output_path` (and 0 leftover `.part-*` files) on
-        //     OOM exhaustion, cancellation, or chunk-transform failure.
+        // (c) The unfinished file is gone after OOM exhaustion, cancellation, or chunk-transform failure.
         for fail_mode in ["oom_exhausted", "cancelled", "chunk_err"] {
             let dir_fail = tempfile::tempdir().unwrap();
-            let out_fail = dir_fail.path().join("never_published.mp4");
+            let out_fail = dir_fail.path().join("never_finished.mp4");
             let oom_0 = TiledVaeOomPolicy { max_retries: 0, ..oom };
             let (fail_res, _, _, _) = run_gang(2, |rank, req| {
                 let sink = DistributedMp4Sink::new(
@@ -2591,18 +2859,14 @@ mod tests {
             });
             assert!(fail_res[0].is_err(), "{fail_mode} must fail on rank 0");
             assert!(
-                !out_fail.exists(),
-                "{fail_mode} must never publish final output_path"
-            );
-            assert!(
                 list_dir_entries(dir_fail.path()).is_empty(),
-                "{fail_mode} must leave 0 staging files behind, found {:?}",
+                "{fail_mode} must leave nothing behind, found {:?}",
                 list_dir_entries(dir_fail.path())
             );
         }
 
         // (d) Upfront path hardening: empty path and existing directory fail fast on W=2 before
-        //     any GPU decode and without hanging followers or leaving staging files.
+        //     any GPU decode and without hanging followers.
         let dir_path_check = tempfile::tempdir().unwrap();
         for bad_path in [PathBuf::new(), dir_path_check.path().to_path_buf()] {
             let (path_res, path_bus, _, _) = run_gang(2, |rank, req| {
@@ -2634,7 +2898,7 @@ mod tests {
         // (e) W=2 P2P drain safety: rank-0 sink error during peer 1's slice (`deliver_start_frame`
         //     past rank 0's 17-frame window, hitting both peer 1's seam at 17 and RGB8 at 22) must
         //     still drain ALL of peer 1's deterministic P2P sends so peer 1 finishes cleanly with
-        //     0 leftover queue items, 0 partial output, and 0 leaked `.part-*` staging files.
+        //     0 leftover queue items and no unfinished file.
         for deliver_start in [17usize, 22usize] {
             let dir_drain = tempfile::tempdir().unwrap();
             let out_drain = dir_drain.path().join("peer1_sink_err.mp4");
@@ -2688,12 +2952,138 @@ mod tests {
                     .all(VecDeque::is_empty),
                 "rank 0 must drain every peer-1 P2P send cleanly with 0 leftover queue items"
             );
-            assert!(!out_drain.exists());
             assert!(
                 list_dir_entries(dir_drain.path()).is_empty(),
-                "must leave 0 staging files behind, found {:?}",
+                "must leave nothing behind, found {:?}",
                 list_dir_entries(dir_drain.path())
             );
         }
+    }
+
+    #[test]
+    fn encode_causal_3d_tiled_chunks_blends_and_recovers_from_oom_via_tile_halving() {
+        // 1. Multi-clip (35 frames -> 3 clips of 17, token_drop=3) + spatial tiling on EndpointRamp & FeatherAccum.
+        let shape = [1usize, 3, 35, 16, 16];
+        let data = vec![0.25_f32; shape.iter().product()];
+        for blend_mode in [SpatialBlendMode::EndpointRamp, SpatialBlendMode::FeatherAccum] {
+            let plan = TiledVaeEncodePlan {
+                in_channels: 3,
+                spatial_ratio: 2,
+                clip_length: 17,
+                token_drop: 3,
+                tile_size_px: Some(12),
+                min_overlap_px: 4,
+                tile_batch_size: 2,
+                blend_mode,
+                allow_oom_tile_halving: false,
+                min_tile_px: 4,
+                max_oom_retries: 1,
+            };
+            let (res, _, _, _) = run_gang(1, |_, req| {
+                block_on(encode_causal_3d_tiled(
+                    req,
+                    &plan,
+                    &data,
+                    shape,
+                    DType::F32,
+                    "encoding",
+                    async |req, tile| {
+                        let host = req.readback(tile).await?;
+                        let vals = host.to_f32()?;
+                        let sh = host.shape();
+                        let ([b, c, t, h, w], oh, ow) =
+                            ([sh[0], sh[1], sh[2], sh[3], sh[4]], sh[3] / 2, sh[4] / 2);
+                        let mut out = vec![0.0_f32; b * c * t * oh * ow];
+                        for bi in 0..b {
+                            for ci in 0..c {
+                                for ti in 0..t {
+                                    for y in 0..oh {
+                                        for x in 0..ow {
+                                            out[(((bi * c + ci) * t + ti) * oh + y) * ow + x] =
+                                                vals[(((bi * c + ci) * t + ti) * h + y * 2) * w
+                                                    + x * 2];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        req.import(HostTensor::from_f32(&out, [b, c, t, oh, ow])?)
+                            .await
+                    },
+                ))
+            });
+            let (out, out_sh) = res.into_iter().next().unwrap().unwrap();
+            assert_eq!(out_sh, [1, 3, 3 * 17 - 3, 8, 8]);
+            assert!(out.iter().all(|&v| (v - 0.25).abs() < 1e-5));
+        }
+
+        // 2. OOM tile halving: untiled 16x16 OOMs -> steps down to 8x8 tiles and succeeds; cancel never retries.
+        let oom_plan = TiledVaeEncodePlan {
+            in_channels: 3,
+            spatial_ratio: 2,
+            clip_length: 17,
+            token_drop: 0,
+            tile_size_px: None,
+            min_overlap_px: 4,
+            tile_batch_size: 1,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            allow_oom_tile_halving: true,
+            min_tile_px: 8,
+            max_oom_retries: 2,
+        };
+        let img = vec![0.5_f32; 3 * 16 * 16];
+        let (oom_res, _, reliefs, _) = run_gang(1, |_, req| {
+            let mut seen_h = Vec::new();
+            let r = block_on(encode_causal_3d_tiled(
+                req,
+                &oom_plan,
+                &img,
+                [1, 3, 1, 16, 16],
+                DType::F32,
+                "",
+                async |req, tile| {
+                    let sh = tile.shape().to_vec();
+                    seen_h.push(sh[3]);
+                    if sh[3] > 8 {
+                        return Err(AuthorError::Exec(ExecError::OutOfMemory {
+                            location: "enc_oom".into(),
+                            requested_bytes: 512 << 20,
+                            available_bytes: 64 << 20,
+                            short: Shortage::of(Memory::Gpu, ShortAt::Step),
+                        }));
+                    }
+                    let (oh, ow) = (sh[3] / 2, sh[4] / 2);
+                    req.import(HostTensor::from_f32(
+                        &vec![0.5_f32; sh[0] * 3 * sh[2] * oh * ow],
+                        [sh[0], 3, sh[2], oh, ow],
+                    )?)
+                    .await
+                },
+            ))?;
+            Ok::<_, AuthorError>((r, seen_h))
+        });
+        let ((out, out_sh), seen_h) = oom_res.into_iter().next().unwrap().unwrap();
+        assert_eq!((out_sh, reliefs[0].load(Ordering::SeqCst), seen_h[0]), ([1, 3, 1, 8, 8], 1, 16));
+        assert!(seen_h[1..].iter().all(|&h| h == 8) && out.iter().all(|&v| (v - 0.5).abs() < 1e-5));
+
+        let (cancel_res, _, cancel_reliefs, _) = run_gang(1, |_, req| {
+            let mut calls = 0usize;
+            let r = block_on(encode_causal_3d_tiled(
+                req,
+                &oom_plan,
+                &img,
+                [1, 3, 1, 16, 16],
+                DType::F32,
+                "",
+                async |_, _| {
+                    calls += 1;
+                    Err(AuthorError::Cancelled)
+                },
+            ));
+            (r, calls)
+        });
+        let (cr, calls) = cancel_res.into_iter().next().unwrap();
+        assert!(matches!(cr, Err(AuthorError::Cancelled)));
+        assert_eq!((calls, cancel_reliefs[0].load(Ordering::SeqCst)), (1, 0));
     }
 }

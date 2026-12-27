@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
 use strassen::author::{
@@ -21,10 +20,11 @@ use strassen::prelude::{
     Approx, Attn, DType, Ops, Region, Request, Tensor, Tile, TilePlan, Window,
 };
 use strassen_media::tiling::tile_spans_1d;
-use tensorfs::format::{Component, Dtype as CozyDtype, Tensor as CozyTensor};
+use tensorfs::format::{Component, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
-use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32};
+use crate::fixture::convert_bytes_to_f32;
+use crate::vae::vae_bf16_fallback_slot;
 use crate::{Error, Result};
 
 fn default_in_channels() -> u64 {
@@ -529,11 +529,16 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
 
 /// Mount a `cozytensors/2` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
 /// `store` under `slot`:
-/// - Preserves BF16 / F16 weights verbatim with zero CPU conversion.
-/// - Converts any un-cast F32 conv/norm weights to BF16 so CUDA `group_norm_bf16` + cuDNN conv2d
-///   bind cleanly without failing on F32-stored checkpoints.
-/// - Mounts exact F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm parameters when
-///   `bn.running_mean` & `bn.running_var` are present (`AutoencoderKLFlux2`).
+/// - For `AutoencoderKLFlux2` (`vae_cfg.variant == VaeVariant::Flux2`, including BN-stripped
+///   variants such as Ideogram 4.6, `cr-709`): aligns non-BN weights lazily to
+///   `WeightEncoding::F16` (zero-copy for native F16 checkpoints; `+17.30 dB` PSNR over BF16 with
+///   `>202×` headroom below `65,504`) AND registers a zero-RAM lazy `BF16` fallback slot under
+///   [`vae_bf16_fallback_slot`] so any extreme non-finite FP16 encode/decode retries cleanly in BF16.
+/// - For non-Flux2 `AutoencoderKL` checkpoints (e.g. SDXL): preserves native BF16/F16 weights
+///   verbatim and lazily casts F32 non-BN weights to BF16 so CUDA `group_norm` binds cleanly.
+/// - Mounts exact F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm parameters on both the
+///   primary and BF16 fallback slots when `cfg.has_batch_norm` and `bn.running_mean`/`bn.running_var`
+///   are present.
 pub fn mount_autoencoder_kl_slot(
     store: &CheckpointWeightStore,
     slot: &str,
@@ -562,52 +567,35 @@ pub fn mount_autoencoder_kl_slot(
             detail: format!("checkpoint missing '{component}' VAE component"),
         })?;
     let comp_name = comp.name.clone();
-    let cfg = AutoencoderKlConfig::from_config(comp)?;
+    let vae_cfg = VaeConfig::from_config(comp).map_err(|e| AuthorError::InvalidOp {
+        op: "mount_autoencoder_kl_slot".into(),
+        detail: e.to_string(),
+    })?;
+    let cfg = AutoencoderKlConfig::try_from(&vae_cfg)?;
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
 
-    // CUDA `group_norm` supports BF16/FP16 only: non-BN VAE weights stored in F32 are converted once
-    // at mount into BF16 overrides (`tfs-323`), each read and converted by one of a few threads.
-    let stored_f32: Vec<&CozyTensor> = comp
-        .tensors
-        .iter()
-        .filter(|t| t.dtype == CozyDtype::F32 && !t.key.starts_with("bn."))
-        .collect();
-    let read_bf16 = |t: &CozyTensor| -> AuthorResult<Vec<u8>> {
-        let failed = |what: &str, e: &dyn std::fmt::Display| AuthorError::InvalidOp {
-            op: "mount_autoencoder_kl_slot".into(),
-            detail: format!("{what} {comp_name}.{}: {e}", t.key),
-        };
-        let raw = checkpoint
-            .read(&comp_name, &t.key)
-            .map_err(|e| failed("read", &e))?;
-        convert_bytes_to_bf16(t.dtype.name(), &raw).map_err(|e| failed("convert to bf16", &e))
-    };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(stored_f32.len());
-    let next = AtomicUsize::new(0);
-    let converted = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    std::iter::from_fn(|| stored_f32.get(next.fetch_add(1, Ordering::Relaxed)))
-                        .map(|t| Ok((*t, read_bf16(t)?)))
-                        .collect::<AuthorResult<Vec<_>>>()
-                })
-            })
+    let fallback_slot = (vae_cfg.variant == VaeVariant::Flux2).then(|| vae_bf16_fallback_slot(slot));
+    if let Some(ref fb_slot) = fallback_slot {
+        // Register lazy BF16 fallback BEFORE casting primary to F16 so F32 checkpoints cast
+        // directly F32 -> BF16 on demand without double rounding and with 0 B RAM at mount.
+        store.mount_cast_slot(fb_slot, slot, WeightEncoding::Bf16, |k| {
+            !k.starts_with("bn.")
+        })?;
+        store.mount_cast_slot(slot, slot, WeightEncoding::F16, |k| !k.starts_with("bn."))?;
+    } else {
+        // Non-Flux2 (e.g. SDXL): CUDA `group_norm` supports BF16/FP16 only; lazily cast F32
+        // non-BN weights to BF16 while preserving native BF16/F16 weights verbatim.
+        let stored_f32: std::collections::BTreeSet<&str> = comp
+            .tensors
+            .iter()
+            .filter(|t| t.dtype == CozyDtype::F32 && !t.key.starts_with("bn."))
+            .map(|t| t.key.as_str())
             .collect();
-        workers
-            .into_iter()
-            .map(|w| {
-                w.join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect::<AuthorResult<Vec<_>>>()
-    })?;
-    for (t, bf16) in converted.into_iter().flatten() {
-        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-        store.insert_bytes(slot, &t.key, shape, WeightEncoding::Bf16, bf16)?;
+        if !stored_f32.is_empty() {
+            store.mount_cast_slot(slot, slot, WeightEncoding::Bf16, |k| {
+                stored_f32.contains(k)
+            })?;
+        }
     }
 
     if cfg.has_batch_norm {
@@ -646,17 +634,45 @@ pub fn mount_autoencoder_kl_slot(
                 .iter()
                 .map(|&v| (v + cfg.batch_norm_eps).sqrt())
                 .collect();
-            store.insert_f32(slot, "bn.weight", [packed], &ones)?;
-            store.insert_f32(slot, "bn.bias", [packed], &zeros)?;
-            store.insert_f32(slot, "bn.running_mean", [packed], &mean)?;
-            store.insert_f32(slot, "bn.running_var", [packed], &var)?;
-            store.insert_f32(slot, "bn.inv.weight", [packed], &stds)?;
-            store.insert_f32(slot, "bn.inv.bias", [packed], &mean)?;
-            store.insert_f32(slot, "bn.inv.running_mean", [packed], &zeros)?;
-            store.insert_f32(slot, "bn.inv.running_var", [packed], &ones)?;
+            let mut target_slots = vec![slot];
+            if let Some(ref fb_slot) = fallback_slot {
+                target_slots.push(fb_slot.as_str());
+            }
+            for s in target_slots {
+                store.insert_f32(s, "bn.weight", [packed], &ones)?;
+                store.insert_f32(s, "bn.bias", [packed], &zeros)?;
+                store.insert_f32(s, "bn.running_mean", [packed], &mean)?;
+                store.insert_f32(s, "bn.running_var", [packed], &var)?;
+                store.insert_f32(s, "bn.inv.weight", [packed], &stds)?;
+                store.insert_f32(s, "bn.inv.bias", [packed], &mean)?;
+                store.insert_f32(s, "bn.inv.running_mean", [packed], &zeros)?;
+                store.insert_f32(s, "bn.inv.running_var", [packed], &ones)?;
+            }
         }
     }
     Ok(cfg)
+}
+
+#[inline]
+fn vae_slot_act_dtype<'g>(ops: &Ops<'g>, probe_keys: &[&str], fallback: DType) -> DType {
+    for key in probe_keys {
+        match ops.weight_encoding(key) {
+            Ok(WeightEncoding::F16) => return DType::Fp16,
+            Ok(WeightEncoding::Bf16) => return DType::Bf16,
+            Ok(WeightEncoding::F32) => return DType::F32,
+            _ => {}
+        }
+    }
+    fallback
+}
+
+#[inline]
+fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
+    if ops.dtype(v)? != target {
+        ops.cast(v, target)
+    } else {
+        Ok(v)
+    }
 }
 
 // ============================================================================
@@ -686,6 +702,13 @@ pub fn autoencoder_kl_encode_ops<'g>(
             ),
         });
     }
+
+    let act_dtype = vae_slot_act_dtype(
+        ops,
+        &["encoder.conv_in.weight", "quant_conv.weight"],
+        ops.dtype(rgb)?,
+    );
+    let rgb = cast_if_needed(ops, rgb, act_dtype)?;
 
     let enc = ops.sub("encoder");
     let first_c = cfg.block_out_channels[0];
@@ -754,7 +777,12 @@ pub fn autoencoder_kl_decode_ops<'g>(
         });
     }
 
-    let mut z = latent;
+    let act_dtype = vae_slot_act_dtype(
+        ops,
+        &["post_quant_conv.weight", "decoder.conv_in.weight"],
+        ops.dtype(latent)?,
+    );
+    let mut z = cast_if_needed(ops, latent, act_dtype)?;
     if cfg.apply_scaling {
         if (cfg.scaling_factor - 1.0).abs() > 1e-9 {
             z = ops.scale(z, (1.0 / cfg.scaling_factor) as f32)?;
@@ -852,7 +880,7 @@ pub fn flux2_latent_nchw_to_tokens<'g>(
 }
 
 /// Denormalize `[rows*cols, z_c*p*p]` FLUX.2/FLUX.3 tokens via `bn.inv` (when mounted) and
-/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW in `DType::Bf16`.
+/// unpatchify back to `[1, z_c, rows*p, cols*p]` NCHW in the mounted VAE slot's activation dtype.
 pub fn flux2_tokens_to_latent_nchw<'g>(
     ops: &Ops<'g>,
     tokens: Value<'g>,
@@ -881,9 +909,12 @@ pub fn flux2_tokens_to_latent_nchw<'g>(
     {
         grid = ops.batch_norm_2d("bn.inv", grid, 0.0, false)?;
     }
-    if ops.dtype(grid)? != DType::Bf16 {
-        grid = ops.cast(grid, DType::Bf16)?;
-    }
+    let target_dtype = vae_slot_act_dtype(
+        ops,
+        &["post_quant_conv.weight", "decoder.conv_in.weight"],
+        ops.dtype(grid)?,
+    );
+    grid = cast_if_needed(ops, grid, target_dtype)?;
     let p = cfg.patch_size;
     if p == 1 {
         Ok(grid)
@@ -924,23 +955,31 @@ fn is_oom_or_infeasible(err: &AuthorError) -> bool {
     )
 }
 
-/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
-/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
-pub async fn encode_flux2_rgb_adaptive<'r>(
+fn bf16_fallback_slot_if_fp16(
+    req: &Request<'_>,
+    vae_slot: &str,
+    probe_key: &str,
+) -> Option<String> {
+    if req.weight_encoding(Some(vae_slot), probe_key) != Some(WeightEncoding::F16) {
+        return None;
+    }
+    let fb = vae_bf16_fallback_slot(vae_slot);
+    (req.weight_encoding(Some(&fb), probe_key) == Some(WeightEncoding::Bf16)).then_some(fb)
+}
+
+async fn encode_autoencoder_kl_nchw_on_slot<'r>(
     req: &mut Request<'r>,
-    rgb_nchw: HostTensor,
+    rgb_dev: &Tensor<'r>,
     vae_slot: &str,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Tensor<'r>> {
-    cfg.validate()?;
-    let rgb_dev = req.import(rgb_nchw).await?;
     let mut lacked = match req
-        .compute(&rgb_dev, |ops, x| {
-            flux2_vae_encode_tokens(&ops.slot(vae_slot)?, x, cfg)
+        .compute(rgb_dev, |ops, x| {
+            autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x, cfg)
         })
         .await
     {
-        Ok(toks) => return Ok(toks),
+        Ok(latent_nchw) => return Ok(latent_nchw),
         Err(err) if is_oom_or_infeasible(&err) => err,
         Err(err) => return Err(err),
     };
@@ -960,7 +999,7 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
         let ov_lat = (tile_lat / 4).min(16);
         if h_lat == 0 || w_lat == 0 {
             return Err(AuthorError::InvalidShape {
-                op: "encode_flux2_rgb_adaptive".into(),
+                op: "encode_autoencoder_kl_nchw_adaptive".into(),
                 detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
             });
         }
@@ -976,20 +1015,14 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_encode", tiles);
+        let plan = TilePlan::approximate("autoencoder_kl_encode", tiles);
         match req
-            .tile_map(&rgb_dev, &plan, |ops, x_tile| {
+            .tile_map(rgb_dev, &plan, |ops, x_tile| {
                 autoencoder_kl_encode_ops(&ops.slot(vae_slot)?, x_tile, cfg)
             })
             .await
         {
-            Ok(latent_nchw) => {
-                return req
-                    .compute(&latent_nchw, |ops, z| {
-                        flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)
-                    })
-                    .await;
-            }
+            Ok(latent_nchw) => return Ok(latent_nchw),
             Err(err) if is_oom_or_infeasible(&err) => lacked = err,
             Err(err) => return Err(err),
         }
@@ -997,35 +1030,56 @@ pub async fn encode_flux2_rgb_adaptive<'r>(
     Err(lacked)
 }
 
-/// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`], stepping down
-/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM.
-pub async fn decode_flux2_tokens_adaptive<'r>(
+/// Untiled-first on-device raw NCHW `AutoencoderKL` encode (`[1, in_c, H, W]` ->
+/// `[1, latent_c, H/scale, W/scale]` without Flux2 BN or patchification), stepping down to
+/// on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM, and
+/// retrying automatically in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` encode ever
+/// produces non-finite values.
+pub async fn encode_autoencoder_kl_nchw_adaptive<'r>(
     req: &mut Request<'r>,
-    tokens: &Tensor<'r>,
-    rows: usize,
-    cols: usize,
+    rgb_nchw: HostTensor,
     vae_slot: &str,
     cfg: &AutoencoderKlConfig,
 ) -> AuthorResult<Tensor<'r>> {
     cfg.validate()?;
-    let mut lacked = match req
-        .compute(tokens, |ops, z| {
-            flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
-        })
-        .await
+    let rgb_dev = req.import(rgb_nchw).await?;
+    let latent_nchw = encode_autoencoder_kl_nchw_on_slot(req, &rgb_dev, vae_slot, cfg).await?;
+    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "encoder.conv_in.weight")
+        && !req.readback(&latent_nchw).await?.is_finite()
     {
-        Ok(rgb_dev) => return Ok(rgb_dev),
-        Err(err) if is_oom_or_infeasible(&err) => err,
-        Err(err) => return Err(err),
-    };
+        drop(latent_nchw);
+        tracing::warn!(
+            slot = vae_slot,
+            fallback_slot = %fb_slot,
+            "AutoencoderKLFlux2 FP16 encode produced non-finite values; retrying in BF16"
+        );
+        let retry = encode_autoencoder_kl_nchw_on_slot(req, &rgb_dev, &fb_slot, cfg).await?;
+        if !req.readback(&retry).await?.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "encode_autoencoder_kl_nchw_adaptive".into(),
+                detail: "AutoencoderKLFlux2 encode produced non-finite values in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
+    }
+    Ok(latent_nchw)
+}
 
-    let unpatched_dev = req
-        .compute(tokens, |ops, z| {
-            flux2_tokens_to_latent_nchw(&ops.slot(vae_slot)?, z, rows, cols, cfg)
-        })
-        .await?;
-
-    let (h_lat, w_lat) = (rows * cfg.patch_size, cols * cfg.patch_size);
+async fn decode_autoencoder_kl_nchw_tiled<'r>(
+    req: &mut Request<'r>,
+    latent_nchw: &Tensor<'r>,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+    mut lacked: AuthorError,
+) -> AuthorResult<Tensor<'r>> {
+    let shape = latent_nchw.shape();
+    if shape.len() != 4 || shape[2] == 0 || shape[3] == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "decode_autoencoder_kl_nchw_tiled".into(),
+            detail: format!("expected non-empty 4D NCHW latent, got {shape:?}"),
+        });
+    }
+    let (h_lat, w_lat) = (shape[2], shape[3]);
     let scale = cfg.decoder_spatial_scale_factor();
     let max_lat = h_lat.max(w_lat);
     let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
@@ -1037,14 +1091,16 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
         log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
         (attempt, tried) = (attempt + 1, next);
         let ov_lat = (tile_lat / 4).min(16);
-        if h_lat == 0 || w_lat == 0 {
-            return Err(AuthorError::InvalidShape {
-                op: "decode_flux2_tokens_adaptive".into(),
-                detail: format!("non-zero latent dims required, got {h_lat}x{w_lat}"),
-            });
-        }
-        let y_spans = tile_spans_1d(h_lat, tile_lat.min(h_lat), ov_lat.min(tile_lat.saturating_sub(1)));
-        let x_spans = tile_spans_1d(w_lat, tile_lat.min(w_lat), ov_lat.min(tile_lat.saturating_sub(1)));
+        let y_spans = tile_spans_1d(
+            h_lat,
+            tile_lat.min(h_lat),
+            ov_lat.min(tile_lat.saturating_sub(1)),
+        );
+        let x_spans = tile_spans_1d(
+            w_lat,
+            tile_lat.min(w_lat),
+            ov_lat.min(tile_lat.saturating_sub(1)),
+        );
         let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
         for &(y, th) in &y_spans {
             for &(x, tw) in &x_spans {
@@ -1055,9 +1111,9 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
                 ));
             }
         }
-        let plan = TilePlan::approximate("flux2_vae_decode", tiles);
+        let plan = TilePlan::approximate("autoencoder_kl_decode", tiles);
         match req
-            .tile_map(&unpatched_dev, &plan, |ops, z_tile| {
+            .tile_map(latent_nchw, &plan, |ops, z_tile| {
                 autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z_tile, cfg)
             })
             .await
@@ -1068,6 +1124,158 @@ pub async fn decode_flux2_tokens_adaptive<'r>(
         }
     }
     Err(lacked)
+}
+
+async fn decode_autoencoder_kl_nchw_on_slot<'r>(
+    req: &mut Request<'r>,
+    latent_nchw: &Tensor<'r>,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<HostTensor> {
+    let rgb_dev = match req
+        .compute(latent_nchw, |ops, z| {
+            autoencoder_kl_decode_ops(&ops.slot(vae_slot)?, z, cfg)
+        })
+        .await
+    {
+        Ok(rgb_dev) => rgb_dev,
+        Err(err) if is_oom_or_infeasible(&err) => {
+            decode_autoencoder_kl_nchw_tiled(req, latent_nchw, vae_slot, cfg, err).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let host = req.readback(&rgb_dev).await?;
+    drop(rgb_dev);
+    Ok(host)
+}
+
+/// Untiled-first on-device raw NCHW `AutoencoderKL` decode (`[1, latent_c, h_lat, w_lat]` ->
+/// `[1, out_c, H, W]` [`HostTensor`] without Flux2 BN or unpatchification), stepping down to
+/// on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM, and
+/// automatically retrying in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` decode ever
+/// produces non-finite values.
+pub async fn decode_autoencoder_kl_nchw_adaptive<'r>(
+    req: &mut Request<'r>,
+    latent_nchw: &Tensor<'r>,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<HostTensor> {
+    cfg.validate()?;
+    let shape = latent_nchw.shape();
+    if shape.len() != 4 || shape[2] == 0 || shape[3] == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "decode_autoencoder_kl_nchw_adaptive".into(),
+            detail: format!("expected non-empty 4D NCHW latent, got {shape:?}"),
+        });
+    }
+    let host = decode_autoencoder_kl_nchw_on_slot(req, latent_nchw, vae_slot, cfg).await?;
+    if host.is_finite() {
+        return Ok(host);
+    }
+    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight") {
+        tracing::warn!(
+            slot = vae_slot,
+            fallback_slot = %fb_slot,
+            "AutoencoderKLFlux2 FP16 decode produced non-finite pixels; retrying in BF16"
+        );
+        let retry = decode_autoencoder_kl_nchw_on_slot(req, latent_nchw, &fb_slot, cfg).await?;
+        if !retry.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "decode_autoencoder_kl_nchw_adaptive".into(),
+                detail: "AutoencoderKLFlux2 decode produced non-finite pixels in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
+    }
+    Err(AuthorError::InvalidOp {
+        op: "decode_autoencoder_kl_nchw_adaptive".into(),
+        detail: "AutoencoderKLFlux2 decode produced non-finite pixels".into(),
+    })
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` encode inside a [`Request<'r>`], stepping down
+/// to on-device feathered tiles (`req.tile_map`) ONLY if an extreme VRAM cap triggers OOM,
+/// retrying in `BF16` on non-finite FP16 activations, and returning `DType::Bf16` DiT tokens.
+pub async fn encode_flux2_rgb_adaptive<'r>(
+    req: &mut Request<'r>,
+    rgb_nchw: HostTensor,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<Tensor<'r>> {
+    let latent_nchw = encode_autoencoder_kl_nchw_adaptive(req, rgb_nchw, vae_slot, cfg).await?;
+    req.compute(&latent_nchw, |ops, z| {
+        let toks = flux2_latent_nchw_to_tokens(&ops.slot(vae_slot)?, z, cfg)?;
+        cast_if_needed(ops, toks, DType::Bf16)
+    })
+    .await
+}
+
+async fn decode_flux2_tokens_on_slot<'r>(
+    req: &mut Request<'r>,
+    tokens: &Tensor<'r>,
+    rows: usize,
+    cols: usize,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<HostTensor> {
+    let rgb_dev = match req
+        .compute(tokens, |ops, z| {
+            flux2_vae_decode_tokens(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+        })
+        .await
+    {
+        Ok(rgb_dev) => rgb_dev,
+        Err(err) if is_oom_or_infeasible(&err) => {
+            let unpatched_dev = req
+                .compute(tokens, |ops, z| {
+                    flux2_tokens_to_latent_nchw(&ops.slot(vae_slot)?, z, rows, cols, cfg)
+                })
+                .await?;
+            decode_autoencoder_kl_nchw_tiled(req, &unpatched_dev, vae_slot, cfg, err).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let host = req.readback(&rgb_dev).await?;
+    drop(rgb_dev);
+    Ok(host)
+}
+
+/// Untiled-first on-device `AutoencoderKLFlux2` decode inside a [`Request<'r>`] returning a
+/// finite [`HostTensor`], stepping down to on-device feathered tiles (`req.tile_map`) ONLY if an
+/// extreme VRAM cap triggers OOM, and automatically retrying in `BF16` via
+/// [`vae_bf16_fallback_slot`] if an `FP16` decode ever produces non-finite pixels.
+pub async fn decode_flux2_tokens_adaptive<'r>(
+    req: &mut Request<'r>,
+    tokens: &Tensor<'r>,
+    rows: usize,
+    cols: usize,
+    vae_slot: &str,
+    cfg: &AutoencoderKlConfig,
+) -> AuthorResult<HostTensor> {
+    cfg.validate()?;
+    let host = decode_flux2_tokens_on_slot(req, tokens, rows, cols, vae_slot, cfg).await?;
+    if host.is_finite() {
+        return Ok(host);
+    }
+    if let Some(fb_slot) = bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight") {
+        tracing::warn!(
+            slot = vae_slot,
+            fallback_slot = %fb_slot,
+            "AutoencoderKLFlux2 FP16 token decode produced non-finite pixels; retrying in BF16"
+        );
+        let retry = decode_flux2_tokens_on_slot(req, tokens, rows, cols, &fb_slot, cfg).await?;
+        if !retry.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "decode_flux2_tokens_adaptive".into(),
+                detail: "AutoencoderKLFlux2 decode produced non-finite pixels in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
+    }
+    Err(AuthorError::InvalidOp {
+        op: "decode_flux2_tokens_adaptive".into(),
+        detail: "AutoencoderKLFlux2 decode produced non-finite pixels".into(),
+    })
 }
 
 fn shape_nchw_ops<'g>(ops: &Ops<'g>, x: Value<'g>, op: &str) -> AuthorResult<[usize; 4]> {
@@ -1158,40 +1366,60 @@ fn mid_attention_ops<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tensorfs::format::{Body, Location};
-    use strassen::author::MemoryWeightResolver;
+    use crate::fixture::convert_bytes_to_bf16;
+    use crate::vae::tests::block_on_ready;
+    use strassen::SmArch;
+    use strassen::author::facade::{SessionRequestHost, with_request};
+    use strassen::author::{
+        AuthorSession, MemoryWeightResolver, OperationId, ProbeWeightResolver, RequestSpec,
+        derive_manifest_from_graph,
+    };
+    use strassen::engine::Engine;
     use strassen::exec::{
         ExecTarget, HardwareBudget, TensorDesc, bind_cuda_plan, compile_plan_ladder_prepared,
     };
     use strassen::{DType, Layout};
+    use tensorfs::format::{Body, Location, Tensor as CozyTensor};
 
-    fn add_wb(r: &mut MemoryWeightResolver, key: &str, w_shape: Vec<usize>, b_dim: usize) {
-        r.insert_bf16("model", format!("{key}.weight"), w_shape)
+    fn add_wb(
+        r: &mut MemoryWeightResolver,
+        enc: WeightEncoding,
+        key: &str,
+        w_shape: Vec<usize>,
+        b_dim: usize,
+    ) {
+        r.insert_shaped("model", format!("{key}.weight"), w_shape, enc)
             .unwrap();
-        r.insert_bf16("model", format!("{key}.bias"), vec![b_dim])
+        r.insert_shaped("model", format!("{key}.bias"), vec![b_dim], enc)
             .unwrap();
     }
 
-    fn add_resnet(r: &mut MemoryWeightResolver, pfx: &str, ic: usize, oc: usize) {
-        add_wb(r, &format!("{pfx}.norm1"), vec![ic], ic);
-        add_wb(r, &format!("{pfx}.conv1"), vec![oc, ic, 3, 3], oc);
-        add_wb(r, &format!("{pfx}.norm2"), vec![oc], oc);
-        add_wb(r, &format!("{pfx}.conv2"), vec![oc, oc, 3, 3], oc);
+    fn add_resnet(
+        r: &mut MemoryWeightResolver,
+        enc: WeightEncoding,
+        pfx: &str,
+        ic: usize,
+        oc: usize,
+    ) {
+        add_wb(r, enc, &format!("{pfx}.norm1"), vec![ic], ic);
+        add_wb(r, enc, &format!("{pfx}.conv1"), vec![oc, ic, 3, 3], oc);
+        add_wb(r, enc, &format!("{pfx}.norm2"), vec![oc], oc);
+        add_wb(r, enc, &format!("{pfx}.conv2"), vec![oc, oc, 3, 3], oc);
         if ic != oc {
-            add_wb(r, &format!("{pfx}.conv_shortcut"), vec![oc, ic, 1, 1], oc);
+            add_wb(r, enc, &format!("{pfx}.conv_shortcut"), vec![oc, ic, 1, 1], oc);
         }
     }
 
-    fn add_mid(r: &mut MemoryWeightResolver, pfx: &str, c: usize) {
-        add_resnet(r, &format!("{pfx}.resnets.0"), c, c);
-        add_wb(r, &format!("{pfx}.attentions.0.group_norm"), vec![c], c);
+    fn add_mid(r: &mut MemoryWeightResolver, enc: WeightEncoding, pfx: &str, c: usize) {
+        add_resnet(r, enc, &format!("{pfx}.resnets.0"), c, c);
+        add_wb(r, enc, &format!("{pfx}.attentions.0.group_norm"), vec![c], c);
         for leaf in ["to_q", "to_k", "to_v", "to_out.0"] {
-            add_wb(r, &format!("{pfx}.attentions.0.{leaf}"), vec![c, c], c);
+            add_wb(r, enc, &format!("{pfx}.attentions.0.{leaf}"), vec![c, c], c);
         }
-        add_resnet(r, &format!("{pfx}.resnets.1"), c, c);
+        add_resnet(r, enc, &format!("{pfx}.resnets.1"), c, c);
     }
 
-    fn populate_tiny_vae(cfg: &AutoencoderKlConfig) -> MemoryWeightResolver {
+    fn populate_tiny_vae(cfg: &AutoencoderKlConfig, enc: WeightEncoding) -> MemoryWeightResolver {
         let mut r = MemoryWeightResolver::new();
         let (ec, dc) = (
             &cfg.block_out_channels,
@@ -1200,6 +1428,7 @@ mod tests {
         let two_z = cfg.latent_channels * 2;
         add_wb(
             &mut r,
+            enc,
             "encoder.conv_in",
             vec![ec[0], cfg.in_channels, 3, 3],
             ec[0],
@@ -1209,6 +1438,7 @@ mod tests {
             for j in 0..cfg.layers_per_block {
                 add_resnet(
                     &mut r,
+                    enc,
                     &format!("encoder.down_blocks.{i}.resnets.{j}"),
                     if j == 0 { prev } else { oc },
                     oc,
@@ -1217,6 +1447,7 @@ mod tests {
             if i + 1 < ec.len() {
                 add_wb(
                     &mut r,
+                    enc,
                     &format!("encoder.down_blocks.{i}.downsamplers.0.conv"),
                     vec![oc, oc, 3, 3],
                     oc,
@@ -1225,29 +1456,37 @@ mod tests {
             prev = oc;
         }
         let last_e = *ec.last().unwrap();
-        add_mid(&mut r, "encoder.mid_block", last_e);
-        add_wb(&mut r, "encoder.conv_norm_out", vec![last_e], last_e);
-        add_wb(&mut r, "encoder.conv_out", vec![two_z, last_e, 3, 3], two_z);
+        add_mid(&mut r, enc, "encoder.mid_block", last_e);
+        add_wb(&mut r, enc, "encoder.conv_norm_out", vec![last_e], last_e);
+        add_wb(
+            &mut r,
+            enc,
+            "encoder.conv_out",
+            vec![two_z, last_e, 3, 3],
+            two_z,
+        );
         if cfg.has_quant_conv {
-            add_wb(&mut r, "quant_conv", vec![two_z, two_z, 1, 1], two_z);
+            add_wb(&mut r, enc, "quant_conv", vec![two_z, two_z, 1, 1], two_z);
         }
         if cfg.has_post_quant_conv {
             let z = cfg.latent_channels;
-            add_wb(&mut r, "post_quant_conv", vec![z, z, 1, 1], z);
+            add_wb(&mut r, enc, "post_quant_conv", vec![z, z, 1, 1], z);
         }
         let rev_d: Vec<usize> = dc.iter().copied().rev().collect();
         add_wb(
             &mut r,
+            enc,
             "decoder.conv_in",
             vec![rev_d[0], cfg.latent_channels, 3, 3],
             rev_d[0],
         );
-        add_mid(&mut r, "decoder.mid_block", rev_d[0]);
+        add_mid(&mut r, enc, "decoder.mid_block", rev_d[0]);
         prev = rev_d[0];
         for (i, &oc) in rev_d.iter().enumerate() {
             for j in 0..(cfg.layers_per_block + 1) {
                 add_resnet(
                     &mut r,
+                    enc,
                     &format!("decoder.up_blocks.{i}.resnets.{j}"),
                     if j == 0 { prev } else { oc },
                     oc,
@@ -1256,6 +1495,7 @@ mod tests {
             if i + 1 < rev_d.len() {
                 add_wb(
                     &mut r,
+                    enc,
                     &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
                     vec![oc, oc, 3, 3],
                     oc,
@@ -1264,9 +1504,10 @@ mod tests {
             prev = oc;
         }
         let bot_d = *rev_d.last().unwrap();
-        add_wb(&mut r, "decoder.conv_norm_out", vec![bot_d], bot_d);
+        add_wb(&mut r, enc, "decoder.conv_norm_out", vec![bot_d], bot_d);
         add_wb(
             &mut r,
+            enc,
             "decoder.conv_out",
             vec![cfg.out_channels, bot_d, 3, 3],
             cfg.out_channels,
@@ -1303,7 +1544,6 @@ mod tests {
             batch_norm_eps: 1e-4,
             patch_size: 2,
         };
-        let resolver = populate_tiny_vae(&cfg);
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30,
             vram_cap_bytes: None,
@@ -1311,38 +1551,54 @@ mod tests {
             steps: 1,
             block_compute_ms_hint: 1.0,
         };
-        let check_sm120 = |graph: &strassen::OpGraph, expect_shape: &[usize]| {
-            assert_eq!(
-                graph.value_desc(graph.outputs[0]).unwrap().shape,
-                expect_shape
-            );
-            let ladder =
-                compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
-                    .expect("AutoencoderKL plans on sm_120");
-            for plan in ladder.plans().unwrap() {
-                bind_cuda_plan(graph, plan).expect("every AutoencoderKL op binds on sm_120");
-            }
-        };
+        for (enc, act_dt, expect_conv_kernel) in [
+            (WeightEncoding::F16, DType::Fp16, "cudnn_conv2d_f16_ex"),
+            (WeightEncoding::Bf16, DType::Bf16, "cudnn_conv2d_bf16_ex"),
+        ] {
+            let resolver = populate_tiny_vae(&cfg, enc);
+            let check_sm120 = |graph: &strassen::OpGraph, expect_shape: &[usize]| {
+                assert_eq!(
+                    graph.value_desc(graph.outputs[0]).unwrap().shape,
+                    expect_shape
+                );
+                let ladder = compile_plan_ladder_prepared(graph, ExecTarget::Sm120, &budget, |_, _| {
+                    Ok(1 << 20)
+                })
+                .expect("AutoencoderKL plans on sm_120");
+                let primary = ladder.primary().unwrap();
+                assert!(
+                    primary
+                        .arena
+                        .kernel_choices
+                        .iter()
+                        .any(|c| c.kernel_id == expect_conv_kernel),
+                    "expected {expect_conv_kernel} in planned kernels for {act_dt}"
+                );
+                for plan in ladder.plans().unwrap() {
+                    bind_cuda_plan(graph, plan).expect("every AutoencoderKL op binds on sm_120");
+                }
+            };
 
-        let rgb = TensorDesc::new(vec![1, 3, 8, 8], DType::Bf16, Layout::Nchw);
-        let enc_graph = Ops::record(&[("rgb", rgb.clone())], &resolver, |ops, xs| {
-            autoencoder_kl_encode_ops(ops, xs[0], &cfg)
-        })
-        .expect("AutoencoderKL encode ops records cleanly");
-        check_sm120(&enc_graph, &[1, 4, 4, 4]);
+            let rgb = TensorDesc::new(vec![1, 3, 8, 8], act_dt, Layout::Nchw);
+            let enc_graph = Ops::record(&[("rgb", rgb.clone())], &resolver, |ops, xs| {
+                autoencoder_kl_encode_ops(ops, xs[0], &cfg)
+            })
+            .expect("AutoencoderKL encode ops records cleanly");
+            check_sm120(&enc_graph, &[1, 4, 4, 4]);
 
-        let flux2_enc = Ops::record(&[("rgb", rgb)], &resolver, |ops, xs| {
-            flux2_vae_encode_tokens(ops, xs[0], &cfg)
-        })
-        .expect("Flux2 encode tokens records cleanly");
-        check_sm120(&flux2_enc, &[4, 16]);
+            let flux2_enc = Ops::record(&[("rgb", rgb)], &resolver, |ops, xs| {
+                flux2_vae_encode_tokens(ops, xs[0], &cfg)
+            })
+            .expect("Flux2 encode tokens records cleanly");
+            check_sm120(&flux2_enc, &[4, 16]);
 
-        let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
-        let flux2_dec = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| {
-            flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)
-        })
-        .expect("Flux2 decode tokens records cleanly");
-        check_sm120(&flux2_dec, &[1, 3, 8, 8]);
+            let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
+            let flux2_dec = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| {
+                flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)
+            })
+            .expect("Flux2 decode tokens records cleanly");
+            check_sm120(&flux2_dec, &[1, 3, 8, 8]);
+        }
     }
 
     #[test]
@@ -1475,32 +1731,50 @@ mod tests {
         let cfg = mount_autoencoder_kl_slot(&store, "vae", ck, "vae").unwrap();
         assert!(cfg.has_batch_norm);
 
-        // Plain F32 non-BN weights converted to BF16 overrides.
+        // Flux2 primary slot lazily aligns all non-BN dense weights to F16 (`cr-709`).
         assert_eq!(
             store.resolve("vae", "decoder.conv_out.weight").unwrap().encoding,
+            WeightEncoding::F16
+        );
+        assert_eq!(
+            store.resolve("vae", "encoder.conv_in.weight").unwrap().encoding,
+            WeightEncoding::F16
+        );
+        assert_eq!(
+            store.read_f32("vae", "decoder.conv_out.weight").unwrap(),
+            vec![1.0_f32, -2.5, 3.25, 0.5]
+        );
+        assert_eq!(
+            store.read_f32("vae", "decoder.conv_out.bias").unwrap(),
+            vec![0.25_f32, 4.0]
+        );
+        // Lazy BF16 fallback slot converts F32 directly to BF16 and preserves BF16 verbatim.
+        let fb = vae_bf16_fallback_slot("vae");
+        assert_eq!(
+            store.resolve(&fb, "decoder.conv_out.weight").unwrap().encoding,
             WeightEncoding::Bf16
         );
         assert_eq!(
-            store.load_weight_bytes("vae", "decoder.conv_out.weight").unwrap(),
+            store.load_weight_bytes(&fb, "decoder.conv_out.weight").unwrap(),
             convert_bytes_to_bf16("F32", &f32_a).unwrap()
         );
         assert_eq!(
-            store.load_weight_bytes("vae", "decoder.conv_out.bias").unwrap(),
-            convert_bytes_to_bf16("F32", &f32_b).unwrap()
-        );
-        // BF16 weights preserved verbatim.
-        assert_eq!(
-            store.load_weight_bytes("vae", "encoder.conv_in.weight").unwrap(),
+            store.load_weight_bytes(&fb, "encoder.conv_in.weight").unwrap(),
             bf16_keep
         );
-        // BN forward and inverse F32 overrides populated.
-        assert_eq!(
-            store.resolve("vae", "bn.inv.weight").unwrap().encoding,
-            WeightEncoding::F32
-        );
-        let inv_w = store.load_weight_bytes("vae", "bn.inv.weight").unwrap();
-        let inv_w0 = f32::from_le_bytes(inv_w[..4].try_into().unwrap());
-        assert!((inv_w0 - 2.0_f32).abs() < 1e-4, "expected sqrt(3.9999+1e-4)=2.0, got {inv_w0}");
+        // BN forward and inverse F32 overrides populated in BOTH primary and fallback slots.
+        for s in ["vae", fb.as_str()] {
+            assert_eq!(
+                store.resolve(s, "bn.inv.weight").unwrap().encoding,
+                WeightEncoding::F32
+            );
+            let inv_w = store.load_weight_bytes(s, "bn.inv.weight").unwrap();
+            let inv_w0 = f32::from_le_bytes(inv_w[..4].try_into().unwrap());
+            assert!(
+                (inv_w0 - 2.0_f32).abs() < 1e-4,
+                "slot {s}: expected sqrt(3.9999+1e-4)=2.0, got {inv_w0}"
+            );
+        }
     }
 
     #[test]
@@ -1541,13 +1815,13 @@ mod tests {
         );
         assert!(inferred.has_batch_norm);
 
-        // 4-channel Flux2 encode + decode graphs record & bind cleanly on sm_120.
+        // 4-channel Flux2 encode + decode graphs record & bind cleanly on sm_120 in FP16.
         let cfg = AutoencoderKlConfig {
             in_channels: 4, latent_channels: 4, out_channels: 4,
             block_out_channels: vec![8, 16], decoder_block_out_channels: None,
             layers_per_block: 1, norm_num_groups: 4, ..AutoencoderKlConfig::flux2()
         };
-        let resolver = populate_tiny_vae(&cfg);
+        let resolver = populate_tiny_vae(&cfg, WeightEncoding::F16);
         let budget = HardwareBudget {
             usable_vram_bytes: 1 << 30, vram_cap_bytes: None,
             pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0,
@@ -1559,11 +1833,124 @@ mod tests {
                 bind_cuda_plan(g, plan).unwrap();
             }
         };
-        let rgba = TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw);
+        let rgba = TensorDesc::new(vec![1, 4, 8, 8], DType::Fp16, Layout::Nchw);
         let enc_g = Ops::record(&[("rgba", rgba)], &resolver, |ops, xs| flux2_vae_encode_tokens(ops, xs[0], &cfg)).unwrap();
         check_sm120(&enc_g, &[4, 16]);
         let toks = TensorDesc::contiguous(vec![4, 16], DType::F32);
         let dec_g = Ops::record(&[("tokens", toks)], &resolver, |ops, xs| flux2_vae_decode_tokens(ops, xs[0], 2, 2, &cfg)).unwrap();
         check_sm120(&dec_g, &[1, 4, 8, 8]);
+    }
+
+    #[test]
+    fn flux2_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
+        let cfg = AutoencoderKlConfig {
+            in_channels: 3,
+            latent_channels: 2,
+            out_channels: 3,
+            block_out_channels: vec![4],
+            decoder_block_out_channels: None,
+            layers_per_block: 1,
+            norm_num_groups: 2,
+            norm_eps: 1e-6,
+            scaling_factor: 1.0,
+            shift_factor: 0.0,
+            has_quant_conv: true,
+            has_post_quant_conv: true,
+            apply_scaling: true,
+            has_batch_norm: false,
+            batch_norm_eps: 1e-4,
+            patch_size: 1,
+        };
+        let enc_probe = Ops::record(
+            &[("x", TensorDesc::new(vec![1, 3, 2, 2], DType::F32, Layout::Nchw))],
+            &ProbeWeightResolver,
+            |ops, xs| autoencoder_kl_encode_ops(ops, xs[0], &cfg),
+        )
+        .unwrap();
+        let dec_probe = Ops::record(
+            &[("z", TensorDesc::new(vec![1, 2, 2, 2], DType::F32, Layout::Nchw))],
+            &ProbeWeightResolver,
+            |ops, xs| autoencoder_kl_decode_ops(ops, xs[0], &cfg),
+        )
+        .unwrap();
+
+        let store = CheckpointWeightStore::new();
+        for g in [&enc_probe, &dec_probe] {
+            for w in derive_manifest_from_graph(g, |_| false).unwrap().weights {
+                let shape = w.shape.to_vec();
+                let n: usize = shape.iter().product();
+                // Large conv_in gain causes 100.0 * 1000.0 = 100_000.0 (> FP16 max 65,504 -> +Inf),
+                // turning GroupNorm into NaN in FP16 while BF16 stays finite!
+                let val = if w.key == "encoder.conv_in.weight" || w.key == "decoder.conv_in.weight" {
+                    1000.0_f32
+                } else if w.key == "post_quant_conv.weight" || w.key == "quant_conv.weight" {
+                    1.0_f32
+                } else if w.key.contains("norm") && w.key.ends_with(".weight") {
+                    1.0_f32
+                } else if w.key.ends_with(".bias") {
+                    0.0_f32
+                } else {
+                    0.05_f32
+                };
+                store.insert_f32("vae", &w.key, shape, &vec![val; n]).unwrap();
+            }
+        }
+        store
+            .mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |_| true)
+            .unwrap();
+        store
+            .mount_cast_slot("vae", "vae", WeightEncoding::F16, |_| true)
+            .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 256 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 0.1,
+        };
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(1, OperationId::new("test", "flux2_fb"), budget),
+        );
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+
+        let (fp16_dec_raw_finite, dec_host, enc_host) = with_request(&mut host, |req| {
+            let z_dev = block_on_ready(
+                req.import(
+                    HostTensor::from_f32(&[100.0_f32; 8], [1, 2, 2, 2])?.with_layout(Layout::Nchw),
+                ),
+            )?;
+            // 1. Confirm raw FP16 decode genuinely overflows to non-finite.
+            let raw_fp16 = block_on_ready(req.compute(&z_dev, |ops, z| {
+                autoencoder_kl_decode_ops(&ops.slot("vae")?, z, &cfg)
+            }))?;
+            let raw_finite = block_on_ready(req.readback(&raw_fp16))?.is_finite();
+
+            // 2. Adaptive decode automatically retries on `vae_bf16` and returns finite BF16 output.
+            let dec_out = block_on_ready(decode_autoencoder_kl_nchw_adaptive(
+                req, &z_dev, "vae", &cfg,
+            ))?;
+
+            // 3. Adaptive encode also detects FP16 overflow and retries on `vae_bf16`.
+            let rgb_ht =
+                HostTensor::from_f32(&[100.0_f32; 12], [1, 3, 2, 2])?.with_layout(Layout::Nchw);
+            let enc_dev = block_on_ready(encode_autoencoder_kl_nchw_adaptive(
+                req, rgb_ht, "vae", &cfg,
+            ))?;
+            let enc_out = block_on_ready(req.readback(&enc_dev))?;
+            Ok::<_, AuthorError>((raw_finite, dec_out, enc_out))
+        })
+        .unwrap();
+
+        assert!(
+            !fp16_dec_raw_finite,
+            "synthetic overflow test must genuinely overflow FP16 before fallback"
+        );
+        assert_eq!(dec_host.dtype(), DType::Bf16);
+        assert!(dec_host.is_finite(), "BF16 fallback decode must be finite");
+        assert_eq!(enc_host.dtype(), DType::Bf16);
+        assert!(enc_host.is_finite(), "BF16 fallback encode must be finite");
     }
 }

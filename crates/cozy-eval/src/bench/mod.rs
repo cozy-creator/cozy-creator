@@ -24,6 +24,7 @@ pub mod runners;
 pub mod schema;
 pub mod serve;
 mod stages;
+mod words;
 
 pub use cache::{
     BenchCache, CacheCounts, CacheStatus, comfy_cache_key, cozy_cache_key,

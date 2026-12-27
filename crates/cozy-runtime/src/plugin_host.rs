@@ -35,9 +35,10 @@ use strassen_model::{
     validate_author_request_policy, validate_quant_policy,
 };
 use tensorfs::format::{
-    COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_MINIMAX_H3_DIT,
-    COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT, COZY_ARCH_QWEN_IMAGE_2_DIT,
-    COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header, V2_REQUIRED_ERROR,
+    COZY_ARCH_BIREFNET, COZY_ARCH_FLUX3_KLEIN_DIT, COZY_ARCH_IDEOGRAM_4_6_DIT,
+    COZY_ARCH_MINIMAX_H3_DIT, COZY_ARCH_MINIMAX_H3_IMAGE_DIT, COZY_ARCH_P_H3_IMAGE_DIT,
+    COZY_ARCH_QWEN_IMAGE_2_DIT, COZY_ARCH_RELAYVSR_WAN, COZY_ARCH_SEEDVR2_DIT, Component, Header,
+    V2_REQUIRED_ERROR,
 };
 use thiserror::Error;
 
@@ -128,6 +129,8 @@ impl PluginRegistry {
             .expect("built-in birefnet EntrypointPackage registration must never collide");
         reg.register_package(flux_3_klein::package())
             .expect("built-in flux_3_klein EntrypointPackage registration must never collide");
+        reg.register_package(ideogram_4_6::package())
+            .expect("built-in ideogram_4_6 EntrypointPackage registration must never collide");
         reg.register_package(qwen_image_2::package())
             .expect("built-in qwen_image_2 EntrypointPackage registration must never collide");
         reg.register_package(minimax_h3::video_package())
@@ -564,6 +567,8 @@ fn expected_v2_dit_arch(spec: &ModelSpec) -> Option<&'static str> {
     use cozy_model_catalog::models;
     if spec.id == models::flux_3_klein::SPEC.id {
         Some(COZY_ARCH_FLUX3_KLEIN_DIT)
+    } else if spec.id == models::ideogram_4_6::SPEC.id {
+        Some(COZY_ARCH_IDEOGRAM_4_6_DIT)
     } else if spec.id == models::qwen_image_2::SPEC.id {
         Some(COZY_ARCH_QWEN_IMAGE_2_DIT)
     } else if spec.id == models::minimax_h3::SPEC.id {
@@ -585,6 +590,10 @@ fn resolve_v2_component(header: &Header, comp: &Component) -> Result<Option<Reso
         COZY_ARCH_FLUX3_KLEIN_DIT => {
             let cfg = flux_3_klein::Flux3KleinConfig::from_config(comp)?;
             ResolvedCheckpoint::new("flux3-klein", cfg.variant_name(), comp.name.clone())
+        }
+        COZY_ARCH_IDEOGRAM_4_6_DIT => {
+            let cfg = ideogram_4_6::Ideogram46Config::from_config(comp)?;
+            ResolvedCheckpoint::new("ideogram-4-6", cfg.variant_name(), comp.name.clone())
         }
         COZY_ARCH_QWEN_IMAGE_2_DIT => {
             let cfg = qwen_image_2::QwenImage2Config::from_config(comp)
@@ -3232,6 +3241,8 @@ mod tests {
             ("_/minimax-h3-image", "generate"),
             ("_/p-h3-image", "generate"),
             ("_/p-h3-image", "upscale"),
+            ("_/ideogram-4-6", "generate"),
+            ("_/ideogram-4-6", "image"),
         ] {
             assert!(
                 host.registry().operations().get(pkg, op).is_some(),

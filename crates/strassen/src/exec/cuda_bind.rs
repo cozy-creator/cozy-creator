@@ -8,8 +8,8 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
-    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
@@ -64,7 +64,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
         "cudnn_conv2d_bf16_ex" => (OpTag::Conv2d, BF16),
-        "cudnn_conv2d_f16" => (OpTag::Conv2d, FP16),
+        "cudnn_conv2d_f16_ex" => (OpTag::Conv2d, FP16),
         "cuda_backend::conv2d_f32" => (OpTag::Conv2d, F32),
         "cudnn_conv3d_bf16_ex" | "conv3d_bf16" => (OpTag::Conv3d, BF16),
         "cudnn_conv3d_f16_ex" | "conv3d_f16" => (OpTag::Conv3d, FP16),
@@ -1327,20 +1327,30 @@ fn check_operands(
             check_weight(weight, x.dtype, out_channels * per_out)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
-        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
-            ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
-                format!("causal_conv3d takes 1 or 2 inputs and gives 1 output, got {} and {}", ins.len(), outs.len())
+        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
+            let given = usize::from(padding.before == FramesBefore::Given);
+            ensure((1 + given..=2 + given).contains(&ins.len()) && outs.len() == 1 + usize::from(*keep > 0), || {
+                format!("causal_conv3d with {:?} got {} inputs and {} outputs", padding.before, ins.len(), outs.len())
             })?;
             let (x, y) = (ins[0], outs[0]);
-            let expect = crate::exec::graph::causal_conv3d_shape(&x.shape, *out_channels, *kernel, *stride, *front, *edges);
-            ensure(
-                x.layout == Layout::Contiguous && x.shape.last() == Some(in_channels) && x.dtype == y.dtype && expect.as_ref() == Some(&y.shape),
-                || format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape),
-            )?;
-            if let Some(sum) = ins.get(1) {
-                same(sum, y, "causal_conv3d's second input")?;
+            let before = (given == 1).then(|| ins[1]);
+            let expect = causal_conv3d_shapes(&x.shape, before.map(|b| b.shape.as_slice()), *out_channels, *kernel, *stride, *padding);
+            let Some((read, _)) = expect.filter(|(read, out)| {
+                x.layout == Layout::Contiguous && read[4] == *in_channels && x.dtype == y.dtype && *out == y.shape && *keep <= read[1]
+            }) else {
+                return Err(format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape));
+            };
+            let frames = |t: usize| TensorDesc::contiguous(vec![read[0], t, read[2], read[3], read[4]], x.dtype);
+            if let Some(before) = before {
+                same(before, &frames(before.shape[1]), "causal_conv3d's frames before")?;
             }
-            ensure(in_channels.is_multiple_of(8) || norm.is_none() && *edges == [0; 4] && *front == 0, || {
+            if let Some(kept) = outs.get(1) {
+                same(kept, &frames(*keep), "causal_conv3d's kept frames")?;
+            }
+            if let Some(sum) = ins.get(1 + given) {
+                same(sum, y, "causal_conv3d's sum")?;
+            }
+            ensure(in_channels.is_multiple_of(8) || norm.is_none() && read[..] == x.shape, || {
                 format!("{in_channels} channels can't be padded with channels last: not a multiple of 8")
             })?;
             if let Some(norm) = norm {

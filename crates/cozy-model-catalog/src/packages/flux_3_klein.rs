@@ -33,7 +33,6 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     weights_output("nvfp4"),
     weights_output("q4_k"),
     weights_output("q8_0"),
-    weights_output("svdq-nvfp4"),
     weights_output("w4a8"),
 ];
 
@@ -132,7 +131,7 @@ const RECIPES: &[RecipeSpec] = &[
         name: "drafter_head",
         lane: "bf16",
         export: "DRAFTER_HEAD",
-        fingerprint: "sha256:28fb46a3a6f7dca8ae41fba435bb61e652d7603d10f95ffd9bf8401d7a0b3c8a",
+        fingerprint: "sha256:2c7e56817a7ec57fd5880bf800427a74f948fb2b634c2ed0bb88a0b5188a8108",
         calibrate: None,
         model_class: "Drafter",
         component_use: &[("drafting", &["model"])],
@@ -149,38 +148,33 @@ const RECIPES: &[RecipeSpec] = &[
     },
     klein_quant_recipe(
         "fp8", "fp8", "FP8",
-        "sha256:7df4c3228ddbd70340b44c083587d35de0354c6376959a9fbec0913868e8563c",
+        "sha256:1f6ea04523459fbc15bf458238951e5cb1447b009626bfbfef17e242b9b7d7ef",
         None, "fp8.rowwise", &[("text_encoder.*", "ggml.q8_0")],
     ),
     klein_quant_recipe(
         "int8", "int8", "INT8",
-        "sha256:e84a3c1cc5d990e969285fc43490e6217bb18b43a07cd712bca190586463c405",
+        "sha256:6f50795896764415ed1455afc94832d4907e585cd90bfdddbcfc7f046f36f66f",
         None, "int8.convrot", &[("text_encoder.*", "ggml.q8_0")],
     ),
     klein_quant_recipe(
         "nvfp4", "nvfp4", "NVFP4",
-        "sha256:b801c7bfe72c1e14e5411197fe5e1d07b3c28b00b038cd3cb027c99251f0c044",
+        "sha256:3dec10f48da5cb8ae8314df1ba7061b28be79622b98fa85b387ef7b62db1cd78",
         None, "int8.convrot",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "nvfp4")],
     ),
-    klein_quant_recipe(
-        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
-        "", Some("flux_3_klein.quantize:calibrate"), "int8.convrot",
-        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "svdq.nvfp4")],
-    ),
     upsampler_quant_recipe(
         "upsampler_q8_0", "q8_0", "UPSAMPLER_Q8_0",
-        "sha256:5017481ed5377e422f6cc956f342954154f712228853213505377e10f0bdefbb",
+        "sha256:c03fbacca15ee7f93a012498b93532b1ae57b217c0bdb442c92e228dcc9da4b2",
         &[],
     ),
     upsampler_quant_recipe(
         "upsampler_q4_k", "q4_k", "UPSAMPLER_Q4_K",
-        "sha256:ea542c0d760f1eeac8e7f15e35fc4daec5fc03e712b5ba093d6158c8fcfc1e48",
+        "sha256:d12dd996b976225390a72e582fdff356756613d1e57600db71d1145b820fa8b5",
         &[("model.blk.*.ffn_*", "ggml.q4_k")],
     ),
     klein_quant_recipe(
         "w4a8", "w4a8", "W4A8",
-        "sha256:bf94b2a75917ecb8f4c71458749e6cdafe8dccca34ec8b9ddc010dd63f7fc7d6",
+        "sha256:0a52297a79525d80ae4d0017af3417e18eac42db1ca2991047e630d6adc7df1b",
         None, "int8.convrot",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "w4a8.convrot")],
     ),

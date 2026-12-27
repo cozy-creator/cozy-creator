@@ -11,9 +11,31 @@ use crate::{MediaError, Result};
 
 /// Exact reduced rational number `num / den` (`den > 0`, `gcd(|num|, den) == 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawRational")]
 pub struct Rational {
     num: i64,
     den: i64,
+}
+
+#[derive(Deserialize)]
+struct RawRational {
+    num: i64,
+    den: i64,
+}
+
+impl TryFrom<RawRational> for Rational {
+    type Error = MediaError;
+
+    fn try_from(raw: RawRational) -> Result<Self> {
+        Self::new(raw.num, raw.den)
+    }
+}
+
+impl Default for Rational {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
 impl Rational {
@@ -160,10 +182,14 @@ impl Rational {
         }
     }
 
-    /// Returns `true` when `self.den` divides `denom_divides` and `self` lies in `[-bound, +bound]`.
+    /// Returns `true` when `self` is in canonical reduced form, `self.den` divides `denom_divides`,
+    /// and `self` lies in `[-bound, +bound]`.
     #[inline]
     pub fn is_on_bounded_grid(self, denom_divides: i64, bound: Self) -> bool {
-        self.den > 0
+        let canonical = self.den > 0
+            && ((self.num == 0 && self.den == 1)
+                || gcd_u64(self.num.unsigned_abs(), self.den.unsigned_abs()) == 1);
+        canonical
             && denom_divides > 0
             && denom_divides % self.den == 0
             && self >= -bound
@@ -360,5 +386,15 @@ mod tests {
         assert_eq!("-4/6".parse::<Rational>().unwrap(), Rational::new(-2, 3).unwrap());
         assert_eq!("42".parse::<Rational>().unwrap(), Rational::from_int(42));
         assert!("1/0".parse::<Rational>().is_err());
+
+        // Serde deserialization canonicalizes reduced form and rejects zero / overflow denominators.
+        let r_unreduced: Rational = serde_json::from_str(r#"{"num": 2, "den": 6}"#).unwrap();
+        assert_eq!((r_unreduced.num(), r_unreduced.den()), (1, 3));
+        let r_neg_den: Rational = serde_json::from_str(r#"{"num": 1, "den": -3}"#).unwrap();
+        assert_eq!((r_neg_den.num(), r_neg_den.den()), (-1, 3));
+        let r_zero: Rational = serde_json::from_str(r#"{"num": 0, "den": 5}"#).unwrap();
+        assert_eq!((r_zero.num(), r_zero.den()), (0, 1));
+        assert!(serde_json::from_str::<Rational>(r#"{"num": 1, "den": 0}"#).is_err());
+        assert!(serde_json::from_str::<Rational>(r#"{"num": 1, "den": -9223372036854775808}"#).is_err());
     }
 }

@@ -36,10 +36,14 @@ use strassen::adapter::{AttentionBackend, InferenceProfile};
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect};
-use strassen_media::mux::{Mp4Probe, Mp4Reader, Mp4StreamWriterConfig, Mp4WriteSummary, mux_rgb8_mp4_bytes};
+use strassen_media::mux::{
+    Mp4Probe, Mp4Reader, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
+    mux_rgb8_mp4_bytes,
+};
 use strassen_media::splice::{SpliceAt, splice_video};
-use strassen_media::video::slice_stereo_audio_for_frame_range;
-use strassen_media::video_composite::VideoCompositeReport;
+use strassen_media::video_composite::{
+    VideoCompositeReport, VideoSourceAlignment, recommended_source_alignment,
+};
 use strassen_model::tiled_vae::{
     DistributedMp4Sink, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
     decode_tiled_distributed_to_mp4,
@@ -51,15 +55,16 @@ use strassen_model::{
 use tensorfs::sha256::digest as sha256_digest;
 
 use self::audio::{
-    H3_AUDIO_DEFAULT_HOP, decode_audio_source, decode_audio_stereo_on_request,
-    decode_video_audio_lead_in, encode_audio_condition_on_request,
-    extract_h3_audio_window_at_frame, sound_for_latents, with_source_sound,
+    H3_AUDIO_DEFAULT_HOP, decode_audio_source_range, decode_audio_stereo_on_request,
+    decode_video_audio_lead_in, default_audio_max_seconds, encode_audio_condition_on_request,
+    extract_h3_audio_window_at_frame, locked_audio_clip_window, locked_audio_deliver_offset_s,
+    sound_for_latents, with_source_sound,
 };
 use self::av_context::{
     H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
     finish_context_video_on_request, read_media_raw_bytes,
 };
-use self::composite::{left_out, over_its_source};
+use self::composite::{finalize_bypassed_splicing_mp4, left_out, over_its_source};
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
     unpack_h3_step_checkpoint,
@@ -71,8 +76,8 @@ use self::step_rows::{
 use crate::audio_vae::H3_AUDIO_VAE_SLOT;
 use crate::checkpoints::{H3ReferenceMemoKey, minimax_h3_active_variant_name};
 use crate::continuation::{
-    AUDIO_TICKS, AVContext, CONTEXT_FRAMES, Carry, RETAKE_SUFFIX_FRAMES, RetakePlan,
-    align_context_rows, unprotect_carried,
+    AUDIO_TICKS, AUDIO_TICKS_PER_S, AVContext, CONTEXT_FRAMES, Carry, ContinuationPlan,
+    RETAKE_SUFFIX_FRAMES, Rational, RetakePlan, align_context_rows, unprotect_carried,
 };
 use crate::orbit::{compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config};
 use crate::pdd::AdalnPrunedHostTables;
@@ -323,6 +328,9 @@ pub(crate) struct DecodedRefMedia {
     pub(crate) fps: f64,
     pub(crate) rgb_frames: Vec<u8>,
     pub(crate) audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+    /// Start offset in seconds from which `audio_stereo` was decoded (non-zero for locked
+    /// `<Audio 1>` on pickup / multi-segment shots, `cr-710`).
+    pub(crate) audio_start_s: f64,
 }
 
 pub(crate) fn decode_image_source(src: &MediaSource) -> Result<(u32, u32, Vec<u8>)> {
@@ -407,7 +415,15 @@ pub(crate) fn decode_video_source(
     };
     let fit = match video_for {
         VideoFor::Reference => FrameFit::CoverWithin(H3_MAX_CANVAS_RATIO),
-        VideoFor::Guide(..) => FrameFit::Cover,
+        VideoFor::Guide(dst_w, dst_h) => match Mp4Reader::probe(path).ok() {
+            Some(p)
+                if recommended_source_alignment((p.width, p.height), (dst_w, dst_h))
+                    == VideoSourceAlignment::Stretch =>
+            {
+                FrameFit::Stretch
+            }
+            _ => FrameFit::Cover,
+        },
         VideoFor::Take(..) => FrameFit::Stretch,
     };
     let decoded = decode_video_range_resampled_rgb8(
@@ -431,6 +447,7 @@ pub(crate) fn decode_video_source(
         fps: decoded.fps,
         rgb_frames: decoded.rgb_frames,
         audio_stereo: decoded.audio_stereo,
+        audio_start_s: from_s.max(0.0),
     })
 }
 
@@ -440,6 +457,7 @@ fn decode_all_reference_media(
     canvas_w: u32,
     canvas_h: u32,
     default_short_edge: u32,
+    locked_audio_window: Option<(f64, f64)>,
 ) -> Result<Vec<DecodedRefMedia>> {
     enum ProbedRef {
         PlateOpening,
@@ -559,6 +577,7 @@ fn decode_all_reference_media(
                     fps: f64::from(H3_FPS),
                     rgb_frames: fitted,
                     audio_stereo: None,
+                    audio_start_s: 0.0,
                 });
             }
             ProbedRef::Image { fallback } => {
@@ -578,6 +597,7 @@ fn decode_all_reference_media(
                     fps: f64::from(H3_FPS),
                     rgb_frames: fitted,
                     audio_stereo: None,
+                    audio_start_s: 0.0,
                 });
             }
             ProbedRef::Video { max_frames } => {
@@ -591,7 +611,12 @@ fn decode_all_reference_media(
                 out.push(vid);
             }
             ProbedRef::Audio => {
-                let (left, right) = decode_audio_source(&r.source)?;
+                let (start_s, max_s) = if !r.lends_voice {
+                    locked_audio_window.unwrap_or((0.0, default_audio_max_seconds()))
+                } else {
+                    (0.0, default_audio_max_seconds())
+                };
+                let (left, right) = decode_audio_source_range(&r.source, start_s, max_s)?;
                 out.push(DecodedRefMedia {
                     kind: RefKind::Audio,
                     width: 0,
@@ -600,6 +625,7 @@ fn decode_all_reference_media(
                     fps: f64::from(H3_FPS),
                     rgb_frames: Vec::new(),
                     audio_stereo: Some((left, right)),
+                    audio_start_s: start_s,
                 });
             }
         }
@@ -746,7 +772,12 @@ struct H3TileDecodeState<'r, 'u, S> {
     user: &'u mut S,
 }
 
-/// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode + atomic MP4 mux
+#[inline]
+fn h3_video_decoder_ready(meta: &H3VideoSessionMeta) -> bool {
+    meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in
+}
+
+/// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode + MP4 mux
 /// delegating to [`decode_tiled_distributed_to_mp4`]: called identically by rank 0
 /// (`rank0 = Some((z_host_f32, latent_shape, sink))`) and every follower rank (`rank0 = None`),
 /// keeping H3's `256×256` tile geometry, `SpatialBlendMode::EndpointRamp`,
@@ -767,8 +798,6 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
         }
         None => (None, None, None, None, None),
     };
-    let local_ready =
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in;
     let mut decode_state = H3TileDecodeState {
         tile_ctx: H3VaeTileContext::new(),
         user: state,
@@ -777,7 +806,7 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
         req,
         rank0_plan,
         rank0_oom,
-        local_ready,
+        h3_video_decoder_ready(meta),
         meta.video_dec_dtype,
         z_denorm_owned.as_deref().zip(rank0_shape),
         rank0_mp4,
@@ -818,8 +847,6 @@ async fn decode_h3_video_tiled_raw<'r, S>(
 ) -> AuthorResult<usize> {
     let (plan, oom, z_denorm) =
         prepare_h3_video_tiled_rank0(req, meta, z_host_f32, latent_shape)?;
-    let local_ready =
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in;
     let mut decode_state = H3TileDecodeState {
         tile_ctx: H3VaeTileContext::new(),
         user: state,
@@ -828,7 +855,7 @@ async fn decode_h3_video_tiled_raw<'r, S>(
         req,
         Some(plan),
         Some(oom),
-        local_ready,
+        h3_video_decoder_ready(meta),
         meta.video_dec_dtype,
         Some((&z_denorm, latent_shape)),
         &mut decode_state,
@@ -1037,12 +1064,24 @@ fn prepare_or_resume_h3_inputs<'r>(
     }
 
     let guide = eff_req.guide_video.as_ref().filter(|_| eff_req.retake.is_none());
+    let locked_audio_window = if eff_req.preserves_source_audio() {
+        let max_s = (f64::from(eff_req.num_frames) / f64::from(H3_FPS) + 0.5)
+            .max(default_audio_max_seconds());
+        let start_s = eff_req
+            .pickup
+            .as_ref()
+            .map_or(0.0, |p| locked_audio_clip_window(p, p.carry_frames as usize).0);
+        Some((start_s, max_s))
+    } else {
+        None
+    };
     let decoded_refs = decode_all_reference_media(
         &eff_req.references,
         guide,
         eff_req.width,
         eff_req.height,
         default_reference_image_short_edge(profile),
+        locked_audio_window,
     )?;
     let decoded_first = match eff_req.first_frame.as_ref() {
         Some(src) => Some(decode_and_resize_image(src, eff_req.width, eff_req.height)?),
@@ -1184,13 +1223,23 @@ async fn prepare_and_encode_h3_conditions(
         });
     }
 
-    let continuation_ctx = if let Some(ref cont) = eff_req.continuation {
+    // When a locked `<Audio 1>` or audio-bearing `<Video 1>` soundtrack (`hear_source_audio=true,
+    // generate_audio=false`) owns the segment's audio timeline, suppress `carried_context.audio`
+    // (on pickups, standalone continuations, and retakes) so two clean `t=1.0` audio tensors never
+    // collide at overlapping rotary ticks (`cr-710`).
+    let replaces_carried_audio = eff_req.preserves_source_audio()
+        && (eff_req.has_explicit_audio_ref() || eff_req.has_video_audio_ref());
+
+    let continuation_ctx: Option<AVContext> = if let Some(ref cont) = eff_req.continuation {
         let bytes = read_media_raw_bytes(&cont.source)?;
         let mut ctx_v3 = AVContext::decode_safetensors(&bytes)
             .map_err(|e| Error::Config(format!("invalid AVContext v3: {e}")))?;
-        if !cont.carry_audio || (!eff_req.generate_audio && !eff_req.hear_source_audio) {
+        if !cont.carry_audio
+            || replaces_carried_audio
+            || (!eff_req.generate_audio && !eff_req.hear_source_audio)
+        {
             ctx_v3.audio = None;
-            ctx_v3.audio_offset = crate::continuation::Rational::new(0, 1).expect("0/1 rational");
+            ctx_v3.audio_offset = Rational::ZERO;
         } else if let Some(sound) =
             sound_for_latents(&ctx_v3, eff_req.pickup.as_ref(), meta.audio_cfg.hop_length())?
         {
@@ -1198,18 +1247,20 @@ async fn prepare_and_encode_h3_conditions(
             ctx_v3 = AVContext::new(
                 ctx_v3.video,
                 Some(audio),
-                crate::continuation::Rational::from_int(0),
+                Rational::ZERO,
                 ctx_v3.provenance,
             )
             .map_err(|e| invalid_op("AVContext::new", e))?;
         }
-        Some((ctx_v3.video.is_some() || ctx_v3.audio.is_some()).then_some(ctx_v3))
+        (ctx_v3.video.is_some() || ctx_v3.audio.is_some()).then_some(ctx_v3)
     } else {
         None
     };
 
     // 1–2. Carried context & retake suffix (decode bounded range, encode, drop source immediately).
-    let (carried_context, suffix_context, retake_delivery, retake_sample_frames) =
+    //      When `continuation_ctx` has `video.is_none()` on a retake or joined pickup, fall back
+    //      to decoding `source_video` / `take_video` so visual continuity is never lost (`cr-710`).
+    let (mut carried_context, mut suffix_context, retake_delivery, retake_sample_frames) =
         if let Some(staged) = staged_retake {
             let RetakeWindow {
                 plan,
@@ -1218,13 +1269,15 @@ async fn prepare_and_encode_h3_conditions(
                 suffix_frames,
                 sample_frames,
             } = staged.window;
-            let need_source_video = continuation_ctx.is_none()
+            let usable_continuation = continuation_ctx.filter(|ctx| ctx.video.is_some());
+            let need_source_video = usable_continuation.is_none()
                 || plan.suffix
                 || (decoded_last.is_none() && plan.last_frame_anchor.is_some());
             let (carried, suffix) = if need_source_video {
                 let source_from = (plan.start as usize).saturating_sub(CONTEXT_FRAMES[2] as usize);
                 let source_to = (plan.end + suffix_frames) as usize;
-                let want_retake_audio = eff_req.generate_audio || eff_req.hear_source_audio;
+                let want_retake_audio =
+                    !replaces_carried_audio && (eff_req.generate_audio || eff_req.hear_source_audio);
                 let source = decode_video_source(
                     &staged.source_video,
                     VideoFor::Take(eff_req.width, eff_req.height),
@@ -1247,8 +1300,8 @@ async fn prepare_and_encode_h3_conditions(
                         None,
                     ));
                 }
-                let carried = if let Some(ctx_opt) = continuation_ctx {
-                    ctx_opt
+                let carried = if let Some(ctx) = usable_continuation {
+                    Some(ctx)
                 } else {
                     let p_end = plan.start as usize - source_from;
                     let p_start = p_end.saturating_sub(prefix_frames as usize);
@@ -1257,7 +1310,7 @@ async fn prepare_and_encode_h3_conditions(
                         decode_video_audio_lead_in(
                             &staged.source_video,
                             plan.start as f64 / f64::from(H3_FPS),
-                            H3_AUDIO_DEFAULT_HOP,
+                            meta.audio_cfg.hop_length(),
                         )?
                     } else {
                         None
@@ -1290,8 +1343,26 @@ async fn prepare_and_encode_h3_conditions(
                 let suffix = if plan.suffix {
                     let s_start = plan.end as usize - source_from;
                     let s_end = s_start + (RETAKE_SUFFIX_FRAMES as usize);
+                    // Feed up to 5 s causal lead-in ending at `plan.end + 1.0 s` so the AudioVAE
+                    // causal Transformer enters the retake suffix warm before slicing the trailing
+                    // 40 ticks covering `[plan.end .. plan.end + 1.0 s)` (`cr-710`).
+                    let suffix_audio_lead_in = if want_retake_audio && source.audio_stereo.is_some() {
+                        decode_video_audio_lead_in(
+                            &staged.source_video,
+                            f64::from(plan.end) / f64::from(H3_FPS) + 1.0,
+                            meta.audio_cfg.hop_length(),
+                        )?
+                    } else {
+                        None
+                    };
                     let audio_pcm = if want_retake_audio {
-                        extract_h3_audio_window_at_frame(&source.audio_stereo, s_start, false)
+                        suffix_audio_lead_in.or_else(|| {
+                            extract_h3_audio_window_at_frame(
+                                &source.audio_stereo,
+                                s_start + H3_FPS as usize,
+                                true,
+                            )
+                        })
                     } else {
                         None
                     };
@@ -1306,7 +1377,7 @@ async fn prepare_and_encode_h3_conditions(
                                 height: source.height,
                                 width: source.width,
                                 audio_pcm,
-                                slice_trailing_audio: false,
+                                slice_trailing_audio: true,
                                 provenance: "retake_suffix",
                             },
                         )
@@ -1318,7 +1389,7 @@ async fn prepare_and_encode_h3_conditions(
                 drop(source);
                 (carried, suffix)
             } else {
-                (continuation_ctx.flatten(), None)
+                (usable_continuation, None)
             };
             (
                 carried,
@@ -1329,16 +1400,20 @@ async fn prepare_and_encode_h3_conditions(
                 }),
                 Some(sample_frames),
             )
-        } else if let Some(ctx_opt) = continuation_ctx {
-            (ctx_opt, None, None, None)
+        } else if continuation_ctx
+            .as_ref()
+            .is_some_and(|ctx| ctx.video.is_some())
+        {
+            (continuation_ctx, None, None, None)
         } else if let Some((pick, take_video)) = eff_req
             .pickup
             .as_ref()
             .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
         {
             let before = pick.frames_before();
-            let want_pickup_audio =
-                pick.carry_audio && (eff_req.generate_audio || eff_req.hear_source_audio);
+            let want_pickup_audio = pick.carry_audio
+                && !replaces_carried_audio
+                && (eff_req.generate_audio || eff_req.hear_source_audio);
             let pickup_audio_lead_in = if want_pickup_audio {
                 decode_video_audio_lead_in(take_video, pick.start_s, meta.audio_cfg.hop_length())?
             } else {
@@ -1395,7 +1470,7 @@ async fn prepare_and_encode_h3_conditions(
             drop(carried_rgb);
             (Some(carried), None, None, None)
         } else {
-            (None, None, None, None)
+            (continuation_ctx, None, None, None)
         };
 
     // Probe guide metadata (0 decoded frames) so refs know `effective_num_frames`, `plate_num_frames`,
@@ -1450,16 +1525,41 @@ async fn prepare_and_encode_h3_conditions(
             _ => None,
         };
         if locks && let Some((ref l, ref r)) = dr.audio_stereo {
-            let (first_tick, silence) = ticks_before(sound_from);
-            let rows = match aud_rows_vec {
-                Some(ref rows) if sound_from == 0 => rows.clone(),
-                _ => {
-                    let from_tick = |ch: &[f32]| [&vec![0.0; silence][..], ch].concat();
-                    encode_audio_condition_on_request(req, meta, &from_tick(l), &from_tick(r)).await?
+            if let Some(ref pick) = eff_req.pickup {
+                // On a pickup / 60s shot segment with locked `<Audio 1>` or audio-bearing
+                // `<Video 1>`, lock its soundtrack continuously from
+                // `pickup.start_s - head_frames / 24.0` across ticks `0..T` (matching Stage 6's
+                // `with_source_sound` offset) and suppress carried audio below so zero ticks
+                // collide (`cr-710`).
+                if let Some((pl, pr)) = resolve_pickup_locked_audio_pcm(
+                    input,
+                    &dr,
+                    pick,
+                    carried.head_frames() as usize,
+                    effective_num_frames,
+                )? {
+                    let rows = encode_audio_condition_on_request(req, meta, &pl, &pr).await?;
+                    owned_locked_audio = Some((
+                        0,
+                        trim_stereo_audio_latent_ticks(rows, a_channels, target_audio_ticks),
+                    ));
                 }
-            };
-            let ticks = target_audio_ticks.saturating_sub(first_tick);
-            owned_locked_audio = Some((first_tick, trim_stereo_audio_latent_ticks(rows, a_channels, ticks)));
+            } else {
+                let (first_tick, silence) = ticks_before(sound_from);
+                let rows = match aud_rows_vec {
+                    Some(ref rows) if sound_from == 0 => rows.clone(),
+                    _ => {
+                        let from_tick = |ch: &[f32]| [&vec![0.0; silence][..], ch].concat();
+                        encode_audio_condition_on_request(req, meta, &from_tick(l), &from_tick(r))
+                            .await?
+                    }
+                };
+                let ticks = target_audio_ticks.saturating_sub(first_tick);
+                owned_locked_audio = Some((
+                    first_tick,
+                    trim_stereo_audio_latent_ticks(rows, a_channels, ticks),
+                ));
+            }
         }
         let audio_rows = aud_rows_vec.as_ref().map_or(0, |v| v.len() / a_channels);
 
@@ -1474,9 +1574,7 @@ async fn prepare_and_encode_h3_conditions(
                     dr.width,
                 )
                 .await?;
-                let img_rgb_guide = if want_white_margin_rgb
-                    && !input.is_edit
-                    && !matches!(input.source, MediaSource::PlateOpening)
+                let img_rgb_guide = if should_build_white_margin_guide(want_white_margin_rgb, input)
                     && shape[2] == 1
                     && dr.width > 0
                     && dr.height > 0
@@ -1552,6 +1650,21 @@ async fn prepare_and_encode_h3_conditions(
             }
         }
         drop(dr);
+    }
+
+    // Enforce exclusivity between `owned_locked_audio` and carried/suffix context audio across
+    // pickups, standalone continuations, and retakes so two clean `t = 1.0` audio tensors never
+    // collide at overlapping rotary ticks (`cr-710`).
+    if owned_locked_audio.is_some() {
+        for slot in [&mut carried_context, &mut suffix_context] {
+            if let Some(ref mut ctx) = *slot {
+                ctx.audio = None;
+                ctx.audio_offset = Rational::ZERO;
+            }
+            if slot.as_ref().is_some_and(|ctx| ctx.video.is_none()) {
+                *slot = None;
+            }
+        }
     }
 
     for extra_ctx in [carried_context.as_ref(), suffix_context.as_ref()]
@@ -1713,18 +1826,203 @@ async fn prepare_and_encode_h3_conditions(
     ))
 }
 
+/// Whether a reference image is eligible for post-VAE white-margin token pruning (`cr-677`, `cr-710`):
+/// skips edit images, `PlateOpening`, and intentional studio-white references (`preserve_white_margin`).
+pub(super) fn should_build_white_margin_guide(
+    want_white_margin_rgb: bool,
+    input: &H3ReferenceInput,
+) -> bool {
+    want_white_margin_rgb
+        && !input.is_edit
+        && !input.preserve_white_margin
+        && !matches!(input.source, MediaSource::PlateOpening)
+}
+
 /// The first of the sampled frames that's delivered. Those carried in come before it, sampled again as
 /// the head of the new part. A part that goes into a video keeps one of them, and one after its end, for
 /// the sound to cross over.
 fn first_delivered_frame(eff_req: &MinimaxH3Request, carried: Carry, retake: bool, plate_frames: Option<usize>) -> usize {
     let head = carried.head_frames() as usize;
     if retake || eff_req.pickup.as_ref().is_some_and(|pickup| pickup.joined) {
-        head - 1
+        head.saturating_sub(1)
     } else if plate_frames.is_some_and(|frames| frames > 0) {
         0
     } else {
         head
     }
+}
+
+/// Resolve stereo 32 kHz PCM for a locked `<Audio 1>` or audio-bearing `<Video 1>` reference on
+/// a pickup / multi-segment shot, aligned continuously from `pickup.start_s - carried_head / 24.0`
+/// across ticks `0..T` so Stage 3 conditioning matches Stage 6's `with_source_sound` offset (`cr-710`).
+pub(super) fn resolve_pickup_locked_audio_pcm(
+    input: &H3ReferenceInput,
+    dr: &DecodedRefMedia,
+    pick: &crate::plugin_video_req::PickupRequest,
+    carried_head_frames: usize,
+    effective_num_frames: u32,
+) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+    let Some((ref l, ref r)) = dr.audio_stereo else {
+        return Ok(None);
+    };
+    let (want_start_s, lead_pad) = locked_audio_clip_window(pick, carried_head_frames);
+    let can_seek_source = matches!(
+        input.source,
+        MediaSource::Staged(_) | MediaSource::InlineAudio { .. }
+    );
+    // `<Video 1>` Stage 1 decode caps audio to its visual reference duration (e.g. 5 s) starting
+    // at 0:00, so re-decode its audio window for the full segment span on pickups.
+    let needs_redecode = can_seek_source
+        && (input.kind == RefKind::Video || (dr.audio_start_s - want_start_s).abs() > 1e-4);
+    let (sl, sr) = if needs_redecode {
+        let max_s = (f64::from(effective_num_frames) / f64::from(H3_FPS) + 0.5)
+            .max(default_audio_max_seconds());
+        decode_audio_source_range(&input.source, want_start_s, max_s)?
+    } else {
+        (l.clone(), r.clone())
+    };
+    if lead_pad > 0 {
+        let mut pl = vec![0.0_f32; lead_pad];
+        let mut pr = vec![0.0_f32; lead_pad];
+        pl.extend_from_slice(&sl);
+        pr.extend_from_slice(&sr);
+        Ok(Some((pl, pr)))
+    } else {
+        Ok(Some((sl, sr)))
+    }
+}
+
+/// Maximum sub-tick tail shortfall (`<= 1/3` audio tick = `267` samples at 32 kHz / 40 ticks/s)
+/// zero-padded before muxing so `splice.rs`'s `apad` never inserts silence inside crossfades on
+/// 311-frame / 362-frame (`exit_offset = -1/3`) segments (`cr-710`).
+const MAX_SUB_TICK_AUDIO_PAD_SAMPLES: usize = H3_AUDIO_DEFAULT_HOP.div_ceil(3);
+
+/// Slice delivered stereo PCM from AudioVAE output with exact rational sample math (`cr-710`):
+/// - When `post_meta.splice.is_some()` (joined 60s shot / joined pickup / retake): `align_context_rows`
+///   already shifted carried audio's rotary positions by `+entry_audio_offset`, so target audio tick
+///   `(5/3) * f` aligns directly with video frame `f` and `splice_video` trims `[before]` at exact
+///   frame boundaries. Slice `[5/3 * deliver_start .. 5/3 * deliver_end]` without `entry_adj` and
+///   zero-pad `<= 1/3`-tick (`<= 267`-sample) tail shortfalls so crossfades stay 0-sample phase-locked.
+/// - When `post_meta.splice.is_none()` (standalone or unjoined [`ContinuationPlan`] chain): slice
+///   via [`ContinuationPlan::audio_samples`] honoring `entry_audio_offset`, and only zero-pad
+///   `<= 1/3`-tick tail shortfalls when not exporting unjoined audio to a successor (preventing
+///   8.33 ms silence dropouts in unjoined chains).
+pub(super) fn slice_h3_delivered_audio(
+    audio_left: &[f32],
+    audio_right: &[f32],
+    post_meta: &H3PostDenoiseMeta,
+    export_av_context: bool,
+    successor_carry_frames: u32,
+    successor_carry_audio: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let avail = audio_left.len().min(audio_right.len());
+    let deliver_start = post_meta.deliver_start_frame;
+    let deliver_end = post_meta.deliver_end_frame;
+    if avail == 0 || deliver_end <= deliver_start {
+        return (Vec::new(), Vec::new());
+    }
+
+    let ticks_per_frame = Rational::from_ratio_const(5, 3);
+    let carried = Carry {
+        frames: post_meta.carried_frames,
+        audio: post_meta.carried_audio,
+    };
+    let prefix = carried.head_frames();
+    let effective = post_meta.effective_num_frames;
+    let exporting_unjoined_audio = post_meta.splice.is_none()
+        && export_av_context
+        && successor_carry_audio
+        && deliver_end == effective as usize
+        && effective > successor_carry_frames;
+
+    let (start_sample, end_sample) = if post_meta.splice.is_some() {
+        let s_tick = ticks_per_frame * Rational::from_int(deliver_start as i64);
+        let e_tick = ticks_per_frame * Rational::from_int(deliver_end as i64);
+        Rational::audio_sample_range(s_tick, e_tick, H3_AUDIO_SAMPLING_RATE, AUDIO_TICKS_PER_S)
+            .unwrap_or((0, avail))
+    } else if deliver_end == effective as usize
+        && effective > prefix
+        && let Ok(carried_valid) = Carry::new(carried.frames, carried.audio)
+    {
+        let successor = if exporting_unjoined_audio {
+            Carry::new(successor_carry_frames, true).unwrap_or(Carry::NONE)
+        } else {
+            Carry::NONE
+        };
+        let delivered_new = effective - prefix;
+        if let Ok(plan) =
+            ContinuationPlan::new(delivered_new, carried_valid, successor, Carry::NONE, 0)
+            && let Ok((plan_start, plan_end)) =
+                plan.audio_samples(post_meta.entry_audio_offset, H3_AUDIO_SAMPLING_RATE)
+        {
+            if deliver_start == prefix as usize {
+                (plan_start, plan_end)
+            } else {
+                let entry_adj = if carried.audio {
+                    post_meta.entry_audio_offset
+                } else {
+                    Rational::ZERO
+                };
+                let adj_start =
+                    (ticks_per_frame * Rational::from_int(deliver_start as i64) + entry_adj)
+                        .max(Rational::ZERO);
+                let start_s = Rational::audio_sample_range(
+                    adj_start,
+                    plan.sound_end().max(adj_start),
+                    H3_AUDIO_SAMPLING_RATE,
+                    AUDIO_TICKS_PER_S,
+                )
+                .map_or(plan_start, |(s, _)| s);
+                (start_s, plan_end)
+            }
+        } else {
+            let entry_adj = if carried.audio {
+                post_meta.entry_audio_offset
+            } else {
+                Rational::ZERO
+            };
+            let s_tick = (ticks_per_frame * Rational::from_int(deliver_start as i64) + entry_adj)
+                .max(Rational::ZERO);
+            let e_tick = ticks_per_frame * Rational::from_int(deliver_end as i64);
+            Rational::audio_sample_range(
+                s_tick,
+                e_tick.max(s_tick),
+                H3_AUDIO_SAMPLING_RATE,
+                AUDIO_TICKS_PER_S,
+            )
+            .unwrap_or((0, avail))
+        }
+    } else {
+        let entry_adj = if carried.audio {
+            post_meta.entry_audio_offset
+        } else {
+            Rational::ZERO
+        };
+        let s_tick = (ticks_per_frame * Rational::from_int(deliver_start as i64) + entry_adj)
+            .max(Rational::ZERO);
+        let e_tick = ticks_per_frame * Rational::from_int(deliver_end as i64);
+        Rational::audio_sample_range(
+            s_tick,
+            e_tick.max(s_tick),
+            H3_AUDIO_SAMPLING_RATE,
+            AUDIO_TICKS_PER_S,
+        )
+        .unwrap_or((0, avail))
+    };
+
+    let lo = start_sample.min(avail);
+    let hi = end_sample.min(avail).max(lo);
+    let mut out_l = audio_left[lo..hi].to_vec();
+    let mut out_r = audio_right[lo..hi].to_vec();
+
+    if !exporting_unjoined_audio {
+        let tail_shortfall = end_sample.saturating_sub(hi);
+        if tail_shortfall > 0 && tail_shortfall <= MAX_SUB_TICK_AUDIO_PAD_SAMPLES {
+            out_l.resize(out_l.len() + tail_shortfall, 0.0);
+            out_r.resize(out_r.len() + tail_shortfall, 0.0);
+        }
+    }
+    (out_l, out_r)
 }
 
 /// The whole audio ticks before a frame, and the samples between the last of them and the frame.
@@ -1941,6 +2239,11 @@ fn assemble_h3_denoise_plan<'r>(
     plan.build_timestep_plan(&schedule)
         .map_err(|e| invalid_op("build_timestep_plan", e))?;
 
+    let entry_audio_offset = conds
+        .carried_context
+        .as_ref()
+        .filter(|c| c.audio.is_some())
+        .map_or(Rational::ZERO, |c| c.audio_offset);
     let carried_in = conds
         .carried_context
         .as_ref()
@@ -1951,6 +2254,7 @@ fn assemble_h3_denoise_plan<'r>(
         first_delivered_frame(eff_req, carried_in, retake_delivery.is_some(), conds.plate_num_frames);
     let sampled = conds.effective_num_frames as usize;
     let one_frame_s = 1.0 / f64::from(H3_FPS);
+    let splice_overlap_s = if head > 0 { one_frame_s } else { 0.0 };
     let (deliver_start_frame, deliver_end_frame, splice) = if let Some(retake) = retake_delivery {
         let last = head + retake.replacement_frames as usize + 1;
         // A redo that runs to the end ends past it, so none of the old footage is left there.
@@ -1958,11 +2262,11 @@ fn assemble_h3_denoise_plan<'r>(
         let at = SpliceAt {
             start_s: f64::from(retake.plan.start) / f64::from(H3_FPS),
             end_s: Some(f64::from(end_f) / f64::from(H3_FPS)),
-            overlap_s: one_frame_s,
+            overlap_s: splice_overlap_s,
         };
         (first, last.min(sampled), Some(at))
     } else if let Some(pickup) = eff_req.pickup.as_ref().filter(|pickup| pickup.joined) {
-        let at = SpliceAt { start_s: pickup.start_s, end_s: None, overlap_s: one_frame_s };
+        let at = SpliceAt { start_s: pickup.start_s, end_s: None, overlap_s: splice_overlap_s };
         (first, sampled, Some(at))
     } else if let Some(plate_n) = conds.plate_num_frames
         && plate_n > 0
@@ -1977,6 +2281,7 @@ fn assemble_h3_denoise_plan<'r>(
         deliver_end_frame,
         carried_frames: carried_in.frames,
         carried_audio: carried_in.audio,
+        entry_audio_offset,
         splice,
         retake_warnings: retake_delivery
             .map(|retake| retake.plan.warnings.clone())
@@ -1993,22 +2298,15 @@ fn assemble_h3_denoise_plan<'r>(
     })
 }
 
-/// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
-/// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and splice a redo or a pickup into its take.
-async fn decode_and_mux_h3_video_audio(
+fn prepare_h3_video_decode_latents(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
     eff_req: &MinimaxH3Request,
-    work_dir: &Path,
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
-) -> AuthorResult<H3DecodedMuxResult> {
+) -> AuthorResult<(Vec<f32>, [usize; 5])> {
     let v_channels = meta.model_cfg.in_channels as usize;
-    let effective_num_frames = post_meta.effective_num_frames;
-    let deliver_start_frame = post_meta.deliver_start_frame;
-    let deliver_end_frame = post_meta.deliver_end_frame;
-
-    let f_lat = video_latent_num_frames(effective_num_frames)
+    let f_lat = video_latent_num_frames(post_meta.effective_num_frames)
         .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
     let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
@@ -2028,8 +2326,43 @@ async fn decode_and_mux_h3_video_audio(
             aggressive: true,
         });
     }
-
     req.stage("decoding");
+    Ok((video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat]))
+}
+
+fn capture_first_video_tap_frame(
+    capture_tap: bool,
+    tap: &mut Option<(usize, usize, Vec<f32>)>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) {
+    let frame_bytes = width * height * 3;
+    if capture_tap && tap.is_none() && rgb.len() >= frame_bytes {
+        let f32_frame: Vec<f32> = rgb[..frame_bytes]
+            .iter()
+            .map(|&b| f32::from(b) / 255.0)
+            .collect();
+        *tap = Some((height, width, f32_frame));
+    }
+}
+
+/// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
+/// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and splice a redo or a pickup into its take.
+async fn decode_and_mux_h3_video_audio(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    eff_req: &MinimaxH3Request,
+    work_dir: &Path,
+    denoise_out: &H3DenoiseOutput,
+    post_meta: &H3PostDenoiseMeta,
+) -> AuthorResult<H3DecodedMuxResult> {
+    let deliver_start_frame = post_meta.deliver_start_frame;
+    let deliver_end_frame = post_meta.deliver_end_frame;
+    let (video_ncthw_f32, latent_shape) =
+        prepare_h3_video_decode_latents(req, meta, eff_req, denoise_out, post_meta)?;
+    let [_, _, f_lat, h_lat, w_lat] = latent_shape;
+
     let generated_audio = if eff_req.generate_audio && denoise_out.target_audio_rows > 0 {
         if !meta.has_audio_vae {
             return Err(AuthorError::MissingWeight {
@@ -2060,27 +2393,45 @@ async fn decode_and_mux_h3_video_audio(
 
     let raw_mp4_path = work_dir.join("minimax-h3-out.mp4");
     let mut mp4_cfg = Mp4StreamWriterConfig::new(&raw_mp4_path, eff_req.width, eff_req.height)
+        .with_color_range(VideoColorRange::Limited)
         .with_metadata_tag("title", "cozy-runtime minimax-h3");
     mp4_cfg.fps = H3_FPS;
     mp4_cfg = if post_meta.splice.is_some() { mp4_cfg.for_splicing() } else { mp4_cfg.for_keeping() };
 
+    let will_composite = eff_req.composite != VideoCompositeMode::Off
+        && matches!(eff_req.guide_video, Some(MediaSource::Staged(_)))
+        && post_meta.splice.is_none()
+        && deliver_start_frame == 0;
+    // Avoid double-lossy encoding into Pass 2 of the `xs-293` compositor: write the intermediate
+    // `raw_mp4_path` at CRF 8 (`for_splicing()` video quality, keeping AAC so `Auto` bypasses stay
+    // browser-playable) and encode the final composited delivery with `mp4_cfg` (`for_keeping()`).
+    let sink_mp4_cfg = if will_composite {
+        let mut c = mp4_cfg.clone().for_splicing();
+        c.lossless_audio = false;
+        c
+    } else {
+        mp4_cfg.clone()
+    };
+
     let delivered_video_frames = deliver_end_frame.saturating_sub(deliver_start_frame) as u32;
-    let audio_slice: Option<(&[f32], &[f32])> = generated_audio.as_ref().map(|(audio_left, audio_right)| {
-        slice_stereo_audio_for_frame_range(
+    let sliced_audio = generated_audio.as_ref().map(|(audio_left, audio_right)| {
+        slice_h3_delivered_audio(
             audio_left,
             audio_right,
-            deliver_start_frame,
-            deliver_end_frame,
-            effective_num_frames as usize,
-            f64::from(H3_FPS),
-            H3_AUDIO_SAMPLING_RATE,
+            post_meta,
+            eff_req.export_av_context,
+            eff_req.successor_carry_frames,
+            eff_req.successor_carry_audio,
         )
     });
+    let audio_slice: Option<(&[f32], &[f32])> = sliced_audio
+        .as_ref()
+        .filter(|(l, r)| !l.is_empty() && l.len() == r.len())
+        .map(|(l, r)| (l.as_slice(), r.as_slice()));
 
-    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut tap_frame: Option<(usize, usize, Vec<f32>)> = None;
     let capture_tap = req.tap_enabled();
-    let sink = DistributedMp4Sink::new(mp4_cfg.clone())
+    let sink = DistributedMp4Sink::new(sink_mp4_cfg)
         .with_audio(audio_slice)
         .with_frame_range(deliver_start_frame, deliver_end_frame);
     let _ = decode_h3_video_tiled_to_mp4(
@@ -2090,16 +2441,7 @@ async fn decode_and_mux_h3_video_audio(
         &mut tap_frame,
         |tap| *tap = None,
         |tap, chunk| {
-            if capture_tap && tap.is_none() {
-                let frame_bytes = chunk.width * chunk.height * 3;
-                if chunk.data.len() >= frame_bytes {
-                    let f32_frame: Vec<f32> = chunk.data[..frame_bytes]
-                        .iter()
-                        .map(|&b| f32::from(b) / 255.0)
-                        .collect();
-                    *tap = Some((chunk.height, chunk.width, f32_frame));
-                }
-            }
+            capture_first_video_tap_frame(capture_tap, tap, &chunk.data, chunk.width, chunk.height);
             Ok(chunk)
         },
     )
@@ -2116,6 +2458,15 @@ async fn decode_and_mux_h3_video_audio(
             req.progress(1, 1, "decoding");
             req.stage("compositing");
             let (path, report, warning) = over_its_source(raw_mp4_path, source, mode, &mp4_cfg, audio_slice);
+            // `raw_mp4_path` was written at CRF 8 (`for_splicing()`) so Pass 2 avoids double-lossy
+            // encoding. When `Auto` bypasses (or compositing falls back), re-encode video to
+            // `mp4_cfg` (`for_keeping()`, copying AAC) so bypassed deliveries are neither bloated
+            // nor rejected by `splice::WRITTEN` (`cr-710`).
+            let path = if will_composite && report.bypassed {
+                finalize_bypassed_splicing_mp4(path, &mp4_cfg)
+            } else {
+                path
+            };
             (path, Some(report), warning)
         }
         _ => (raw_mp4_path, None, Some(left_out("only a part of it was made"))),
@@ -2124,7 +2475,24 @@ async fn decode_and_mux_h3_video_audio(
     let (prepared_mp4_path, sound_warning) = match eff_req.original_audio_source() {
         Some(source) if eff_req.preserves_source_audio() => {
             let seconds = f64::from(delivered_video_frames) / f64::from(H3_FPS);
-            with_source_sound(edited_mp4_path, source, seconds, post_meta.splice.is_some(), &mp4_cfg.metadata)
+            let carried_head = Carry {
+                frames: post_meta.carried_frames,
+                audio: post_meta.carried_audio,
+            }
+            .head_frames() as usize;
+            let audio_offset_s = locked_audio_deliver_offset_s(
+                eff_req.pickup.as_ref(),
+                carried_head,
+                deliver_start_frame,
+            );
+            with_source_sound(
+                edited_mp4_path,
+                source,
+                audio_offset_s,
+                seconds,
+                post_meta.splice.is_some(),
+                &mp4_cfg.metadata,
+            )
         }
         _ => (edited_mp4_path, None),
     };
@@ -2180,34 +2548,11 @@ async fn decode_h3_video_raw_rgb8_frames(
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
 ) -> AuthorResult<(Vec<u8>, u32, u32, u32)> {
-    let v_channels = meta.model_cfg.in_channels as usize;
-    let effective_num_frames = post_meta.effective_num_frames;
     let deliver_start_frame = post_meta.deliver_start_frame;
     let deliver_end_frame = post_meta.deliver_end_frame;
+    let (video_ncthw_f32, latent_shape) =
+        prepare_h3_video_decode_latents(req, meta, eff_req, denoise_out, post_meta)?;
 
-    let f_lat = video_latent_num_frames(effective_num_frames)
-        .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
-    let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let video_ncthw_f32 = unpatchify_video_latents(
-        &denoise_out.target_video_f32,
-        v_channels,
-        f_lat,
-        h_lat,
-        w_lat,
-    )
-    .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
-
-    let mem = req.memory_phase(MemoryPhase::Inspect);
-    if mem.vram_budget_bytes > 0 && mem.vram_budget_bytes <= H3_LOW_VRAM_BUDGET_BYTES {
-        let _ = req.memory_phase(MemoryPhase::PreDecode {
-            min_free_bytes: 0,
-            aggressive: true,
-        });
-    }
-
-    req.stage("decoding");
-    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let expected_frames = deliver_end_frame.saturating_sub(deliver_start_frame);
     let expected_bytes = expected_frames
         .saturating_mul(eff_req.width as usize)
@@ -2255,13 +2600,13 @@ async fn decode_h3_video_raw_rgb8_frames(
                 let slice = &chunk.data[rel_lo * frame_bytes..rel_hi * frame_bytes];
                 state.width = chunk.width as u32;
                 state.height = chunk.height as u32;
-                if capture_tap && state.tap_frame.is_none() && slice.len() >= frame_bytes {
-                    let f32_frame: Vec<f32> = slice[..frame_bytes]
-                        .iter()
-                        .map(|&b| f32::from(b) / 255.0)
-                        .collect();
-                    state.tap_frame = Some((chunk.height, chunk.width, f32_frame));
-                }
+                capture_first_video_tap_frame(
+                    capture_tap,
+                    &mut state.tap_frame,
+                    slice,
+                    chunk.width,
+                    chunk.height,
+                );
                 state.rgb8.extend_from_slice(slice);
                 state.kept_frames += rel_hi - rel_lo;
             }

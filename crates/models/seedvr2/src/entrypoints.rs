@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use cozy_model_catalog::models::seedvr2::{SPEC as SEEDVR2_SPEC, UpscaleImageInput, UpscaleInput};
 use serde_json::{Value, json};
@@ -10,7 +11,7 @@ use strassen::DenoiseGeometry;
 use strassen::adapter::ModelWorkload;
 use strassen::prelude::*;
 use strassen_media::aspect::{
-    ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio, picture_size,
+    ResolutionTier, fit_video_canvas_by_area, parse_reduced_aspect_ratio, picture_size,
 };
 use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::color::ColorCorrection;
@@ -37,6 +38,7 @@ use crate::dit::dit_precompute_static;
 use crate::pipeline::{
     RestoreOptions, restore_window_with_alpha_mask, upscale_video_frames,
 };
+use crate::vae::VAE_BF16_FALLBACK_SLOT;
 
 const INPUT_IMAGE_ARTIFACT_ID: &str = "input_image";
 
@@ -95,7 +97,7 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     let src_w = decoded.frames[0].width;
     let src_h = decoded.frames[0].height;
     let (_, (canvas_w, canvas_h)) =
-        fit_video_canvas(src_w, src_h, plan.resolution, plan.aspect_ratio)
+        fit_video_canvas_by_area(src_w, src_h, plan.resolution, plan.aspect_ratio)
             .map_err(media_author_err)?;
 
     let work_dir = resolve_work_dir(req)?;
@@ -286,7 +288,7 @@ fn prepare_upscale_video(
         .as_ref()
         .filter(|p| p.width > 0 && p.height > 0)
         .and_then(|p| {
-            fit_video_canvas(p.width as usize, p.height as usize, resolution, aspect_ratio).ok()
+            fit_video_canvas_by_area(p.width as usize, p.height as usize, resolution, aspect_ratio).ok()
         })
         .map(|(_, canvas)| canvas)
         .unwrap_or_else(|| resolution.canvas());
@@ -398,10 +400,48 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     preferred_components: vec![VAE_COMPONENT_NAME.into()],
                     expected_arch: Some(COZY_ARCH_SEEDVR2_VAE),
                     allow_fallback_component: false,
-                    align_dense_float_to: Some(|_| DType::Fp16),
+                    align_dense_float_to: None,
                     key_filter: None,
                     validate_config_json: None,
                     extract_slot_config: Some(slot_config_extractor(SeedVr2VaeConfig::from_config)),
+                },
+            },
+            EntrypointSlotMount {
+                slot_name: VAE_BF16_FALLBACK_SLOT.into(),
+                weight_slot: VAE_COMPONENT_NAME.into(),
+                fallback_weight_slots: vec![],
+                required: false,
+                kind: SlotMountKind::Custom {
+                    mount: Arc::new(|_engine, store, _weights, _slot_configs, _resources| {
+                        // Register lazy BF16 fallback BEFORE aligning primary `vae` to F16 so
+                        // F32/BF16 checkpoints cast directly on demand without double rounding
+                        // (native F16 checkpoints stay zero-copy in `vae`).
+                        store
+                            .mount_cast_slot(
+                                VAE_BF16_FALLBACK_SLOT,
+                                VAE_COMPONENT_NAME,
+                                strassen::exec::WeightEncoding::Bf16,
+                                |_| true,
+                            )
+                            .map_err(|e| {
+                                ModelError::Weights(format!(
+                                    "mount SeedVR2 BF16 fallback VAE slot: {e}"
+                                ))
+                            })?;
+                        store
+                            .mount_cast_slot(
+                                VAE_COMPONENT_NAME,
+                                VAE_COMPONENT_NAME,
+                                strassen::exec::WeightEncoding::F16,
+                                |_| true,
+                            )
+                            .map_err(|e| {
+                                ModelError::Weights(format!(
+                                    "align SeedVR2 primary VAE slot to F16: {e}"
+                                ))
+                            })?;
+                        Ok(())
+                    }),
                 },
             },
             EntrypointSlotMount {

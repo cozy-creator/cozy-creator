@@ -7,6 +7,7 @@ use super::{
     Project, RunStatus, Terms, Walk, begin, chat::{self, Did, Turn}, chat_line, chat_tests::{chat_in, deep, ended, id_of, make, sent, turn}, chat_work,
     folder::{Lock, Version}, functions, graph::parts, made_new, migrate_tests::build_test_api, plain_tests::{first_run, rental}, planned,
 };
+use super::vault::locking_tests::{VAULT_TEST_SERIAL, lapsed_and_opened, open_test_vault};
 use crate::{api::{Api, follow_tests}, rentals::RenderOrder, store::{RunJournal as _, State as Sent}, vlm::{ChatRequest, VlmBackend, complete_chat}};
 
 const IMAGE: &str = "qwen-image-2/image";
@@ -72,6 +73,11 @@ impl Chat {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let (api, project) = chat_in(root.path(), json!({})).await;
+        Self::with(root, api, project).await
+    }
+
+    /// The same in `project`, which has a chat.
+    async fn with(root: tempfile::TempDir, api: Arc<Api>, project: Arc<Project>) -> Self {
         rental(&api, root.path());
         project.folder.set_machines(&["rental".into()]).unwrap();
         for (name, prompt) in [("shot_1", "A fox at dawn"), ("shot_2", "The fox sleeps")] {
@@ -326,6 +332,34 @@ fn a_chat_takes_from_a_person_only_what_they_ask_for() {
         let did = chat.does("And shot_2", &[("read_box", json!({"name": "shot_2"})), ("delete_box", json!({"name": "shot_2"}))]).await;
         assert_eq!((did[1].failed, chat.field("shot_2", "prompt")), (true, json!("Mine")), "{did:?}");
         assert!(did[1].said.contains("Cozy couldn't check that you asked for it"), "{did:?}");
+        chat.api.down().await.unwrap();
+    });
+}
+
+/// A project whose time runs out while its chat's model is asked whether the person asked for a deletion: that's no answer. It's asked again
+/// once the project is open, and the box goes.
+#[test]
+fn a_lock_during_the_check_is_no_answer() {
+    deep(async {
+        let _serial = VAULT_TEST_SERIAL.lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let api = build_test_api(root.path());
+        let vault = open_test_vault(&api, root.path(), "chats", "a passphrase");
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        make(&api, &project, json!({"name": "chat", "exact": true, "kind": "text", "tool": "qwen3/write", "fields": {}})).await;
+        let mut chat = Chat::with(root, api, project).await;
+        chat.judge.task.abort();
+        let answer = chat.answers("Delete shot_1", &[("read_box", json!({"name": "shot_1"})), ("delete_box", json!({"name": "shot_1"}))]);
+        let id = chat.project.id.clone();
+        chat.till(|chat| chat.turn(&answer).did.len() == 1 && chat.api.calcifer.project_store(&id).unwrap().unsettled().is_ok_and(|runs| !runs.is_empty())).await;
+
+        lapsed_and_opened(&chat.api, &vault).await;
+        chat.project = chat.api.projects.open(&chat.api, &vault.root).unwrap();
+        chat.judge = Judge::new(&chat.api, &chat.project);
+        drop(chat.api.projects.store(&chat.api, &id).await.unwrap());
+        chat.till(|chat| chat.turn(&answer).undone().is_none()).await;
+        let did = chat.turn(&answer).did;
+        assert!(did.values().all(|did| !did.failed) && chat.field("shot_1", "prompt") == Value::Null, "{did:?}");
         chat.api.down().await.unwrap();
     });
 }

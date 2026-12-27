@@ -324,6 +324,8 @@ impl Service {
                 "tensorfs: completed boot lease reconciliation -> Active"
             );
         }
+        // The store deletes nothing before that. A vault's runs are looked at as it opens (`open_scope`).
+        if self.engine.sealed_vault().is_none() { self.engine.finish_purges(); }
         Ok(())
     }
     /// Observation only. Unknown births stay reserved; CPU dispatch stays available.
@@ -762,8 +764,13 @@ impl Service {
         let beyond = crate::reclaim::measure(store.root()).map_or(0, |disk| crate::reclaim::beyond_reserve(&store, &disk));
         self.sweep(missing.saturating_add(beyond), false);
         if store.models_leave() > 0 {
-            if let Err(error) = store.make_room_for_model(missing) {
-                warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing)));
+            match store.make_room_for_model(missing) {
+                Ok(made) if !made.evicted.is_empty() => {
+                    let each: Vec<String> = made.evicted.iter().map(|e| format!("{} ({})", e.name, ::api::room::bytes(e.bytes))).collect();
+                    warn(format!("Cozy removed {} to make room for this render's models: fetched ahead, and nothing had used it yet.", each.join(", ")));
+                }
+                Ok(_) => {}
+                Err(error) => warn(format!("Cozy couldn't make room on the disk for this render's models ({}): {error}", size(missing))),
             }
             return match free().unwrap_or(0) {
                 free if free >= missing => Ok(()),
@@ -845,7 +852,8 @@ impl Service {
     /// a model a queued or running job also holds. Waits, as long as `RELEASE_WAIT`, for what they let go to leave the store's
     /// holds. The models they held, by name.
     fn free_executor_holds(&self, store: &crate::storage::Store, incoming: u64) -> Vec<String> {
-        let Some(pool) = self.pool() else {
+        // Where models share the disk (`Store::share_disk`) none of them goes for it, so nothing is won.
+        let Some(pool) = self.pool().filter(|_| store.models_leave() == 0) else {
             return vec![];
         };
         let idle = pool.idle_executors();
@@ -1610,7 +1618,7 @@ mod tests {
         const OLD: u64 = 99_000_000_001;
         let dir = tempfile::tempdir().unwrap();
         let store = crate::storage::open(&dir.path().join("store")).unwrap();
-        store.leave_free_of_models(1 << 60);
+        store.share_disk(1 << 60, |_| true);
         let service = Service::open(&dir.path().join("engine"), &dir.path().join("generations"), 1, store.clone()).unwrap();
         *service.publisher.lock().unwrap() = Some(crate::published::Publisher::new(crate::origin::Machine::new(store, None).unwrap()));
         crate::reclaim::measured(crate::reclaim::Usage { reclaimable: OLD, ..Default::default() });

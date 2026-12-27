@@ -473,6 +473,23 @@ pub(crate) fn held(
     Ok(record)
 }
 
+/// The memo held for `actor`'s `computation` goes; the files it named, with their lengths.
+pub(crate) fn drop_memo(conn: &Connection, actor: &str, computation: &str) -> io::Result<Vec<(String, u64)>> {
+    let named = {
+        let mut statement = conn
+            .prepare("SELECT sha256,(SELECT length FROM objects WHERE objects.sha256=named.sha256 LIMIT 1) FROM held_memo_objects named WHERE actor=?1 AND computation=?2")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map(params![actor, computation], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)))
+            .map_err(failed)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(failed)?
+    };
+    for table in ["held_memos", "held_memo_objects"] {
+        conn.execute(&format!("DELETE FROM {table} WHERE actor=?1 AND computation=?2"), params![actor, computation]).map_err(failed)?;
+    }
+    Ok(named.into_iter().filter_map(|(sha256, length)| Some((sha256, u64::try_from(length?).ok()?))).collect())
+}
+
 /// Every held memo naming `sha256` goes; how many.
 pub(crate) fn drop_naming(conn: &Connection, sha256: &str) -> io::Result<usize> {
     let dropped = conn

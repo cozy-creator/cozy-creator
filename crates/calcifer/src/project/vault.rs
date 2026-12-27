@@ -1575,6 +1575,12 @@ pub(super) async fn admit_work(project: &super::Project) -> Result<Read, Error> 
     Ok(read)
 }
 
+/// Whether nothing goes on for `project` here any more: it's locking or closed. [`admit_work`] alone lets work through while it's locking,
+/// and what fails then would count as the work's own failure (cl-1739).
+pub(super) async fn closes(project: &super::Project) -> bool {
+    hidden(&project.root) || admit_work(project).await.is_err()
+}
+
 /// [`admit_work`] now or not at all, `project_busy` while a transition waits for the project or has it: what reads every project
 /// (the machines view, the status counts, a driver's busy check, another project's edit) skips one, never waits on one project's lock.
 pub(super) fn try_admit_work(project: &super::Project) -> Result<Read, Error> {
@@ -1815,6 +1821,11 @@ pub(super) fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnO
 }
 
 fn forget_said(root: &FsPath) {
+    say_anew(root);
+    still_elsewhere(root, vec![]);
+}
+
+fn say_anew(root: &FsPath) {
     SAID_ONCE.lock().expect("vault said once").retain(|(said, _, _)| said != root);
 }
 
@@ -1862,7 +1873,8 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).collect();
+    let elsewhere = view.as_ref().and_then(|_| ELSEWHERE.lock().expect("elsewhere").get(root).cloned()).unwrap_or_default();
+    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).chain(elsewhere).collect();
     VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), held_by, kept }
 }
 
@@ -3968,6 +3980,11 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let (project, created, copies) = first_keys(api, root, new_passphrase(ask)?)?;
             let id = project.id.clone();
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
+            // Before its copy is made, so that no stop in between loses it. Only an encrypted project goes by it.
+            let store = api.projects.transition_store(api, &id, transition)?;
+            api.machines.joined().and_then(|joined| crate::elsewhere::note(&store, &joined, |name| api.calcifer.machine_name_now(name)))
+                .map_err(|_| error("project_journal", "the project journal could not be written"))?;
+            drop(store);
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
             stale_copies = copies;
             drop(project);
@@ -4009,7 +4026,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     drop(session);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
-                    forget_said(root);
+                    say_anew(root);
                     stir();
                 } else {
                     session.mount.try_unmount().map_err(provider)?;
@@ -4086,6 +4103,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             // A conversion replaced the view its runs were owned under: the next open owns them again.
             if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") { api.calcifer.retire_project(&id); }
             let store = api.projects.transition_store(api, &id, transition)?;
+            if ask.action == "encrypt" { forget_elsewhere(api, root, &id, &store); }
             progress.finish_receipt(&store, "completed")
         });
         match recorded {
@@ -4094,6 +4112,26 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         }
     }
     Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), unfinished, stale_copies })
+}
+
+/// What joined computers still have of a project's runs from before it was encrypted, by its folder: said with its status while it's open.
+static ELSEWHERE: LazyLock<Mutex<BTreeMap<PathBuf, Vec<String>>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn still_elsewhere(root: &FsPath, said: Vec<String>) {
+    let mut elsewhere = ELSEWHERE.lock().expect("elsewhere");
+    // A lock takes the session first, then what was said.
+    if said.is_empty() || held(root).is_none() { elsewhere.remove(root); } else { elsewhere.insert(root.to_owned(), said); }
+}
+
+/// Joined computers forget the runs they made of project `id`: the answer says what can't go now, and the rest begins once the project is
+/// let go, by opening it (`journal::go_on`).
+fn forget_elsewhere(api: &Arc<Api>, root: &FsPath, id: &str, store: &impl RunJournal) {
+    let runs = crate::elsewhere::left(store).unwrap_or_default();
+    if runs.is_empty() { return; }
+    let runtime = tokio::runtime::Handle::current();
+    still_elsewhere(root, runtime.block_on(api.machines.still_there(runs)));
+    let (api, id) = (api.clone(), id.to_owned());
+    runtime.spawn(async move { drop(api.projects.store(&api, &id).await) });
 }
 
 /// Cleaning up after the project's last storage change, as an unlock does: a folder that can't go doesn't keep the project shut. The
@@ -4225,7 +4263,7 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
     let all = [super::format::ALL.to_owned()];
-    let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
+    let why = if locks { super::BY_LOCK } else { "the project was moved to the trash" };
     for project in open() {
         let cancelled = super::cancelled(api, &project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);

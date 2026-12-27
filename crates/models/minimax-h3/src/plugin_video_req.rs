@@ -194,6 +194,9 @@ pub struct H3ReferenceInput {
     /// `true` when this reference carries `role == "edit"` (must NEVER have white-margin token
     /// pruning applied).
     pub is_edit: bool,
+    /// `true` when a studio white backdrop is an intentional visual constraint that must be
+    /// preserved verbatim (e.g. `_/orbit` `<Picture 1>` with `OrbitBackdrop::White`, `cr-710`).
+    pub preserve_white_margin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +583,7 @@ fn parse_typed_prompt_references(
                 has_audio,
                 lends_voice: prompt_ref.voice_owner.is_some(),
                 is_edit,
+                preserve_white_margin: false,
             },
             prompt_ref,
             always_include,
@@ -903,7 +907,9 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
                 &SegmentCallOptions {
                     forced,
                     keyframes: plan.first_frame.is_some() || plan.last_frame.is_some(),
-                    continues: plan.continuation.is_some() || plan.pickup.is_some(),
+                    continues: plan.continuation.is_some()
+                        || plan.pickup.is_some()
+                        || plan.retake.is_some(),
                     allow_audio_conditioning: allow_any_audio,
                     generate_audio,
                 },
@@ -996,8 +1002,11 @@ fn build_standard_h3_request(plan: StandardH3Plan) -> ModelResult<MinimaxH3Reque
     } else if let Some(call_prompt) = call_prompt_opt {
         h3_prompt::encoder_prompt(false, &call_prompt)
     } else {
-        let normalized = h3_prompt::normalize_prompt_headers(&plan.prompt);
-        h3_prompt::encoder_prompt(false, &normalized)
+        let cont_prompt = h3_prompt::ref2va_continuation_prompt(
+            &plan.prompt,
+            plan.first_frame.is_some() || plan.last_frame.is_some(),
+        );
+        h3_prompt::encoder_prompt(false, &cont_prompt)
     };
     let has_active_public_audio = references.iter().any(|r| {
         r.kind == RefKind::Audio && !r.lends_voice || r.kind == RefKind::Video && r.has_audio == Some(true)
@@ -1193,6 +1202,7 @@ pub fn prepare_edit_request(
                 has_audio: Some(false),
                 lends_voice: false,
                 is_edit: true,
+                preserve_white_margin: false,
             },
             prompt_ref: PromptReference::new("Plate opening", PromptReferenceKind::WorldState),
             always_include: true,
@@ -1346,6 +1356,7 @@ pub fn prepare_ref2va_segment_request(
                 has_audio,
                 lends_voice: false,
                 is_edit: false,
+                preserve_white_margin: false,
             },
             prompt_ref: PromptReference::new(name, prompt_kind),
             always_include: true,
@@ -1470,6 +1481,7 @@ impl MinimaxH3Request {
                 has_audio: Some(false),
                 lends_voice: false,
                 is_edit: false,
+                preserve_white_margin: false,
             }],
             first_frame: Some(frame.clone()),
             last_frame: Some(frame),
@@ -2034,6 +2046,10 @@ pub fn build_orbit_h3_request(
         req.turbo,
         req.profile,
     )?;
+    if let Some(first_ref) = built.references.first_mut() {
+        first_ref.preserve_white_margin =
+            plan.backdrop == crate::orbit::OrbitBackdrop::White;
+    }
     built.counted_tokens = req.counted_tokens;
     Ok(built)
 }
@@ -2156,6 +2172,7 @@ mod tests {
             has_audio: Some(false),
             lends_voice: false,
             is_edit: false,
+            preserve_white_margin: false,
         };
         req.references = vec![reference(RefKind::Video, &clip), reference(RefKind::Image, &picture)];
         let range = |req: &MinimaxH3Request| {
@@ -2835,6 +2852,94 @@ mod tests {
         let tasks = "[keyframe completion + reference generation] ";
         assert!(turn.effective_prompt.contains(tasks), "{}", turn.effective_prompt);
         assert_eq!(turn.effective_prompt.replace(tasks, ""), plan.caption);
+        assert!(
+            turn.references[0].preserve_white_margin,
+            "white-backdrop orbit <Picture 1> must set preserve_white_margin=true"
+        );
+
+        // Textured scene backdrop (`OrbitBackdrop::Scene`) and non-white plain backdrop
+        // (`OrbitBackdrop::Plain`) keep `preserve_white_margin = false`.
+        let plain_gray = vec![120u8; 64 * 64 * 3];
+        let (_, plain_plan) = prepare_orbit_plan(&req, |_| Ok((64, 64, plain_gray.clone()))).unwrap();
+        assert_eq!(plain_plan.backdrop, crate::orbit::OrbitBackdrop::Plain);
+        let plain_turn = build_orbit_h3_request(&req, &plain_plan, &plain_gray, 64, 64).unwrap();
+        assert!(!plain_turn.references[0].preserve_white_margin);
+
+        let mut scene_rgb = vec![0u8; 64 * 64 * 3];
+        for y in 0..64 {
+            for x in 0..64 {
+                let p = (y * 64 + x) * 3;
+                scene_rgb[p] = ((x * 4) % 256) as u8;
+                scene_rgb[p + 1] = ((y * 4) % 256) as u8;
+                scene_rgb[p + 2] = (((x + y) * 3) % 256) as u8;
+            }
+        }
+        let (_, scene_plan) = prepare_orbit_plan(&req, |_| Ok((64, 64, scene_rgb.clone()))).unwrap();
+        assert_eq!(scene_plan.backdrop, crate::orbit::OrbitBackdrop::Scene);
+        let scene_turn = build_orbit_h3_request(&req, &scene_plan, &scene_rgb, 64, 64).unwrap();
+        assert!(!scene_turn.references[0].preserve_white_margin);
+    }
+
+    #[test]
+    fn reference_free_pickup_continuation_and_retake_emit_ref2va_video_continuation_headers() {
+        // 1. Reference-free 60s T2V segment 2 (pickup with `GoesOnSpec.words` IMD format).
+        let pickup_input = GenerateInput::from_wire_value(json!({
+            "prompt": "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. The train enters a tunnel.\noverall_soundscape: Wheels clacking.\nnon_diegetic_music: N/A",
+            "duration_s": 12.0,
+            "pickup": { "take": { "type": "video", "file": "take_vid", "own": true }, "out_frame": 294 }
+        }))
+        .unwrap();
+        let MinimaxH3PreparedRequest::Standard(pickup_req) =
+            prepare_generate_request(&pickup_input, (None, None)).unwrap()
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(pickup_req.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert!(
+            pickup_req.effective_prompt.starts_with("summary:\n[video continuation]\n\ndetailed_description:\n"),
+            "pickup Ref2VA prompt missing summary:[video continuation]: {}",
+            pickup_req.effective_prompt
+        );
+        assert!(!pickup_req.effective_prompt.contains("integrated_multimodal_description"));
+
+        // 2. Reference-free pickup with `last_frame` (e.g. 60s shot final segment 5) -> `+ keyframe completion`.
+        let seg5_input = GenerateInput::from_wire_value(json!({
+            "prompt": "The train emerges into sunlight.",
+            "duration_s": 12.0,
+            "last_frame": "end_img",
+            "pickup": { "take": { "type": "video", "file": "take_vid", "own": true }, "out_frame": 1161 }
+        }))
+        .unwrap();
+        let MinimaxH3PreparedRequest::Standard(seg5_req) =
+            prepare_generate_request(&seg5_input, (None, None)).unwrap()
+        else {
+            panic!("expected Standard");
+        };
+        assert!(
+            seg5_req.effective_prompt.starts_with("summary:\n[video continuation + keyframe completion]\n\ndetailed_description:\nThe train emerges into sunlight."),
+            "segment 5 Ref2VA prompt missing keyframe completion tag: {}",
+            seg5_req.effective_prompt
+        );
+
+        // 3. Reference-free retake -> Ref2VA `summary:\n[video continuation]` + `detailed_description:`.
+        let retake_input = RetakeInput::from_wire_value(json!({
+            "video": "take_vid",
+            "start_s": 2.0,
+            "end_s": 5.0,
+            "prompt": "She pauses and looks up at the clock tower."
+        }))
+        .unwrap();
+        let MinimaxH3PreparedRequest::Standard(retake_req) =
+            prepare_retake_request(&retake_input, (None, None)).unwrap()
+        else {
+            panic!("expected Standard");
+        };
+        assert_eq!(retake_req.target_trunk(), MinimaxH3Variant::Ref2va);
+        assert!(
+            retake_req.effective_prompt.starts_with("summary:\n[video continuation]\n\ndetailed_description:\nShe pauses and looks up at the clock tower."),
+            "reference-free retake prompt missing video continuation header: {}",
+            retake_req.effective_prompt
+        );
     }
 
     #[test]

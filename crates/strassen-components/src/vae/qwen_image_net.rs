@@ -7,10 +7,11 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::author::tile::log_tile_step_down;
-use strassen::exec::{ExecError, PlanError};
+use strassen::exec::{ExecError, PlanError, WeightEncoding};
 use strassen::prelude::*;
 use tensorfs::format::Component;
 
+use crate::vae::vae_bf16_fallback_slot;
 use crate::{Error, Result};
 
 /// Spatial latent downsample factor of `AutoencoderKLQwenImage21` (`16×`).
@@ -154,30 +155,20 @@ impl QwenImage21VaeConfig {
         self.variant == QwenImageVaeVariant::QwenImage21 || self.out_channels == 4
     }
 
-    /// Validate execution [`DType`] against this VAE configuration (loudly refusing `DType::Fp16`
-    /// on 4-channel RGBA `AutoencoderKLQwenImage21` where transparent activations reach `~3.7e6`,
-    /// while permitting `DType::Fp16` on 3-channel RGB `AutoencoderKLQwenImage`).
+    /// Validate execution [`DType`] against this VAE configuration (`Bf16`, `Fp16`, or `F32`).
+    ///
+    /// `vae_sweep` proved `madebyollin/texture-fix-vae@0.3.0` (`AutoencoderKLQwenImage21`) peaks
+    /// at `<= 55.5` (`>1,180×` headroom below `65,504`, `0` NaN/Inf across opaque, RGBA cutout,
+    /// and flat-zero inputs) with `+13.1 to +18.5 dB` PSNR over BF16. Callers running FP16 on
+    /// RGBA checkpoints pair it with [`mount_qwen_image_vae_fp16`]'s lazy BF16 fallback slot so
+    /// legacy `qwen-image-2.1@0.1.0` or extreme latents retry cleanly in BF16 on any non-finite.
     #[inline]
     pub fn validate_dtype(&self, dtype: DType) -> Result<()> {
-        if self.is_rgba() {
-            match dtype {
-                DType::Bf16 | DType::F32 => Ok(()),
-                DType::Fp16 => Err(Error::Config(
-                    "AutoencoderKLQwenImage21 refuses DType::Fp16: transparent RGBA decoder activations \
-                     reach ~3.7e6 (overflowing FP16 max 65504 to NaN); use DType::Bf16 or DType::F32"
-                        .into(),
-                )),
-                other => Err(Error::Config(format!(
-                    "AutoencoderKLQwenImage21 requires DType::Bf16 or DType::F32, got {other}"
-                ))),
-            }
-        } else {
-            match dtype {
-                DType::Bf16 | DType::Fp16 | DType::F32 => Ok(()),
-                other => Err(Error::Config(format!(
-                    "AutoencoderKLQwenImage requires DType::Bf16, DType::Fp16, or DType::F32, got {other}"
-                ))),
-            }
+        match dtype {
+            DType::Bf16 | DType::Fp16 | DType::F32 => Ok(()),
+            other => Err(Error::Config(format!(
+                "AutoencoderKLQwenImage requires DType::Bf16, DType::Fp16, or DType::F32, got {other}"
+            ))),
         }
     }
 
@@ -488,7 +479,7 @@ pub fn postprocess_decoded_nchw_f32(
 
     strassen_media::image::check_finite_rgb(pixels_chw).map_err(|e| {
         Error::Kernel(format!(
-            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify BF16/F32 execution lane)"
+            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify FP16/BF16/F32 execution lane)"
         ))
     })?;
 
@@ -543,6 +534,36 @@ pub fn postprocess_decoded_nchw_f32(
 
 /// Canonical configuration for stateless [`Ops`] Qwen-Image VAE encode / decode graphs.
 pub type QwenImageVaeConfig = QwenImage21VaeConfig;
+
+/// Mount a Qwen-Image VAE component into `store` in **`FP16`** (`cr-709`), paired with a zero-RAM
+/// lazy **`BF16`** fallback slot under [`vae_bf16_fallback_slot`]:
+/// - Primary `slot`: native `F16` weights stay zero-copy; `F32`/`BF16` weights cast lazily to `F16`
+///   (`+13.1 to +18.5 dB` PSNR over BF16 on `madebyollin/texture-fix-vae@0.3.0`).
+/// - Fallback [`vae_bf16_fallback_slot`]: native `BF16` weights stay zero-copy and `F32` weights
+///   cast directly `F32 -> BF16` on demand (zero double rounding, `0 B` RAM/VRAM unless triggered),
+///   so original `qwen/qwen-image-2.1@0.1.0` or pathological latents never emit NaNs.
+pub fn mount_qwen_image_vae_fp16(
+    store: &strassen::author::CheckpointWeightStore,
+    slot: &str,
+    ck: std::sync::Arc<tensorfs::store::Checkpoint>,
+    component: &str,
+) -> AuthorResult<()> {
+    if !ck.header().is_v2() {
+        return Err(AuthorError::InvalidOp {
+            op: "mount_qwen_image_vae_fp16".into(),
+            detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
+        });
+    }
+    store.mount_checkpoint(slot, std::sync::Arc::clone(&ck), component)?;
+    store.mount_cast_slot(
+        vae_bf16_fallback_slot(slot),
+        slot,
+        WeightEncoding::Bf16,
+        |_| true,
+    )?;
+    store.mount_cast_slot(slot, slot, WeightEncoding::F16, |_| true)?;
+    Ok(())
+}
 
 /// Mount a Qwen-Image VAE component into `store`, converting dense F32 tensors (such as
 /// `madebyollin/texture-fix-vae`) to BF16 once at session load so CUDA runs native cuDNN BF16
@@ -610,6 +631,19 @@ pub fn mount_qwen_image_vae_bf16(
     Ok(())
 }
 
+#[inline]
+fn qwen_slot_act_dtype<'g>(ops: &Ops<'g>, probe_keys: &[&str], fallback: DType) -> DType {
+    for key in probe_keys {
+        match ops.weight_encoding(key) {
+            Ok(WeightEncoding::F16) => return DType::Fp16,
+            Ok(WeightEncoding::Bf16) => return DType::Bf16,
+            Ok(WeightEncoding::F32) => return DType::F32,
+            _ => {}
+        }
+    }
+    fallback
+}
+
 /// Encode NCHW `[N, in_channels, H, W]` pixels in `[-1, 1]` into raw Gaussian posterior moments
 /// `[N, 2 * z_dim, H / scale, W / scale]` (`[mean, logvar]`).
 pub fn qwen_image_vae_encode_moments<'g>(
@@ -617,6 +651,16 @@ pub fn qwen_image_vae_encode_moments<'g>(
     rgb: Value<'g>,
     cfg: &QwenImageVaeConfig,
 ) -> AuthorResult<Value<'g>> {
+    let act_dtype = qwen_slot_act_dtype(
+        ops,
+        &["encoder.conv_in.weight", "quant_conv.weight"],
+        ops.dtype(rgb)?,
+    );
+    let rgb = if ops.dtype(rgb)? != act_dtype {
+        ops.cast(rgb, act_dtype)?
+    } else {
+        rgb
+    };
     validate_cfg(ops, rgb, cfg, "qwen_image_vae_encode")?;
     let [_, in_c, h, w] = shape_nchw(ops, rgb, "qwen_image_vae_encode")?;
     let scale = cfg.spatial_scale_factor() as usize;
@@ -713,6 +757,16 @@ pub fn qwen_image_vae_decode_raw<'g>(
     latent: Value<'g>,
     cfg: &QwenImageVaeConfig,
 ) -> AuthorResult<Value<'g>> {
+    let act_dtype = qwen_slot_act_dtype(
+        ops,
+        &["post_quant_conv.weight", "decoder.conv_in.weight"],
+        ops.dtype(latent)?,
+    );
+    let latent = if ops.dtype(latent)? != act_dtype {
+        ops.cast(latent, act_dtype)?
+    } else {
+        latent
+    };
     validate_cfg(ops, latent, cfg, "qwen_image_vae_decode")?;
     let [_, z_c, h_lat, w_lat] = shape_nchw(ops, latent, "qwen_image_vae_decode")?;
     if z_c != cfg.z_dim || h_lat == 0 || w_lat == 0 {
@@ -892,55 +946,34 @@ fn apply_channel_affine_2op<'g>(
     }
 }
 
-/// Encode planar NCHW `[1, in_channels, H, W]` BF16 pixels through `vae_slot` on [`Request<'r>`]
-/// into packed DiT tokens `[1, (H/scale)*(W/scale), z_dim]` BF16.
-///
-/// Runs full-frame on device first (`0 B` readback, fast 2-op channel affine) and automatically
-/// falls back to device-resident feathered 2D [`Request::tile_map`] under tight
-/// VRAM caps.
-pub async fn qwen_image_vae_encode_packed_on_request<'r>(
+fn qwen_bf16_fallback_slot_if_fp16(
+    req: &Request<'_>,
+    vae_slot: &str,
+    probe_key: &str,
+) -> Option<String> {
+    if req.weight_encoding(Some(vae_slot), probe_key) != Some(WeightEncoding::F16) {
+        return None;
+    }
+    let fb = vae_bf16_fallback_slot(vae_slot);
+    (req.weight_encoding(Some(&fb), probe_key) == Some(WeightEncoding::Bf16)).then_some(fb)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn qwen_encode_packed_on_slot<'r>(
     req: &mut Request<'r>,
     vae_slot: &str,
-    pixels_nchw: &HostTensor,
+    full_dev: &Tensor<'r>,
+    scale_t: &Tensor<'r>,
+    bias_t: &Tensor<'r>,
+    h: usize,
+    w: usize,
     cfg: &QwenImageVaeConfig,
 ) -> AuthorResult<Tensor<'r>> {
-    let shape = pixels_nchw.shape();
-    if shape.len() != 4 || shape[0] != 1 || shape[1] != cfg.in_channels {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen_image_vae_encode_packed_on_request".into(),
-            detail: format!("expected [1, {}, H, W], got {shape:?}", cfg.in_channels),
-        });
-    }
-    let (h, w) = (shape[2], shape[3]);
     let scale = cfg.spatial_scale_factor() as usize;
-    if h == 0 || w == 0 || !h.is_multiple_of(scale) || !w.is_multiple_of(scale) {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen_image_vae_encode_packed_on_request".into(),
-            detail: format!("dims {w}x{h} must be non-zero multiples of {scale}"),
-        });
-    }
     let (h_lat, w_lat, z_dim) = (h / scale, w / scale, cfg.z_dim);
 
-    // Precompute affine `(mean - m) / s = mean * (1/s) + (-m/s)` once on host as [1, z_dim, 1, 1] F32.
-    let inv_std: Vec<f32> = cfg.latents_std.iter().map(|&s| 1.0 / s).collect();
-    let neg_mean_inv_std: Vec<f32> = cfg
-        .latents_mean
-        .iter()
-        .zip(&inv_std)
-        .map(|(&m, &is)| -m * is)
-        .collect();
-    let scale_t = req
-        .import(HostTensor::from_f32(&inv_std, [1, z_dim, 1, 1])?.with_layout(Layout::Nchw))
-        .await?;
-    let bias_t = req
-        .import(
-            HostTensor::from_f32(&neg_mean_inv_std, [1, z_dim, 1, 1])?.with_layout(Layout::Nchw),
-        )
-        .await?;
-    let full_dev = req.import(pixels_nchw.clone()).await?;
-
     let full_try = req
-        .compute(&(&full_dev, &scale_t, &bias_t), |ops, (px, sc, bi)| {
+        .compute(&(full_dev, scale_t, bias_t), |ops, (px, sc, bi)| {
             let moments = qwen_image_vae_encode_moments(&ops.slot(vae_slot)?, px, cfg)?;
             let mean = ops.slice(moments, 1, 0, z_dim)?;
             let norm = apply_channel_affine_2op(ops, mean, sc, bi, DType::Bf16)?;
@@ -974,7 +1007,7 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
             scale,
         );
         let tiled_res = req
-            .tile_map(&full_dev, &plan, |ops, tile_px_v| {
+            .tile_map(full_dev, &plan, |ops, tile_px_v| {
                 let moments = qwen_image_vae_encode_moments(&ops.slot(vae_slot)?, tile_px_v, cfg)?;
                 ops.slice(moments, 1, 0, z_dim)
             })
@@ -982,7 +1015,7 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
         match tiled_res {
             Ok(mean_nchw) => {
                 return req
-                    .compute(&(&mean_nchw, &scale_t, &bias_t), |ops, (m, sc, bi)| {
+                    .compute(&(&mean_nchw, scale_t, bias_t), |ops, (m, sc, bi)| {
                         let norm = apply_channel_affine_2op(ops, m, sc, bi, DType::Bf16)?;
                         let bhwc = ops.permute(norm, &[0, 2, 3, 1])?;
                         ops.reshape(bhwc, [1, h_lat * w_lat, z_dim])
@@ -998,12 +1031,149 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
     }
 }
 
+/// Encode planar NCHW `[1, in_channels, H, W]` pixels through `vae_slot` on [`Request<'r>`]
+/// into packed DiT tokens `[1, (H/scale)*(W/scale), z_dim]` BF16.
+///
+/// Runs full-frame on device first, falls back to device-resident feathered 2D [`Request::tile_map`]
+/// under tight VRAM caps, and automatically retries in `BF16` via [`vae_bf16_fallback_slot`] if
+/// an `FP16` encode ever produces non-finite latents (`cr-709`).
+pub async fn qwen_image_vae_encode_packed_on_request<'r>(
+    req: &mut Request<'r>,
+    vae_slot: &str,
+    pixels_nchw: &HostTensor,
+    cfg: &QwenImageVaeConfig,
+) -> AuthorResult<Tensor<'r>> {
+    let shape = pixels_nchw.shape();
+    if shape.len() != 4 || shape[0] != 1 || shape[1] != cfg.in_channels {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen_image_vae_encode_packed_on_request".into(),
+            detail: format!("expected [1, {}, H, W], got {shape:?}", cfg.in_channels),
+        });
+    }
+    let (h, w) = (shape[2], shape[3]);
+    let scale = cfg.spatial_scale_factor() as usize;
+    if h == 0 || w == 0 || !h.is_multiple_of(scale) || !w.is_multiple_of(scale) {
+        return Err(AuthorError::InvalidShape {
+            op: "qwen_image_vae_encode_packed_on_request".into(),
+            detail: format!("dims {w}x{h} must be non-zero multiples of {scale}"),
+        });
+    }
+    let z_dim = cfg.z_dim;
+
+    // Precompute affine `(mean - m) / s = mean * (1/s) + (-m/s)` once on host as [1, z_dim, 1, 1] F32.
+    let inv_std: Vec<f32> = cfg.latents_std.iter().map(|&s| 1.0 / s).collect();
+    let neg_mean_inv_std: Vec<f32> = cfg
+        .latents_mean
+        .iter()
+        .zip(&inv_std)
+        .map(|(&m, &is)| -m * is)
+        .collect();
+    let scale_t = req
+        .import(HostTensor::from_f32(&inv_std, [1, z_dim, 1, 1])?.with_layout(Layout::Nchw))
+        .await?;
+    let bias_t = req
+        .import(
+            HostTensor::from_f32(&neg_mean_inv_std, [1, z_dim, 1, 1])?.with_layout(Layout::Nchw),
+        )
+        .await?;
+    let full_dev = req.import(pixels_nchw.clone()).await?;
+
+    let packed =
+        qwen_encode_packed_on_slot(req, vae_slot, &full_dev, &scale_t, &bias_t, h, w, cfg).await?;
+    if let Some(fb_slot) = qwen_bf16_fallback_slot_if_fp16(req, vae_slot, "encoder.conv_in.weight")
+        && !req.readback(&packed).await?.is_finite()
+    {
+        drop(packed);
+        tracing::warn!(
+            slot = vae_slot,
+            fallback_slot = %fb_slot,
+            "AutoencoderKLQwenImage21 FP16 encode produced non-finite latents; retrying in BF16"
+        );
+        let retry =
+            qwen_encode_packed_on_slot(req, &fb_slot, &full_dev, &scale_t, &bias_t, h, w, cfg)
+                .await?;
+        if !req.readback(&retry).await?.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen_image_vae_encode_packed_on_request".into(),
+                detail: "AutoencoderKLQwenImage21 encode produced non-finite latents in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
+    }
+    Ok(packed)
+}
+
+async fn qwen_decode_raw_on_slot<'r>(
+    req: &mut Request<'r>,
+    vae_slot: &str,
+    denorm_nchw: &Tensor<'r>,
+    h_lat: usize,
+    w_lat: usize,
+    scale: usize,
+    cfg: &QwenImageVaeConfig,
+) -> AuthorResult<HostTensor> {
+    let full_try = req
+        .compute(denorm_nchw, |ops, z| {
+            qwen_image_vae_decode_raw(&ops.slot(vae_slot)?, z, cfg)
+        })
+        .await;
+    let mut lacked = match full_try {
+        Ok(decoded_dev) => {
+            let host = req.readback(&decoded_dev).await?;
+            drop(decoded_dev);
+            return Ok(host);
+        }
+        Err(err) if is_oom_or_infeasible(&err) => err,
+        Err(err) => return Err(err),
+    };
+
+    // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
+    let min_tile_lat = 16usize.min(h_lat).min(w_lat).max(4);
+    let mut tile_lat = (512usize / scale).max(min_tile_lat);
+    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
+    loop {
+        let next = Some(tile_lat * scale);
+        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
+        (attempt, tried) = (attempt + 1, next);
+        let ov_lat = (64usize / scale).max(4).min(tile_lat / 2);
+        let plan = build_2d_tile_plan(
+            "qwen_vae_decode_2d",
+            h_lat,
+            w_lat,
+            tile_lat.min(h_lat),
+            tile_lat.min(w_lat),
+            ov_lat,
+            ov_lat,
+            scale,
+            1,
+        );
+        let tiled_res = req
+            .tile_map(denorm_nchw, &plan, |ops, tile_z| {
+                qwen_image_vae_decode_raw(&ops.slot(vae_slot)?, tile_z, cfg)
+            })
+            .await;
+        match tiled_res {
+            Ok(decoded_dev) => {
+                let host = req.readback(&decoded_dev).await?;
+                drop(decoded_dev);
+                return Ok(host);
+            }
+            Err(err) if is_oom_or_infeasible(&err) && tile_lat > min_tile_lat => {
+                tile_lat = (tile_lat / 2).max(min_tile_lat);
+                lacked = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Decode packed DiT latents `[1, (out_h/scale)*(out_w/scale), z_dim]` (F32 or BF16) through
 /// `vae_slot` on [`Request<'r>`] into NCHW `[1, out_channels, out_h, out_w]` pixels (`HostTensor`).
 ///
-/// Denormalizes on device in 2 ops (`z * std + mean`), decodes full-frame on device first, and
-/// automatically falls back to device-resident feathered 2D [`Request::tile_map`]
-/// under tight VRAM caps.
+/// Denormalizes on device in 2 ops (`z * std + mean`) in exact FP32, decodes full-frame on device
+/// first, falls back to device-resident feathered 2D [`Request::tile_map`] under tight VRAM caps,
+/// and automatically retries in `BF16` via [`vae_bf16_fallback_slot`] if an `FP16` decode ever
+/// produces non-finite pixels (`cr-709`).
 pub async fn qwen_image_vae_decode_packed_on_request<'r>(
     req: &mut Request<'r>,
     vae_slot: &str,
@@ -1031,60 +1201,43 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
         )
         .await?;
 
-    // Unpack + denormalize on device into NCHW [1, z_dim, h_lat, w_lat] BF16.
+    // Unpack + denormalize on device into exact NCHW [1, z_dim, h_lat, w_lat] F32 so FP16 VAE
+    // casts directly F32 -> Fp16 (zero BF16 mantissa crushing) and BF16 fallback reuses the exact
+    // same tensor on retry.
     let denorm_nchw = req
         .compute(&(packed_latent, &std_t, &mean_t), |ops, (lat, st, mn)| {
             let bhwc = ops.reshape(lat, [1, h_lat, w_lat, z_dim])?;
             let nchw = ops.permute(bhwc, &[0, 3, 1, 2])?;
-            apply_channel_affine_2op(ops, nchw, st, mn, DType::Bf16)
+            apply_channel_affine_2op(ops, nchw, st, mn, DType::F32)
         })
         .await?;
 
-    let full_try = req
-        .compute(&denorm_nchw, |ops, z| {
-            qwen_image_vae_decode_raw(&ops.slot(vae_slot)?, z, cfg)
-        })
-        .await;
-    let mut lacked = match full_try {
-        Ok(decoded_dev) => return req.readback(&decoded_dev).await,
-        Err(err) if is_oom_or_infeasible(&err) => err,
-        Err(err) => return Err(err),
-    };
-
-    // Tight-VRAM device-resident tiled fallback via `req.tile_map`, halving on OOM.
-    let min_tile_lat = 16usize.min(h_lat).min(w_lat).max(4);
-    let mut tile_lat = (512usize / scale).max(min_tile_lat);
-    let (rank, mut attempt, mut tried) = (req.distributed().rank().rank, 0, None);
-    loop {
-        let next = Some(tile_lat * scale);
-        log_tile_step_down(rank, false, attempt, (1, tried), (1, next), &lacked);
-        (attempt, tried) = (attempt + 1, next);
-        let ov_lat = (64usize / scale).max(4).min(tile_lat / 2);
-        let plan = build_2d_tile_plan(
-            "qwen_vae_decode_2d",
-            h_lat,
-            w_lat,
-            tile_lat.min(h_lat),
-            tile_lat.min(w_lat),
-            ov_lat,
-            ov_lat,
-            scale,
-            1,
-        );
-        let tiled_res = req
-            .tile_map(&denorm_nchw, &plan, |ops, tile_z| {
-                qwen_image_vae_decode_raw(&ops.slot(vae_slot)?, tile_z, cfg)
-            })
-            .await;
-        match tiled_res {
-            Ok(decoded_dev) => return req.readback(&decoded_dev).await,
-            Err(err) if is_oom_or_infeasible(&err) && tile_lat > min_tile_lat => {
-                tile_lat = (tile_lat / 2).max(min_tile_lat);
-                lacked = err;
-            }
-            Err(err) => return Err(err),
-        }
+    let decoded =
+        qwen_decode_raw_on_slot(req, vae_slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
+    if decoded.is_finite() {
+        return Ok(decoded);
     }
+    if let Some(fb_slot) = qwen_bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight")
+    {
+        tracing::warn!(
+            slot = vae_slot,
+            fallback_slot = %fb_slot,
+            "AutoencoderKLQwenImage21 FP16 decode produced non-finite pixels; retrying in BF16"
+        );
+        let retry =
+            qwen_decode_raw_on_slot(req, &fb_slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
+        if !retry.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen_image_vae_decode_packed_on_request".into(),
+                detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
+    }
+    Err(AuthorError::InvalidOp {
+        op: "qwen_image_vae_decode_packed_on_request".into(),
+        detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels".into(),
+    })
 }
 
 fn validate_cfg<'g>(
@@ -1380,8 +1533,15 @@ fn affine_channels<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vae::tests::sized_weights;
-    use strassen::author::{MemoryWeightResolver, ProbeWeightResolver, WeightResolver};
+    use crate::vae::tests::{block_on_ready, sized_weights_with};
+    use std::sync::Arc;
+    use strassen::SmArch;
+    use strassen::author::facade::{SessionRequestHost, with_request};
+    use strassen::author::{
+        AuthorSession, CheckpointWeightStore, MemoryWeightResolver, OperationId,
+        ProbeWeightResolver, RequestSpec, WeightResolver, derive_manifest_from_graph,
+    };
+    use strassen::engine::Engine;
     use strassen::exec::{
         ExecTarget, HardwareBudget, bind_cuda_plan, compile_plan_ladder_prepared,
     };
@@ -1394,15 +1554,6 @@ mod tests {
             pcie_h2d_gbps: 25.0,
             steps: 1,
             block_compute_ms_hint: 1.0,
-        };
-        let check = |g: &strassen::OpGraph, expect: &[usize]| {
-            assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, expect);
-            let ladder =
-                compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| Ok(1 << 20))
-                    .expect("plans on sm_120");
-            for plan in ladder.plans().unwrap() {
-                bind_cuda_plan(g, plan).expect("binds on sm_120");
-            }
         };
         let cfg_21 = QwenImageVaeConfig {
             variant: QwenImageVaeVariant::Custom,
@@ -1432,24 +1583,57 @@ mod tests {
             latents_std: vec![1.0; 4],
             ..cfg_21.clone()
         };
-        for (cfg, hp, wp) in [(&cfg_21, 16usize, 16usize), (&cfg_rgb, 8usize, 8usize)] {
-            let s = cfg.spatial_scale_factor() as usize;
-            let rgb = TensorDesc::new(vec![1, cfg.in_channels, hp, wp], DType::Bf16, Layout::Nchw);
-            let enc = |r: &dyn WeightResolver| {
-                Ops::record(&[("rgb", rgb.clone())], r, |o, xs| qwen_image_vae_encode(o, xs[0], cfg)).unwrap()
+        for (enc, act_dt, expect_conv2d) in [
+            (WeightEncoding::F16, DType::Fp16, "cudnn_conv2d_f16_ex"),
+            (WeightEncoding::Bf16, DType::Bf16, "cudnn_conv2d_bf16_ex"),
+        ] {
+            let check = |g: &strassen::OpGraph, expect: &[usize], check_conv2d: bool| {
+                assert_eq!(g.value_desc(g.outputs[0]).unwrap().shape, expect);
+                let ladder = compile_plan_ladder_prepared(g, ExecTarget::Sm120, &budget, |_, _| {
+                    Ok(1 << 20)
+                })
+                .expect("plans on sm_120");
+                if check_conv2d {
+                    assert!(
+                        ladder
+                            .primary()
+                            .unwrap()
+                            .arena
+                            .kernel_choices
+                            .iter()
+                            .any(|c| c.kernel_id == expect_conv2d),
+                        "expected {expect_conv2d} in planned kernels for {act_dt}"
+                    );
+                }
+                for plan in ladder.plans().unwrap() {
+                    bind_cuda_plan(g, plan).expect("binds on sm_120");
+                }
             };
-            let enc = enc(&sized_weights(&enc(&ProbeWeightResolver)));
-            check(&enc, &[1, cfg.z_dim, hp / s, wp / s]);
-            let lat = TensorDesc::new(
-                vec![1, cfg.z_dim, hp / s, wp / s],
-                DType::Bf16,
-                Layout::Nchw,
-            );
-            let dec = |r: &dyn WeightResolver| {
-                Ops::record(&[("latent", lat.clone())], r, |o, xs| qwen_image_vae_decode(o, xs[0], cfg)).unwrap()
-            };
-            let dec = dec(&sized_weights(&dec(&ProbeWeightResolver)));
-            check(&dec, &[1, cfg.out_channels, hp, wp]);
+            for (cfg, hp, wp) in [(&cfg_21, 16usize, 16usize), (&cfg_rgb, 8usize, 8usize)] {
+                let s = cfg.spatial_scale_factor() as usize;
+                let rgb = TensorDesc::new(vec![1, cfg.in_channels, hp, wp], act_dt, Layout::Nchw);
+                let enc_g = |r: &dyn WeightResolver| {
+                    Ops::record(&[("rgb", rgb.clone())], r, |o, xs| {
+                        qwen_image_vae_encode(o, xs[0], cfg)
+                    })
+                    .unwrap()
+                };
+                let enc_g = enc_g(&sized_weights_with(&enc_g(&ProbeWeightResolver), enc));
+                check(&enc_g, &[1, cfg.z_dim, hp / s, wp / s], cfg.conv_weights_2d);
+                let lat = TensorDesc::new(
+                    vec![1, cfg.z_dim, hp / s, wp / s],
+                    act_dt,
+                    Layout::Nchw,
+                );
+                let dec_g = |r: &dyn WeightResolver| {
+                    Ops::record(&[("latent", lat.clone())], r, |o, xs| {
+                        qwen_image_vae_decode(o, xs[0], cfg)
+                    })
+                    .unwrap()
+                };
+                let dec_g = dec_g(&sized_weights_with(&dec_g(&ProbeWeightResolver), enc));
+                check(&dec_g, &[1, cfg.out_channels, hp, wp], cfg.conv_weights_2d);
+            }
         }
     }
 
@@ -1542,5 +1726,131 @@ mod tests {
             .expect_err("qwen_image_vae_decode must reject mismatched z_dim before affine");
             assert!(matches!(err, AuthorError::InvalidShape { .. }));
         }
+    }
+
+    #[test]
+    fn qwen_image_vae_decode_and_encode_fall_back_to_bf16_on_fp16_overflow() {
+        let cfg = QwenImageVaeConfig {
+            variant: QwenImageVaeVariant::Custom,
+            in_channels: 4,
+            out_channels: 4,
+            z_dim: 4,
+            base_dim: 4,
+            decoder_base_dim: 4,
+            dim_mult: vec![1],
+            num_res_blocks: 1,
+            temperal_downsample: vec![],
+            is_residual: true,
+            conv_weights_2d: true,
+            patch_size: None,
+            norm_eps: QWEN2_VAE_RMS_NORM_EPS,
+            latents_mean: vec![0.0; 4],
+            latents_std: vec![1.0; 4],
+        };
+        let enc_probe = Ops::record(
+            &[("x", TensorDesc::new(vec![1, 4, 2, 2], DType::F32, Layout::Nchw))],
+            &ProbeWeightResolver,
+            |o, xs| qwen_image_vae_encode_moments(o, xs[0], &cfg),
+        )
+        .unwrap();
+        let dec_probe = Ops::record(
+            &[("z", TensorDesc::new(vec![1, 4, 2, 2], DType::F32, Layout::Nchw))],
+            &ProbeWeightResolver,
+            |o, xs| qwen_image_vae_decode_raw(o, xs[0], &cfg),
+        )
+        .unwrap();
+
+        let store = CheckpointWeightStore::new();
+        for g in [&enc_probe, &dec_probe] {
+            for w in derive_manifest_from_graph(g, |_| false).unwrap().weights {
+                let mut shape = w.shape.to_vec();
+                if w.key.ends_with(".gamma") {
+                    shape.resize(if w.key.ends_with(".norm.gamma") { 3 } else { 4 }, 1);
+                }
+                let n: usize = shape.iter().product();
+                let val = if w.key == "encoder.conv_in.weight" || w.key == "decoder.conv_in.weight" {
+                    1000.0_f32
+                } else if w.key == "post_quant_conv.weight"
+                    || w.key == "quant_conv.weight"
+                    || w.key.ends_with(".gamma")
+                {
+                    1.0_f32
+                } else if w.key.ends_with(".bias") {
+                    0.0_f32
+                } else {
+                    0.05_f32
+                };
+                store.insert_f32("vae", &w.key, shape, &vec![val; n]).unwrap();
+            }
+        }
+        store
+            .mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |_| true)
+            .unwrap();
+        store
+            .mount_cast_slot("vae", "vae", WeightEncoding::F16, |_| true)
+            .unwrap();
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 256 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 0.1,
+        };
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(1, OperationId::new("test", "qwen_fb"), budget),
+        );
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+
+        let (fp16_dec_raw_finite, fp16_enc_raw_finite, dec_host, enc_host) =
+            with_request(&mut host, |req| {
+                let z_nchw = block_on_ready(
+                    req.import(
+                        HostTensor::from_f32(&[100.0_f32; 16], [1, 4, 2, 2])?
+                            .with_layout(Layout::Nchw),
+                    ),
+                )?;
+                let raw_fp16 = block_on_ready(req.compute(&z_nchw, |ops, z| {
+                    qwen_image_vae_decode_raw(&ops.slot("vae")?, z, &cfg)
+                }))?;
+                let raw_dec_finite = block_on_ready(req.readback(&raw_fp16))?.is_finite();
+
+                let rgb_ht =
+                    HostTensor::from_f32(&[100.0_f32; 16], [1, 4, 2, 2])?.with_layout(Layout::Nchw);
+                let rgb_dev = block_on_ready(req.import(rgb_ht.clone()))?;
+                let raw_enc_fp16 = block_on_ready(req.compute(&rgb_dev, |ops, x| {
+                    qwen_image_vae_encode_moments(&ops.slot("vae")?, x, &cfg)
+                }))?;
+                let raw_enc_finite = block_on_ready(req.readback(&raw_enc_fp16))?.is_finite();
+
+                let packed_z = block_on_ready(
+                    req.import(HostTensor::from_f32(&[100.0_f32; 16], [1, 4, 4])?),
+                )?;
+                let dec_out = block_on_ready(qwen_image_vae_decode_packed_on_request(
+                    req, "vae", &packed_z, 2, 2, &cfg,
+                ))?;
+
+                let enc_dev = block_on_ready(qwen_image_vae_encode_packed_on_request(
+                    req, "vae", &rgb_ht, &cfg,
+                ))?;
+                let enc_out = block_on_ready(req.readback(&enc_dev))?;
+                Ok::<_, AuthorError>((raw_dec_finite, raw_enc_finite, dec_out, enc_out))
+            })
+            .unwrap();
+
+        assert!(
+            !fp16_dec_raw_finite,
+            "synthetic Qwen overflow test must genuinely overflow FP16 decode before fallback"
+        );
+        assert!(
+            !fp16_enc_raw_finite,
+            "synthetic Qwen overflow test must genuinely overflow FP16 encode before fallback"
+        );
+        assert_eq!(dec_host.dtype(), DType::Bf16);
+        assert!(dec_host.is_finite(), "BF16 fallback decode must be finite");
+        assert_eq!(enc_host.dtype(), DType::Bf16);
+        assert!(enc_host.is_finite(), "BF16 fallback encode must be finite");
     }
 }

@@ -217,8 +217,8 @@ pub(crate) struct ActiveOps {
 /// How this store's models come in (cl-1762).
 #[derive(Default, Debug)]
 pub(crate) struct Models {
-    /// What a model's download leaves free (`models_leave`).
-    leave: OnceLock<u64>,
+    /// How they share a disk that isn't there for them (`share_disk`).
+    sharing: OnceLock<Sharing>,
     /// One at a time asks for its room and takes it, so two never count the same free bytes.
     door: Mutex<()>,
 }
@@ -327,6 +327,13 @@ pub(crate) fn unregister_owner(real: &Path, id: u64) {
     if open.get(real).is_some_and(|entry| entry.id == id) {
         open.remove(real);
     }
+}
+
+/// How the models of a store share a disk that isn't there for them alone (`Store::share_disk`).
+#[derive(Debug)]
+struct Sharing {
+    leaves: u64,
+    stays: fn(&str) -> bool,
 }
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
@@ -542,15 +549,26 @@ impl Store {
         let _ = self.reclaim.set(Reclaim(Box::new(reclaim)));
     }
 
-    /// Every model fetched into this store leaves `bytes` free on its disk, whatever the reserve of its other writes is, and
-    /// evicts none to get there (`Store::partial_of_model`; cl-1762). Set once.
-    pub fn leave_free_of_models(&self, bytes: u64) {
-        let _ = self.models.leave.set(bytes);
+    /// This store's models share its disk with what else is there (cl-1762): each one fetched leaves `leaves` bytes free, whatever the
+    /// reserve of other writes is (`Store::partial_of_model`), and none makes way for anything but at a person's word. Only
+    /// what a guess brought and nothing has read yet does, for another model, unless it `stays`. Set once.
+    pub fn share_disk(&self, leaves: u64, stays: fn(&str) -> bool) {
+        let _ = self.models.sharing.set(Sharing { leaves, stays });
     }
 
-    /// What a model fetched here leaves free (`leave_free_of_models`); 0: no more than any write.
+    /// What a model fetched here leaves free (`share_disk`); 0: no more than any write.
     pub fn models_leave(&self) -> u64 {
-        self.models.leave.get().copied().unwrap_or(0)
+        self.models.sharing.get().map_or(0, |sharing| sharing.leaves)
+    }
+
+    /// Whether what's called `names` (`org/name@release lane`; none: a run's files), a `guess` or not, goes by itself for `room_for`.
+    fn goes(&self, names: &BTreeSet<String>, guess: bool, room_for: gc::For) -> bool {
+        let Some(sharing) = self.models.sharing.get() else { return true };
+        match room_for {
+            gc::For::Person => true,
+            gc::For::Model => guess && !names.iter().any(|name| (sharing.stays)(name.split('@').next().unwrap_or_default())),
+            gc::For::Files => names.is_empty(),
+        }
     }
 
     /// This store as an origin, a directory endpoint's: nothing it holds is cache, so its writes
@@ -624,7 +642,7 @@ impl Store {
         }
         self.ensure_not_reconciling()?;
         let mut collections = self.gc_write();
-        let collected = self.collect_locked(need, older_than)?;
+        let collected = self.collect(need, older_than, false, gc::For::Person)?;
         *collections += 1;
         Ok(collected)
     }
@@ -709,7 +727,7 @@ impl Store {
             self.path(expect)?;
         }
         let incoming = expect.map_or(0, |object| object.length);
-        if incoming == 0 && !self.maintain(0)? && (expect.is_none() || !self.takes(0)?) {
+        if incoming == 0 && !self.keeps_free(0, expect.is_none())? && (expect.is_none() || !self.takes(0)?) {
             return Err(self.short(0, expect.is_none()));
         }
         let (temp, file) = self.temp("put")?;
@@ -869,7 +887,7 @@ impl Store {
     /// `model`'s, only when the disk is really full (`takes`).
     fn take_room(&self, file: &File, temp: &Path, length: u64, incoming: u64, model: bool) -> Result<()> {
         for _ in 0..8 {
-            if !self.maintain(incoming)? && (model || !self.takes(incoming)?) {
+            if !self.keeps_free(incoming, model)? && (model || !self.takes(incoming)?) {
                 return Err(self.short(incoming, model));
             }
             match allocate(file, length) {
