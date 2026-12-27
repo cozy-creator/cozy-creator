@@ -1489,6 +1489,7 @@ impl AuthorSession {
             let store = self.backend.tensor_store();
             let lost = self.llm_prefix_cache.take_lost(|saved| store.has(saved));
             self.release_saved(&lost);
+            self.note_earlier_points();
             ram.gave_back((before - self.backend.tensor_store().host_ram_tier_bytes()) as usize);
             let mut results = self.reusable_cache.lock().unwrap_or_else(|e| e.into_inner());
             let (freed, dropped) = results.evict_unborrowed_bytes(owed(), false);
@@ -1620,6 +1621,13 @@ impl AuthorSession {
         let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
         let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
         self.release_saved(&evicted);
+        self.note_earlier_points();
+    }
+
+    /// Of a chat that has been saved again since, the earlier point leaves RAM before another chat's only one.
+    fn note_earlier_points(&mut self) {
+        let earlier = self.llm_prefix_cache.only_in_earlier_points();
+        self.backend.tensor_store_and_engine_mut().0.set_earlier_points(earlier);
     }
 
     /// For what a [`CachedPrefixEntry`] of `tokens` tokens keeps, before it's stored.

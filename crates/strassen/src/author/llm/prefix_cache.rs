@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -436,6 +436,19 @@ impl LlmPrefixCache {
                 *value = grown.clone();
             }
         }
+    }
+
+    /// The tensors that only earlier points of a conversation keep. Its next message goes on from the latest, so without these
+    /// it's read again only if its last message is written anew.
+    pub(crate) fn only_in_earlier_points(&self) -> BTreeSet<u64> {
+        let goes_on = |old: &CachedPrefixEntry, new: &CachedPrefixEntry| {
+            new.consumed > old.consumed && validate_reusable_prefix(&old.candidate(), &new.candidate()) == old.consumed
+        };
+        let is_earlier = |old: &CachedPrefixEntry| !old.is_system && self.entries.iter().any(|new| goes_on(old, new));
+        let (earlier, latest): (Vec<_>, Vec<_>) = self.entries.iter().partition(|&entry| is_earlier(entry));
+        let ids = |entries: Vec<&CachedPrefixEntry>| entries.into_iter().flat_map(|entry| entry.state.values().map(DeviceTensorId::id)).collect();
+        let (earlier, latest): (BTreeSet<u64>, BTreeSet<u64>) = (ids(earlier), ids(latest));
+        &earlier - &latest
     }
 
     /// Drops the entries of which something isn't kept any more, and returns their tensors for release.

@@ -495,6 +495,8 @@ pub struct DeviceTensorStore {
     states: BTreeMap<StateSlotId, StateSlot>,
     resident_tensor_bytes: u64,
     host_ram_tier_bytes: u64,
+    /// See [`Self::set_earlier_points`].
+    earlier_points: BTreeSet<u64>,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
     use_live_host_admission: bool,
     host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
@@ -545,6 +547,7 @@ impl DeviceTensorStore {
             states: BTreeMap::new(),
             resident_tensor_bytes: 0,
             host_ram_tier_bytes: 0,
+            earlier_points: BTreeSet::new(),
             host_ram_budget,
             use_live_host_admission,
             host_ram_reclaim: None,
@@ -1099,8 +1102,8 @@ impl DeviceTensorStore {
         }
     }
 
-    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, then the
-    /// coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
+    /// Return currently device-resident handles covering at least `target_bytes`: [saved](Self::is_saved) ones, of them
+    /// [what's needed least](Self::set_earlier_points) first, then the coldest (LRU), preferring tensors NOT in `protected_ids` first (`Q1 Option-B`) and strictly excluding any
     /// handle in `never_evict_ids` (such as active in-place `DeviceDirect` decode state buffers) and those that
     /// [`Self::stays_on_device`].
     pub(crate) fn evict_lru_to_host_ram_candidates_excluding(
@@ -1112,7 +1115,7 @@ impl DeviceTensorStore {
         if target_bytes == 0 {
             return Vec::new();
         }
-        let mut cold: Vec<(bool, bool, u64, u64, DeviceTensorId)> = self
+        let mut cold: Vec<(bool, bool, bool, u64, u64, DeviceTensorId)> = self
             .entries
             .iter()
             .filter_map(|(&id, e)| {
@@ -1132,12 +1135,12 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, !e.only_saved(), e.touch_seq, id, handle))
+                Some((is_protected, !e.only_saved(), !self.earlier_points.contains(&id), e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
         // needed (host-RAM-tier inputs stream directly into the pre-allocated arena via H2D).
-        cold.sort_by_key(|&(prot, unsaved, seq, id, _)| (prot, unsaved, seq, id));
+        cold.sort_by_key(|&(prot, unsaved, latest, seq, id, _)| (prot, unsaved, latest, seq, id));
         let mut picked = Vec::new();
         let mut acc = 0u64;
         for (.., handle) in cold {
@@ -1580,15 +1583,20 @@ impl DeviceTensorStore {
         self.release_tensor(handle)
     }
 
-    /// Drops what only saved chats have in RAM, what was used longest ago first, until `bytes` are free there. Those chats have to
-    /// be read again. Returns how many are.
+    /// What saved chats need least: the next message goes on from a later point of the same chat.
+    pub(crate) fn set_earlier_points(&mut self, tensors: BTreeSet<u64>) {
+        self.earlier_points = tensors;
+    }
+
+    /// Drops what only saved chats have in RAM until `bytes` are free there: [what they need least](Self::set_earlier_points)
+    /// first, then what was used longest ago. Those chats have to be read again. Returns how many are.
     pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
         let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
         let idle = self.entries.iter().filter(|(_, entry)| entry.refcount == entry.saved && in_ram(entry));
-        let mut idle: Vec<_> = idle.map(|(&id, entry)| (entry.touch_seq, id, entry.byte_len)).collect();
+        let mut idle: Vec<_> = idle.map(|(&id, entry)| (!self.earlier_points.contains(&id), entry.touch_seq, id, entry.byte_len)).collect();
         idle.sort_unstable();
         let mut freed = 0;
-        for (_, id, len) in idle {
+        for (.., id, len) in idle {
             if freed >= bytes {
                 break;
             }
