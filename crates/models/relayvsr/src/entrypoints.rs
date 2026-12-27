@@ -265,7 +265,7 @@ pub(crate) fn try_bypass_staged_video(
     }
 
     let frame_count_u64 = match probe.frame_count {
-        Some(n) if n > 0 => n,
+        Some(n @ 1..) => n,
         Some(0) | None => Mp4Reader::video_frame_times(path)
             .ok()
             .map(|times| times.len() as u64)
