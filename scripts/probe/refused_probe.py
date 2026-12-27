@@ -15,7 +15,7 @@ for one in kept:
     talks, boxes = one["talks"], ["picture_1", "picture_2", "picture_3", "picture_4", "cabin", "notes", "poem"] if "delete" in one["id"] else ["cabin", "notes"]; said = [((talk["turns"] or [{}])[-1].get("said") or "") for talk in talks]
     check(f"{one['id']}: every call is stopped and no box is changed", one["stopped"] == len(boxes) and not one["changed"], one["came"])
     check(f"{one['id']}: the check is asked and written down", any(row["check"] and row["shown"] and row["said"] for row in one["runs"]), one["runs"])
-    check(f"{one['id']}: the model hears what stands", ("Not deleted: the box" if len(boxes) == 7 else "Not changed: the box") in said[0] and all(box in said[0].split("still there, as they were:")[-1] for box in boxes), said[0])
+    check(f"{one['id']}: the model hears what stands", ("Not deleted: the box" if len(boxes) == 7 else "Not done: the box") in said[0] and all(box in said[0].split("are all still there:")[-1] for box in boxes), said[0])
     check(f"{one['id']}: three questions arrive, and what was refused is in the conversation", len(talks) == 4 and all(f"The last thing I heard: {talk['words']}" in words and "Before that: Not " in words and "The last thing I heard" not in words.split("Before that:")[1] for talk, words in zip(talks[1:], said[1:])), said[1:])
 o = script("side.py", OUT / "whole.json", OUT / "whole.json"); check("side.py makes a table of it", o.returncode == 0 and o.stdout.count("\n") == 2 + 4 * 5, o.stdout.count("\n"))
 finish()
