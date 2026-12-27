@@ -7860,7 +7860,8 @@ impl Walk {
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
-                                    if let Some(unsent) = unsent {
+                                    if let Some(mut unsent) = unsent {
+                                        unsent.message = format!("The prompt couldn't be rewritten. {}", unsent.message);
                                         return Err(unsent);
                                     }
                                     if waits {
