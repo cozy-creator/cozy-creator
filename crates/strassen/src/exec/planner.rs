@@ -270,14 +270,14 @@ pub fn allocate_arena_with_base(
     align_bytes: u64,
 ) -> Result<ArenaLayout, PlanError> {
     let lens = value_byte_lens(graph)?;
-    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes, false)
+    allocate_arena_from_byte_lens(graph, choices, &lens, &late_reads(graph), base_va, align_bytes, false, false)
 }
 
 /// The arena as it would be if every value were done with when the graph is done with it: what
 /// tests of merged steps compare with.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn allocate_arena_without_late_reads(graph: &OpGraph, choices: &[KernelChoice]) -> Result<ArenaLayout, PlanError> {
-    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES, false)
+    allocate_arena_from_byte_lens(graph, choices, &value_byte_lens(graph)?, &[], 0, DEFAULT_TENSOR_ALIGN_BYTES, false, false)
 }
 
 fn value_byte_lens(graph: &OpGraph) -> Result<BTreeMap<ValId, u64>, PlanError> {
@@ -295,7 +295,8 @@ fn allocate_arena_from_byte_lens(
     late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
-    tight: bool,
+    pack_again: bool,
+    over_operands: bool,
 ) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -485,9 +486,9 @@ fn allocate_arena_from_byte_lens(
                 root_iv.1 = root_iv.1.max(out_end);
             }
         }
-        // Last, as the passes above let values live longer: in a tight plan a result takes the place of an operand that nothing
-        // reads any more. Never that of an input or an output of the graph, nor of what a view of one lies in.
-        if tight {
+        // Last, as the passes above let values live longer: a result takes the place of an operand that nothing reads any more.
+        // Never that of an input or an output of the graph, nor of what a view of one lies in.
+        if over_operands {
             let kept: std::collections::BTreeSet<ValId> =
                 graph_inputs.iter().chain(&graph_outputs).map(|&val| resolve_alias_root(val, &alias_of)).collect();
             for (idx, node) in graph.nodes.iter().enumerate() {
@@ -565,7 +566,7 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
-    if tight {
+    if pack_again {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
         others.sort_by_key(|item| (std::cmp::Reverse((item.len.max(1).ilog2(), item.last_use - item.first_def, item.len)), item.first_def));
@@ -1237,6 +1238,7 @@ fn allocate_tiled_arena(
         untiled_arena.base_va,
         untiled_arena.align_bytes,
         false,
+        false,
     )?;
     Ok(Some((tiled_arena, tiles)))
 }
@@ -1590,7 +1592,17 @@ pub fn compile_plan_ladder_prepared_with_policy(
         leave_to_quant_act_scratch(graph, &mut choices);
     }
     let lens = value_byte_lens(graph)?;
-    let arena = allocate_arena_from_byte_lens(graph, &choices, &lens, &late_reads(graph), 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight)?;
+    let late = late_reads(graph);
+    let arena = |over_operands| allocate_arena_from_byte_lens(graph, &choices, &lens, &late, 0, DEFAULT_TENSOR_ALIGN_BYTES, policy.tight, over_operands);
+    let mut arena_of = arena(false)?;
+    if policy.tight {
+        // Fewer values, but some of them live longer, so it isn't always the smaller one.
+        let over = arena(true)?;
+        if over.total_arena_bytes < arena_of.total_arena_bytes {
+            arena_of = over;
+        }
+    }
+    let arena = arena_of;
     plan_residency_ladder_with_policy(graph, &arena, hw_budget, policy)
 }
 
@@ -1625,8 +1637,8 @@ pub struct PlanSearchPolicy {
     pub allow_single_slot: bool,
     pub allow_activation_striped: bool,
     /// For a step that has to fit in less than it would like: its quantized inputs lie in `QuantActScratch` alone, which
-    /// every plan then has, results take the place of operands that nothing reads any more, and the arena is packed in a second
-    /// order as well and the smaller one taken. Any other step keeps its plans, and saves the time.
+    /// every plan then has. The arena is packed in a second order as well, and with results in the place of operands that nothing
+    /// reads any more, and the smallest is taken. Any other step keeps its plans, and saves the time.
     pub tight: bool,
 }
 
