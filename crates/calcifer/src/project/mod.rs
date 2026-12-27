@@ -12,6 +12,8 @@ mod canvas;
 mod chat;
 mod chat_asked;
 mod chat_fit;
+mod check_files;
+pub(crate) use check_files::put_right;
 mod chat_line;
 mod chat_work;
 pub(crate) mod code;
@@ -65,6 +67,8 @@ mod migrate_tests;
 mod chat_tests;
 #[cfg(test)]
 mod brought_tests;
+#[cfg(test)]
+mod check_files_tests;
 #[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
@@ -388,6 +392,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/nodes", get(nodes::read))
         .route("/v1/projects/{id}/apply", post(apply::apply))
         .route("/v1/projects/{id}/integrity", get(integrity))
+        .route("/v1/projects/{id}/check-files", get(check_files::check))
         .route("/v1/projects/{id}/history", get(history::list))
         .route("/v1/projects/{id}/history/undo", post(history::undo))
         .route("/v1/projects/{id}/history/redo", post(history::redo))
@@ -1044,6 +1049,16 @@ impl Holding {
                 Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
+        }
+    }
+
+    /// That file and its hash, remembered in `memo`, for `field` of a run: a damaged one isn't taken.
+    pub(crate) async fn sound_file(&self, field: &str, written: &str, memo: Option<&FsPath>) -> Result<Option<(PathBuf, api::ids::Digest)>, Error> {
+        let Some(path) = self.file(written).await? else { return Ok(None) };
+        let digest = api::digests::of(memo, &path)?;
+        match api::digests::named_for(&path).filter(|saved| *saved != digest) {
+            Some(saved) => Err(check_files::damaged(field, &path, &saved)),
+            None => Ok(Some((path, digest))),
         }
     }
 

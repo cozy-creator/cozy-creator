@@ -1795,6 +1795,50 @@ pub struct Renamed {
     pub versions: u32,
 }
 
+/// `GET /v1/projects/{id}/check-files`: some of the project's files read whole, each compared with the hash it's named by, on from the one
+/// after `after`. It changes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CheckFiles {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilesChecked {
+    /// Read this time.
+    pub files: u64,
+    pub bytes: u64,
+    /// All there are, in the first answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<FilesToCheck>,
+    /// What the next one goes on after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// That was all.
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub damaged: Vec<DamagedFile>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FilesToCheck {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// A file that can't be read, or whose bytes aren't those its hash says.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DamagedFile {
+    pub path: String,
+    pub why: String,
+    /// The takes it's a file of, `shot_1.3`, and the runs that left it here, `run 12`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub of: Vec<String>,
+    /// Another computer's machine that made it and may still have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
 /// `yes` it deletes them. Never automatic.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
