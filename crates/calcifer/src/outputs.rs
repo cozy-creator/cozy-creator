@@ -79,6 +79,8 @@ pub(crate) struct Exports {
     placing: Mutex<()>,
     /// The bytes in place of each export in flight, by run, output and index, and its length.
     moving: Mutex<HashMap<(RunId, String, u32), (Arc<AtomicU64>, u64)>>,
+    /// Told as one of `moving` goes.
+    moved: Notify,
     /// Each run's result coming here, as its record says it: the bytes in place of its exports in flight over their last seconds.
     arriving: Mutex<HashMap<RunId, (String, std::collections::VecDeque<(Instant, u64)>)>>,
     /// Each machine's bytes a second into here, as its last exports of a MiB or more came (cl-921: a run's time left counts its results).
@@ -87,6 +89,46 @@ pub(crate) struct Exports {
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
     /// Terminal remote runs whose artifacts Calcifer already marked saved (`POST /v1/outputs/saved`).
     purged: Mutex<std::collections::HashSet<RunId>>,
+}
+
+/// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
+/// two would write into one `.part`.
+struct Coming<'a> {
+    exports: &'a Exports,
+    key: (RunId, String, u32),
+    bytes: Arc<AtomicU64>,
+}
+
+impl Exports {
+    /// The turn of output `key` to come here, and whether another's was waited for, which may have brought it.
+    async fn coming(&self, key: (RunId, String, u32), length: u64) -> (Coming<'_>, bool) {
+        let mut waited = false;
+        loop {
+            // Heard from before it's looked at.
+            let gone = self.moved.notified();
+            tokio::pin!(gone);
+            gone.as_mut().enable();
+            if let std::collections::hash_map::Entry::Vacant(free) = lock(&self.moving).entry(key.clone()) {
+                let bytes = Arc::new(AtomicU64::new(0));
+                free.insert((bytes.clone(), length));
+                return (Coming { exports: self, key, bytes }, waited);
+            }
+            waited = true;
+            gone.await;
+        }
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut moving = lock(&self.exports.moving);
+            moving.remove(&self.key);
+            !moving.keys().any(|(id, ..)| *id == self.key.0)
+        };
+        if last { lock(&self.exports.arriving).remove(&self.key.0); }
+        self.exports.moved.notify_waiters();
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +181,6 @@ fn export_warning(run: &RunRow, detail: impl std::fmt::Display) {
 impl Calcifer {
     pub(super) fn retire_exports(&self, ids:&std::collections::HashSet<String>) {
         lock(&self.exports.appended).retain(|(id,..),_|!ids.contains(id.as_str()));
-        lock(&self.exports.moving).retain(|(id,..),_|!ids.contains(id.as_str()));
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
@@ -656,6 +697,8 @@ impl Calcifer {
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
     ) -> Result<(), Failure> {
+        let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
+        if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
         let superseded = || -> Result<bool, Failure> {
             let now = self.row_store(&run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index))?;
@@ -680,9 +723,7 @@ impl Calcifer {
             index: item.index,
             member: String::new(),
         };
-        let moved = Arc::new(AtomicU64::new(0));
-        let key = (run.id.clone(), item.name.clone(), item.index);
-        lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
+        let moved = coming.bytes.clone();
         let there = || self.still_there(run.id.as_str()).map_err(|_| Failure::Again("its project's folder was moved".into()));
         let work = async {
             there()?;
@@ -792,7 +833,7 @@ impl Calcifer {
                 _ => {}
             }
         };
-        lock(&self.exports.moving).remove(&key);
+        drop(coming);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -802,9 +843,6 @@ impl Calcifer {
                 let rate = rates.entry(machine.clone()).or_insert(bytes / seconds);
                 *rate = 0.5 * *rate + 0.5 * bytes / seconds;
             }
-        }
-        if !lock(&self.exports.moving).keys().any(|(id, ..)| *id == run.id) {
-            lock(&self.exports.arriving).remove(&run.id);
         }
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = moved.load(Ordering::Relaxed), phase = "output_export", state = "end",
@@ -1371,7 +1409,7 @@ async fn resume_file_from_vault_objects(
             gate,
         )
         .await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, gate).await {
             Ok(()) => return Ok(Some(part)),
             Err(Failure::Wrong(_)) if in_place > 0 => {
                 remove(&journal);
@@ -1426,7 +1464,7 @@ async fn resume_tree_from_vault_objects(
         gate,
     )
     .await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, gate).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1468,7 +1506,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, gate).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1484,7 +1522,7 @@ async fn resume_tree_from_vault_objects(
             gate,
         )
         .await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, gate).await?;
         read.insert(digest, file);
     }
     Ok(Some(stage))
@@ -1546,9 +1584,8 @@ async fn fetch_file(
     let (part, journal) = (suffixed(dest, ".part"), suffixed(dest, HELD));
     let follows = item.exported_rev.is_some_and(|held| held + 1 == item.rev);
     let mut from = appended.filter(|_| follows).unwrap_or(0);
-    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`
-    // while hashing SHA-256 in memory, avoiding `set_len` zero-block pre-allocation, `.part.held`
-    // journaling, and a full FUSE re-read in `check()`.
+    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`,
+    // avoiding `set_len` zero-block pre-allocation and `.part.held` journaling.
     if from == 0 && item.length <= SMALL_OUTPUT_BYTES {
         match fetch_file_single_shot(link, target, item, &part, moved, gate).await {
             Ok(part) => return Ok(part),
@@ -1586,7 +1623,7 @@ async fn fetch_file(
             elapsed_ms = prepare_began.elapsed().as_secs_f64() * 1000.0); }
         moved.store(in_place, Ordering::Relaxed);
         fetch(link, target, item.rev, &held, item.length, &part, Some(&journal), moved, gate).await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, gate).await {
             Ok(()) => return Ok(part),
             // What was in place before (an earlier attempt's, the revision this one extends) was
             // not this revision's: read whole once more.
@@ -1603,9 +1640,8 @@ async fn fetch_file(
 }
 
 /// Downloads an output of `<= SMALL_OUTPUT_BYTES` in a single HTTP/2 GET over the warm control
-/// connection, hashing SHA-256 incrementally in RAM and syncing durability once on the open file
-/// handle — eliminating `.part.held` writes, `set_len` zero-encryption on `securefs`, and a full
-/// post-download FUSE re-read.
+/// connection, without `.part.held` writes or `set_len` zero-encryption on `securefs`. What counts is
+/// what the file then holds (`check`), never what came: a file is finished only by its own bytes.
 async fn fetch_file_single_shot(
     link: &Link,
     target: &machine_client::OutputAt,
@@ -1640,16 +1676,11 @@ async fn fetch_file_single_shot(
         Failure::Again(format!("couldn't write {}: {e}", part.display()))
     };
     let open_batch = batch(gate).await.map_err(Failure::Again)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(part)
-        .await
-        .map_err(unwritable)?;
+    // Never the file an earlier attempt may still be writing into.
+    remove(part);
+    let mut file = tokio::fs::OpenOptions::new().create_new(true).write(true).open(part).await.map_err(unwritable)?;
     drop(open_batch);
 
-    let mut hasher = Sha256::new();
     let mut done = 0u64;
     let write_chunk = (WRITE_BUFFER_BYTES * 2).min(1 << 20);
     let mut buffered = Vec::with_capacity(usize::try_from(item.length).unwrap_or(write_chunk).min(write_chunk));
@@ -1665,7 +1696,6 @@ async fn fetch_file_single_shot(
         };
         let remaining = usize::try_from(item.length - done - buffered.len() as u64).unwrap_or(usize::MAX);
         let data = &data[..data.len().min(remaining)];
-        hasher.update(data);
         buffered.extend_from_slice(data);
         let reached_end = done + buffered.len() as u64 >= item.length;
         if buffered.is_empty()
@@ -1688,30 +1718,12 @@ async fn fetch_file_single_shot(
         moved.fetch_add(wrote, Ordering::Relaxed);
     }
 
-    let got = Digest::from_bytes(hasher.finalize().into()).to_string();
-    if done != item.length || got != item.digest {
-        drop(file);
+    drop(file);
+    let check_began = Instant::now();
+    if let Err(failure) = check(part, item.length, &item.digest, gate).await {
         remove(part);
-        return Err(Failure::Wrong(format!(
-            "got {done} bytes with digest {got}, not {} with {}",
-            item.length, item.digest
-        )));
+        return Err(failure);
     }
-
-    let sync_began = Instant::now();
-    let std_file = file.into_std().await;
-    let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking({
-        let part = part.to_owned();
-        move || {
-            // Keep the vault read lease alive for the full duration of the blocking sync even if
-            // the caller cancels the outer future mid-sync.
-            let _sync_batch = sync_batch;
-            Ok(stored(&std_file, &part))
-        }
-    })
-    .await
-    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1722,7 +1734,7 @@ async fn fetch_file_single_shot(
             bytes = done,
             headers_ms,
             file_write_ms,
-            sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0,
+            check_ms = check_began.elapsed().as_secs_f64() * 1000.0,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0,
         );
     }
@@ -1756,7 +1768,7 @@ async fn fetch_tree(
     prepared.await.map_err(unwritable)?;
     drop(preparing);
     fetch(link, target, item.rev, &[], item.length, &manifest, None, moved, gate).await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, gate).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1796,7 +1808,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, gate).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1804,7 +1816,7 @@ async fn fetch_tree(
             ..target.clone()
         };
         fetch(link, &member, item.rev, &[], length, &file, None, moved, gate).await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, gate).await?;
         read.insert(digest, file);
     }
     Ok(stage)
@@ -1884,12 +1896,15 @@ fn unstored(path: &Path, error: std::io::Error) -> Failure {
 }
 
 /// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
-async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
+async fn check(path: &Path, length: u64, digest: &str, gate: &Option<crate::project::RunOwner>) -> Result<(), Failure> {
     let private = private_path(path);
+    let read = batch(gate).await.map_err(Failure::Again)?;
     let (path, digest) = (path.to_owned(), digest.to_owned());
     let reported_path = path.clone();
     let queued = Instant::now();
     let checked = blocking(move || {
+        // Its project's read for as long as the file is open, though whoever asked goes meanwhile.
+        let _read = read;
         let blocking_queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
         let hash_began = Instant::now();
         let mut file = std::fs::OpenOptions::new()
@@ -2261,7 +2276,7 @@ mod security_tests {
         )
         .await
         .expect("resume from vault objects succeeds");
-        super::check(&part, payload.len() as u64, &digest)
+        super::check(&part, payload.len() as u64, &digest, &None)
             .await
             .expect("resumed bytes match SHA-256");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
@@ -2307,7 +2322,7 @@ mod security_tests {
         )
         .await
         .expect("multi-part resume succeeds");
-        super::check(&part2, combined.len() as u64, &whole_digest)
+        super::check(&part2, combined.len() as u64, &whole_digest, &None)
             .await
             .expect("multi-part bytes match SHA-256");
         assert_eq!(std::fs::read(&part2).unwrap(), combined);
