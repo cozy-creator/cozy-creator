@@ -106,6 +106,13 @@ impl Drop for Replacing<'_> {
     }
 }
 
+/// Says as it goes that a machine may have changed.
+struct Tells<'a>(&'a Calcifer);
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) { self.0.machine_changed(); }
+}
+
 /// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
 /// two would write into one `.part`.
 struct Coming<'a> {
@@ -738,6 +745,8 @@ impl Calcifer {
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
     ) -> Result<(), Failure> {
+        // Let go after `coming`, however this ends: its row in the machine's queue (`results_from`) is gone then, which a view that found it hears.
+        let tells = run.machine.as_deref().is_some_and(|on| !on.eq_ignore_ascii_case("local")).then(|| Tells(self));
         let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
         if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
@@ -845,6 +854,7 @@ impl Calcifer {
                     let ended = matches!(self.row_store(run).and_then(|store|store.run(run.id.as_str())), Ok(Some(now)) if now.state == crate::store::State::Settled);
                     if ended && let Some(progress) = self.arriving(&run.id) {
                         let _ = self.events.send((run.id.clone(), Event::Arriving { progress }));
+                        self.machine_changed();
                     }
                     continue;
                 }
@@ -881,6 +891,7 @@ impl Calcifer {
             }
         };
         drop(coming);
+        drop(tells);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -935,6 +946,21 @@ impl Calcifer {
             at_ms: crate::store::now_ms(),
             ..Default::default()
         })
+    }
+
+    /// The runs that have ended on `machine`, not this computer's own, and whose results are on their way here, with how far those are.
+    pub(crate) fn results_from(&self, machine: &str) -> Vec<(RunRow, ::api::calcifer::Progress)> {
+        if machine.eq_ignore_ascii_case("local") {
+            return vec![];
+        }
+        let runs: std::collections::HashSet<RunId> = lock(&self.exports.moving).keys().map(|(id, ..)| id.clone()).collect();
+        let mut coming: Vec<_> = (runs.into_iter())
+            .filter_map(|id| self.run_store_by(id.as_str(), crate::project::RunOwner::try_store).and_then(|store| store.run(id.as_str())).ok().flatten())
+            .filter(|run| run.state == crate::store::State::Settled && run.machine.as_deref().is_some_and(|on| self.machine_name_now(on) == machine))
+            .filter_map(|run| self.arriving(&run.id).map(|progress| (run, progress)))
+            .collect();
+        coming.sort_by_key(|(run, _)| run.settled_at_ms);
+        coming
     }
 
     /// What's measured of a revision about to land, a picture, video or sound, once, as its project measures its files: the run's record
@@ -2281,6 +2307,36 @@ mod security_tests {
         std::fs::write(&downloaded, "ffconcat version 1.0\nfile marker.mp4\n").unwrap();
         let measured = crate::project::measured(dir.path(), &downloaded, "video/mp4");
         assert!(measured.is_none(), "a downloaded playlist is not measured as a media file");
+    }
+
+    /// A result is on its way once its run has ended, until then the run says what it does; and only from another machine (cl-1761).
+    #[tokio::test]
+    async fn a_result_comes_home_once_its_run_has_ended() {
+        use crate::{Calcifer, store::{self, NewRun, RunJournal as _}};
+        use ::api::{calcifer::{MachineKind, MachineState, OperationKind}, ids::RunId, machine as v1};
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        for (byte, machine, kind) in [(1, "pod", MachineKind::Rental), (2, "local", MachineKind::Local)] {
+            calcifer.store.put_machine(&store::MachineRow {
+                name: machine.into(), kind, trust: store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+                key: dir.path().join("key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+            }).unwrap();
+            let id = RunId::mint([byte; 12]);
+            calcifer.store.submit(machine, machine, NewRun {
+                project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
+                hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
+                warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: store::Task::None,
+            }).unwrap();
+            assert!(calcifer.store.place(id.as_str(), machine).unwrap() && calcifer.store.mark_sent(id.as_str(), machine).unwrap());
+            calcifer.store.accept(id.as_str(), machine, &v1::RunState { id: id.to_string(), number: byte.into(), state: "running".into(), ..Default::default() }).unwrap();
+            let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(12));
+            crate::lock(&calcifer.exports.moving).insert((id.clone(), "video".into(), 0), (moved, 40));
+            assert!(calcifer.operations_with(machine, &[]).is_empty());
+            calcifer.store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+        }
+        let coming = calcifer.operations_with("pod", &[]);
+        assert_eq!((coming.len(), coming[0].kind, coming[0].bytes_done, coming[0].bytes_total), (1, OperationKind::Result, 12, 40));
+        assert!(calcifer.operations_with("local", &[]).is_empty());
     }
 
     #[test]

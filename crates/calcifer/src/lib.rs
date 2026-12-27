@@ -18,6 +18,7 @@ mod compaction;
 mod compute_machine;
 mod cozy;
 mod display_label;
+mod doing;
 mod enhance;
 mod eta;
 mod events;
@@ -135,6 +136,7 @@ pub(crate) struct Calcifer {
     writing: Mutex<HashMap<(String, Digest), Turn>>,
     /// What goes to machines ahead of the runs that will read it (`carry_ahead`), behind every run's carry.
     ahead: Ahead,
+    doings: doing::Doings,
     /// Told each time a machine's row or what Calcifer heard of it may have changed.
     machines_changed: watch::Sender<()>,
     exports: outputs::Exports,
@@ -653,6 +655,7 @@ impl Calcifer {
             staging: Mutex::default(),
             writing: Mutex::default(),
             ahead: Ahead::default(),
+            doings: doing::Doings::default(),
             machines_changed: watch::channel(()).0,
             exports: outputs::Exports::default(),
             warm: Mutex::default(),
@@ -4476,7 +4479,7 @@ impl Calcifer {
             let bytes: u64 = lacking.iter().map(|item| item.length.saturating_sub(v1::held_bytes(&item.held))).sum();
             (bytes, Instant::now())
         });
-        self.lacking_to(link, machine, lacking, run.number, RUN, &|reason| self.waiting(&run.id, reason)).await?;
+        self.lacking_to(link, machine, lacking, run.number, RUN, &|reason| self.waiting(&run.id, reason), &|_| {}).await?;
         if let Some((bytes, began)) = transfer {
             let text = format!("source transfer to {machine}: {bytes} bytes in {} ms", began.elapsed().as_millis());
             let events = self.with_run_store(run.id.as_str(), |store| store.note(run.id.as_str(), "inputs", &text))?;
@@ -4505,15 +4508,15 @@ impl Calcifer {
     pub(crate) async fn ship(&self, machine: &str, project: Option<&project::Located>, inputs: &[StagedInput]) -> Result<(), String> {
         let inputs: Vec<&StagedInput> = inputs.iter().collect();
         let inputs = &inputs;
-        self.behind_runs(machine, move || async move { self.ahead_to(machine, project, inputs).await.map(drop) }).await
+        self.behind_runs(machine, move || async move { self.ahead_to(machine, project, "Your code", inputs).await.map(drop) }).await
     }
 
     /// What `machine` lacks of `inputs`, landed there ahead of the run that reads them: the one way anything goes ahead (cl-1123), a
     /// guess's files (`carried_ahead`) and its local code (`ship`) alike. By the link a run goes by, to a machine a guess may carry
     /// them to (`ahead_link`); a `project`'s own goes through the check its run passes there (`private_io::execution_link`, as `step`
     /// calls it), into that project's execution scope, the store its run's inputs land in (`write_inputs`). Answers the ones it sent,
-    /// each with the bytes the machine held of it before: what a carry cut earlier had landed.
-    async fn ahead_to<'a>(&self, machine: &str, project: Option<&project::Located>, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
+    /// each with the bytes the machine held of it before: what a carry cut earlier had landed. Meanwhile they're listed as `what`.
+    async fn ahead_to<'a>(&self, machine: &str, project: Option<&project::Located>, what: &str, inputs: &[&'a StagedInput]) -> Result<Vec<(&'a StagedInput, u64)>, String> {
         let encrypted = project.is_some_and(|project| crate::project::vault::encrypted_within(&project.root));
         let base = self.ahead_link(machine, encrypted)?;
         let link = match project {
@@ -4530,7 +4533,11 @@ impl Calcifer {
         let sent: Vec<Lacking> = (lacking.iter())
             .map(|(input, held)| Lacking { digest: input.digest, length: input.length, path: input.path.clone(), name: input.digest.to_string(), held: held.clone(), staged: false })
             .collect();
-        self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}).await.map_err(|e| e.to_string())?;
+        if !sent.is_empty() {
+            let here: u64 = lacking.iter().map(|(_, held)| v1::held_bytes(held)).sum();
+            let listed = self.listed(machine, project, ::api::calcifer::OperationKind::Send, what, sent.iter().map(|object| object.length).sum::<u64>().saturating_sub(here));
+            self.lacking_to(&link, machine, sent, 0, AHEAD, &|_| {}, &|moved| listed.moved(moved)).await.map_err(|e| e.to_string())?;
+        }
         Ok(lacking.into_iter().map(|(input, held)| (input, v1::held_bytes(&held))).collect())
     }
 
@@ -4667,7 +4674,10 @@ impl Calcifer {
             // One project's that can't go there (an encrypted one's to another computer's machine) holds back no other's. What failed
             // is said in Calcifer's log, which names nothing of an encrypted project (`prefetch::say`).
             let encrypted = of.iter().any(|file| file.encrypted);
-            let sent = match self.ahead_to(machine, Some(project), &inputs).await {
+            let mut names: Vec<&str> = of.iter().flat_map(|file| file.boxes.iter().map(String::as_str)).collect();
+            names.sort_unstable();
+            names.dedup();
+            let sent = match self.ahead_to(machine, Some(project), &format!("Files for {}", names.join(", ")), &inputs).await {
                 Ok(sent) => sent,
                 Err(why) => {
                     failed.get_or_insert(if encrypted { "an encrypted project's files didn't go".to_owned() } else { why });
@@ -4699,13 +4709,15 @@ impl Calcifer {
     /// Every one up to `carry`'s `batched_each` goes in one `PUT /v1/objects` to a machine that takes it (`objects_batch`): one at a
     /// time, an Orbit box's first guess carried orbit and H3's 392 files to its pod in 83 s (44195761797). One larger, or to an older
     /// machine, goes alone, in `carry`'s parts, one write of an object at a time (`writing`, run `number`'s while it writes).
-    /// `waiting` hears what it does.
-    async fn lacking_to(&self, link: &Link, machine: &str, lacking: Vec<Lacking>, number: u64, carry: Carry, waiting: &(dyn Fn(String) + Sync)) -> Result<(), LinkError> {
+    /// `waiting` hears what it does, and `moved` how many bytes it has sent.
+    #[allow(clippy::too_many_arguments)]
+    async fn lacking_to(&self, link: &Link, machine: &str, lacking: Vec<Lacking>, number: u64, carry: Carry, waiting: &(dyn Fn(String) + Sync), moved: &(dyn Fn(u64) + Sync)) -> Result<(), LinkError> {
         let batches = self
             .machines()
             .and_then(|machines| machines.live_frame(machine))
             .is_some_and(|frame| frame.node.has_capability(v1::node_cap::OBJECTS_BATCH));
         let (batched, alone): (Vec<Lacking>, Vec<Lacking>) = lacking.into_iter().partition(|object| batches && object.length > 0 && object.length <= carry.batched_each);
+        let mut sent_before = 0;
         if !batched.is_empty() {
             let size = bytes(batched.iter().map(|object| object.length).sum::<u64>() as f64);
             waiting(match batched.as_slice() {
@@ -4719,6 +4731,8 @@ impl Calcifer {
                 if object.staged { put_right(object.digest, &object.path, &object.name).await?; }
                 return Err(LinkError::Unanswered(format!("{} didn't land whole on {machine}", object.name)));
             }
+            sent_before = batched.iter().map(|object| object.length.saturating_sub(v1::held_bytes(&object.held))).sum();
+            moved(sent_before);
         }
         for Lacking { digest, length, path, name, held, staged } in alone {
             let key = (machine.to_owned(), digest);
@@ -4737,6 +4751,7 @@ impl Calcifer {
                 }
             };
             *lock(&turn.1) = number;
+            let there = v1::held_bytes(&held);
             let written = link
                 .write(
                     &digest,
@@ -4754,10 +4769,12 @@ impl Calcifer {
                             reason = format!("{reason} at {}/s", bytes(rate));
                         }
                         waiting(reason);
+                        moved(sent_before + done.saturating_sub(there));
                     },
                 )
                 .await;
             drop(mine);
+            sent_before += length.saturating_sub(there);
             {
                 let mut writing = lock(&self.writing);
                 if Arc::strong_count(&turn) <= 2 {

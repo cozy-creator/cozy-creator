@@ -9,7 +9,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use api::{
     calcifer::{
-        Note, NoteLevel, Run, RunRequest, Status,
+        Note, NoteLevel, OperationKind, Run, RunRequest, Status,
         hub::{CozyUpdate, CozyUpdated, job},
     },
     config::Origin,
@@ -105,6 +105,7 @@ pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<
         return Ok(serde_json::to_value(CozyUpdated { from: own.into(), to: own.into() }).unwrap_or_default());
     }
     let binary = installed(&api.machines.home)?;
+    let listed = api.calcifer.listed("local", None, OperationKind::Update, &format!("Cozy {}", ask.to), 0);
     // Put in place already by this Calcifer's earlier ask, whose record a newer cozy update took (cl-1028): not again.
     let asked = binary.clone();
     let in_place = tokio::task::spawn_blocking(move || std::process::Command::new(&asked).arg("--version").output()).await
@@ -117,9 +118,10 @@ pub(crate) async fn run(api: &Arc<Api>, ask: CozyUpdate, here: &Here) -> Result<
             let latest = api::update::release(&dir, Some(&ask.to)).await.map_err(|e| {
                 Error::new(Kind::Unavailable, "cozy_unreachable", format!("Cozy couldn't download cozy {} for {}: {}", ask.to, ask.needed_by, e.message)).next("cozy update")
             })?;
-            api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |_| {}).await.map_err(by_hand)?.to
+            api::update::install(&api.machines.home, &dir, download, &latest, &binary, &mut |done| listed.moved(done)).await.map_err(by_hand)?.to
         }
     };
+    listed.stage("waiting for what's running");
     loop {
         let mut tail = api.calcifer.subscribe();
         if api.busy_but(here.id.as_str())?.is_none() {

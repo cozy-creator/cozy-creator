@@ -1911,6 +1911,7 @@ impl Machines {
         machine.rc = self.rc_follow(&row.name, frame.as_ref());
         machine.held = self.held_by_hand(&row.name);
         machine.unheld = self.unheld(&row.name, frame.as_ref());
+        machine.operations = self.calcifer.operations_with(&row.name, projects);
         let asked = match row.kind {
             MachineKind::Rental => store.rent_ask(&row.name).map_err(internal)?,
             _ => None,
@@ -2119,7 +2120,7 @@ impl Machines {
             packages.as_deref(),
         );
         Some(wire::Operation {
-            id:operation.id.clone(),kind:operation.kind.clone(),subject:operation.subject.clone(),release:operation.release.clone(),
+            id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
             started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,display_label,

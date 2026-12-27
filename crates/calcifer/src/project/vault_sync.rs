@@ -13,9 +13,12 @@ use std::{
 };
 
 use api::{
-    calcifer::project::{
-        VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
-        VaultSyncResult, VaultSyncStatus,
+    calcifer::{
+        OperationKind,
+        project::{
+            VaultCloneRequest, VaultCloneResult, VaultCopyKey, VaultCopyKeys, VaultPeerSyncState, VaultSyncRequest,
+            VaultSyncResult, VaultSyncStatus,
+        },
     },
     error::{Error, Kind},
     machine as v1,
@@ -370,6 +373,8 @@ pub(super) async fn sync(
         vault::sync_context(&root).map_err(Refusal)?
     };
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
+    // That a project is, and neither which nor how far, as when one is encrypted (`vault_operation`).
+    let _listed = api.calcifer.listed(&row.name, None, OperationKind::Sync, "", 0);
     let keys = Arc::new(ctx.keys);
     let result = sync_project_dir_with_gate(
         Project::Vault { root: &root, api: &api, id: &ctx.project_id },
@@ -599,6 +604,8 @@ pub(super) async fn clone_vault(
     };
 
     let (row, client) = api.machines.vault_peer(&machine).await.map_err(Refusal)?;
+    // That a project is, and neither which nor how far, as when one is encrypted (`vault_operation`).
+    let _listed = api.calcifer.listed(&row.name, None, OperationKind::Sync, "", 0);
     let (keybag, secret, keys) = fetch_and_unlock_keybag(&client, &row.name, &vault_id, credential)
         .await
         .map_err(Refusal)?;

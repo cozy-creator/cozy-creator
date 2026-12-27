@@ -1650,6 +1650,9 @@ pub struct Machine {
     /// hold is what was asked, this what it runs (cl-1196).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unheld: Option<String>,
+    /// What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<Operation>,
 }
 
 /// A dev home's rental and the open RC's newest builds (cl-922).
@@ -1879,15 +1882,70 @@ impl MachineStatus {
     }
 }
 
-/// Weights arriving or a package's environment built on a machine (`machine::Operation`), and the runs waiting on it.
+/// What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    /// A model arrives on a machine.
+    Download,
+    /// A package is installed on a machine.
+    Install,
+    /// A run's result comes here from its machine, once the run has ended.
+    Result,
+    /// Files go to a machine ahead of the run that will read them.
+    Send,
+    Encrypt,
+    Decrypt,
+    /// An encrypted project and its copy on another computer are brought in step, or the copy comes here.
+    Sync,
+    /// A package goes to the Hub.
+    Publish,
+    /// This computer's Cozy.
+    Update,
+    /// What a newer machine or Cozy does and this one has no word for.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+impl OperationKind {
+    /// A machine's own word for it (`machine::Operation::kind`).
+    pub fn of(kind: &str) -> Self {
+        match kind {
+            "download" => Self::Download,
+            "install" => Self::Install,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Download => "download",
+            Self::Install => "install",
+            Self::Result => "result",
+            Self::Send => "upload",
+            Self::Encrypt => "encryption",
+            Self::Decrypt => "decryption",
+            Self::Sync => "sync",
+            Self::Publish => "publication",
+            Self::Update => "update",
+            Self::Other => "operation",
+        })
+    }
+}
+
+/// One thing that takes a while, a disk or a network: what a machine does (`machine::Operation`), with the runs waiting on it, or what
+/// Calcifer does itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Operation {
     /// The same for as long as it lasts.
     pub id: String,
-    /// `download` or `install`.
-    pub kind: String,
-    /// The model's repository (or provider source), or the package.
+    pub kind: OperationKind,
+    /// The model's repository (or provider source), the package, or what else it's about; empty: this reader may not know.
     pub subject: String,
     /// A download's release and components (none: the whole checkpoint), as its machine says: the download row says them.
     #[serde(default, skip_serializing_if = "String::is_empty")]

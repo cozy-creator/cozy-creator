@@ -9,7 +9,7 @@ import { Icon } from "../../ui/Icon"
 import { Bar, Section, useNow } from "../common"
 import { ordinal } from "../format"
 import { downloadWait, runName as runLabel, settled, waitWords, workWords } from "../runs/words"
-import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchedWords, fetchesWords, fractionOf, gpuLabel, namedOf, operationName, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitersWords, waitingWords, waitsOnOf } from "./activity"
+import { activeActivity, anchorOf, clientFraction, clientFrom, clientFunction, clientWords, fetchesWords, fractionOf, gpuLabel, KINDS, namedOf, operationName, operationWords, resolvedRunGpus, runName, segmentByGpu, showRow, speculativeFraction, speculativeOf, type SpeculativePreload, speculativeWords, waitingWords, waitsOnOf } from "./activity"
 
 const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
 
@@ -44,9 +44,10 @@ const STEP: Record<string, number> = { running: 0, preparing: 1, queued: 2 }
 const order = (a: LiveRun, b: LiveRun) =>
   (STEP[a.state] ?? 1) - (STEP[b.state] ?? 1) || (a.run?.queue_position ?? Infinity) - (b.run?.queue_position ?? Infinity) || (a.run?.number ?? 0) - (b.run?.number ?? 0)
 
-function OperationRow({ operation }: { operation: Operation }) {
+function OperationRow({ operation, boxes }: { operation: Operation; boxes: Map<number, string> }) {
   const fraction = fractionOf(operation)
-  const download = operation.kind === "download"
+  const { mark, word } = KINDS[operation.kind]
+  const said = operationWords(operation)
   // A box's "Waiting for download" or "Waiting for install" leads here (`#download-…`, `#install-…`; cl-1205, cl-1218): the row is
   // shown and lit.
   const { hash } = useLocation()
@@ -57,15 +58,13 @@ function OperationRow({ operation }: { operation: Operation }) {
   }, [hash, anchor, operation.id])
   return (
     <li className="qrow" data-queue={operation.kind} data-operation={operation.id} id={anchor} ref={row}>
-      <span className={`mark ${download ? "download" : "install"}`}>
-        <Icon name={download ? "download" : "package"} />
+      <span className={`mark ${mark}`}>
+        <Icon name={mark === "install" ? "package" : mark} />
       </span>
-      <b title={fetchesWords(operation)}>{operationName(operation)}</b>
-      <span className="kind">{download ? "Download" : "Install"}</span>
+      <b title={fetchesWords(operation)}>{operationName(operation, boxes)}</b>
+      <span className="kind">{word}</span>
       {fraction !== undefined && <Bar fraction={fraction} />}
-      <span className="said">
-        {download ? fetchedWords(operation) : sentence(operation.stage || "installing")} · for {waitersWords(operation)}
-      </span>
+      {said && <span className="said">{said}</span>}
     </li>
   )
 }
@@ -169,7 +168,7 @@ function SpeculativeQueueRow({ item }: { item: SpeculativePreload }) {
 
 /** What it's doing and what waits (Paul 11-16, "it's run queue, list of jobs / operations queued up / in progress"): segmented by GPU
  *  (per-GPU, combined when a multi-GPU job spans them, plus general queue for non-GPU-specific jobs; Owner decision 2026-12-23). */
-export function Queue({ machine, status }: { machine: Machine; status: MachineStatus }) {
+export function Queue({ machine, status }: { machine: Machine; status?: MachineStatus }) {
   const { client, stream } = useConnection()
   const to = useTo()
   const project = useProjectId()
@@ -180,8 +179,8 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const boxes = new Map((open?.assets ?? []).flatMap((asset) => (asset.making ?? []).map((number) => [number, asset.name] as const)))
   const activity = activeActivity(machine, activeProject)
   const operations = [...activity].sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
-  const runs = [...(status.runs ?? [])].sort(order)
-  const others = [...(status.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
+  const runs = [...(status?.runs ?? [])].sort(order)
+  const others = [...(status?.others ?? [])].sort((a, b) => Number(Boolean(b.running)) - Number(Boolean(a.running)))
   const speculative = speculativeOf(machine, activeProject, !readable)
   const now = useNow(runs.some((held) => held.run && !settled(held.run)) || others.length > 0)
   const items: QueueItem[] = [
@@ -192,7 +191,7 @@ export function Queue({ machine, status }: { machine: Machine; status: MachineSt
   const segments = segmentByGpu(machine, items, (item) => queueItemGpus(item, machine))
   const hasGpuSegments = segments.some((segment) => segment.kind === "gpu")
   const renderItem = (item: QueueItem) => {
-    if (item.kind === "operation") return <OperationRow key={item.key} operation={item.operation} />
+    if (item.kind === "operation") return <OperationRow key={item.key} operation={item.operation} boxes={boxes} />
     const rowGpus = queueItemGpus(item, machine)
     if (item.kind === "run")
       return <RunRow key={item.key} held={item.held} activity={activity} project={activeProject} boxes={boxes} now={now} rowGpus={rowGpus} />

@@ -256,6 +256,7 @@ export function MachineDrawer() {
           <Models status={machine.status} />
         </>
       )}
+      {!ended && !machine.status && Boolean(machine.operations?.length) && <Queue machine={machine} />}
       {!ended && !machine.status && <p className="muted">Its GPUs, disk, queue, packages and models show here once it reports in.</p>}
     </DrawerFrame>
   )

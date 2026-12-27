@@ -11,7 +11,7 @@ use std::{
 };
 
 use api::{
-    calcifer::hub::{PackagePublish, Published},
+    calcifer::{OperationKind, hub::{PackagePublish, Published}},
     code::LocalCode,
     config::Origin,
     error::{Error, Kind},
@@ -115,6 +115,8 @@ pub(super) async fn publish(
             format!("manifest.json is not valid JSON: {e}"),
         )
     })?;
+
+    let _listed = api.calcifer.listed("local", None, OperationKind::Publish, manifest_doc["package"].as_str().unwrap_or_default(), 0);
 
     let mut static_errors = Vec::new();
     if let Err(errs) = PackageManifest::validate_for_publish(&manifest_doc) {
