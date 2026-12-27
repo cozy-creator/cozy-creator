@@ -4257,7 +4257,26 @@ impl<'p> Net<'p> {
         } else {
             l_in.div_ceil(ratio)
         };
-        let filter = self.resolve_weight_checked(filter_key, Some(&[filter_len]))?;
+        let filter_full = self.full_key(filter_key);
+        let filter_meta = self.sink.resolve_weight(&self.slot, &filter_full)?;
+        if let Some(actual) = filter_meta.shape.as_deref()
+            && actual != [filter_len]
+            && actual != [1, 1, filter_len]
+        {
+            return Err(AuthorError::WeightShapeMismatch {
+                slot: self.slot.clone(),
+                key: filter_full,
+                expected: vec![filter_len],
+                actual: actual.to_vec(),
+            });
+        }
+        let filter = WeightRef::new(
+            self.slot.clone(),
+            filter_full,
+            filter_meta.bytes,
+            filter_meta.encoding,
+        )
+        .with_adapter_subset(self.adapter_subset.clone());
         let out_desc = TensorDesc::contiguous(vec![batch, channels, l_out], DType::F32);
         let prec = self
             .precision

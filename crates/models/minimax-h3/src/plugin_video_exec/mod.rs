@@ -746,6 +746,11 @@ struct H3TileDecodeState<'r, 'u, S> {
     user: &'u mut S,
 }
 
+#[inline]
+fn h3_video_decoder_ready(meta: &H3VideoSessionMeta) -> bool {
+    meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in
+}
+
 /// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode + MP4 mux
 /// delegating to [`decode_tiled_distributed_to_mp4`]: called identically by rank 0
 /// (`rank0 = Some((z_host_f32, latent_shape, sink))`) and every follower rank (`rank0 = None`),
@@ -767,8 +772,6 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
         }
         None => (None, None, None, None, None),
     };
-    let local_ready =
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in;
     let mut decode_state = H3TileDecodeState {
         tile_ctx: H3VaeTileContext::new(),
         user: state,
@@ -777,7 +780,7 @@ pub(super) async fn decode_h3_video_tiled_to_mp4<'r, S>(
         req,
         rank0_plan,
         rank0_oom,
-        local_ready,
+        h3_video_decoder_ready(meta),
         meta.video_dec_dtype,
         z_denorm_owned.as_deref().zip(rank0_shape),
         rank0_mp4,
@@ -818,8 +821,6 @@ async fn decode_h3_video_tiled_raw<'r, S>(
 ) -> AuthorResult<usize> {
     let (plan, oom, z_denorm) =
         prepare_h3_video_tiled_rank0(req, meta, z_host_f32, latent_shape)?;
-    let local_ready =
-        meta.video_dec_cfg.mode == H3DecoderMode::Video3d && meta.has_decoder_proj_in;
     let mut decode_state = H3TileDecodeState {
         tile_ctx: H3VaeTileContext::new(),
         user: state,
@@ -828,7 +829,7 @@ async fn decode_h3_video_tiled_raw<'r, S>(
         req,
         Some(plan),
         Some(oom),
-        local_ready,
+        h3_video_decoder_ready(meta),
         meta.video_dec_dtype,
         Some((&z_denorm, latent_shape)),
         &mut decode_state,
@@ -1993,22 +1994,15 @@ fn assemble_h3_denoise_plan<'r>(
     })
 }
 
-/// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
-/// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and splice a redo or a pickup into its take.
-async fn decode_and_mux_h3_video_audio(
+fn prepare_h3_video_decode_latents(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
     eff_req: &MinimaxH3Request,
-    work_dir: &Path,
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
-) -> AuthorResult<H3DecodedMuxResult> {
+) -> AuthorResult<(Vec<f32>, [usize; 5])> {
     let v_channels = meta.model_cfg.in_channels as usize;
-    let effective_num_frames = post_meta.effective_num_frames;
-    let deliver_start_frame = post_meta.deliver_start_frame;
-    let deliver_end_frame = post_meta.deliver_end_frame;
-
-    let f_lat = video_latent_num_frames(effective_num_frames)
+    let f_lat = video_latent_num_frames(post_meta.effective_num_frames)
         .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
     let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
     let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
@@ -2028,8 +2022,44 @@ async fn decode_and_mux_h3_video_audio(
             aggressive: true,
         });
     }
-
     req.stage("decoding");
+    Ok((video_ncthw_f32, [1, v_channels, f_lat, h_lat, w_lat]))
+}
+
+fn capture_first_video_tap_frame(
+    capture_tap: bool,
+    tap: &mut Option<(usize, usize, Vec<f32>)>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) {
+    let frame_bytes = width * height * 3;
+    if capture_tap && tap.is_none() && rgb.len() >= frame_bytes {
+        let f32_frame: Vec<f32> = rgb[..frame_bytes]
+            .iter()
+            .map(|&b| f32::from(b) / 255.0)
+            .collect();
+        *tap = Some((height, width, f32_frame));
+    }
+}
+
+/// Stage 6: Unpatchify latents, decode 32 kHz stereo audio + canonical tiled video with OOM retry
+/// and zero-duplicate MP4 writer reset, mux BT.709 H.264+AAC MP4, and splice a redo or a pickup into its take.
+async fn decode_and_mux_h3_video_audio(
+    req: &mut Request<'_>,
+    meta: &H3VideoSessionMeta,
+    eff_req: &MinimaxH3Request,
+    work_dir: &Path,
+    denoise_out: &H3DenoiseOutput,
+    post_meta: &H3PostDenoiseMeta,
+) -> AuthorResult<H3DecodedMuxResult> {
+    let effective_num_frames = post_meta.effective_num_frames;
+    let deliver_start_frame = post_meta.deliver_start_frame;
+    let deliver_end_frame = post_meta.deliver_end_frame;
+    let (video_ncthw_f32, latent_shape) =
+        prepare_h3_video_decode_latents(req, meta, eff_req, denoise_out, post_meta)?;
+    let [_, _, f_lat, h_lat, w_lat] = latent_shape;
+
     let generated_audio = if eff_req.generate_audio && denoise_out.target_audio_rows > 0 {
         if !meta.has_audio_vae {
             return Err(AuthorError::MissingWeight {
@@ -2077,7 +2107,6 @@ async fn decode_and_mux_h3_video_audio(
         )
     });
 
-    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let mut tap_frame: Option<(usize, usize, Vec<f32>)> = None;
     let capture_tap = req.tap_enabled();
     let sink = DistributedMp4Sink::new(mp4_cfg.clone())
@@ -2090,16 +2119,7 @@ async fn decode_and_mux_h3_video_audio(
         &mut tap_frame,
         |tap| *tap = None,
         |tap, chunk| {
-            if capture_tap && tap.is_none() {
-                let frame_bytes = chunk.width * chunk.height * 3;
-                if chunk.data.len() >= frame_bytes {
-                    let f32_frame: Vec<f32> = chunk.data[..frame_bytes]
-                        .iter()
-                        .map(|&b| f32::from(b) / 255.0)
-                        .collect();
-                    *tap = Some((chunk.height, chunk.width, f32_frame));
-                }
-            }
+            capture_first_video_tap_frame(capture_tap, tap, &chunk.data, chunk.width, chunk.height);
             Ok(chunk)
         },
     )
@@ -2180,34 +2200,11 @@ async fn decode_h3_video_raw_rgb8_frames(
     denoise_out: &H3DenoiseOutput,
     post_meta: &H3PostDenoiseMeta,
 ) -> AuthorResult<(Vec<u8>, u32, u32, u32)> {
-    let v_channels = meta.model_cfg.in_channels as usize;
-    let effective_num_frames = post_meta.effective_num_frames;
     let deliver_start_frame = post_meta.deliver_start_frame;
     let deliver_end_frame = post_meta.deliver_end_frame;
+    let (video_ncthw_f32, latent_shape) =
+        prepare_h3_video_decode_latents(req, meta, eff_req, denoise_out, post_meta)?;
 
-    let f_lat = video_latent_num_frames(effective_num_frames)
-        .map_err(|e| invalid_op("video_latent_num_frames", e))? as usize;
-    let h_lat = (eff_req.height / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let w_lat = (eff_req.width / H3_VAE_SPATIAL_COMPRESSION) as usize;
-    let video_ncthw_f32 = unpatchify_video_latents(
-        &denoise_out.target_video_f32,
-        v_channels,
-        f_lat,
-        h_lat,
-        w_lat,
-    )
-    .map_err(|e| invalid_op("unpatchify_video_latents", e))?;
-
-    let mem = req.memory_phase(MemoryPhase::Inspect);
-    if mem.vram_budget_bytes > 0 && mem.vram_budget_bytes <= H3_LOW_VRAM_BUDGET_BYTES {
-        let _ = req.memory_phase(MemoryPhase::PreDecode {
-            min_free_bytes: 0,
-            aggressive: true,
-        });
-    }
-
-    req.stage("decoding");
-    let latent_shape = [1, v_channels, f_lat, h_lat, w_lat];
     let expected_frames = deliver_end_frame.saturating_sub(deliver_start_frame);
     let expected_bytes = expected_frames
         .saturating_mul(eff_req.width as usize)
@@ -2255,13 +2252,13 @@ async fn decode_h3_video_raw_rgb8_frames(
                 let slice = &chunk.data[rel_lo * frame_bytes..rel_hi * frame_bytes];
                 state.width = chunk.width as u32;
                 state.height = chunk.height as u32;
-                if capture_tap && state.tap_frame.is_none() && slice.len() >= frame_bytes {
-                    let f32_frame: Vec<f32> = slice[..frame_bytes]
-                        .iter()
-                        .map(|&b| f32::from(b) / 255.0)
-                        .collect();
-                    state.tap_frame = Some((chunk.height, chunk.width, f32_frame));
-                }
+                capture_first_video_tap_frame(
+                    capture_tap,
+                    &mut state.tap_frame,
+                    slice,
+                    chunk.width,
+                    chunk.height,
+                );
                 state.rgb8.extend_from_slice(slice);
                 state.kept_frames += rel_hi - rel_lo;
             }
