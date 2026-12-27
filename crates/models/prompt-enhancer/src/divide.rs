@@ -210,10 +210,15 @@ pub(crate) fn asked(prompt: &str, segments: &[Value], pictures: &[String], cours
     let within = |(from, to): &(f64, f64), (start, end): &(f64, f64)| to.min(*end) - from.max(*start);
     // One that's over at once is told where most of it lies.
     let most = |at: &(f64, f64)| (0..count).rev().max_by(|a, b| within(at, &times[*a]).total_cmp(&within(at, &times[*b])));
+    // Left to the language model, the camera stays behind while whom the shot is about goes away, and the time they have shows an empty street.
+    let people: Vec<&str> = course.same.get("people").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let speaks_of = |what: &str, who: &str| api::calcifer::goes::speaks_of(&[what], who);
+    let about = |what: &str| people.first().is_none_or(|who| speaks_of(what, who)) || !people.iter().any(|who| speaks_of(what, who));
     let told: Vec<_> = times.iter().enumerate().map(|(n, (start, end))| {
         let things: Vec<_> = course.course.iter().zip(&laid).filter(|(_, at)| within(at, &times[n]) > 0.5 || most(at) == Some(n))
             .map(|(thing, (from, to))| json!({
                 "what": thing.what, "seconds": (to.min(*end) - from.max(*start)).round().max(1.0), "goes_on": *from < start - 0.5, "will_go_on": *to > end + 0.5,
+                "camera_goes_along": thing.goes_somewhere && about(&thing.what),
             })).collect();
         json!({"lasts_s": (end - start).round(), "things": things})
     }).collect();
@@ -583,8 +588,11 @@ mod tests {
         assert_eq!(second["schema"]["properties"]["segments"]["minItems"], 2);
         assert_eq!(second["schema"]["properties"]["segments"]["maxItems"], 2);
         assert_eq!(said(&second)["segments"], json!([
-            {"lasts_s": 12.0, "things": [{"what": "Amy walks", "seconds": 12.0, "goes_on": false, "will_go_on": true}]},
-            {"lasts_s": 12.0, "things": [{"what": "Amy walks", "seconds": 7.0, "goes_on": true, "will_go_on": false}, {"what": "Amy waves", "seconds": 5.0, "goes_on": false, "will_go_on": false}]},
+            {"lasts_s": 12.0, "things": [{"what": "Amy walks", "seconds": 12.0, "goes_on": false, "will_go_on": true, "camera_goes_along": true}]},
+            {"lasts_s": 12.0, "things": [
+                {"what": "Amy walks", "seconds": 7.0, "goes_on": true, "will_go_on": false, "camera_goes_along": true},
+                {"what": "Amy waves", "seconds": 5.0, "goes_on": false, "will_go_on": false, "camera_goes_along": false},
+            ]},
         ]));
         assert_eq!(said(&second)["same"]["look"], "anime");
         // However many things there are, each is told, and in one segment at least.
@@ -595,7 +603,7 @@ mod tests {
             let within = |schema: &Value| schema["properties"].as_object().into_iter().flatten().flat_map(|(name, schema)| [vec![name.clone()], names(schema)].concat()).collect::<Vec<_>>();
             [within(schema), within(&schema["items"])].concat()
         }
-        for (payload, guide, beside) in [(&first, COURSE, vec![]), (&second, GUIDE, vec!["same", "things", "goes_on", "will_go_on"])] {
+        for (payload, guide, beside) in [(&first, COURSE, vec![]), (&second, GUIDE, vec!["same", "things", "goes_on", "will_go_on", "camera_goes_along"])] {
             assert_eq!(said(payload)["description"], "Amy waves at Tom and <Edit:Video1>");
             assert_eq!((&said(payload)["names"], &said(payload)["never_describe"]), (&json!(["Amy", "Tom"]), &json!(["Amy"])));
             assert_eq!((&payload["presence_penalty"], &payload["temperature"], &payload["system"]), (&json!(0.0), &json!(0.35), &json!(guide)));
