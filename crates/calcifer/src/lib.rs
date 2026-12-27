@@ -1393,15 +1393,19 @@ impl Calcifer {
     fn retire(&self, project: &str, from: Option<&project::RunOwner>, leaving: impl FnOnce(&HashSet<String>)) {
         let ids = {
             let mut routes=lock(&self.run_owners);
-            if from.is_some_and(|from|self.open_elsewhere(from)) { return; }
+            {
+                let mut owners=lock(&self.project_owners);
+                if from.is_some_and(|from|owners.get(project).is_some_and(|now|now.another(from))) { return; }
+                owners.remove(project);
+            }
             let ids:HashSet<_>=routes.iter().filter_map(|(id,owner)|owner.as_ref().filter(|owner|owner.project_id()==project).map(|_|id.clone())).collect();
             leaving(&ids);
             routes.retain(|id,_|!ids.contains(id));
-            lock(&self.project_owners).remove(project);
             self.stop_driving(&ids);
             ids
         };
         lock(&self.live).retain(|id,_|!ids.contains(id.as_str()));
+        // Not under `run_owners`: `next_exports` reads a journal with its lock held, and everybody would wait for a drive that doesn't answer.
         self.retire_exports(&ids);
         lock(&self.warm).clear();
         for behind in lock(&self.behind).values_mut() { behind.retain(|id,_|!ids.contains(id)); }
