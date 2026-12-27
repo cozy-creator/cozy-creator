@@ -28,9 +28,9 @@ fn names_are_labels(target: &str) -> bool {
     })
 }
 
-/// Keeps in a new row's `metadata` what its model read: by the run's record, else what was `sent`.
-pub(super) fn keep(metadata: &mut BTreeMap<String, Value>, target: &str, sent: &str, record: Option<&Value>) -> String {
-    let read = record.and_then(|record| record.pointer("/result/prompt")?.as_str()).unwrap_or(sent).to_owned();
+/// Keeps in a new row's `metadata` what its model read, by the run's `record`: the prompt there, or if it has none, what was `sent`.
+pub(super) fn keep(metadata: &mut BTreeMap<String, Value>, target: &str, sent: &str, record: &Value) -> String {
+    let read = record.pointer("/result/prompt").and_then(Value::as_str).unwrap_or(sent).to_owned();
     if has_name(&read, names_are_labels(target)) {
         metadata.insert(NAMES.into(), json!(true));
     }
@@ -45,6 +45,11 @@ pub(super) fn of(row: &CacheRecord) -> Option<&str> {
         Some(read) => Some(read),
         None => (row.ref_paths.is_empty() || !has_name(&row.prompt_sent, false)).then_some(&row.prompt_sent),
     }
+}
+
+/// Whether a finished row stands beside no other, as its words are none that a model knows, or aren't known.
+pub(super) fn apart(row: &CacheRecord) -> bool {
+    row.status == "ok" && of(row).is_none()
 }
 
 /// Whether the models of two rows read the same, as far as the rows can tell.

@@ -72,7 +72,7 @@ pub struct CacheStatus {
     pub apart: usize,
 }
 
-/// In a row's metadata: the key it was asked for with, if its words gave it another.
+/// In a row's metadata: the key it was asked for with, if its words or the lane it ran in gave it another.
 pub(crate) const ASKED: &str = "asked_key";
 
 /// Content-addressed persistent benchmark cache.
@@ -180,7 +180,7 @@ impl BenchCache {
         Ok(Some(rec))
     }
 
-    /// The newest Cozy row that `fits`, by `key` or, where its model read other words than were sent, by the key it was asked for with.
+    /// The newest Cozy row that `fits`, by `key` or by the key it was asked for with.
     pub(crate) fn find_cozy(&self, key: &str, fits: impl Fn(&CacheRecord) -> bool) -> Result<Option<CacheRecord>> {
         if let Some(row) = self.get_record("cozy", key)?.filter(&fits) {
             return Ok(Some(row));
@@ -348,7 +348,7 @@ impl BenchCache {
             target_gpus: TARGET_GPU_IDS.iter().map(|s| (*s).to_owned()).collect(),
             models: models.into_iter().collect(),
             kernel_settings: kernel_settings.into_iter().collect(),
-            apart: cozy.iter().filter(|row| super::words::of(row).is_none()).count(),
+            apart: cozy.iter().filter(|row| super::words::apart(row)).count(),
         })
     }
 }

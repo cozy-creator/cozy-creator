@@ -799,16 +799,17 @@ impl CozyRunner {
             )?;
             super::cache::with_gpu_memory_limit(super::cache::with_edit_roles(effective, &roles)?, self.cfg.gpu_memory_limit)?
         } else {
-            cache_key
+            cache_key.clone()
         };
 
-        let read = words::keep(&mut metadata, model.cozy_target_for_case(case), &prompt_sent, kept_show.as_ref());
-        let final_cache_key = if read == prompt_sent {
-            final_cache_key
-        } else {
-            metadata.insert(super::cache::ASKED.into(), json!(final_cache_key));
-            super::cache::with_words(final_cache_key, &read)?
+        let read = kept_show.map(|show| words::keep(&mut metadata, model.cozy_target_for_case(case), &prompt_sent, &show));
+        let final_cache_key = match read.filter(|read| *read != prompt_sent) {
+            Some(read) => super::cache::with_words(final_cache_key, &read)?,
+            None => final_cache_key,
         };
+        if final_cache_key != cache_key {
+            metadata.insert(super::cache::ASKED.into(), json!(cache_key));
+        }
 
         if !warm_exec_times_s.is_empty() {
             metadata.insert("warm_exec_times_s".to_owned(), json!(warm_exec_times_s));
@@ -2540,7 +2541,8 @@ esac
     }
 
     /// The Calcifer that sends a run writes the labels, so one machine's rows can hold either: `cozy` here reads the words as typed until there's a
-    /// file `labels`. A row with names isn't found again, and one with labels is, each under a key of its own.
+    /// file `labels`. A row with names isn't found again, and one with labels is, each under a key of its own. The run says in which lane it ran,
+    /// which nobody asked for.
     #[test]
     fn a_row_keeps_what_its_model_read_and_one_with_names_isnt_found_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -2557,7 +2559,7 @@ esac
 cd "{}" || exit 1
 case "$1 $2" in
   "run show") read='Edit <edit:ref1>: a red scarf'; [ -e labels ] && read='Edit image 1: a red scarf'
-    echo "{{\"id\": \"$3\", \"status\": \"completed\", \"result\": {{\"prompt\": \"$read\"}}}}" ;;
+    echo "{{\"id\": \"$3\", \"status\": \"completed\", \"result\": {{\"prompt\": \"$read\"}}, \"measurements\": {{\"models\": [{{\"slot\": \"model\", \"lane\": \"int8\"}}]}}}}" ;;
   "run "*)
     echo >> runs
     while [ $# -gt 0 ]; do
@@ -2581,7 +2583,7 @@ esac
         assert_eq!((typed.status.as_str(), typed.metadata["prompt_read"].as_str(), words::of(&typed)), ("ok", Some("Edit <edit:ref1>: a red scarf"), None), "{:?}", typed.error);
         fs::write(dir.path().join("labels"), "").unwrap();
         let labelled = row();
-        assert_eq!((words::of(&labelled), runs()), (Some("Edit image 1: a red scarf"), 2));
+        assert_eq!((words::of(&labelled), labelled.lane.as_deref(), runs()), (Some("Edit image 1: a red scarf"), Some("int8"), 2));
         assert_eq!((row().cache_key == labelled.cache_key, runs()), (true, 2), "found again");
         assert_eq!(cache.list_records("cozy").unwrap().len(), 2, "the old row stays");
         assert_eq!(cache.status().unwrap().apart, 1);

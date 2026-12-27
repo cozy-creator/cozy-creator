@@ -1038,6 +1038,7 @@ impl BenchRunArgs {
                     );
                     continue;
                 };
+                let (cozy_version, worker_sha) = running_version(&self.cozy_bin, Some(&pod_name), &self.cozy_version, self.worker_sha.as_deref(), self.dry_run)?;
                 let gpu_memory_limit = memory_limit_of(&self.cozy_bin, Some(&pod_name), self.dry_run)?;
                 let comfy = comfy.clone().with_gpu_memory_limit(gpu_memory_limit);
 
@@ -1123,7 +1124,6 @@ impl BenchRunArgs {
                 comfy.cleanup_hf_cache(&pod_name);
                 comfy.resume_cozy_prewarm(&pod_name);
 
-                let (cozy_version, worker_sha) = running_version(&self.cozy_bin, Some(&pod_name), &self.cozy_version, self.worker_sha.as_deref(), self.dry_run)?;
                 let gpu_cozy = CozyRunner::new(CozyRunnerConfig {
                     cozy_bin: self.cozy_bin.clone(),
                     cozy_version,
