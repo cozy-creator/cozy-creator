@@ -457,7 +457,8 @@ mod tests {
     use crate::exec::executor::{ExecBackend, ExecError, OomStepDownRunner, Stays, execute_plan};
     use crate::exec::graph::{DType, GraphBuilder, OpGraph, PrecisionReq, TensorDesc, ValId, WeightEncoding, WeightRef};
     use crate::exec::kernels::ExecTarget;
-    use crate::exec::planner::{HardwareBudget, PlanLadder, compile_plan_ladder};
+    use crate::exec::planner::{CompiledPlan, HardwareBudget, PlanLadder, compile_plan_ladder};
+    use crate::exec::tensor_store::{ExecInput, ExecOutputBinding};
     use crate::engine::{Engine, GraphSlotTable};
     use std::sync::Arc;
 
@@ -725,6 +726,29 @@ mod tests {
         be.running.clear();
         be.enforce_persistent_host_ram_tier(peak, 0, &none).unwrap();
         assert!(be.tensor_store.is_in_host_ram_tier(&kept).unwrap());
+    }
+
+    /// Fails if weights are loaded, or leave, for a step whose outputs don't fit beside its smallest plan.
+    #[test]
+    fn a_step_whose_outputs_never_fit_moves_no_weight() {
+        let mut be = LiveExecBackend::new(Engine::cpu_with_vram_budget(SmArch::Sm120, 64 << 20));
+        for (name, b) in ["a", "b"].into_iter().flat_map(|name| (0..3).map(move |b| (name, b))) {
+            be.insert_weight_f32("model", format!("{name}.{b}"), &vec![1.0; 256]);
+        }
+        let (graph, ladder, inputs) = three_layers("model", "a", 16);
+        OomStepDownRunner::run(&graph, &ladder, &mut be, &inputs).unwrap();
+        let loaded = be.stats().pinned_bytes_uploaded_total;
+
+        let (graph, ladder, inputs) = three_layers("model", "b", 16);
+        let inputs = inputs.iter().map(|(&id, bytes)| (id, ExecInput::Host(bytes))).collect();
+        let on_card = BTreeMap::from([(graph.outputs[0], ExecOutputBinding::Device)]);
+        let least = ladder.peak(ladder.last()) + CompiledPlan::surviving_output_bytes(&graph, [graph.outputs[0]]);
+        let run = |be: &mut LiveExecBackend| OomStepDownRunner::new().run_bound(&graph, &ladder, be, &inputs, &on_card);
+        be.config.oom_limit_bytes = Some(least - 1);
+        assert!(matches!(run(&mut be), Err(ExecError::OutOfMemory { .. })));
+        assert_eq!((be.resident_pinned_weight_count(), be.stats().pinned_bytes_uploaded_total), (3, loaded));
+        be.config.oom_limit_bytes = Some(least);
+        run(&mut be).unwrap();
     }
 
     /// The GPU in a step, and RAM where a tensor should have gone there before it.

@@ -57,7 +57,7 @@ pub use cuda_bind::bind_cuda_plan;
 pub use delta_net::{
     ConvHistoryCheckpoint, ConvHistorySpec, ConvHistoryState, DeltaNetBatchInputs,
     DeltaNetCheckpoint, DeltaNetCudaPlan, DeltaNetError, DeltaNetReplayRecord, DeltaNetResult,
-    DeltaNetSpec, DeltaNetState, RowMask, SsmConvCudaPlan, causal_depthwise_conv1d_f32,
+    DeltaNetSpec, DeltaNetState, RowMask, causal_depthwise_conv1d_f32,
     delta_net_forward_f32, delta_net_step_f32, gdn_decay_gate_f32, l2_norm_per_head_f32,
     sigmoid_f32, silu_f32, stable_softplus_f32,
 };
@@ -74,7 +74,7 @@ pub use graph::{
     OpNode, OpTag, OperandQuant, OperandQuantMask, PrecisionEffects, PrecisionMismatch,
     PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart, SlotId, Sparsity, SparsityMask,
     StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding,
-    WeightFidelity, WeightFidelityMask, WeightRef, staged_weights_bytes,
+    WeightFidelity, WeightFidelityMask, WeightRef, staged_bytes, staged_weights_bytes,
 };
 pub use graphlets::{
     DEFAULT_GRAPHLET_CACHE_CAP, GraphletKey, ScheduleSegment, digest_pinned_vas,

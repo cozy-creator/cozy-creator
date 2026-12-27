@@ -480,6 +480,13 @@ pub fn staged_weights_bytes(weights: &[WeightRef]) -> Option<u64> {
     Some(cursor)
 }
 
+/// The slot that `weights` and, behind them, a block's `inputs` take, laid out as `LiveExecBackend::weight_h2d` does.
+pub fn staged_bytes(weights: &[WeightRef], inputs: &[(ValId, u64)]) -> Option<u64> {
+    inputs.iter().try_fold(staged_weights_bytes(weights)?, |end, &(_, bytes)| {
+        end.checked_next_multiple_of(QUANT_PART_ALIGN)?.checked_add(bytes)
+    })
+}
+
 impl From<GgmlQuant> for WeightEncoding {
     fn from(quant: GgmlQuant) -> Self {
         match quant {
@@ -1414,6 +1421,7 @@ pub enum OpTag {
     SiluMul,
     Conv2d,
     Conv3d,
+    CausalConv3d,
     Elementwise,
     Cast,
     Reshape,
@@ -1485,6 +1493,7 @@ impl OpTag {
         Self::SiluMul,
         Self::Conv2d,
         Self::Conv3d,
+        Self::CausalConv3d,
         Self::Elementwise,
         Self::Cast,
         Self::Reshape,
@@ -1556,6 +1565,7 @@ impl OpTag {
             Self::SiluMul => "silu_mul",
             Self::Conv2d => "conv2d",
             Self::Conv3d => "conv3d",
+            Self::CausalConv3d => "causal_conv3d",
             Self::Elementwise => "elementwise",
             Self::Cast => "cast",
             Self::Reshape => "reshape",
@@ -1620,6 +1630,33 @@ impl fmt::Display for OpTag {
 
 fn one() -> usize {
     1
+}
+
+/// What [`OpKind::CausalConv3d`] makes of `[N, T, H, W, C]`, or `None` if its kernel doesn't fit.
+pub fn causal_conv3d_shape(
+    x: &[usize],
+    out_channels: usize,
+    kernel: [usize; 3],
+    stride: [usize; 3],
+    [left, right, top, bottom]: [usize; 4],
+) -> Option<Vec<usize>> {
+    let &[n, t, h, w, _] = x else { return None };
+    // A mirrored edge needs a pixel beyond the outermost one.
+    if left.max(right) >= w || top.max(bottom) >= h || kernel[0] == 0 {
+        return None;
+    }
+    let dim = |padded: usize, k: usize, s: usize| Some(padded.checked_sub(k)?.checked_div(s)? + 1);
+    let t = dim(t + kernel[0] - 1, kernel[0], stride[0])?;
+    Some(vec![n, t, dim(h + top + bottom, kernel[1], stride[1])?, dim(w + left + right, kernel[2], stride[2])?, out_channels])
+}
+
+/// GroupNorm over each frame, then SiLU, ahead of an [`OpKind::CausalConv3d`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FrameNorm {
+    pub groups: usize,
+    pub eps: CanonicalF32,
+    pub weight: WeightRef,
+    pub bias: WeightRef,
 }
 
 /// Strongly-typed operation descriptor (zero string parsing, explicit composites per D17).
@@ -1738,6 +1775,20 @@ pub enum OpKind {
         stride: [usize; 3],
         padding: [usize; 3],
         groups: usize,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// 3D convolution with channels last, `[N, T, H, W, C] -> [N, T', H', W', K]`, together with what surrounds it in a
+    /// residual block: GroupNorm over each frame and SiLU before it, zero frames in front, mirrored edges in space, and
+    /// the sum with `inputs[1]`, if there is one, after it. Its temporal kernel sees only the past.
+    CausalConv3d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        /// Mirrored pixels to the left, right, top and bottom.
+        edges: [usize; 4],
+        norm: Option<FrameNorm>,
         weight: WeightRef,
         bias: Option<WeightRef>,
     },
@@ -2113,6 +2164,7 @@ impl OpKind {
             Self::SiluMul | Self::SwiGluPacked { .. } => OpTag::SiluMul,
             Self::Conv2d { .. } => OpTag::Conv2d,
             Self::Conv3d { .. } => OpTag::Conv3d,
+            Self::CausalConv3d { .. } => OpTag::CausalConv3d,
             Self::Elementwise(_) => OpTag::Elementwise,
             Self::Cast { .. } => OpTag::Cast,
             Self::Reshape { .. } => OpTag::Reshape,
@@ -2180,6 +2232,7 @@ impl OpKind {
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
+            | Self::CausalConv3d { weight, .. }
             | Self::Conv1d { weight, .. }
             | Self::ConvTranspose1d { weight, .. }
             | Self::WeightH2D { weight, .. }
@@ -2295,6 +2348,13 @@ impl OpKind {
                 if let Some(b) = bias {
                     out.push(b);
                 }
+            }
+            Self::CausalConv3d { norm, weight, bias, .. } => {
+                if let Some(FrameNorm { weight, bias, .. }) = norm {
+                    out.extend([weight, bias]);
+                }
+                out.push(weight);
+                out.extend(bias);
             }
             Self::Snake1d { alpha, beta, .. } => {
                 out.push(alpha);
@@ -2463,6 +2523,7 @@ impl OpKind {
             | Self::TimestepEmbedding { .. }
             | Self::Conv2d { .. }
             | Self::Conv3d { .. }
+            | Self::CausalConv3d { .. }
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::SliceAt { .. }
@@ -3008,6 +3069,25 @@ impl CanonicalHasher {
                     self.write_usize(v);
                 }
                 self.write_usize(*groups);
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel.iter().chain(stride).chain(edges) {
+                    self.write_usize(v);
+                }
+                match norm {
+                    Some(FrameNorm { groups, eps, weight, bias }) => {
+                        self.write_u8(1);
+                        self.write_usize(*groups);
+                        self.write_u32(eps.to_bits());
+                        self.write_weight_ref(weight);
+                        self.write_weight_ref(bias);
+                    }
+                    None => self.write_u8(0),
+                }
                 self.write_weight_ref(weight);
                 self.write_opt_weight(bias.as_ref());
             }
@@ -3609,6 +3689,20 @@ pub struct OpGraph {
     #[serde(default)]
     pub growing: BTreeMap<ValId, usize>,
     pub outputs: Vec<ValId>,
+    /// The outputs copied to where they stay as soon as they're made: once this graph has read them, a plan gives
+    /// their room to others.
+    #[serde(default)]
+    pub leaving: BTreeSet<ValId>,
+    /// Those of `in_place` that only one block reads and of `leaving` that one makes, and its place in `blocks`. They're
+    /// on the card while the block's weights stay there. If a plan copies those in for each run, such an input is copied
+    /// with them from RAM, and such an output goes to RAM.
+    #[serde(default)]
+    pub travels: BTreeMap<ValId, usize>,
+    /// The GPU memory of the others in `in_place` and `leaving`, if plans are to leave room for them beside their own.
+    /// Language models' graphs say nothing here or in `travels`: where their experts have slots, their session makes that
+    /// room.
+    #[serde(default)]
+    pub beside: u64,
     pub states: Vec<StateDecl>,
     pub nodes: Vec<OpNode>,
     pub blocks: Vec<BlockSummary>,
@@ -3650,6 +3744,77 @@ impl OpGraph {
         self.in_place = inputs;
         self.fingerprint = self.compute_fingerprint();
         self
+    }
+
+    /// The large inputs that blocks read: those a step gains by reading where they lie. Its working memory is fullest in its
+    /// blocks, and a copy of an input stays in it until the last read. What is used up before the blocks would take its own room
+    /// on the card from them for nothing.
+    pub fn large_inputs_of_blocks(&self) -> BTreeSet<ValId> {
+        // Small ones may be what a kernel looks up in the arena before it launches.
+        let large = |val: &ValId| self.value_desc(*val).is_some_and(|desc| desc.byte_len().is_ok_and(|n| n >= 1 << 20));
+        let read = self.nodes.iter().filter(|node| node.block.is_some()).flat_map(|node| node.inputs.iter().copied());
+        let inputs: BTreeSet<ValId> = self.inputs.iter().copied().filter(|val| large(val) && !self.outputs.contains(val)).collect();
+        read.filter(|val| inputs.contains(val)).collect()
+    }
+
+    /// See [`Self::leaving`].
+    pub fn with_leaving(mut self, outputs: BTreeSet<ValId>) -> Self {
+        self.leaving = outputs;
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// See [`Self::travels`] and [`Self::beside`].
+    pub fn with_room_beside(mut self) -> Self {
+        self.travels = self.of_one_block(self.in_place.union(&self.leaving).copied().collect());
+        self.with_the_rest_beside()
+    }
+
+    /// This graph with nothing in [`Self::travels`]: all of it is on the card for the whole run.
+    pub(crate) fn with_all_beside(mut self) -> Self {
+        self.travels.clear();
+        self.with_the_rest_beside()
+    }
+
+    /// This graph where the card has no room for all of that during the whole run: what belongs to a block goes with it. If
+    /// nothing does, the inputs are copied in when they're read, and can be in RAM.
+    pub(crate) fn with_less_beside(self) -> Self {
+        if self.travels.is_empty() { self.with_in_place(BTreeSet::new()).with_room_beside() } else { self }
+    }
+
+    fn with_the_rest_beside(mut self) -> Self {
+        let held = self.in_place.union(&self.leaving).filter(|val| !self.travels.contains_key(*val));
+        let taken = held.filter_map(|&val| super::planner::round_vmm_window(self.value_desc(val)?.byte_len().ok()?).ok());
+        self.beside = taken.sum();
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
+
+    /// Those of `vals` that are inputs only one block reads, or outputs it makes, and its place in `blocks`.
+    pub(crate) fn of_one_block(&self, vals: BTreeSet<ValId>) -> BTreeMap<ValId, usize> {
+        let places: BTreeMap<BlockId, usize> = self.blocks.iter().enumerate().map(|(at, block)| (block.id, at)).collect();
+        let mut blocks: BTreeMap<ValId, BTreeSet<Option<usize>>> = BTreeMap::new();
+        for node in &self.nodes {
+            let read = node.inputs.iter().filter(|val| self.inputs.contains(val) && !self.outputs.contains(val));
+            let made = node.outputs.iter().filter(|val| self.outputs.contains(val));
+            for &val in read.chain(made).filter(|val| vals.contains(*val)) {
+                blocks.entry(val).or_default().insert(node.block.and_then(|id| places.get(&id).copied()));
+            }
+        }
+        let one = |(val, of): (ValId, BTreeSet<Option<usize>>)| Some((val, of.first().copied().flatten().filter(|_| of.len() == 1)?));
+        blocks.into_iter().filter_map(one).collect()
+    }
+
+    /// The inputs that travel with the block at `at`, and the bytes of each.
+    pub fn block_takes(&self, at: usize) -> Vec<(ValId, u64)> {
+        self.travelling(at).filter(|(val, _)| self.in_place.contains(val)).collect()
+    }
+
+    /// The inputs and outputs that travel with the block at `at`, and the bytes of each.
+    pub(crate) fn travelling(&self, at: usize) -> impl Iterator<Item = (ValId, u64)> + '_ {
+        let held = |val: &ValId| self.in_place.contains(val) || self.leaving.contains(val);
+        let of_block = self.travels.iter().filter(move |&(val, &block)| block == at && held(val));
+        of_block.filter_map(|(&val, _)| Some((val, self.value_desc(val)?.byte_len().ok()?)))
     }
 
     /// This graph for runs that have fewer rows along the axes of `inputs` than were recorded. It
@@ -3878,6 +4043,16 @@ impl OpGraph {
         for &out in &self.outputs {
             h.write_u32(out.0);
         }
+        h.write_usize(self.leaving.len());
+        for &out in &self.leaving {
+            h.write_u32(out.0);
+        }
+        h.write_usize(self.travels.len());
+        for (&val, &block) in &self.travels {
+            h.write_u32(val.0);
+            h.write_usize(block);
+        }
+        h.write_u64(self.beside);
 
         h.write_usize(self.states.len());
         for st in &self.states {
@@ -4602,6 +4777,9 @@ impl GraphBuilder {
             unwritten: BTreeSet::new(),
             growing: BTreeMap::new(),
             outputs: self.outputs,
+            leaving: BTreeSet::new(),
+            travels: BTreeMap::new(),
+            beside: 0,
             states: self.states,
             nodes: self.nodes,
             blocks: self.blocks,

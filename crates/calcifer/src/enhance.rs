@@ -320,7 +320,8 @@ impl EnhancerService {
             Vec::new(),
             force,
             hard_fail,
-            run_enhancer,
+            None,
+            |_| run_enhancer(),
         )
         .await
     }
@@ -337,10 +338,11 @@ impl EnhancerService {
         allowed_params: Vec<InferableParamSpec>,
         force: bool,
         hard_fail: bool,
+        mut in_line: Option<oneshot::Sender<()>>,
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Option<oneshot::Sender<()>>) -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
@@ -363,33 +365,33 @@ impl EnhancerService {
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
         // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
         // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let (rewrite, joined) = {
-            let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-            match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
-                Some(going) => {
-                    // With its place: that one's run is in line, or as good as.
-                    drop(run_enhancer);
-                    (going, true)
+        let mut asks = Some((fallback_label, allowed_params, run_enhancer));
+        loop {
+            let (rewrite, joined) = {
+                let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
+                match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
+                    Some(going) => {
+                        // That one's run is in line, or as good as.
+                        drop(in_line.take());
+                        (going, true)
+                    }
+                    None => {
+                        let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
+                        let rewrite = self.rewrite(cache_key.clone(), mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
+                        in_flight.insert(cache_key.clone(), rewrite.downgrade().expect("not polled yet"));
+                        (rewrite, false)
+                    }
                 }
-                None => {
-                    let rewrite = self.rewrite(
-                        cache_key.clone(),
-                        mode.clone(),
-                        fallback_label,
-                        allowed_params,
-                        run_enhancer(),
-                    );
-                    in_flight.insert(cache_key, rewrite.downgrade().expect("not polled yet"));
-                    (rewrite, false)
-                }
-            }
-        };
-        match rewrite.await {
-            Ok(done) if joined => Ok(reused(done)),
-            Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
-            // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
-            Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-            Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+            };
+            return match rewrite.await {
+                Ok(done) if joined => Ok(reused(done)),
+                Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
+                // Made ahead, that one was put off until the Render, which this may be (cl-1754).
+                Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
+                // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
+                Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
+                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+            };
         }
     }
 
@@ -483,14 +485,15 @@ impl EnhancerService {
         &self,
         api: &Arc<Api>,
         rewriting: Rewriting,
-        place: Place,
+        mut place: Place,
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
         let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
-        self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, || async move {
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, place, &target, input).await?)
+        let in_line = place.in_line.take();
+        self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
+            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
         })
         .await
     }
@@ -531,22 +534,24 @@ impl PromptFor<'_> {
             .media
             .iter()
             .any(|m| m.kind.eq_ignore_ascii_case("image") && m.asset.starts_with("sha256:"));
-        let (checkpoint_override, loras_override, official_label) =
+        // The official one's checkpoint is sent by its name, and by the part of it that's read, chosen or not: its machine would find
+        // the same, and a quote reads it here.
+        let (checkpoint_override, official_checkpoint, loras_override, official_label) =
             if mode == EnhancerMode::Official
                 && let Some(cfg) = ::api::calcifer::tool::resolve_native_rewriter_config(self.package, self.interface, self.entrypoint)
             {
-                let ckpt_ov = cfg
-                    .slots_for(has_images)
-                    .iter()
-                    .find_map(|leaf| slot_override_ref(self.made, leaf));
+                let slots = || cfg.slots_for(has_images).iter().filter_map(|leaf| self.callable.models.iter().find(|slot| slot.param.eq_ignore_ascii_case(leaf)));
+                let of = |checkpoint: &str, slot: &::api::interface::Slot| ::api::model_ref::with_components(checkpoint, &slot.components);
+                let ckpt_ov = slots().find_map(|slot| Some(of(&slot_override_ref(self.made, &slot.param)?, slot)));
                 let label = if cfg.label.trim().is_empty() {
                     "Official".to_owned()
                 } else {
                     cfg.label.clone()
                 };
-                (ckpt_ov, Vec::new(), Some(label))
+                let own = slots().find_map(|slot| Some(of(slot.default.as_deref().map(str::trim).filter(|model| !model.is_empty())?, slot)));
+                (ckpt_ov, own, Vec::new(), Some(label))
             } else {
-                (None, Vec::new(), None)
+                (None, None, Vec::new(), None)
             };
 
         let explicit_owned;
@@ -581,7 +586,7 @@ impl PromptFor<'_> {
             pkg_mode,
             &target_model,
             guide_override,
-            checkpoint_override,
+            checkpoint_override.or(official_checkpoint),
             loras_override,
             &inferable_params,
         );
@@ -1591,6 +1596,35 @@ mod tests {
         assert!(matches!(ok, EnhanceOutcome::Enhanced(_)));
     }
 
+    /// A Render meets the rewrite made ahead of it while that is still being placed. Put off until the Render, it's that one's to ask for;
+    /// failed for any other reason, both have failed.
+    #[tokio::test]
+    async fn who_joined_a_rewrite_that_was_put_off_asks_for_itself() {
+        for (code, asked) in [(vlm::DEFERRED, true), ("machine_lost", false)] {
+            let svc = EnhancerService::default();
+            let key = sample_canonical().cache_key("minimax-h3-image/generate", &EnhancerMode::Qwen4, "g");
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let held = gate.clone();
+            let mut ahead = Box::pin(svc.enhance_with(key.clone(), &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async move {
+                held.notified().await;
+                Err(Error::new(Kind::Unavailable, code, "not now"))
+            }));
+            assert!((&mut ahead).now_or_never().is_none());
+            let mut render = Box::pin(svc.enhance_with(key, &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
+                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new() })
+            }));
+            assert!((&mut render).now_or_never().is_none());
+            gate.notify_one();
+            let (ahead, render) = tokio::join!(ahead, render);
+            assert!(matches!(ahead.unwrap(), EnhanceOutcome::Skipped { .. }));
+            match render.unwrap() {
+                EnhanceOutcome::Enhanced(done) if asked => assert!(done.prompt == "Rewritten." && !done.reused),
+                EnhanceOutcome::Skipped { .. } if !asked => {}
+                other => panic!("{code}: {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn concurrent_in_flight_calls_coalesce_to_one_enhancer_invocation() {
         let svc = Arc::new(EnhancerService::default());
@@ -2027,7 +2061,8 @@ mod tests {
                 rw_unset.inferable_params.clone(),
                 false,
                 false,
-                || async {
+                None,
+                |_| async {
                     Ok(EnhancerPackageReply {
                         prompt: "A sweeping wide panoramic sunset over ridges.".into(),
                         rewriter: Some("qwen4".into()),

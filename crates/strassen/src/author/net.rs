@@ -27,9 +27,9 @@ use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
     AttentionMask, AttentionParams, AttnExtraMeta, AttnSegKind, BlockId, CanonicalF32, DType,
-    ElementwiseOp, FfnAct, GateMode, GraphBuilder, GraphError, Layout, Moe, MoeExpertWeights,
-    NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse, TensorDesc,
-    UlyssesAttnMeta, ValId, WeightEncoding, WeightRef,
+    ElementwiseOp, FfnAct, FrameNorm, GateMode, GraphBuilder, GraphError, Layout, Moe,
+    MoeExpertWeights, NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse,
+    TensorDesc, UlyssesAttnMeta, ValId, WeightEncoding, WeightRef, causal_conv3d_shape,
 };
 use crate::exec::kernels::PlanError;
 use crate::exec::ulysses::UlyssesRankConfig;
@@ -133,6 +133,11 @@ impl AuthorError {
             Some(full) => !full.short.others,
             None => matches!(self, Self::Plan(PlanError::SearchExhausted { .. })),
         }
+    }
+
+    /// Whether RAM was short, not the card.
+    pub(crate) fn lacks_ram(&self) -> bool {
+        matches!(self, Self::Exec(err) if err.lacks_ram())
     }
 
     /// Returns `true` when this error represents a recoverable GPU VRAM exhaustion condition
@@ -2065,6 +2070,63 @@ impl<'p> Net<'p> {
                 bias,
             },
             vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 3D convolution with channels last (`[N, T, H, W, C]`) whose temporal kernel sees only the past, in one op with what
+    /// surrounds it in a residual block: GroupNorm over each frame and SiLU (`pre_norm`) before it, `edges` mirrored pixels
+    /// to the left, right, top and bottom, and the sum with `residual` after it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_conv3d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        edges: [usize; 4],
+        pre_norm: Option<PreNorm<'_>>,
+        residual: Option<Value<'p>>,
+    ) -> AuthorResult<Value<'p>> {
+        let op_name = self.scoped_op_name(name);
+        let refuse = |detail: String| AuthorError::InvalidShape { op: op_name.clone(), detail };
+        let x_desc = self.desc(x)?;
+        let shape = causal_conv3d_shape(&x_desc.shape, out_channels, kernel, stride, edges)
+            .ok_or_else(|| refuse(format!("causal_conv3d can't take {:?} with {edges:?} around it", x_desc.shape)))?;
+        let in_channels = x_desc.shape[4];
+        let norm = pre_norm
+            .map(|PreNorm { name, groups, eps }| {
+                if groups == 0 || !in_channels.is_multiple_of(groups) {
+                    return Err(refuse(format!("{in_channels} channels do not split into {groups} groups")));
+                }
+                Ok(FrameNorm {
+                    groups,
+                    eps: CanonicalF32::new(eps),
+                    weight: self.resolve_weight_checked(&format!("{name}.weight"), Some(&[in_channels]))?,
+                    bias: self.resolve_weight_checked(&format!("{name}.bias"), Some(&[in_channels]))?,
+                })
+            })
+            .transpose()?;
+        let [kt, kh, kw] = kernel;
+        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[out_channels, in_channels, kt, kh, kw]))?;
+        let bias = self.resolve_bias(name, out_channels, BiasMode::Optional)?;
+        let out_desc = TensorDesc::contiguous(shape, x_desc.dtype);
+        if let Some(residual) = residual {
+            let residual = self.desc(residual)?;
+            if residual.shape != out_desc.shape || residual.dtype != out_desc.dtype {
+                return Err(refuse(format!("the sum needs {:?} {}, got {:?} {}", out_desc.shape, out_desc.dtype, residual.shape, residual.dtype)));
+            }
+        }
+        let prec = self.precision.unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, edges, norm, weight, bias },
+            std::iter::once(x).chain(residual).map(|value| value.id).collect(),
             vec![(format!("{op_name}.out"), out_desc)],
             prec,
             &[],
@@ -6017,6 +6079,14 @@ pub enum BiasMode {
     None,
     Optional,
     Required,
+}
+
+/// GroupNorm over each frame with `"{name}.weight"` and `"{name}.bias"`, then SiLU, ahead of a [`Net::causal_conv3d`].
+#[derive(Debug, Clone, Copy)]
+pub struct PreNorm<'a> {
+    pub name: &'a str,
+    pub groups: usize,
+    pub eps: f32,
 }
 
 fn valid_mod_param_dtype(x_dt: DType, p_dt: DType) -> bool {
