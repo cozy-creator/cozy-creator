@@ -667,6 +667,8 @@ pub struct AuthorSession {
     lacked_room_bytes: Option<u64>,
     /// Whether the target's last step was to keep room for a draft head, and no other chat had that room.
     keeps_room: bool,
+    /// Whether a prompt ends with a language model's step or with the one after it. Then the answer's steps come.
+    pub(super) ends_prompt: bool,
     /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
     reusable_cache: Arc<Mutex<BoundedReusableCache>>,
     reusable_cache_hits: u64,
@@ -996,6 +998,7 @@ impl AuthorSession {
             refused_state_room: None,
             lacked_room_bytes: None,
             keeps_room: false,
+            ends_prompt: false,
             reusable_cache,
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
@@ -1933,12 +1936,11 @@ impl AuthorSession {
         self.backend.evict_pinned_to_free_bytes(target_bytes)
     }
 
-    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
-    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
-    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
-    pub fn settle_request_keep_warm(&mut self) {
+    /// Ends a healthy request. Its weights stay. What else it worked with does if the next request `starts_alike`, as with a
+    /// language model, or if there is room to spare.
+    pub fn settle_request_keep_warm(&mut self, starts_alike: bool) {
         self.forget_request();
-        self.backend.settle_request_keep_warm();
+        self.backend.settle_request_keep_warm(starts_alike);
     }
 
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {
@@ -2063,6 +2065,8 @@ impl AuthorSession {
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
         self.ways.clear();
+        self.backend.others_stay = false;
+        self.ends_prompt = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2353,6 +2357,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
     ) -> AuthorResult<OomStepDownRunner> {
         let in_use = tensors_of(inputs);
+        self.backend.others_stay = false;
         if matches!(drafted, Drafted::Head) {
             // As the target's step left them.
             let fit = self.running_fit;
@@ -2396,11 +2401,18 @@ impl AuthorSession {
         };
         let fit = least.saturating_add(all) <= room;
         let kept = if fit { all } else { alone };
+        // Blocks that a prompt's step loads for itself push out what the answer's steps read, and they load that again. A long
+        // prompt's earlier pieces would only copy more blocks for it, each of them.
+        let counted_with_head: &[_] = if for_head > 0 { &self.draft_head.weights } else { &[] };
+        let others = if self.ends_prompt { self.backend.loaded_beside(graph, counted_with_head) } else { 0 };
+        let others = Some(others).filter(|others| least.saturating_add(kept).saturating_add(*others) <= room).unwrap_or(0);
+        self.backend.others_stay = others > 0;
         let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;
         // By the best plan for each, as the last one may have left the head its room already.
         let lacked = runner.start(ladder, room, 0).1;
-        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked), None);
-        let without = runner.first_or(counted(kept), ladder, &self.backend, room, kept + surviving, &in_use);
+        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked + others), None);
+        let beside = kept + surviving + others;
+        let without = runner.keeping_free(others).first_or(counted(kept), ladder, &self.backend, room, beside, &in_use);
         let mut with = counted(kept + head);
         let mut rounding = 0;
         if with > 0 && self.backend.has_weights(&self.draft_head.weights) {
@@ -2418,7 +2430,7 @@ impl AuthorSession {
             self.backend.running.retain(|id| in_use.contains(id));
         }
         self.running_fit = fit;
-        Ok(runner.keeping_free(keep_free).with_room(self.step_room))
+        Ok(runner.keeping_free(keep_free + others).with_room(self.step_room))
     }
 
     /// [`Self::count_draft_head`], once for the same two steps. `None` if the head's can't be planned.
@@ -2746,7 +2758,7 @@ mod tests {
                 let receipt = ran.unwrap().1;
                 (receipt.step_downs, receipt.streamed_bytes_h2d_last_run / BLOCK)
             });
-            session.settle_request_keep_warm();
+            session.settle_request_keep_warm(true);
             words
         };
         assert_eq!(words(true), [(1, 3), (0, 3), (0, 3)]);

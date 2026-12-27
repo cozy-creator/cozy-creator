@@ -1165,7 +1165,7 @@ fn run_worker_loop(mut state: WorkerLoopState, cmd_rx: mpsc::Receiver<WorkerCmd>
             if active_had_error {
                 sess_guard.drain_ephemeral_keep_pinned();
             } else {
-                sess_guard.settle_request_keep_warm();
+                sess_guard.settle_request_keep_warm(true);
             }
             state.core.sync_residency_locked(&sess_guard);
         }
