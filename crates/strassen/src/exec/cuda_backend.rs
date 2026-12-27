@@ -3659,6 +3659,9 @@ impl LiveExecBackend {
                 }
             }
 
+            if replay_slot.is_none() {
+                self.leave_driver_room(graph.fingerprint);
+            }
             if let Some(slot_idx) = replay_slot {
                 super::cancel::check()?;
                 let cuda = self
@@ -3729,7 +3732,7 @@ impl LiveExecBackend {
                             .engine
                             .cuda_inner()
                             .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                        match cuda.begin_capture_segment(slot_lease.slot_idx) {
+                        match cuda.begin_capture_segment(slot_lease.slot_idx, true) {
                             Ok(guard) => Ok((slot_lease, guard)),
                             Err(err) => {
                                 self.engine.destroy_graph_slots(&[slot_lease]);
@@ -3905,6 +3908,7 @@ impl LiveExecBackend {
         let t_prep = Instant::now();
         self.prepare(graph, plan)?;
         self.prepare_device_outputs(graph, plan, output_bindings)?;
+        self.leave_driver_room(graph.fingerprint);
         let prepare_ms = t_prep.elapsed().as_secs_f64() * 1000.0;
         let cap_before = self.stats.cuda_graphlet_captures;
         let rep_before = self.stats.cuda_graphlet_replays;
@@ -4082,6 +4086,28 @@ impl LiveExecBackend {
         })
     }
 
+    /// Before a step that launches more than captured graphs: leaves the driver what it needs for a kernel's first launch, also
+    /// where another program has taken it since the last step. Graphs go first, those of other steps before this one's, and then
+    /// idle weights.
+    #[cfg(feature = "cuda")]
+    fn leave_driver_room(&mut self, running: GraphFingerprint) {
+        let Some(pool) = varena::GpuMemoryManager::get(self.engine.device_ordinal()) else { return };
+        let lacks = || varena::DRIVER_ROOM_BYTES.saturating_sub(pool.driver_room_bytes());
+        let missing = lacks();
+        if missing == 0 {
+            return;
+        }
+        for others in [true, false] {
+            let Some(state) = self.cuda_state.as_mut().filter(|_| lacks() > 0) else { break };
+            let go = if others { state.graphlets.invalidate_others(running) } else { state.graphlets.invalidate_all() };
+            self.engine.destroy_graph_slots(&go);
+        }
+        if lacks() > 0 {
+            let _ = pool.reclaim(lacks());
+        }
+        tracing::info!(missing_mib = missing >> 20, still_missing_mib = lacks() >> 20, "made room for what the driver needs");
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn run_or_capture_graphlet(
@@ -4173,7 +4199,7 @@ impl LiveExecBackend {
                 .engine
                 .cuda_inner()
                 .map_err(|e| map_strassen_err("cuda_graphlet_begin", 0, e))?
-                .begin_capture_segment(lease.slot_idx)
+                .begin_capture_segment(lease.slot_idx, false)
             {
                 Ok(guard) => Ok((lease, guard)),
                 Err(err) => {

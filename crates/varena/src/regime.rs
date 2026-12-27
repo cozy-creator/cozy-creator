@@ -17,6 +17,11 @@ use crate::error::{Error, Result};
 /// once `GpuMemoryManager::measure_baseline_overhead()` / `record_baseline_overhead()` has run.
 pub const MEASURED_BASELINE_SLACK_BYTES: usize = 192 * 1024 * 1024;
 
+/// What stays free for the driver at least. At a kernel's first launch it loads the kernel's code and may enlarge local memory,
+/// and a launch that finds no memory for that ends the whole context (`CUDA_ERROR_UNKNOWN`). Captured graphs may have the
+/// rest of the slack.
+pub const DRIVER_ROOM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Conservative fallback physical reserve (`384 MiB`) used ONLY on non-CUDA / unmeasured builds
 /// before eager library init baseline overhead has been recorded.
 pub const FALLBACK_PHYSICAL_RESERVE_BYTES: usize = 384 * 1024 * 1024;

@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
 use crate::persistent::{Growth, PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
-    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
+    DRIVER_ROOM_BYTES, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
     RegimeDecision, RegimeInput, select_regime as select_regime_pure,
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
@@ -731,6 +731,8 @@ pub struct GpuMemoryManager {
     /// Device-level external VRAM table (`(ExternalVramKind, tag) -> bytes`, `var-047`/`var-048`).
     external_vram_table: Mutex<BTreeMap<(ExternalVramKind, u64), u64>>,
     own_external_vram_bytes: AtomicUsize,
+    /// The part of it that captured graphs and kernels' code take.
+    graphs_and_code_bytes: AtomicUsize,
     foreign_external_vram_bytes: AtomicUsize,
     /// Active NCCL-registered VA ranges (`reg_id -> (base_va, bytes)`, `var-047`).
     nccl_pinned_ranges: Mutex<BTreeMap<u64, (u64, usize)>>,
@@ -858,6 +860,7 @@ impl GpuMemoryManager {
                 reserve_lock: Mutex::new(()),
                 external_vram_table: Mutex::new(ext_table),
                 own_external_vram_bytes: AtomicUsize::new(initial_ctx),
+                graphs_and_code_bytes: AtomicUsize::new(0),
                 foreign_external_vram_bytes: AtomicUsize::new(0),
                 nccl_pinned_ranges: Mutex::new(BTreeMap::new()),
                 nccl_pinned_count: AtomicUsize::new(0),
@@ -1206,13 +1209,19 @@ impl GpuMemoryManager {
     ) {
         let mut own: u64 = 0;
         let mut foreign: u64 = 0;
+        let mut graphs_and_code: u64 = 0;
         for (&(kind, _), &bytes) in table {
             if kind == ExternalVramKind::ForeignProcess {
                 foreign = foreign.saturating_add(bytes);
             } else {
                 own = own.saturating_add(bytes);
             }
+            if matches!(kind, ExternalVramKind::GraphExec | ExternalVramKind::ModuleCode) {
+                graphs_and_code = graphs_and_code.saturating_add(bytes);
+            }
         }
+        self.graphs_and_code_bytes
+            .store(usize::try_from(graphs_and_code).unwrap_or(usize::MAX), Ordering::Release);
         self.own_external_vram_bytes
             .store(usize::try_from(own).unwrap_or(usize::MAX), Ordering::Release);
         self.foreign_external_vram_bytes.store(
@@ -1725,10 +1734,23 @@ impl GpuMemoryManager {
 
     /// Measured usable VRAM capacity available for VMM slabs on this GPU:
     /// `min(vram_cap, nvml_free_at_open) - safety_slack - own_external_vram_bytes`
-    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`).
+    /// (covering `LibraryBaseline`, `ModuleCode`, `GraphExec`, `NcclComm`). Graphs and code lie in the slack as far as it holds
+    /// them beside [`DRIVER_ROOM_BYTES`], so that a plan which fits goes on fitting once it's captured.
     pub fn usable_capacity_bytes(&self) -> usize {
+        let in_slack = self
+            .graphs_and_code_bytes
+            .load(Ordering::Acquire)
+            .min(self.safety_slack_bytes().saturating_sub(DRIVER_ROOM_BYTES));
         self.effective_ceiling_bytes()
-            .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire))
+            .saturating_sub(self.own_external_vram_bytes.load(Ordering::Acquire).saturating_sub(in_slack))
+    }
+
+    /// What the driver itself can still take here, for graphs, kernels' code and local memory: what is really free, and with a
+    /// cap no more than that leaves.
+    pub fn driver_room_bytes(&self) -> usize {
+        let free = self.backend.mem_info().map_or(usize::MAX, |(free, _)| free);
+        self.vram_cap_bytes()
+            .map_or(free, |cap| free.min(cap.saturating_sub(self.total_accounted_bytes())))
     }
 
     /// Total physical VMM bytes currently mapped or reserved in-flight by this manager
