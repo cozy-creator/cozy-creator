@@ -64,7 +64,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "qk_norm_rope_bf16" => (OpTag::QkNormRope, BF16),
         "cuda_backend::silu_mul" => (OpTag::SiluMul, DENSE),
         "cudnn_conv2d_bf16_ex" => (OpTag::Conv2d, BF16),
-        "cudnn_conv2d_f16" => (OpTag::Conv2d, FP16),
+        "cudnn_conv2d_f16_ex" => (OpTag::Conv2d, FP16),
         "cuda_backend::conv2d_f32" => (OpTag::Conv2d, F32),
         "cudnn_conv3d_bf16_ex" | "conv3d_bf16" => (OpTag::Conv3d, BF16),
         "cudnn_conv3d_f16_ex" | "conv3d_f16" => (OpTag::Conv3d, FP16),

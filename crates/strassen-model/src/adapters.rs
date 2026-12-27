@@ -127,6 +127,19 @@ pub enum LoraRowTransform {
     SplitChunks(Vec<String>),
     /// Swap the first and second halves of `up` rows (and optional DoRA magnitude) for one target.
     SwapHalves(String),
+    /// Ignore supported linear PEFT roles on this module (handled separately by the caller,
+    /// e.g. non-linear AdaLN curve deltas); unsupported LyCORIS roles still fail loudly.
+    Skip,
+}
+
+fn is_supported_peft_role(role: LoraTensorRole) -> bool {
+    matches!(
+        role,
+        LoraTensorRole::Down
+            | LoraTensorRole::Up
+            | LoraTensorRole::Alpha
+            | LoraTensorRole::DoraMagnitude
+    )
 }
 
 impl LoraRowTransform {
@@ -153,6 +166,7 @@ impl LoraRowTransform {
             Self::Direct(t) => Self::Direct(norm(t)),
             Self::SplitChunks(ts) => Self::SplitChunks(ts.into_iter().map(norm).collect()),
             Self::SwapHalves(t) => Self::SwapHalves(norm(t)),
+            Self::Skip => Self::Skip,
         }
     }
 
@@ -160,15 +174,17 @@ impl LoraRowTransform {
         match self {
             Self::Direct(t) | Self::SwapHalves(t) => t.clone(),
             Self::SplitChunks(ts) => ts.join("\0"),
+            Self::Skip => String::new(),
         }
     }
 
-    fn is_excluded(&self, exclude_targets: &[&str]) -> bool {
+    fn is_excluded_for_role(&self, exclude_targets: &[&str], role: LoraTensorRole) -> bool {
         match self {
             Self::Direct(t) | Self::SwapHalves(t) => exclude_targets.contains(&t.as_str()),
             Self::SplitChunks(ts) => {
                 !ts.is_empty() && ts.iter().all(|t| exclude_targets.contains(&t.as_str()))
             }
+            Self::Skip => is_supported_peft_role(role),
         }
     }
 }
@@ -318,14 +334,47 @@ fn collect_component_module_alphas(
                 &comp.name,
                 &canonicalize_module_key_with_prefixes(mod_name, strip_prefixes),
             );
-            per_comp.entry(norm.clone()).or_insert(alpha);
-            if mod_name != &norm {
-                per_comp.entry(mod_name.clone()).or_insert(alpha);
+            if !norm.is_empty() {
+                per_comp.entry(norm.clone()).or_insert(alpha);
+                if mod_name != &norm {
+                    per_comp.entry(mod_name.clone()).or_insert(alpha);
+                }
+                fallback.entry(norm).or_insert(alpha);
             }
-            fallback.entry(norm).or_insert(alpha);
         }
     }
     Ok(())
+}
+
+/// Read validated component-level `lora_alpha` (from `comp.config` or `adapter_config.json`)
+/// and normalized per-module `config.modules.<target>.alpha` overrides across one or all
+/// components of a TensorFS [`Checkpoint`].
+pub fn read_checkpoint_component_alphas(
+    ck: &Checkpoint,
+    component: Option<&str>,
+    strip_prefixes: &[&str],
+    normalize: impl Fn(&str, &str) -> String,
+) -> Result<(Option<f32>, BTreeMap<String, f32>)> {
+    let components: Vec<&tensorfs::format::Component> = match component {
+        Some(comp_name) => vec![ck.component(comp_name).map_err(|e| {
+            Error::Weights(format!("checkpoint missing `{comp_name}` component: {e}"))
+        })?],
+        None => ck.components().iter().collect(),
+    };
+    let mut shared_alpha = None;
+    let mut module_alphas = BTreeMap::new();
+    let mut fallback = BTreeMap::new();
+    for comp in components {
+        shared_alpha = shared_alpha.or(component_config_alpha(ck, comp)?);
+        collect_component_module_alphas(
+            comp,
+            strip_prefixes,
+            &normalize,
+            &mut module_alphas,
+            &mut fallback,
+        )?;
+    }
+    Ok((shared_alpha, module_alphas))
 }
 
 fn parallel_decode_jobs<J: Sync, T: Send>(
@@ -491,6 +540,7 @@ fn finalize_peft_pairs(
                     )?);
                 }
             }
+            LoraRowTransform::Skip => {}
         }
     }
     if layers.is_empty() {
@@ -524,6 +574,19 @@ fn register_peft_role(
         LoraTensorRole::Up => 1,
         LoraTensorRole::Alpha => 2,
         LoraTensorRole::DoraMagnitude => 3,
+        LoraTensorRole::LokrW1
+        | LoraTensorRole::LokrW2
+        | LoraTensorRole::LokrW1A
+        | LoraTensorRole::LokrW1B
+        | LoraTensorRole::LokrW2A
+        | LoraTensorRole::LokrW2B
+        | LoraTensorRole::LokrT2
+        | LoraTensorRole::LokrRows => {
+            return Err(Error::Unsupported(format!(
+                "{} {name:?} tensor {tensor_key:?}: runtime LyCORIS LoKr ({:?}) requires offline weight baking",
+                opts.label, parsed.role
+            )));
+        }
         other => {
             return Err(Error::Weights(format!(
                 "{} {name:?} tensor {tensor_key:?}: unsupported PEFT role {other:?}",
@@ -640,7 +703,7 @@ pub fn parse_checkpoint_peft_lora_with_transforms(
                 .and_then(|eff| parse_lora_key_with_prefixes(eff, opts.strip_prefixes))
                 .is_some_and(|p| {
                     !resolve_transform(&comp.name, &p.target_module)
-                        .is_excluded(opts.exclude_targets)
+                        .is_excluded_for_role(opts.exclude_targets, p.role)
                 })
         })
     });
@@ -690,7 +753,7 @@ pub fn parse_checkpoint_peft_lora_with_transforms(
                 continue;
             };
             let transform = resolve_transform(&comp.name, &parsed.target_module);
-            if transform.is_excluded(opts.exclude_targets) {
+            if transform.is_excluded_for_role(opts.exclude_targets, parsed.role) {
                 continue;
             }
             let pkey = transform.pair_key();
@@ -816,7 +879,7 @@ pub fn parse_safetensors_peft_lora(
             None,
             opts.qualify_text_encoders,
         );
-        if transform.is_excluded(opts.exclude_targets) {
+        if transform.is_excluded_for_role(opts.exclude_targets, parsed.role) {
             continue;
         }
         let reg = register_peft_role(
@@ -2163,5 +2226,46 @@ mod tests {
 
         let missing = make_comp(&[("b.0.to_q.weight", vec![2, 2])]);
         assert!(validate_lora_against_component(&set, &missing).is_err());
+
+        // `LoraRowTransform::Skip` skips linear factors while still failing loudly with
+        // `Error::Unsupported` on LyCORIS LoKr tensors (even on skipped targets).
+        let skip_bytes = encode_f32_safetensors(
+            &BTreeMap::new(),
+            &[
+                ("skip_me.lora_A.weight", &[1, 2][..], &[1.0f32, 1.0][..]),
+                ("skip_me.lora_B.weight", &[2, 1][..], &[1.0f32, 1.0][..]),
+            ],
+            1 << 20,
+        )
+        .unwrap();
+        assert!(
+            parse_safetensors_peft_lora("skip_only", &skip_bytes, 1.0, &PeftParseOptions::default(), |_| {
+                LoraRowTransform::Skip
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        let lokr_bytes = encode_f32_safetensors(
+            &BTreeMap::new(),
+            &[
+                ("skip_me.lokr_w1.weight", &[2, 2][..], &[1.0f32, 0.0, 0.0, 1.0][..]),
+                ("skip_me.lokr_w2.weight", &[2, 2][..], &[1.0f32, 0.0, 0.0, 1.0][..]),
+            ],
+            1 << 20,
+        )
+        .unwrap();
+        let lokr_err = parse_safetensors_peft_lora(
+            "lokr_fail",
+            &lokr_bytes,
+            1.0,
+            &PeftParseOptions::default(),
+            |_| LoraRowTransform::Skip,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(lokr_err, Error::Unsupported(_)) && lokr_err.to_string().contains("LoKr"),
+            "expected Error::Unsupported mentioning LoKr, got {lokr_err:?}"
+        );
     }
 }

@@ -14,7 +14,7 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::backend::{VmmBackend, align_up};
 use crate::error::{Error, Result};
@@ -34,6 +34,11 @@ struct ArenaInner {
     slabs: Vec<MappedSlab>,
     mapped_bytes: usize,
     high_water_bytes: usize,
+    /// True while `trim_tail_inner` is zeroing/syncing/unmapping trailing slabs off-lock.
+    trimming: bool,
+    /// Sticky fault latch: once memset/sync/unmap fails on this arena, retain slabs mapped and
+    /// never unmap/release/free_va so in-flight GPU work cannot hit unmapped pages (`var-052`).
+    quarantined: bool,
 }
 
 /// Shared backing state so [`GpuMemoryManager`] can hold a `Weak<ScratchArenaCore>` and
@@ -50,10 +55,35 @@ pub(crate) struct ScratchArenaCore {
     in_use: AtomicUsize,
     generation: AtomicU64,
     mapped_bytes_atomic: AtomicUsize,
+    trimming_atomic: AtomicBool,
+    quarantined_atomic: AtomicBool,
     /// Serializes concurrent `ensure_mapped` growth on this arena (never locked by `reclaim()` or
     /// `trim_tail`, so it cannot deadlock with reclaim).
     grow_lock: Mutex<()>,
     inner: Mutex<ArenaInner>,
+    trim_done: Condvar,
+}
+
+struct TrimFinishGuard<'a> {
+    core: &'a ScratchArenaCore,
+    armed: bool,
+}
+
+impl Drop for TrimFinishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let err = Error::Poisoned("scratch arena off-lock trim aborted before commit".into());
+        self.core.manager.mark_poisoned(&err);
+        let mut inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.quarantined = true;
+        inner.trimming = false;
+        self.core.quarantined_atomic.store(true, Ordering::Release);
+        self.core.trimming_atomic.store(false, Ordering::Release);
+        self.core.trim_done.notify_all();
+        self.armed = false;
+    }
 }
 
 impl ScratchArenaCore {
@@ -69,7 +99,7 @@ impl ScratchArenaCore {
     pub(crate) fn is_idle_and_unfrozen(&self) -> bool {
         !self.frozen.load(Ordering::Acquire)
             && self.in_use.load(Ordering::Acquire) == 0
-            && !self.manager.is_stream_capturing(self.stream())
+            && !self.manager.is_stream_capturing_live(self.stream())
     }
 
     pub(crate) fn mapped_bytes(&self) -> usize {
@@ -85,14 +115,27 @@ impl ScratchArenaCore {
         keep_bytes: usize,
         expected_generation: u64,
     ) -> Result<usize> {
-        self.trim_tail_inner(keep_bytes, false, Some(expected_generation), self.stream())
+        self.trim_tail_inner(keep_bytes, false, Some(expected_generation), self.stream(), false)
+            .map(|(freed, _, _)| freed)
+    }
+
+    /// Zero-fill and tail-trim idle slabs down to `keep_bytes`, returning
+    /// `(released_bytes, zeroed_bytes, ranges_zeroed)`. Used by
+    /// [`GpuMemoryManager::scrub_free_vram`].
+    pub(crate) fn scrub_and_trim_if_idle(
+        &self,
+        keep_bytes: usize,
+        expected_generation: u64,
+    ) -> Result<(usize, usize, usize)> {
+        self.trim_tail_inner(keep_bytes, false, Some(expected_generation), self.stream(), true)
     }
 
     /// Tail-trim slabs down to `keep_bytes` (aligned up to 2 MiB) on `stream`. Refuses with
     /// `Error::Busy` if an active [`ScratchUseGuard`] is held, `Error::CaptureMap` if frozen or
     /// `stream` is capturing, or `Error::NcclPinned` if any slab to unmap overlaps an NCCL-pinned range.
     pub(crate) fn trim_tail_on(&self, keep_bytes: usize, stream: u64) -> Result<usize> {
-        self.trim_tail_inner(keep_bytes, true, None, stream)
+        self.trim_tail_inner(keep_bytes, true, None, stream, false)
+            .map(|(freed, _, _)| freed)
     }
 
     fn trim_tail_inner(
@@ -101,95 +144,212 @@ impl ScratchArenaCore {
         error_if_in_use: bool,
         expected_generation: Option<u64>,
         stream: u64,
-    ) -> Result<usize> {
-        if self.frozen.load(Ordering::Acquire) || self.manager.is_stream_capturing(stream) {
+        force_zero: bool,
+    ) -> Result<(usize, usize, usize)> {
+        self.manager.check_not_poisoned()?;
+        if self.frozen.load(Ordering::Acquire) || self.manager.is_stream_capturing_live(stream) {
             return Err(Error::CaptureMap { requested_bytes: 0 });
         }
         let _vmm_guard = self.manager.begin_stream_vmm_op(stream, 0)?;
         let mut target = align_up(keep_bytes, self.granularity)?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self.frozen.load(Ordering::Acquire) || self.manager.is_stream_capturing(stream) {
-            return Err(Error::CaptureMap { requested_bytes: 0 });
-        }
-        if let Some(exp_gen) = expected_generation
-            && self.generation.load(Ordering::Acquire) != exp_gen
-        {
-            return Ok(0);
-        }
-        if self.in_use.load(Ordering::Acquire) > 0 {
-            return if error_if_in_use {
-                Err(Error::Busy)
-            } else {
-                Ok(0)
-            };
-        }
-        // Protect NCCL-registered pages (`var-047`): NEVER unmap pages overlapping an active
-        // NCCL registration (explicit trim/Pause fails loudly; reclaim stops above the pinned end).
-        let max_pinned_end = self
-            .manager
-            .highest_nccl_pinned_end_offset(self.base_va, inner.mapped_bytes);
-        if max_pinned_end > target {
-            if error_if_in_use {
-                return Err(Error::NcclPinned {
-                    va: self.base_va.saturating_add(target as u64),
-                    bytes: max_pinned_end - target,
-                });
+
+        let mut to_trim: Vec<MappedSlab> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.quarantined {
+                return Err(Error::Poisoned(
+                    "scratch arena quarantined after prior CUDA fault".into(),
+                ));
             }
-            target = align_up(max_pinned_end, self.granularity)?;
+            if inner.trimming {
+                return if error_if_in_use {
+                    Err(Error::Busy)
+                } else {
+                    Ok((0, 0, 0))
+                };
+            }
+            if self.frozen.load(Ordering::Acquire)
+                || self.manager.is_stream_capturing_live(stream)
+            {
+                return Err(Error::CaptureMap { requested_bytes: 0 });
+            }
+            if let Some(exp_gen) = expected_generation
+                && self.generation.load(Ordering::Acquire) != exp_gen
+            {
+                return Ok((0, 0, 0));
+            }
+            if self.in_use.load(Ordering::Acquire) > 0 {
+                return if error_if_in_use {
+                    Err(Error::Busy)
+                } else {
+                    Ok((0, 0, 0))
+                };
+            }
+            self.manager.check_not_poisoned()?;
+            // Protect NCCL-registered pages (`var-047`): NEVER unmap pages overlapping an active
+            // NCCL registration (explicit trim/Pause fails loudly; reclaim stops above the pinned end).
+            let max_pinned_end = self
+                .manager
+                .highest_nccl_pinned_end_offset(self.base_va, inner.mapped_bytes);
+            if max_pinned_end > target {
+                if error_if_in_use {
+                    return Err(Error::NcclPinned {
+                        va: self.base_va.saturating_add(target as u64),
+                        bytes: max_pinned_end - target,
+                    });
+                }
+                target = align_up(max_pinned_end, self.granularity)?;
+            }
+            if inner.mapped_bytes <= target {
+                return Ok((0, 0, 0));
+            }
+            let keep_slabs = target / self.granularity;
+            if keep_slabs >= inner.slabs.len() {
+                return Ok((0, 0, 0));
+            }
+            let detached = inner.slabs.split_off(keep_slabs);
+            inner.trimming = true;
+            self.trimming_atomic.store(true, Ordering::Release);
+            detached
+        };
+
+        let mut finish_guard = TrimFinishGuard {
+            core: self,
+            armed: true,
+        };
+
+        // Strictly OFF-LOCK (`self.inner` not held): zero-fill + stream_synchronize + unmap.
+        let mut zeroed = 0usize;
+        let mut ranges_zeroed = 0usize;
+        let mut freed = 0usize;
+        let mut first_err: Option<Error> = None;
+
+        let should_zero = force_zero || self.manager.is_zero_vram_on_free();
+        if should_zero {
+            if let Err(err) = self.manager.check_not_poisoned() {
+                first_err = Some(err);
+            } else {
+                let start_va = to_trim[0].va;
+                let trim_bytes: usize = to_trim.iter().map(|s| s.bytes).sum();
+                if let Err(err) = self.backend.memset_async(start_va, 0, trim_bytes, stream) {
+                    self.manager.mark_poisoned(&err);
+                    first_err = Some(err);
+                } else if let Err(err) = self.backend.stream_synchronize(stream) {
+                    self.manager.mark_poisoned(&err);
+                    first_err = Some(err);
+                } else {
+                    zeroed = trim_bytes;
+                    ranges_zeroed = 1;
+                }
+            }
         }
 
-        let mut freed = 0usize;
-        while inner.mapped_bytes > target {
-            let Some(slab) = inner.slabs.pop() else {
-                break;
-            };
-            if let Err(err) = self.backend.unmap(slab.va, slab.bytes) {
-                // Keep the still-mapped slab recorded so accounting never diverges on failed unmap.
-                inner.slabs.push(slab);
-                if freed > 0 {
-                    self.mapped_bytes_atomic
-                        .store(inner.mapped_bytes, Ordering::Release);
-                    self.generation.fetch_add(1, Ordering::AcqRel);
-                    self.manager.account_scratch_sub(freed);
+        if first_err.is_none() {
+            while let Some(slab) = to_trim.pop() {
+                if let Err(err) = self.backend.unmap(slab.va, slab.bytes) {
+                    // Keep the still-mapped slab recorded so accounting never diverges on failed unmap.
+                    to_trim.push(slab);
+                    self.manager.mark_poisoned(&err);
+                    first_err = Some(err);
+                    break;
                 }
-                return Err(err);
-            }
-            inner.mapped_bytes = inner.mapped_bytes.saturating_sub(slab.bytes);
-            freed = freed.saturating_add(slab.bytes);
-            if let Err(err) = self.backend.release_physical(slab.handle) {
-                self.mapped_bytes_atomic
-                    .store(inner.mapped_bytes, Ordering::Release);
-                self.generation.fetch_add(1, Ordering::AcqRel);
-                self.manager.account_scratch_sub(freed);
-                self.manager.mark_poisoned(&err);
-                return Err(err);
+                freed = freed.saturating_add(slab.bytes);
+                if let Err(err) = self.backend.release_physical(slab.handle) {
+                    self.manager.mark_poisoned(&err);
+                    first_err = Some(err);
+                    break;
+                }
             }
         }
-        if freed > 0 {
+
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.slabs.extend(to_trim);
+            inner.mapped_bytes = inner.mapped_bytes.saturating_sub(freed);
+            if first_err.is_some() {
+                inner.quarantined = true;
+                self.quarantined_atomic.store(true, Ordering::Release);
+            }
+            inner.trimming = false;
+            self.trimming_atomic.store(false, Ordering::Release);
             self.mapped_bytes_atomic
                 .store(inner.mapped_bytes, Ordering::Release);
-            self.generation.fetch_add(1, Ordering::AcqRel);
+            if freed > 0 {
+                self.generation.fetch_add(1, Ordering::AcqRel);
+            }
+            self.trim_done.notify_all();
+        }
+        finish_guard.armed = false;
+
+        if freed > 0 {
             self.manager.account_scratch_sub(freed);
         }
-        Ok(freed)
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok((freed, zeroed, ranges_zeroed))
     }
 }
 
 impl Drop for ScratchArenaCore {
     fn drop(&mut self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut freed = 0usize;
-        while let Some(slab) = inner.slabs.pop() {
-            let _ = self.backend.unmap(slab.va, slab.bytes);
-            let _ = self.backend.release_physical(slab.handle);
-            freed = freed.saturating_add(slab.bytes);
+        if inner.quarantined || self.manager.is_poisoned() {
+            // Quarantined or poisoned: retain slabs mapped and skip `free_va` so no GPU work
+            // or in-flight async memset can fault on unmapped addresses (`var-052`).
+            return;
         }
-        inner.mapped_bytes = 0;
-        self.mapped_bytes_atomic.store(0, Ordering::Release);
+        let mapped = inner.mapped_bytes;
+        let stream = self.stream();
+        let vmm_guard = if mapped > 0 {
+            self.manager.begin_stream_vmm_op(stream, 0).ok()
+        } else {
+            None
+        };
+        if mapped > 0 && vmm_guard.is_none() {
+            // Stream (or legacy stream 0) is capturing: never inject memset or unmap during capture.
+            inner.quarantined = true;
+            return;
+        }
+        if mapped > 0 && self.manager.is_zero_vram_on_free() {
+            if let Err(err) = self.backend.memset_async(self.base_va, 0, mapped, stream) {
+                self.manager.mark_poisoned(&err);
+                inner.quarantined = true;
+                return;
+            }
+            if let Err(err) = self.backend.stream_synchronize(stream) {
+                self.manager.mark_poisoned(&err);
+                inner.quarantined = true;
+                return;
+            }
+        }
+        let mut freed = 0usize;
+        let mut any_failed = false;
+        while let Some(slab) = inner.slabs.pop() {
+            if let Err(err) = self.backend.unmap(slab.va, slab.bytes) {
+                self.manager.mark_poisoned(&err);
+                inner.slabs.push(slab);
+                any_failed = true;
+                break;
+            }
+            freed = freed.saturating_add(slab.bytes);
+            if let Err(err) = self.backend.release_physical(slab.handle) {
+                self.manager.mark_poisoned(&err);
+                any_failed = true;
+                break;
+            }
+        }
+        drop(vmm_guard);
+        inner.mapped_bytes = inner.mapped_bytes.saturating_sub(freed);
+        self.mapped_bytes_atomic
+            .store(inner.mapped_bytes, Ordering::Release);
         if freed > 0 {
             self.manager.account_scratch_sub(freed);
         }
-        let _ = self.backend.free_va(self.base_va, self.reserved_bytes);
+        if any_failed {
+            inner.quarantined = true;
+        } else {
+            let _ = self.backend.free_va(self.base_va, self.reserved_bytes);
+        }
     }
 }
 
@@ -259,12 +419,17 @@ impl ScratchArena {
             in_use: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             mapped_bytes_atomic: AtomicUsize::new(0),
+            trimming_atomic: AtomicBool::new(false),
+            quarantined_atomic: AtomicBool::new(false),
             grow_lock: Mutex::new(()),
             inner: Mutex::new(ArenaInner {
                 slabs: Vec::new(),
                 mapped_bytes: 0,
                 high_water_bytes: 0,
+                trimming: false,
+                quarantined: false,
             }),
+            trim_done: Condvar::new(),
         });
         manager.register_scratch_arena(&core);
         Ok(Self { core })
@@ -362,12 +527,20 @@ impl ScratchArena {
 
     /// Mark this arena actively in use so Rung 3 `reclaim()` will not tail-trim it.
     ///
-    /// When transitioning `in_use` from `0 -> 1`, briefly locks `inner` to linearize against any
-    /// concurrent `trim_tail_inner` that observed `in_use == 0` before our increment.
+    /// Whenever transitioning `in_use` from `0 -> 1` OR while an off-lock `trim_tail_inner` is in
+    /// progress (`trimming_atomic == true`), waits on `trim_done` under `inner` lock so no caller
+    /// (including concurrent second/third `acquire_use` callers) can observe a slab mid-trim.
     pub fn acquire_use(&self) -> ScratchUseGuard {
         let prev = self.core.in_use.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            let _sync = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if prev == 0 || self.core.trimming_atomic.load(Ordering::Acquire) {
+            let mut inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+            while inner.trimming {
+                inner = self
+                    .core
+                    .trim_done
+                    .wait(inner)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
         }
         ScratchUseGuard {
             core: Arc::clone(&self.core),
@@ -394,8 +567,21 @@ impl ScratchArena {
         min_bytes: usize,
         stream: u64,
     ) -> Result<Option<ScratchUseGuard>> {
+        self.core.manager.check_not_poisoned()?;
+        if self.core.quarantined_atomic.load(Ordering::Acquire) {
+            return Err(Error::Poisoned(
+                "scratch arena quarantined after prior CUDA fault".into(),
+            ));
+        }
         if min_bytes == 0 {
-            return Ok(Some(self.acquire_use()));
+            let guard = self.acquire_use();
+            self.core.manager.check_not_poisoned()?;
+            if self.core.quarantined_atomic.load(Ordering::Acquire) {
+                return Err(Error::Poisoned(
+                    "scratch arena quarantined after prior CUDA fault".into(),
+                ));
+            }
+            return Ok(Some(guard));
         }
         let target = align_up(min_bytes, self.core.granularity)?;
         if target > self.core.reserved_bytes {
@@ -404,10 +590,17 @@ impl ScratchArena {
         // Acquire the active-use lease BEFORE checking `mapped_bytes()` so Rung 3 cannot
         // tail-trim the arena between the fast-path check / growth completion and caller use.
         let use_guard = self.acquire_use();
+        // Re-check poison & quarantine AFTER `acquire_use()` (which waits for any in-flight
+        // off-lock trim to settle) so the fast path never hands out a faulted/quarantined arena.
+        self.core.manager.check_not_poisoned()?;
+        if self.core.quarantined_atomic.load(Ordering::Acquire) {
+            return Err(Error::Poisoned(
+                "scratch arena quarantined after prior CUDA fault".into(),
+            ));
+        }
         if self.core.mapped_bytes() >= target {
             return Ok(Some(use_guard));
         }
-        self.core.manager.check_not_poisoned()?;
 
         let _grow_guard = self.core.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
         let protect = ReclaimProtect::scratch_arena(self.core.id);
@@ -446,6 +639,11 @@ impl ScratchArena {
         while self.core.mapped_bytes() < target {
             let (initial_slab_count, initial_mapped, initial_high_water) = {
                 let inner = self.core.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.quarantined {
+                    return Err(Error::Poisoned(
+                        "scratch arena quarantined after prior CUDA fault".into(),
+                    ));
+                }
                 (inner.slabs.len(), inner.mapped_bytes, inner.high_water_bytes)
             };
             if initial_mapped >= target {
@@ -453,7 +651,7 @@ impl ScratchArena {
             }
             let needed = target - initial_mapped;
             if self.core.frozen.load(Ordering::Acquire)
-                || self.core.manager.is_stream_capturing(stream)
+                || self.core.manager.is_stream_capturing_live(stream)
             {
                 return Err(Error::CaptureMap {
                     requested_bytes: needed,

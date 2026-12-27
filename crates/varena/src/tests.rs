@@ -4709,3 +4709,733 @@ fn prefix_request_fills_nonmonotonic_budget_and_varena_redecides() {
         .count();
     assert!(prefix >= 30, "varena's own prefix: {prefix}");
 }
+
+// ---------------------------------------------------------------------------
+// Opt-in VRAM zero-on-free & scrub_free_vram() tests (`var-052`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zero_vram_on_free_disabled_performs_zero_memsets() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    assert!(!mgr.is_zero_vram_on_free());
+
+    let small = mgr.alloc_persistent(4096, 1).unwrap();
+    mgr.free_persistent(small, 1).unwrap();
+    let large = mgr.alloc_persistent_to_grow(2 * MIB, 8 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(large, 4 * MIB, 1).unwrap());
+    mgr.free_persistent(large, 1).unwrap();
+    mgr.trim_fast().unwrap();
+
+    let arena = mgr.scratch_arena_on_stream(16 * MIB, 2).unwrap();
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+    assert_eq!(arena.trim_tail(2 * MIB).unwrap(), 2 * MIB);
+    drop(arena);
+
+    let region = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("w"), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let pin = unsafe { region.use_on(1) }.unwrap();
+    drop(pin);
+    assert_eq!(region.evict_idle(true).unwrap(), 4 * MIB);
+    drop(region);
+
+    assert!(
+        backend.memset_calls().is_empty(),
+        "default zero_vram_on_free=false must issue 0 memset calls"
+    );
+    assert!(
+        backend.stream_sync_calls().is_empty(),
+        "default zero_vram_on_free=false must issue 0 extra stream syncs"
+    );
+}
+
+#[test]
+fn zero_vram_on_free_zeroes_freed_mutable_ranges_with_exact_offsets_and_stream_ordering() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    assert!(mgr.is_zero_vram_on_free());
+    backend.set_events_start_pending(true);
+
+    // 1. Small persistent slot: async zero on its owning stream, zero host stall.
+    let small = mgr.alloc_persistent(3000, 7).unwrap();
+    mgr.free_persistent(small, 7).unwrap();
+    assert_eq!(backend.sync_event_calls(), 0);
+    assert!(backend.stream_sync_calls().is_empty());
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: small,
+            value: 0,
+            bytes: 4096,
+            stream: 7,
+        }]
+    );
+
+    // 2. Grown large allocation with extra consumer stream: orders primary stream behind extra
+    //    stream via stream_wait_event and zeroes exact mapped 6 MiB (never unmapped reserved tail).
+    backend.clear_memset_calls();
+    let large = mgr.alloc_persistent_to_grow(2 * MIB, 8 * MIB, 9).unwrap();
+    assert!(mgr.grow_persistent(large, 6 * MIB, 9).unwrap());
+    mgr.record_stream_persistent(large, 11).unwrap();
+    mgr.free_persistent(large, 9).unwrap();
+    assert_eq!(backend.sync_event_calls(), 0);
+    assert!(backend.stream_sync_calls().is_empty());
+    assert!(
+        backend.stream_wait_events().iter().any(|&(s, _)| s == 9),
+        "primary stream 9 must wait on extra stream 11 event before zeroing"
+    );
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: large,
+            value: 0,
+            bytes: 6 * MIB,
+            stream: 9,
+        }]
+    );
+
+    // Syncing pending fences unmaps both slabs cleanly with ZERO redundant second memset
+    // (MockBackend verifies post-memset event completed before unmap!).
+    backend.clear_memset_calls();
+    let freed = mgr.sync_pending_persistent_fences().unwrap();
+    assert_eq!(freed, 8 * MIB); // 2 MiB small slab + 6 MiB large range
+    assert!(
+        backend.memset_calls().is_empty(),
+        "already-zeroed allocations must not be zeroed a second time on release"
+    );
+
+    // 3. ScratchArena tail-trim & Drop: zero + stream_synchronize before unmap.
+    backend.clear_memset_calls();
+    let arena = mgr.scratch_arena_on_stream(16 * MIB, 13).unwrap();
+    let base_va = arena.base_va();
+    assert!(arena.ensure_mapped(6 * MIB).unwrap());
+    assert_eq!(arena.trim_tail(2 * MIB).unwrap(), 4 * MIB);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: base_va + (2 * MIB) as u64,
+            value: 0,
+            bytes: 4 * MIB,
+            stream: 13,
+        }]
+    );
+    assert_eq!(backend.stream_sync_calls(), vec![13]);
+
+    backend.clear_memset_calls();
+    drop(arena);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: base_va,
+            value: 0,
+            bytes: 2 * MIB,
+            stream: 13,
+        }]
+    );
+    assert_eq!(backend.stream_sync_calls(), vec![13, 13]);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn zero_vram_on_free_defers_zero_fill_during_capture_and_flushes_after_exit() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+
+    let buf = mgr.alloc_persistent(2 * MIB, 5).unwrap();
+    let cap = mgr.enter_capture(5).unwrap();
+    mgr.free_persistent(buf, 5).unwrap();
+    assert!(
+        backend.memset_calls().is_empty(),
+        "must not enqueue memset onto a capturing stream"
+    );
+    assert!(!mgr.is_poisoned());
+
+    drop(cap);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: buf,
+            value: 0,
+            bytes: 2 * MIB,
+            stream: 5,
+        }]
+    );
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn zero_vram_on_free_weight_regions_preserve_shared_aliases_and_zero_sole_owner_on_evict() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let shared_sha: ChunkSha256 = [0x42; 32];
+    let reg_a = mgr
+        .weight_region(
+            4 * MIB,
+            Arc::new(MockWeightSource::new(1)),
+            Some("shared_a"),
+            Some(shared_sha),
+        )
+        .unwrap();
+    let reg_b = mgr
+        .weight_region(
+            4 * MIB,
+            Arc::new(MockWeightSource::new(1)),
+            Some("shared_b"),
+            Some(shared_sha),
+        )
+        .unwrap();
+    let reg_c = mgr
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(2)), Some("owned_c"), None)
+        .unwrap();
+
+    #[allow(unsafe_code)]
+    let pin_a = unsafe { reg_a.use_on(1) }.unwrap();
+    #[allow(unsafe_code)]
+    let pin_b = unsafe { reg_b.use_on(1) }.unwrap();
+    #[allow(unsafe_code)]
+    let pin_c = unsafe { reg_c.use_on(1) }.unwrap();
+    assert!(
+        backend.memset_calls().is_empty(),
+        "live weight slabs must never be zeroed"
+    );
+
+    // Evicting reg_a while reg_b still aliases the shared physical slab MUST NOT zero it!
+    drop(pin_a);
+    assert_eq!(reg_a.evict_idle(true).unwrap(), 0);
+    assert!(
+        backend.memset_calls().is_empty(),
+        "shared physical slab must not be zeroed while live alias reg_b remains"
+    );
+
+    // Once reg_b unpins and evicts, it is the sole owner -> zero + sync before unmap!
+    drop(pin_b);
+    assert_eq!(reg_b.evict_idle(true).unwrap(), 4 * MIB);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: reg_b.ptr(),
+            value: 0,
+            bytes: 4 * MIB,
+            stream: 0,
+        }]
+    );
+
+    // Owned weight region C zeroes on eviction too.
+    backend.clear_memset_calls();
+    drop(pin_c);
+    assert_eq!(reg_c.evict_idle(true).unwrap(), 2 * MIB);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: reg_c.ptr(),
+            value: 0,
+            bytes: 2 * MIB,
+            stream: 0,
+        }]
+    );
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn scrub_free_vram_zeroes_cached_dirty_blocks_and_reports_exact_stats_off_lock() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    // Intentionally disabled during run so allocations leave dirty cached free blocks!
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    assert!(!mgr.is_zero_vram_on_free());
+
+    let mgr_for_stream = Arc::clone(&mgr);
+    let stream_sync_saw_unlocked = Arc::new(AtomicBool::new(false));
+    let stream_flag = Arc::clone(&stream_sync_saw_unlocked);
+    backend.set_on_stream_sync(move |_| {
+        assert!(
+            mgr_for_stream.state_is_unlocked(),
+            "stream_synchronize during scrub_free_vram MUST run off-lock"
+        );
+        stream_flag.store(true, Ordering::Release);
+    });
+
+    let mgr_for_event = Arc::clone(&mgr);
+    backend.set_on_sync_event(move |_| {
+        assert!(
+            mgr_for_event.state_is_unlocked(),
+            "sync_event during scrub_free_vram MUST run off-lock"
+        );
+    });
+
+    // 1. Partially-live small slab: live_slot stays live, dirty_slot freed without zeroing.
+    let live_slot = mgr.alloc_persistent(4096, 1).unwrap();
+    let dirty_slot = mgr.alloc_persistent(4096, 1).unwrap();
+    mgr.free_persistent(dirty_slot, 1).unwrap();
+
+    // 2. Pending-fence large range (2 MiB).
+    backend.set_events_start_pending(true);
+    let large_buf = mgr.alloc_persistent(2 * MIB, 2).unwrap();
+    mgr.free_persistent(large_buf, 2).unwrap();
+
+    // 3. Idle ScratchArena (4 MiB on stream 3).
+    let arena = mgr.scratch_arena_on_stream(16 * MIB, 3).unwrap();
+    let arena_va = arena.base_va();
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+
+    // 4. One unpinned WeightRegion (2 MiB) and one pinned WeightRegion (2 MiB).
+    let cold_w = mgr
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(7)), Some("cold"), None)
+        .unwrap();
+    let live_w = mgr
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(8)), Some("live"), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let cold_pin = unsafe { cold_w.use_on(1) }.unwrap();
+    #[allow(unsafe_code)]
+    let _live_pin = unsafe { live_w.use_on(1) }.unwrap();
+    drop(cold_pin);
+
+    // Verify 0 zero-fills happened before explicit scrub.
+    assert!(backend.memset_calls().is_empty());
+
+    // While capturing, scrub_free_vram fails closed with CaptureMap.
+    {
+        let _cap = mgr.enter_capture(4).unwrap();
+        assert!(matches!(
+            mgr.scrub_free_vram(),
+            Err(Error::CaptureMap { .. })
+        ));
+    }
+
+    // Explicit scrub zeroes ALL free/reclaimable ranges and releases unpinned physical slabs.
+    let stats = mgr.scrub_free_vram().unwrap();
+    assert_eq!(
+        stats,
+        crate::ScrubStats {
+            bytes_zeroed: 4096 + 2 * MIB + 4 * MIB + 2 * MIB,
+            bytes_released: 2 * MIB + 4 * MIB + 2 * MIB,
+            ranges_zeroed: 4,
+            regions_evicted: 1,
+        }
+    );
+    assert!(stream_sync_saw_unlocked.load(Ordering::Acquire));
+
+    let calls = backend.memset_calls();
+    assert_eq!(calls.len(), 4);
+    assert!(calls.iter().any(|c| c.dst_va == arena_va && c.bytes == 4 * MIB && c.value == 0));
+    assert!(calls.iter().any(|c| c.dst_va == cold_w.ptr() && c.bytes == 2 * MIB && c.value == 0));
+    assert!(calls.iter().any(|c| c.dst_va == large_buf && c.bytes == 2 * MIB && c.value == 0));
+    assert!(calls.iter().any(|c| c.dst_va == dirty_slot && c.bytes == 4096 && c.value == 0));
+    assert!(
+        !calls.iter().any(|c| c.dst_va == live_slot || c.dst_va == live_w.ptr()),
+        "live slot and pinned weight region must never be zeroed"
+    );
+    assert_eq!(cold_w.state(), RegionState::Unmapped);
+    assert_eq!(live_w.state(), RegionState::Pinned);
+    assert_eq!(arena.mapped_bytes(), 0);
+    // Remaining physical VRAM is strictly the partially-live 2 MiB small slab + 2 MiB pinned weight.
+    assert_eq!(backend.allocated_bytes(), 4 * MIB);
+
+    // Calling scrub_free_vram() a second time is an exact no-op (nothing dirty/reclaimable left).
+    backend.clear_memset_calls();
+    let second = mgr.scrub_free_vram().unwrap();
+    assert_eq!(second, crate::ScrubStats::default());
+    assert!(backend.memset_calls().is_empty());
+
+    // Freeing live_slot now frees the last slot of the small slab; a final scrub zeroes & releases it.
+    mgr.free_persistent(live_slot, 1).unwrap();
+    let third = mgr.scrub_free_vram().unwrap();
+    assert_eq!(third.bytes_zeroed, 2 * MIB);
+    assert_eq!(third.bytes_released, 2 * MIB);
+    assert_eq!(third.ranges_zeroed, 1);
+    assert_eq!(backend.allocated_bytes(), 2 * MIB); // only `_live_pin` remains
+}
+
+#[test]
+fn zero_vram_on_free_memset_failure_quarantines_without_unmap() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let ptr = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    backend.set_fail_next_memset(Some(Error::DeviceFault {
+        operation: "cuMemsetD8Async",
+        code: 700,
+    }));
+
+    let err = mgr.free_persistent(ptr, 1).unwrap_err();
+    assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+    assert!(mgr.is_poisoned());
+    assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+    assert_eq!(mgr.persistent_stats().quarantined_bytes, 2 * MIB);
+    assert!(
+        backend.is_mapped(ptr),
+        "faulted allocation must stay mapped and quarantined rather than unmapped"
+    );
+
+    // Stream synchronization failure during scrub_free_vram also quarantines without unmapping.
+    let backend2 = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr2 = GpuMemoryManager::with_backend_and_reserve(backend2.clone(), 0);
+    let ptr2 = mgr2.alloc_persistent(2 * MIB, 1).unwrap();
+    mgr2.free_persistent(ptr2, 1).unwrap();
+    backend2.set_fail_next_stream_sync(Some(Error::DeviceFault {
+        operation: "cuStreamSynchronize",
+        code: 719,
+    }));
+    let err2 = mgr2.scrub_free_vram().unwrap_err();
+    assert!(matches!(err2, Error::DeviceFault { code: 719, .. }));
+    assert!(mgr2.is_poisoned());
+    assert_eq!(mgr2.persistent_stats().quarantined_count, 1);
+    assert!(
+        backend2.is_mapped(ptr2),
+        "range whose post-memset stream_synchronize failed must never be unmapped"
+    );
+}
+
+#[test]
+fn scratch_arena_drop_and_trim_sync_failure_quarantine_off_lock_without_unmap_or_free_va() {
+    // Part A: `ScratchArenaCore::drop` sync failure quarantines without unmap/release/free_va (P0-1).
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let arena = mgr.scratch_arena_on_stream(16 * MIB, 15).unwrap();
+    let base_va = arena.base_va();
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+    backend.set_fail_next_stream_sync(Some(Error::DeviceFault {
+        operation: "cuStreamSynchronize",
+        code: 719,
+    }));
+    drop(arena);
+    assert!(mgr.is_poisoned());
+    assert_eq!(backend.total_unmap_calls(), 0);
+    assert_eq!(backend.total_release_physical_calls(), 0);
+    assert_eq!(backend.total_free_va_calls(), 0);
+    assert!(backend.is_mapped(base_va));
+
+    // Part B: `trim_tail` runs `stream_synchronize` strictly off-lock (`inner` unlocked, P1-5)
+    // and marks `quarantined` on failure so a subsequent `drop` also skips unmap/free_va.
+    let backend2 = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr2 = GpuMemoryManager::with_backend_reserve_and_config(
+        backend2.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let arena2 = Arc::new(mgr2.scratch_arena_on_stream(16 * MIB, 16).unwrap());
+    let base_va2 = arena2.base_va();
+    assert!(arena2.ensure_mapped(4 * MIB).unwrap());
+    let arena2_probe = Arc::clone(&arena2);
+    let saw_inner_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&saw_inner_unlocked);
+    backend2.set_on_stream_sync(move |_| {
+        // `high_water_mapped_bytes()` locks `arena2.core.inner`; succeeding here proves `inner`
+        // is NOT held across blocking `stream_synchronize`!
+        let _ = arena2_probe.high_water_mapped_bytes();
+        saw_flag.store(true, Ordering::Release);
+    });
+    backend2.set_fail_next_stream_sync(Some(Error::DeviceFault {
+        operation: "cuStreamSynchronize",
+        code: 719,
+    }));
+    let err = arena2.trim_tail(0).unwrap_err();
+    assert!(matches!(err, Error::DeviceFault { code: 719, .. }));
+    assert!(saw_inner_unlocked.load(Ordering::Acquire));
+    assert!(mgr2.is_poisoned());
+    drop(arena2);
+    assert_eq!(backend2.total_unmap_calls(), 0);
+    assert_eq!(backend2.total_free_va_calls(), 0);
+    assert!(backend2.is_mapped(base_va2));
+}
+
+#[test]
+fn tracked_event_stream_wait_capture_error_defers_cleanly_and_flushes_after_exit() {
+    // P0-2: transient `CUDA_ERROR_CAPTURED_EVENT` (901) from `stream_wait_event` must NOT latch
+    // `TrackedEvent::failed = true`; the free defers cleanly and zeroes/unmaps on next flush.
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let ptr = mgr.alloc_persistent(2 * MIB, 7).unwrap();
+    mgr.record_stream_persistent(ptr, 8).unwrap();
+    backend.set_fail_next_stream_wait(Some(Error::Cuda {
+        operation: "cuStreamWaitEvent",
+        code: 901,
+    }));
+
+    mgr.free_persistent(ptr, 7).unwrap();
+    assert!(!mgr.is_poisoned());
+    assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+    assert!(
+        backend.memset_calls().is_empty(),
+        "deferred free must not zero while capture rejected stream_wait_event"
+    );
+
+    // Next flush retries `stream_wait_event` cleanly, zeroes on stream 7, and releases 2 MiB.
+    let freed = mgr.trim_fast().unwrap();
+    assert_eq!(freed, 2 * MIB);
+    assert!(!mgr.is_poisoned());
+    assert_eq!(mgr.persistent_stats().quarantined_count, 0);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: ptr,
+            value: 0,
+            bytes: 2 * MIB,
+            stream: 7,
+        }]
+    );
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn default_stream_zero_scratch_trim_blocked_during_sibling_capture() {
+    // P0-3: legacy default stream `0` has implicit synchronization with capturing streams and
+    // must fail closed with `CaptureMap` (and be skipped by sibling-stream reclaim) while any
+    // sibling stream is capturing.
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let arena = mgr.scratch_arena(16 * MIB).unwrap();
+    assert_eq!(arena.stream(), 0);
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+
+    let cap = mgr.enter_capture(5).unwrap();
+    assert!(matches!(arena.trim_tail(0), Err(Error::CaptureMap { .. })));
+    let rep = mgr
+        .reclaim_on_stream(4 * MIB, 6, ReclaimProtect::NONE)
+        .unwrap();
+    assert_eq!(rep.reclaimed_bytes, 0);
+    assert_eq!(arena.mapped_bytes(), 4 * MIB);
+    assert!(
+        backend.memset_calls().is_empty(),
+        "must not enqueue memset on default stream 0 while stream 5 is capturing"
+    );
+
+    drop(cap);
+    assert_eq!(arena.trim_tail(0).unwrap(), 4 * MIB);
+    assert_eq!(backend.memset_calls().len(), 1);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn weight_region_drop_failure_skips_free_va_and_deferred_consumer_streams_quarantine() {
+    // P0-4 Part A: `WeightRegion::drop` zero/sync failure poisons manager and skips unmap/free_va.
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let region = mgr
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(1)), Some("drop_fail"), None)
+        .unwrap();
+    let va = region.ptr();
+    #[allow(unsafe_code)]
+    let pin = unsafe { region.use_on(1) }.unwrap();
+    drop(pin);
+    backend.set_fail_next_stream_sync(Some(Error::DeviceFault {
+        operation: "cuStreamSynchronize",
+        code: 719,
+    }));
+    drop(region);
+    assert!(mgr.is_poisoned());
+    assert_eq!(backend.total_unmap_calls(), 0);
+    assert_eq!(backend.total_free_va_calls(), 0);
+    assert!(backend.is_mapped(va));
+
+    // P0-4 Part B: `WeightRegion::drop` with still-capturing `deferred_consumer_streams`
+    // quarantines slabs rather than zeroing/unmapping while consumer stream may still read.
+    let backend2 = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr2 = GpuMemoryManager::with_backend_reserve_and_config(
+        backend2.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let region2 = mgr2
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(2)), Some("deferred_drop"), None)
+        .unwrap();
+    let va2 = region2.ptr();
+    #[allow(unsafe_code)]
+    let pin2 = unsafe { region2.use_on(1) }.unwrap();
+    let _cap = mgr2.enter_capture(5).unwrap();
+    #[allow(unsafe_code)]
+    let region2 = unsafe { pin2.try_into_fenced_region(&[5]) }.unwrap();
+    drop(region2);
+    assert!(backend2.memset_calls().is_empty());
+    assert_eq!(backend2.total_unmap_calls(), 0);
+    assert_eq!(backend2.total_free_va_calls(), 0);
+    assert!(backend2.is_mapped(va2));
+}
+
+#[test]
+fn shared_weight_scrub_requested_survives_non_zeroing_peer_eviction() {
+    // P2-10: if `scrub_free_vram` (force_zero=true) evicts one alias of a shared slab while a
+    // peer alias is still pinned, the peer's later non-zeroing eviction MUST still zero before unmap.
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    assert!(!mgr.is_zero_vram_on_free());
+
+    let shared_sha: ChunkSha256 = [0x99; 32];
+    let reg_a = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("a"), Some(shared_sha))
+        .unwrap();
+    let reg_b = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("b"), Some(shared_sha))
+        .unwrap();
+
+    #[allow(unsafe_code)]
+    let pin_a = unsafe { reg_a.use_on(1) }.unwrap();
+    #[allow(unsafe_code)]
+    let pin_b = unsafe { reg_b.use_on(1) }.unwrap();
+    drop(pin_a);
+
+    // Scrub evicts reg_a while reg_b is pinned -> latches `scrub_requested`, 0 memsets while live.
+    let stats = mgr.scrub_free_vram().unwrap();
+    assert_eq!(stats.regions_evicted, 1);
+    assert_eq!(stats.bytes_zeroed, 0);
+    assert!(backend.memset_calls().is_empty());
+
+    // Now unpin reg_b and evict via ordinary non-zeroing path -> MUST zero before unmap!
+    drop(pin_b);
+    assert_eq!(reg_b.evict_idle(true).unwrap(), 4 * MIB);
+    assert_eq!(
+        backend.memset_calls(),
+        vec![crate::backend::mock::MemsetRecord {
+            dst_va: reg_b.ptr(),
+            value: 0,
+            bytes: 4 * MIB,
+            stream: 0,
+        }]
+    );
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn scratch_arena_concurrent_acquire_use_waits_for_trim_and_rejects_after_quarantine() {
+    use std::sync::Barrier;
+
+    // P0-2 Part A: TWO concurrent `acquire_use` callers (`prev == 0` AND `prev > 0`) MUST both
+    // block on `trim_done` until an off-lock `trim_tail` completes!
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let arena = Arc::new(mgr.scratch_arena_on_stream(16 * MIB, 19).unwrap());
+    assert!(arena.ensure_mapped(4 * MIB).unwrap());
+
+    let in_sync = Arc::new(Barrier::new(2));
+    let release_sync = Arc::new(Barrier::new(2));
+    let in_sync_cb = Arc::clone(&in_sync);
+    let release_sync_cb = Arc::clone(&release_sync);
+    backend.set_on_stream_sync(move |_| {
+        in_sync_cb.wait();
+        release_sync_cb.wait();
+    });
+
+    let arena_trim = Arc::clone(&arena);
+    let trim_thread = std::thread::spawn(move || arena_trim.trim_tail(0));
+
+    // Wait until `trim_tail` is parked inside off-lock `stream_synchronize`.
+    in_sync.wait();
+
+    // Spawn TWO concurrent `acquire_use` waiters (`prev == 0` and `prev == 1`).
+    let acquired_count = Arc::new(AtomicUsize::new(0));
+    let mut waiters = Vec::new();
+    for _ in 0..2 {
+        let a = Arc::clone(&arena);
+        let cnt = Arc::clone(&acquired_count);
+        waiters.push(std::thread::spawn(move || {
+            let g = a.acquire_use();
+            cnt.fetch_add(1, Ordering::AcqRel);
+            g
+        }));
+    }
+
+    // Give both waiter threads time to increment `in_use` and block on `trim_done`.
+    for _ in 0..50 {
+        if arena.is_in_use() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert_eq!(
+        acquired_count.load(Ordering::Acquire),
+        0,
+        "neither the first (prev==0) nor second (prev>0) acquire_use may return while off-lock trim is in flight"
+    );
+
+    // Let `trim_tail` finish -> both waiters unblock cleanly and observe `mapped_bytes() == 0`.
+    release_sync.wait();
+    assert_eq!(trim_thread.join().unwrap().unwrap(), 4 * MIB);
+    for w in waiters {
+        let guard = w.join().unwrap();
+        assert_eq!(arena.mapped_bytes(), 0);
+        drop(guard);
+    }
+    assert_eq!(acquired_count.load(Ordering::Acquire), 2);
+
+    // P0-2 Part B: `ensure_mapped_leased` fast path MUST reject a quarantined/poisoned arena
+    // even when `mapped_bytes() >= target`!
+    let backend2 = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr2 = GpuMemoryManager::with_backend_reserve_and_config(
+        backend2.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    let arena2 = mgr2.scratch_arena_on_stream(16 * MIB, 20).unwrap();
+    assert!(arena2.ensure_mapped(4 * MIB).unwrap());
+    backend2.set_fail_next_stream_sync(Some(Error::DeviceFault {
+        operation: "cuStreamSynchronize",
+        code: 719,
+    }));
+    assert!(arena2.trim_tail(0).is_err());
+    assert_eq!(arena2.mapped_bytes(), 4 * MIB);
+    // Requesting <= 4 MiB (fast path!) MUST fail closed with `Error::Poisoned`!
+    assert!(matches!(
+        arena2.ensure_mapped_leased(2 * MIB),
+        Err(Error::Poisoned(_))
+    ));
+    assert!(matches!(
+        arena2.ensure_mapped_leased(0),
+        Err(Error::Poisoned(_))
+    ));
+
+    // P1-3: dropping an unpinned WeightRegion during a sibling stream's capture when
+    // `zero_vram_on_free == false` MUST still release its VRAM (zero leak).
+    let backend3 = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr3 = GpuMemoryManager::with_backend_and_reserve(backend3.clone(), 0);
+    let region3 = mgr3
+        .weight_region(2 * MIB, Arc::new(MockWeightSource::new(3)), Some("w3"), None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let pin3 = unsafe { region3.use_on(1) }.unwrap();
+    drop(pin3);
+    let _cap3 = mgr3.enter_capture(5).unwrap();
+    drop(region3);
+    assert_eq!(
+        backend3.allocated_bytes(),
+        0,
+        "non-zeroing WeightRegion::drop during sibling capture must not leak VRAM"
+    );
+    assert!(backend3.memset_calls().is_empty());
+}

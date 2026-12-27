@@ -96,7 +96,7 @@ pub(super) fn view(boxed: &Boxed, lock: &Lock, folder: &Folder) -> View {
         text: (media == TEXT && tool.is_none()).then(|| text(TEXT).unwrap_or_default()),
         tool,
         description: text("description").map(|words| words.trim().to_owned()).unwrap_or_default(),
-        enhanced: format::enhanced_map(held.get(ENHANCED)).unwrap_or_default(),
+        enhanced: format::enhanced_held(held.get(ENHANCED)).0,
         rewriter: format::rewriter_choice(held.get(REWRITER)).ok().flatten(),
         fields,
         approved,

@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::prelude::*;
-use strassen_media::tiling::{LatentStats, round_trip_f16_slice, sample_posterior_f32};
+use strassen_media::tiling::{
+    LatentStats, concat_axis_f32, round_trip_f16_slice, sample_posterior_f32, slice_axis_f32,
+};
 use strassen_model::tiled_vae::{SpatialBlendMode, TiledVaeEncodePlan, encode_causal_3d_tiled};
 
 use crate::video_vae::tiling::{
@@ -287,6 +289,55 @@ pub async fn encode_h3_vae_condition_f32(
     .await
 }
 
+/// Finalize concatenated per-clip posterior moments (`clip_moments` along axis 2, optional
+/// trailing `token_drop`, deterministic posterior sample, IEEE-754 FP16 round-trip, and
+/// per-channel latent normalization). Shared by both in-memory and streaming 17-frame clip
+/// encoders (`cr-710`).
+pub(crate) fn finish_h3_vae_condition_from_clip_moments(
+    cfg: &H3VaeEncoderConfig,
+    clip_moments: Vec<(Vec<f32>, Vec<usize>)>,
+    token_drop: usize,
+    seed: Option<u64>,
+) -> Result<(Vec<f32>, [usize; 5])> {
+    if clip_moments.is_empty() {
+        return Err(MinimaxH3Error::Geometry(
+            "finish_h3_vae_condition_from_clip_moments requires at least 1 clip".into(),
+        ));
+    }
+    let (all_m, all_sh) = if clip_moments.len() == 1 {
+        clip_moments.into_iter().next().unwrap()
+    } else {
+        let refs: Vec<(&[f32], &[usize])> = clip_moments
+            .iter()
+            .map(|(d, s)| (d.as_slice(), s.as_slice()))
+            .collect();
+        concat_axis_f32(&refs, 2)?
+    };
+    let (moments, msh): (Vec<f32>, [usize; 5]) = if token_drop > 0 {
+        let t_lat = all_sh[2];
+        if t_lat <= token_drop {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "encoded latent length {t_lat} <= token_drop {token_drop}"
+            )));
+        }
+        let (trimmed, tr_sh) = slice_axis_f32(&all_m, &all_sh, 2, 0, t_lat - token_drop)?;
+        (trimmed, tr_sh.try_into().unwrap())
+    } else {
+        (all_m, all_sh.try_into().unwrap())
+    };
+    let inner = msh[2] * msh[3] * msh[4];
+    let mut z = sample_posterior_f32(
+        &moments,
+        msh[0],
+        cfg.latent_channels,
+        inner,
+        seed.unwrap_or(CONDITION_POSTERIOR_SEED),
+    )?;
+    round_trip_f16_slice(&mut z);
+    cfg.latent_stats()?.normalize_slice_in_place(&mut z, msh[0])?;
+    Ok((z, [msh[0], cfg.latent_channels, msh[2], msh[3], msh[4]]))
+}
+
 /// Same as [`encode_h3_vae_condition_f32`] with an explicit per-clip progress stage label.
 #[allow(clippy::too_many_arguments)]
 pub async fn encode_h3_vae_condition_f32_with_stage(
@@ -311,17 +362,7 @@ pub async fn encode_h3_vae_condition_f32_with_stage(
         progress_stage,
     )
     .await?;
-    let inner = msh[2] * msh[3] * msh[4];
-    let mut z = sample_posterior_f32(
-        &moments,
-        msh[0],
-        cfg.latent_channels,
-        inner,
-        seed.unwrap_or(CONDITION_POSTERIOR_SEED),
-    )?;
-    round_trip_f16_slice(&mut z);
-    cfg.latent_stats()?.normalize_slice_in_place(&mut z, msh[0])?;
-    Ok((z, [msh[0], cfg.latent_channels, msh[2], msh[3], msh[4]]))
+    finish_h3_vae_condition_from_clip_moments(cfg, vec![(moments, msh.to_vec())], 0, seed)
 }
 
 #[cfg(test)]

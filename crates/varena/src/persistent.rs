@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::backend::{SLAB_GRANULARITY, VmmBackend, align_up};
 use crate::error::{Error, Result};
+use crate::manager::StreamVmmOpGuard;
 
 /// Reference-counted owner of a recorded CUDA event handle (`CUevent`).
 ///
@@ -138,6 +139,14 @@ impl TrackedEvent {
                 }
                 Ok(())
             }
+            // Capture-mode rejection (`900..=908`) is transient on `stream` and does not mean
+            // this event handle faulted; propagate without latching `self.failed` so callers
+            // defer cleanly until capture ends.
+            Err(err)
+                if matches!(&err, Error::Cuda { code, .. } if Error::is_capture_cu_result(*code)) =>
+            {
+                Err(err)
+            }
             Err(err) => Err(self.record_failure(err)),
         }
     }
@@ -177,14 +186,20 @@ struct SmallSlab {
     va: u64,
     handle: u64,
     physical_bytes: usize,
-    free_slots: Vec<usize>,
-    /// Number of slots currently handed out to callers (live + pending stream fence).
+    /// `(slot_idx, is_zeroed)` where `is_zeroed == true` means the slot was either never handed
+    /// out or already zero-filled and fenced before returning to the free list.
+    free_slots: Vec<(usize, bool)>,
+    /// Number of slots currently handed out to callers (live + pending stream fence + scrub lease).
     outstanding_slots: usize,
 }
 
 impl SmallSlab {
     fn is_completely_free(&self) -> bool {
         self.outstanding_slots == 0 && self.free_slots.len() == self.slot_count
+    }
+
+    fn has_dirty_free_slots(&self) -> bool {
+        self.free_slots.iter().any(|&(_, zeroed)| !zeroed)
     }
 }
 
@@ -196,17 +211,29 @@ struct LiveSmallAlloc {
 }
 
 /// Dedicated addresses, with memory mapped from their start on.
-struct LargeRange {
-    va: u64,
-    reserved_bytes: usize,
+pub(crate) struct LargeRange {
+    pub(crate) va: u64,
+    pub(crate) reserved_bytes: usize,
     /// The handles mapped one after another, and the bytes of each.
-    parts: Vec<(u64, usize)>,
+    pub(crate) parts: Vec<(u64, usize)>,
+    /// True once every mapped byte in `[va .. va + physical_bytes())` has been zero-filled
+    /// and its zeroing fence completed.
+    pub(crate) zeroed: bool,
 }
 
 impl LargeRange {
-    fn physical_bytes(&self) -> usize {
+    pub(crate) fn physical_bytes(&self) -> usize {
         self.parts.iter().map(|&(_, bytes)| bytes).sum()
     }
+}
+
+/// Temporarily checked-out dirty free slot on a partially-live `SmallSlab`, leased for off-lock
+/// zero-fill during [`crate::GpuMemoryManager::scrub_free_vram`].
+pub(crate) struct CheckedOutDirtySlot {
+    pub(crate) slab_id: u64,
+    pub(crate) slot_idx: usize,
+    pub(crate) va: u64,
+    pub(crate) bytes: usize,
 }
 
 struct LiveLargeAlloc {
@@ -237,6 +264,14 @@ enum PendingKind {
 struct PendingFree {
     id: u64,
     kind: PendingKind,
+    zero_va: u64,
+    zero_len: usize,
+    /// True if `zero_vram_on_free` requested zero-fill on free, but zero-fill was deferred until
+    /// capturing stream(s) exit capture.
+    needs_zero: bool,
+    /// True once the allocation's device range has been asynchronously zero-filled and ordered
+    /// before the completion fence event(s) in `events`.
+    zeroed: bool,
     events: Vec<Arc<TrackedEvent>>,
     /// Streams that were undergoing CUDA Graph capture at `drop_on_stream` time so recording a
     /// fence event was deferred until capture ends (avoiding `CUDA_ERROR_CAPTURED_EVENT`).
@@ -405,7 +440,8 @@ impl PersistentPool {
                     && range.reserved_bytes >= reserve_bytes
                     && !is_nccl_pinned(range.va, physical_bytes)
             })?;
-            let range = self.idle_large.swap_remove(i);
+            let mut range = self.idle_large.swap_remove(i);
+            range.zeroed = false;
             let va = range.va;
             self.live_large.insert(
                 va,
@@ -434,7 +470,7 @@ impl PersistentPool {
         }
         let slab_id = chosen_slab_id.or(idle_candidate)?;
         let slab = self.slabs.get_mut(&slab_id)?;
-        let slot_idx = slab.free_slots.pop()?;
+        let (slot_idx, _) = slab.free_slots.pop()?;
         if slab.outstanding_slots == 0 {
             self.mapping_reuses += 1;
         }
@@ -484,10 +520,11 @@ impl PersistentPool {
         let slab_id = self.next_slab_id;
         self.next_slab_id += 1;
 
-        // Pop slot 0 immediately; push remaining slots in reverse so low indices allocate first.
+        // Pop slot 0 immediately; push remaining never-used slots in reverse so low indices
+        // allocate first.
         let mut free_slots = Vec::with_capacity(slot_count.saturating_sub(1));
         for idx in (1..slot_count).rev() {
-            free_slots.push(idx);
+            free_slots.push((idx, true));
         }
         let slab = SmallSlab {
             class_idx,
@@ -539,7 +576,12 @@ impl PersistentPool {
         self.live_large.insert(
             va,
             LiveLargeAlloc {
-                range: LargeRange { va, reserved_bytes, parts: vec![(handle, physical_bytes)] },
+                range: LargeRange {
+                    va,
+                    reserved_bytes,
+                    parts: vec![(handle, physical_bytes)],
+                    zeroed: false,
+                },
                 requested_bytes: bytes,
                 extra_streams: Vec::new(),
             },
@@ -628,19 +670,28 @@ impl PersistentPool {
     /// Stream-fenced free: records a `CUevent` on `stream` (and any extra recorded streams)
     /// and queues the allocation for completion polling (Rung 1) or off-lock sync (Rung 4).
     ///
+    /// When `zero_on_free` is `true`, asynchronously zero-fills (`cuMemsetD8Async`) the freed
+    /// device range on `stream` (ordering behind any `extra_streams` via `cuStreamWaitEvent` with
+    /// zero host stall) BEFORE recording the completion fence event so the fence covers both
+    /// prior kernels and the zero-fill. When `zero_on_free` is `false`, issues zero extra driver
+    /// calls.
+    ///
     /// Any stream currently undergoing CUDA Graph capture is recorded in `deferred_streams`
-    /// without calling `record_event` (avoiding `CUDA_ERROR_CAPTURED_EVENT` / poisoning) and
-    /// fenced automatically once capture ends.
+    /// without calling `record_event` or `memset_async` (avoiding `CUDA_ERROR_CAPTURED_EVENT` /
+    /// graph contamination) and fenced/zeroed automatically once capture ends.
     ///
     /// Refuses with [`Error::NcclPinned`] if the allocation overlaps an NCCL-registered range.
-    /// If `record_event` fails on a non-capturing stream, the allocation is **quarantined**
-    /// (NEVER recycled or unmapped) and the original CUDA error is propagated!
-    pub(crate) fn drop_on_stream(
+    /// If `memset_async`, `stream_wait_event`, or `record_event` fails on a non-capturing stream,
+    /// the allocation is **quarantined** (NEVER recycled or unmapped) and the original CUDA error
+    /// is propagated!
+    pub(crate) fn drop_on_stream<'a>(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         ptr: u64,
         stream: u64,
+        zero_on_free: bool,
         is_stream_capturing: impl Fn(u64) -> bool,
+        try_guard_stream: impl Fn(u64) -> Option<StreamVmmOpGuard<'a>>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Result<()> {
         if ptr == 0 {
@@ -667,21 +718,35 @@ impl PersistentPool {
             });
         }
 
-        let (kind, extra_streams) = if let Some(alloc) = self.live_small.remove(&ptr) {
-            self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            (
-                PendingKind::Small {
-                    slab_id: alloc.slab_id,
-                    slot_idx: alloc.slot_idx,
-                },
-                alloc.extra_streams,
-            )
-        } else if let Some(alloc) = self.live_large.remove(&ptr) {
-            self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
-            (PendingKind::Large(alloc.range), alloc.extra_streams)
-        } else {
-            return Err(Error::Invalid("free on unknown persistent pointer"));
-        };
+        let (kind, zero_va, zero_len, extra_streams) =
+            if let Some(alloc) = self.live_small.remove(&ptr) {
+                self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
+                let slot_size = self
+                    .slabs
+                    .get(&alloc.slab_id)
+                    .map_or(alloc.requested_bytes, |s| s.slot_size);
+                (
+                    PendingKind::Small {
+                        slab_id: alloc.slab_id,
+                        slot_idx: alloc.slot_idx,
+                    },
+                    ptr,
+                    slot_size,
+                    alloc.extra_streams,
+                )
+            } else if let Some(alloc) = self.live_large.remove(&ptr) {
+                self.live_bytes = self.live_bytes.saturating_sub(alloc.requested_bytes);
+                let va = alloc.range.va;
+                let phys_bytes = alloc.range.physical_bytes();
+                (
+                    PendingKind::Large(alloc.range),
+                    va,
+                    phys_bytes,
+                    alloc.extra_streams,
+                )
+            } else {
+                return Err(Error::Invalid("free on unknown persistent pointer"));
+            };
 
         let mut streams = Vec::with_capacity(1 + extra_streams.len());
         streams.push(stream);
@@ -690,13 +755,30 @@ impl PersistentPool {
                 streams.push(s);
             }
         }
-        match Self::record_fences_or_defer(backend, &streams, &is_stream_capturing) {
-            Ok((events, deferred_streams)) => {
+        let fence_res = if !zero_on_free {
+            Self::record_fences_or_defer(backend, &streams, &is_stream_capturing)
+                .map(|(events, deferred)| (events, deferred, false, false))
+        } else {
+            Self::record_fences_with_zero_or_defer(
+                backend,
+                &streams,
+                zero_va,
+                zero_len,
+                &is_stream_capturing,
+                &try_guard_stream,
+            )
+        };
+        match fence_res {
+            Ok((events, deferred_streams, needs_zero, zeroed)) => {
                 let id = self.next_pending_id;
                 self.next_pending_id += 1;
                 self.pending.push(PendingFree {
                     id,
                     kind,
+                    zero_va,
+                    zero_len,
+                    needs_zero,
+                    zeroed,
                     events,
                     deferred_streams,
                     streams,
@@ -713,7 +795,9 @@ impl PersistentPool {
     }
 
     pub(crate) fn has_deferred_frees(&self) -> bool {
-        self.pending.iter().any(|p| !p.deferred_streams.is_empty())
+        self.pending
+            .iter()
+            .any(|p| !p.deferred_streams.is_empty() || p.needs_zero)
     }
 
     fn record_fences_or_defer(
@@ -739,18 +823,104 @@ impl PersistentPool {
         Ok((events, deferred))
     }
 
-    /// Record post-capture events for any deferred streams that are no longer capturing.
-    pub(crate) fn flush_deferred_fences(
+    fn record_fences_with_zero_or_defer<'a>(
+        backend: &Arc<dyn VmmBackend>,
+        streams: &[u64],
+        zero_va: u64,
+        zero_len: usize,
+        is_stream_capturing: &impl Fn(u64) -> bool,
+        try_guard_stream: &impl Fn(u64) -> Option<StreamVmmOpGuard<'a>>,
+    ) -> Result<(Vec<Arc<TrackedEvent>>, Vec<u64>, bool, bool)> {
+        let primary = streams[0];
+        let Some(_primary_guard) = try_guard_stream(primary) else {
+            let (events, mut deferred) =
+                Self::record_fences_or_defer(backend, streams, is_stream_capturing)?;
+            if !deferred.contains(&primary) {
+                deferred.push(primary);
+            }
+            return Ok((events, deferred, true, false));
+        };
+        if streams.iter().any(|&s| is_stream_capturing(s)) {
+            let (events, deferred) =
+                Self::record_fences_or_defer(backend, streams, is_stream_capturing)?;
+            return Ok((events, deferred, true, false));
+        }
+
+        let mut events = Vec::with_capacity(streams.len());
+        let mut deferred = Vec::new();
+        for &extra in &streams[1..] {
+            let Some(_extra_guard) = try_guard_stream(extra) else {
+                deferred.push(extra);
+                continue;
+            };
+            match backend.record_event(extra) {
+                Ok(ev) => {
+                    let tracked = TrackedEvent::new(Arc::clone(backend), ev);
+                    match tracked.stream_wait(primary) {
+                        Ok(()) => events.push(tracked),
+                        Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                            events.push(tracked);
+                            if !deferred.contains(&primary) {
+                                deferred.push(primary);
+                            }
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                    deferred.push(extra);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if !deferred.is_empty() {
+            if !deferred.contains(&primary) {
+                match backend.record_event(primary) {
+                    Ok(ev) => events.push(TrackedEvent::new(Arc::clone(backend), ev)),
+                    Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                        deferred.push(primary);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok((events, deferred, true, false));
+        }
+
+        match backend.memset_async(zero_va, 0, zero_len, primary) {
+            Ok(()) => {}
+            Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                deferred.push(primary);
+                return Ok((events, deferred, true, false));
+            }
+            Err(err) => return Err(err),
+        }
+        match backend.record_event(primary) {
+            Ok(ev) => {
+                events.push(TrackedEvent::new(Arc::clone(backend), ev));
+                Ok((events, deferred, false, true))
+            }
+            Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
+                deferred.push(primary);
+                Ok((events, deferred, false, true))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Record post-capture events (and any deferred zero-fills) for streams that are no longer
+    /// capturing.
+    pub(crate) fn flush_deferred_fences<'a>(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         is_stream_capturing: impl Fn(u64) -> bool,
+        try_guard_stream: impl Fn(u64) -> Option<StreamVmmOpGuard<'a>>,
     ) -> Option<Error> {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
-            if entry.deferred_streams.is_empty() {
+            if entry.deferred_streams.is_empty() && !entry.needs_zero {
                 remaining.push(entry);
                 continue;
             }
@@ -761,6 +931,10 @@ impl PersistentPool {
                     still_deferred.push(s);
                     continue;
                 }
+                let Some(_s_guard) = try_guard_stream(s) else {
+                    still_deferred.push(s);
+                    continue;
+                };
                 match backend.record_event(s) {
                     Ok(ev) => entry.events.push(TrackedEvent::new(Arc::clone(backend), ev)),
                     Err(Error::Cuda { code, .. }) if Error::is_capture_cu_result(code) => {
@@ -773,6 +947,77 @@ impl PersistentPool {
                         failed = true;
                     }
                 }
+            }
+            if !failed && still_deferred.is_empty() && entry.needs_zero {
+                let primary = entry.streams[0];
+                let primary_guard = if is_stream_capturing(primary) {
+                    None
+                } else {
+                    try_guard_stream(primary)
+                };
+                if primary_guard.is_none() {
+                    still_deferred.push(primary);
+                } else {
+                    let mut capture_hit = false;
+                    for ev in &entry.events {
+                        match ev.stream_wait(primary) {
+                            Ok(()) => {}
+                            Err(Error::Cuda { code, .. })
+                                if Error::is_capture_cu_result(code) =>
+                            {
+                                capture_hit = true;
+                                break;
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if capture_hit {
+                        still_deferred.push(primary);
+                    } else if !failed {
+                        match backend.memset_async(entry.zero_va, 0, entry.zero_len, primary) {
+                            Ok(()) => match backend.record_event(primary) {
+                                Ok(ev) => {
+                                    entry
+                                        .events
+                                        .push(TrackedEvent::new(Arc::clone(backend), ev));
+                                    entry.needs_zero = false;
+                                    entry.zeroed = true;
+                                }
+                                Err(Error::Cuda { code, .. })
+                                    if Error::is_capture_cu_result(code) =>
+                                {
+                                    entry.needs_zero = false;
+                                    entry.zeroed = true;
+                                    still_deferred.push(primary);
+                                }
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err);
+                                    }
+                                    failed = true;
+                                }
+                            },
+                            Err(Error::Cuda { code, .. })
+                                if Error::is_capture_cu_result(code) =>
+                            {
+                                still_deferred.push(primary);
+                            }
+                            Err(err) => {
+                                if first_err.is_none() {
+                                    first_err = Some(err);
+                                }
+                                failed = true;
+                            }
+                        }
+                    }
+                }
+                drop(primary_guard);
             }
             if failed {
                 self.quarantine(entry.kind);
@@ -801,14 +1046,15 @@ impl PersistentPool {
 
     /// Poll fences without changing physical accounting. Only an allocation may reuse the
     /// resulting empty mappings. A pressure poll follows this immediately with `trim_idle`.
-    pub(crate) fn poll_fences(
+    pub(crate) fn poll_fences<'a>(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
         excluded_streams: &HashSet<u64>,
         is_stream_capturing: impl Fn(u64) -> bool,
+        try_guard_stream: impl Fn(u64) -> Option<StreamVmmOpGuard<'a>>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> Option<Error> {
-        let err0 = self.flush_deferred_fences(backend, &is_stream_capturing);
+        let err0 = self.flush_deferred_fences(backend, &is_stream_capturing, try_guard_stream);
         let empty = HashSet::new();
         let (err1, _dropped) =
             self.reconcile_pending_waits(&empty, &empty, &empty, excluded_streams, is_nccl_pinned);
@@ -821,7 +1067,11 @@ impl PersistentPool {
         excluded_streams: &HashSet<u64>,
         is_nccl_pinned: &impl Fn(u64, usize) -> bool,
     ) -> bool {
-        if entry.failed || !entry.deferred_streams.is_empty() || entry.events.is_empty() {
+        if entry.failed
+            || !entry.deferred_streams.is_empty()
+            || entry.needs_zero
+            || entry.events.is_empty()
+        {
             return false;
         }
         if !excluded_streams.is_empty()
@@ -998,6 +1248,7 @@ impl PersistentPool {
             }
 
             if !entry.deferred_streams.is_empty()
+                || entry.needs_zero
                 || (!excluded_streams.is_empty()
                     && entry.streams.iter().any(|s| excluded_streams.contains(s)))
             {
@@ -1041,7 +1292,7 @@ impl PersistentPool {
                 if Self::is_kind_nccl_pinned(&self.slabs, &entry.kind, &is_nccl_pinned) {
                     remaining.push(entry);
                 } else {
-                    self.finalize_pending_kind(entry.kind);
+                    self.finalize_pending_kind(entry.kind, entry.zeroed);
                 }
             } else {
                 if entry.waiters_in_flight == 0 {
@@ -1062,50 +1313,36 @@ impl PersistentPool {
         (first_err, dropped_events)
     }
 
-    fn finalize_pending_kind(&mut self, kind: PendingKind) {
+    fn finalize_pending_kind(&mut self, kind: PendingKind, zeroed: bool) {
         match kind {
             PendingKind::Small { slab_id, slot_idx } => {
                 if let Some(slab) = self.slabs.get_mut(&slab_id) {
                     slab.outstanding_slots = slab.outstanding_slots.saturating_sub(1);
-                    slab.free_slots.push(slot_idx);
+                    slab.free_slots.push((slot_idx, zeroed));
                 }
             }
-            PendingKind::Large(range) => self.idle_large.push(range),
-        }
-    }
-
-    /// Never return partially released backing to the pool or grant fictitious capacity.
-    fn release_idle_range(
-        &mut self,
-        backend: &Arc<dyn VmmBackend>,
-        range: LargeRange,
-    ) -> Result<()> {
-        let release = || {
-            let mut at = range.va;
-            for &(handle, bytes) in &range.parts {
-                backend.unmap(at, bytes)?;
-                backend.release_physical(handle)?;
-                at += bytes as u64;
+            PendingKind::Large(mut range) => {
+                range.zeroed = zeroed;
+                self.idle_large.push(range);
             }
-            backend.free_va(range.va, range.reserved_bytes)
-        };
-        if let Err(err) = release() {
-            self.quarantine(PendingKind::Large(range));
-            return Err(err);
         }
-        self.mapped_bytes -= range.physical_bytes();
-        self.unmaps += range.parts.len() as u64;
-        Ok(())
     }
 
-    pub(crate) fn trim_idle(
+    /// Detach completely-free slabs and idle dedicated ranges (up to `target_bytes`, excluding
+    /// NCCL-pinned ranges) for off-lock zeroing/synchronization/unmapping.
+    ///
+    /// `self.mapped_bytes` stays unchanged until [`Self::commit_detached_release`] runs after
+    /// physical unmap succeeds (so concurrent capacity queries never under-report in-flight VRAM).
+    pub(crate) fn detach_idle(
         &mut self,
-        backend: &Arc<dyn VmmBackend>,
         target_bytes: usize,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> (usize, Option<Error>) {
-        let before = self.mapped_bytes;
-        let mut first_err = None;
+    ) -> Vec<LargeRange> {
+        if target_bytes == 0 {
+            return Vec::new();
+        }
+        let mut detached = Vec::new();
+        let mut selected_bytes = 0usize;
         let empty_ids: Vec<(u64, usize)> = self
             .slabs
             .iter()
@@ -1113,28 +1350,27 @@ impl PersistentPool {
             .map(|(&id, s)| (id, s.class_idx))
             .collect();
         for (id, class_idx) in empty_ids {
-            if before - self.mapped_bytes >= target_bytes {
+            if selected_bytes >= target_bytes {
                 break;
             }
             if let Some(slab) = self.slabs.remove(&id) {
                 self.slabs_by_class[class_idx].retain(|&sid| sid != id);
-                let range = LargeRange {
+                selected_bytes = selected_bytes.saturating_add(slab.physical_bytes);
+                detached.push(LargeRange {
                     va: slab.va,
                     reserved_bytes: slab.physical_bytes,
                     parts: vec![(slab.handle, slab.physical_bytes)],
-                };
-                if let Err(err) = self.release_idle_range(backend, range) {
-                    first_err.get_or_insert(err);
-                }
+                    zeroed: !slab.has_dirty_free_slots(),
+                });
             }
         }
         // Prefer smaller ranges for a limited request. Full drains never need sorting.
-        if target_bytes < before && before - self.mapped_bytes < target_bytes {
+        if target_bytes < self.mapped_bytes && selected_bytes < target_bytes {
             self.idle_large
                 .sort_unstable_by_key(|range| std::cmp::Reverse(range.physical_bytes()));
         }
         for i in (0..self.idle_large.len()).rev() {
-            if before - self.mapped_bytes >= target_bytes {
+            if selected_bytes >= target_bytes {
                 break;
             }
             let range = &self.idle_large[i];
@@ -1142,10 +1378,88 @@ impl PersistentPool {
                 continue;
             }
             let range = self.idle_large.swap_remove(i);
-            if let Err(err) = self.release_idle_range(backend, range) {
-                first_err.get_or_insert(err);
+            selected_bytes = selected_bytes.saturating_add(range.physical_bytes());
+            detached.push(range);
+        }
+        detached
+    }
+
+    /// Restore untouched detached ranges back into `idle_large` (e.g. when a concurrent stream
+    /// entered CUDA Graph capture before off-lock release could begin).
+    pub(crate) fn restore_detached_idle(&mut self, ranges: Vec<LargeRange>) {
+        self.idle_large.extend(ranges);
+    }
+
+    /// Commit accounting for ranges successfully unmapped off-lock and permanently quarantine any
+    /// range whose off-lock zeroing, synchronization, or unmap failed.
+    pub(crate) fn commit_detached_release(
+        &mut self,
+        released_bytes: usize,
+        released_parts: u64,
+        quarantined: Vec<LargeRange>,
+    ) {
+        self.mapped_bytes = self.mapped_bytes.saturating_sub(released_bytes);
+        self.unmaps += released_parts;
+        for range in quarantined {
+            self.quarantine(PendingKind::Large(range));
+        }
+    }
+
+    /// Check out all unzeroed (`zeroed == false`) free slots on partially-live `SmallSlab`s for
+    /// off-lock zeroing during [`crate::GpuMemoryManager::scrub_free_vram`].
+    ///
+    /// Increments `slab.outstanding_slots` for each checked-out slot so neither concurrent
+    /// allocations nor idle trimming can touch those slots while off-lock zeroing is in flight.
+    pub(crate) fn checkout_dirty_free_slots(
+        &mut self,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> Vec<CheckedOutDirtySlot> {
+        let mut out = Vec::new();
+        for (&slab_id, slab) in &mut self.slabs {
+            if !slab.has_dirty_free_slots() {
+                continue;
+            }
+            let mut kept = Vec::with_capacity(slab.free_slots.len());
+            for (slot_idx, zeroed) in slab.free_slots.drain(..) {
+                if zeroed {
+                    kept.push((slot_idx, true));
+                    continue;
+                }
+                let va = slab.va + (slot_idx * slab.slot_size) as u64;
+                if is_nccl_pinned(va, slab.slot_size) {
+                    kept.push((slot_idx, false));
+                    continue;
+                }
+                slab.outstanding_slots = slab.outstanding_slots.saturating_add(1);
+                out.push(CheckedOutDirtySlot {
+                    slab_id,
+                    slot_idx,
+                    va,
+                    bytes: slab.slot_size,
+                });
+            }
+            slab.free_slots = kept;
+        }
+        out
+    }
+
+    /// Return checked-out dirty free slots after off-lock zeroing (or permanently quarantine them
+    /// if zeroing/synchronization failed so potentially dirty/faulted slots are never reused).
+    pub(crate) fn checkin_scrubbed_free_slots(
+        &mut self,
+        slots: Vec<CheckedOutDirtySlot>,
+        quarantine: bool,
+    ) {
+        for slot in slots {
+            if quarantine {
+                self.quarantine(PendingKind::Small {
+                    slab_id: slot.slab_id,
+                    slot_idx: slot.slot_idx,
+                });
+            } else if let Some(slab) = self.slabs.get_mut(&slot.slab_id) {
+                slab.outstanding_slots = slab.outstanding_slots.saturating_sub(1);
+                slab.free_slots.push((slot.slot_idx, true));
             }
         }
-        (before - self.mapped_bytes, first_err)
     }
 }

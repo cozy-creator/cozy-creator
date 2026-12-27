@@ -38,8 +38,9 @@ pub use crate::adapters::{
     encode_f32_safetensors, inject_exact_trigger_token, load_checkpoint_lora_component,
     load_composed_checkpoint_loras, load_composed_pdd_adapters, load_pdd_overlay_from_checkpoint,
     load_peft_lora_from_checkpoint, load_safetensors_5d_latents_f32, parse_checkpoint_peft_lora,
-    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora, read_pdd_plan,
-    safetensors_read_i32, validate_lora_adapter_against_component, validate_lora_against_component,
+    parse_checkpoint_peft_lora_with_transforms, parse_safetensors_peft_lora,
+    read_checkpoint_component_alphas, read_pdd_plan, safetensors_read_i32,
+    validate_lora_adapter_against_component, validate_lora_against_component,
 };
 pub use crate::author_host::{
     DEFAULT_VRAM_SAMPLING_INTERVAL_MS, HostAuthorSession, RequestVramTelemetry,
@@ -58,6 +59,7 @@ pub use crate::diffusion::{
     STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedRefLatentRank, SupportedPolicies,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, build_rgb8_spatial_guides, bytes_to_vae_bf16_nchw,
+    bytes_to_vae_f16_nchw,
     canonical_f32_bits, compress_staged_ref_latents, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     encode_image_dit_prompt, enter_text_encode_stage, estimate_reference_tokens,

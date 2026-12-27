@@ -108,9 +108,15 @@ mod tests {
         assert!(goes.divided(Divided { same, segments: (1..=5).map(segment).collect(), ..Default::default() }));
 
         let mut start = 0;
+        let mut seen_seeds = std::collections::BTreeSet::new();
         for (n, end) in [294, 583, 872, 1161, 1450].into_iter().enumerate() {
             let (payload, files, words) = goes.go(true);
-            assert_eq!(payload["seed"], 7);
+            let expected_seed = api::calcifer::goes::segment_seed(7, n);
+            assert_eq!(payload["seed"], expected_seed);
+            if n == 0 {
+                assert_eq!(expected_seed, 7);
+            }
+            assert!(seen_seeds.insert(expected_seed), "go {n} reused seed {expected_seed}");
             let frames = (payload["duration_s"].as_f64().unwrap() * 24.0).round() as u32;
             assert_eq!(frames, end - start, "go {n}");
             assert_eq!((payload.contains_key("first_frame"), payload.contains_key("last_frame")), (n == 0, n == 4));

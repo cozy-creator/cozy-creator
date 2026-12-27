@@ -1111,6 +1111,7 @@ class MinimaxH3UpscaleRequest(TypedDict, total=False):
     prompt: PromptInput
     to: Literal["1080p", "1440p", "2160p"]
     denoise: float
+    seed: int | None
 
 
 class MinimaxH3ImageGenerateEditFrame(TypedDict, total=False):

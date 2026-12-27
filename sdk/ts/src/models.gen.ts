@@ -968,6 +968,7 @@ export interface MinimaxH3UpscaleRequest {
   prompt?: ModelPromptInput;
   to?: "1080p" | "1440p" | "2160p";
   denoise?: number;
+  seed?: number | null;
 }
 
 /** Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions. */

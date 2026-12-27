@@ -76,6 +76,7 @@ const WINDOWS_HOST_ALLOWLIST: &[&str] = &[
     "TEMP",
     "TMP",
     "CUDA_PATH",
+    "COZY_ZERO_VRAM_ON_FREE",
 ];
 
 /// Unix host loader variables kept when present so system/sidecar shared libraries resolve.
@@ -83,6 +84,7 @@ const UNIX_HOST_ALLOWLIST: &[&str] = &[
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
+    "COZY_ZERO_VRAM_ON_FREE",
 ];
 
 /// Handoff variables permitted in `configured` (`GpuConfig.environment`).
@@ -97,6 +99,7 @@ const CONFIGURED_ALLOWLIST: &[&str] = &[
     "TEMP",
     "TMP",
     "COZY_EXECUTOR_SCOPE",
+    "COZY_ZERO_VRAM_ON_FREE",
 ];
 
 /// Matches `CUDA_PATH_V<digits_and_underscores>` (e.g. `CUDA_PATH_V13_0`), never `CUDA_PATH_TOKEN`.
@@ -769,5 +772,30 @@ mod tests {
         let (differ, unreported) = single_seal.mismatches(&tampered);
         assert_eq!(differ, vec!["NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER"]);
         assert!(unreported.is_empty());
+    }
+
+    #[test]
+    fn seal_forwards_zero_vram_on_free_opt_in_across_unix_and_windows() {
+        let root = Path::new("/tmp/seal-zero-vram-test");
+        let seal = test_seal(root);
+        let host = BTreeMap::from([
+            ("COZY_ZERO_VRAM_ON_FREE".into(), "1".into()),
+            ("COZY_HOME".into(), "/tmp/should-not-leak".into()),
+        ]);
+        let configured = environment_for_os(&root.join("exec-home"), "", false);
+
+        let unix_env = seal.environment_from(&host, &configured, false);
+        assert_eq!(
+            unix_env.get("COZY_ZERO_VRAM_ON_FREE").map(String::as_str),
+            Some("1")
+        );
+        assert!(!unix_env.contains_key("COZY_HOME"));
+
+        let win_env = seal.environment_from(&host, &configured, true);
+        assert_eq!(
+            win_env.get("COZY_ZERO_VRAM_ON_FREE").map(String::as_str),
+            Some("1")
+        );
+        assert!(!win_env.contains_key("COZY_HOME"));
     }
 }

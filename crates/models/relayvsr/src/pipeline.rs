@@ -565,7 +565,7 @@ where
 
     let crop_h = src_h * 4;
     let crop_w = src_w * 4;
-    let emit_mode = if fitted.0 >= crop_w {
+    let emit_mode = if fitted.0 >= crop_w && fitted.1 >= crop_h {
         FlashDecodeOutputMode::CropBicubicHwc {
             crop_h,
             crop_w,
@@ -594,7 +594,8 @@ where
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
-    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?;
+    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?
+        .with_spill_parent(strassen_model::resolve_work_dir(req).ok());
     let mut flash_rope_cache = FlashRopeCache::new();
     let mut rng = DeterministicNoiseRng::new(options.seed);
     let mut keyframes_generated = 0usize;
