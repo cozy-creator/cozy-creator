@@ -16824,8 +16824,10 @@ impl LiveExecBackend {
                                 cv.add_residual_f16(out_ptr, a_ptr, b_ptr, numel, stream)
                             }
                             DType::F32 => {
-                                cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                if out_ptr != a_ptr {
+                                    cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                }
                                 cuda.ops()
                                     .add_f32_inplace(out_ptr, b_ptr, numel as i64, stream)
                             }
@@ -17801,8 +17803,10 @@ impl LiveExecBackend {
                 let base_ptr = in_ptr(0)?;
                 let upd_ptr = in_ptr(1)?;
                 let dst_ptr = ptr_of(&output_slices[0].1)?;
-                cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if dst_ptr != base_ptr {
+                    cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
                 let mut axis_starts = vec![0usize; base_desc.shape.len()];
                 let mut bound_cursor = 2usize;
                 for (&ax, &st) in axes.iter().zip(const_starts.iter()) {

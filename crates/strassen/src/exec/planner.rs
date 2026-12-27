@@ -295,7 +295,7 @@ fn allocate_arena_from_byte_lens(
     late_reads: &[(ValId, usize)],
     base_va: u64,
     align_bytes: u64,
-    pack_again: bool,
+    tight: bool,
 ) -> Result<ArenaLayout, PlanError> {
     if choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -485,6 +485,33 @@ fn allocate_arena_from_byte_lens(
                 root_iv.1 = root_iv.1.max(out_end);
             }
         }
+        // Last, as the passes above let values live longer: in a tight plan a result takes the place of an operand that nothing
+        // reads any more. Never that of an input or an output of the graph, nor of what a view of one lies in.
+        if tight {
+            let kept: std::collections::BTreeSet<ValId> =
+                graph_inputs.iter().chain(&graph_outputs).map(|&val| resolve_alias_root(val, &alias_of)).collect();
+            for (idx, node) in graph.nodes.iter().enumerate() {
+                let &[out] = node.outputs.as_slice() else { continue };
+                if alias_of.contains_key(&out) || graph_outputs.contains(&out) || graph.has_no_room(out, target) {
+                    continue;
+                }
+                let roots: Vec<ValId> = node.inputs.iter().map(|&val| resolve_alias_root(val, &alias_of)).collect();
+                let Some(&place) = node.op.may_write_over().iter().filter_map(|&at| roots.get(at)).find(|&place| {
+                    roots.iter().filter(|&root| root == place).count() == 1
+                        && !kept.contains(place)
+                        && !graph.has_no_room(*place, target)
+                        && value_byte_lens.get(&out) == value_byte_lens.get(place)
+                        && intervals.get(place).is_some_and(|&(_, end)| end == idx)
+                }) else {
+                    continue;
+                };
+                alias_of.insert(out, place);
+                let end = intervals.get(&out).map_or(idx, |&(_, end)| end);
+                if let Some(interval) = intervals.get_mut(&place) {
+                    interval.1 = interval.1.max(end);
+                }
+            }
+        }
     }
 
     // 2. Collect all allocation requests (values + non-zero per-op workspaces).
@@ -538,7 +565,7 @@ fn allocate_arena_from_byte_lens(
 
     // 3. Best-fit interval coloring in 1D checked byte space.
     let mut slices = place(&items, base_va, align_bytes)?;
-    if pack_again {
+    if tight {
         // Among values of about the same size, those that live longest first: short ones between them leave holes.
         let mut others = items.clone();
         others.sort_by_key(|item| (std::cmp::Reverse((item.len.max(1).ilog2(), item.last_use - item.first_def, item.len)), item.first_def));
@@ -608,8 +635,7 @@ fn allocate_arena_from_byte_lens(
         value_slices.insert(val, slice);
     }
 
-    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place
-    // `QkNormRope` outputs from their allocated roots.
+    // Materialize exact `(offset, len)` slices for zero-byte aliased `Reshape` / in-place outputs from their allocated roots.
     for &alias_val in alias_of.keys() {
         let root = resolve_alias_root(alias_val, &alias_of);
         let root_sl = value_slices.get(&root).copied().ok_or_else(|| {
@@ -1599,8 +1625,8 @@ pub struct PlanSearchPolicy {
     pub allow_single_slot: bool,
     pub allow_activation_striped: bool,
     /// For a step that has to fit in less than it would like: its quantized inputs lie in `QuantActScratch` alone, which
-    /// every plan then has, and the arena is packed in a second order as well and the smaller one taken. Any other step
-    /// keeps its plans, and saves the time.
+    /// every plan then has, results take the place of operands that nothing reads any more, and the arena is packed in a second
+    /// order as well and the smaller one taken. Any other step keeps its plans, and saves the time.
     pub tight: bool,
 }
 
