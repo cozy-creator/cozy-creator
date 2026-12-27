@@ -33,7 +33,7 @@ def frames(wal):
     while at + 24 + size <= len(b) and b[at + 8:at + 16] == salt: page, commit = struct.unpack(">II", b[at:at + 8]); out.append((page, commit)); at += 24 + size
     return out
 h = Home("home-mine", os.environ["COZY_MINE"]); h.start(); built(h, T / "mine" / "paint", "paint-mine"); vol = Small(T / "projects", 900); p = Project(h, "who", True); picture = T / "given.png"; picture.write_bytes(PNG + os.urandom(3_000_000))
-p.cozy("run", f"{T}/mine/paint/paint", "input=one", "--json"); vol.leave(.009)
+p.cozy("run", f"{T}/mine/paint/paint", "input=one", "--file", f"file={picture}", "--json"); vol.leave(.009)
 q = subprocess.Popen([h.binary, "run", f"{T}/mine/paint/paint", "input=four", "--file", f"file={picture}", "--json"], cwd=p.dir, env=h.env(), stdout=open(T / "out.txt", "w"), stderr=subprocess.STDOUT); time.sleep(20); say("asked:", q.poll(), (T / "out.txt").read_text()[-600:], [(r.get("number"), r.get("status"), r.get("waiting")) for r in p.runs() or []])
 dbs = [x for x in vol.at.rglob("*") if x.name in ("objects.sqlite3", "project.db")]; was = files(vol.at); saw = {x: rows(x) for x in dbs}; n = {x: len(frames(x.with_name(x.name + "-wal"))) if x.with_name(x.name + "-wal").exists() else 0 for x in dbs}
 for k in range(4):
