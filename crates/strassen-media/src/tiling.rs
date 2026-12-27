@@ -1692,7 +1692,7 @@ fn splitmix64(mut x: u64) -> u64 {
 }
 
 /// Deterministic SplitMix64 + Box-Muller `N(0, 1)` generator bit-identical to
-/// `strassen_components::fixture::DeterministicNormalRng`.
+/// `strassen::noise::DeterministicNormalRng`.
 struct PosteriorNormalRng {
     state: u64,
     spare: Option<f64>,
