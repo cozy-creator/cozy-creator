@@ -7,12 +7,12 @@ for turn in range(int(os.environ.get("TURNS", 3))):
         c, o = edit(h, p, "before"); check(f"{tag}: an edit is saved on the sound disk", c == 0, o)
         if going: w = p.cozy("run", f"{T}/pkg/module.wasm/spin", "input=spin", "--detach", "--json"); number = re.search(r'"number":(\d+)', w.out); number = number and number[1]; time.sleep(2); check(f"{tag}: the run goes", number and any(str(r.get("number")) == number and r.get("status") == "in_progress" for r in p.runs()), (w, p.runs()))
         o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=p.dir, env=h.env(), input=json.dumps({n: {"kind": "image", "rewriter": "off", "flux.3-klein/image": {"prompt": n}} for n in ("boat", "gull")}), text=True, capture_output=True); renders = subprocess.Popen([h.binary, "render", "boat", "gull"], cwd=p.dir, env=h.env(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        def waits(): return sorted(j.get("asset") or "" for j in ((p.cozy("status", "--json").json() or {}).get("board") or {}).get("jobs") or [])
+        def waits(): return sorted(n["name"] for n in (p.cozy("get", "--json").json() or {}).get("nodes") or [] if n["name"] in ("boat", "gull") and n.get("latest") in ("queued", "running"))
         for _ in range(40):
             if waits() == ["boat", "gull"]: break
             time.sleep(.5)
         check(f"{tag}: two renders wait", waits() == ["boat", "gull"], (o.stdout + o.stderr)[-300:]); renders.kill()
-        subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False); check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
+        c, o = edit(h, p, "again"); subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False); say(f"{tag}: the log has {log.stat().st_size} bytes"); check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
         c, o = edit(h, p, "refused"); say(f"{tag}: an edit while the disk refuses:", c, o[:200]); check(f"{tag}: the disk refused it", len(lost()) > seen and c != 0, (c, o))
         t = time.time(); q = p.lock(); say(f"{tag}: cozy lock: exit {q.code} in {q.ms:.0f} ms: {(q.out + q.err)[-500:].strip()}"); state = p.vault(); say(f"{tag}: the state after it:", {k: state.get(k) for k in ("state", "holding", "held_by", "next")})
         for _ in range(150):
