@@ -2772,6 +2772,54 @@ fn a_copy_made_ahead_is_worth_what_the_card_has() {
     }
 }
 
+/// A chat that grows gets tensors of its new size. The copies of the old ones go first, so there's room for the new ones: half as much again
+/// as the chat takes is enough.
+#[test]
+fn copies_of_a_chat_that_grew_make_way_for_the_new_ones() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 5.0);
+    let asks = |session: &mut AuthorSession, tokens: usize| {
+        let ids: Vec<u32> = (0..tokens).map(|n| 2 + (n * 7 % 13) as u32).collect();
+        let mut prompt = Tokens::from_ids(&ids);
+        prompt.turn_boundaries = vec![tokens - 2];
+        {
+            let mut host = host_of(session, &store, &names).with_authority_scope(Some("project:grows:chat".into()));
+            with_request(&mut host, |req| {
+                let mut chat = req.session("m").reusable();
+                say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 2, DraftPolicy::Off).unwrap();
+            });
+        }
+        while session.copy_chats_ahead() {}
+        // What copies are for: the state of the chat's last point, each tensor once.
+        let earlier = session.llm_prefix_cache.only_in_earlier_points(&[]);
+        let states = session.llm_prefix_cache.latest_first().into_iter().flat_map(|entry| entry.state.values());
+        states.filter(|tensor| !earlier.contains(&tensor.id())).map(|tensor| (tensor.id(), tensor.byte_len())).collect::<BTreeMap<_, _>>()
+    };
+    for engine in engines() {
+        let size = |state: &BTreeMap<u64, u64>| state.values().sum::<u64>();
+        let last = {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            let first = asks(&mut session, 40);
+            assert_eq!(saved_chats_bytes(), size(&first));
+            let last = asks(&mut session, 900);
+            assert!(first.keys().all(|id| !last.contains_key(id)), "it didn't grow");
+            assert_eq!(saved_chats_bytes(), size(&last), "none of the old ones is left");
+            size(&last)
+        };
+        forget_saved_chats("grows");
+
+        let mut session = session_with(Arc::clone(&engine), &store);
+        session.backend_mut().set_host_ram_tier_budget(varena::PinnedHostBudget::with_limit((last * 3 / 2) as usize));
+        asks(&mut session, 40);
+        asks(&mut session, 900);
+        assert_eq!(saved_chats_bytes(), last);
+        drop(session);
+        forget_saved_chats("grows");
+    }
+}
+
 /// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
 /// chat's project and those weights, until that project is locked or RAM is short.
 #[test]

@@ -752,8 +752,13 @@ impl DeviceTensorStore {
         self.idle_bytes_on_device(tensor).is_some_and(|bytes| bytes > 0) && !self.is_earlier_point(tensor.id) && !self.is_copied(tensor)
     }
 
-    pub(crate) fn is_copied(&self, tensor: &DeviceTensorId) -> bool {
+    fn is_copied(&self, tensor: &DeviceTensorId) -> bool {
         self.entries.get(&tensor.id).is_some_and(|entry| entry.copied)
+    }
+
+    /// Whether there is one that counts, and that hasn't made way since.
+    pub(crate) fn has_copy(&self, tensor: &DeviceTensorId) -> bool {
+        self.is_copied(tensor) && copies_ahead::has((self.store_id, tensor.id))
     }
 
     /// Makes one, in the place of the last one or where RAM is free. Says whether there is one now.
@@ -789,9 +794,14 @@ impl DeviceTensorStore {
         std::mem::take(&mut entry.copied).then(|| copies_ahead::take((self.store_id, tensor.id)))?
     }
 
-    /// Lets go of the copies of tensors that aren't here any more.
-    pub(crate) fn drop_old_copies(&self) {
-        copies_ahead::keep_only(self.store_id, |tensor| self.entries.contains_key(&tensor));
+    /// Lets go of the copies of tensors that aren't here any more, or that only earlier points of a chat have by now.
+    pub(crate) fn drop_old_copies(&mut self) {
+        for id in &self.earlier_points {
+            if let Some(entry) = self.entries.get_mut(id) {
+                entry.copied = false;
+            }
+        }
+        copies_ahead::keep_only(self.store_id, |tensor| self.entries.contains_key(&tensor) && !self.is_earlier_point(tensor));
     }
 
     #[inline]

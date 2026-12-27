@@ -1649,7 +1649,7 @@ impl AuthorSession {
         let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
         let store = self.backend.tensor_store();
         let entries = self.llm_prefix_cache.take_until(bytes, |tensor| store.idle_bytes_on_device(tensor));
-        let copied = entries.iter().flat_map(|entry| entry.state.values()).filter(|tensor| store.is_copied(tensor));
+        let copied = entries.iter().flat_map(|entry| entry.state.values()).filter(|tensor| store.has_copy(tensor));
         let copied: BTreeSet<u64> = copied.map(DeviceTensorId::id).collect();
         let mut tensors: BTreeMap<u64, InRam> = BTreeMap::new();
         // With room for only some, those used last are the likeliest to be asked on, and earlier points the least.
@@ -1685,12 +1685,12 @@ impl AuthorSession {
         if self.backend.process_group().is_some() || store.host_ram_budget().owed_bytes().0 > 0 {
             return false;
         }
+        // Those of a chat that has gone on since aren't worth their room any more, and the new ones need it.
+        self.backend.tensor_store_mut().drop_old_copies();
+        let store = self.backend.tensor_store();
         let entries = self.llm_prefix_cache.latest_first().into_iter().filter(|entry| !saved_chats::is_gone(entry));
         let next = entries.flat_map(|entry| entry.state.values().map(move |tensor| (entry, tensor))).find(|(_, tensor)| store.wants_copy(tensor));
-        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else {
-            store.drop_old_copies();
-            return false;
-        };
+        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else { return false };
         saved_chats::make_way();
         let copied = self.backend.copy_ahead(&tensor);
         if copied && saved_chats::is_gone(entry) {
