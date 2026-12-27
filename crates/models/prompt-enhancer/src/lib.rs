@@ -598,12 +598,14 @@ pub mod ops {
             None
         };
 
+        let asked = official_canonical.as_ref().unwrap_or(&canonical);
+
         // Owner decision (2026-12-25 / cl-1629): `official` uses the pipeline's declared native
         // rewriter when present and falls back cleanly to `qwen4` otherwise.
         let official_plan = match input.mode {
             prompt_enhancer::EnhancerMode::Official => resolve_official_plan(
                 input.target_model.as_deref(),
-                official_canonical.as_ref().unwrap_or(&canonical),
+                asked,
                 has_images,
                 input.checkpoint.as_deref(),
                 &input.loras,
@@ -670,7 +672,8 @@ pub mod ops {
                 cozy_plugin_spec::NativeOutputUnwrapSpec::Ph3Upsampler => {
                     let validated =
                         cozy_plugin_spec::ph3_upsampler::validate_ph3_upsampler_output(
-                            raw, has_images,
+                            raw,
+                            cozy_plugin_spec::ph3_upsampler::edits_picture_1(asked.is_edit(), asked.media.len()),
                         )
                         .ok_or_else(|| AuthorError::InvalidOp {
                             op: "enhance_invalid".into(),
@@ -1371,6 +1374,21 @@ N/A";
                 "malformed P-H3 upsampler edit output must be rejected for fallback: {bad:?}"
             );
         }
+
+        // A picture that's only used asks for no edit, and its answer needn't be one.
+        let mut plain = req.clone();
+        plain["prompt"] = json!("<Picture 1> reads in a cafe");
+        plain["media"][0]["role"] = json!("reference");
+        let answer = "<Picture 1> sits by the window of a small cafe and reads a paperback in warm afternoon light.";
+        let (ok_plain, calls) = run_enhance_with_mock(
+            plain,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({ "texts": [answer], "finish_reason": "stop" }),
+        );
+        let out: EnhanceOutput = serde_json::from_value(ok_plain.expect("no edit is asked for")).unwrap();
+        assert_eq!(out.prompt, answer);
+        assert_eq!(calls[0].payload["payload"]["prompt"], json!("<Picture 1>: <__media__><Picture 1> reads in a cafe"));
 
         // 4. Raw `images` without explicit `media` still emits inline `<Picture 1>: <__media__>Edit <Picture 1>. `.
         let raw_img_path = dir.path().join("raw.webp");
