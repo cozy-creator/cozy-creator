@@ -2788,9 +2788,13 @@ mod tests {
     /// Its noise came from the name of its input's folder, which is another one in every run.
     #[test]
     fn an_upscale_repeats_itself_with_its_seed() {
+        use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
         let seed_of = |folder: &str, seed: Value| {
-            let input = json!({ "video": format!("/{folder}/inputs/000-video"), "prompt": { "text": "A fox runs." }, "seed": seed });
-            let MinimaxH3PreparedRequest::Upscale(upscale) = prepare_upscale_request(&UpscaleInput::from_wire_value(input).unwrap()).unwrap() else { unreachable!() };
+            let mut input = UpscaleInput::from_wire_value(json!({ "video": "take", "prompt": { "text": "A fox runs." }, "seed": seed })).unwrap();
+            let file = std::path::PathBuf::from(format!("/{folder}/inputs/000-video"));
+            input.resolve_staged(&StagedInputs::new().with(ResolvedStagedMedia::from_path("take", MediaKind::Video, file.clone()))).unwrap();
+            let MinimaxH3PreparedRequest::Upscale(upscale) = prepare_upscale_request(&input).unwrap() else { unreachable!() };
+            assert_eq!(upscale.video, MediaSource::Staged(file));
             upscale.seed
         };
         assert_eq!((seed_of("one", json!(7)), seed_of("other", json!(7)), seed_of("one", json!(8))), (7, 7, 8));
