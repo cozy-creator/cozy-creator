@@ -2109,6 +2109,16 @@ mod tests {
         keys: crate::api::auth::Keys,
         encrypt_objects: api::config::EncryptObjects,
     ) -> (Router, Arc<Runs>) {
+        let (identity, runs) = test_machine(dir, worker_id, keys, encrypt_objects);
+        (router(Arc::new(identity), Arc::clone(&runs)), runs)
+    }
+
+    fn test_machine(
+        dir: &std::path::Path,
+        worker_id: &str,
+        keys: crate::api::auth::Keys,
+        encrypt_objects: api::config::EncryptObjects,
+    ) -> (MachineIdentity, Arc<Runs>) {
         let root = dir.join("root");
         let engine = root.join("var/lib/cozy/engine");
         let generations = engine.join("generations");
@@ -2154,7 +2164,7 @@ mod tests {
             boot_id: "boot-http-test-1".into(),
             keys,
         };
-        let identity = Arc::new(crate::api::MachineIdentity {
+        let identity = MachineIdentity {
             authority,
             cert_pem: String::new(),
             key_pem: String::new(),
@@ -2183,7 +2193,7 @@ mod tests {
             pairing: Arc::new(crate::machine::pair::PairingStore::new()),
             vault_store: None,
             remote_pair_listener: None,
-        });
+        };
         let runs = Arc::new(Runs {
             service,
             objects,
@@ -2194,7 +2204,23 @@ mod tests {
             wasm_memo: Default::default(),
             need_fetches: Default::default(),
         });
-        (router(identity, Arc::clone(&runs)), runs)
+        (identity, runs)
+    }
+
+    /// th-482: a rental that can't open its GPUs keeps its readiness facts to itself, so that no Hub calls it ready and charges for it.
+    #[test]
+    fn a_broken_rental_is_never_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut machine, _runs) =
+            test_machine(dir.path(), "worker", crate::api::auth::Keys::fixed(vec![]), api::config::EncryptObjects::Off);
+        machine.readiness.seal(br#"{"pod_boot_id":"b"}"#.to_vec()).unwrap();
+        let ready = |machine: &MachineIdentity| !crate::api::machine_status::identity_frame(machine).receipt.is_empty();
+        machine.authority.rental = true;
+        assert!(ready(&machine));
+        machine.broken = Some(v1::Broken { code: "gpus_unusable".into(), message: "its GPUs can't be opened".into() });
+        assert!(!ready(&machine));
+        machine.authority.rental = false;
+        assert!(ready(&machine), "this computer's machine has no Hub to accept it");
     }
 
     fn machine_cap(key: &api::machine::capability::MlDsa65Keypair, worker_id: &str) -> String {

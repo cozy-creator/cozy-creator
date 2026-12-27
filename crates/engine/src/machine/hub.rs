@@ -176,9 +176,9 @@ impl Hub {
         unreachable!("the last attempt returns")
     }
 
-    /// Ends this rental's allocation; acceptance is the Hub's 204.
-    pub(crate) async fn release(&self) -> Result<(), Refusal> {
-        let answer = self.client.release_worker_rental(&self.grant.worker_id).await;
+    /// Ends this rental's allocation, for `cause` if nothing can run here; acceptance is the Hub's 204.
+    pub(crate) async fn release(&self, cause: Option<&str>) -> Result<(), Refusal> {
+        let answer = self.client.release_worker_rental(&self.grant.worker_id, cause).await;
         self.heard(answer)
     }
 }
