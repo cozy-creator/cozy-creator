@@ -125,46 +125,6 @@ impl InferableParamSpec {
             default,
         })
     }
-
-    /// Format a compact single-line structural specification for the Qwen-4 system addendum.
-    pub fn format_prompt_line(&self) -> String {
-        let mut meta = vec![self.ty.clone()];
-        if !self.choices.is_empty() {
-            let vals: Vec<String> = self
-                .choices
-                .iter()
-                .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned))
-                .collect();
-            meta.push(format!("choices: {}", vals.join(" | ")));
-        }
-        match (self.min, self.max) {
-            (Some(lo), Some(hi)) => {
-                let lo_cmp = if self.min_exclusive { ">" } else { ">=" };
-                let hi_cmp = if self.max_exclusive { "<" } else { "<=" };
-                if !self.min_exclusive && !self.max_exclusive {
-                    meta.push(format!("range {lo}..={hi}"));
-                } else {
-                    meta.push(format!("{lo_cmp}{lo} and {hi_cmp}{hi}"));
-                }
-            }
-            (Some(lo), None) => {
-                meta.push(format!("{}{lo}", if self.min_exclusive { ">" } else { ">=" }));
-            }
-            (None, Some(hi)) => {
-                meta.push(format!("{}{hi}", if self.max_exclusive { "<" } else { "<=" }));
-            }
-            (None, None) => {}
-        }
-        if !self.allowed_ratios.is_empty() {
-            meta.push(format!("allowed: {}", self.allowed_ratios.join(" | ")));
-        } else if let (Some(lo), Some(hi)) = (self.min_ratio, self.max_ratio) {
-            meta.push(format!("ratio {lo}..={hi}"));
-        }
-        if let Some(def) = &self.default {
-            meta.push(format!("default={def}"));
-        }
-        format!("- {} ({})", self.name, meta.join(", "))
-    }
 }
 
 /// A setting of a call, as a rewriter read it from the person's words.

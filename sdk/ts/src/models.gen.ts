@@ -1063,7 +1063,7 @@ export interface PromptEnhancerEnhanceRequest {
   checkpoint?: string | null;
   /** Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot). */
   loras?: string[];
-  /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
+  /** The settings nobody set by hand, which the words may set (`{ name, type, choices?, min?, max?, default? }`). `params` in the answer holds what they do, each as `{ "value": …, "said": "the words that ask for it" }`; one whose words don't stand in the prompt is dropped. */
   inferable_params?: JsonValue[];
   /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
   seed?: number | null;

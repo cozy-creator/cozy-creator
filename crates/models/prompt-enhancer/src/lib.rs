@@ -598,9 +598,14 @@ pub mod ops {
             let mut rewrite = Some(req.spawn(QWEN4_ASK_OP, ask(&payload, &saved_files)));
             let mut params = BTreeMap::new();
             if let Some(answer) = about_size {
-                match size::read(answer.await?.raw_text(), &canonical.prompt, original, &inferable_specs) {
-                    Ok(read) => params = read,
-                    Err(_) => req.warn("aspect_ratio", "Qwen4's answer about the size and shape couldn't be read, so the usual ones go."),
+                let read = match answer.await {
+                    Ok(answer) => size::read(answer.raw_text(), &canonical.prompt, original, &inferable_specs).ok(),
+                    Err(canceled @ (AuthorError::Cancelled | AuthorError::ChildCancelled { .. })) => return Err(canceled),
+                    Err(_) => None,
+                };
+                match read {
+                    Some(read) => params = read,
+                    None => req.warn("aspect_ratio", "Qwen4's answer about the size and shape couldn't be read, so the usual ones go."),
                 }
             }
             if let Some(shape) = params.get("aspect_ratio").and_then(|read| read.value.as_str()) {
@@ -724,7 +729,8 @@ mod tests {
             // An answer held to a schema is the one about the size.
             let size = self.captured.lock().unwrap().last().is_some_and(|call| call.payload["payload"].get("schema").is_some());
             let body = if size { &response["size"] } else { response.get("again").filter(|_| again).unwrap_or(&response) }.to_string();
-            Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
+            let answered = if size && response["size"].is_null() { Err(AuthorError::ChildDispatch { code: "no_memory".into(), detail: "no room for a second chat".into() }) } else { Ok(body) };
+            Ok(PendingChild::ready(call_index, child_cancel, answered))
         }
     }
 
@@ -1074,6 +1080,12 @@ mod tests {
             assert_eq!(params.get("aspect_ratio").and_then(|read| read.value.as_str()), shape, "{words}");
             assert!(params.contains_key("megapixels"));
         }
+
+        // A question about the size that fails takes no rewrite with it.
+        let request = json!({"prompt": "a harbour, square", "target_model": "qwen-image-2/image", "inferable_params": sizes});
+        let (answer, _) = run_enhance_with_mock(request, StagedInputs::new(), spool.clone(), json!({"texts": ["A harbour at noon."], "finish_reason": "stop"}));
+        let answer: EnhanceOutput = serde_json::from_value(answer.unwrap()).unwrap();
+        assert_eq!((answer.prompt.as_str(), answer.params.len()), ("A harbour at noon.", 0));
 
         // An answer that can't be read, or whose words nobody wrote, sets nothing.
         for answer in [json!("fifteen"), json!({"aspect_ratio": {"said": "wide", "value": "16:9"}, "megapixels": null})] {

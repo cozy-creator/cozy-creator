@@ -986,7 +986,7 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loras: Option<Vec<String>>,
-    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    /// The settings nobody set by hand, which the words may set (`{ name, type, choices?, min?, max?, default? }`). `params` in the answer holds what they do, each as `{ "value": …, "said": "the words that ask for it" }`; one whose words don't stand in the prompt is dropped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
     /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).

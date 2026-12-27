@@ -7,6 +7,7 @@ use api::{
     calcifer::{Agreed, On, goes, project::{AutoRouteLora, AutoRouteProvenance, By, Called, Card, Clip, Pickup, Returned}},
     error::{ErrorInner, Kind},
     ids::RunId,
+    param_inference::Chosen,
 };
 use automerge::{AutoCommit, ObjId, ObjType, ROOT, ReadDoc as _, Value as AmValue, transaction::Transactable as _};
 use axum::{body::Bytes, extract::State, http::HeaderMap};
@@ -58,6 +59,10 @@ fn summed() -> chat::Summed {
     chat::Summed { summary, from: Some("take-0".into()), answer: true }
 }
 
+fn read() -> BTreeMap<String, Chosen> {
+    BTreeMap::from([("megapixels".into(), Chosen { value: json!(2), said: "as large as it is".into(), original: Some((1920, 1080)), nearest: true })])
+}
+
 fn turn() -> chat::Turn {
     let did = chat::Did {
         output: "Read it.".into(), said: "Read pier".into(), failed: true, file: Some(chat::Looked { name: "pier".into(), kind: "image".into(), sha256: sha('2') }),
@@ -90,14 +95,14 @@ fn version(number: u32) -> Version {
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
         clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
         without: vec![Without { piece: "part_2".into(), why: "no version yet".into(), absent: true }], warnings: vec!["Soft.".into()], text: Some(format!("A lamp, {number}")),
-        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: BTreeMap::from([("steps".into(), json!(8))]), failure: Some(refusal()),
+        fields: Some(Map::from_iter([("prompt".into(), json!("A lamp"))])), routed: Some(routed), inferred_params: read(), failure: Some(refusal()),
     }
 }
 
 fn boxes() -> Vec<Boxed> {
     let rewrite = EnhancedPrompt {
         prompt: Some("A brass lamp glows in sea fog.".into()), negative_prompt: Some("rain".into()), active: true, basis: Some("0123".into()), rewriter: Some("qwen4".into()),
-        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: BTreeMap::from([("steps".into(), json!(8))]),
+        rewriter_label: Some("Qwen-4".into()), checkpoint: Some("qwen4".into()), reused: Some(true), timing_ms: Some(7), inferred_params: read(),
     };
     let timeline = json!({
         "version": 1, "fps": {"num": 24, "den": 1}, "frames": 240, "source": {"at": 0, "in": 0, "out": 120, "take_id": "take-1", "sha256": sha('1')},

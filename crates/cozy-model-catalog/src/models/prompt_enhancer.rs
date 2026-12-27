@@ -67,7 +67,7 @@ pub struct EnhanceInput {
     /// Optional LoRA references for the underlying rewriter (e.g. official rewriter LoRA slot).
     #[cozy(default, max_length = 16)]
     pub loras: Vec<String>,
-    /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
+    /// The settings nobody set by hand, which the words may set (`{ name, type, choices?, min?, max?, default? }`). `params` in the answer holds what they do, each as `{ "value": …, "said": "the words that ask for it" }`; one whose words don't stand in the prompt is dropped.
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
     /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
