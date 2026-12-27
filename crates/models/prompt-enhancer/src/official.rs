@@ -4,7 +4,7 @@
 use api::canonical_prompt::CanonicalPrompt;
 use cozy_plugin_spec::{
     ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat,
-    SlotSpec,
+    SlotSpec, ph3_upsampler::edits_picture_1,
 };
 use serde_json::{Map, Value};
 
@@ -265,7 +265,9 @@ pub fn format_official_prompts(
                 out.push_str(&item_template.replace("{n}", &m.slot.to_string()));
             }
             let trimmed = draft.trim();
-            if let Some(prefix) = draft_prefix {
+            if let Some(prefix) = draft_prefix
+                && edits_picture_1(canonical.is_edit(), canonical.media.len())
+            {
                 let lead = prefix.trim_end();
                 if !trimmed.starts_with(lead) && !trimmed.starts_with("subject_definitions:") {
                     out.push_str(prefix);
@@ -567,5 +569,11 @@ mod tests {
             already_prefixed.user,
             "<Picture 1>: <__media__>Edit <Picture 1>. add falling snow"
         );
+
+        // `<name>` only uses a picture (#4806).
+        let mut plain = mk("<Picture 1> reads in a cafe", 1);
+        plain.media[0].role = "reference".into();
+        let plain = resolve_official_plan(Some("p-h3-image/generate"), &plain, true, None, &[]).unwrap();
+        assert_eq!(plain.user, "<Picture 1>: <__media__><Picture 1> reads in a cafe");
     }
 }

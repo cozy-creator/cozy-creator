@@ -528,7 +528,7 @@ pub enum NativeUserFormat {
         sep: &'static str,
     },
     /// Prepend one `item_template` (`{n}` = 1..=image_count) per attached image inline before
-    /// optional `draft_prefix` and `{draft}` (matching `p-h3-image/upsampler.py:84-87`).
+    /// `{draft}` (matching `p-h3-image/upsampler.py:84-87`), with `draft_prefix` between them if it edits a picture.
     MediaHeaderPrefix {
         item_template: &'static str,
         draft_prefix: Option<&'static str>,
