@@ -3497,7 +3497,12 @@ mod cl1495_fast_package_calls_tests {
                         "module": "fast_demo",
                         "export": "echo",
                         "schema_hash": "1122334455667788",
-                        "request": { "fields": [{ "name": "text", "type": "str" }] },
+                        "request": { "fields": [
+                            { "name": "text", "type": "str" },
+                            { "name": "prompt", "wire": "optional", "default": "", "type": { "prompt": {
+                                "kinds": ["image"], "labels": [{ "as": "image {n}" }], "promote_edit_to_front": true
+                            } } }
+                        ] },
                         "result": { "fields": [{ "name": "reply", "type": "str" }] },
                         "models": []
                     }
@@ -3630,6 +3635,20 @@ mod cl1495_fast_package_calls_tests {
             self.calls.stop(&self.service.engine);
             let _ = self.service.force_stop();
         }
+    }
+
+    /// What a package calls hears its pictures by its own labels, however the caller's prompt names them (cl-1807).
+    #[test]
+    fn a_called_model_hears_pictures_by_its_labels() {
+        let fx = FastCallFixture::new();
+        let Some(Request::ChildCall(mut call)) = fx.child_call_frame(1, 0, "").request else { unreachable!() };
+        let prompt = json!({"text": "<edit:falls> at night, with the boat of <Red_Boat>.", "references": [{"key": "red-boat"}, {"name": "falls"}]});
+        call.payload = json!({"payload": {"text": "", "prompt": prompt}, "models": {}}).to_string();
+        let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
+        let heard = &fx.wait_child_ready(&child).invocation.input["prompt"];
+        assert_eq!(heard["text"], "image 1 at night, with the boat of image 2.");
+        assert_eq!(heard["references"], json!([{"key": "falls", "role": "edit"}, {"key": "red-boat"}]));
+        fx.stop();
     }
 
     #[test]
