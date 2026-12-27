@@ -32,7 +32,7 @@ use crate::exec::graph::{TensorDesc, ValId};
 use crate::exec::planner::ResidencyMode;
 
 #[cfg(feature = "cuda")]
-use crate::cuda_ffi::{ContextHandle, CuDevicePtr, CudaDriver, DeviceBuf, PinnedHostBuf, RamToLock};
+use crate::cuda_ffi::{ContextHandle, CuDevicePtr, CudaDriver, DeviceBuf, InitProof, PinnedHostBuf, RamToLock, UninitByteSlice};
 #[cfg(feature = "cuda")]
 use crate::engine::CudaEngineInner;
 
@@ -342,8 +342,12 @@ enum Bytes {
 impl HostBytes {
     /// `len` page-locked bytes, if the machine has room for them. Who asks has them in the budget.
     pub(crate) fn lock(driver: &Arc<CudaDriver>, context: ContextHandle, len: usize) -> Option<Self> {
+        Self::lock_filled(driver, context, len, |ram| ram.zero())
+    }
+
+    fn lock_filled(driver: &Arc<CudaDriver>, context: ContextHandle, len: usize, fill: fn(UninitByteSlice<'_>) -> InitProof) -> Option<Self> {
         let mut ram = RamToLock::counted_elsewhere(len)?;
-        let filled = ram.as_uninit().zero();
+        let filled = fill(ram.as_uninit());
         let locked = driver.push_context(context).and_then(|_current| ram.lock(Arc::clone(driver), filled));
         locked.map(|locked| Self(Bytes::Locked(locked))).inspect_err(|err| tracing::info!("RAM isn't page-locked: {err}")).ok()
     }
@@ -354,6 +358,27 @@ impl HostBytes {
 
     pub(crate) fn locked_mut(&mut self) -> Option<&mut PinnedHostBuf> {
         if let Bytes::Locked(locked) = &mut self.0 { Some(locked) } else { None }
+    }
+}
+
+impl HostBytes {
+    /// `len` bytes for what is kept of a chat: page-locked ones. `None` if there are none to be had.
+    pub(crate) fn for_chat(engine: &Engine, len: usize) -> Option<Self> {
+        #[cfg(feature = "cuda")]
+        if let Ok(cuda) = engine.cuda_inner() {
+            return Self::lock_filled(&cuda.driver_arc(), cuda.context_handle(), len, zero_by_threads);
+        }
+        let _ = engine;
+        cfg!(test).then(|| vec![0; len].into())
+    }
+
+    /// Whether they are such bytes. Without a card only this crate's own tests have some.
+    fn is_for_chat(&self) -> bool {
+        match &self.0 {
+            Bytes::Ordinary(_) => cfg!(test),
+            #[cfg(feature = "cuda")]
+            Bytes::Locked(_) => true,
+        }
     }
 }
 
@@ -414,7 +439,8 @@ pub(crate) fn now() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed)
 }
 
-/// A tensor of the host-RAM tier without a store. Nobody needs it just then, so its RAM is [spare](varena::PinnedHostBudget::gives_way).
+/// Something of a saved chat without a store, mostly a tensor, in [RAM for that](HostBytes::for_chat). Nobody needs it just then, so that RAM is
+/// [spare](varena::PinnedHostBudget::gives_way).
 pub(crate) struct InRam {
     desc: TensorDesc,
     bytes: Arc<HostBytes>,
@@ -423,10 +449,29 @@ pub(crate) struct InRam {
 }
 
 impl InRam {
-    /// Zeroes, if the budget has room for them beside everything else.
-    pub(crate) fn zeros(desc: TensorDesc, len: usize, budget: &Arc<varena::PinnedHostBudget>) -> Option<Self> {
-        let reservation = budget.try_reserve_spare(len, false)?;
-        Some(Self { desc, bytes: Arc::new(zeros_in_ram(len).into()), reservation, touch_seq: now() })
+    /// Zeroes, if the budget has room for them. With `takes_place`, what's spare already makes way.
+    fn zeros(engine: &Engine, desc: TensorDesc, len: usize, budget: &Arc<varena::PinnedHostBudget>, takes_place: bool) -> Option<Self> {
+        let reservation = budget.try_reserve_spare(len, takes_place)?;
+        Some(Self { desc, bytes: Arc::new(HostBytes::for_chat(engine, len)?), reservation, touch_seq: now() })
+    }
+
+    /// The tokens of a chat. With `takes_place`, what's spare already makes way.
+    pub(crate) fn tokens(engine: &Engine, tokens: &[u32], budget: &Arc<varena::PinnedHostBudget>, takes_place: bool) -> Option<Self> {
+        let desc = TensorDesc::contiguous([tokens.len()], crate::exec::graph::DType::I32);
+        let mut kept = Self::zeros(engine, desc, size_of_val(tokens), budget, takes_place)?;
+        let bytes = Arc::get_mut(&mut kept.bytes)?;
+        bytes.chunks_exact_mut(4).zip(tokens).for_each(|(at, token)| at.copy_from_slice(&token.to_le_bytes()));
+        Some(kept)
+    }
+
+    pub(crate) fn as_tokens(&self) -> Vec<u32> {
+        self.bytes.as_chunks().0.iter().map(|&token| u32::from_le_bytes(token)).collect()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn for_test(len: usize, budget: &Arc<varena::PinnedHostBudget>) -> Option<Self> {
+        let desc = TensorDesc::contiguous([len], crate::exec::graph::DType::U8);
+        Some(Self { desc, bytes: Arc::new(vec![0u8; len].into()), reservation: budget.try_reserve_spare(len, false)?, touch_seq: now() })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -434,21 +479,22 @@ impl InRam {
     }
 }
 
-/// `len` zeroes whose memory is there already. The system gives memory a page at a time as each is first written: from one thread that takes
-/// three times as long as the copy from the card that follows (4 GB: 3.4 s, and 1.1 s with eight).
-fn zeros_in_ram(len: usize) -> Vec<u8> {
-    const PAGE: usize = 4 << 10;
-    let mut bytes = vec![0u8; len];
+/// Several threads fill it. The system gives memory a page at a time as each is first written, which takes one of them three times as long as
+/// the copy from the card that follows (4 GB: 3.4 s, and 1.1 s with eight).
+#[cfg(feature = "cuda")]
+fn zero_by_threads(ram: UninitByteSlice<'_>) -> InitProof {
     let threads = std::thread::available_parallelism().map_or(1, |all| all.get().min(8));
-    let part = len.div_ceil(threads).max(1 << 20);
-    if len > part {
-        std::thread::scope(|scope| {
-            for part in bytes.chunks_mut(part) {
-                scope.spawn(move || part.chunks_mut(PAGE).for_each(|page| page[0] = std::hint::black_box(0)));
-            }
-        });
-    }
-    bytes
+    let part = ram.len().div_ceil(threads).max(1 << 20);
+    std::thread::scope(|scope| {
+        let (mut rest, mut parts) = (ram, vec![]);
+        while rest.len() > part {
+            let (one, more) = rest.split_at(part);
+            parts.push(scope.spawn(move || one.zero()));
+            rest = more;
+        }
+        let last = rest.zero();
+        parts.into_iter().map(|part| part.join().expect("it only writes")).fold(last, InitProof::combine)
+    })
 }
 
 impl TensorBacking {
@@ -498,7 +544,7 @@ fn validate_write_slice_run_bounds(
 pub(crate) const TRAVELLING: &str = "what_travels_with_blocks";
 
 /// RAM for a tensor that leaves the device, and its bytes, if a [copy](copies_ahead) was made before.
-pub(crate) type RamToLeaveFor = (varena::PinnedHostReservation, Option<Arc<HostBytes>>);
+type RamToLeaveFor = (varena::PinnedHostReservation, Option<Arc<HostBytes>>);
 
 /// See [`DeviceTensorStore::ram_for`].
 pub(crate) struct RamForTensor {
@@ -738,15 +784,6 @@ impl DeviceTensorStore {
         Ok((reserved?, copy))
     }
 
-    /// The same for one that leaves without its store.
-    pub(crate) fn ram_to_leave_store_for(&mut self, tensor: &DeviceTensorId) -> Option<RamToLeaveFor> {
-        if let Some(copy) = self.take_copy(tensor) {
-            return Some((copy.reservation, Some(copy.bytes)));
-        }
-        let len = usize::try_from(tensor.byte_len()).ok()?;
-        Some((self.host_ram_budget.try_reserve_spare(len, !self.is_earlier_point(tensor.id))?, None))
-    }
-
     /// Whether a [copy](copies_ahead) of it would save time when its model leaves the card. An earlier point of a chat isn't worth one.
     pub(crate) fn wants_copy(&self, tensor: &DeviceTensorId) -> bool {
         self.idle_bytes_on_device(tensor).is_some_and(|bytes| bytes > 0) && !self.is_earlier_point(tensor.id) && !self.is_copied(tensor)
@@ -761,13 +798,13 @@ impl DeviceTensorStore {
         self.is_copied(tensor) && copies_ahead::has((self.store_id, tensor.id))
     }
 
-    /// Makes one, in the place of the last one or where RAM is free. Says whether there is one now.
-    pub(crate) fn copy_ahead(&mut self, engine: &Engine, tensor: &DeviceTensorId) -> bool {
+    /// Makes one, in the place of the last one or where RAM is free; with `takes_place`, others' make way. Says whether there is one now.
+    pub(crate) fn copy_ahead(&mut self, engine: &Engine, tensor: &DeviceTensorId, takes_place: bool) -> bool {
         let of = (self.store_id, tensor.id);
         let Some(entry) = self.entries.get_mut(&tensor.id).filter(|entry| entry.is_idle()) else { return false };
         let len = entry.byte_len as usize;
         let last = copies_ahead::take(of).filter(|last| last.len() == len);
-        let Some(mut copy) = last.or_else(|| InRam::zeros(entry.desc.clone(), len, &self.host_ram_budget)) else { return false };
+        let Some(mut copy) = last.or_else(|| InRam::zeros(engine, entry.desc.clone(), len, &self.host_ram_budget, takes_place)) else { return false };
         let Some(to) = Arc::get_mut(&mut copy.bytes) else { return false };
         entry.copied = match &entry.backing {
             #[cfg(feature = "cuda")]
@@ -781,12 +818,26 @@ impl DeviceTensorStore {
             }
             TensorBacking::HostRamTier { .. } => false,
         };
-        #[cfg(not(feature = "cuda"))]
-        let _ = engine;
         if entry.copied {
             copies_ahead::keep(of, copy);
         }
         entry.copied
+    }
+
+    /// Takes a tensor that only saved chats have out of the store and into RAM, by its copy if there is one. `None`: there's no RAM for it, or it
+    /// isn't [RAM for chats](HostBytes::for_chat); it's still here then.
+    pub(crate) fn take_to_ram(&mut self, engine: &Engine, tensor: &DeviceTensorId) -> Option<InRam> {
+        if self.idle_bytes_on_device(tensor)? == 0 {
+            return self.take_from_ram(tensor);
+        }
+        // An earlier point of a chat takes no other's place.
+        let copy = self.take_copy(tensor).or_else(|| {
+            let made = self.copy_ahead(engine, tensor, !self.is_earlier_point(tensor.id));
+            made.then(|| self.take_copy(tensor))?
+        })?;
+        let entry = self.entries.remove(&tensor.id)?;
+        self.resident_tensor_bytes = self.resident_tensor_bytes.saturating_sub(entry.byte_len);
+        Some(InRam { touch_seq: entry.touch_seq, ..copy })
     }
 
     fn take_copy(&mut self, tensor: &DeviceTensorId) -> Option<InRam> {
@@ -1144,9 +1195,12 @@ impl DeviceTensorStore {
         }
     }
 
-    /// Takes a tensor out of the store, if it's in the host-RAM tier. Whoever has a handle of it has nothing then.
-    pub(crate) fn take_from_ram(&mut self, handle: &DeviceTensorId) -> Option<InRam> {
-        self.is_in_host_ram_tier(handle).ok().filter(|in_ram| *in_ram)?;
+    /// The same for one that's in the host-RAM tier. Whoever has a handle of it has nothing then.
+    fn take_from_ram(&mut self, handle: &DeviceTensorId) -> Option<InRam> {
+        let TensorBacking::HostRamTier { bytes, .. } = &self.entries.get(&handle.id)?.backing else { return None };
+        if !bytes.is_for_chat() {
+            return None;
+        }
         let entry = self.entries.remove(&handle.id)?;
         self.host_ram_tier_bytes = self.host_ram_tier_bytes.saturating_sub(entry.byte_len);
         match entry.backing {
@@ -1338,7 +1392,7 @@ impl DeviceTensorStore {
     }
 
     /// Moves it into RAM that is `reserved` for it. It isn't there yet.
-    pub(crate) fn move_to_ram_cpu(&mut self, handle: &DeviceTensorId, (reserved, copy): RamToLeaveFor) -> Result<u64, ExecError> {
+    fn move_to_ram_cpu(&mut self, handle: &DeviceTensorId, (reserved, copy): RamToLeaveFor) -> Result<u64, ExecError> {
         self.validate_handle(handle, None, None, "move_to_ram_cpu")?;
         let byte_len = self.entries[&handle.id].byte_len;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
@@ -1412,7 +1466,7 @@ impl DeviceTensorStore {
 
     /// Moves it into RAM that is `reserved` for it. It isn't there yet.
     #[cfg(feature = "cuda")]
-    pub(crate) fn move_to_ram_cuda(
+    fn move_to_ram_cuda(
         &mut self,
         cuda: &CudaEngineInner,
         handle: &DeviceTensorId,
@@ -1422,7 +1476,10 @@ impl DeviceTensorStore {
         let byte_len = self.entries[&handle.id].byte_len;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         let read = || -> Result<_, ExecError> {
-            let mut bytes = zeros_in_ram(reserved.bytes());
+            let len = reserved.bytes();
+            // So a saved chat can go on lying there once its model leaves.
+            let locked = entry.is_idle().then(|| HostBytes::lock_filled(&cuda.driver_arc(), cuda.context_handle(), len, zero_by_threads)).flatten();
+            let mut bytes = locked.unwrap_or_else(|| vec![0; len].into());
             match &entry.backing {
                 TensorBacking::CudaDevice(buf) => {
                     buf.download_sync(&mut bytes, cuda.compute_stream()).map_err(|e| map_strassen_err("evict_to_host_ram_cuda_dtoh", byte_len, e))?;
@@ -1430,7 +1487,7 @@ impl DeviceTensorStore {
                 TensorBacking::CpuResident(arc) => bytes.copy_from_slice(arc),
                 TensorBacking::HostRamTier { .. } => {}
             }
-            Ok(Arc::new(bytes.into()))
+            Ok(Arc::new(bytes))
         };
         if matches!(entry.backing, TensorBacking::HostRamTier { .. }) {
             return Ok(0);
