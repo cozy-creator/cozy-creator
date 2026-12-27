@@ -384,6 +384,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/segments", post(divide::divide_shot))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
+        .route("/v1/projects/{id}/assets/{name}/as-written", post(as_written))
         .route("/v1/projects/{id}/assets/{name}/work", post(chat_work::say))
         .route("/v1/projects/{id}/assets/{name}/messages", post(chat_line::add))
         .route("/v1/projects/{id}/assets/{name}/messages/{take}", get(chat_line::read).patch(chat_line::change))
@@ -4446,6 +4447,7 @@ fn queue(project: &Project, walk: &folder::WalkFile) -> Vec<Queued> {
             NoRoom {
                 line: placement::no_room_line(short, "render"), why, detail, ways: placement::no_room_ways(short, "render"),
                 short: if waits { String::new() } else { ::api::room::bytes(short.short_bytes) }, machine: short.machine.to_string(), models,
+                rewriter: short.roomless.as_ref().and_then(|disk| disk.spared()),
             }
         });
         let no_machine = held.filter(|offer| offer.short_bytes == 0).map(|offer| NoMachine { needs: offer.needs().into(), line: placement::unable_line(offer, "render") });
@@ -4469,6 +4471,23 @@ fn queued_now(project: &Project, ask: &str) -> Vec<QueuedNow> {
         .filter(|&(_, &id)| graph.jobs[id].ask == ask)
         .map(|(at, &id)| QueuedNow { name: graph.jobs[id].asset.clone(), ahead: open[..at].iter().take(AHEAD_SAID).map(|&ahead| graph.jobs[ahead].asset.clone()).collect() })
         .collect()
+}
+
+/// `POST /v1/projects/{id}/assets/{name}/as-written`: its renders that wait for disk space go without their prompt's rewriter, with the
+/// prompt as it was written: it needs no room then, or can be removed for theirs. The box's own choice stays, so its next render asks for
+/// a rewrite again (cl-1762).
+async fn as_written(State(api): State<Arc<Api>>, Path((id, name)): Path<(String, String)>) -> Result<StatusCode, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let waiting: HashSet<String> = {
+        let walker = project.walker.lock().expect("walker lock");
+        let short = |key: &String| walker.quotables.get(key).is_some_and(|quoted| quoted.rewrite.is_some()) || walker.unable.get(key).is_some_and(|held| held.offer.short_bytes > 0);
+        let waits = |job: &&walker::Job| name_key(&job.asset) == name_key(&name) && short(&job.key);
+        walker.graph.jobs.iter().filter(waits).map(|job| job.key.clone()).collect()
+    };
+    let takes = |walk: &mut folder::Owed| walk.asks.iter_mut().flat_map(|ask| &mut ask.takes).filter(|take| waiting.contains(&take.key)).for_each(|take| take.no_enhance = true);
+    project.folder.update_walk(|walk| takes(&mut walk.walk)).map_err(Refusal)?;
+    project.asked.notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/projects/{id}/cancel`: the names' queued work dropped and their runs canceled, as `cozy run cancel` does. `all` is
@@ -5164,7 +5183,7 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
         true => files_bytes(&package, &renderer.function, &Value::Null, []),
         false => 0,
     };
-    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![] };
+    let job = placement::Job { key, target: renderer.target(), function: package.estimated(&renderer.function), models, size, goes, gpus: 0, files_bytes, disk: None, gpu, priority: v1::Priority::default(), on, scope, source: None, cost, preferred_machines: vec![], rewrite: None };
     Ok((job, package))
 }
 
@@ -6371,6 +6390,12 @@ impl Walk {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let pending: HashSet<&str> = walk.pending.iter().map(|(key, pending)| pending.job_of(key)).collect();
             walker.quotables.retain(|key, _| pending.contains(key.as_str()) || kept(key));
+            // A rewrite refused for want of room holds its render only while the same is to rewrite it.
+            for unsent in &unsent {
+                if let Some(quoted) = walker.quotables.get_mut(&unsent.key) {
+                    quoted.rewrite = quoted.rewrite.take().filter(|rewrite| rewrite.mode == unsent.rewriter);
+                }
+            }
             walker.quotables.clone()
         };
         let jobs: Vec<(usize, placement::Job)> = (unsent.iter().enumerate())
@@ -6425,10 +6450,13 @@ impl Walk {
         // What each function never ran on a machine is timed by its release's benchmarks there (cl-1024).
         placement::benched(&api, jobs.iter().map(|(_, job)| job).chain(ahead.iter().map(|(_, job)| job)), pictures.iter_mut());
         let position: HashMap<usize, usize> = jobs.iter().enumerate().map(|(at, (unsent_at, _))| (unsent[*unsent_at].id, at)).collect();
-        let mut planned = vec![];
+        let (mut planned, mut rewrites) = (vec![], vec![]);
         for (at, job) in &jobs {
             let unsent = &unsent[*at];
-            let machines: Vec<usize> = job.on.iter().filter_map(|on| plan::index(&pictures, on)).collect();
+            // One held for its rewriter has no place in the plan, or what it won't download yet would be missing for the others.
+            let rewrite = placement::rewrite_without_room(job, &pictures, now);
+            let machines: Vec<usize> = job.on.iter().filter(|_| rewrite.is_none()).filter_map(|on| plan::index(&pictures, on)).collect();
+            rewrites.push(rewrite);
             let mut priors = vec![];
             for &m in &machines {
                 priors.push(placement::prior(&api, &pictures[m], job).await);
@@ -6458,7 +6486,7 @@ impl Walk {
         // What a job none of whose machines can run it says, once each time it changes (cl-1175, cl-1279).
         let (mut roomless, mut rooms) = (vec![], false);
         let mut walker = self.project.walker.lock().expect("walker lock");
-        for ((at, job), placement) in jobs.iter().zip(placed) {
+        for (((at, job), placement), rewrite) in jobs.iter().zip(placed).zip(rewrites) {
             let unsent = &unsent[*at];
             // It may go elsewhere now: what held it back is no longer so (cl-1676).
             if walker.unable.get(&unsent.key).is_some_and(|held| held.on != job.on) {
@@ -6485,8 +6513,9 @@ impl Walk {
                 // None of its machines can run it: no room for its weights (cl-1175, Paul 11-17: "stop them from trying to download
                 // models they cannot fit"), or no GPU where nothing measured says it runs without one (cl-1279). It waits here, nothing
                 // of it sent, until one can, or a rental comes; said once, at its turn. Until then it's on its box.
-                if let Some(offer) = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on))) {
-                    let offer = &placement::keeping(offer, &crate::enhance::rewriters(&unsent.rewriter, &unsent.with));
+                let unable = placement::unable(&placement.offers).filter(|_| unsent.ready || !job.on.iter().any(|on| able(&on)))
+                    .map(|offer| placement::keeping(offer, &crate::enhance::rewriters(&unsent.rewriter, &unsent.with)));
+                if let Some(offer) = rewrite.as_ref().or(unable.as_ref()) {
                     let was = walker.unable.remove(&unsent.key);
                     let said_already = was.as_ref().is_some_and(|was| was.said);
                     let held = HeldBack { offer: offer.clone(), on: job.on.clone(), said: unsent.ready || said_already };
@@ -6495,7 +6524,7 @@ impl Walk {
                         walker.waiting.remove(&unsent.key);
                         if !said_already {
                             if named {
-                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(&placement.offers));
+                                info!("{dir}: {} waits for a machine that can run it: {}", unsent.key, said(rewrite.as_ref().map_or(&placement.offers[..], std::slice::from_ref)));
                             }
                             let ways = if held.offer.short_bytes > 0 { placement::ways_out(&held.offer, now_ms()) } else { String::new() };
                             roomless.push(Told::Warning { message: format!("{}: {}{ways}", unsent.asset, held.line()), name: Some(unsent.asset.clone()) });
@@ -6553,7 +6582,7 @@ impl Walk {
                 crate::private_io::diagnose(&self.folder().dir, || format!("{} goes to {}: {quoted}", unsent.key, chosen.machine));
             }
             // Elsewhere for a disk without room for it, as its machines quote it now or as it waited for room: said in a line, once.
-            let short = placement::roomless(&placement.offers).or(was_held.as_ref().filter(|held| held.short_bytes > 0)).filter(|short| short.machine != chosen.machine);
+            let short = placement::roomless(&placement.offers).or(was_held.as_ref().filter(|held| held.short_bytes > 0 && !held.roomless.as_ref().is_some_and(|disk| disk.rewriter.is_some()))).filter(|short| short.machine != chosen.machine);
             if let Some(short) = short.filter(|_| was_held.is_some() || walker.placed.get(&unsent.key).is_none_or(|was| was.soonest.machine != chosen.machine)) {
                 let message = format!("{}: {}", unsent.asset, placement::elsewhere_line(short, &chosen.machine, "render"));
                 roomless.push(Told::Said { message, name: Some(unsent.asset.clone()) });
@@ -6652,6 +6681,39 @@ impl Walk {
         let api = self.host.api();
         let room = |on: &On| api.machines.frame(&on.to_string()).and_then(|frame| frame.files_memory_bytes);
         walker.placed.get(key).is_some_and(|placed| placed.offers.iter().any(|offer| offer.fits && room(&offer.machine).is_some_and(|room| bytes > room)))
+    }
+
+    /// Whether job `key` waits for room for `rewriting`, its prompt's rewrite, which was just refused for want of it: by the plan's own
+    /// quote, which it's then held by until a machine has it (`placement::rewrite_without_room`).
+    async fn rewrite_waits(&self, key: &str, target: &Target, mode: &EnhancerMode, rewriting: Option<crate::enhance::Rewriting>) -> bool {
+        let Some(rewriting) = rewriting else { return false };
+        let api = self.host.api();
+        let hub = crate::runs::hub(&api, &target.hub);
+        let Ok(package) = self.host.foreseen(&hub, &rewriting.target, &self.folder().dir, &[]).await else { return false };
+        let function = rewriting.target.rsplit('/').next().unwrap_or_default();
+        let models = fit::checkpoints(&api, &hub, &package, function, &Map::new(), Some(&Value::Object(rewriting.input))).await;
+        let rewriter = match (&rewriting.mode, models.first()) {
+            (::api::canonical_prompt::EnhancerMode::Qwen4, Some(model)) => crate::display_label::human_model_label("", &model.model, None),
+            _ => rewriting.label,
+        };
+        let named = package.estimated(function);
+        let rewrite = placement::Job { key: format!("{key}-rewrite"), target: named.clone(), function: named, models, ..Default::default() };
+        let rewrite = placement::Rewrite { mode: mode.clone(), rewriter, job: Arc::new(rewrite) };
+        let mut job = match self.project.walker.lock().expect("walker lock").quotables.get(key) {
+            Some(job) => placement::Job { on: self.wider(target), rewrite: Some(rewrite), ..job.clone() },
+            None => return false,
+        };
+        let now = now_ms();
+        let pictures: Vec<_> = placement::pictures(&api, &placement::machines_of(std::slice::from_ref(&job)), false, now).await.into_iter().flatten().collect();
+        if placement::rewrite_without_room(&job, &pictures, now).is_none() {
+            return false;
+        }
+        let mut walker = self.project.walker.lock().expect("walker lock");
+        // One that isn't planned would only have its turn again and again.
+        let planned = walker.placed.contains_key(key);
+        let Some(quoted) = walker.quotables.get_mut(key).filter(|_| planned) else { return false };
+        quoted.rewrite = job.rewrite.take();
+        true
     }
 
     /// Takes in what was asked since: said once, and what can't be read ends there.
@@ -7654,7 +7716,7 @@ impl Walk {
                         };
                         if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
-                            let prompt = crate::enhance::PromptFor {
+                            let prompt = || crate::enhance::PromptFor {
                                 package: &package.name,
                                 entrypoint: &maker.function,
                                 model_target: &model_key,
@@ -7664,7 +7726,7 @@ impl Walk {
                                 canonical: &canonical,
                                 explicit_inputs: &fields,
                                 explicit_fields: Some(&explicit_fields),
-                                mode: enhancer_mode,
+                                mode: enhancer_mode.clone(),
                             };
                             let (in_line, is_in_line) = tokio::sync::oneshot::channel();
                             let place = crate::enhance::Place {
@@ -7675,7 +7737,7 @@ impl Walk {
                                 in_line: Some(in_line),
                                 ..Default::default()
                             };
-                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt, place, false, false));
+                            let mut rewrite = Box::pin(api.enhancer.enhance(&api, prompt(), place, false, false));
                             let outcome = tokio::select! {
                                 biased;
                                 made_before = &mut rewrite => made_before,
@@ -7700,7 +7762,12 @@ impl Walk {
                                     );
                                     active_enhanced = Some(ep);
                                 }
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note }) => {
+                                // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { no_room: true, .. }) if self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await => {
+                                    self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                                    return Ok(());
+                                }
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
@@ -9397,6 +9464,7 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
         source: None,
         cost,
         preferred_machines: vec![],
+        rewrite: None,
     };
     let (offers, said) = Box::pin(placement::offers(api, std::slice::from_ref(&job), true)).await;
     let offers = offers.into_iter().next().unwrap_or_default();
@@ -9442,7 +9510,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
     };
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
-        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec() })
+        .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None })
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;

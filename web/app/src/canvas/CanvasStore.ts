@@ -4585,6 +4585,18 @@ export class CanvasStore {
     )
   }
 
+  /** Box `name`'s waiting render goes without its prompt's rewriter, which has no room. The next one asks for it again. */
+  sendAsWritten(name: string) {
+    const rec = this.get(name)
+    if (!rec) return
+    this.act(rec.id, {
+      changes: [],
+      atOnce: true,
+      send: (served, write) => this.client.asWritten(this.projectId!, served, write.once),
+      refused: (error) => this.note(`Couldn't render ${name}`, error),
+    })
+  }
+
   cancelRender(name: string) {
     const rec = this.get(name)
     if (!rec || isRenderCanceling(rec)) return

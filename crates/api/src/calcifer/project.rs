@@ -261,6 +261,10 @@ pub struct NoRoom {
     /// reads itself, and none that's only there (cl-1762). Empty on a disk too small for it even when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<Removable>,
+    /// The model that rewrites its prompt, where the render can go sooner without it
+    /// (`POST /v1/projects/{id}/assets/{name}/as-written`): it's this that has no room, or all that's left to remove.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewriter: Option<String>,
 }
 
 /// A model a person can remove to make room: what goes with it, and when a run last read it (Unix ms; 0: not known).

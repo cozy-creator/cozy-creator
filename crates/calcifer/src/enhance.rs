@@ -150,7 +150,8 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    Skipped { note: String },
+    /// `no_room`: none of its machines has the disk space for its rewriter.
+    Skipped { note: String, no_room: bool },
     Off,
 }
 
@@ -174,7 +175,7 @@ pub(crate) struct PromptFor<'a> {
 /// A rewrite as its package is asked for it: all it takes, so a run that waits for its own keeps it (cl-1578).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Rewriting {
-    target: String,
+    pub(crate) target: String,
     pub(crate) input: Map<String, Value>,
     cache_key: String,
     pub(crate) mode: EnhancerMode,
@@ -410,7 +411,7 @@ impl EnhancerService {
                 Err(fail) if joined && fail.error.code == vlm::DEFERRED => continue,
                 // Cut off by Calcifer's stop, it's no failed rewrite: what waits for it asks again after the start (cl-1628).
                 Err(fail) if hard_fail || fail.error.code == vlm::STOPPING => Err(fail.error),
-                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note }),
+                Err(fail) => Ok(EnhanceOutcome::Skipped { note: fail.note, no_room: fail.error.code == "machine_disk_full" }),
             };
         }
     }
@@ -1566,7 +1567,7 @@ mod tests {
             .await
             .expect("soft fallback must not error");
         match skipped {
-            EnhanceOutcome::Skipped { note } => {
+            EnhanceOutcome::Skipped { note, .. } => {
                 assert!(note.contains("skipped"));
                 assert!(note.contains("using raw prompt"));
             }

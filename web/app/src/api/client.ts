@@ -895,6 +895,11 @@ export class Client {
     return this.write("POST", `${project(id)}/cancel`, { names }, undefined, { once })
   }
 
+  /** Asset `name`'s renders that wait for room for their prompt's rewriter go with the prompt as it was written (cl-1762). */
+  async asWritten(id: string, name: string, once?: AbortSignal): Promise<void> {
+    await this.send(`${project(id)}/assets/${encodeURIComponent(name)}/as-written`, { method: "POST" }, { once })
+  }
+
   /** These takes, by id, dropped from the queue or their runs canceled (cl-945). */
   cancelTakes(id: string, takes: string[], once?: AbortSignal): Promise<unknown> {
     return this.write("POST", `${project(id)}/cancel`, { names: [], takes }, undefined, { once })
