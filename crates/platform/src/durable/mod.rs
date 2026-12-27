@@ -237,25 +237,34 @@ pub struct Paced {
     many: bool,
 }
 
-/// How many of `Paced::one_of_many` the disk has a step of now.
-static TURNS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+/// The steps that the disk has of all `Paced::one_of_many` now, and how many it may have: as many as it takes within `Turn::WAIT`. So a slow
+/// disk has few of them before a person's save, and a fast or distant one enough to be kept busy.
+struct Turns {
+    taken: usize,
+    most: usize,
+}
 
-struct Turn;
+static TURNS: (std::sync::Mutex<Turns>, std::sync::Condvar) = (std::sync::Mutex::new(Turns { taken: 0, most: 8 }), std::sync::Condvar::new());
+
+struct Turn(std::time::Instant);
 
 impl Turn {
-    const MOST: usize = 8;
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
     fn take() -> Self {
-        let taken = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
-        *TURNS.1.wait_while(taken, |taken| *taken >= Self::MOST).unwrap_or_else(|e| e.into_inner()) += 1;
-        Self
+        let turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        TURNS.1.wait_while(turns, |turns| turns.taken >= turns.most).unwrap_or_else(|e| e.into_inner()).taken += 1;
+        Self(std::time::Instant::now())
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        *TURNS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-        TURNS.1.notify_one();
+        let mut turns = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        turns.taken -= 1;
+        turns.most = if self.0.elapsed() < Self::WAIT { (turns.most + 1).min(256) } else { (turns.most - 1).max(4) };
+        drop(turns);
+        TURNS.1.notify_all();
     }
 }
 
@@ -263,8 +272,7 @@ impl Paced {
     const STEP: u64 = 8 << 20;
     const STEP_OF_MANY: u64 = 1 << 20;
 
-    /// For one of many writers, as a download's requests are: each waits for its steps at once, and only `Turn::MOST` of them have one in the
-    /// disk's queue. So a save finds little before it there, however many write.
+    /// For one of many writers, as a download's requests are: each waits for its steps at once, and takes turns with the others (`Turns`).
     pub fn one_of_many() -> Self {
         Self { many: true, ..Self::default() }
     }
@@ -614,7 +622,13 @@ mod tests {
             paced.finish(&file).unwrap();
             assert_eq!((paced.open, paced.started), (None, None));
         }
-        assert_eq!(*TURNS.0.lock().unwrap(), 0);
+        // Each step was waited for, and none is left. Quick ones let more in, slow ones fewer.
+        let most = || { let turns = TURNS.0.lock().unwrap(); assert_eq!(turns.taken, 0); turns.most };
+        let before = most();
+        drop(Turn::take());
+        assert_eq!(most(), before + 1);
+        for _ in 0..300 { Turn::take().0 -= Turn::WAIT; }
+        assert_eq!(most(), 4);
     }
 
     fn scratch_dir(label: &str) -> PathBuf {

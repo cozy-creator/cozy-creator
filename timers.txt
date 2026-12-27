@@ -202,6 +202,7 @@ crates/engine/src/vault_store.rs | VaultStore::open | busy_timeout | 30s | a | p
 crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TERM-to-KILL / D-state stillness window after deciding to end scope
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
+crates/platform/src/durable/mod.rs | drop | elapsed_cmp | WAIT | n | how long the disk took for one step of a download: it then gets more of them at a time, or fewer
 crates/platform/src/durable/sealed.rs | open | busy_timeout | wait | a | per-statement SQLite lock contention bound for a project's databases, its caller's
 crates/platform/src/durable/sealed.rs | open | instant_deadline | wait | a | the same bound for those who only read a log that is to be written anew
 crates/platform/src/durable/sealed.rs | settle | busy_timeout | 10s | a | per-statement SQLite lock contention bound for the first read of a repair's own connection
