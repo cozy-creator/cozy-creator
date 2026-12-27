@@ -115,7 +115,8 @@ pub use image::{
     merge_rgb8_and_alpha_to_rgba8, nchw_f32_to_rgb8, planar_bf16_neg1_pos1_to_rgba8,
     plane_extrema_u8, probe_bytes, probe_file, probe_jpeg_orientation_file, rgb8_to_nchw_f32,
     rgb8_to_nchw_imagenet, rgb8_to_nchw_neg1_1, rgb8_to_rgba8,
-    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgba8_has_transparency, rgba8_to_nchw_neg1_1,
+    rgb_or_rgba_bytes_to_planar_bf16_neg1_pos1, rgb_or_rgba_bytes_to_planar_f16_neg1_pos1,
+    rgba8_has_transparency, rgba8_to_nchw_neg1_1,
     rgba8_to_rgb8,
     split_rgba8_to_rgb_and_alpha, try_decode_ppm_p6, write_image_rgb,
 };
@@ -151,6 +152,7 @@ pub use mux::{
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
     ffprobe_available, mux_rgb8_mp4_bytes, mux_video_with_source_audio,
+    transcode_mp4_video_copy_audio,
 };
 #[cfg(feature = "ffmpeg")]
 pub use splice::{SpliceAt, Spliced, splice_video};
@@ -188,20 +190,21 @@ pub use video::{
 #[cfg(feature = "ffmpeg")]
 pub use video::{
     decode_audio_file_stereo_f32, decode_audio_file_stereo_f32_max_seconds,
-    decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8,
-    decode_video_file_rgb8_with_audio,
+    decode_audio_file_stereo_f32_range, decode_video_file_packed_rgb8_with_audio,
+    decode_video_file_resampled_rgb8, decode_video_file_rgb8_with_audio,
 };
 pub use video_composite::{
     VIDEO_COMPOSITE_BLUR_SIGMA, VIDEO_COMPOSITE_CHANGED_DELTA_E, VIDEO_COMPOSITE_COLOR_EMA_RADIUS,
     VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION, VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA,
     VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E, VIDEO_COMPOSITE_GROW_FRACTION,
     VIDEO_COMPOSITE_MAX_CHUNK_BYTES, VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION,
-    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE,
-    VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN, VIDEO_COMPOSITE_MEASURE_SIDE,
-    VIDEO_COMPOSITE_MIN_EDGE_CORR, VIDEO_COMPOSITE_MIN_STILL_FRACTION,
+    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE, VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN,
+    VIDEO_COMPOSITE_MEASURE_SIDE, VIDEO_COMPOSITE_MIN_EDGE_CORR,
+    VIDEO_COMPOSITE_MIN_STILL_FRACTION, VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE,
     VIDEO_COMPOSITE_RATIO_TOLERANCE, VIDEO_COMPOSITE_STILL_DELTA_E,
     VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS, VideoCompositeConfig, VideoCompositeReport,
     VideoSourceAlignment, choose_composite_chunk_frames, composite_video_rgb8_frames,
+    recommended_source_alignment,
 };
 #[cfg(feature = "ffmpeg")]
 pub use video_composite::composite_video_files;

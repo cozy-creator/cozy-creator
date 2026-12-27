@@ -58,6 +58,7 @@ pub use crate::diffusion::{
     STAGE_ENCODING_PROMPT, STAGE_LOADING_TEXT_ENCODER, StagedRefLatentRank, SupportedPolicies,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     blend_flow_outpaint_velocity, build_rgb8_spatial_guides, bytes_to_vae_bf16_nchw,
+    bytes_to_vae_f16_nchw,
     canonical_f32_bits, compress_staged_ref_latents, compute_aspect_snapped_size,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, detect_component_quant_lane,
     encode_image_dit_prompt, enter_text_encode_stage, estimate_reference_tokens,

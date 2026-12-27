@@ -3689,6 +3689,7 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]
@@ -4180,6 +4181,7 @@ dependencies = [
  "strassen-media",
  "tempfile",
  "tensorfs",
+ "tracing",
 ]
 
 [[package]]

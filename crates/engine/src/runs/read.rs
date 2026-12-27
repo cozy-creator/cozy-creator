@@ -286,8 +286,8 @@ impl Runs {
     }
 
     /// Immediately purges all output/input blobs, result/staging/scratch dirs, in-memory triage,
-    /// and journal rows for terminal run `id` owned by `actor`. Idempotent if already purged.
-    pub(crate) fn purge_artifacts(&self, actor: VerifiedActor, id: &str) -> Result<(), Error> {
+    /// and journal rows for terminal run `id` owned by `actor`; `wholly`, what's held of it for reuse too. Idempotent if already purged.
+    pub(crate) fn purge_artifacts(&self, actor: VerifiedActor, id: &str, wholly: bool) -> Result<(), Error> {
         let filter = reader(actor);
         match self.service.engine.get_public(filter.as_deref(), id) {
             Ok(record) if !scope_allows(&record) => {
@@ -308,7 +308,7 @@ impl Runs {
         }
         self.service
             .engine
-            .purge_run_artifacts(filter.as_deref(), id)
+            .purge_run_artifacts(filter.as_deref(), id, wholly)
             .map(|_| ())
             .map_err(|error| match error.kind() {
                 io::ErrorKind::ResourceBusy => {

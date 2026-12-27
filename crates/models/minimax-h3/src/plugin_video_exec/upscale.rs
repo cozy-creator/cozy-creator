@@ -10,7 +10,7 @@ use strassen::adapter::AttentionPolicy;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, fit_resampled_rgb8_frames};
-use strassen_media::mux::{Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriterConfig};
+use strassen_media::mux::{Mp4FrameStreamReader, Mp4Reader, Mp4StreamWriterConfig, VideoColorRange};
 use strassen_media::video::center_crop_rgb8_frames;
 use strassen_model::load_safetensors_5d_latents_f32;
 use strassen_model::tiled_vae::DistributedMp4Sink;
@@ -21,8 +21,7 @@ use super::av_context::read_media_raw_bytes;
 use super::{
     H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3_VIDEO_META_RESOURCE_KEY, LATENT_UPSCALER_SLOT,
     MinimaxH3ExecOutput, decode_h3_video_tiled_to_mp4, encode_h3_qwen3vl_on_request,
-    encode_visual_condition_on_request, invalid_op, log_step_tokens,
-    resolve_adaln_source_on_request,
+    encode_visual_condition_on_request, invalid_op, log_step_tokens, resolve_adaln_source_on_request,
 };
 use crate::continuation::AVContext;
 use crate::plugin_video_req::{MediaSource, MinimaxH3UpscaleRequest, h3_upscale_sparse_schedule};
@@ -112,6 +111,7 @@ struct UpscaleSourceVideo {
     orig_height: u32,
     orig_frames: usize,
     fps: (u32, u32),
+    color_range: Option<String>,
     audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
@@ -126,6 +126,9 @@ fn probe_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
         ))),
         MediaSource::Staged(path) => {
             let (probe, times) = Mp4Reader::probe_frame_times(path).map_err(|e| unreadable(path, e))?;
+            if times.is_empty() || probe.width == 0 || probe.height == 0 {
+                return Err(unreadable(path, format!("no frames in it ({}x{})", probe.width, probe.height)));
+            }
             let sound = probe.has_audio.then(|| Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)).transpose();
             let sound = sound.map_err(|e| unreadable(path, e))?.filter(|sound| !sound.left.is_empty());
             let fps = if probe.fps_num > 0 && probe.fps_den > 0 { (probe.fps_num, probe.fps_den) } else { (H3_FPS, 1) };
@@ -135,6 +138,7 @@ fn probe_upscale_source_video(src: &MediaSource) -> Result<UpscaleSourceVideo> {
                 orig_height: probe.height,
                 orig_frames: times.len(),
                 fps,
+                color_range: probe.color_range,
                 audio_stereo: sound.map(|sound| (sound.left, sound.right)),
             })
         }
@@ -241,6 +245,7 @@ async fn run_latent_resizer_pass_on_request(
     Ok((out_shape, out_vals))
 }
 
+/// The draft's latents, read and encoded a clip of 17 frames at a time, however long the video is.
 async fn encode_upscale_draft_video_on_request(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -553,9 +558,14 @@ async fn run_h3_upscale_denoise_and_decode<'r>(
 
     req.stage("decoding");
     let out_mp4_path = local.work_dir.join("minimax-h3-upscale.mp4");
+    let color_range = match local.src.color_range.as_deref() {
+        Some("pc") => VideoColorRange::Full,
+        _ => VideoColorRange::Limited,
+    };
     let mp4_cfg = Mp4StreamWriterConfig::new(&out_mp4_path, kept_w, kept_h)
         .with_metadata_tag("title", "cozy-runtime minimax-h3/upscale")
         .for_keeping()
+        .with_color_range(color_range)
         .with_fps_rational(local.src.fps.0, local.src.fps.1);
     let target_frames = local.src.orig_frames.max(1);
     let sink = DistributedMp4Sink::new(mp4_cfg)

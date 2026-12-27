@@ -284,7 +284,22 @@ pub fn decode_audio_file_stereo_f32_max_seconds(
     sample_rate: u32,
     max_seconds: Option<f64>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
+    decode_audio_file_stereo_f32_range(path, sample_rate, None, max_seconds)
+}
+
+/// Time-range variant of [`decode_audio_file_stereo_f32`], decoding stereo `f32` PCM starting at
+/// `start_secs` (defaults to `0.0`) for at most `max_seconds` (when `Some(s)` with finite `s > 0.0`)
+/// on both the WAV fast-path and ffmpeg decode (`cr-710`).
+#[cfg(feature = "ffmpeg")]
+pub fn decode_audio_file_stereo_f32_range(
+    path: &Path,
+    sample_rate: u32,
+    start_secs: Option<f64>,
+    max_seconds: Option<f64>,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    let start_s = start_secs.filter(|s| s.is_finite() && *s > 0.0);
     let cap_secs = max_seconds.filter(|s| s.is_finite() && *s > 0.0);
+    let start_sample = start_s.map_or(0usize, |s| (s * f64::from(sample_rate)).round() as usize);
     let max_samples = cap_secs.map(|s| (s * f64::from(sample_rate)).round() as usize);
     let is_riff_wave = fs::symlink_metadata(path)
         .map(|m| m.file_type().is_file())
@@ -300,11 +315,22 @@ pub fn decode_audio_file_stereo_f32_max_seconds(
         let raw = fs::read(path).map_err(|e| {
             MediaError::Codec(format!("failed to read audio file {}: {e}", path.display()))
         })?;
-        if let Some(wav) = try_decode_wav_stereo_f32_at_rate(&raw, Some(sample_rate), max_samples) {
-            return Ok(wav);
+        let decode_cap = max_samples.map(|m| start_sample.saturating_add(m));
+        if let Some((left, right)) =
+            try_decode_wav_stereo_f32_at_rate(&raw, Some(sample_rate), decode_cap)
+        {
+            if start_sample == 0 {
+                return Ok((left, right));
+            }
+            if start_sample >= left.len() || start_sample >= right.len() {
+                return Ok((Vec::new(), Vec::new()));
+            }
+            let len = left.len().min(right.len());
+            let end = max_samples.map_or(len, |m| start_sample.saturating_add(m).min(len));
+            return Ok((left[start_sample..end].to_vec(), right[start_sample..end].to_vec()));
         }
     }
-    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, None, cap_secs).map_err(|e| {
+    let aud = Mp4Reader::read_audio_stereo_f32(path, sample_rate, start_s, cap_secs).map_err(|e| {
         MediaError::Codec(format!("audio decode {} failed: {e}", path.display()))
     })?;
     let (mut left, mut right) = (aud.left, aud.right);
@@ -547,5 +573,36 @@ mod tests {
                 assert_eq!(left, right);
             }
         }
+
+        // `decode_audio_file_stereo_f32_range` seeks cleanly on both WAV fast-path (32 kHz) and
+        // ffmpeg-decoded containers without restarting at 0:00 (`cr-710`).
+        let wav_32k = dir.path().join("chirp_32k.wav");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-v", "error", "-y", "-f", "lavfi", "-i",
+                "aevalsrc=0.5*sin(2*PI*(200*t+250*t*t)):s=32000:d=2.0",
+                "-ac", "2", "-c:a", "pcm_s16le",
+            ])
+            .arg(&wav_32k)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (full_l, _) = decode_audio_file_stereo_f32_range(&wav_32k, 32_000, None, None).unwrap();
+        let (mid_l, mid_r) =
+            decode_audio_file_stereo_f32_range(&wav_32k, 32_000, Some(0.75), Some(0.5)).unwrap();
+        assert_eq!((mid_l.len(), mid_r.len()), (16_000, 16_000));
+        // Offset 0.75 s = sample 24_000 must match the full WAV slice sample-for-sample.
+        for i in 0..16_000 {
+            assert!(
+                (mid_l[i] - full_l[24_000 + i]).abs() < 1e-6,
+                "WAV range offset mismatch at sample {i}: {} vs {}",
+                mid_l[i],
+                full_l[24_000 + i]
+            );
+        }
+        // Seeking past EOF returns empty slices cleanly.
+        let (past_l, past_r) =
+            decode_audio_file_stereo_f32_range(&wav_32k, 32_000, Some(5.0), Some(0.5)).unwrap();
+        assert!(past_l.is_empty() && past_r.is_empty());
     }
 }

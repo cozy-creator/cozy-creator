@@ -11557,6 +11557,25 @@ fn conv3d_cudnn_spans(
     (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
 }
 
+/// Total planned workspace slice bytes for a cuDNN 9 FP16 NCHW Conv2d (`nhwc_scratch` aligned to
+/// 256 bytes, followed by `workspace`), or `None` when cuDNN is absent / declines the shape.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn f16_conv2d_workspace_bytes(cudnn: Option<(usize, usize)>) -> Option<usize> {
+    let (scratch, ws) = cudnn?;
+    scratch.checked_next_multiple_of(256)?.checked_add(ws)
+}
+
+/// `(offset, bytes)` of cuDNN's NHWC scratch and workspace inside a planned slice of `len` bytes
+/// for an FP16 NCHW Conv2d.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn f16_conv2d_cudnn_spans(
+    (scratch, ws): (usize, usize),
+    len: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let at = scratch.checked_next_multiple_of(256)?;
+    (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
+}
+
 /// How an [`OpKind::CausalConv3d`] runs on the card, and the `(offset, bytes)` of each part of its workspace.
 #[cfg(feature = "cuda")]
 struct CausalConvPlan {
@@ -11736,6 +11755,21 @@ mod workspace_query_tests {
             assert_eq!(ws_at % 256, 0);
         }
         assert_eq!(conv3d_cudnn_spans((300, 1000), 1511), None);
+    }
+
+    #[test]
+    fn f16_conv2d_workspace_and_spans_align_and_bound() {
+        assert_eq!(f16_conv2d_workspace_bytes(None), None);
+        for need in [(0, 4096), (300, 1000), (3000, 1 << 20), (1 << 22, 0), (256, 0)] {
+            let len = f16_conv2d_workspace_bytes(Some(need)).unwrap();
+            let ((s_at, s), (ws_at, ws)) = f16_conv2d_cudnn_spans(need, len).unwrap();
+            assert_eq!(s_at, 0);
+            assert!(s >= need.0 && ws >= need.1 && ws_at == s && ws_at + ws == len);
+            assert_eq!(ws_at % 256, 0);
+        }
+        // `300.next_multiple_of(256) == 512`, `512 + 1000 == 1512`; 1511 must be refused.
+        assert_eq!(f16_conv2d_cudnn_spans((300, 1000), 1511), None);
+        assert_eq!(f16_conv2d_workspace_bytes(Some((usize::MAX, 1))), None);
     }
 }
 
@@ -12724,6 +12758,36 @@ impl LiveExecBackend {
                     b, c_in, c_out, kernel[0], kernel[1], w_out,
                 )
                 .map(|(col, out)| bf16_conv2d_workspace_bytes(cudnn, col.max(out)) as u64)
+            }
+            (
+                "cudnn_conv2d_f16_workspace_bytes",
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    stride,
+                    padding,
+                    groups,
+                    ..
+                },
+            ) if choice.kernel_id == "cudnn_conv2d_f16_ex" => {
+                if *groups == *in_channels && *groups == *out_channels && *groups > 1 {
+                    return Ok(0);
+                }
+                let x = input(0, 4)?;
+                let cudnn = cuda.ops().conv2d_f16_cudnn_bytes(
+                    x.shape[0],
+                    *in_channels,
+                    x.shape[2],
+                    x.shape[3],
+                    *out_channels,
+                    *kernel,
+                    *stride,
+                    *padding,
+                );
+                f16_conv2d_workspace_bytes(cudnn)
+                    .map(|b| b as u64)
+                    .ok_or_else(|| Error::Unsupported("cuDNN f16 conv2d declined".into()))
             }
             (
                 "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
@@ -17038,25 +17102,48 @@ impl LiveExecBackend {
                         Ok(())
                     }
                     DType::Fp16 => {
+                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA FP16 Conv2d requires workspace slice".to_owned(),
+                        })?;
+                        let (base, len) = (ptr_of(ws)?, ws.len as usize);
+                        let view = |(at, bytes): (usize, usize)| ArenaSliceMemView {
+                            ptr: base + at as u64,
+                            bytes,
+                        };
+                        let (c_in, c_out) = (*in_channels, *out_channels);
+                        let need = cuda
+                            .ops()
+                            .conv2d_f16_cudnn_bytes(
+                                batch, c_in, h_in, w_in, c_out, *kernel, *stride, *padding,
+                            )
+                            .ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "cuDNN FP16 Conv2d declined shape".to_owned(),
+                            })?;
+                        let (scratch_span, ws_span) =
+                            f16_conv2d_cudnn_spans(need, len).ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "CUDA FP16 Conv2d workspace slice ({len} B) smaller than required scratch={} B + ws={} B",
+                                    need.0, need.1
+                                ),
+                            })?;
                         cuda.ops()
-                            .cudnn_conv2d_f16(
+                            .cudnn_conv2d_f16_planned(
                                 x_ptr,
                                 w_ptr,
                                 out_ptr,
-                                batch as i32,
-                                *in_channels as i32,
-                                h_in as i32,
-                                w_in as i32,
-                                *out_channels as i32,
-                                kernel[0] as i32,
-                                kernel[1] as i32,
-                                stride[0] as i32,
-                                stride[1] as i32,
-                                padding[0] as i32,
-                                padding[1] as i32,
-                                1,
-                                1,
-                                cuda.cublas_workspace(),
+                                batch,
+                                c_in,
+                                h_in,
+                                w_in,
+                                c_out,
+                                *kernel,
+                                *stride,
+                                *padding,
+                                &view(scratch_span),
+                                &view(ws_span),
                                 stream,
                             )
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -17069,7 +17156,7 @@ impl LiveExecBackend {
                                 out_ptr,
                                 bp,
                                 batch,
-                                *out_channels,
+                                c_out,
                                 h_out * w_out,
                                 stream,
                             )

@@ -2805,7 +2805,7 @@ pub(crate) mod tests {
             let payload: serde_json::Value = serde_json::from_str(sent.spec.payload.as_ref().unwrap().get()).unwrap();
             let words = sent_prompt(&sent);
             assert!(words.contains(&format!("Step {n}.")) && words.contains("A red fox. Deep snow."), "{words}");
-            assert_eq!(payload["seed"], 7);
+            assert_eq!(payload["seed"], ::api::calcifer::goes::segment_seed(7, n - 1));
             if n > 1 {
                 assert_eq!(payload["pickup"]["out_frame"], Self::ENDS[n - 2], "{payload}");
                 let film = Self::hash(&format!("film {}", n - 1));

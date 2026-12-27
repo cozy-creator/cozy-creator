@@ -380,6 +380,21 @@ impl<'r> Request<'r> {
             .map(|meta| meta.bytes)
     }
 
+    /// Query the mounted [`crate::exec::WeightEncoding`] of weight `key` in `slot` (or the
+    /// request's default weight slot when `slot` is `None`), returning `None` if absent.
+    pub fn weight_encoding(
+        &self,
+        slot: Option<&str>,
+        key: &str,
+    ) -> Option<crate::exec::WeightEncoding> {
+        let h = self.host.borrow();
+        let resolved_slot = slot.unwrap_or_else(|| h.default_weight_slot());
+        h.weight_resolver()
+            .resolve(resolved_slot, key)
+            .ok()
+            .map(|meta| meta.encoding)
+    }
+
     /// Attach structured JSON output metadata to the active request receipt.
     pub fn set_output_meta(&mut self, key: impl AsRef<str>, value: serde_json::Value) {
         self.host.borrow_mut().set_output_meta(key.as_ref(), value);

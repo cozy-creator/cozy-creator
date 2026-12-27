@@ -692,11 +692,9 @@ async fn run_ideogram_entrypoint<'r>(
         .await?;
     drop((final_latent, shift_dev, scale_dev));
 
-    let rgb_dev =
+    let rgb_host =
         decode_autoencoder_kl_nchw_adaptive(req, &raw_latent_nchw, VAE_SLOT, &vae_cfg).await?;
     drop(raw_latent_nchw);
-    let rgb_host = req.readback(&rgb_dev).await?;
-    drop(rgb_dev);
     let decoded = decoded_host_tensor_to_rgba8(
         &rgb_host,
         vae_cfg.out_channels,
