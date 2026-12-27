@@ -14,9 +14,9 @@ for side in [side for side in ("rc", "mine") if Path(os.environ["COZY_RC" if sid
             shutil.rmtree(T / "projects", ignore_errors=True); vol = Small(T / "projects", mb); tag = f"{side}, {kind}, a disk of {mb} MB"; p = Project(h, f"{side}-{kind}-{mb}", kind == "plain")
             big = T / "big.json"; big.write_text(json.dumps({"input": "y" * 300000}))
             def go(text, wait=30):
-                t = time.time(); q = h.popen("run", f"{d}/module.wasm/echo", *(["--input", text] if text == big else [f"input={text}"]), "--json", cwd=p.dir)
+                had = max([r["number"] for r in p.runs() or []], default=0); t = time.time(); q = h.popen("run", f"{d}/module.wasm/echo", *(["--input", text] if text == big else [f"input={text}"]), "--json", cwd=p.dir)
                 while q.poll() is None and time.time() - t < wait: time.sleep(.2)
-                r = (p.runs() or [{}])[0]; r.get("status") or say("    no run; it said:", re.sub(r"\s+", " ", "".join(q.communicate(timeout=5) or ()) if q.poll() is not None else "still going")[-700:]); return q, time.time() - t, r
+                r = next((r for r in p.runs() or [] if r["number"] > had), {}); r or say("    no run; it said:", re.sub(r"\s+", " ", "".join(map(str, q.communicate(timeout=5) or ()))) [-900:] if q.poll() is not None else "still going"); return q, time.time() - t, r
             q, s, r = go("x" * 930); say(f"{tag}: {r.get('status')} after {s:.1f} s", f"{vol.free() * 1000:.0f} MB free", r.get("waiting") or ""); check(f"{tag}: the run is completed", r.get("status") == "completed", (r.get("status"), r.get("waiting"))) if side == "mine" else None
             if q.poll() is None: q.kill(); p.cozy("run", "cancel", r.get("number") or 1)
             if side == "mine" or mb == 900:
