@@ -66,7 +66,7 @@ impl Disk {
     pub fn left(&self) -> String {
         // Said once it explains the sum: a tenth of a gigabyte doesn't.
         let more = |n: u64, says: String| if n < 1_000_000_000 { String::new() } else { says };
-        let clears = more(self.clears, format!(", old models give {} more", bytes(self.clears)));
+        let clears = more(self.clears, format!(", {} more can be cleared", bytes(self.clears)));
         let taken = more(self.taken, format!(", other downloads take {}", bytes(self.taken)));
         format!("{} is free{clears}{taken}, and Cozy leaves {} free.", bytes(self.free), bytes(self.leaves))
     }

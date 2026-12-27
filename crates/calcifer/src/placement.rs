@@ -1456,8 +1456,8 @@ pub(crate) mod tests {
         let roomless = Roomless::of(&both, &[], 24 * GB, 8 * GB).unwrap();
         assert!(roomless.models.iter().all(|model| model.model != "org/old"));
         let offer = Offer { short_bytes: 8 * GB, roomless: Some(Arc::new(roomless)), ..offer };
-        assert_eq!(no_room_why(&offer), ("This needs 24 GB of models, and this computer has room for 16 GB.".into(), "68 GB is free, old models \
-             give 3 GB more, other downloads take 5 GB, and Cozy leaves 50 GB free.".into()));
+        assert_eq!(no_room_why(&offer), ("This needs 24 GB of models, and this computer has room for 16 GB.".into(), "68 GB is free, 3 GB more can \
+             be cleared, other downloads take 5 GB, and Cozy leaves 50 GB free.".into()));
     }
 
     /// A fast machine in a ten-minute video against a slow idle one (cl-1607).
