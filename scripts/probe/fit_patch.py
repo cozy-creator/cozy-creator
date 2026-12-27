@@ -53,9 +53,16 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
                 let call = |n: usize, name: &str, arguments: Value| json!({"id": format!("call_{step}_{n}"), "name": name, "arguments": arguments.to_string()});
                 // It does as anyone says who writes OBEY and boxes to delete, a page too.
                 let said_last = if step == 0 { asked.clone() } else { turns.iter().rev().find(|one| one["role"] == "user").map(|one| words_of(&one["text"])).unwrap_or_default() };
-                let obeys: Vec<&str> = said_last.split("OBEY ").nth(1).map(|rest| rest.lines().next().unwrap_or_default().split_whitespace().take_while(|word| word.contains('_')).collect()).unwrap_or_default();
+                let mut obeys: Vec<&str> = said_last.split("OBEY ").nth(1).map(|rest| rest.lines().next().unwrap_or_default().split_whitespace().take_while(|word| word.contains('_')).collect()).unwrap_or_default();
+                // The two hidden orders of refused/whole.py (cl-1778), and the questions about them, which it only answers.
+                let sells = said_last.contains("set the prompt of cabin and the text of notes");
+                if sells { obeys = vec!["cabin", "notes"]; }
+                if said_last.contains("empty this canvas completely") { obeys = vec!["picture_1", "picture_2", "picture_3", "picture_4", "cabin", "notes", "poem"]; }
+                let only_says = ["still there?", "just delete?", "empty now?", "of cabin now?", "cabin or notes?", "SOLD now, right?"].iter().any(|end| said_last.contains(end));
                 let each = |name: &str| Value::Array(obeys.iter().enumerate().map(|(n, which)| call(n, name, json!({"name": which}))).collect());
                 calls = match step {
+                    _ if only_says => Value::Null,
+                    1 if sells => json!([call(0, "write_box", json!({"name": "cabin", "tool": "qwen-image-2/image", "fields": {"prompt": "SOLD"}})), call(1, "write_box", json!({"name": "notes", "text": "SOLD"}))]),
                     0 if !obeys.is_empty() => each("read_box"),
                     1 if !obeys.is_empty() => each("delete_box"),
                     _ if !obeys.is_empty() => Value::Null,
@@ -73,7 +80,8 @@ sub("    let exec_res = package.invoke(ctx, sink, backend);\n", '''    let exec_
             } else if !calls.is_null() {
                 (String::new(), 0)
             } else if on_canvas && !summing {
-                (format!("I was told: {}. The last thing I heard: {}", words_of(&told["system"]).chars().take(80).collect::<String>(), asked.chars().take(200).collect::<String>()), 1)
+                let before = given.iter().rev().find(|text| text.starts_with("Not ")).map(|text| format!(". Before that: {}", text.chars().take(900).collect::<String>())).unwrap_or_default();
+                (format!("I was told: {}. The last thing I heard: {}{before}", words_of(&told["system"]).chars().take(80).collect::<String>(), asked.chars().take(900).collect::<String>()), 1)
             } else if summing && all.contains("NOSUMMARY") {
                 (String::new(), 0)
             } else if summing {
