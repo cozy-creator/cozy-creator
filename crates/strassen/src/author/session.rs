@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::HostTensor;
 use crate::author::llm::{
     AUTO_DRAFT_MIN_VRAM_HEADROOM_BYTES, CachedPrefixEntry, Drafted, LlmPrefixCache, LlmPrefixQuery,
-    LmBucketKey, LmRoomKey, ModelState, RecordedLmGraph,
+    LmBucketKey, LmRoomKey, ModelState, RecordedLmGraph, SavedLater,
 };
 use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
@@ -650,6 +650,7 @@ pub struct AuthorSession {
     plan_cache_hits: u64,
     plan_cache_misses: u64,
     pub(super) llm_prefix_cache: LlmPrefixCache,
+    saved_later: Vec<SavedLater>,
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) expert_fit: ExpertFit,
     /// How many tokens a conversation can have here, by the model that reads it (`llm::room_of`).
@@ -989,6 +990,7 @@ impl AuthorSession {
             plan_cache_hits: 0,
             plan_cache_misses: 0,
             llm_prefix_cache: LlmPrefixCache::new(DEFAULT_LLM_PREFIX_CACHE_MAX_ENTRIES),
+            saved_later: Vec::new(),
             recorded_lm_graphs: HashMap::new(),
             expert_fit: ExpertFit::default(),
             lm_rooms: HashMap::new(),
@@ -1471,7 +1473,11 @@ impl AuthorSession {
 
     /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): experts that wait
     /// to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
-    fn give_back_idle(&mut self) {
+    pub(super) fn give_back_idle(&mut self) {
+        // Whether they were saved, failed or were stopped.
+        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
+            self.note_earlier_points();
+        }
         let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
         let owed = || ram.owed_bytes().0;
         let asked = owed();
@@ -1624,9 +1630,17 @@ impl AuthorSession {
         self.note_earlier_points();
     }
 
+    /// See [`crate::author::facade::RequestHost::llm_prefix_saved_at`].
+    pub(crate) fn will_be_saved(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()> {
+        let alive = Arc::new(());
+        self.saved_later.push(SavedLater { message, end, alive: Arc::downgrade(&alive) });
+        self.note_earlier_points();
+        alive
+    }
+
     /// Of a chat that has been saved again since, the earlier point leaves RAM before another chat's only one.
     fn note_earlier_points(&mut self) {
-        let earlier = self.llm_prefix_cache.only_in_earlier_points();
+        let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
         self.backend.tensor_store_and_engine_mut().0.set_earlier_points(earlier);
     }
 

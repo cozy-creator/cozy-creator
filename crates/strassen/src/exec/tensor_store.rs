@@ -1135,7 +1135,7 @@ impl DeviceTensorStore {
                     desc: e.desc.clone(),
                     byte_len: e.byte_len,
                 };
-                Some((is_protected, !e.only_saved(), !self.earlier_points.contains(&id), e.touch_seq, id, handle))
+                Some((is_protected, !e.only_saved(), !self.is_earlier_point(id), e.touch_seq, id, handle))
             })
             .collect();
         // Evict non-protected coldest tensors first; fall back to protected inputs only if still
@@ -1588,12 +1588,16 @@ impl DeviceTensorStore {
         self.earlier_points = tensors;
     }
 
+    pub(crate) fn is_earlier_point(&self, id: u64) -> bool {
+        self.earlier_points.contains(&id)
+    }
+
     /// Drops what only saved chats have in RAM until `bytes` are free there: [what they need least](Self::set_earlier_points)
     /// first, then what was used longest ago. Those chats have to be read again. Returns how many are.
     pub(crate) fn forget_saved(&mut self, bytes: u64) -> u64 {
         let in_ram = |entry: &TensorEntry| matches!(entry.backing, TensorBacking::HostRamTier { .. });
         let idle = self.entries.iter().filter(|(_, entry)| entry.refcount == entry.saved && in_ram(entry));
-        let mut idle: Vec<_> = idle.map(|(&id, entry)| (!self.earlier_points.contains(&id), entry.touch_seq, id, entry.byte_len)).collect();
+        let mut idle: Vec<_> = idle.map(|(&id, entry)| (!self.is_earlier_point(id), entry.touch_seq, id, entry.byte_len)).collect();
         idle.sort_unstable();
         let mut freed = 0;
         for (.., id, len) in idle {

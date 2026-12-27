@@ -1958,4 +1958,45 @@ mod encode_text_tests {
         assert_eq!(released.iter().map(DeviceTensorId::id).collect::<Vec<_>>(), [lost.id(), other.id()]);
         assert_eq!((cache.entries.len(), cache.entries[0].tokens.clone()), (1, vec![1]));
     }
+
+    /// The point that a message goes on from is an earlier one if the message will be saved behind it, which another answer to the
+    /// same message isn't. Never the system prompt before it, nor another chat that only starts alike.
+    #[test]
+    fn only_what_a_message_goes_on_from_and_leaves_behind_is_an_earlier_point() {
+        let mut store = crate::exec::DeviceTensorStore::new();
+        let mut cache = LlmPrefixCache::new(4);
+        let long = |tokens: &[u32]| (tokens.to_vec(), (0..tokens.len() as i32).collect::<Vec<_>>(), vec![TokenKind::Text; tokens.len()]);
+        let [_, chat, _] = [(true, &[1, 1][..]), (false, &[1, 1, 2, 2][..]), (false, &[1, 1, 3, 3][..])].map(|(is_system, ids)| {
+            let (tokens, positions, kinds) = long(ids);
+            let value = store.insert_cpu_resident(TensorDesc::contiguous([1], DType::F32), vec![0; 4]).unwrap();
+            let kept = BTreeMap::from([((0, "k"), (Keep::Rows { axis: 0, tokens: 1 }, value.clone()))]);
+            let state = ModelState { target: State { cap: 0, kept }, head: None };
+            let consumed = ids.len();
+            let entry = CachedPrefixEntry { is_system, consumed, tokens, positions, kinds, next_turn_at: consumed, state, ..Default::default() };
+            assert!(cache.insert(entry, 1 << 20).is_empty());
+            value.id()
+        });
+        let earlier = |ids: &[u32], end: usize| {
+            let (tokens, positions, kinds) = long(ids);
+            let message = LlmPrefixQuery {
+                authority_scope: None,
+                role: String::new(),
+                model_ptr: 0,
+                config_digest: [0; 32],
+                weights_revision: 0,
+                adapter_digest: 0,
+                template_id: None,
+                tokens,
+                positions,
+                mrope_positions: None,
+                kinds,
+                media_spans: Vec::new(),
+                drafts: DraftPolicy::Off,
+            };
+            Vec::from_iter(cache.only_in_earlier_points(&[SavedLater { message, end, alive: std::sync::Weak::new() }]))
+        };
+        assert_eq!(earlier(&[1, 1, 2, 2, 5, 5], 5), [chat]);
+        assert!(earlier(&[1, 1, 2, 2, 5, 5], 4).is_empty(), "the same message again");
+        assert!(earlier(&[1, 1, 3, 9], 4).is_empty(), "another chat that starts alike");
+    }
 }

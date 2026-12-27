@@ -2285,6 +2285,10 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some((matched, state?)))
     }
 
+    fn llm_prefix_saved_at(&mut self, message: LlmPrefixQuery, end: usize) -> Arc<()> {
+        self.session.will_be_saved(message, end)
+    }
+
     fn llm_prefix_store(
         &mut self,
         mut prefixes: Vec<(CachedPrefixEntry, ModelState<u64>)>,

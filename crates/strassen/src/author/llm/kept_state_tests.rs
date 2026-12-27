@@ -2700,19 +2700,21 @@ fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_st
 
 /// Two chats of a model that can't cut its state back, so each has two points, in turns. While one is answered, RAM is asked for all
 /// that didn't lie there before. What goes is the older point of a chat, not the only one of the other, from RAM or still on the device.
+/// Where the device has room for little more than one, RAM is asked as a question begins: then the point goes that it went on from.
 #[test]
 fn two_chats_in_turns_both_stay_when_ram_is_asked_back() {
     let (store, names) = weights();
-    for eighths_on_device in [18, 20, 22] {
+    for (eighths_on_device, as_it_begins) in [(18, false), (20, false), (22, false), (12, true)] {
         let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
         let ram = varena::PinnedHostBudget::with_limit(1 << 30);
         session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
         let host = &mut host_of(&mut session, &store, &names);
         let mut chats = [1, 2].map(|seed| text(host, seed, 64));
-        let mut turn = |host: &mut SessionRequestHost<'_>, ids: &mut Vec<u32>, room: usize| {
+        let turn = |host: &mut SessionRequestHost<'_>, ids: &mut Vec<u32>, room: usize, owed: usize| {
             let mut prompt = Tokens::from_ids(ids);
             prompt.turn_boundaries = vec![ids.len() - 2];
-            let mut asked = 0;
+            let mut asked = usize::from(owed > 0);
+            ram.owe(owed, 0);
             let said = with_request(host, |req| {
                 let mut s = req.session("m").reusable();
                 let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
@@ -2730,20 +2732,61 @@ fn two_chats_in_turns_both_stay_when_ram_is_asked_back() {
             ids.extend([20, 9]);
             (said.usage.cached, asked)
         };
-        turn(host, &mut chats[0], usize::MAX);
+        turn(host, &mut chats[0], usize::MAX, 0);
         let chat = saved_size(host.session());
         let steps = host.session().peak_plan_vram_bytes();
         host.session_mut().backend_mut().config_mut().oom_limit_bytes = Some(steps + chat * eighths_on_device / 8);
-        turn(host, &mut chats[1], usize::MAX);
-        let room = ram.used_bytes();
+        turn(host, &mut chats[1], usize::MAX, 0);
+        let (room, owed) = if as_it_begins { (usize::MAX, 1) } else { (ram.used_bytes(), 0) };
         let mut asked = 0;
         for question in 0..6 {
             // The point saved last is before the last two words of the message then.
             let saved = chats[question % 2].len() - 10;
-            let (cached, times) = turn(host, &mut chats[question % 2], room);
+            let (cached, times) = turn(host, &mut chats[question % 2], room, owed);
             assert_eq!(cached as usize, saved, "question {question}, {eighths_on_device}/8 of a chat on the device");
             asked += times;
         }
         assert!(asked >= 5, "RAM was asked {asked} times");
+    }
+}
+
+/// Two answers go on from the same point of a chat. It's an earlier one until neither is left, saved or not.
+#[test]
+fn a_point_is_an_earlier_one_while_a_message_will_be_saved_behind_it() {
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &weights().0);
+    let point = session.import_tensor(TensorDesc::contiguous([1], DType::F32), &[0; 4]).unwrap();
+    session.retain_saved(&point, 2).unwrap();
+    session.release_tensor(&point).unwrap();
+    let kept = BTreeMap::from([((0, "average"), (Keep::Latest, point.clone()))]);
+    let kinds = vec![TokenKind::Text; 4];
+    session.store_llm_prefix(CachedPrefixEntry {
+        consumed: 2,
+        next_turn_at: 2,
+        tokens: vec![1, 2],
+        positions: vec![0, 1],
+        kinds: kinds[..2].to_vec(),
+        state: ModelState { target: State { cap: 0, kept }, head: None },
+        ..Default::default()
+    });
+    let message = LlmPrefixQuery {
+        authority_scope: None,
+        role: String::new(),
+        model_ptr: 0,
+        config_digest: [0; 32],
+        weights_revision: 0,
+        adapter_digest: 0,
+        template_id: None,
+        tokens: vec![1, 2, 3, 4],
+        positions: vec![0, 1, 2, 3],
+        mrope_positions: None,
+        kinds,
+        media_spans: Vec::new(),
+        drafts: DraftPolicy::Off,
+    };
+    let mut answers = Vec::from([(); 2].map(|()| session.will_be_saved(message.clone(), 3)));
+    for left in [2, 1, 0] {
+        answers.truncate(left);
+        session.give_back_idle();
+        assert_eq!(session.tensor_store().is_earlier_point(point.id()), left > 0, "{left} answers");
     }
 }
