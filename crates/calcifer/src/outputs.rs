@@ -402,6 +402,25 @@ impl Calcifer {
         }
     }
 
+    /// What finished run `id` of `owner`'s project made and its computer kept comes here now, each output tried once and none that's `lost`.
+    /// Whether any came, and whether another try can bring more.
+    pub(crate) async fn fetch_kept(&self, owner: &crate::project::RunOwner, id: &str, lost: &Mutex<crate::elsewhere::Lost>) -> (bool, bool) {
+        let read = owner.store().and_then(|store| Ok(store.run(id)?.zip(Some(store.outputs_kept_there(id)?))));
+        let Ok(Some((run, items))) = read else { return (false, false) };
+        let (mut came, mut more) = (false, false);
+        for item in items {
+            let key = (id.to_owned(), item.name.clone(), item.index);
+            if lock(lost).contains(&key) { continue; }
+            let fetched = async { self.export_item(&run, &item, &self.reach(&run, &mut None).await?, None).await };
+            match fetched.await {
+                Ok(()) => came = true,
+                Err(Failure::Lost { .. } | Failure::Refused(_) | Failure::Wrong(_)) => { lock(lost).insert(key); }
+                Err(_) => more = true,
+            }
+        }
+        (came, more)
+    }
+
     /// Exports the run's outputs, each at its newest revision, until none is left: up to `LANES`
     /// items side by side, so a run's many small outputs cost one round trip together, not one
     /// each. Paces retries while nothing moves; never gives up without recording why.

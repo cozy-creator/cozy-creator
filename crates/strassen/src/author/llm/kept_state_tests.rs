@@ -19,7 +19,7 @@ use crate::author::session::AuthorSession;
 use crate::author::tool_calls::Function;
 use crate::author::weights::CheckpointWeightStore;
 use crate::exec::{ExecBackend, HardwareBudget};
-use crate::exec::cuda_backend::attention::ASKED;
+use crate::exec::cuda_backend::attention::{ASKED, READ_ONCE};
 use crate::exec::expert_slots::tests::{DIM, insert_mixture, moe};
 use crate::exec::graph::NodeId;
 use crate::exec::kernels::ExecTarget;
@@ -1591,6 +1591,41 @@ fn the_plans_built_ahead_are_those_of_the_next_piece() {
                 );
             }
             assert!(asked[5][1].is_empty());
+        });
+    });
+}
+
+/// [`COPIED`]'s block, for a text encoder.
+static TAPPED: Lm = Lm {
+    forward: |o, t, p, kv| {
+        let x = t.embed(o, "token_embd", 1.0)?;
+        let x = o.tap_layer("result_pre_norm", None, block(o, x, p, kv, copied, true)?);
+        out(o, x, p, "lm_head")
+    },
+    media: None,
+    draft: None,
+    chat_dialect: None,
+};
+
+/// An encoder merges no steps (`cr-699`). A chat isn't taken for one: not its first prompt, read whole or in pieces, nor a
+/// word, drafted or not.
+#[test]
+fn only_an_encoder_reads_a_text_once() {
+    everywhere(|host, model| {
+        with_request(host, |req| {
+            for (piece, draft) in [(64, DraftPolicy::Off), (3, DraftPolicy::Off), (3, DraftPolicy::Auto)] {
+                READ_ONCE.take();
+                let mut s = in_pieces(req, piece);
+                for prompt in [words(9), words(23)] {
+                    say(model, req, &mut s, &prompt, 4, draft).unwrap();
+                }
+                let chat = READ_ONCE.take();
+                assert!(!chat.is_empty() && !chat.contains(&true), "{chat:?}");
+            }
+            let text = SCRIPT[..9].join(" ");
+            let spec = TextEncode::raw(&TAPPED, &text).with_taps(crate::author::text::Taps::single(Tap::PreFinalNorm));
+            block_on(req.encode_text("m", &spec)).unwrap();
+            assert_eq!(READ_ONCE.take(), [true]);
         });
     });
 }

@@ -1,9 +1,12 @@
 //! Project-owned controller records, on the admitted project's existing SQLite connection.
-use std::{path::PathBuf, sync::{Arc, Weak}};
+use std::{path::PathBuf, sync::{Arc, Weak}, time::Duration};
 use api::error::Error;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, params};
 use crate::{api::Api, store::{self, Answer, StoreError}};
 use super::{Project, Projects, vault};
+
+/// Why a project takes no new work whose last lock ended work that it doesn't say yet (cl-1733).
+pub(crate) const UNSAID: &str = "project_lock_unsaved";
 
 /// A bounded operation on one verified mounted owner, under a read of its gate. Never retain across a worker wait.
 pub(crate) struct ProjectStore {
@@ -41,8 +44,20 @@ impl RunOwner {
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(crate) fn key(&self) -> String { self.project.key() }
     pub(crate) fn root(&self) -> &std::path::Path { &self.project.root }
+    /// The keys of the rentals its renders order.
+    pub(crate) fn orders(&self) -> Vec<String> {
+        let asks = self.project.folder.walk_now().map(|walk| walk.walk.asks).unwrap_or_default();
+        asks.iter().filter(|ask| ask.order.is_some()).map(|ask| super::order_key(&self.project.id, &ask.id)).collect()
+    }
     pub(crate) fn in_place(&self) -> bool { self.project.in_place() }
     pub(crate) fn located(&self) -> super::Located { self.project.located() }
+    /// Returns once the view it was opened in has closed, also if the project is open again by then.
+    pub(crate) async fn closes(&self) {
+        let mut revoked = vault::subscribe_revoked();
+        while self.project.require_view().is_ok() {
+            if revoked.changed().await.is_err() { return; }
+        }
+    }
     /// A read of the project for one write into it (cl-1060), waited for behind a lock that has its turn: the lock waits for the
     /// write, and none starts into a view the lock took.
     pub(crate) async fn writing(&self) -> Result<vault::Read, Error> {
@@ -165,13 +180,24 @@ impl Projects {
         let why = |error: Error| if store.project.in_place() { error } else { super::not_opened(StoreError::ProjectMoved) };
         super::unseen::refresh(&store.project).map_err(why)?;
         // A lock revokes the view without the gate: one that lands while this reads says so (409), not that the journal is gone.
-        let fresh=api.calcifer.attach_project(&store).map_err(|error| match error {
+        let unreadable = |error| match error {
             StoreError::Locked(code) => Error::new(api::error::Kind::Conflict, code, "the project was locked, or its view changed, while it was read"),
             _ => why(Error::new(api::error::Kind::Unavailable, "project_journal", "the project journal is unavailable")),
-        })?;
-        if fresh {
-            tokio::spawn(crate::hub::jobs::resume_project(api.clone(),store.project_id().into()));
-            super::take_up(api,&store)?;
+        };
+        // If its last lock couldn't write down that it ended the project's work (cl-1733), that comes first. Whatever keeps it from that keeps
+        // nobody from the project's files: it opens to be read, and nothing goes on.
+        let owes = api.calcifer.lock_owes(store.project_id()).map_err(unreadable)?.is_some();
+        let fresh = api.calcifer.attach_project(&store).map_err(unreadable)?;
+        match owes {
+            true => {
+                let mut unsaid = store.project.unsaid.lock().expect("unsaid lock");
+                // Asked with its words held: whoever says it clears them after, so one that comes late doesn't put them up again.
+                if api.calcifer.ends_by_lock(store.project_id()) { unsaid.get_or_insert_default(); }
+                drop(unsaid);
+                make_up(api, &store);
+            }
+            false if fresh => go_on(api, &store)?,
+            false => {}
         }
         Ok(store)
     }
@@ -294,6 +320,64 @@ impl Projects {
     }
 }
 
+/// What `store`'s project owes goes on, as nothing of it did before.
+fn go_on(api: &Arc<Api>, store: &ProjectStore) -> Result<(), Error> {
+    tokio::spawn(crate::hub::jobs::resume_project(api.clone(), store.project_id().into()));
+    if vault::encrypted(&store.project.root) && crate::elsewhere::any(store).unwrap_or(false) { api.machines.have_forgotten(store.owner()); }
+    super::take_up(api, store)
+}
+
+/// How long until what a project couldn't take down is tried again: twice as long each time, up to the second.
+const TRIED_AGAIN: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(15));
+
+/// Has `store`'s project say what its last lock ended, then what it owes goes on. If it can't, whatever the reason, a task of the project's own
+/// tries until it can. One at a time: a disk that doesn't answer may hold it for long, so whoever finds another at it leaves it at that.
+fn make_up(api: &Arc<Api>, store: &ProjectStore) {
+    let Ok(mut trying) = store.project.making_up.try_lock() else { return };
+    if *trying || store::blocking(|| made_up(api, store)) { return; }
+    *trying = true;
+    let (controller, owner) = (Arc::downgrade(api), OpenProject { project: Arc::downgrade(&store.project), controller: store.controller.clone(), attached: false, known: false });
+    store.project.spawn(async move {
+        let mut pause = TRIED_AGAIN.0;
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(TRIED_AGAIN.1);
+            let (Some(api), Some(owner)) = (controller.upgrade(), owner.owner()) else { return };
+            // None while a lock has the project, which ends this.
+            let made = store::blocking(|| owner.store().is_ok_and(|store| made_up(&api, &store)));
+            if made {
+                *owner.project.making_up.lock().expect("making up lock") = false;
+                return;
+            }
+        }
+    });
+}
+
+/// One try: whether it says so.
+fn made_up(api: &Arc<Api>, store: &ProjectStore) -> bool {
+    let id = store.project_id();
+    let said = match api.calcifer.lock_owes(id) {
+        Ok(None) => return true,
+        Ok(Some(lock)) => super::end_locked(api, &store.project, &lock),
+        Err(error) => Err(Error::new(api::error::Kind::Unavailable, "calcifer_store", error.to_string())),
+    };
+    if let Err(error) = said {
+        let why = format!(" {} {}", error.message, error.remedy.as_deref().unwrap_or_default()).trim_end().to_owned();
+        if store.project.unsaid.lock().expect("unsaid lock").replace(why.clone()) != Some(why) {
+            tracing::warn!("a project can't take down yet that its last lock ended its work: {}", error.code);
+            crate::events::project_settled(&store.project.folder.dir);
+        }
+        return false;
+    }
+    api.calcifer.lock_said(id);
+    *store.project.unsaid.lock().expect("unsaid lock") = None;
+    if let Err(error) = api.calcifer.attach_project(store).map_err(|error| error.to_string()).and_then(|_| go_on(api, store).map_err(|error| error.code.clone())) {
+        tracing::warn!("a project: its work since its last lock doesn't go on yet: {error}");
+    }
+    crate::events::project_settled(&store.project.folder.dir);
+    true
+}
+
 impl ProjectStore {
     fn validate(&self)->store::Result<()> {
         match self.access {
@@ -302,7 +386,14 @@ impl ProjectStore {
             Access::Work=>vault::validate_work(&self.project).map_err(project_error),
         }
     }
-    pub(crate) fn admit_new_work(&self)->store::Result<()> {self.project.require_view().map_err(project_error)}
+    pub(crate) fn admit_new_work(&self)->store::Result<()> {
+        self.project.require_view().map_err(project_error)?;
+        // What its last lock ended comes first (`make_up`), or it would end with that.
+        match self.controller.upgrade().is_some_and(|calcifer| calcifer.ends_by_lock(&self.project.id)) {
+            true => Err(StoreError::Locked(UNSAID.into())),
+            false => Ok(()),
+        }
+    }
     pub(crate) fn owner_id(&self)->Option<&str> {Some(&self.project.id)}
     pub(crate) fn project_id(&self) -> &str { &self.project.id }
     pub(super) fn project(&self) -> &Arc<Project> { &self.project }
@@ -433,6 +524,9 @@ pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
 ) STRICT, WITHOUT ROWID;";
 /// Auto-routing provenance (`AutoRouteProvenance`) when a run was routed via `model: "auto"` or `cozy/auto`.
 pub(crate) const ROUTES: &str = "CREATE TABLE IF NOT EXISTS run_routes (run TEXT PRIMARY KEY, routed TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+
+/// The runs from before the project was encrypted that joined computers still have (`elsewhere`).
+pub(crate) const ELSEWHERE: &str = "CREATE TABLE IF NOT EXISTS runs_to_forget (machine TEXT NOT NULL, sent TEXT NOT NULL, run TEXT NOT NULL, PRIMARY KEY (machine, sent)) STRICT, WITHOUT ROWID;";
 
 /// What's left of a response's conversation once it's summed up (cl-1543), by the response's id, and the run it goes with.
 pub(crate) const RESPONSES: &str = "CREATE TABLE IF NOT EXISTS responses (id TEXT PRIMARY KEY, run TEXT NOT NULL, held TEXT NOT NULL) STRICT, WITHOUT ROWID;";

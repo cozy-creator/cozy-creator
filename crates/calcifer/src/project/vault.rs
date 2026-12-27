@@ -884,10 +884,11 @@ fn sync_supervisor(root: &FsPath, session: &mut Session, force: bool) {
 fn error(code: &'static str, why: impl std::fmt::Display) -> Error { Error::new(Kind::Unavailable, code, why.to_string()) }
 fn io(e: std::io::Error) -> Error { error("vault_io", e) }
 /// A lock's `code`, `why`, for a refusal it met: said in its diagnostics with that refusal's code only, since its words may name the
-/// project (cl-984), and the operation's answer keeps only the code.
+/// project (cl-984), and the operation's answer keeps only the code. One of the disk's keeps that it was: a lock doesn't wait for it.
 fn refused(code: &'static str, why: &'static str) -> impl FnOnce(crate::Error) -> Error {
     use crate::store::StoreError;
     move |met| {
+        let code = if matches!(&met, crate::Error::Store(error) if error.by_disk()) { super::folder::DISK_FAILED } else { code };
         let met = match &met {
             crate::Error::Store(StoreError::Locked(code)) => code.clone(),
             crate::Error::Store(StoreError::Protected(said)) => said.split(':').next().unwrap_or_default().to_owned(),
@@ -1574,6 +1575,12 @@ pub(super) async fn admit_work(project: &super::Project) -> Result<Read, Error> 
     Ok(read)
 }
 
+/// Whether nothing goes on for `project` here any more: it's locking or closed. [`admit_work`] alone lets work through while it's locking,
+/// and what fails then would count as the work's own failure (cl-1739).
+pub(super) async fn closes(project: &super::Project) -> bool {
+    hidden(&project.root) || admit_work(project).await.is_err()
+}
+
 /// [`admit_work`] now or not at all, `project_busy` while a transition waits for the project or has it: what reads every project
 /// (the machines view, the status counts, a driver's busy check, another project's edit) skips one, never waits on one project's lock.
 pub(super) fn try_admit_work(project: &super::Project) -> Result<Read, Error> {
@@ -1814,6 +1821,11 @@ pub(super) fn once(root: &FsPath, what: &'static str, code: &str, said: impl FnO
 }
 
 fn forget_said(root: &FsPath) {
+    say_anew(root);
+    still_elsewhere(root, vec![]);
+}
+
+fn say_anew(root: &FsPath) {
     SAID_ONCE.lock().expect("vault said once").retain(|(said, _, _)| said != root);
 }
 
@@ -1861,7 +1873,8 @@ fn status(root: &FsPath) -> VaultStatus {
             .unwrap_or_else(|| vec!["close applications using the project, then lock again".into()]),
         _ => vec![],
     };
-    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).collect();
+    let elsewhere = view.as_ref().and_then(|_| ELSEWHERE.lock().expect("elsewhere").get(root).cloned()).unwrap_or_default();
+    let kept = kept_copies(root).into_iter().chain(view.iter().flat_map(|view| damaged_logs(view))).chain(elsewhere).collect();
     VaultStatus { encrypted: encrypted(root), state: state.into(), path: root.to_owned(), view, expires_at_ms: expires, idle_timeout_s: idle, next, holding: holding.into(), held_by, kept }
 }
 
@@ -2891,6 +2904,48 @@ fn settle_here(api: &Arc<Api>, root: &FsPath) -> Result<(), Error> {
     Ok(())
 }
 
+/// `work` of a lock, and once more after a moment if the disk refuses what it saves: one that does so only just then costs no result.
+fn tried_again<T>(work: impl Fn() -> Result<T, Error>) -> Result<T, Error> {
+    match work() {
+        Err(why) if why.code == super::folder::DISK_FAILED => {
+            std::thread::sleep(DISK_AGAIN);
+            work()
+        }
+        done => done,
+    }
+}
+
+/// `root`'s work ends though its database can't take that down (cl-1733): its machines are told now, and it ends there as the project opens
+/// next. The runs, and what's to be said if only this Calcifer knows.
+fn end_unrecorded(api: &Arc<Api>, root: &FsPath) -> (Vec<u64>, Option<String>) {
+    let Some(id) = project_id(root).or_else(|| plain_project_id(root)) else { return (vec![], None) };
+    // One that doesn't answer now hears of it as its scope is locked there.
+    if let (Ok(going), Some(session)) = (api.calcifer.unsettled_by_machine(&id), held(root)) {
+        let going = going.into_iter().map(|(machine, runs)| (api.calcifer.machine_name_now(&machine), runs));
+        entered(&session).let_go.extend(going);
+    }
+    let told = async { tokio::time::timeout(FORCE_ASK, api.calcifer.end_unrecorded(&id)).await };
+    match tokio::runtime::Handle::current().block_on(told) {
+        Ok(Ok((ended, true))) => (ended, None),
+        Ok(Ok((ended, false))) => (ended, Some(UNKEPT.into())),
+        Ok(Err(_)) => { tracing::warn!("a project: its lock couldn't read all its work"); (vec![], None) }
+        // A machine that doesn't answer now: noted already.
+        Err(_) => (vec![], None),
+    }
+}
+
+/// What a lock says if neither the project nor Calcifer could write down that it ended the project's work.
+const UNKEPT: &str = "The disk refuses to save that this lock ended the project's renders. If Cozy is closed before you unlock the project again, they may go on then.";
+
+/// `root` locks though its disk refuses that its work ended (cl-1733). As at any lock, another program with a file open in it is no reason
+/// to cut that off: it's named, and the lock is forced after `LOCK_FORCE`.
+fn lock_unrecorded(api: &Arc<Api>, root: &FsPath) -> Result<VaultChanged, Error> {
+    let (ended, owed) = end_unrecorded(api, root);
+    free_of_others(api, root, false)?;
+    force_close(api, root, "it locks though its disk refuses to take down that its work ended");
+    Ok(VaultChanged { vault: status(root), recovery_secret: None, ended, skipped_files: vec![], unsaved: vec![], deferred: vec![], owed, unfinished: None, stale_copies: vec![] })
+}
+
 /// What `root`'s last lock says of a machine that didn't answer it, once.
 fn owed_said(root: &FsPath) -> Option<String> {
     OWED_SAID.lock().expect("owed said").remove(root)
@@ -3193,12 +3248,16 @@ static ENDERS: LazyLock<Mutex<BTreeMap<PathBuf, project_mount::Ender>>> = LazyLo
 /// `root`'s view ended now, for this project alone: what a deadline lock does past `LOCK_FORCE`,
 /// so a security lock never stays open past its bound. Its tools and runs end, its provider is
 /// killed by its handle and its view unmounted, its session closes, and it's said once, at
-/// `error!`, with what still held it.
-fn force_close(api: &Arc<Api>, root: &FsPath, held_by: &str) {
-    tracing::error!("a project: its deadline lock had to force it closed after {} s; still holding it: {held_by}", LOCK_FORCE.as_secs());
+/// `error!`, with `why`: what still held it. So does a lock whose disk refuses it (`lock_unrecorded`).
+fn force_close(api: &Arc<Api>, root: &FsPath, why: &str) {
+    tracing::error!("a project: {why}");
     if let Some(session) = held(root) { mark_closing(&mut entered(&session)); }
     vault_operation::revoke(root);
-    if let Err(failure) = end_work(api, root) { tracing::warn!("a project: a forced close couldn't end all its work: {}", failure.code); }
+    if let Err(failure) = end_work(api, root) {
+        tracing::warn!("a project: a forced close couldn't take down that all its work ended: {}", failure.code);
+        // A lock that found that itself has noted it (`lock_unrecorded`).
+        if project_id(root).is_none_or(|id| !api.calcifer.ends_by_lock(&id)) { end_unrecorded(api, root); }
+    }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
@@ -3315,6 +3374,8 @@ fn wait(alarm: Option<&platform::alarm::Alarm>, at: Option<SystemTime>) {
 pub(crate) const LOCK_DRAIN: Duration = Duration::from_secs(10);
 /// How long an explicit lock gives the project's runs to settle on their machines.
 const LOCK_SETTLE: Duration = Duration::from_millis(1500);
+/// How long after a disk refused what a lock saves that is tried once more.
+const DISK_AGAIN: Duration = Duration::from_millis(1500);
 /// How long a deadline lock waits for what holds its project, from when it asks for it, before it forces the close (`force_close`):
 /// a security lock never stays open past it.
 const LOCK_FORCE: Duration = Duration::from_secs(60);
@@ -3534,7 +3595,7 @@ fn lock_lapsed(api: &Arc<Api>, root: &FsPath, unanswered: bool) {
     }
 }
 
-/// What holds `root` now, as its forced close says it: by kind, naming no run (cl-984).
+/// What a deadline's forced close of `root` says: what holds it now, by kind, naming no run (cl-984).
 fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
     let mut held = vec![];
     match holding_now(root).0 {
@@ -3553,7 +3614,7 @@ fn still_holding(api: &Arc<Api>, root: &FsPath, failure: &Error) -> String {
         if project.moving.try_lock().is_err() || project.cutting.try_lock().is_err() { held.push("a move or cut".into()); }
     }
     if held.is_empty() { held.push("nothing it can name".into()); }
-    format!("{}; its last close said {}", held.join(", "), failure.code)
+    format!("its deadline lock had to force it closed after {} s; still holding it: {}; its last close said {}", LOCK_FORCE.as_secs(), held.join(", "), failure.code)
 }
 
 pub(super) async fn read(State(api): State<Arc<Api>>, Path(named): Path<String>) -> Result<Response, Refusal> {
@@ -3629,16 +3690,28 @@ pub(super) fn operate(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progres
         };
         if let Some(session) = held(&root) { mark_closing(&mut entered(&session)); }
         // An explicit lock ends the project's work first, so nothing goes on billing behind a locked vault.
-        ended = end_work(&api, &root)?;
+        let locks_all_the_same = |why: Error| match why.code == super::folder::DISK_FAILED {
+            true => lock_unrecorded(api, root),
+            false => Err(why),
+        };
+        ended = match tried_again(|| end_work(api, root)) {
+            Ok(ended) => ended,
+            Err(why) => return locks_all_the_same(why),
+        };
         // Its runs on a local that doesn't answer settle here now (cl-1064), so the lock goes on rather than wait for them.
-        unanswered = settle_unanswered(api, root, None)?;
+        unanswered = match tried_again(|| settle_unanswered(api, root, None)) {
+            Ok(unanswered) => unanswered,
+            Err(why) => return locks_all_the_same(why),
+        };
         // Give cancelled runs a bounded window to settle cleanly before draining saves and closing,
         // so locking a project with in-process runs normally completes in `"locked"`.
         let until = Instant::now() + LOCK_DRAIN;
         if !ended.is_empty() {
             progress.phase("ending its runs");
-            if !stirred_until(Instant::now() + LOCK_SETTLE, || runs_settled(api, root)) {
-                settle_here(api, root)?;
+            if !stirred_until(Instant::now() + LOCK_SETTLE, || runs_settled(api, root))
+                && let Err(why) = tried_again(|| settle_here(api, root))
+            {
+                return locks_all_the_same(why);
             }
             if !unanswered { stirred_until(until, || runs_settled(api, root)); }
         }
@@ -3907,6 +3980,11 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             let (project, created, copies) = first_keys(api, root, new_passphrase(ask)?)?;
             let id = project.id.clone();
             recovery_secret = Some(created.recovery_secret.expose().to_owned());
+            // Before its copy is made, so that no stop in between loses it. Only an encrypted project goes by it.
+            let store = api.projects.transition_store(api, &id, transition)?;
+            api.machines.joined().and_then(|joined| crate::elsewhere::note(&store, &joined, |name| api.calcifer.machine_name_now(name)))
+                .map_err(|_| error("project_journal", "the project journal could not be written"))?;
+            drop(store);
             unfinished = convert(api, root, created.keybag, created.secret, ask, progress, transition).inspect_err(|_| undo(root))?;
             stale_copies = copies;
             drop(project);
@@ -3948,7 +4026,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
                     drop(session);
                     LOCK_NEXT.lock().expect("lock next").remove(root);
                     HOLDING.lock().expect("vault holders").remove(root);
-                    forget_said(root);
+                    say_anew(root);
                     stir();
                 } else {
                     session.mount.try_unmount().map_err(provider)?;
@@ -4025,6 +4103,7 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
             // A conversion replaced the view its runs were owned under: the next open owns them again.
             if matches!(ask.action.as_str(), "encrypt" | "decrypt" | "rotate") { api.calcifer.retire_project(&id); }
             let store = api.projects.transition_store(api, &id, transition)?;
+            if ask.action == "encrypt" { forget_elsewhere(api, root, &id, &store); }
             progress.finish_receipt(&store, "completed")
         });
         match recorded {
@@ -4033,6 +4112,26 @@ fn change(api: &Arc<Api>, root: &FsPath, ask: &mut VaultAsk, progress: &mut Prog
         }
     }
     Ok(VaultChanged { vault: status(root), recovery_secret, ended: vec![], skipped_files: progress.skipped(), unsaved: vec![], deferred: vec![], owed: owed_said(root), unfinished, stale_copies })
+}
+
+/// What joined computers still have of a project's runs from before it was encrypted, by its folder: said with its status while it's open.
+static ELSEWHERE: LazyLock<Mutex<BTreeMap<PathBuf, Vec<String>>>> = LazyLock::new(Mutex::default);
+
+pub(crate) fn still_elsewhere(root: &FsPath, said: Vec<String>) {
+    let mut elsewhere = ELSEWHERE.lock().expect("elsewhere");
+    // A lock takes the session first, then what was said.
+    if said.is_empty() || held(root).is_none() { elsewhere.remove(root); } else { elsewhere.insert(root.to_owned(), said); }
+}
+
+/// Joined computers forget the runs they made of project `id`: the answer says what can't go now, and the rest begins once the project is
+/// let go, by opening it (`journal::go_on`).
+fn forget_elsewhere(api: &Arc<Api>, root: &FsPath, id: &str, store: &impl RunJournal) {
+    let runs = crate::elsewhere::left(store).unwrap_or_default();
+    if runs.is_empty() { return; }
+    let runtime = tokio::runtime::Handle::current();
+    still_elsewhere(root, runtime.block_on(api.machines.still_there(runs)));
+    let (api, id) = (api.clone(), id.to_owned());
+    runtime.spawn(async move { drop(api.projects.store(&api, &id).await) });
 }
 
 /// Cleaning up after the project's last storage change, as an unlock does: a folder that can't go doesn't keep the project shut. The
@@ -4164,7 +4263,7 @@ fn end_work(api: &Arc<Api>, root: &FsPath) -> Result<Vec<u64>, Error> {
     // First, so each says that it was the lock.
     let mut ended = BTreeSet::from_iter(runs()?);
     let all = [super::format::ALL.to_owned()];
-    let why = if locks { "the project was locked" } else { "the project was moved to the trash" };
+    let why = if locks { super::BY_LOCK } else { "the project was moved to the trash" };
     for project in open() {
         let cancelled = super::cancelled(api, &project, &all, &[], &|name| format!("{name}: {why}")).map_err(|refused| refused.0)?;
         ended.extend(cancelled.canceled);
@@ -5733,7 +5832,7 @@ fn records(view: &FsPath) -> PathBuf { view.join(api::machine::project_area::DIR
 /// Whether `error` is that nothing can open this project, as its database can't be read or put right (cl-1535). Then
 /// nothing has it to save first, and it locks as it is.
 fn stays_shut(api: &Arc<Api>, root: &FsPath, error: &Error) -> bool {
-    matches!(error.code.as_str(), "project_db" | super::db::SHUT | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
+    matches!(error.code.as_str(), "project_db" | super::db::SHUT | super::folder::DISK_FAILED | "project_unknown" | "vault_database") && !api.projects.now_open().iter().any(|project| project.root == root)
 }
 
 /// What to tell the person of each log in the open project at `view` whose last save was torn (`platform::durable::torn`), for as long as

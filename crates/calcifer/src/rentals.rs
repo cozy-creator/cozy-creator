@@ -462,6 +462,14 @@ impl Machines {
         }
     }
 
+    /// Rental order `key` buys nothing more, and what it placed is ended: a lock ended what it was for (cl-1733). Known here at once, also
+    /// while Calcifer's own disk refuses to keep that, or the order isn't kept yet.
+    pub(crate) fn call_off(&self, key: &str) {
+        lock(&self.renders).insert(key.to_owned(), Arc::new(|| true));
+        if let Err(error) = self.stop_render_order(key) { warn!("that a rental order was called off isn't kept: {}", error.code); }
+        self.end_waits.notify_waiters();
+    }
+
     /// An order as its asker hears it: its machine once its Hub takes it, or why not.
     async fn rented(self: &Arc<Self>, ask: Ask, fresh: bool) -> Result<Rented, Error> {
         let quote = quote_of(&RentBody::of(&ask)?.quote);
@@ -919,6 +927,7 @@ impl Machines {
         }
         let run = self.ask_run(ask);
         self.unclaim_run_order(&ask.key);
+        lock(&self.renders).remove(&ask.key);
         if let Some(run) = &run {
             let reason = Reason { code: "rental_stopped".into(), message: message.into(), ..Default::default() };
             self.calcifer.fail(run, reason).map_err(internal)?;

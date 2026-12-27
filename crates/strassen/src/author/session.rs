@@ -2160,6 +2160,8 @@ impl AuthorSession {
         crate::exec::cuda_backend::attention::ASKED.with_borrow_mut(|asked| {
             asked.push([cached_attentions(graph, inputs, None), ahead.clone()]);
         });
+        #[cfg(test)]
+        crate::exec::cuda_backend::attention::READ_ONCE.with_borrow_mut(|ran| ran.push(graph.reads_once()));
         attentions.extend(ahead);
         if attentions.is_empty() {
             return self.plan_and_execute(graph, inputs, output_bindings, allow_graph_capture, drafted, parent);

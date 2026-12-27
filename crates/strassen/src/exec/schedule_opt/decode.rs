@@ -739,9 +739,10 @@ pub fn estimate_full_resident_decode_scratch(
     }))
 }
 
-/// The same before there is a schedule, for the plan's reservation. Zero on the CPU, which merges nothing.
+/// The same before there is a schedule, for the plan's reservation. Zero where nothing is merged: on the CPU, and for a text
+/// that's read once.
 pub fn full_resident_decode_scratch(graph: &OpGraph, arena: &ArenaLayout) -> DecodeScratchPlan {
-    if arena.target == ExecTarget::CpuRef {
+    if arena.target == ExecTarget::CpuRef || graph.reads_once() {
         return DecodeScratchPlan::default();
     }
     decode_scratch(graph, graph.nodes.iter().zip(&arena.kernel_choices).map(|(node, choice)| (node, choice.kernel_id.as_str())))

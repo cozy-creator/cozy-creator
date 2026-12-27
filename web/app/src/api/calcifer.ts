@@ -4414,7 +4414,8 @@ unsaved?: Array<string>,
  */
 deferred?: Array<string>,
 /**
- * What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers.
+ * What a lock says when this computer's machine didn't answer it (cl-1064): its clean-up runs when it next answers. Or that the
+ * disk refuses to keep that it ended the project's renders (cl-1733).
  */
 owed?: string | null,
 /**

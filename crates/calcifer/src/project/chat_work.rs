@@ -253,7 +253,7 @@ pub(super) fn turn_of<'a>(lock: &'a mut Lock, name: &str, answer: &str) -> Optio
 /// One step of answer `answer`'s work. False: nothing more goes on from here till someone says so, or something lands.
 pub(super) async fn step(api: &Arc<Api>, project: &Arc<Project>, answer: &str) -> Result<bool, Error> {
     // One locked keeps what it owes for when it's opened again.
-    if vault::admit_work(project).await.is_err() {
+    if vault::closes(project).await {
         return Ok(false);
     }
     let was = project.folder.node_snapshot()?.written;
@@ -294,7 +294,7 @@ async fn call_done(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &N
     let doing = match functions::doing(&at, &call.name, &arguments).await {
         Err(error) if passes(&error) => return Err(error),
         // Not the call's fault: the project was locked under it.
-        Err(_) if vault::admit_work(project).await.is_err() => return Ok(false),
+        Err(_) if vault::closes(project).await => return Ok(false),
         Err(error) => return failed(&error),
         Ok(doing) => doing,
     };
@@ -350,7 +350,7 @@ async fn judged(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &Now)
         Ok(asked) => asked,
         Err(error) if passes(&error) || walk.held_up(&error) => return Err(error),
         // Stopped, or locked: asked again once it's open.
-        Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => return Ok(false),
+        Err(_) if vault::closes(project).await || self::now(project, answer)?.is_none() => return Ok(false),
         Err(error) => {
             warn!("whether a person asked for what their chat does: {}", error.code);
             vec![Asked::Unsaid; takes.len()]
@@ -470,7 +470,7 @@ async fn asked_on(api: &Arc<Api>, project: &Arc<Project>, answer: &str, now: &No
     match on(api, project, answer, now, None).await {
         Ok(()) => Ok(false),
         Err(error) if passes(&error) => Err(error),
-        Err(_) if vault::admit_work(project).await.is_err() || self::now(project, answer)?.is_none() => Ok(false),
+        Err(_) if vault::closes(project).await || self::now(project, answer)?.is_none() => Ok(false),
         // A box was renamed as this was worked out: again, by what each is called now. With none renamed, it'd only be refused again.
         Err(_) if project.folder.reading_boxes(|now| was.boxes.iter().any(|held| !now.calls(&held.id, &held.name)))? => Ok(true),
         Err(error) => ended(project, answer, "it couldn't go on", &error.message),
@@ -620,7 +620,7 @@ async fn agree(api: &Arc<Api>, project: &Arc<Project>, name: &str, answer: &str,
         let couldnt = |error: &Error| keep(project, answer, &call.id, Did::failed(&*error.message, format!("Couldn't {}", functions::meant(&call.name, &given)))).map(drop);
         let doing = match functions::doing(&At { api, project, by: By::Chat(name, &known) }, &call.name, &given).await {
             Ok(doing) => doing,
-            Err(error) if passes(&error) || vault::admit_work(project).await.is_err() => return Err(error),
+            Err(error) if passes(&error) || vault::closes(project).await => return Err(error),
             // It can't be done any more, as a box of it that was deleted can't be rendered: its model hears why.
             Err(error) => return couldnt(&error),
         };

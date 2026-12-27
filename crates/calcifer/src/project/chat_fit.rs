@@ -285,8 +285,9 @@ impl Walk {
                 }
                 Ok(None) if refused.is_none() => Ok(view.clone()),
                 Ok(None) => Err(too_long()),
-                // Stopped, or its machine went: the question is placed again, and all of this with it.
-                Err(error) if passes(&error) => Err(error),
+                // Stopped, or its machine went: the question is placed again, and all of this with it. What fails as its project
+                // locks isn't a summary that failed.
+                Err(error) if passes(&error) || stops(&self.project).await => Err(error),
                 Err(error) => {
                     if error.code != MACHINE_LOST {
                         let unsummed = Unsummed { why: inner(&error.message).to_owned(), tokens: room.tokens, stopped: false };
@@ -362,7 +363,8 @@ impl Walk {
         let Asking { key, name, target, stands, how, .. } = *asking;
         let maker = model.package.maker()?.ok_or_else(|| Error::new(Kind::NotFound, compaction::FAILED, "its model isn't there"))?;
         let digest = hex::encode(Sha256::digest(json!([maker.target(), model.made, input]).to_string()));
-        let wanted = || self.folder().walk_now().map(|walk| stands(&walk.walk));
+        // Not while its project locks: that ends its run, and another would keep it open.
+        let wanted = || Ok::<_, Error>(!vault::hidden(&self.project.root) && stands(&self.folder().walk_now()?.walk));
         let mut n = 0;
         loop {
             let under = format!("compact-{}-{n}", &digest[..32]);
@@ -373,6 +375,9 @@ impl Walk {
                 }
                 Some(run) => (run, None),
                 None => {
+                    if !wanted()? {
+                        return Err(stopped());
+                    }
                     let priority = match how {
                         How::Question { waited: false, .. } => Priority::Normal,
                         How::Ahead if !self.project.sums.borrow().awaited(key) => Priority::Batch,
@@ -542,9 +547,9 @@ impl Unsummed {
     }
 }
 
-/// Whether nothing goes on for `project` here: it's closing, or its folder was moved.
+/// Whether nothing goes on for `project` here: it's locking or closing, or its folder was moved.
 async fn stops(project: &Arc<Project>) -> bool {
-    !project.in_place() || vault::admit_work(project).await.is_err()
+    !project.in_place() || vault::closes(project).await
 }
 
 /// Goes on with every summary `project` owes ahead of time, each in a task of its own.
@@ -576,8 +581,12 @@ pub(super) fn go_on(api: &Arc<Api>, project: &Arc<Project>) {
     }
 }
 
-/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more.
+/// What `wanted` names, by its box and answer, was stopped by a person: no summary of it is made ahead of time any more. A lock stops
+/// everything, but its project still owes those summaries: they're asked for again once it's open.
 pub(super) fn halted(api: &Api, project: &Project, wanted: &dyn Fn(&str, &str) -> bool) -> Result<(), Error> {
+    if vault::hidden(&project.root) {
+        return Ok(());
+    }
     let sums = project.folder.walk_now()?.walk.sums;
     let stops: Vec<String> = sums.into_iter().filter(|(answer, sum)| wanted(&sum.name, answer)).map(|(answer, _)| answer).collect();
     if stops.is_empty() {

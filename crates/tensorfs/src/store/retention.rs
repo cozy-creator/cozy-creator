@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::gc::Collected;
+use super::gc::{Collected, For};
 use super::writer::LeaseGate;
 use super::{fail, invalid, is_digest, platform, Result, Store};
 use crate::format::{Header, Model, ObjectRef};
@@ -261,14 +261,32 @@ impl Store {
     /// bytes and a reserve, drop the least recently used (nothing is ever evicted for age alone,
     /// tfs-311). False when `incoming` still does not fit.
     ///
+    /// On a disk that models share (`share_disk`) no model goes here: a person hears of each that does, and here nobody would say it. Files
+    /// go there only once it's really full (`lacks`), or an upload would push out what came just before it.
+    ///
     /// Order (cl-1081): machine garbage (`on_short`, ending idle executors whose open models alone
     /// keep room), cut fetches' partials, speculative guesses (`collect_guessed`, cl-1104), derived
     /// pages (`crate::derived::give_back`), then LRU models no active hold or lease pins.
     pub fn maintain(&self, incoming: u64) -> Result<bool> {
+        self.keeps_free(incoming, false)
+    }
+
+    /// What the disk lacks for `incoming` bytes of a `model`'s, or of anything else: that keeps free what models do elsewhere, but on a disk
+    /// they share, where they leave far more, only what no write may take (`room_for_files`).
+    fn lacks(&self, incoming: u64, model: bool) -> Result<u64> {
+        if model || self.models_leave() == 0 {
+            return shortfall(&self.root, incoming, 0);
+        }
+        let (free, leaves) = super::room_for_files(&self.root)?;
+        Ok(leaves.saturating_add(incoming.max(1)).saturating_sub(free))
+    }
+
+    /// `maintain` for bytes that are a `model`'s, or not.
+    pub(super) fn keeps_free(&self, incoming: u64, model: bool) -> Result<bool> {
         if !self.cache {
             return Ok(true);
         }
-        let short = || shortfall(&self.root, incoming, 0);
+        let short = || self.lacks(incoming, model);
         if short()? == 0 {
             return Ok(true);
         }
@@ -305,7 +323,7 @@ impl Store {
         }
         if !fits && incoming > 0 {
             tracing::warn!(
-                "tensorfs: {} doesn't fit in {} ({} short): what's left is in use",
+                "tensorfs: {} doesn't fit in {} ({} short): what's left is in use, or goes only when a person says so",
                 super::gc::size(incoming),
                 self.root.display(),
                 super::gc::size(short()?)
@@ -315,30 +333,33 @@ impl Store {
     }
 
     /// Frees room for `incoming` bytes now: cut fetches' partials, guesses, derived pages, then LRU
-    /// unheld lanes until it fits. Never call from inside `on_short`.
+    /// unheld lanes until it fits, but no model on a disk they share. Never call from inside `on_short`.
     pub fn make_room(&self, incoming: u64) -> Result<Collected> {
-        self.room_made(incoming, 0, true)
+        self.room_made(incoming, 0, For::Files)
     }
 
-    /// `make_room` for a model's bytes. Where models leave more free than other writes do (`models_leave`), only what nobody chose
-    /// goes for them: cut fetches' partials, guesses, derived pages and what nothing refers to, never another model (cl-1762).
+    /// `make_room` for a model's bytes. On a disk this store shares (`share_disk`) only what nobody chose goes for them: cut fetches'
+    /// partials, guesses, derived pages, and what nothing refers to.
     pub fn make_room_for_model(&self, incoming: u64) -> Result<Collected> {
-        self.room_made(incoming, self.models_leave(), self.models_leave() == 0)
+        self.room_made(incoming, self.models_leave(), For::Model)
     }
 
-    fn room_made(&self, incoming: u64, leaves: u64, models: bool) -> Result<Collected> {
+    fn room_made(&self, incoming: u64, leaves: u64, room_for: For) -> Result<Collected> {
         if !self.cache {
             return Ok(Collected::default());
         }
         self.ensure_not_reconciling()?;
-        let short = || shortfall(&self.root, incoming, leaves);
+        let short = || match room_for {
+            For::Files => self.lacks(incoming, false),
+            _ => shortfall(&self.root, incoming, leaves),
+        };
         let mut collections = self.gc_write();
         let mut all = Collected::default();
         if short()? > 0 {
             self.drop_partials()?;
         }
         if short()? > 0 {
-            all.add(self.collect_guessed(short()?)?);
+            all.add(self.collect_guessed(short()?, room_for)?);
         }
         if short()? > 0 {
             crate::derived::give_back(&self.root, short()?);
@@ -348,8 +369,7 @@ impl Store {
             if need == 0 {
                 break;
             }
-            // Asked for 0, a collection drops no model: only what nothing refers to.
-            let collected = self.collect_locked(if models { need } else { 0 }, Duration::ZERO)?;
+            let collected = self.collect(need, Duration::ZERO, false, room_for)?;
             let done = collected.uses.is_empty();
             all.add(collected);
             if done {
@@ -382,12 +402,7 @@ impl Store {
         let lanes = lanes
             .iter()
             .map(|lane| RoomLane {
-                name: lane
-                    .uses
-                    .iter()
-                    .find_map(|u| names.get(&u.name))
-                    .cloned()
-                    .unwrap_or_else(|| format!("cache entry {}", &lane.uses[0].name[..12])),
+                name: lane.name(&names),
                 used: lane.used,
                 holders: holders
                     .iter()
@@ -427,14 +442,14 @@ impl Store {
             self.drop_partials()?;
         }
         if short()? > 0 {
-            self.collect_guessed(short()?)?;
+            self.collect_guessed(short()?, For::Files)?;
         }
         if short()? > 0 {
             crate::derived::give_back(&self.root, short()?);
         }
         loop {
             let need = short()?;
-            if need == 0 || self.collect_locked(need, Duration::ZERO)?.uses.is_empty() {
+            if need == 0 || self.collect(need, Duration::ZERO, false, For::Files)?.uses.is_empty() {
                 return Ok(());
             }
         }
@@ -615,26 +630,55 @@ mod tests {
         let record = store.root().join("uses").join(&object.sha256);
         store.used(&object.sha256, [&object]).unwrap();
         fs::write(&record, [0xff]).unwrap();
-        assert_eq!(store.collect_locked(0, Duration::MAX).unwrap().objects, 0, "what it's named after stays");
+        assert_eq!(store.collect(0, Duration::MAX, false, For::Person).unwrap().objects, 0, "what it's named after stays");
         store.used(&object.sha256, [&object]).unwrap();
         assert_eq!(fs::read_to_string(&record).unwrap(), format!("{}\n", object.sha256));
     }
 
-    /// Below what models leave free no other model goes for one, only what nobody chose, and other writes don't mind it (cl-1762).
+    /// On a disk its models share none goes for a file or a checkpoint that's opened, however long nobody used it, and for another model only
+    /// what a guess brought, but for one that stays by any of its names (cl-1762). A person's word is enough for all.
     #[test]
-    fn a_model_that_has_no_room_costs_no_other_one() {
+    fn on_a_shared_disk_no_model_goes_by_itself() {
         let dir = tempfile::tempdir().unwrap();
         let (_writer, store) = super::super::test_store(dir.path());
-        let held = store.put_bytes(b"a model a person used").unwrap();
-        store.used(&held.sha256, [&held]).unwrap();
+        let long_ago = fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(90 * 86_400));
+        let used = |object: &ObjectRef, of: &[&ObjectRef]| {
+            store.used(&object.sha256, of.iter().copied()).unwrap();
+            platform::durable::set_times(&store.root().join("uses").join(&object.sha256), long_ago).unwrap();
+        };
+        let model = |names: &[&str]| {
+            let weights = store.put_bytes(names[0].as_bytes()).unwrap();
+            let header = crate::format::Header::new(vec![weights.clone()], None, vec![], Default::default()).unwrap();
+            let header = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = store.put_tree(&crate::format::Tree::of("bf16", header.clone(), &Default::default()).unwrap()).unwrap();
+            for name in names {
+                store.update_ref(name, |_| {
+                    let mut model = Model::new(name);
+                    model.set_lane("1.0.0", "bf16", tree.clone());
+                    Some(model)
+                }).unwrap();
+            }
+            used(&header, &[&header, &weights, &tree]);
+            (weights, header)
+        };
+        let (chosen, _) = model(&["org/chosen"]);
+        let [(guessed, one), (stays, another)] = [model(&["org/guessed"]), model(&["org/stays", "zzz/its-other-name"])];
+        [one, another].iter().for_each(|header| store.guess(&header.sha256, true).unwrap());
+        let file = store.put_bytes(b"a run's file").unwrap();
+        used(&file, &[&file]);
         let left = store.put_bytes(b"what nothing refers to").unwrap();
-        store.leave_free_of_models(room_on(dir.path()).unwrap().0 + (1 << 30));
+        store.share_disk(room_on(dir.path()).unwrap().0 + (1 << 30), |model| model == "org/stays");
+        let held = || [&chosen, &stays, &guessed, &file, &left].map(|object| store.holds(object));
 
-        let model = ObjectRef::of(b"another model");
-        assert!(matches!(store.partial_of_model(&model), Err(super::super::Error::Low { incoming: 13, .. })));
-        store.make_room_for_model(model.length).unwrap();
-        assert!(store.holds(&held) && !store.holds(&left));
-        drop(store.partial(&model).unwrap());
+        let coming = ObjectRef::of(b"another model");
+        assert!(matches!(store.partial_of_model(&coming), Err(super::super::Error::Low { incoming: 13, .. })));
+        let went = |made: Collected| made.evicted.into_iter().map(|model| model.name).collect::<Vec<_>>();
+        drop(store.partial(&coming).unwrap());
+        store.upkeep(&|| Ok(1)).unwrap();
+        assert_eq!(held(), [true, true, true, false, false]);
+        assert_eq!(went(store.make_room_for_model(coming.length).unwrap()), ["org/guessed@1.0.0 bf16"]);
+        assert_eq!(held(), [true, true, false, false, false]);
+        assert_eq!(went(store.collect(u64::MAX, Duration::ZERO, false, For::Person).unwrap()).len(), 2);
     }
 
     /// Two that would fit alone and not together: one comes, however close they ask. One that was cut has its room still.
@@ -653,7 +697,7 @@ mod tests {
         drop(open);
         assert_eq!(store.set_aside(&cut), (0, SIZE));
         assert!(store.cut().unwrap() >= SIZE);
-        store.leave_free_of_models(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2);
+        store.share_disk(room_on(dir.path()).unwrap().0 - SIZE - SIZE / 2, |_| true);
 
         let together = std::sync::Barrier::new(8);
         let come = std::thread::scope(|scope| {

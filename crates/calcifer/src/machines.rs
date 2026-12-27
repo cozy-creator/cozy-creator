@@ -107,6 +107,8 @@ pub(crate) struct Machines {
     pub(crate) lists: crate::prefetch::Lists,
     /// Whether state.db may hold an owed clean-up (`owed`): true at start, so the first answer looks; false once a look finds none.
     pub(crate) maybe_owed: std::sync::atomic::AtomicBool,
+    /// The encrypted projects whose earlier runs joined computers are asked to forget (`elsewhere`); true for one opened again meanwhile.
+    pub(crate) forgetting: Mutex<HashMap<String, bool>>,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
@@ -298,6 +300,7 @@ impl Machines {
             by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             maybe_owed: true.into(),
+            forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
@@ -2865,7 +2868,7 @@ impl Machines {
     /// takes the first of its machines that takes work now (`placement::takes`), as the install of a run naming none does. A job
     /// every machine refuses for the request itself fails with that refusal, once.
     async fn place_unplaced(self: &Arc<Self>) {
-        let unplaced = match self.calcifer.each_store(|store| store.unplaced()).map(|lists| lists.into_iter().flatten().collect::<Vec<_>>()) {
+        let unplaced = match self.calcifer.unplaced() {
             Ok(unplaced) => unplaced,
             Err(e) => return warn!("reading unplaced runs: {e}"),
         };

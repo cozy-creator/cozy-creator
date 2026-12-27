@@ -1502,7 +1502,10 @@ impl Drop for FlushGuard<'_> {
     }
 }
 
-pub(super) const DISK_FAILED: &str = "disk_failed";
+pub(crate) const DISK_FAILED: &str = "disk_failed";
+
+/// `meta`'s key of `Folder::last_unsaved_lock`.
+const UNSAVED_LOCK: &str = "unsaved-lock";
 
 /// What a person reads of a project whose log the disk refused (`platform::durable`).
 fn disk_failed(why: &std::io::Error) -> Error {
@@ -2450,7 +2453,16 @@ impl Folder {
     /// `error` of a write: SQLite only says that it failed, not that the disk refused what came before it.
     fn said_of_disk(&self, error: Error) -> Error {
         self.tell_refusal();
-        self.refusal().filter(|_| error.code == "project_db").unwrap_or(error)
+        self.refusal().filter(|_| matches!(error.code.as_str(), "project_db" | DISK_FAILED)).unwrap_or(error)
+    }
+
+    /// `error` of the project's journal, as its person reads it.
+    pub(super) fn said_of_journal(&self, error: crate::Error) -> Error {
+        match error {
+            crate::Error::Store(crate::store::StoreError::Sqlite(error)) => self.said_of_disk(db::sql(&self.db(), error)),
+            crate::Error::Store(crate::store::StoreError::Flush(why)) => disk_failed(&why),
+            error => crate::api::Refusal::from(error).0,
+        }
     }
 
     #[cfg(test)]
@@ -2631,6 +2643,15 @@ impl Folder {
             }
         }
         Ok(())
+    }
+
+    /// The last lock whose end of the project's work it took down only later (`end_locked`).
+    pub(super) fn last_unsaved_lock(&self) -> Result<Option<String>, Error> {
+        self.reading_db(|conn| db::try_meta(conn, UNSAVED_LOCK))?.map_err(|error| db::sql(&self.db(), error))
+    }
+
+    pub(super) fn keep_unsaved_lock(&self, lock: &str) -> Result<(), Error> {
+        self.write_past(|conn| db::set_meta(conn, &self.db(), UNSAVED_LOCK, Some(lock)))
     }
 
     /// The answer the request under `key` gave, kept on its row.

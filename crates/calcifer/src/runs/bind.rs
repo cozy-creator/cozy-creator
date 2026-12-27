@@ -1421,8 +1421,11 @@ impl Binder<'_> {
     }
 
     /// An omitted integer `seed` comes from the idempotency key, so a retried key rebuilds the
-    /// same payload. An `int | None` seed is the package's to choose.
+    /// same payload. An `int | None` seed is the package's to choose. A rewrite without one is the same each time, and only made once.
     fn seed(&mut self) {
+        if self.target.trim_start_matches("_/").starts_with("prompt-enhancer/") {
+            return;
+        }
         let declared = self
             .callable
             .field("seed")
