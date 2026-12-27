@@ -508,6 +508,7 @@ mod tests {
 
     const EXPECTED_LINEAGES: &[&str] = &[
         "flux-3-klein",
+        "ideogram-4-6",
         "minimax-h3",
         "minimax-h3-image",
         "p-h3-image",
