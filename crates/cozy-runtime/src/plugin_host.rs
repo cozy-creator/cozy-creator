@@ -1021,6 +1021,17 @@ impl WarmEntrypointSession {
         &mut self.host
     }
 
+    /// Merges a package's own adapters for a request into the weights, and keeps them for the next one. `caller`: the caller's among them.
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    pub(crate) fn hold_adapters(&mut self, resolved: strassen_model::ResolvedRequestAdapters, caller: Vec<WarmAdapterKey>) -> strassen_model::Result<()> {
+        self.host.sync_loras(&resolved.loras)?;
+        self.active_adapters = caller;
+        self.custom_adapter_fingerprint = Some(resolved.fingerprint);
+        self.active_loras = resolved.loras;
+        self.custom_adapter_resources = resolved.resources;
+        Ok(())
+    }
+
     /// Lets go of the last request's adapters before others are read: both at once can be more than the computer's RAM (cr-704).
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn let_go_of_adapters(&mut self) -> strassen_model::Result<()> {
@@ -2277,15 +2288,8 @@ impl PluginHost {
                 )?;
                 gone.map_err(model_error_to_strassen)?;
                 if let Some((resolved, caller)) = resolved {
-                    lease
-                        .host
-                        .sync_loras(&resolved.loras)
-                        .map_err(model_error_to_strassen)?;
+                    lease.hold_adapters(resolved, caller).map_err(model_error_to_strassen)?;
                     let inv = lease.host.last_weight_invalidation();
-                    lease.active_adapters = caller;
-                    lease.custom_adapter_fingerprint = Some(resolved.fingerprint);
-                    lease.active_loras = resolved.loras;
-                    lease.custom_adapter_resources = resolved.resources;
                     tracing::info!(
                         package = spec.id,
                         invalidated_slots = ?inv.invalidated_slots,

@@ -1335,8 +1335,15 @@ mod tests {
         let mut plain = strassen_model::WeightSlots::new();
         let bare = Component { name: view.name.clone(), config: view.config.clone(), ..base_ck.component("transformer").unwrap().clone() };
         plain.insert_checkpoint("primary", make_ck(bare), None);
-        let (without, held) = adapters(&plain, &held, Some(&with.fingerprint)).unwrap();
-        assert!(without.loras.is_empty() && held.is_empty());
+        let (without, none) = adapters(&plain, &held, Some(&with.fingerprint)).unwrap();
+        assert!(without.loras.is_empty() && none.is_empty());
+        // Before another stack is read, the old one's RAM is free and the weights are the model's own (cr-704).
+        let old = Arc::downgrade(&with.loras);
+        session.hold_adapters(with, held).unwrap();
+        assert!(old.upgrade().is_some());
+        session.let_go_of_adapters().unwrap();
+        assert!(old.upgrade().is_none());
+        assert!(run(&mut session, &empty).iter().all(|v| (v - 0.8).abs() < 1e-5));
 
         weights.insert_checkpoint("unexpected", Arc::clone(&composed_ck), None);
         assert!(custom_caller_view(&plan, &weights).is_err());
