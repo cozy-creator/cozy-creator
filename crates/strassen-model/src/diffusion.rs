@@ -925,11 +925,10 @@ pub fn decoded_host_tensor_to_rgba8(
     height: u32,
     op: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
-    let res = if host.desc().dtype == DType::Bf16 {
-        planar_bf16_neg1_pos1_to_rgba8(host.bytes(), out_channels, width, height)
-    } else {
-        let f32s = host.to_f32()?;
-        planar_f32_neg1_pos1_to_rgba8(&f32s, out_channels, width, height)
+    let res = match host.desc().dtype {
+        DType::Bf16 => planar_bf16_neg1_pos1_to_rgba8(host.bytes(), out_channels, width, height),
+        DType::Fp16 => strassen_media::image::planar_f16_neg1_pos1_to_rgba8(host.bytes(), out_channels, width, height).map_err(Into::into),
+        _ => planar_f32_neg1_pos1_to_rgba8(&host.to_f32()?, out_channels, width, height),
     };
     res.map_err(|e| strassen::prelude::AuthorError::InvalidOp {
         op: op.to_owned(),
