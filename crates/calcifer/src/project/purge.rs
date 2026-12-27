@@ -352,7 +352,7 @@ fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>, now: 
     for (key, held) in &lock.assets {
         let undoable = key.contains(TOMBSTONE) && !gone.contains(key) && !held.lapsed(now);
         if live(key) || undoable {
-            kept.extend(held.files().cloned());
+            kept.extend(held.files().chain(held.unread.iter().flat_map(|unread| &unread.hashes)).cloned());
             kept.extend(held.on_record().flat_map(|version| &version.clips).filter_map(|clip| clip.sha256.clone()));
         }
     }

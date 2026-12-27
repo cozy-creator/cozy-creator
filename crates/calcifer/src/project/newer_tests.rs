@@ -545,6 +545,69 @@ async fn a_box_of_takes_this_cozy_cant_read_comes_back() {
     }
 }
 
+/// A render lands on the number of such a take, as when a sync brought that one meanwhile: it gets the next, and the other keeps its row.
+/// Should two have one number all the same, neither takes the other's row. And no file is missing that only such a take names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_that_lands_leaves_one_this_cozy_cant_read_where_it_is() {
+    let temp = tempfile::tempdir().unwrap();
+    let nowhere = sha('9');
+    let (_api, project, dir) = opened(temp.path(), |dir| {
+        unreadable(dir, "box-1", "take-1");
+        let named = json!([{"in": "another shape", "uses": sha('9')}]).to_string();
+        Connection::open(dir.join(db::DB)).unwrap().execute("UPDATE versions SET record = json_set(record, '$.files', json(?1)) WHERE number = 1", [named]).unwrap();
+    });
+    // From its rows, as after a save.
+    let folder = &project.folder;
+    folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))])).map(drop)).unwrap();
+    let there = || {
+        let lock = folder.lock().unwrap();
+        let held = lock.asset(BOX).unwrap();
+        (held.unread.iter().map(|take| take.id.clone()).collect::<Vec<_>>(), in_the_document(&dir)["take-1"]["purged"].clone())
+    };
+    let made = |id: &str| Version { id: id.into(), number: 1, files: BTreeMap::from([("image".into(), sha('1'))]), ..Default::default() };
+    folder.update_lock(|lock| {
+        let number = lock.number_for(BOX, "image", &made("take-a"));
+        assert!(number > 3, "{number}");
+        lock.asset_mut(BOX, "image").list(Version { number, ..made("take-a") });
+    }).unwrap();
+    assert_eq!(there(), (vec!["take-1".to_owned()], json!(false)));
+    folder.update_lock(|lock| lock.asset_mut(BOX, "image").list(made("take-b"))).unwrap();
+    folder.close_connections(true, std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+    folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(30))])).map(drop)).unwrap();
+    folder.update_lock(|lock| lock.asset_mut(BOX, "image").kind = "video".into()).unwrap();
+    assert_eq!(there(), (vec!["take-1".to_owned()], json!(false)));
+    let lock = folder.lock().unwrap();
+    assert!(!lock.files.contains_key(&nowhere) && lock.asset(BOX).unwrap().files().all(|file| *file != nowhere));
+}
+
+/// A take with something in it that this Cozy reads otherwise is off the list from the first, not only once it was saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_is_read_alike_before_and_after_a_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_api, project, _dir) = opened(temp.path(), |dir| {
+        let at = dir.join(db::DB);
+        let conn = Connection::open(&at).unwrap();
+        let mut doc = db::document(&conn, &at).unwrap().doc;
+        let held = ["assets", "box-1", "versions", "take-1"].iter().fold(ROOT, |held, key| doc.get(&held, *key).unwrap().unwrap().1);
+        doc.put(&held, "seed", "a word").unwrap();
+        doc.commit();
+        let heads: Vec<String> = doc.get_heads().iter().map(ToString::to_string).collect();
+        conn.execute("UPDATE crdt_document SET snapshot = ?1, heads = ?2", rusqlite::params![doc.save(), json!(heads).to_string()]).unwrap();
+    });
+    let folder = &project.folder;
+    let takes = || {
+        folder.close_connections(true, std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        let lock = folder.lock().unwrap();
+        let held = lock.asset(BOX).unwrap();
+        (held.on_record().map(|take| take.id.clone()).collect::<Vec<_>>(), held.unread.iter().map(|take| take.id.clone()).collect::<Vec<_>>())
+    };
+    let first = takes();
+    assert_eq!(first, (vec!["take-2".to_owned()], vec!["take-1".to_owned()]));
+    folder.edit(|written| written.set("cut", &Map::from_iter([("fps".into(), json!(25))])).map(drop)).unwrap();
+    folder.update_lock(|lock| lock.asset_mut(BOX, "image").discarded[0].execution_ms += 1).unwrap();
+    assert_eq!(takes(), first);
+}
+
 fn walk_record(dir: &Path) -> Option<Value> {
     use rusqlite::OptionalExtension as _;
     let text: Option<String> = Connection::open(dir.join(db::DB)).unwrap().query_row("SELECT record FROM walk", [], |row| row.get(0)).optional().unwrap();
@@ -577,6 +640,35 @@ async fn what_a_newer_cozy_still_has_to_do_stays_with_its_owner() {
         assert!(left.as_ref().is_none_or(|left| left["walk"].get(NEW).is_none()), "{message}: {left:?}");
         assert_eq!(folder.walk_now().unwrap().walk.messages.len(), usize::from(message));
     }
+}
+
+/// A part of the walk that can't be read is kept aside once, and what's done meanwhile stays done: no message is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_done_stays_done_beside_what_cant_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    super::bind_calcifer(temp.path()).unwrap();
+    let (_api, project, dir) = opened(temp.path(), |_| {});
+    let folder = &project.folder;
+    let again = || folder.close_connections(true, std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+    folder.update_walk(|walk| walk.walk.messages.iter_mut().for_each(|message| message.text.push('?'))).unwrap();
+    again();
+    Connection::open(dir.join(db::DB)).unwrap().execute("UPDATE walk SET record = json_set(record, '$.walk.works.take-1', json('{\"in\":\"another shape\"}'), '$.walk.from_a_newer_cozy', json('[1]'))", []).unwrap();
+    assert_eq!((folder.walk_now().unwrap().walk.messages.len(), folder.walk_now().unwrap().unread.len()), (1, 1));
+    folder.update_walk(|walk| {
+        walk.walk.messages.clear();
+        walk.walk.asks.clear();
+    }).unwrap();
+    for _ in 0..2 {
+        again();
+        let walk = folder.walk_now().unwrap();
+        assert_eq!((walk.walk.messages.len(), walk.walk.asks.len(), walk.unread.len()), (0, 0, 1));
+        assert_eq!(walk_record(&dir).unwrap()["walk"][NEW], json!([1]));
+        folder.update_walk(|walk| walk.walk.renames.clear()).unwrap();
+    }
+    let seen = folder.walk_now().unwrap().unread;
+    folder.update_walk(|walk| walk.unread.retain(|piece| !seen.contains(piece))).unwrap();
+    again();
+    assert!(folder.walk_now().unwrap().unread.is_empty(), "what somebody dismissed doesn't come back");
 }
 
 /// A rewrite that can't be read stays beside one that is saved, and so does what's said of a file that needs no row here.

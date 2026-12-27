@@ -500,24 +500,24 @@ pub(crate) struct Unread {
     pub discarded: bool,
     /// As it's stored.
     pub record: String,
-    /// Every hash in it: a file of the project's that it may need.
-    pub files: Vec<String>,
+    /// Every hash in it. Some may name no file of the project's, but one that does is in use.
+    pub hashes: Vec<String>,
 }
 
 /// Its row and its record in the document are written differently.
 impl PartialEq for Unread {
     fn eq(&self, other: &Self) -> bool {
-        (&self.id, self.number, self.discarded, &self.files) == (&other.id, other.number, other.discarded, &other.files)
+        (&self.id, self.number, self.discarded, &self.hashes) == (&other.id, other.number, other.discarded, &other.hashes)
     }
 }
 
 impl Unread {
     pub(super) fn of(id: String, number: u32, discarded: bool, record: String) -> Self {
         const HASH: &str = "sha256:";
-        let mut files: Vec<String> = record.match_indices(HASH).filter_map(|(at, _)| record.get(at..at + HASH.len() + 64)).filter(|hash| valid_sha256(hash)).map(str::to_owned).collect();
-        files.sort();
-        files.dedup();
-        Self { id, number, discarded, record, files }
+        let mut hashes: Vec<String> = record.match_indices(HASH).filter_map(|(at, _)| record.get(at..at + HASH.len() + 64)).filter(|hash| valid_sha256(hash)).map(str::to_owned).collect();
+        hashes.sort();
+        hashes.dedup();
+        Self { id, number, discarded, record, hashes }
     }
 }
 
@@ -589,7 +589,7 @@ impl Asset {
 
     /// Every file it holds: its versions', discarded too, and the one its box showed of its own.
     pub(crate) fn files(&self) -> impl Iterator<Item = &String> {
-        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media).chain(self.unread.iter().flat_map(|unread| &unread.files))
+        self.on_record().flat_map(Version::kept).chain(&self.held).chain(&self.held_media)
     }
 
     /// A delete set it aside and its undo window ended by `now`: nothing brings it back.
@@ -640,7 +640,9 @@ impl Asset {
     /// What's discarded gone for good but `read`, which a text names: what comes after it keeps its words.
     pub(crate) fn clear_discarded(&mut self, read: Option<&BTreeSet<u32>>) {
         let texts = self.texts();
-        self.discarded.retain(|version| read.is_some_and(|read| read.contains(&version.number)));
+        let named = |number: &u32| read.is_some_and(|read| read.contains(number));
+        self.discarded.retain(|version| named(&version.number));
+        self.unread.retain(|version| !version.discarded || named(&version.number));
         self.keep_texts(texts);
     }
 
@@ -649,7 +651,7 @@ impl Asset {
         let texts = self.texts();
         self.versions.retain(|version| read.contains(&version.number));
         self.discarded.retain(|version| read.contains(&version.number));
-        self.unread.clear();
+        self.unread.retain(|version| read.contains(&version.number));
         self.keep_texts(texts);
     }
 
@@ -840,12 +842,16 @@ impl WalkFile {
     pub(super) fn read(text: String) -> Self {
         serde_json::from_str(&text).unwrap_or_else(|error| {
             warn!("a project's saved walk couldn't all be read, so what couldn't is kept aside: {}", super::unparsed(&error));
-            Self::pieces(&text).unwrap_or_else(|| Self { unread: vec![text.into()], ..Self::default() })
+            Self::pieces(&text).map_or_else(|| Self { unread: vec![text.into()], ..Self::default() }, |(_, walk)| walk)
         })
     }
 
-    fn pieces(text: &str) -> Option<Self> {
+    /// The walk `text` holds, and `text` without the pieces of it that can't be read, which are in `unread`.
+    pub(super) fn pieces(text: &str) -> Option<(Value, Self)> {
         let mut saved: Value = serde_json::from_str(text).ok()?;
+        if let Ok(whole) = serde_json::from_str(text) {
+            return Some((saved, whole));
+        }
         let mut unread = vec![];
         apart::<BTreeMap<String, Pending>, Pending>(&mut saved, "/pending", &mut unread);
         // One on its way is followed into its box by what of it can be read.
@@ -856,8 +862,9 @@ impl WalkFile {
         apart::<BTreeMap<u64, Option<Coming>>, Option<Coming>>(&mut saved, "/walk/runs", &mut unread);
         apart::<Vec<RunFile>, RunFile>(&mut saved, "/walk/landing", &mut unread);
         apart::<BTreeMap<String, super::chat_work::Work>, super::chat_work::Work>(&mut saved, "/walk/works", &mut unread);
+        apart::<BTreeMap<String, super::chat_fit::Sum>, super::chat_fit::Sum>(&mut saved, "/walk/sums", &mut unread);
         apart::<Vec<super::chat_line::Message>, super::chat_line::Message>(&mut saved, "/walk/messages", &mut unread);
-        let mut walk: Self = serde_json::from_value(saved).ok()?;
+        let mut walk = Self::deserialize(&saved).ok()?;
         walk.pending.extend(going);
         // A render whose take is on its way stays, with nothing more to send: what asks for that take joins it there.
         for was in unread.iter().filter(|piece| piece["at"] == "/walk/asks").map(|piece| &piece["was"]) {
@@ -866,7 +873,7 @@ impl WalkFile {
             }
         }
         walk.unread = unread;
-        Some(walk)
+        Some((saved, walk))
     }
 
     /// Of `here` while there's any of it.
@@ -1104,7 +1111,10 @@ impl Lock {
     /// The number `version` of `name` lands with: the one it was asked with, else the next, as when another computer's version took that
     /// one meanwhile.
     pub(crate) fn number_for(&mut self, name: &str, kind: &str, version: &Version) -> u32 {
-        let taken = self.asset(name).is_some_and(|held| held.on_record().any(|other| other.number == version.number && other.id != version.id));
+        let taken = self.asset(name).is_some_and(|held| {
+            let mut others = held.on_record().map(|other| (other.number, &other.id)).chain(held.unread.iter().map(|other| (other.number, &other.id)));
+            others.any(|(number, id)| number == version.number && *id != version.id)
+        });
         if version.number == 0 || taken && !version.id.is_empty() { self.number(name, kind) } else { version.number }
     }
 
@@ -1234,7 +1244,7 @@ impl Lock {
 
     /// Each file's `row` as this lock is written: what project.db keeps once it commits (`db::commit`).
     pub(crate) fn mark_rows(&mut self) {
-        let recorded = self.recorded();
+        let recorded = self.listed();
         for (sha256, file) in &mut self.files {
             file.row = Self::keeps_row(sha256, file, &recorded);
         }
@@ -1268,10 +1278,16 @@ impl Lock {
 
     /// Every sha256 a version or a run has on record here, of any asset, discarded too: all `reclaim` may delete, once nothing uses it.
     pub(crate) fn recorded(&self) -> BTreeSet<String> {
+        let unread = self.assets.values().flat_map(|row| &row.unread).flat_map(|unread| &unread.hashes);
+        self.listed().into_iter().chain(unread.cloned()).collect()
+    }
+
+    /// Those of them that are files of the project's for sure: what a version that can't be read here names may be none.
+    fn listed(&self) -> BTreeSet<String> {
         let discarded = self.assets.values().flat_map(|held| &held.discarded).flat_map(Version::kept).map(String::as_str);
         let held = self.assets.values().flat_map(|row| row.held.iter().chain(&row.held_media)).map(String::as_str);
-        let unread = self.assets.values().flat_map(|row| &row.unread).flat_map(|unread| &unread.files).map(String::as_str);
-        self.named(|_| true).into_iter().chain(discarded).chain(held).chain(unread).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
+        let versions = self.assets.values().flat_map(|held| &held.versions).chain(self.pending.values().map(|pending| &pending.version)).flat_map(Version::kept).map(String::as_str);
+        versions.chain(discarded).chain(held).chain(self.runs.iter().map(|row| row.sha256.as_str())).map(str::to_owned).collect()
     }
 
     /// The latest row `tombstone` set aside of `name` that Undo can still bring back, back under its name, if nothing holds that. Whether one came back.
@@ -1365,7 +1381,7 @@ impl Lock {
     pub(crate) fn named(&self, keep: impl Fn(&str) -> bool) -> BTreeSet<&str> {
         let kept = || self.assets.iter().filter(|(key, _)| keep(key)).map(|(_, asset)| asset);
         let pending = self.pending.values().map(|pending| &pending.version);
-        let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.files);
+        let unread = kept().flat_map(|asset| &asset.unread).filter(|unread| !unread.discarded).flat_map(|unread| &unread.hashes);
         kept().flat_map(|asset| &asset.versions).chain(pending).flat_map(Version::kept).chain(unread).map(String::as_str).collect()
     }
 }
@@ -3159,7 +3175,7 @@ impl Folder {
             file.path = format!("{FILES}/{}{}", hex_of(sha256), file.ext);
             file.here = false;
         }
-        for sha256 in lock.recorded() {
+        for sha256 in lock.listed() {
             if !valid_sha256(&sha256) {
                 continue;
             }

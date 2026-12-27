@@ -24,9 +24,15 @@ pub(super) fn over<T: Serialize + DeserializeOwned>(was: Option<&str>, now: &T) 
     if serde_json::to_string(&read).is_ok_and(|read| read == was) {
         return said;
     }
-    let (Ok(was), Ok(known), Ok(mut now)) = (serde_json::from_str(was), serde_json::to_value(&read), serde_json::to_value(now)) else { return said };
-    keep(&was, &known, &mut now);
-    now.to_string()
+    serde_json::from_str(was).map_or(said, |was| merged(&was, &read, now).to_string())
+}
+
+/// `now` with what `was` says and `read`, what this Cozy made of it, doesn't.
+pub(super) fn merged<T: Serialize>(was: &Value, read: &T, now: &T) -> Value {
+    let value = |it: &T| serde_json::to_value(it).expect("a project row serializes");
+    let mut next = value(now);
+    keep(was, &value(read), &mut next);
+    next
 }
 
 /// Puts into `now` what `was` says and `known`, the same as this Cozy reads it, doesn't. What this Cozy took out stays out, what it changed

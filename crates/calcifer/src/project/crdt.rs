@@ -11,7 +11,7 @@ use api::{builtins, calcifer::tool::{FieldType, ToolField}, error::{Error, Kind}
 use automerge::{
     ActorId, AutoCommit, ChangeHash, ObjId, ObjType, PatchAction, Prop, ROOT, ReadDoc, ScalarValue, Value as AmValue, ValueRef, transaction::Transactable,
 };
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -2858,50 +2858,15 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
     Ok(records)
 }
 
+/// A version by its record in the document: read as its row is (`Version`), or one that can't be read there would be shown until it's saved.
+/// Its number is worked out of all of them, and its run is this computer's.
 fn decode_version_doc(raw: &Value, id: &str, local_run: Option<u64>) -> Result<Version, Error> {
-    let files: folder::Files = raw
-        .get("files")
-        .filter(|v| !v.is_null())
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    let raw_meta: folder::Metadata = raw
-        .get("metadata")
-        .filter(|v| !v.is_null())
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    let metadata = raw_meta
-        .into_iter()
-        .filter(|(_, map)| !map.is_empty())
-        .collect();
-    Ok(Version {
-        id: id.to_owned(),
-        number: 0,
-        original_number: None,
-        inputs: text(raw, "inputs"),
-        files,
-        metadata,
-        seed: raw.get("seed").and_then(Value::as_u64),
-        imported: raw.get("imported").and_then(Value::as_bool).unwrap_or(false),
-        seams: raw.get("seams").filter(|v| !v.is_null()).map(decode).transpose()?,
-        shot: raw.get("shot").filter(|v| !v.is_null()).map(decode).transpose()?,
-        run: local_run,
-        run_id: raw.get("run_id").filter(|v| !v.is_null()).map(decode).transpose()?,
-        execution_ms: raw.get("execution_ms").and_then(Value::as_u64).unwrap_or(0),
-        tool: raw.get("tool").and_then(Value::as_str).map(str::to_owned),
-        pickup: raw.get("pickup").filter(|v| !v.is_null()).map(decode).transpose()?,
-        turn: raw.get("turn").filter(|v| !v.is_null()).map(decode).transpose()?,
-        clips: raw.get("clips").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        fps: raw.get("fps").and_then(Value::as_f64).unwrap_or(0.0),
-        without: raw.get("without").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        warnings: raw.get("warnings").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        text: raw.get("text").and_then(Value::as_str).map(str::to_owned),
-        fields: raw.get("fields").filter(|v| !v.is_null()).map(decode).transpose()?,
-        routed: raw.get("routed").filter(|v| !v.is_null()).map(decode).transpose()?,
-        inferred_params: raw.get("inferred_params").filter(|v| !v.is_null()).map(decode).transpose()?.unwrap_or_default(),
-        failure: raw.get("failure").filter(|v| !v.is_null()).map(decode).transpose()?,
-    })
+    let said = raw.as_object().into_iter().flatten().filter(|(key, value)| !value.is_null() && !matches!(key.as_str(), "id" | "number" | "original_number" | "run"));
+    let said = serde::de::value::MapDeserializer::<_, serde_json::Error>::new(said.map(|(key, value)| (key.as_str(), value)));
+    let mut version = Version::deserialize(said).map_err(|error| invalid(super::unparsed(&error)))?;
+    version.metadata.retain(|_, said| !said.is_empty());
+    (version.id, version.run) = (id.to_owned(), local_run);
+    Ok(version)
 }
 
 /// Pure, deterministic display number allocation across all replicas and merge orders.

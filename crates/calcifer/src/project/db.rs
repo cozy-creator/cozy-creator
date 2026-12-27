@@ -634,14 +634,17 @@ fn save_walk(tx: &Transaction<'_>, walk: &WalkFile) -> rusqlite::Result<()> {
         false => tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value WHERE value <> excluded.value",
             params![WALK_UNREAD, json(&(&walk.bound, &walk.unread))])?,
     };
+    // What of it can't be read is in `WALK_UNREAD` alone.
     let was: Option<String> = tx.query_row("SELECT record FROM walk WHERE id = 1", [], |row| row.get(0)).optional()?.filter(|_| !walk.anew);
-    let mut next = unknown::over(was.as_deref(), walk);
+    let was = was.and_then(|was| WalkFile::pieces(&was));
+    let over = |walk: &WalkFile| was.as_ref().map_or_else(|| serde_json::to_value(walk).expect("a project row serializes"), |(was, read)| unknown::merged(was, read, walk));
+    let mut next = over(walk);
     if walk.is_empty() {
-        let Some(was) = was.filter(|_| next != json(walk)) else { return tx.execute("DELETE FROM walk", []).map(drop) };
         // What only a newer Cozy knows is still to do, and whose it is stays with it.
-        next = unknown::over(Some(&was), &WalkFile { bound: WalkFile::read(was.clone()).bound, ..walk.clone() });
+        let Some((_, read)) = was.as_ref().filter(|_| serde_json::to_value(walk).is_ok_and(|bare| bare != next)) else { return tx.execute("DELETE FROM walk", []).map(drop) };
+        next = over(&WalkFile { bound: read.bound.clone(), ..walk.clone() });
     }
-    tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [next]).map(drop)
+    tx.execute("INSERT OR REPLACE INTO walk (id, record) VALUES (1, ?1)", [next.to_string()]).map(drop)
 }
 
 /// What a commit's rows say the document stood at as they were written (its heads, and the length of its stream), and their digest.
@@ -1352,10 +1355,16 @@ fn lock_written(tx: &Transaction, before: &Lock, after: &Lock) -> rusqlite::Resu
         #[derive(PartialEq)]
         enum Row<'a> { Read(&'a Version), Unread(&'a Unread) }
         fn numbered(held: Option<&Asset>) -> BTreeMap<u32, (bool, Row<'_>)> {
-            held.into_iter().flat_map(|held| {
-                let unread = held.unread.iter().map(|v| (v.number, (v.discarded, Row::Unread(v))));
-                unread.chain(held.versions.iter().map(|v| (v.number, (false, Row::Read(v))))).chain(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))))
-            }).collect()
+            let mut rows = BTreeMap::new();
+            let Some(held) = held else { return rows };
+            rows.extend(held.versions.iter().map(|v| (v.number, (false, Row::Read(v)))));
+            rows.extend(held.discarded.iter().map(|v| (v.number, (true, Row::Read(v)))));
+            // One without a row counts as gone, so no other ever takes its place.
+            for v in &held.unread {
+                let number = if rows.contains_key(&v.number) { rows.keys().last().map_or(1, |last| last + 1) } else { v.number };
+                rows.insert(number, (v.discarded, Row::Unread(v)));
+            }
+            rows
         }
         let (old, new) = (numbered(was), numbered(Some(held)));
         for number in old.keys().filter(|number| !new.contains_key(*number)) {

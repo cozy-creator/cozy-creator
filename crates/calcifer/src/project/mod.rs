@@ -3314,6 +3314,8 @@ fn kept_files(doc: &Doc, lock: &Lock) -> BTreeSet<String> {
     for (key, numbers) in doc.versions_named() {
         let read = lock.rows_of(&key).flat_map(|(_, held)| held.on_record()).filter(|version| numbers.contains(&version.number));
         kept.extend(read.flat_map(folder::Version::kept).cloned());
+        let unread = lock.rows_of(&key).flat_map(|(_, held)| &held.unread).filter(|version| numbers.contains(&version.number));
+        kept.extend(unread.flat_map(|version| &version.hashes).cloned());
     }
     kept
 }
