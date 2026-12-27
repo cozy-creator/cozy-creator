@@ -82,8 +82,8 @@ use crate::exec::schedule_opt::{
 use crate::exec::signs::Signs;
 use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, StateSlot,
-    StateSlotId,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, RamToLeaveFor,
+    StateSlot, StateSlotId,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::tensor_store::HostBytes;
@@ -1588,7 +1588,7 @@ fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensor
 }
 
 /// Into RAM that is `reserved` for it, or else into what the store finds.
-fn to_host_ram(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId, reserved: Option<varena::PinnedHostReservation>) -> Result<u64, ExecError> {
+fn to_host_ram(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId, reserved: Option<RamToLeaveFor>) -> Result<u64, ExecError> {
     #[cfg(feature = "cuda")]
     if engine.is_cuda() {
         let failed = |at, e| map_strassen_err(at, handle.byte_len(), e);
@@ -1882,6 +1882,11 @@ impl LiveExecBackend {
         let taken = self.tensor_store.take_from_ram(tensor);
         self.sync_tensor_store_stats();
         taken
+    }
+
+    /// See [`crate::exec::copies_ahead`].
+    pub(crate) fn copy_ahead(&mut self, tensor: &DeviceTensorId) -> bool {
+        self.tensor_store.copy_ahead(&self.engine, tensor)
     }
 
     #[inline]

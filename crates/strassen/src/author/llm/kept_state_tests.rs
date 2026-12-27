@@ -2707,6 +2707,71 @@ fn a_chat_that_came_back_is_no_newer_than_it_was() {
     }
 }
 
+/// A model leaves with the copies made ahead of its chats, but not with one that's older than what the chat went on to say. They go first
+/// when RAM is short, and with their project.
+#[test]
+fn a_copy_made_ahead_is_worth_what_the_card_has() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 4.0);
+    let copies = |session: &mut AuthorSession| while session.copy_chats_ahead() {};
+    for engine in engines() {
+        // Each question goes on from all that was said before it.
+        let talks = |copied_after: &[usize]| {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            let (mut ids, mut known) = (vec![2, 9, 4, 11, 6, 13, 8, 15, 10], 0);
+            for turn in 0..4 {
+                if turn == 3 {
+                    session = session_with(Arc::clone(&engine), &store);
+                }
+                let mut prompt = Tokens::from_ids(&ids);
+                prompt.turn_boundaries = vec![ids.len() - 2];
+                let said = {
+                    let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:copied:chat".into()));
+                    with_request(&mut host, |req| {
+                        let mut chat = req.session("m").reusable();
+                        say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+                    })
+                };
+                assert!(said.usage.cached as usize >= known, "{turn}: {} of {known}", said.usage.cached);
+                known = ids.len() - 2;
+                ids.extend(said.tokens);
+                ids.extend([7, 3 + turn]);
+                if copied_after.contains(&(turn as usize)) {
+                    copies(&mut session);
+                    assert!(saved_chats_bytes() > 0);
+                }
+            }
+            drop(session);
+            forget_saved_chats("copied");
+            assert_eq!(saved_chats_bytes(), 0);
+            ids
+        };
+        let plain = talks(&[]);
+        assert_eq!(talks(&[0, 1, 2]), plain, "each time anew");
+        assert_eq!(talks(&[0]), plain, "the copy is older than the chat");
+
+        let mut session = session_with(Arc::clone(&engine), &store);
+        {
+            let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:copied:chat".into()));
+            with_request(&mut host, |req| {
+                let mut chat = req.session("m").reusable();
+                say(&AVERAGE, req, &mut chat, Prompt(Tokens::from_ids(&[2, 9, 4])), 2, DraftPolicy::Off).unwrap();
+            });
+        }
+        copies(&mut session);
+        assert!(drop_saved_chats(1) > 0);
+        copies(&mut session);
+        // Locked: there's nothing to copy any more.
+        forget_saved_chats("copied");
+        copies(&mut session);
+        assert_eq!(saved_chats_bytes(), 0);
+        drop(session);
+        assert_eq!(saved_chats_bytes(), 0);
+    }
+}
+
 /// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
 /// chat's project and those weights, until that project is locked or RAM is short.
 #[test]

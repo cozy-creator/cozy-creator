@@ -10684,6 +10684,25 @@ fn give_back_ram(ram: executor_api::GiveBackRam) -> bool {
     freed > 0
 }
 
+/// Until it drops, the Engine hears of the RAM that copies of chats take once they were made, as no call's end tells it.
+struct TellsCopies;
+
+impl TellsCopies {
+    fn through(sink: Arc<dyn FrameSink>, worker_state: Arc<WorkerState>, device: i32, places: Places) -> Self {
+        strassen::author::when_chats_are_copied(Some(Arc::new(move || {
+            let idle = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            ActiveYieldRegistry::emit_residency_to_sink(&worker_state, device, &places, &sink, idle);
+        })));
+        Self
+    }
+}
+
+impl Drop for TellsCopies {
+    fn drop(&mut self) {
+        strassen::author::when_chats_are_copied(None);
+    }
+}
+
 /// Until it drops, the calls are told once each that they go on much slower for want of RAM.
 struct TellsSlower;
 
@@ -10766,6 +10785,7 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     let (llm_yield_sink, state_sink, ram_sink) = (yield_sink.clone(), yield_sink.clone(), yield_sink.clone());
     let (places, device) = (session.places.clone(), first_device_ordinal(&session.devices).unwrap_or(0));
     let _tells = yield_sink.clone().map(TellsSlower::through);
+    let _copies = yield_sink.clone().map(|sink| TellsCopies::through(sink, session.worker_state(), device, places.clone()));
     let reader_handle = std::thread::Builder::new()
         .name("cozy-runtime-ipc-reader".into())
         .spawn(move || {
