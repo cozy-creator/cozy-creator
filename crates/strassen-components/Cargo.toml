@@ -1,6 +1,6 @@
 [package]
 name = "strassen-components"
-description = "Shared cross-model neural, scheduler, manifest, RoPE, and deterministic fixture components for Cozy's Rust model runtimes over crates/strassen"
+description = "Shared cross-model stateless Ops VAE components for Cozy's Rust model runtimes over crates/strassen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

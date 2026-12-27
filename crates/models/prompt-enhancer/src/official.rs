@@ -192,7 +192,7 @@ pub fn resolve_official_plan(
     })
 }
 
-/// Format `(system, user)` turns according to a [`NativeRewriterSpec`].
+/// Format `(system, user)` turns according to a [`NativeRewriterSpec`]. No maker gives its rewriter the negative prompt (cr-725).
 pub fn format_official_prompts(
     cfg: &NativeRewriterSpec,
     canonical: &CanonicalPrompt,
@@ -213,7 +213,7 @@ pub fn format_official_prompts(
         cfg.user_t2i
     };
     let draft = canonical.prompt.as_str();
-    let mut user = match fmt {
+    let user = match fmt {
         NativeUserFormat::Default | NativeUserFormat::PlainDraft => draft.to_owned(),
         NativeUserFormat::Template {
             template,
@@ -257,18 +257,6 @@ pub fn format_official_prompts(
             out
         }
     };
-    if let Some(neg) = canonical
-        .negative_prompt
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if !user.is_empty() && !user.ends_with('\n') {
-            user.push('\n');
-        }
-        user.push_str("Avoid: ");
-        user.push_str(neg);
-    }
     (system, user)
 }
 
@@ -1066,34 +1054,5 @@ mod tests {
             "A red panda riding a skateboard through autumn leaves."
         );
         assert_eq!(plain.aspect_ratio, None);
-    }
-
-    #[test]
-    fn format_official_prompts_forwards_negative_prompt_for_flux_klein_t2i_and_i2i() {
-        let mut req = sample_t2i();
-        req.negative_prompt = Some("  blurry, extra text, crowds  ".into());
-
-        let t2i = resolve_official_plan(Some("flux.3-klein/generate"), &req, false, None, &[])
-            .expect("flux.3-klein t2i plan");
-        assert_eq!(
-            t2i.user,
-            "TARGET CANVAS: 16:9\na red panda riding a skateboard\nAvoid: blurry, extra text, crowds"
-        );
-
-        let i2i = resolve_official_plan(Some("flux.3-klein/generate"), &req, true, None, &[])
-            .expect("flux.3-klein i2i plan");
-        assert_eq!(
-            i2i.user,
-            "a red panda riding a skateboard\nAvoid: blurry, extra text, crowds"
-        );
-
-        // Whitespace-only or absent negative_prompt leaves the prompt untouched.
-        req.negative_prompt = Some("   ".into());
-        let clean = resolve_official_plan(Some("flux.3-klein/generate"), &req, false, None, &[])
-            .expect("flux.3-klein clean plan");
-        assert_eq!(
-            clean.user,
-            "TARGET CANVAS: 16:9\na red panda riding a skateboard"
-        );
     }
 }

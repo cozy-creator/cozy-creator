@@ -38,30 +38,25 @@ pub(super) fn default_audio_max_seconds() -> f64 {
 
 /// Start time in seconds inside a locked `<Audio 1>` soundtrack for the delivered output clip
 /// (`with_source_sound`), accounting for the 1-frame splice overlap when `pickup.joined` keeps
-/// `head - 1` (`cr-710`).
+/// `head - 1` (`cr-710`). `goes_on_at`: `MinimaxH3Request::sound_goes_on_at`.
 pub(super) fn locked_audio_deliver_offset_s(
-    pickup: Option<&PickupRequest>,
+    goes_on_at: Option<f64>,
     carried_head_frames: usize,
     deliver_start_frame: usize,
 ) -> f64 {
-    match pickup {
-        Some(p) => {
-            let pre_frames = carried_head_frames.saturating_sub(deliver_start_frame);
-            (p.start_s - pre_frames as f64 / f64::from(H3_FPS)).max(0.0)
-        }
-        None => 0.0,
-    }
+    let pre_frames = carried_head_frames.saturating_sub(deliver_start_frame);
+    goes_on_at.map_or(0.0, |at| (at - pre_frames as f64 / f64::from(H3_FPS)).max(0.0))
 }
 
 /// Start time in seconds (`decode_start_s >= 0.0`) and leading zero-sample pad
-/// (`leading_silence_samples`) required to lock `<Audio 1>` continuously across all sampled frames
-/// `[0 .. effective_num_frames)` of a pickup segment starting at `pickup.start_s - head / 24.0`
-/// (`cr-710`).
+/// (`leading_silence_samples`) required to lock an `<Audio 1>` that goes on at `goes_on_at`
+/// continuously across all sampled frames `[0 .. effective_num_frames)` of a pickup segment, which
+/// starts `head / 24.0` before that (`cr-710`).
 pub(super) fn locked_audio_clip_window(
-    pickup: &PickupRequest,
+    goes_on_at: f64,
     carried_head_frames: usize,
 ) -> (f64, usize) {
-    let clip_start_s = pickup.start_s - (carried_head_frames as f64) / f64::from(H3_FPS);
+    let clip_start_s = goes_on_at - (carried_head_frames as f64) / f64::from(H3_FPS);
     if clip_start_s >= 0.0 {
         (clip_start_s, 0)
     } else {
@@ -338,8 +333,18 @@ pub(super) fn extract_h3_audio_window_at_frame(
     })
 }
 
+/// Said of a part whose sound goes on from its take, and has ended before it.
+pub(super) const SOUND_OVER: &str = "the take's own sound goes on here, but it's over before this part begins, so the part is silent";
+
+/// Whether the sound of `source` is over by `start_s`, or as good as.
+fn over_by(source: &Path, start_s: f64) -> bool {
+    const LEFT_S: f64 = 0.1;
+    start_s > 0.0 && decode_audio_file_stereo_f32_range(source, H3_AUDIO_SAMPLING_RATE, Some(start_s), Some(LEFT_S))
+        .is_ok_and(|(left, _)| (left.len() as f64) < LEFT_S * 0.9 * f64::from(H3_AUDIO_SAMPLING_RATE))
+}
+
 /// The finished video with `seconds` of the source's sound starting at `start_s`, or as it is,
-/// with a warning, if that can't be added (`cr-710`).
+/// with a warning, if that can't be added or the sound is over by then (`cr-710`).
 pub(super) fn with_source_sound(
     video: PathBuf,
     source: &Path,
@@ -350,7 +355,7 @@ pub(super) fn with_source_sound(
 ) -> (PathBuf, Option<String>) {
     let out = video.with_file_name("minimax-h3-original-audio.mp4");
     match mux_video_with_source_audio(&video, source, &out, start_s, seconds, lossless, metadata) {
-        Ok(true) => (out, None),
+        Ok(true) => (out, over_by(source, start_s).then(|| SOUND_OVER.into())),
         Ok(false) => (video, None),
         Err(err) => {
             // A log line names no file of a project.

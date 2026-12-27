@@ -23,7 +23,7 @@ use strassen_media::tiling::tile_spans_1d;
 use tensorfs::format::{Component, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
-use crate::fixture::convert_bytes_to_f32;
+use strassen::diffusion::convert_bytes_to_f32;
 use crate::vae::vae_bf16_fallback_slot;
 use crate::{Error, Result};
 
@@ -1366,7 +1366,7 @@ fn mid_attention_ops<'g>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::convert_bytes_to_bf16;
+    use strassen::diffusion::convert_bytes_to_bf16;
     use crate::vae::tests::block_on_ready;
     use strassen::SmArch;
     use strassen::author::facade::{SessionRequestHost, with_request};

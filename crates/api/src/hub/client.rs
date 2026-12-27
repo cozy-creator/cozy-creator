@@ -960,9 +960,15 @@ impl Client {
         self.json(self.at(Method::POST, "/v1/worker/rental/speed", &[]).json(report)).await
     }
 
-    pub async fn release_worker_rental(&self, worker_id: &str) -> Result<(), Error> {
+    /// A machine ends its own rental. `cause`, why nothing can run on it (`Broken::code`): a Hub that never called it ready replaces it for
+    /// GPUs it can't open (th-482), and an older one doesn't read it.
+    pub async fn release_worker_rental(&self, worker_id: &str, cause: Option<&str>) -> Result<(), Error> {
         let request = self.at(Method::POST, "/v1/worker/rental/release", &[]);
-        self.send(request.json(&json!({"worker_id": worker_id})))
+        let mut body = json!({"worker_id": worker_id});
+        if let Some(cause) = cause {
+            body["cause"] = cause.into();
+        }
+        self.send(request.json(&body))
             .await
             .map(drop)
     }

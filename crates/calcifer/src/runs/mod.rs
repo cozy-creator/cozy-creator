@@ -1293,7 +1293,11 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     // new rental was refused `quote_unagreed` (cl-1066).
     submit.agreed = ask.agreed.clone();
     // Longer than its model makes in one go: it's placed, quoted and sent as its first, and its driver writes the others (cl-1580).
-    let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    let mut whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(payload.get()).ok());
+    if let Some(whole) = whole.as_mut().filter(|whole| goes::picks_up(callable, whole)) {
+        goes::heard_on_in(&api.calcifer, submit.project.as_deref(), callable, whole);
+        submit.spec.payload = Some(bind::json_object(whole));
+    }
     if let Some(goes) = whole.and_then(|whole| goes::of(callable, &whole, &submit.spec.inputs, false)) {
         if ask.project.is_none() && purpose == For::Run {
             let said = format!("{named} makes this in {} segments, each kept in a project as it's done. Run it in one.", goes.count());
@@ -2719,7 +2723,8 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (api, base, id) = film_of(offline(dir.path()), dir.path()).await;
         up(&api, dir.path(), "rental");
-        let mut nodes = json!({"Shot": {"kind": "image", (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
+        let kind = if tool.starts_with("minimax-h3/") { "video" } else { "image" };
+        let mut nodes = json!({"Shot": {"kind": kind, (tool): {"prompt": prompt.as_str().unwrap_or("A fox")}}});
         for (name, bytes, file) in pictures() {
             super::files::hold_in(&api, &id, &bytes).unwrap();
             nodes[name] = json!({"kind": "image", "takes": [{"file": file}]});
@@ -2790,10 +2795,11 @@ pub(crate) mod tests {
     fn a_runs_labels_stand_for_the_order_it_gives() {
         deep(async {
             let klein = "flux.3-klein/image";
-            // The second one's names look like labels.
+            // The second one's names look like labels, and the third one's are the labels.
             for (tool, prompt, words) in [
                 (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
                 ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
+                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "<mara> stands on <STAGE>."),
             ] {
                 let first = sent(tool, &prompt, true).await["prompt"].take();
                 assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");

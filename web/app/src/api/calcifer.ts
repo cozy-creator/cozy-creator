@@ -1829,7 +1829,7 @@ platform: string,
  */
 os_release?: string,
 /**
- * Host memory in bytes; 0 when unread.
+ * Memory the node may use in bytes: its host's, or less where a container's limit is; 0 when unread.
  */
 memory_bytes?: number, phase: NodePhase,
 /**
@@ -4145,7 +4145,11 @@ takes?: Array<string> | null,
 /**
  * A number's and a shape's ends.
  */
-min?: number | null, max?: number | null, step?: number | null,
+min?: number | null, max?: number | null,
+/**
+ * The most of a length that's made in several goes once it's over `max`, which is what one makes (`Tool::any_length`).
+ */
+longest?: number | null, step?: number | null,
 /**
  * What a number counts: `s`.
  */

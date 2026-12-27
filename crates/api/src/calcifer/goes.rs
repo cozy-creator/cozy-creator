@@ -14,6 +14,8 @@ pub const REVISIONS: u64 = 1 << 20;
 pub const SHORT: &str = "shot_short";
 /// What divides a description into segments.
 pub const DIVIDER: &str = "_/prompt-enhancer/divide";
+/// Of a sound that a take has already, in a reference of the request that goes on from it: the second of the take at which it began.
+pub const BEGAN: &str = "began_s";
 /// Every go after the first is told that it's none of its own.
 const GOES_ON: &str = "The same take goes on without a cut. ";
 
@@ -309,6 +311,10 @@ impl Goes {
             Some(Value::Object(prompt)) => {
                 prompt.insert("text".into(), json!(words));
                 if let Some(Value::Array(references)) = prompt.get_mut("references") {
+                    // A sound of the shot's is the whole film's: it goes on where the last go left it.
+                    for sound in references.iter_mut().filter(|reference| last.is_some() && heard(reference)).filter_map(Value::as_object_mut) {
+                        sound.entry(BEGAN).or_insert(json!(0.0));
+                    }
                     shown = references.iter().map(|reference| self.shows(reference, &words)).collect();
                     let mut shown = shown.iter();
                     references.retain(|_| shown.next() == Some(&true));
@@ -415,6 +421,11 @@ impl Goes {
         let whole = self.ends.last().copied().unwrap_or_default();
         format!("This is {:.0} s of the {:.0} s asked for ({} of {} segments).", self.seconds(made), self.seconds(whole), self.made.len(), self.ends.len())
     }
+}
+
+/// Whether `reference` may have a sound.
+pub fn heard(reference: &Value) -> bool {
+    matches!(reference.get("type").and_then(Value::as_str), Some("audio" | "video"))
 }
 
 /// Whether `texts` name the one that `entry` of `Same::people` describes ("the baker: a stout man …", "<Amy>"). A word too many is better

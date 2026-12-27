@@ -15,7 +15,6 @@ use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
 use strassen::prelude::*;
-use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
     mount_autoencoder_kl_slot,
@@ -60,11 +59,9 @@ use crate::layout::{
 };
 pub use crate::layout::prepared_reference_dims;
 use crate::model::{
-    detect_flux3_klein_outlier_qk_layers, flux3_image_mode_layer_id,
-    flux3_klein_cached_step_forward, flux3_klein_cached_step_pair,
-    flux3_klein_conditions_forward, flux3_klein_forward_preprojected, flux3_klein_project_text,
-    flux3_rope_tables_with_compressed_refs, flux3_single_block_layer_id,
-    timestep_sinusoidal_host_tensor,
+    flux3_klein_cached_step_forward, flux3_klein_cached_step_pair, flux3_klein_conditions_forward,
+    flux3_klein_forward_preprojected, flux3_klein_project_text,
+    flux3_rope_tables_with_compressed_refs, timestep_sinusoidal_host_tensor,
 };
 
 pub type KleinResolvedLayout = ImageDitResolvedLayout;
@@ -72,7 +69,6 @@ pub type KleinResolvedLayout = ImageDitResolvedLayout;
 const DIT_SLOT: &str = "model";
 const VAE_SLOT: &str = "vae";
 const TE_SLOT: &str = "text_encoder";
-const FLUX3_KLEIN_OUTLIER_QK_LAYERS_RESOURCE_KEY: &str = "flux_3_klein.outlier_qk_layers";
 const FLUX3_KLEIN_I2I_NOISE_DOMAIN: &str = "flux-3-klein.i2i-noise-stream/1:";
 
 /// Canonical FLUX.3 Klein Qwen3-VL-4B tap selection: HF `hidden_states[4..=32 step 4]`
@@ -371,30 +367,15 @@ fn klein_sampler(steps: usize, start_at: Option<f64>) -> Result<Sampler> {
     }
 }
 
-fn resolve_klein_attention(req: &Request<'_>, cfg: &Flux3KleinConfig) -> DenseAttention {
-    let base = req.dense_attention();
-    match req.host_resource::<Vec<usize>>(FLUX3_KLEIN_OUTLIER_QK_LAYERS_RESOURCE_KEY) {
-        Some(layers) => base.with_outlier_layers(layers.iter().copied()),
-        None => {
-            let mut defaults = Vec::with_capacity(2);
-            if cfg.num_mode_blocks > 0 {
-                defaults.push(flux3_image_mode_layer_id(0));
-            }
-            if cfg.num_single_blocks > 0 {
-                defaults.push(flux3_single_block_layer_id(cfg, 0));
-            }
-            base.with_outlier_layers(defaults)
-        }
-    }
-}
-
 async fn run_klein_entrypoint<'r>(
     req: &mut Request<'r>,
     layout: &KleinResolvedLayout,
 ) -> Result<Image> {
     let cfg: Flux3KleinConfig = req.config(DIT_SLOT)?;
     let vae_cfg: AutoencoderKlConfig = req.config(VAE_SLOT)?;
-    let attention = resolve_klein_attention(req, &cfg);
+    // INT8 as the profile has it: exact attention in the reference's, the text's and the outlier blocks made a step up to 5.3 % slower and
+    // came no nearer to BF16 (4 of 12 pictures, RTX 4090, cr-709).
+    let attention = req.dense_attention();
     let patch_px = vae_cfg.patch_px();
     let (rows, cols) = (layout.height / patch_px, layout.width / patch_px);
     let img_tokens = (rows as usize) * (cols as usize);
@@ -1008,6 +989,7 @@ fn build_klein_layout(
     let steps = bounded_steps(spec.common.steps, default_steps(&meta.variant_name, spec.common.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
     let guidance_scale = image_guidance(spec.common.guidance, default_guidance(&meta.variant_name, spec.common.turbo))?;
     let upscale_denoise = spec.common.upscale.then_some(denoise);
+    const DEFAULT_TEXT_TOKEN_BUDGET: u32 = 512;
     Ok(planned.finish(spec.common, ImageDitPlanExtras {
         effective_prompt, steps, guidance_scale: Some(guidance_scale), denoise, upscale_denoise,
         text_tokens: DEFAULT_TEXT_TOKEN_BUDGET, edit_preserve, single_ref_crop_box,
@@ -1023,29 +1005,10 @@ fn finalize_klein_hints(
     Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout))
 }
 
-fn flux3_klein_custom_mounts() -> CustomSlotMountFn {
-    let mount_vae = vae_slot_mount(VAE_SLOT, DIT_SLOT, |store, slot, ckpt, comp| {
+fn flux2_vae_mount() -> CustomSlotMountFn {
+    vae_slot_mount(VAE_SLOT, DIT_SLOT, |store, slot, ckpt, comp| {
         mount_autoencoder_kl_slot(store, slot, ckpt, comp)
             .map_err(|e| ModelError::Weights(format!("mount AutoencoderKLFlux2 slot `{slot}`: {e}")))
-    });
-    Arc::new(move |engine, store, weights, slot_configs, resources| {
-        mount_vae(engine, store, weights, slot_configs, resources)?;
-        let cfg = slot_configs
-            .get(DIT_SLOT)
-            .and_then(|v| serde_json::from_value::<Flux3KleinConfig>(v.clone()).ok())
-            .unwrap_or_else(Flux3KleinConfig::distilled);
-        let outlier_layers = detect_flux3_klein_outlier_qk_layers(store, DIT_SLOT, &cfg);
-        if outlier_layers.len() > 2 {
-            tracing::info!(
-                ?outlier_layers,
-                "FLUX.3 Klein QK-norm outlier blocks protected with lossless exact attention"
-            );
-        }
-        resources.insert(
-            FLUX3_KLEIN_OUTLIER_QK_LAYERS_RESOURCE_KEY.to_owned(),
-            Arc::new(outlier_layers),
-        );
-        Ok(())
     })
 }
 
@@ -1055,7 +1018,7 @@ pub fn package() -> TypedEntrypointPackage {
     image_dit_package(
         &FLUX3_KLEIN_SPEC,
         BoundaryWirePolicy::image_dit_single(),
-        flux3_klein_custom_mounts(),
+        flux2_vae_mount(),
         Flux3KleinConfig::from_config,
         Some(FLUX3_TEXT_MAX_LAYER),
         Some((|| flux3_klein_text_encode_request("", Some(Flux3KleinConfig::distilled().joint_attention_dim))) as fn() -> TextEncodeRequest),

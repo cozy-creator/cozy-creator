@@ -301,7 +301,7 @@ pub(crate) async fn bind(
     binder.loras()?;
     for field in &callable.request.fields {
         if let Some(value) = binder.document.get_mut(&field.name) {
-            crate::project::binder::respell(&field.ty, value);
+            needs::labels::each(&field.ty, value, &mut |_, prompt| needs::labels::respell(prompt));
         }
     }
     let mut files = binder.attach().await?;
@@ -2240,6 +2240,7 @@ const PROMPT_REF_KEYS: &[&str] = &[
     "asset_type",
     "use_audio",
     "voice_owner",
+    "began_s",
     "metadata",
 ];
 

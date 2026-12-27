@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::has_outlier_key_gain;
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
-use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_autoencoder_kl_nchw_adaptive, encode_autoencoder_kl_nchw_adaptive,
     mount_autoencoder_kl_slot,
@@ -964,7 +963,7 @@ fn build_ideogram_layout(
         guidance_scale: Some(default_guidance()),
         denoise: 1.0,
         upscale_denoise: None,
-        text_tokens: DEFAULT_TEXT_TOKEN_BUDGET,
+        text_tokens: 512,
         edit_preserve,
         single_ref_crop_box: None,
     };
