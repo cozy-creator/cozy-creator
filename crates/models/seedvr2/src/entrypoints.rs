@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use cozy_model_catalog::models::seedvr2::{SPEC as SEEDVR2_SPEC, UpscaleImageInput, UpscaleInput};
 use serde_json::{Value, json};
@@ -37,6 +38,7 @@ use crate::dit::dit_precompute_static;
 use crate::pipeline::{
     RestoreOptions, restore_window_with_alpha_mask, upscale_video_frames,
 };
+use crate::vae::VAE_BF16_FALLBACK_SLOT;
 
 const INPUT_IMAGE_ARTIFACT_ID: &str = "input_image";
 
@@ -398,10 +400,48 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     preferred_components: vec![VAE_COMPONENT_NAME.into()],
                     expected_arch: Some(COZY_ARCH_SEEDVR2_VAE),
                     allow_fallback_component: false,
-                    align_dense_float_to: Some(|_| DType::Fp16),
+                    align_dense_float_to: None,
                     key_filter: None,
                     validate_config_json: None,
                     extract_slot_config: Some(slot_config_extractor(SeedVr2VaeConfig::from_config)),
+                },
+            },
+            EntrypointSlotMount {
+                slot_name: VAE_BF16_FALLBACK_SLOT.into(),
+                weight_slot: VAE_COMPONENT_NAME.into(),
+                fallback_weight_slots: vec![],
+                required: false,
+                kind: SlotMountKind::Custom {
+                    mount: Arc::new(|_engine, store, _weights, _slot_configs, _resources| {
+                        // Register lazy BF16 fallback BEFORE aligning primary `vae` to F16 so
+                        // F32/BF16 checkpoints cast directly on demand without double rounding
+                        // (native F16 checkpoints stay zero-copy in `vae`).
+                        store
+                            .mount_cast_slot(
+                                VAE_BF16_FALLBACK_SLOT,
+                                VAE_COMPONENT_NAME,
+                                strassen::exec::WeightEncoding::Bf16,
+                                |_| true,
+                            )
+                            .map_err(|e| {
+                                ModelError::Weights(format!(
+                                    "mount SeedVR2 BF16 fallback VAE slot: {e}"
+                                ))
+                            })?;
+                        store
+                            .mount_cast_slot(
+                                VAE_COMPONENT_NAME,
+                                VAE_COMPONENT_NAME,
+                                strassen::exec::WeightEncoding::F16,
+                                |_| true,
+                            )
+                            .map_err(|e| {
+                                ModelError::Weights(format!(
+                                    "align SeedVR2 primary VAE slot to F16: {e}"
+                                ))
+                            })?;
+                        Ok(())
+                    }),
                 },
             },
             EntrypointSlotMount {

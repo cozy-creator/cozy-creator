@@ -30,7 +30,7 @@ use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
     apply_flow_outpaint_preds, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
-    blend_flow_outpaint_velocity, bytes_to_vae_bf16_nchw, compress_staged_ref_latents,
+    blend_flow_outpaint_velocity, bytes_to_vae_f16_nchw, compress_staged_ref_latents,
     concat_optional_tensors, decoded_host_tensor_to_rgba8, encode_image_dit_prompt,
     finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
     outpaint_early_clamp_steps, prepare_flow_outpaint_from_device,
@@ -1485,7 +1485,7 @@ async fn run_klein_entrypoint<'r>(
                 op: "flux3_klein::resize_canvas".into(),
                 detail: e.to_string(),
             })?;
-            let ht = bytes_to_vae_bf16_nchw(
+            let ht = bytes_to_vae_f16_nchw(
                 &canvas_rgba,
                 4,
                 vae_cfg.in_channels,
@@ -1842,11 +1842,10 @@ async fn run_klein_entrypoint<'r>(
 
     // 6. Unified `AutoencoderKLFlux2` decode + optional masked edit preservation / crop + WebP encode.
     req.stage(STAGE_DECODING);
-    let rgb_dev = decode_flux2_tokens_adaptive(
+    let rgb_host = decode_flux2_tokens_adaptive(
         req, &final_latent, rows as usize, cols as usize, VAE_SLOT, &vae_cfg,
     )
     .await?;
-    let rgb_host = req.readback(&rgb_dev).await?;
     let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
@@ -2105,7 +2104,9 @@ mod tests {
     use cozy_plugin_spec::{MediaKind, SchemaError, StagedInputs};
     use serde_json::json;
     use strassen_media::edit_frame::EditFrame;
-    use strassen_model::diffusion::{PreparedImageRefRgba, prepare_image_reference_rgba};
+    use strassen_model::diffusion::{
+        PreparedImageRefRgba, bytes_to_vae_bf16_nchw, prepare_image_reference_rgba,
+    };
 
     use crate::config::{FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS};
     use crate::layout::resolve_flux3_klein_size;
@@ -2884,10 +2885,9 @@ mod tests {
                         let t_a = encode_flux2_rgb_adaptive(req, ht_a, VAE_SLOT, &cfg).await?;
                         let t_b = encode_flux2_rgb_adaptive(req, ht_b, VAE_SLOT, &cfg).await?;
                         assert_eq!(t_a.shape(), &[4, 16]);
-                        let dec = decode_flux2_tokens_adaptive(req, &t_a, 2, 2, VAE_SLOT, &cfg).await?;
+                        let dh = decode_flux2_tokens_adaptive(req, &t_a, 2, 2, VAE_SLOT, &cfg).await?;
                         let va = req.readback(&t_a).await?.to_f32()?;
                         let vb = req.readback(&t_b).await?.to_f32()?;
-                        let dh = req.readback(&dec).await?;
                         Ok((va, vb, dh))
                     })
                 })

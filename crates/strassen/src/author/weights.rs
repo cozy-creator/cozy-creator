@@ -33,8 +33,8 @@ use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
 use crate::shape::DimVec;
-use crate::toolkit::diffusion::bf16_bits_to_f32;
-use crate::adapter::{LoraSet, f16_bits_to_f32};
+use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::adapter::{LoraSet, f16_bits_to_f32, f32_to_f16_bits};
 use crate::manifest::{BlockGroupManifest, ExpectedWeight, WeightManifest};
 
 const INT8_ROTATION: u64 = 256;
@@ -559,6 +559,13 @@ enum EntrySource {
         offset: u64,
         length: usize,
     },
+    /// Lazy dense-float (`F32`/`F16`/`Bf16`) cast view over an underlying source, converting
+    /// bytes only when the weight is actually loaded (`0 B` host RAM / disk I/O at mount).
+    CastDense {
+        inner: Box<EntrySource>,
+        src_encoding: WeightEncoding,
+        dst_encoding: WeightEncoding,
+    },
 }
 
 #[derive(Clone)]
@@ -874,8 +881,80 @@ fn validate_overlay(st: &StoreState, overlay: &AdapterOverlay) -> AuthorResult<(
     Ok(())
 }
 
-fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> {
-    match &entry.source {
+fn dense_float_elem_bytes(enc: WeightEncoding) -> Option<u64> {
+    match enc {
+        WeightEncoding::F32 => Some(4),
+        WeightEncoding::F16 | WeightEncoding::Bf16 => Some(2),
+        _ => None,
+    }
+}
+
+fn cast_dense_float_bytes(
+    raw: Vec<u8>,
+    src_encoding: WeightEncoding,
+    dst_encoding: WeightEncoding,
+    ctx: &str,
+) -> Result<Vec<u8>, ExecError> {
+    if src_encoding == dst_encoding {
+        return Ok(raw);
+    }
+    let src_eb = dense_float_elem_bytes(src_encoding).ok_or_else(|| ExecError::Unsupported {
+        context: ctx.to_owned(),
+        detail: format!("cannot lazy-cast non-dense source encoding {src_encoding}"),
+    })? as usize;
+    let dst_eb = dense_float_elem_bytes(dst_encoding).ok_or_else(|| ExecError::Unsupported {
+        context: ctx.to_owned(),
+        detail: format!("cannot lazy-cast to non-dense target encoding {dst_encoding}"),
+    })? as usize;
+    if !raw.len().is_multiple_of(src_eb) {
+        return Err(ExecError::ByteLengthMismatch {
+            context: ctx.to_owned(),
+            expected: raw.len() - (raw.len() % src_eb),
+            actual: raw.len(),
+        });
+    }
+    let count = raw.len() / src_eb;
+    let mut out = Vec::with_capacity(count * dst_eb);
+    match (src_encoding, dst_encoding) {
+        (WeightEncoding::F32, WeightEncoding::F16) => {
+            for &b in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&f32_to_f16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F32, WeightEncoding::Bf16) => {
+            for &b in raw.as_chunks::<4>().0 {
+                out.extend_from_slice(&f32_to_bf16_bits(f32::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F16, WeightEncoding::Bf16) => {
+            for &b in raw.as_chunks::<2>().0 {
+                let f = f16_bits_to_f32(u16::from_le_bytes(b));
+                out.extend_from_slice(&f32_to_bf16_bits(f).to_le_bytes());
+            }
+        }
+        (WeightEncoding::Bf16, WeightEncoding::F16) => {
+            for &b in raw.as_chunks::<2>().0 {
+                let f = bf16_bits_to_f32(u16::from_le_bytes(b));
+                out.extend_from_slice(&f32_to_f16_bits(f).to_le_bytes());
+            }
+        }
+        (WeightEncoding::F16, WeightEncoding::F32) => {
+            for &b in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&f16_bits_to_f32(u16::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        (WeightEncoding::Bf16, WeightEncoding::F32) => {
+            for &b in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&bf16_bits_to_f32(u16::from_le_bytes(b)).to_le_bytes());
+            }
+        }
+        _ => unreachable!("checked src_encoding != dst_encoding and dense float encodings above"),
+    }
+    Ok(out)
+}
+
+fn load_raw_source(source: &EntrySource, ctx: &str) -> Result<Vec<u8>, ExecError> {
+    match source {
         EntrySource::Inline(b) => Ok((**b).clone()),
         EntrySource::RawLocation {
             checkpoint,
@@ -918,7 +997,19 @@ fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> 
             })?;
             Ok(buf)
         }
+        EntrySource::CastDense {
+            inner,
+            src_encoding,
+            dst_encoding,
+        } => {
+            let raw = load_raw_source(inner, ctx)?;
+            cast_dense_float_bytes(raw, *src_encoding, *dst_encoding, ctx)
+        }
     }
+}
+
+fn load_raw_entry(entry: &WeightEntry, ctx: &str) -> Result<Vec<u8>, ExecError> {
+    load_raw_source(&entry.source, ctx)
 }
 
 /// Host-owned multi-slot TensorFS checkpoint + inline override store implementing BOTH
@@ -1129,6 +1220,102 @@ impl CheckpointWeightStore {
                 .adapters
                 .iter()
                 .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&mount.slot));
+            (affects, Arc::clone(&st.baked_cache))
+        };
+        if affects_adapters {
+            cache.invalidate_source(self.source_id);
+        }
+        Ok(self)
+    }
+
+    /// Mount a lazy dense-float (`F32`/`F16`/`Bf16`) cast view of `src_slot` under `dst_slot`.
+    ///
+    /// For every tensor in `src_slot` where `should_cast(&key)` returns `true` and the weight is
+    /// dense float with `encoding != dst_encoding`, the entry in `dst_slot` wraps the underlying
+    /// source in a lazy `EntrySource::CastDense` (unwrapping any prior `CastDense` to avoid
+    /// double rounding) so zero checkpoint bytes are read and zero host RAM is allocated until the
+    /// weight is actually loaded. Non-matching or already-aligned entries are shared zero-copy.
+    /// Supports both `dst_slot == src_slot` (in-place cast) and `dst_slot != src_slot` (zero-RAM
+    /// fallback slots such as `"vae_bf16"`).
+    pub fn mount_cast_slot(
+        &self,
+        dst_slot: impl Into<String>,
+        src_slot: &str,
+        dst_encoding: WeightEncoding,
+        should_cast: impl Fn(&str) -> bool,
+    ) -> AuthorResult<&Self> {
+        let dst_eb = dense_float_elem_bytes(dst_encoding).ok_or_else(|| AuthorError::InvalidOp {
+            op: "CheckpointWeightStore::mount_cast_slot".into(),
+            detail: format!("unsupported dense target encoding {dst_encoding}"),
+        })?;
+        let dst_slot = dst_slot.into();
+        let (affects_adapters, cache) = {
+            let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
+            let mut keys: BTreeSet<String> = BTreeSet::new();
+            for (s, k) in st.entries.keys().chain(st.overrides.keys()) {
+                if s == src_slot {
+                    keys.insert(k.clone());
+                }
+            }
+            if keys.is_empty() && !st.slots.contains(src_slot) {
+                return Err(AuthorError::UnknownSlot {
+                    slot: src_slot.to_owned(),
+                });
+            }
+            let mut prepared = Vec::with_capacity(keys.len());
+            for key in keys {
+                let Some(entry) = st.get(src_slot, &key).cloned() else {
+                    continue;
+                };
+                let new_entry = if should_cast(&key)
+                    && let Some(cur_eb) = dense_float_elem_bytes(entry.meta.encoding)
+                {
+                    let (raw_source, raw_encoding) = match entry.source {
+                        EntrySource::CastDense {
+                            inner,
+                            src_encoding,
+                            ..
+                        } => (*inner, src_encoding),
+                        other => (other, entry.meta.encoding),
+                    };
+                    let new_bytes = (entry.meta.bytes / cur_eb) * dst_eb;
+                    let mut meta = entry.meta.clone();
+                    meta.encoding = dst_encoding;
+                    meta.bytes = new_bytes;
+                    let source = if raw_encoding == dst_encoding {
+                        raw_source
+                    } else {
+                        EntrySource::CastDense {
+                            inner: Box::new(raw_source),
+                            src_encoding: raw_encoding,
+                            dst_encoding,
+                        }
+                    };
+                    WeightEntry {
+                        meta,
+                        source,
+                        encoded_meta: None,
+                    }
+                } else {
+                    entry
+                };
+                prepared.push((key, new_entry));
+            }
+            st.slots.insert(dst_slot.clone());
+            for (key, entry) in prepared {
+                let k = (dst_slot.clone(), key);
+                st.overrides.remove(&k);
+                st.entries.insert(k, entry);
+            }
+            st.bump_slot_revision(&dst_slot);
+            self.revision.fetch_add(1, Ordering::AcqRel);
+            if !st.adapters.is_empty() {
+                st.recompute_slot_adapter_digests();
+            }
+            let affects = st
+                .adapters
+                .iter()
+                .any(|(_, ov)| !ov.is_empty() && ov.applies_to_slot(&dst_slot));
             (affects, Arc::clone(&st.baked_cache))
         };
         if affects_adapters {
@@ -1938,6 +2125,7 @@ impl<'a> RowTable<'a> {
                 (checkpoint, &parts[0].location)
             }
             EntrySource::PackedEncoded { .. } => return Err(table.refused("is packed from several tensors".into())),
+            EntrySource::CastDense { .. } => return Err(table.refused("is a lazy dense-cast view".into())),
         };
         let mut at = 0;
         for span in checkpoint.header().spans(location) {
@@ -4549,5 +4737,47 @@ mod tests {
             );
             assert_eq!(store.adapter_digest(), digest_both);
         }
+    }
+
+    #[test]
+    fn mount_cast_slot_lazily_casts_without_double_rounding_and_preserves_filtered_keys() {
+        let store = CheckpointWeightStore::new();
+        // `1.0009765625` is representable exactly in F16 (`1 + 2^-10`), whereas BF16 rounds it to `1.0`.
+        // `100_000.0` overflows F16 to `+Inf` (> 65504), whereas BF16 represents it cleanly!
+        let vals = [1.0009765625_f32, -2.5, 100_000.0, 0.125];
+        store.insert_f32("vae", "decoder.conv_in.weight", [4], &vals).unwrap();
+        store.insert_f32("vae", "bn.running_mean", [4], &vals).unwrap();
+
+        // Cast primary slot in-place F32 -> F16 (excluding `bn.*`), then build BF16 fallback from it.
+        // Because `mount_cast_slot` unwraps `CastDense`, the BF16 fallback casts directly from raw F32
+        // and recovers `100_000.0` cleanly instead of seeing F16's `+Inf`!
+        store
+            .mount_cast_slot("vae", "vae", WeightEncoding::F16, |k| !k.starts_with("bn."))
+            .unwrap();
+        store
+            .mount_cast_slot("vae_bf16", "vae", WeightEncoding::Bf16, |k| !k.starts_with("bn."))
+            .unwrap();
+
+        let f16_meta = store.resolve("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!(f16_meta.encoding, WeightEncoding::F16);
+        assert_eq!(f16_meta.bytes, 8);
+        let f16_vals = store.read_f32("vae", "decoder.conv_in.weight").unwrap();
+        assert_eq!(f16_vals[0], 1.0009765625_f32);
+        assert!(f16_vals[2].is_infinite(), "100_000 overflows F16");
+
+        let bf16_meta = store.resolve("vae_bf16", "decoder.conv_in.weight").unwrap();
+        assert_eq!(bf16_meta.encoding, WeightEncoding::Bf16);
+        assert_eq!(bf16_meta.bytes, 8);
+        let bf16_vals = store.read_f32("vae_bf16", "decoder.conv_in.weight").unwrap();
+        assert!(
+            bf16_vals[2].is_finite() && (bf16_vals[2] - 100_000.0).abs() <= 512.0,
+            "BF16 fallback must unwrap CastDense to original F32 (got {})",
+            bf16_vals[2]
+        );
+
+        // Excluded `bn.*` stays F32 in both slots.
+        assert_eq!(store.resolve("vae", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(store.resolve("vae_bf16", "bn.running_mean").unwrap().encoding, WeightEncoding::F32);
+        assert_eq!(store.read_f32("vae_bf16", "bn.running_mean").unwrap(), vals);
     }
 }

@@ -635,6 +635,37 @@ pub fn bytes_to_vae_bf16_nchw(
     )
 }
 
+/// Pack RGB8 (`src_channels = 3`) or RGBA8 (`src_channels = 4`) pixel bytes into a
+/// `[1, dst_channels, H, W]` FP16 NCHW [`strassen::prelude::HostTensor`] normalized to `[-1, 1]`.
+pub fn bytes_to_vae_f16_nchw(
+    pixels: &[u8],
+    src_channels: usize,
+    dst_channels: usize,
+    w: u32,
+    h: u32,
+    op: &str,
+) -> strassen::prelude::Result<strassen::prelude::HostTensor> {
+    let bytes = strassen_media::image::rgb_or_rgba_bytes_to_planar_f16_neg1_pos1(
+        pixels,
+        src_channels,
+        dst_channels,
+        w,
+        h,
+    )
+    .map_err(|e| strassen::prelude::AuthorError::InvalidOp {
+        op: op.to_owned(),
+        detail: e.to_string(),
+    })?;
+    strassen::prelude::HostTensor::from_raw(
+        strassen::prelude::TensorDesc::new(
+            vec![1, dst_channels, h as usize, w as usize],
+            DType::Fp16,
+            strassen::Layout::Nchw,
+        ),
+        bytes,
+    )
+}
+
 /// Cover-crop resize RGB8 pixels to `(dst_w, dst_h)`, cloning unchanged if dimensions already match.
 pub fn resize_rgb8_to_canvas(
     rgb: &[u8],
@@ -885,7 +916,7 @@ pub async fn compress_staged_ref_latents<'r>(
     Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
-/// Convert a decoded `[1, out_channels, H, W]` BF16/F32 [`strassen::prelude::HostTensor`] in
+/// Convert a decoded `[1, out_channels, H, W]` FP16/BF16/F32 [`strassen::prelude::HostTensor`] in
 /// `[-1, 1]` into packed RGBA8 bytes.
 pub fn decoded_host_tensor_to_rgba8(
     host: &strassen::prelude::HostTensor,
@@ -1227,7 +1258,7 @@ where
     })
 }
 
-/// Open, edit-frame/prep, and pack all staged image references in `layout` into BF16 NCHW VAE
+/// Open, edit-frame/prep, and pack all staged image references in `layout` into FP16 NCHW VAE
 /// host tensors (plus optional white-composited RGB8 `Media::Image` handles for VLM encoders).
 pub async fn prepare_staged_image_references<FE, FS>(
     req: &mut strassen::prelude::Request<'_>, layout: &ImageDitResolvedLayout,
@@ -1283,7 +1314,7 @@ where
                 detail: e.to_string(),
             })?,
         );
-        vae_inputs.push(bytes_to_vae_bf16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
+        vae_inputs.push(bytes_to_vae_f16_nchw(&prepared.rgba, 4, policy.vae_in_channels, prepared.width, prepared.height, &vae_op)?);
         grids.push((grid_h, grid_w));
     }
     Ok(PreparedImageReferences {
