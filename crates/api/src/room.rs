@@ -27,6 +27,16 @@ pub fn rewriter(rewriter: &str, n: u64) -> String {
     format!("{rewriter}, which rewrites the prompt, needs {}", bytes(n))
 }
 
+/// The same for a shot made in several goes, whose words `divider` divides over them first: `n` with it.
+pub fn divided(divider: &str, n: u64) -> String {
+    format!("This needs {} of models, {divider} among them", bytes(n))
+}
+
+/// Why such a shot isn't made without `divider`.
+pub fn undivided(divider: &str) -> String {
+    format!("{divider} divides a shot this long over its segments: without that, all you describe would happen again in each of them.")
+}
+
 /// What is needed (`models`) and the room for it on the computer `here`; and why there's no more: what is `free`, and what Cozy `leaves`.
 pub fn lacks(needed: &str, here: &str, free: u64, leaves: u64) -> (String, String) {
     let room = match free.saturating_sub(leaves) {
