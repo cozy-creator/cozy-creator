@@ -77,6 +77,10 @@ fn refused(code: &'static str, message: impl Into<String>) -> Refused {
         locked: None,
     }
 }
+/// What the project in use waits for, if `error` is that its disk is full. Of its records that leaves no more than that a write failed.
+pub(crate) fn project_full(error: &io::Error) -> Option<String> {
+    (platform::durable::quota_or_space(error) || crate::journal::unwritten(error)).then(crate::reclaim::project_disk_full).flatten()
+}
 impl From<io::Error> for Refused {
     fn from(error: io::Error) -> Self {
         if let Some(locked) = crate::sealed_vault::downcast_locked(&error) {
@@ -86,9 +90,14 @@ impl From<io::Error> for Refused {
                 locked: Some(locked.clone()),
             };
         }
-        // Both are waited out by whoever asked, which says why.
-        let held = crate::project_objects::held_open(&error) || crate::private_io::silent(&error);
-        refused(if held { "file_held" } else { "object_storage_failed" }, error.to_string())
+        // All are waited out by whoever asked, which says why.
+        if crate::project_objects::held_open(&error) || crate::private_io::silent(&error) {
+            return refused("file_held", error.to_string());
+        }
+        match project_full(&error) {
+            Some(why) => refused("machine_disk_full", why),
+            None => refused("object_storage_failed", error.to_string()),
+        }
     }
 }
 
@@ -1444,14 +1453,7 @@ impl Objects {
         }
 
         let full = |refusal: Refused| match refusal.code {
-            "machine_disk_full" => refused(
-                "machine_disk_full",
-                format!(
-                    "This machine's disk doesn't have room for this {} file.{}",
-                    crate::reclaim::size(length),
-                    crate::reclaim::measure(storage.root()).map_or_else(|_| String::new(), |disk| crate::reclaim::fuller(&disk, length))
-                ),
-            ),
+            "machine_disk_full" => refused("machine_disk_full", crate::reclaim::no_room_for_file(storage.root(), length, private.is_some())),
             _ => refusal,
         };
         let open = || {

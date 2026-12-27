@@ -17,6 +17,7 @@
 //! freed and its bytes; what fills the disk by kind is measured with each sweep and whenever
 //! the disk moves (`usage`).
 use crate::{catalog::Catalog, execution::Engine};
+use ::api::room;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
@@ -821,7 +822,7 @@ pub(crate) fn advice(store: &crate::storage::Store, missing: u64) -> String {
     match (measure(store.root()), store.models_leave()) {
         (Err(_), _) => String::new(),
         (Ok(disk), 0) => fuller(&disk, missing),
-        (Ok(disk), leaves) => format!(" {}{WAYS}", ::api::room::left(disk.available, leaves)),
+        (Ok(disk), leaves) => format!(" {}{WAYS}", room::left(disk.available, leaves)),
     }
 }
 
@@ -837,8 +838,8 @@ pub(crate) fn no_room(store: &crate::storage::Store, missing: u64) -> String {
     }
 }
 
-/// The same for a disk that isn't a store's of models, or a rental's.
-pub(crate) fn fuller(disk: &Disk, missing: u64) -> String {
+/// The same for a rental's.
+fn fuller(disk: &Disk, missing: u64) -> String {
     let held = usage().map_or(String::new(), |u| {
         format!("{} of models, {} of package environments and {} of Runtime; ", size(u.models), size(u.environments), size(u.runtime))
     });
@@ -847,6 +848,27 @@ pub(crate) fn fuller(disk: &Disk, missing: u64) -> String {
         " The disk holds {held}{} of {} is free. Uninstall packages you don't need, or {RENT}{gb}GB disk.",
         size(disk.available), size(disk.capacity)
     )
+}
+
+/// Why a run's file of `length` bytes has no room on the disk under `store` (`Store::takes`): its `project`'s, or this machine's.
+pub(crate) fn no_room_for_file(store: &Path, length: u64, project: bool) -> String {
+    let disk = if project { None } else { measure(store).ok() };
+    if let Some(disk) = disk {
+        return format!("This machine's disk doesn't have room for this {} file.{}", size(length), fuller(&disk, length));
+    }
+    let Ok((free, leaves)) = tensorfs::store::room_for_files(store) else { return "Waiting for disk space: this project's disk is full.".to_owned() };
+    format!(
+        "Waiting for disk space: {} is free on this project's disk, and Cozy leaves {} free. Free {} more for this run's files, or move the \
+         project to a bigger disk.",
+        room::bytes(free), room::bytes(leaves), room::bytes((leaves + length.max(1)).saturating_sub(free).max(1))
+    )
+}
+
+/// The same if the disk of the project in use is full.
+pub(crate) fn project_disk_full() -> Option<String> {
+    let project = crate::private_io::current()?.view_root;
+    let (free, leaves) = tensorfs::store::room_for_files(&project).ok()?;
+    (free <= leaves).then(|| no_room_for_file(&project, 0, true))
 }
 
 /// How `advice` names the disk to rent: a refusal that says it already has its advice (`advised`).

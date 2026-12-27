@@ -109,6 +109,9 @@ pub enum Error {
     /// A model's `incoming` bytes would leave less than `leaves` free (`Store::models_leave`).
     #[error("admit {}: {} of a model don't fit: the disk has {} free, and models leave {} of it free", path.display(), gc::size(*incoming), gc::size(*free), gc::size(*leaves))]
     Low { path: PathBuf, incoming: u64, free: u64, leaves: u64 },
+    /// A file's `incoming` bytes, no model's, would leave less than `leaves` free (`room_for_files`).
+    #[error("admit {}: the disk is full: {} don't fit, as it has {} free and Cozy leaves {} of it free", path.display(), gc::size(*incoming), gc::size(*free), gc::size(*leaves))]
+    Filled { path: PathBuf, incoming: u64, free: u64, leaves: u64 },
     #[error("TensorFS object {0} is absent (not downloaded locally)")]
     Absent(String),
     #[error("expected {} ({} bytes), got {got}", expected.sha256, expected.length)]
@@ -131,7 +134,7 @@ impl Error {
             Error::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock => Code::STORE_BUSY,
             Error::StoreBusy { .. } | Error::Reconciling { .. } => Code::STORE_BUSY,
             Error::Io { source, .. } => crate::err::io_code(source),
-            Error::Full { .. } | Error::Short { .. } | Error::Low { .. } => Code::CAPACITY_EXHAUSTED,
+            Error::Full { .. } | Error::Short { .. } | Error::Low { .. } | Error::Filled { .. } => Code::CAPACITY_EXHAUSTED,
             Error::Absent(_) => Code::OBJECT_ABSENT,
             Error::Mismatch { .. } => Code::OBJECT_ID_MISMATCH,
             Error::Invalid { .. } => Code::UNKNOWN_FORMAT,
@@ -333,6 +336,17 @@ impl std::fmt::Debug for Reclaim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reclaim")
     }
+}
+
+/// The free bytes of the disk under `root`, and those that no write takes that isn't a model's. The reserve is there so that models leave
+/// room for these; only the last of it stays free of them too, 2% of the disk and at most 1 GiB, for the databases beside them (cl-1522).
+pub fn room_for_files(root: &Path) -> Result<(u64, u64)> {
+    let space = platform::durable::space(root).map_err(platform("measure space", root))?;
+    Ok((space.free, kept_from_files(space.total)))
+}
+
+fn kept_from_files(total: u64) -> u64 {
+    (total / 50).min(1 << 30)
 }
 
 impl Store {
@@ -687,19 +701,20 @@ impl Store {
     }
 
     /// The one door. Bytes written to the [`Admission`] become an object at
-    /// [`Admission::finish`]; with `expect`, any other bytes are refused.
+    /// [`Admission::finish`]; with `expect`, any other bytes are refused. Without, it's a part of a model made here, whose digest is known
+    /// only then: it leaves the disk what any model does. A run's own bytes always come with theirs, or a small disk refuses them.
     #[doc(hidden)]
     pub fn admit(&self, expect: Option<&ObjectRef>) -> Result<Admission> {
         if let Some(expect) = expect {
             self.path(expect)?;
         }
         let incoming = expect.map_or(0, |object| object.length);
-        if incoming == 0 && !self.maintain(0)? {
-            return Err(self.short(0));
+        if incoming == 0 && !self.maintain(0)? && (expect.is_none() || !self.takes(0)?) {
+            return Err(self.short(0, expect.is_none()));
         }
         let (temp, file) = self.temp("put")?;
         if incoming > 0 {
-            if let Err(error) = self.take_room(&file, &temp, incoming, incoming) {
+            if let Err(error) = self.take_room(&file, &temp, incoming, incoming, false) {
                 drop(file);
                 let _ = fs::remove_file(&temp);
                 self.untrack_temp(&temp);
@@ -723,15 +738,16 @@ impl Store {
     /// kill included ([`Partial`]). A second concurrent in-process request for the same digest
     /// falls back to an isolated temp file that leaves nothing behind on drop.
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
-        self.partial_leaving(object, 0)
+        self.partial_leaving(object, None)
     }
 
     /// `partial` for an object of a model, which leaves free what this store's models do (`models_leave`).
     pub fn partial_of_model(&self, object: &ObjectRef) -> Result<Partial> {
-        self.partial_leaving(object, self.models_leave())
+        self.partial_leaving(object, Some(self.models_leave()))
     }
 
-    fn partial_leaving(&self, object: &ObjectRef, leaves: u64) -> Result<Partial> {
+    /// `leaves`: it's a model's, and leaves that much free.
+    fn partial_leaving(&self, object: &ObjectRef, leaves: Option<u64>) -> Result<Partial> {
         self.path(object)?;
         let claimed = {
             let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
@@ -782,10 +798,11 @@ impl Store {
         };
         let incoming = object.length - held.iter().map(|(a, b)| b - a).sum::<u64>();
         // Asked and taken in one step. What a cut download took is its own still.
+        let (model, leaves) = (leaves.is_some(), leaves.unwrap_or(0));
         let door = (leaves > 0).then(|| self.models.door.lock().unwrap_or_else(PoisonError::into_inner));
         let has = file.metadata().map_or(0, |metadata| durable::allocated(&metadata));
         let taken = self.leaves(object.length.saturating_sub(has).min(incoming), leaves)
-            .and_then(|()| self.take_room(&file, &temp, object.length, incoming))
+            .and_then(|()| self.take_room(&file, &temp, object.length, incoming, model))
             .and_then(|()| file.set_len(object.length).map_err(fail("size", &temp)));
         if let Err(error) = taken {
             drop(file);
@@ -848,11 +865,12 @@ impl Store {
 
     /// `length` bytes of `file` (at `temp`), `incoming` of them new, taken on the disk now, so admissions at once never
     /// count the same free bytes. While the disk can't take them, the cache makes room (`maintain`: idle models least
-    /// recently used first, never one in use) and they're asked again; refused only when nothing more can go.
-    fn take_room(&self, file: &File, temp: &Path, length: u64, incoming: u64) -> Result<()> {
+    /// recently used first, never one in use) and they're asked again; refused only when nothing more can go, and a run's own file, no
+    /// `model`'s, only when the disk is really full (`takes`).
+    fn take_room(&self, file: &File, temp: &Path, length: u64, incoming: u64, model: bool) -> Result<()> {
         for _ in 0..8 {
-            if !self.maintain(incoming)? {
-                return Err(self.short(incoming));
+            if !self.maintain(incoming)? && (model || !self.takes(incoming)?) {
+                return Err(self.short(incoming, model));
             }
             match allocate(file, length) {
                 Ok(()) => return Ok(()),
@@ -860,14 +878,22 @@ impl Store {
                 Err(error) => return Err(fail("allocate", temp)(error)),
             }
         }
-        Err(self.short(incoming))
+        Err(self.short(incoming, model))
     }
 
-    /// The refusal of `incoming` bytes the cache couldn't make room for, with the disk's numbers.
-    fn short(&self, incoming: u64) -> Error {
-        match retention::room_on(&self.root) {
-            Ok((free, reserve)) => Error::Short { path: self.root.clone(), incoming, free, reserve },
-            Err(_) => Error::Full { op: "admit", path: self.root.clone() },
+    /// Whether the disk has room for `incoming` bytes that are no model's (`room_for_files`).
+    fn takes(&self, incoming: u64) -> Result<bool> {
+        let (free, leaves) = room_for_files(&self.root)?;
+        Ok(free >= leaves.saturating_add(incoming))
+    }
+
+    /// The refusal of `incoming` bytes, a `model`'s or a run's own, that the cache couldn't make room for, with the disk's numbers.
+    fn short(&self, incoming: u64, model: bool) -> Error {
+        let path = self.root.clone();
+        match (retention::room_on(&path), room_for_files(&path)) {
+            (Ok((free, reserve)), _) if model => Error::Short { path, incoming, free, reserve },
+            (_, Ok((free, leaves))) if !model => Error::Filled { path, incoming, free, leaves },
+            _ => Error::Full { op: "admit", path },
         }
     }
 

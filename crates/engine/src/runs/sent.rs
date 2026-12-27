@@ -468,10 +468,20 @@ impl Runs {
         carried: Vec<v1::CarriedObject>,
         requests: Vec<v1::RunRequest>,
     ) -> Result<Vec<Accepted>, Error> {
+        self.room_for(actor, &requests)?;
         let signer = super::read::actor_id(actor);
         let written = |object: v1::CarriedObject| self.objects.carried(&signer, &object.digest, &object.data);
         crate::project_objects::unwaited(|| carried.into_iter().try_for_each(written))?;
-        self.accept(actor, requests)
+        self.accepted(actor, requests)
+    }
+
+    /// On a full disk of its project a run would lose what it makes: whoever sends a new one waits, and asks again (cl-1522). Asked before
+    /// anything of it is written, or waiting would take the last of the room.
+    fn room_for(&self, actor: VerifiedActor, requests: &[v1::RunRequest]) -> Result<(), Error> {
+        match crate::reclaim::project_disk_full() {
+            Some(why) if requests.iter().any(|request| self.state(actor, &request.id).is_err()) => Err(Error::capacity("machine_disk_full", why)),
+            _ => Ok(()),
+        }
     }
 
     /// Accepts the runs `requests` name as one admission (`Runs::admit`): each whether it is new and
@@ -479,6 +489,15 @@ impl Runs {
     /// content under its signer's run capability there, which a re-sent spec's may replace and which is
     /// renewed while the run lives.
     pub(crate) fn accept(
+        self: &Arc<Self>,
+        actor: VerifiedActor,
+        requests: Vec<v1::RunRequest>,
+    ) -> Result<Vec<Accepted>, Error> {
+        self.room_for(actor, &requests)?;
+        self.accepted(actor, requests)
+    }
+
+    fn accepted(
         self: &Arc<Self>,
         actor: VerifiedActor,
         requests: Vec<v1::RunRequest>,
