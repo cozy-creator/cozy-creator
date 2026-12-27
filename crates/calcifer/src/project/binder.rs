@@ -1600,26 +1600,28 @@ impl<'a> Binder<'a> {
     }
 
     /// A prompt given with its own references (`{text, references}`), as a run may give it: where its words name one, its label goes, and
-    /// the edited one comes first, as in a box's (cl-1804). Words that hold a label already are for the order given: they stay, as names
-    /// do that a model reads itself.
-    fn whole_prompt(&self, spec: &PromptSpec, written: &Value) -> Value {
+    /// the edited one comes first, as in a box's (cl-1804). Words that hold a label already are for the order given, so that stays. A model
+    /// without labels reads the names itself.
+    fn whole_prompt(&mut self, spec: &PromptSpec, written: &Value) -> Value {
         if spec.labels.is_empty() {
             return written.clone();
         }
         let mut references = references_of(written);
         let text = written.get("text").and_then(Value::as_str).unwrap_or_default();
-        let labels = self.labels(spec, &references, &HashMap::new(), false);
-        if labels.iter().any(|(key, label)| *label != format!("<{key}>") && contains_media_label(text, label)) {
-            return written.clone();
-        }
-        let mut named = false;
+        let given = self.labels(spec, &references, &HashMap::new(), false);
+        let ordered = given.iter().any(|(key, label)| *label != format!("<{key}>") && contains_media_label(text, label));
+        let (mut named, mut edited) = (false, vec![]);
         let tokens = tokenize_prompt_mentions(text, &mut |inner| {
+            if ordered && given.values().any(|label| *label == format!("<{inner}>")) {
+                return PromptAction::Keep;
+            }
             let Some(mention) = graph::mention(inner).filter(|mention| mention.is_edit() || mention.role.is_reference()) else { return PromptAction::Keep };
             let wanted = canonical_media_key(graph::strip_role(inner).1);
             let is_it = |key: &str| canonical_media_key(key) == wanted;
             let Some(one) = references.iter_mut().find(|one| one.get("key").and_then(Value::as_str).is_some_and(is_it)) else { return PromptAction::Keep };
             if mention.is_edit() {
                 one["role"] = json!("edit");
+                edited.push(inner.to_owned());
             }
             named = true;
             PromptAction::BoundRef { key: one["key"].as_str().unwrap_or_default().to_owned() }
@@ -1627,7 +1629,12 @@ impl<'a> Binder<'a> {
         if !named {
             return written.clone();
         }
-        promote_edit(spec, &mut references);
+        for inner in &edited {
+            graph::mention(inner).iter().for_each(|mention| self.record_edit_target(mention, inner));
+        }
+        if !ordered {
+            promote_edit(spec, &mut references);
+        }
         let mut text = render_tokenized_prompt(tokens, &self.labels(spec, &references, &HashMap::new(), false));
         if spec.renders_description() {
             text = collapse_inline_spaces(&text);

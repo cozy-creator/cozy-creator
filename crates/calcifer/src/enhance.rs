@@ -915,7 +915,7 @@ pub(crate) fn compile_bound_prompt(
     let edits = held("plate").filter(|plate| !given(plate, Some("edit"))).map(|plate| ("video", plate.to_owned()))
         .or_else(|| held("image").filter(|image| !given(image, None)).map(|image| ("image", image.to_owned())));
     let mut prompt = canonical(callable, payload, payload, edits)?;
-    prompt.edit_mode = words_at(payload, "edit");
+    prompt.edit_mode = words_of(payload.get("edit"));
     Some(prompt)
 }
 
@@ -925,8 +925,8 @@ fn file_at<'a>(payload: &'a Map<String, Value>, at: &str) -> Option<&'a str> {
     given.as_str().or_else(|| given.get("file")?.as_str())
 }
 
-fn words_at(fields: &Map<String, Value>, at: &str) -> Option<String> {
-    fields.get(at).and_then(Value::as_str).map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned)
+fn words_of(value: Option<&Value>) -> Option<String> {
+    value?.as_str().map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned)
 }
 
 /// What a rewriter is told of a bound call, the same for a box and for `cozy run` (cl-1804). `fields` is what was asked, for what
@@ -965,7 +965,7 @@ fn canonical(
             kind: said("type").unwrap_or("image").to_owned(),
             label,
             asset: said("file").unwrap_or_default().to_owned(),
-            description: said("description").map(str::trim).filter(|words| !words.is_empty()).map(str::to_owned),
+            description: words_of(one.get("description")),
         }
     }).collect();
     let unnamed = |role: &str, kind: &str, asset: String| CanonicalMedia {
@@ -986,14 +986,16 @@ fn canonical(
         }
     }
     media.iter_mut().enumerate().for_each(|(at, one)| one.slot = at + 1);
-    if is_blank_single_image_outpaint(payload.get("edit_frame").or_else(|| fields.get("edit_frame")), prompt, &media) {
+    // What binding made of a field counts, also when nothing is left of it.
+    let bound = |at: &str| payload.get(at).or_else(|| fields.get(at));
+    if is_blank_single_image_outpaint(bound("edit_frame"), prompt, &media) {
         return None;
     }
     Some(CanonicalPrompt {
         prompt: prompt.to_owned(),
         edit_mode,
-        negative_prompt: words_at(payload, "negative_prompt").or_else(|| words_at(fields, "negative_prompt")),
-        aspect_ratio: words_at(payload, "aspect_ratio").or_else(|| words_at(fields, "aspect_ratio")),
+        negative_prompt: words_of(bound("negative_prompt")),
+        aspect_ratio: words_of(bound("aspect_ratio")),
         duration_s: resolve_canonical_duration_s(callable, payload, Some(fields)),
         generate_audio: resolve_canonical_bool(callable, "generate_audio", payload, Some(fields)),
         hear_source_audio: resolve_canonical_bool(callable, "hear_source_audio", payload, Some(fields)),
@@ -1647,6 +1649,16 @@ mod tests {
         let custom_guide = resolve_guide_for_mode(&custom_mode, builtin.package, Some(&iface))
             .expect("custom enhancer must receive built-in PROMPT_GUIDE.md");
         assert!(custom_guide.contains("<Picture 1>"));
+    }
+
+    /// A negative prompt that names only a box that's gone is bound to nothing: the rewriter isn't told the name instead.
+    #[test]
+    fn what_binding_leaves_nothing_of_isnt_told_as_typed() {
+        let tool = ::api::builtins::find("qwen-image-2").unwrap().interface().callables.into_iter().find(|it| it.name == "image").unwrap();
+        let fields = |negative: Value| Map::from_iter([("prompt".to_owned(), json!("A fox")), ("negative_prompt".to_owned(), negative)]);
+        let told = |payload: &Map<String, Value>| canonical(&tool, payload, &fields(json!("<Fog>")), None).unwrap().negative_prompt;
+        assert_eq!(told(&fields(json!(""))), None);
+        assert_eq!(told(&Map::from_iter([("prompt".to_owned(), json!("A fox"))])).as_deref(), Some("<Fog>"));
     }
 
     #[test]
