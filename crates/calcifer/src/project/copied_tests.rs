@@ -840,6 +840,9 @@ async fn a_later_version_of_an_output_holds_its_readers_until_it_is_saved() {
         assert_eq!((free.get(), kept(&root)), (Some(&(rev == 1)), vec![said.to_owned()]));
         assert!(api.calcifer.exports.serves());
     }
+    drop(store);
+    off(&api).await;
+}
 
 /// The disk refuses a take's file once its project has listed it. It lands again, and stays: the take has it on its way, canceled or not.
 #[cfg(unix)]
