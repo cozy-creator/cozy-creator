@@ -1773,9 +1773,9 @@ pub fn transcode_mp4_video_copy_audio(
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| {
-            MediaError::Io(format!(
-                "failed to create output directory {}: {e}",
-                parent.display()
+            MediaError::Io(std::io::Error::new(
+                e.kind(),
+                format!("failed to create output directory {}: {e}", parent.display()),
             ))
         })?;
     }
