@@ -1170,10 +1170,7 @@ impl AuthorSession {
             if bytes > limit {
                 return None;
             }
-            let deficit = budget
-                .used_bytes()
-                .saturating_add(bytes)
-                .saturating_sub(limit);
+            let deficit = bytes.saturating_sub(budget.remaining_bytes());
             if deficit == 0 {
                 return self.tensor_store().reserve_snapshot(bytes);
             }

@@ -2698,6 +2698,31 @@ fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_st
     }
 }
 
+/// The next turn of a chat of a model that can't cut its state back: `ids` and an answer. RAM is asked back for `owed` bytes as it begins,
+/// and for what it holds beyond `room` after each step. Returns the tokens that weren't read again, and how often RAM was asked.
+fn turn(host: &mut SessionRequestHost<'_>, ram: &varena::PinnedHostBudget, ids: &mut Vec<u32>, room: usize, owed: usize) -> (u32, usize) {
+    let mut prompt = Tokens::from_ids(ids);
+    prompt.turn_boundaries = vec![ids.len() - 2];
+    let mut asked = usize::from(owed > 0);
+    ram.owe(owed, 0);
+    let said = with_request(host, |req| {
+        let mut s = req.session("m").reusable();
+        let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
+        let mut writes = req.generate(&mut s, &prompt, &AVERAGE, &opts);
+        while writes.step_one() {
+            let over = ram.used_bytes().saturating_sub(room);
+            if over > 0 {
+                ram.owe(over, 0);
+                asked += 1;
+            }
+        }
+        block_on(writes).unwrap()
+    });
+    ids.extend(&said.tokens);
+    ids.extend([20, 9]);
+    (said.usage.cached, asked)
+}
+
 /// Two chats of a model that can't cut its state back, so each has two points, in turns. While one is answered, RAM is asked for all
 /// that didn't lie there before. What goes is the older point of a chat, not the only one of the other, from RAM or still on the device.
 /// Where the device has room for little more than one, RAM is asked as a question begins: then the point goes that it went on from.
@@ -2720,40 +2745,18 @@ fn two_chats_in_turns_both_stay() {
         session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
         let host = &mut host_of(&mut session, &store, &names);
         let mut chats = [1, 2].map(|seed| text(host, seed, 64));
-        let turn = |host: &mut SessionRequestHost<'_>, ids: &mut Vec<u32>, room: usize, owed: usize| {
-            let mut prompt = Tokens::from_ids(ids);
-            prompt.turn_boundaries = vec![ids.len() - 2];
-            let mut asked = usize::from(owed > 0);
-            ram.owe(owed, 0);
-            let said = with_request(host, |req| {
-                let mut s = req.session("m").reusable();
-                let opts = GenerateOptions { max_tokens: 6, draft: DraftPolicy::Off, ..GenerateOptions::default() };
-                let mut writes = req.generate(&mut s, &prompt, &AVERAGE, &opts);
-                while writes.step_one() {
-                    let over = ram.used_bytes().saturating_sub(room);
-                    if over > 0 {
-                        ram.owe(over, 0);
-                        asked += 1;
-                    }
-                }
-                block_on(writes).unwrap()
-            });
-            ids.extend(&said.tokens);
-            ids.extend([20, 9]);
-            (said.usage.cached, asked)
-        };
-        turn(host, &mut chats[0], usize::MAX, 0);
+        turn(host, &ram, &mut chats[0], usize::MAX, 0);
         let chat = saved_size(host.session());
         let steps = host.session().peak_plan_vram_bytes();
         host.session_mut().backend_mut().config_mut().oom_limit_bytes = Some(steps + chat * eighths_on_device / 8);
         ram.set_limit_bytes((chat * eighths_in_ram / 8) as usize);
-        turn(host, &mut chats[1], usize::MAX, 0);
+        turn(host, &ram, &mut chats[1], usize::MAX, 0);
         let (room, owed) = (if when == Within { ram.used_bytes() } else { usize::MAX }, usize::from(when == First));
         let mut asked = 0;
         for question in 0..6 {
             // The point saved last is before the last two words of the message then.
             let saved = chats[question % 2].len() - 10;
-            let (cached, times) = turn(host, &mut chats[question % 2], room, owed);
+            let (cached, times) = turn(host, &ram, &mut chats[question % 2], room, owed);
             assert_eq!(cached as usize, saved, "question {question}, {eighths_on_device}/8 of a chat on the device, {eighths_in_ram}/8 in RAM");
             asked += times;
         }
@@ -2824,4 +2827,32 @@ fn a_point_is_an_earlier_one_while_a_message_will_be_saved_behind_it() {
         session.give_back_idle();
         assert_eq!(session.tensor_store().is_earlier_point(point.id()), left > 0, "{left} answers");
     }
+}
+
+/// All that may be page-locked is, as by a mixture's experts. Two chats in turns both stay all the same as long as the computer has room
+/// for one, and take nothing from what may be locked.
+#[test]
+fn two_chats_in_turns_stay_beside_what_is_page_locked() {
+    let (store, names) = weights();
+    let mut session = session_with(Engine::cpu(SmArch::Sm120), &store);
+    let ram = varena::PinnedHostBudget::with_limit(1 << 30);
+    session.backend_mut().set_host_ram_tier_budget(Arc::clone(&ram));
+    let host = &mut host_of(&mut session, &store, &names);
+    let mut chats = [1, 2].map(|seed| text(host, seed, 64));
+    turn(host, &ram, &mut chats[0], usize::MAX, 0);
+    let chat = saved_size(host.session());
+    let steps = host.session().peak_plan_vram_bytes();
+    host.session_mut().backend_mut().config_mut().oom_limit_bytes = Some(steps + chat * 13 / 8);
+    host.session_mut().backend_mut().tensor_store_and_engine_mut().0.free_ram = Some(chat as i64);
+    ram.set_limit_bytes(chat as usize);
+    let locked = ram.try_reserve(chat as usize).unwrap();
+    turn(host, &ram, &mut chats[1], usize::MAX, 0);
+    for question in 0..6 {
+        let saved = chats[question % 2].len() - 10;
+        let (cached, _) = turn(host, &ram, &mut chats[question % 2], usize::MAX, 0);
+        assert_eq!(cached as usize, saved, "question {question}");
+    }
+    assert!(ram.used_bytes() > locked.bytes());
+    drop(locked);
+    assert_eq!(ram.remaining_bytes(), ram.limit_bytes());
 }

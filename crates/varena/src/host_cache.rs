@@ -133,7 +133,10 @@ const BEYOND_A_RETURN: usize = 1 << 30;
 #[derive(Debug)]
 pub struct PinnedHostBudget {
     limit_bytes: AtomicUsize,
-    used_bytes: AtomicUsize,
+    /// Page-locked.
+    locked_bytes: AtomicUsize,
+    /// See [`Self::try_reserve_unlocked`].
+    unlocked_bytes: AtomicUsize,
     owed: Mutex<Owed>,
     /// Some was given back, and nothing could return since.
     given: AtomicBool,
@@ -144,6 +147,7 @@ pub struct PinnedHostBudget {
 pub struct PinnedHostReservation {
     budget: Arc<PinnedHostBudget>,
     bytes: usize,
+    locked: bool,
 }
 
 impl PinnedHostReservation {
@@ -155,11 +159,8 @@ impl PinnedHostReservation {
 
 impl Drop for PinnedHostReservation {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.budget
-                .used_bytes
-                .fetch_sub(self.bytes, Ordering::AcqRel);
-        }
+        let held = if self.locked { &self.budget.locked_bytes } else { &self.budget.unlocked_bytes };
+        held.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -168,7 +169,8 @@ impl PinnedHostBudget {
     pub fn with_limit(limit_bytes: usize) -> Arc<Self> {
         Arc::new(Self {
             limit_bytes: AtomicUsize::new(limit_bytes),
-            used_bytes: AtomicUsize::new(0),
+            locked_bytes: AtomicUsize::new(0),
+            unlocked_bytes: AtomicUsize::new(0),
             owed: Mutex::default(),
             given: AtomicBool::new(false),
         })
@@ -239,26 +241,46 @@ impl PinnedHostBudget {
         self.limit_bytes.store(limit, Ordering::Release);
     }
 
+    /// All that is held, page-locked or not.
     #[inline]
     pub fn used_bytes(&self) -> usize {
-        self.used_bytes.load(Ordering::Acquire)
+        self.locked_bytes.load(Ordering::Acquire) + self.unlocked_bytes.load(Ordering::Acquire)
     }
 
+    /// What may still be page-locked.
     #[inline]
     pub fn remaining_bytes(&self) -> usize {
-        self.limit_bytes().saturating_sub(self.used_bytes())
+        self.limit_bytes().saturating_sub(self.locked_bytes.load(Ordering::Acquire))
     }
 
-    /// Atomically reserve `bytes` if `used + bytes <= limit`.
+    /// Room for RAM that isn't page-locked: what the limit leaves beside all that is held, or what the machine has `free` above its
+    /// reserve, if that's more.
+    pub fn unlocked_room(&self, free: i64) -> usize {
+        let free = usize::try_from(free.max(0)).unwrap_or(usize::MAX);
+        self.limit_bytes().saturating_sub(self.used_bytes()).max(free)
+    }
+
+    /// Reserves `bytes` that aren't page-locked, such as a saved chat, in the [room for them](Self::unlocked_room). They take nothing
+    /// from what may be locked. Within the limit the machine isn't asked what's `free`: what they replace often leaves a moment later.
+    pub fn try_reserve_unlocked(self: &Arc<Self>, bytes: usize, free: impl FnOnce() -> i64) -> Option<PinnedHostReservation> {
+        if bytes > self.unlocked_room(0) && bytes > self.unlocked_room(free()) {
+            return None;
+        }
+        self.unlocked_bytes.fetch_add(bytes, Ordering::AcqRel);
+        Some(PinnedHostReservation { budget: Arc::clone(self), bytes, locked: false })
+    }
+
+    /// Atomically reserve `bytes` to be page-locked if with those that are they keep to the limit.
     pub fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<PinnedHostReservation> {
         if bytes == 0 {
             return Some(PinnedHostReservation {
                 budget: Arc::clone(self),
                 bytes: 0,
+                locked: true,
             });
         }
         let ok = self
-            .used_bytes
+            .locked_bytes
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let next = cur.checked_add(bytes)?;
                 (next <= self.limit_bytes.load(Ordering::Acquire)).then_some(next)
@@ -267,6 +289,7 @@ impl PinnedHostBudget {
         ok.then(|| PinnedHostReservation {
             budget: Arc::clone(self),
             bytes,
+            locked: true,
         })
     }
 
@@ -367,6 +390,22 @@ mod tests {
         budget.gave_back(300 * MIB);
         assert!(!returns(300, 300) && !returns(1323, 300) && returns(1324, 300));
         assert!(returns(100, 100), "the next one needs no more than itself");
+    }
+
+    #[test]
+    fn what_is_not_locked_takes_nothing_from_what_may_be() {
+        let budget = PinnedHostBudget::with_limit(8 * MIB);
+        let unlocked = |mib: usize, free: usize| budget.try_reserve_unlocked(mib * MIB, || (free * MIB) as i64);
+        let within = unlocked(5, 0).expect("within the limit the machine isn't asked");
+        let locked = budget.try_reserve(8 * MIB).expect("all of the limit may still be locked");
+        assert_eq!((budget.used_bytes(), budget.remaining_bytes()), (13 * MIB, 0));
+        assert!(unlocked(3, 2).is_none());
+        let beside = unlocked(3, 3).expect("the machine has it");
+        assert!(budget.try_reserve(1).is_none(), "what the machine has free may not all be locked");
+        drop(locked);
+        assert_eq!((budget.used_bytes(), budget.remaining_bytes(), budget.unlocked_room(0)), (8 * MIB, 8 * MIB, 0));
+        drop((within, beside));
+        assert_eq!((budget.used_bytes(), budget.unlocked_room(-1)), (0, 8 * MIB));
     }
 
     #[test]

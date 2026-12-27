@@ -1620,12 +1620,16 @@ fn idle_to_host(
     let (earlier, latest): (Vec<_>, Vec<_>) = saved.into_iter().partition(|handle| store.is_earlier_point(handle.id()));
     for (saved, only_earlier) in [(latest, false), (earlier, true)] {
         let leaving: u64 = saved.iter().map(DeviceTensorId::byte_len).sum();
-        let takes_places = leaving <= store.host_ram_budget().remaining_bytes() as u64 + store.saved_bytes_in_ram(only_earlier);
+        let takes_places = !saved.is_empty() && leaving <= store.room_in_ram().saturating_add(store.saved_bytes_in_ram(only_earlier));
         for handle in saved.iter().rev() {
             let mut moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
-            let lacking = handle.byte_len().saturating_sub(store.host_ram_budget().remaining_bytes() as u64).max(1);
-            if takes_places && lacks_ram(&moved) && store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
-                moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+            if takes_places && lacks_ram(&moved) {
+                let lacking = handle.byte_len().saturating_sub(store.room_in_ram()).max(1);
+                if store.forget_saved(lacking, if only_earlier { 0 } else { lacking }) > 0 {
+                    // Else the machine doesn't show it as free yet.
+                    platform::heap::give_back();
+                    moved = all_to_host(engine, store, stats, std::iter::once(handle), total);
+                }
             }
             if lacks_ram(&moved) {
                 *total += store.forget_on_device(handle).unwrap_or(0);
@@ -2137,7 +2141,7 @@ impl LiveExecBackend {
         }
         let needed: u64 = layers.iter().map(ExpertLayer::bytes_in_ram).sum();
         let lacking = needed.saturating_sub(self.ram_for_experts());
-        if !(1..=self.tensor_store.saved_bytes_in_ram(false)).contains(&lacking) {
+        if lacking == 0 || needed > self.ram_for_experts_without(self.tensor_store.saved_bytes_in_ram(false)) {
             return false;
         }
         let forgotten = self.forget_saved(lacking, lacking);
@@ -2194,10 +2198,14 @@ impl LiveExecBackend {
 
     /// The page-locked RAM that experts have, and what they could still get.
     pub(crate) fn ram_for_experts(&self) -> u64 {
+        self.ram_for_experts_without(0)
+    }
+
+    /// The same once `saved` bytes of chats have left RAM. That helps only as far as more may be page-locked.
+    fn ram_for_experts_without(&self, saved: u64) -> u64 {
         let budget = varena::global_pinned_host_budget();
         let free = varena::ledger::host::admission(&varena::ledger::host::budget()).max(0) as u64;
-        let free = free.min(budget.remaining_bytes() as u64);
-        free + self.expert_bytes_in_ram()
+        free.saturating_add(saved).min(budget.remaining_bytes() as u64) + self.expert_bytes_in_ram()
     }
 
     /// Whether the experts of a layer are kept in RAM besides the card.
@@ -2517,7 +2525,7 @@ impl LiveExecBackend {
     /// than on a computer on which nothing else runs.
     pub(crate) fn most_ram_for_experts(&self) -> u64 {
         let computer = varena::most_pinned_bytes(platform::contain::host_memory::computer()) as u64;
-        (self.ram_for_experts() + self.tensor_store.saved_bytes_in_ram(false)).min(computer)
+        self.ram_for_experts_without(self.tensor_store.saved_bytes_in_ram(false)).min(computer)
     }
 
     pub(crate) fn tensor_store_has_forgotten(&mut self) -> bool {

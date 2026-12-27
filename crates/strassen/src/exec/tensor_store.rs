@@ -504,6 +504,8 @@ pub struct DeviceTensorStore {
     earlier_points: BTreeSet<u64>,
     host_ram_budget: Arc<varena::PinnedHostBudget>,
     use_live_host_admission: bool,
+    #[cfg(test)]
+    pub(crate) free_ram: Option<i64>,
     /// Something of a saved chat was forgotten since this was last asked.
     forgot: bool,
     host_ram_reclaim: Option<Arc<dyn Fn(usize) -> usize + Send + Sync>>,
@@ -557,6 +559,8 @@ impl DeviceTensorStore {
             earlier_points: BTreeSet::new(),
             host_ram_budget,
             use_live_host_admission,
+            #[cfg(test)]
+            free_ram: None,
             forgot: false,
             host_ram_reclaim: None,
             #[cfg(feature = "cuda")]
@@ -603,11 +607,7 @@ impl DeviceTensorStore {
                 if bytes > limit {
                     break;
                 }
-                let budget_deficit = self
-                    .host_ram_budget
-                    .used_bytes()
-                    .saturating_add(bytes)
-                    .saturating_sub(limit);
+                let budget_deficit = bytes.saturating_sub(self.host_ram_budget.remaining_bytes());
                 // When live RS-10 admission rejects while `budget_deficit == 0` (system RAM below
                 // the safety floor despite local budget headroom), still ask the reclaim hook to
                 // evict `bytes.max(1)` of idle/reclaimable host pages before giving up.
@@ -648,13 +648,32 @@ impl DeviceTensorStore {
         self.host_ram_reclaim = Some(reclaim);
     }
 
+    /// What the machine has free above its reserve. 0 if it can't be told, or if a budget of its own was set.
+    fn free_ram(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(free) = self.free_ram {
+            return free;
+        }
+        let free = || varena::ledger::host::admission(&varena::ledger::host::budget());
+        if self.use_live_host_admission { Some(free()).filter(|&free| free != i64::MAX).unwrap_or(0) } else { 0 }
+    }
+
+    /// Room for tensors that leave the device: ordinary RAM, which takes nothing from what may be page-locked.
+    pub(crate) fn room_in_ram(&self) -> u64 {
+        self.host_ram_budget.unlocked_room(self.free_ram()) as u64
+    }
+
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
+        locked: bool,
         at: ShortAt,
         location: &'static str,
     ) -> Result<varena::PinnedHostReservation, ExecError> {
-        if let Some(res) = self.host_ram_budget.try_reserve(len) {
+        let budget = &self.host_ram_budget;
+        let reserve = || if locked { budget.try_reserve(len) } else { budget.try_reserve_unlocked(len, || self.free_ram()) };
+        let room = || if locked { budget.remaining_bytes() } else { budget.unlocked_room(0) };
+        if let Some(res) = reserve() {
             return Ok(res);
         }
         if let Some(reclaim) = self.host_ram_reclaim.as_ref() {
@@ -663,19 +682,15 @@ impl DeviceTensorStore {
                 if len > limit {
                     break;
                 }
-                let deficit = self
-                    .host_ram_budget
-                    .used_bytes()
-                    .saturating_add(len)
-                    .saturating_sub(limit);
+                let deficit = len.saturating_sub(room());
                 if deficit == 0 {
-                    if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                    if let Some(res) = reserve() {
                         return Ok(res);
                     }
                     break;
                 }
                 let freed = reclaim(deficit);
-                if let Some(res) = self.host_ram_budget.try_reserve(len) {
+                if let Some(res) = reserve() {
                     return Ok(res);
                 }
                 if freed == 0 {
@@ -683,7 +698,12 @@ impl DeviceTensorStore {
                 }
             }
         }
-        Err(ExecError::out_of_ram(at, location, len, &self.host_ram_budget))
+        let mut refused = ExecError::out_of_ram(at, location, len, budget);
+        if let ExecError::OutOfMemory { available_bytes, short, .. } = &mut refused {
+            *available_bytes = room() as u64;
+            short.free = Some(*available_bytes);
+        }
+        Err(refused)
     }
 
     #[inline]
@@ -966,13 +986,13 @@ impl DeviceTensorStore {
         desc: TensorDesc,
         bytes: Vec<u8>,
     ) -> Result<DeviceTensorId, ExecError> {
-        let reserved = self.try_reserve_host_ram_tier(bytes.len(), ShortAt::GpuFull, "host_ram_tier_insert")?;
+        let reserved = self.try_reserve_host_ram_tier(bytes.len(), true, ShortAt::GpuFull, "host_ram_tier_insert")?;
         self.insert_in_ram(desc, RamForTensor { bytes: bytes.into(), reserved })
     }
 
     /// Refuses `bytes` that RAM has no room for, like [`Self::ram_for`], and takes none.
     pub(crate) fn has_ram_for(&self, bytes: u64) -> Result<(), ExecError> {
-        self.try_reserve_host_ram_tier(bytes as usize, ShortAt::HostRamTier, TRAVELLING).map(drop)
+        self.try_reserve_host_ram_tier(bytes as usize, true, ShortAt::HostRamTier, TRAVELLING).map(drop)
     }
 
     /// RAM for tensors of `lens` bytes that are still to be made: what `lock` gives, or ordinary RAM. The first write to it
@@ -983,7 +1003,7 @@ impl DeviceTensorStore {
         lock: &(dyn Fn(usize) -> Option<HostBytes> + Sync),
     ) -> Result<Vec<RamForTensor>, ExecError> {
         let of = |&len: &usize| {
-            let reserved = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, TRAVELLING)?;
+            let reserved = self.try_reserve_host_ram_tier(len, true, ShortAt::HostRamTier, TRAVELLING)?;
             Ok(RamForTensor { bytes: Vec::new().into(), reserved })
         };
         let mut ram = lens.iter().map(of).collect::<Result<Vec<_>, ExecError>>()?;
@@ -1190,7 +1210,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cpu".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cpu")?;
+        let res = self.try_reserve_host_ram_tier(len, false, ShortAt::HostRamTier, "evict_to_host_ram_cpu")?;
         let entry = self.entries.get_mut(&handle.id).expect("validated");
         let bytes = match &entry.backing {
             TensorBacking::CpuResident(arc) => Arc::clone(arc),
@@ -1256,7 +1276,7 @@ impl DeviceTensorStore {
             context: "evict_to_host_ram_cuda".to_owned(),
             detail: "tensor length exceeds usize".to_owned(),
         })?;
-        let res = self.try_reserve_host_ram_tier(len, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
+        let res = self.try_reserve_host_ram_tier(len, false, ShortAt::HostRamTier, "evict_to_host_ram_cuda")?;
         let mut host_bytes = vec![0u8; len];
         {
             let entry = self.entries.get(&handle.id).expect("validated");
