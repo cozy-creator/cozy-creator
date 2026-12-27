@@ -286,7 +286,7 @@ pub async fn encode_h3_vae_moments_f32(
         req,
         slot,
         cfg,
-        ncthw,
+        &mut of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,
@@ -295,6 +295,15 @@ pub async fn encode_h3_vae_moments_f32(
     .await
 }
 
+/// A clip's frames out of a video that is there whole.
+fn of_whole(ncthw: &[f32], shape: [usize; 5]) -> impl FnMut(usize, usize) -> Result<Vec<f32>> + '_ {
+    move |start, count| Ok(slice_axis_f32(ncthw, &shape, 2, start, count)?.0)
+}
+
+/// The numbers `[1, 3, count, H, W]` of `count` frames from a given one on. Asked for a clip's at a time, in order, so nobody has to hold
+/// the video.
+pub type FramesOfClip<'a> = dyn FnMut(usize, usize) -> Result<Vec<f32>> + 'a;
+
 /// Same as [`encode_h3_vae_moments_f32`] with an explicit progress stage label (e.g.
 /// `"encoding reference video"` or `"encoding_draft"`).
 #[allow(clippy::too_many_arguments)]
@@ -302,7 +311,7 @@ pub async fn encode_h3_vae_moments_f32_with_stage(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3VaeEncoderConfig,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     shape: [usize; 5],
     act_dtype: DType,
     use_tiling: bool,
@@ -312,7 +321,7 @@ pub async fn encode_h3_vae_moments_f32_with_stage(
     let num_frames = shape[2];
     let plan = TemporalEncodePlan::build(num_frames, cfg.clip_length, cfg.token_drop)?;
     if plan.single_frame {
-        return encode_h3_vae_clip_f32(req, slot, cfg, ncthw, shape, act_dtype, use_tiling).await;
+        return encode_h3_vae_clip_f32(req, slot, cfg, &frames(0, num_frames)?, shape, act_dtype, use_tiling).await;
     }
 
     let t_start = Instant::now();
@@ -325,12 +334,13 @@ pub async fn encode_h3_vae_moments_f32_with_stage(
         req.check_cancelled()?;
         let start = c * plan.clip_length;
         let available = num_frames.saturating_sub(start).min(plan.clip_length);
+        let head = frames(start, available)?;
+        let head_sh = [shape[0], shape[1], available, shape[3], shape[4]];
         let (clip, csh) = if available == plan.clip_length {
-            slice_axis_f32(ncthw, &shape, 2, start, plan.clip_length)?
+            (head, head_sh.to_vec())
         } else {
             let pad = plan.clip_length - available;
-            let (head, head_sh) = slice_axis_f32(ncthw, &shape, 2, start, available)?;
-            let (last_f, last_sh) = slice_axis_f32(ncthw, &shape, 2, num_frames - 1, 1)?;
+            let (last_f, last_sh) = slice_axis_f32(&head, &head_sh, 2, available - 1, 1)?;
             let mut parts: Vec<(&[f32], &[usize])> = Vec::with_capacity(1 + pad);
             parts.push((head.as_slice(), head_sh.as_slice()));
             for _ in 0..pad {
@@ -397,7 +407,7 @@ pub async fn encode_h3_vae_condition_f32(
         req,
         slot,
         cfg,
-        ncthw,
+        &mut of_whole(ncthw, shape),
         shape,
         act_dtype,
         use_tiling,
@@ -413,7 +423,7 @@ pub async fn encode_h3_vae_condition_f32_with_stage(
     req: &mut Request<'_>,
     slot: &str,
     cfg: &H3VaeEncoderConfig,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     shape: [usize; 5],
     act_dtype: DType,
     use_tiling: bool,
@@ -424,7 +434,7 @@ pub async fn encode_h3_vae_condition_f32_with_stage(
         req,
         slot,
         cfg,
-        ncthw,
+        frames,
         shape,
         act_dtype,
         use_tiling,

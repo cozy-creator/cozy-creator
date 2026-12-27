@@ -100,7 +100,7 @@ use crate::video_vae::decoder::{
     prepare_h3_video_tiled_plan,
 };
 use crate::video_vae::encoder::{
-    H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_condition_f32_with_stage,
+    FramesOfClip, H3_VAE_ENCODE_PROGRESS_STAGE, H3VaeEncoderConfig, encode_h3_vae_condition_f32_with_stage,
 };
 use crate::video_vae::tiling::{CONDITION_POSTERIOR_SEED, normalize_rgb8_frames_to_ncthw};
 use crate::{
@@ -655,7 +655,7 @@ pub(super) async fn encode_visual_condition_on_request(
     req: &mut Request<'_>,
     enc_cfg: &H3VaeEncoderConfig,
     enc_dtype: DType,
-    ncthw: &[f32],
+    frames: &mut FramesOfClip<'_>,
     num_frames: usize,
     height: u32,
     width: u32,
@@ -666,7 +666,7 @@ pub(super) async fn encode_visual_condition_on_request(
         req,
         VAE_ENCODER_SLOT,
         enc_cfg,
-        ncthw,
+        frames,
         shape,
         enc_dtype,
         true,
@@ -679,8 +679,7 @@ pub(super) async fn encode_visual_condition_on_request(
 }
 
 /// Content-addressed memoized visual condition encode: hashes pixels outside the lock and runs
-/// `normalize_rgb8_frames_to_ncthw` + GPU VAE encode unlocked via [`HostLatentMemo::get_or_encode`]
-/// so at most ONE `ncthw` buffer is ever alive at once.
+/// `normalize_rgb8_frames_to_ncthw` + GPU VAE encode unlocked via [`HostLatentMemo::get_or_encode`], a clip at a time.
 pub(super) async fn encode_visual_condition_memoized(
     req: &mut Request<'_>,
     meta: &H3VideoSessionMeta,
@@ -701,18 +700,12 @@ pub(super) async fn encode_visual_condition_memoized(
         v_channels,
     );
     HostLatentMemo::get_or_encode(&meta.reference_memo, key, async || {
-        let ncthw = normalize_rgb8_frames_to_ncthw(
-            rgb_frames,
-            num_frames,
-            height as usize,
-            width as usize,
-        )
-        .map_err(|e| invalid_op("normalize_rgb8_frames_to_ncthw", e))?;
+        let frame = height as usize * width as usize * 3;
         encode_visual_condition_on_request(
             req,
             &meta.video_enc_cfg,
             meta.video_enc_dtype,
-            &ncthw,
+            &mut |start, count| normalize_rgb8_frames_to_ncthw(rgb_frames.get(start * frame..(start + count) * frame).unwrap_or_default(), count, height as usize, width as usize),
             num_frames,
             height,
             width,
