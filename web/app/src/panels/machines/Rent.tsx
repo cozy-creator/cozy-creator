@@ -11,7 +11,7 @@ import { say } from "../../ui/notes"
 import { useSignal } from "../../ui/signal"
 import { Failure, Section } from "../common"
 import { usdAnHour } from "../format"
-import { dismiss, isHubUnavailable, order, place, quote, type RefusalKind } from "./order"
+import { dismiss, isHubUnavailable, order, paused, place, quote, type RefusalKind } from "./order"
 import { counted, GpuCount } from "./quote"
 import { stableName } from "./words"
 
@@ -201,7 +201,7 @@ export function Rent({ signedIn }: { signedIn: boolean }) {
           </div>
         </div>
       ) : (
-        <Failure error={error} lead="Couldn't get the machines for rent from the Hub" />
+        <Failure error={error} lead={paused(error) ? undefined : "Couldn't get the machines for rent from the Hub"} />
       )}
       <ul className="rows">
         {skus?.map((sku) => (

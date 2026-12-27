@@ -1963,7 +1963,10 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
 /// A Hub's failure as the API answers it, naming the Hub.
 pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
     let mut error = e.refusal(|| login(origin));
-    error.message = format!("{origin}: {}", error.message);
+    // What it says to the person renting, as it says it.
+    if !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
+        error.message = format!("{origin}: {}", error.message);
+    }
     error
 }
 
@@ -2841,7 +2844,7 @@ pub(crate) mod tests {
         let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
         for refused in [machines.rental_skus(hub.as_str()).await.err(), machines.admit_sku(hub.as_str(), "rtx-4090", 1).await.err()] {
             let refused = refused.expect("rentals are paused");
-            assert!(refused.message.ends_with("Rentals are unavailable for the moment."), "{refused:?}");
+            assert_eq!(refused.message, "Rentals are unavailable for the moment.");
             // Final: an order answered so isn't asked again until the Hub takes it.
             assert_ne!(refused.kind, Kind::Unavailable, "{refused:?}");
         }
