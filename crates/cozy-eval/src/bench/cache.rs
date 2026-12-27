@@ -78,7 +78,8 @@ pub struct BenchCache {
 impl BenchCache {
     /// Open (and create subdirectories for) a benchmark cache rooted at `root`.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
-        let root = root.into();
+        // `cozy` runs in a folder of its own and is given pictures from here.
+        let root = std::path::absolute(root.into())?;
         for sub in ["blobs", "fal", "cozy", "comfyui", "eval", "kernel_ref"] {
             fs::create_dir_all(root.join(sub))?;
         }
