@@ -164,7 +164,7 @@ async fn a_damaged_file_is_told_from_one_that_didnt_arrive() {
             let length = bytes.len() as u64;
             crate::stage(&inputs, &v1::RunSpec::default(), &[crate::StagedInput { path: path.to_owned(), digest, length }], &[]).unwrap();
             let object = crate::Lacking { digest, length, path: inputs.join(hex::encode(digest.bytes())), name: "image".into(), held: vec![], staged: true };
-            async { api.calcifer.lacking_to(&link, "away", vec![object], 1, crate::RUN, &|_| ()).await }
+            async { api.calcifer.lacking_to(&link, "away", vec![object], 1, crate::RUN, &|_| (), &|_| ()).await }
         };
         send(&sound, b"a sound one").await.unwrap();
         let ended = send(&broken, b"a broken one").await.unwrap_err();
