@@ -535,6 +535,7 @@ fn file_name(path: &Path) -> std::ffi::os_str::Display<'_> {
 
 /// Makes a file's bytes survive a crash, by name. Unix syncs through any descriptor; Windows'
 /// `FlushFileBuffers` needs a writable handle.
+#[cfg(feature = "sqlite")]
 pub(crate) fn sync_file(path: &Path) -> Result<()> {
     sys::sync_file(path)
 }

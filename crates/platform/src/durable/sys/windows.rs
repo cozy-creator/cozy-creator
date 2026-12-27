@@ -308,6 +308,7 @@ fn keep_cursor(
     done
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     // A directory has nothing to flush on Windows: NTFS journals its entries.
     if !path.is_dir() {

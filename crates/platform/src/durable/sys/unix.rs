@@ -232,6 +232,7 @@ pub(in crate::durable) fn write_at(file: &File, buf: &[u8], offset: u64) -> io::
     FileExt::write_at(file, buf, offset)
 }
 
+#[cfg(feature = "sqlite")]
 pub(in crate::durable) fn sync_file(path: &Path) -> Result<()> {
     File::open(path)?.sync_data()?;
     Ok(())
