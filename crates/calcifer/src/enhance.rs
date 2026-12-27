@@ -28,7 +28,7 @@ use ::api::{
     interface::{Callable, Interface, Type},
     machine::Priority,
     param_inference::{
-        Chosen, InferableParamSpec, collect_explicit_fields, collect_inferable_params, set_by_hand,
+        Chosen, InferableParamSpec, KEEP_SIZE, collect_explicit_fields, collect_inferable_params, set_by_hand,
     },
 };
 use futures_util::{
@@ -1050,6 +1050,9 @@ pub(crate) fn apply_read(payload: &mut Map<String, Value>, read: &BTreeMap<Strin
     let free = |name: &String, read: &Chosen| !read.value.is_null() && !explicit.contains(name) && !(framed && name == "aspect_ratio");
     let applied: BTreeMap<_, _> = read.iter().filter(|(name, read)| free(name, read)).map(|(name, read)| (name.clone(), read.clone())).collect();
     payload.extend(applied.iter().map(|(name, read)| (name.clone(), read.value.clone())));
+    if applied.values().any(|read| read.original.is_some()) {
+        payload.insert(KEEP_SIZE.into(), json!(true));
+    }
     applied
 }
 
@@ -1879,6 +1882,11 @@ mod tests {
         assert_eq!(apply_read(&mut payload, &kept, &BTreeSet::new()), kept);
         assert_eq!(payload["aspect_ratio"], json!("21:9"));
         assert!(apply_read(&mut Map::new(), &BTreeMap::from([("megapixels".into(), Chosen::default())]), &BTreeSet::new()).is_empty());
+        // "Same size as the original" has the model keep it to the pixel.
+        let original = Chosen { original: Some((1920, 1080)), ..read(json!(1.98), "same size") };
+        payload.clear();
+        apply_read(&mut payload, &BTreeMap::from([("megapixels".into(), original)]), &BTreeSet::new());
+        assert_eq!(json!(payload), json!({"megapixels": 1.98, "keep_size": true}));
     }
 
     #[test]

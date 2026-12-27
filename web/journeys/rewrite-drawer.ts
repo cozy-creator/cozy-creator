@@ -247,7 +247,7 @@ test("size and shape are read from the words, and one click sets them aside", as
     state.read = { megapixels: { value: 1.977539, said: "same size as the original", original: [1920, 1080] } }
     await patch({ prompt: "Make it snow in <edit:Harbour>, same size as the original." })
     await drawer.getByRole("button", { name: "Refresh" }).click()
-    await expect(read).toHaveText(["As large as the original, 1920 × 1080"])
+    await expect(read).toHaveText(["Same size as the original, 1920 × 1080"])
     await shots.snap(page, "original")
     health.assertClean("at the end")
   } finally {

@@ -26,6 +26,7 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::kept_size::Fit;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -1293,8 +1294,7 @@ async fn run_qwen2_entrypoint<'r>(
         &decoded_nchw.to_f32()?, vae_cfg.out_channels, eff_h as usize, eff_w as usize,
     )
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::vae_postprocess".into(), detail: e.to_string() })?;
-    let (out_w, out_h) = (decoded.width, decoded.height);
-    let mut rgba = decoded.into_rgba8();
+    let (mut rgba, out_w, out_h) = layout.at_kept_size(decoded.into_rgba8(), "qwen_image_2::kept_size")?;
     let interior_preserve_post = !layout.upscale
         && is_pure_outpaint(
             layout.edit_frame,
@@ -1382,13 +1382,13 @@ async fn run_qwen2_entrypoint<'r>(
 // ============================================================================
 
 fn qwen2_from_generate(i: &GenerateInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame))
+    ImageDitRequestInput { keep_size: i.keep_size, ..ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame)) }
 }
 fn qwen2_from_turbo(i: &GenerateTurboInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, i.edit_frame.as_ref().map(catalog_edit_frame))
+    ImageDitRequestInput { keep_size: i.keep_size, ..ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, true, i.edit_frame.as_ref().map(catalog_edit_frame)) }
 }
 fn qwen2_from_image(i: &ImageInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame))
+    ImageDitRequestInput { keep_size: i.keep_size, ..ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame)) }
 }
 /// Gives `rgba` the alpha of `picture`, resized to it.
 fn keep_outline(rgba: &mut [u8], (out_w, out_h): (usize, usize), picture: &[u8], (w, h): (usize, usize)) -> Result<()> {
@@ -1654,7 +1654,7 @@ fn build_qwen2_layout(
             model_name: "Qwen-Image 2.1", ref_id_prefix: "qwen2_ref", init_id_prefix: "qwen2_init",
             canvas: QWEN2_CANVAS, block_inheritance: false,
             inherits_target: f.upscale || has_edit_target, has_edit_target,
-            fallback_ref_dims: Some((1024, 1024)),
+            fallback_ref_dims: Some((1024, 1024)), fit: Fit::Stretch,
         },
         &f, &references, (overrides.width, overrides.height), is_staged,
         |idx, sw, sh, ew, eh, ef| {
@@ -1675,8 +1675,8 @@ fn finalize_qwen2_hints(
     ctx: &TypedPrepareCtx<'_>,
 ) -> strassen_model::Result<EntrypointPrepareHints> {
     let (layout, summary) = build_qwen2_layout(ctx.entrypoint, spec, *ctx.overrides, ctx.is_staged)?;
-    let (turbo, upscale) = (layout.turbo, layout.upscale);
-    let mut hints = EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout);
+    let (turbo, upscale, kept) = (layout.turbo, layout.upscale, layout.kept_size);
+    let mut hints = EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout).at_kept_size(kept);
     if turbo { hints.lora_activations.insert("turbo_lora".into(), 1.0); }
     if upscale { hints.lora_activations.insert("restore_lora".into(), 1.0); }
     Ok(hints)
@@ -1977,6 +1977,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Made on a canvas of its model's own, an edit that keeps its size is said to be as large as its picture.
+    #[test]
+    fn an_edit_that_keeps_its_size_says_its_pictures() {
+        let mut item = cozy_plugin_spec::ResolvedStagedMedia::from_path("photo", cozy_plugin_spec::MediaKind::Image, std::path::PathBuf::from("/virtual/photo.png"));
+        (item.width, item.height, item.sha256) = (Some(1920), Some(1080), Some("a".repeat(64)));
+        let mut staged = cozy_plugin_spec::StagedInputs::default();
+        staged.insert(item);
+        let sizes = |keep: bool| {
+            let prompt = json!({"text": "Make it snow", "references": [{"key": "photo", "type": "image", "file": "photo", "role": "edit"}]});
+            let hints = package().prepare_invocation("generate", json!({"prompt": prompt, "keep_size": keep}), &PrepareMeta::default(), Some(&staged)).unwrap();
+            let made = hints.geometry.unwrap();
+            ((made.width, made.height), (hints.output_meta.width, hints.output_meta.height))
+        };
+        assert_eq!(sizes(true), ((2720, 1536), (1920, 1080)));
+        assert_ne!(sizes(false).1, (1920, 1080));
     }
 
     #[test]

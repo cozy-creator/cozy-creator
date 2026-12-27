@@ -874,6 +874,9 @@ impl<'a> Binder<'a> {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
+        if self.bound.inferred_params.values().any(|read| read.original.is_some()) {
+            self.bound.payload.insert(api::param_inference::KEEP_SIZE.to_owned(), json!(true));
+        }
         self.bind_inline()?;
         if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
             if !value.is_null() {
@@ -5906,6 +5909,11 @@ mod tests {
         assert!(!unset.payload.contains_key("turbo"));
         assert!(!unset.payload.contains_key("megapixels"));
         assert_eq!(unset.inferred_params, BTreeMap::from([("aspect_ratio".into(), Chosen { value: json!("16:9"), said: "wide".into(), ..Chosen::default() })]));
+        // "Same size as the original" has the model keep it to the pixel, unless a person has set the megapixels.
+        let kept = json!({"megapixels": {"value": 1.98, "said": "same size", "original": [1920, 1080]}});
+        let sent = bound(image, json!({"prompt": "Make it snow in <edit:src>"}), kept.clone()).payload;
+        assert_eq!((&sent["megapixels"], &sent["keep_size"]), (&json!(1.98), &json!(true)));
+        assert!(!bound(image, json!({"prompt": "Make it snow in <edit:src>", "megapixels": 4}), kept).payload.contains_key("keep_size"));
         // What a person set stays, and so does the shape of an `edit_frame`.
         let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
         assert_eq!(set.payload["aspect_ratio"], json!("1:1"));

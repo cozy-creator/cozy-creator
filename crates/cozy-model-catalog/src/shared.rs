@@ -34,6 +34,8 @@ pub const LLM_WRITE_MESSAGES_TYPE_JSON: &str = "{\"list\":{\"fields\":[{\"name\"
 pub const RATIO_4_EXTRA_JSON: &str = "{\"ratios\":{\"max\":4,\"min\":0.25}}";
 
 /// Canonical `extra_json` ratio clamp `[1/16, 16]` for `aspect_ratio` fields.
+/// An edited picture's size, to the pixel: what a rewriter sends for "same size as the original" beside the megapixels.
+pub const KEEP_SIZE_JSON: &str = "{\"label\":\"Keep the size\",\"description\":\"The result of an edit is as large as the edited picture, to the pixel. `aspect_ratio` and `edit_frame` win over it. `megapixels` then says how large the model makes it before it is brought to that size. A picture larger than the model can make comes out at its largest\"}";
 pub const RATIO_16_EXTRA_JSON: &str = "{\"ratios\":{\"max\":16,\"min\":0.0625}}";
 
 /// Standard manifest [`WeightsOutputSpec`] for a quantized lane output.

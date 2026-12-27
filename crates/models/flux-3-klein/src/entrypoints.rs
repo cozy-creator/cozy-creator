@@ -24,6 +24,7 @@ use strassen_media::edit_frame::{
     outpaint_paste_allowed, plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::kept_size::Fit;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -822,6 +823,8 @@ async fn run_klein_entrypoint<'r>(
     let mut rgba_full = decoded_host_tensor_to_rgba8(
         &rgb_host, vae_cfg.out_channels, layout.width, layout.height, "flux3_klein::decode",
     )?;
+    let (made_w, made_h);
+    (rgba_full, made_w, made_h) = layout.at_kept_size(rgba_full, "flux3_klein::kept_size")?;
     let interior_preserve_post = !layout.upscale
         && !layout.references.is_empty()
         && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
@@ -835,10 +838,10 @@ async fn run_klein_entrypoint<'r>(
             op: "flux3_klein::paste_original".into(),
             detail: e.to_string(),
         })?;
-        crop_rgba8_box(rgba_full, layout.width, layout.height, layout.single_ref_crop_box)
+        crop_rgba8_box(rgba_full, made_w, made_h, layout.single_ref_crop_box)
     } else {
         let (cropped, cw, ch) =
-            crop_rgba8_box(rgba_full, layout.width, layout.height, layout.single_ref_crop_box);
+            crop_rgba8_box(rgba_full, made_w, made_h, layout.single_ref_crop_box);
         let snapped = maybe_apply_in_place_edit_snapback_rgba8(
             req,
             cropped,
@@ -883,16 +886,17 @@ impl KleinPlanInput {
 
     fn from_generate(i: &GenerateInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame));
-        (c.steps, c.guidance, c.negative_prompt) = (i.steps, i.guidance, i.negative_prompt.clone());
+        (c.steps, c.guidance, c.negative_prompt, c.keep_size) = (i.steps, i.guidance, i.negative_prompt.clone(), i.keep_size);
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_turbo(i: &GenerateTurboInput) -> strassen_model::Result<Self> {
         let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), i.megapixels, i.seed, true, i.edit_frame.as_ref().map(catalog_edit_frame));
-        c.steps = i.steps;
+        (c.steps, c.keep_size) = (i.steps, i.keep_size);
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_image(i: &ImageInput) -> strassen_model::Result<Self> {
-        let c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame));
+        let mut c = ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels as f64), i.seed, i.turbo, i.edit_frame.as_ref().map(catalog_edit_frame));
+        c.keep_size = i.keep_size;
         Self::build(c, &i.boxes, i.regions.as_deref())
     }
     fn from_upscale(i: &UpscaleInput) -> Self {
@@ -949,7 +953,7 @@ fn build_klein_layout(
             model_name: "FLUX.3 Klein", ref_id_prefix: "klein_ref", init_id_prefix: "klein_init",
             canvas: FLUX3_CANVAS, block_inheritance: has_placed_refs,
             inherits_target: spec.common.upscale || has_edit_target || spec.common.init_image.is_some(),
-            has_edit_target, fallback_ref_dims: None,
+            has_edit_target, fallback_ref_dims: None, fit: Fit::Margin,
         },
         &spec.common, &ref_media, dim_overrides, is_staged,
         |idx, sw, sh, ew, eh, ef| {
@@ -1002,7 +1006,8 @@ fn finalize_klein_hints(
 ) -> strassen_model::Result<EntrypointPrepareHints> {
     let (layout, summary) =
         build_klein_layout(spec, (ctx.overrides.width, ctx.overrides.height), ctx.meta, ctx.is_staged)?;
-    Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout))
+    let kept = layout.kept_size;
+    Ok(EntrypointPrepareHints::from_image_dit_summary(ctx, summary, layout).at_kept_size(kept))
 }
 
 fn flux2_vae_mount() -> CustomSlotMountFn {

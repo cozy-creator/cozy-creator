@@ -1270,9 +1270,13 @@ where
     for (idx, r) in layout.references.iter().enumerate() {
         let img_handle = req.staged_image(&r.artifact_id)?;
         let host_img = req.open_image(&img_handle).await?;
-        let rgba = host_img.to_rgba8()?;
+        let (mut rgba, mut dims) = (host_img.to_rgba8()?, (host_img.width(), host_img.height()));
+        if let Some(kept) = layout.kept_size.filter(|_| idx == 0) {
+            rgba = kept.give(rgba, dims).map_err(|why| strassen::prelude::AuthorError::InvalidOp { op: format!("{}::kept_size", policy.op_prefix), detail: why.to_string() })?;
+            dims = kept.given;
+        }
         let prepared = prepare_image_reference_rgba(
-            &rgba, (host_img.width(), host_img.height()), idx, layout, edit_frame, policy,
+            &rgba, dims, idx, layout, edit_frame, policy,
             |canvas_dims| cond_dims_for_edit(r, canvas_dims),
             |buf, dims| prep_standard(buf, dims, r),
         )?;

@@ -776,34 +776,36 @@ fn generate_request(i: &GenerateInput) -> ImageDitRequestInput {
         false,
         i.edit_frame.as_ref().map(catalog_edit_frame),
     );
-    request.steps = i.steps;
+    (request.steps, request.keep_size) = (i.steps, i.keep_size);
     request
 }
 
 fn image_request(i: &ImageInput) -> ImageDitRequestInput {
-    ImageDitRequestInput::for_prompt(
+    let request = ImageDitRequestInput::for_prompt(
         i.prompt.clone(),
         i.aspect_ratio.clone(),
         Some(i.megapixels as f64),
         i.seed,
         false,
         i.edit_frame.as_ref().map(catalog_edit_frame),
-    )
+    );
+    ImageDitRequestInput { keep_size: i.keep_size, ..request }
 }
 
 /// The canvas of an edit and the size it's given back at. As in `pipeline_ideogram4_6.py`, the picture is made in the shape the
 /// reference is stretched to and stretched back to the source's own, so that it lies on its source: at the source's size, or
-/// at about `megapixels` if they're given.
-fn edit_sizes(source: (u32, u32), megapixels: Option<f64>) -> strassen_model::Result<((u32, u32), (u32, u32))> {
+/// at about `megapixels` if they're given. One that keeps its size is given back at its own even then, and made larger only for a tenth more.
+fn edit_sizes(source: (u32, u32), megapixels: Option<f64>, keep_size: bool) -> strassen_model::Result<((u32, u32), (u32, u32))> {
     let reference = snap_reference_size(source.0, source.1);
-    let (canvas, output) = match megapixels {
+    let larger = |megapixels: &f64| megapixels * BINARY_MEGAPIXEL > f64::from(source.0) * f64::from(source.1) * 1.1;
+    let (canvas, output) = match megapixels.filter(|megapixels| !keep_size || larger(megapixels)) {
         None => (reference, source),
         Some(megapixels) => {
             let canvas = canvas_in_shape(reference, megapixels);
             let pixels = |(w, h): (u32, u32)| f64::from(w) * f64::from(h);
             let scale = (pixels(canvas) / pixels(source)).sqrt();
             let side = |side: u32| (f64::from(side) * scale).round().max(1.0) as u32;
-            (canvas, (side(source.0), side(source.1)))
+            (canvas, if keep_size { source } else { (side(source.0), side(source.1)) })
         }
     };
     if output.0.max(output.1) > WEBP_VP8L_MAX_DIMENSION {
@@ -889,7 +891,7 @@ fn build_ideogram_layout(
         first_media_dims,
     );
     let ((width, height), output) = match inherited {
-        Some(source) if edit_frame.is_none() => edit_sizes(source, spec.megapixels)?,
+        Some(source) if edit_frame.is_none() => edit_sizes(source, spec.megapixels, spec.keep_size)?,
         Some((fw, fh)) => {
             let size = resolve_ideogram_4_6_size(fw, fh, target_mp).map_err(ModelError::InvalidInput)?;
             (size, size)
@@ -1006,6 +1008,7 @@ fn build_ideogram_layout(
         init_artifact_id: None,
         init_digest: None,
         single_ref_crop_box: None,
+        kept_size: None,
         total_ref_tokens,
     };
     Ok((
@@ -1313,11 +1316,11 @@ mod tests {
     /// What the model sees and what it paints have one shape, and the result has its source's.
     #[test]
     fn an_edit_comes_back_in_its_sources_shape() {
-        let edit = |(w, h): (u32, u32), megapixels: Option<f64>| {
+        let edit = |(w, h): (u32, u32), megapixels: Option<f64>, keep_size: bool| {
             let (_f, mut staged) = dummy_png_staged(8, 8);
             staged.insert(staged_item("source", _f.path().to_path_buf(), "cccccccc", w, h));
             let edited = json!([{ "key": "source", "type": "image", "file": "source", "role": "edit" }]);
-            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited } });
+            let mut request = json!({ "prompt": { "text": "make <edit:source> brighter", "references": edited }, "keep_size": keep_size });
             if let Some(megapixels) = megapixels {
                 request["megapixels"] = json!(megapixels);
             }
@@ -1335,20 +1338,25 @@ mod tests {
             ((200, 300), None, (256, 384), (200, 300)),
             ((1920, 1080), Some(16.0), (5504, 3024), (5440, 3060)),
         ] {
-            let hints = edit(source, megapixels).unwrap();
+            let hints = edit(source, megapixels, false).unwrap();
             assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, output), "{source:?} {megapixels:?}");
+        }
+        // One that keeps its size has it whatever it's made at.
+        for (megapixels, painted) in [(None, (1920, 1056)), (Some(1.0), (1920, 1056)), (Some(1.98), (1920, 1056)), (Some(4.0), (2768, 1520))] {
+            let hints = edit((1920, 1080), megapixels, true).unwrap();
+            assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, (1920, 1080)), "{megapixels:?}");
         }
         for source in [(1920, 1080), (1080, 1350), (1000, 750), (800, 600), (4000, 3000), (1170, 2532), (3000, 520)] {
             let seen = snap_reference_size(source.0, source.1);
             for megapixels in [None, Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
-                let (w, h) = canvas(&edit(source, megapixels).unwrap());
+                let (w, h) = canvas(&edit(source, megapixels, false).unwrap());
                 let apart = f64::from(w * seen.1) / f64::from(h * seen.0) - 1.0;
                 assert!(apart.abs() < 0.01, "{source:?} {megapixels:?}: sees {seen:?}, paints {w}x{h}");
             }
         }
-        let refused = |source| edit(source, None).unwrap_err().to_string();
+        let refused = |source| edit(source, None, false).unwrap_err().to_string();
         assert!(refused((18_000, 4_000)).contains("WebP"), "{}", refused((18_000, 4_000)));
-        assert!(edit((18_000, 4_000), Some(4.0)).is_ok());
+        assert!(edit((18_000, 4_000), Some(4.0), false).is_ok());
         assert!(refused((1_900, 300)).contains("6:1"), "{}", refused((1_900, 300)));
     }
 

@@ -57,7 +57,13 @@ pub struct InferableParamSpec {
     /// Optional default value when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<Value>,
+    /// The model can keep an edited picture's size, so the megapixels may be `ORIGINAL`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_size: bool,
 }
+
+/// The field that has a model keep an edited picture's size, to the pixel.
+pub const KEEP_SIZE: &str = "keep_size";
 
 impl InferableParamSpec {
     /// Build an [`InferableParamSpec`] from a declared `cozy.package/1` [`Field`].
@@ -123,6 +129,7 @@ impl InferableParamSpec {
             max_ratio,
             allowed_ratios,
             default,
+            keeps_size: false,
         })
     }
 }
@@ -195,14 +202,15 @@ impl InferableParamSpec {
             return None;
         }
         let text = read.value.as_str().map(str::trim);
-        let original = if text == Some(ORIGINAL) { Some(original?) } else { read.original };
+        let original = if text == Some(ORIGINAL) { Some(original.filter(|_| self.keeps_size)?) } else { read.original };
         let pixels = |text: &str| text.split_once(['x', '×']).and_then(|(width, height)| Some((width.trim().parse().ok()?, height.trim().parse().ok()?)));
         let asked = match original.or_else(|| text.and_then(pixels)).filter(|_| self.name == "megapixels") {
             Some(size) => json!(megapixels(size)),
             None => read.value.clone(),
         };
         let value = sanitize_param_value_with_policy(&asked, self, BoundsPolicy::Clamp, false)?;
-        let off = asked.as_f64().zip(value.as_f64()).is_some_and(|(asked, made)| (asked - made).abs() > asked * 0.05);
+        // One made larger to keep its size is made smaller again.
+        let off = asked.as_f64().zip(value.as_f64()).is_some_and(|(asked, made)| asked - made > asked * 0.05 || original.is_none() && made - asked > asked * 0.05);
         Some(Chosen { value, said: read.said.trim().to_owned(), original, nearest: off || read.nearest })
     }
 
@@ -243,8 +251,8 @@ pub fn chosen_words(chosen: &BTreeMap<String, Chosen>) -> String {
             _ => format!("{}: {plain}", name.replace('_', " ")),
         };
         match read.original {
-            Some((width, height)) => format!("as large as the original, {width} × {height} ({made}{})", if read.nearest { ", the nearest this model makes" } else { "" }),
-            None if read.nearest => format!("{made}, the nearest this model makes"),
+            _ if read.nearest => format!("{made}, the nearest this model makes"),
+            Some((width, height)) => format!("same size as the original, {width} × {height}"),
             None => made,
         }
     }).collect();
@@ -323,7 +331,8 @@ pub fn collect_inferable_params(
         {
             continue;
         }
-        out.extend(InferableParamSpec::from_interface_field(&field.name, field));
+        let spec = InferableParamSpec::from_interface_field(&field.name, field);
+        out.extend(spec.map(|spec| InferableParamSpec { keeps_size: spec.name == "megapixels" && callable.has_field(KEEP_SIZE), ..spec }));
     }
     out
 }
@@ -605,6 +614,7 @@ pub fn sanitize_tool_param_value(
         max_ratio: None,
         allowed_ratios: Vec::new(),
         default: None,
+        keeps_size: false,
     };
     let allow_open_choices = full_field.is_some_and(|f| f.presets)
         || full_field.and_then(|f| f.options.as_ref()).is_none();
@@ -629,6 +639,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!(5.0)),
+            keeps_size: false,
         };
         assert_eq!(sanitize_param_value(&json!(10), &dur_spec), Some(json!(10.0)));
         assert_eq!(sanitize_param_value(&json!(5.0), &dur_spec), Some(json!(5.0)));
@@ -663,6 +674,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: None,
+            keeps_size: false,
         };
         assert_eq!(sanitize_param_value(&json!(1e30), &int_spec), None);
         assert_eq!(sanitize_param_value(&json!(-1e30), &int_spec), None);
@@ -686,6 +698,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!("vfx_edit")),
+            keeps_size: false,
         };
         assert_eq!(
             sanitize_param_value(&json!("character_swap"), &edit_spec),
@@ -717,6 +730,7 @@ mod tests {
             max_ratio: Some(16.0),
             allowed_ratios: vec![],
             default: None,
+            keeps_size: false,
         };
         assert_eq!(sanitize_param_value(&json!("16:9"), &ar_spec), Some(json!("16:9")));
         assert_eq!(sanitize_param_value(&json!("NaN:1"), &ar_spec), None);
@@ -745,6 +759,7 @@ mod tests {
             max_ratio: None,
             allowed_ratios: vec![],
             default: Some(json!(false)),
+            keeps_size: false,
         };
         assert_eq!(sanitize_param_value(&json!(true), &bool_spec), Some(json!(true)));
         assert_eq!(sanitize_param_value(&json!(false), &bool_spec), Some(json!(false)));
@@ -804,7 +819,8 @@ mod tests {
         let settled = |model: &str, name: &str, value: Value, said: &str, written: &str| {
             let (package, function) = model.split_once('/').unwrap();
             let callable = callable(package, function);
-            let spec = InferableParamSpec::from_interface_field(name, callable.field(name).unwrap()).unwrap();
+            let specs = collect_inferable_params(&callable, &Map::new(), &BTreeSet::new());
+            let spec = specs.iter().find(|spec| spec.name == name).unwrap();
             spec.settle(&Chosen { value, said: said.into(), ..Chosen::default() }, written, Some((1920, 1080)))
         };
         let (image, klein) = ("qwen-image-2/image", "flux.3-klein/image");
@@ -829,7 +845,9 @@ mod tests {
         let kept = settled(image, "megapixels", json!(ORIGINAL), "same size", "Make it snow, same size").unwrap();
         assert_eq!((kept.original, kept.nearest), (Some((1920, 1080)), false));
         let said = |read: Chosen| chosen_words(&BTreeMap::from([("aspect_ratio".to_owned(), Chosen::default()), ("megapixels".to_owned(), read)]));
-        assert_eq!(said(kept.clone()), "From your words: as large as the original, 1920 × 1080 (2 MP).");
+        assert_eq!(said(kept.clone()), "From your words: same size as the original, 1920 × 1080.");
+        let larger = settled("minimax-h3-image/generate", "megapixels", json!(ORIGINAL), "same size", "Make it snow, same size").unwrap();
+        assert_eq!((larger.value.as_f64(), larger.nearest), (Some(4.0), false), "it's made larger, then smaller again");
         assert_eq!(said(settled(klein, "megapixels", json!("3840x2160"), "in 4K", "in 4K").unwrap()), "From your words: 4 MP, the nearest this model makes.");
         assert_eq!(said(Chosen::default()), "");
         // Checked once more by Calcifer, which isn't told the original's size.

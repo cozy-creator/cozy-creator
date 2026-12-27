@@ -7,7 +7,7 @@ use cozy_plugin_spec::{
 };
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, KEEP_SIZE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
 };
 
 const IDEOGRAM_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}";
@@ -26,6 +26,8 @@ pub struct GenerateInput {
     pub steps: Option<i64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    pub keep_size: bool,
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
@@ -40,6 +42,8 @@ pub struct ImageInput {
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
+    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    pub keep_size: bool,
 }
 
 pub(super) const IDEOGRAM_COMPONENT_USE: &[(&str, &[&str])] = &[

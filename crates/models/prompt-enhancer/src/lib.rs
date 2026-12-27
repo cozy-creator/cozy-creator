@@ -1044,7 +1044,7 @@ mod tests {
         let mut staged = StagedInputs::new();
         staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Image, path));
 
-        let sizes = json!([{"name": "aspect_ratio", "type": "aspect_ratio", "min_ratio": 0.25, "max_ratio": 4.0}, {"name": "megapixels", "type": "float", "min": 1.0, "max": 4.0}]);
+        let sizes = json!([{"name": "aspect_ratio", "type": "aspect_ratio", "min_ratio": 0.25, "max_ratio": 4.0}, {"name": "megapixels", "type": "float", "min": 1.0, "max": 4.0, "keeps_size": true}]);
         let ask = |prompt: &str, unset: &Value, answer: Value| {
             let request = json!({"prompt": prompt, "target_model": "qwen-image-2/image", "images": [digest], "inferable_params": unset,
                 "media": [{"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": digest}]});
@@ -1065,7 +1065,7 @@ mod tests {
         let kept = "Make it snow in <image1>, same size as the original";
         let (params, calls) = ask(kept, &sizes, json!({"aspect_ratio": null, "megapixels": {"said": "same size as the original", "value": "original"}}));
         let size = &params["megapixels"];
-        assert_eq!((size.original, size.nearest, size.value.as_f64()), (Some((1200, 675)), true, Some(1.0)), "it makes no less than 1");
+        assert_eq!((size.original, size.nearest, size.value.as_f64()), (Some((1200, 675)), false, Some(1.0)), "it makes no less than 1, and that smaller again");
         assert_eq!((params.len(), &calls[1]), (1, &ask(kept, &json!([]), Value::Null).1[0]));
 
         let square = "Make it snow in <image1>, square, 2 megapixels";

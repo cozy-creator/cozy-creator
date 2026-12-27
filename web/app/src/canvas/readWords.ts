@@ -22,12 +22,12 @@ export function readOf(rewrite: { inferred_params?: Record<string, ChosenSetting
   })
 }
 
-/** `As large as the original, 1920 × 1080`, `4 MP, the most this model makes`, `1:1`. */
+/** `Same size as the original, 1920 × 1080`, `4 MP, the most this model makes`, `1:1`. */
 export function readWords({ field, value, original, nearest }: Read): string {
   if (field.type === "shape") return ratioWords(value as string)
   const most = field.max ?? Math.max(...(field.options ?? []).map(Number))
   const only = nearest ? `, the ${value === most ? "most" : value === field.min ? "least" : "nearest"} this model makes` : ""
-  return original ? `As large as the original, ${original[0]} × ${original[1]}${nearest ? ` (${size(value)}${only})` : ""}` : `${size(value)}${only}`
+  return original && !nearest ? `Same size as the original, ${original[0]} × ${original[1]}` : `${size(value)}${only}`
 }
 
 /** What goes out instead of `read` once its words are set aside: the usual size, or the `shape` the box would have without them. */

@@ -20,6 +20,8 @@ use strassen_media::edit_frame::{
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::kept_size::KeptSize;
+use strassen_media::resize::{RoundingMode, resize_lanczos3_rgb8};
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     encode_image_dit_prompt, prepare_flow_outpaint_from_host,
@@ -91,6 +93,14 @@ pub(crate) async fn open_staged_references(
         images.push((host_img.width(), host_img.height(), rgb));
     }
     Ok(images)
+}
+
+/// The whole picture at another size, as both originals resize a reference (`image_processor.resize`).
+pub(crate) fn resized_whole(rgb: &[u8], (w, h): (u32, u32), (to_w, to_h): (u32, u32)) -> AuthorResult<Vec<u8>> {
+    if (w, h) == (to_w, to_h) {
+        return Ok(rgb.to_vec());
+    }
+    resize_lanczos3_rgb8(rgb, w as usize, h as usize, to_w as usize, to_h as usize, RoundingMode::TiesToEven).map_err(|e| invalid_op("resized_whole", e))
 }
 
 /// Result of applying an explicit `edit_frame` to `<Picture 1>` in `minimax-h3-image` / `p-h3-image`.
@@ -1086,6 +1096,7 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     /// Whether Workflow (1) pure outpaint pastes original interior pixels (`true`) or performs
     /// colour-only matching (`false`, when source was upscaled `> 1.25x`).
     pub(crate) outpaint_paste: bool,
+    pub(crate) kept_size: Option<KeptSize>,
     /// Parameters for automatic drift-less localized edit snapback (`cr-667`) on in-place
     /// `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) snapback: InPlaceEditSnapback<'a>,
@@ -1122,14 +1133,17 @@ pub(crate) async fn decode_and_finish_h3_image(
     .await
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
 
-    let (out_w, out_h) = (chunk.width as u32, chunk.height as u32);
+    let (made, (out_w, out_h)) = match spec.kept_size {
+        Some(kept) => (kept.bring_back::<3>(chunk.data).map_err(|why| invalid_op("kept_size", why))?, kept.source),
+        None => (chunk.data, (chunk.width as u32, chunk.height as u32)),
+    };
     let rgb = if let (Some(src), Some(mask)) = (raw_edit_source, outpaint_mask) {
-        let mut rgba = strassen_media::image::rgb8_to_rgba8(&chunk.data);
+        let mut rgba = strassen_media::image::rgb8_to_rgba8(&made);
         paste_original_rgba8(&mut rgba, src, mask, spec.outpaint_paste)
             .map_err(|e| invalid_op("paste_original_rgba8", e))?;
         strassen_media::image::rgba8_to_rgb8(&rgba)
     } else {
-        maybe_apply_in_place_edit_snapback_rgb8(req, chunk.data, out_w, out_h, spec.snapback).await?
+        maybe_apply_in_place_edit_snapback_rgb8(req, made, out_w, out_h, spec.snapback).await?
     };
     if req.tap_enabled() {
         let sample: Vec<f32> = rgb.iter().take(4096).map(|&b| f32::from(b) / 255.0).collect();
