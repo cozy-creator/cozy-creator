@@ -491,6 +491,21 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
     let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));
     assert_eq!(locked.unwrap().vault.state, "locked");
+    opened_again(api, vault);
+}
+
+/// `vault` locked as the longest it may be open is over, whatever goes on there, and opened again.
+pub(crate) async fn lapsed_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    clocks_off(&vault.root);
+    held(&vault.root).unwrap().lock().unwrap().timer = timer(DEFAULT_IDLE, 1);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (locks, root) = (api.clone(), vault.root.clone());
+    tokio::task::spawn_blocking(move || lapse(&locks, &root)).await.unwrap();
+    assert_eq!(status(&vault.root).state, "locked");
+    opened_again(api, vault);
+}
+
+fn opened_again(api: &Arc<Api>, vault: &TestVault) {
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);

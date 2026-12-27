@@ -7394,14 +7394,16 @@ impl Walk {
     }
 
     /// What failed of `name`, by `run` if it is of one: said now, kept for whoever reads it later, never sent again this walk; what does not read
-    /// it goes on. Canceling is said, and isn't a failure of the asset. Its take is gone with it: nothing of a failed take is kept (cl-1070).
+    /// it goes on. Canceling is said, and isn't a failure of the asset, nor is that its project locks. Its take is gone with it: nothing of a
+    /// failed take is kept (cl-1070).
     fn failed_of(&self, name: &str, kind: &str, inputs: Option<String>, run: Option<u64>, error: Error, first: &mut Option<Error>) {
         {
             let mut missed = self.missed.lock().expect("missed lock");
             missed.failed += 1;
             missed.names.insert(name.to_owned());
         }
-        if error.code != CANCELED {
+        let locks = error.code == "project_locked" && vault::hidden(&self.project.root);
+        if error.code != CANCELED && !locks {
             let failed = Failed { inputs, error: error.clone(), run };
             // A box deleted meanwhile gets no new row, which would stand in the way of its undo.
             let kept = self.folder().act(|| match self.gone(name) {

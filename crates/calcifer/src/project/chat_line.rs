@@ -228,7 +228,7 @@ async fn drive(api: Arc<Api>, project: Arc<Project>, key: String, mut working: W
 /// Message `key` asked, if its turn has come.
 async fn step(api: &Arc<Api>, project: &Arc<Project>, key: &str) -> Result<(), Error> {
     // A locked project keeps it for when it's opened again.
-    if vault::admit_work(project).await.is_err() {
+    if vault::closes(project).await {
         return Ok(());
     }
     let lock = project.folder.lock()?;
@@ -245,7 +245,7 @@ async fn step(api: &Arc<Api>, project: &Arc<Project>, key: &str) -> Result<(), E
     match asks(api, project, &message, &name, turn).await {
         Err(error) if !matches!(error.code.as_str(), RACED | PLAN_CHANGED | GONE | "file_held" | "project_io") => {
             // Not its fault: the project was locked under it.
-            if vault::admit_work(project).await.is_err() { Ok(()) } else { holds(project, &message, Some(error)) }
+            if vault::closes(project).await { Ok(()) } else { holds(project, &message, Some(error)) }
         }
         asked => asked,
     }

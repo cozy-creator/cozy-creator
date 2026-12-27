@@ -986,7 +986,8 @@ fn a_summary_that_a_lock_ended_is_asked_for_again() {
             chat.model.sums(Sums::Well);
             chat.answering = answering(chat.api.clone(), id, chat.model.clone());
             chat.till("its summary", |chat| chat.idle() && chat.model.summaries() == usize::from(ahead)).await;
-            assert_eq!(chat.row("chat").await.prefixes.into_iter().filter_map(|version| version.unsummed).collect::<Vec<_>>(), Vec::<String>::new());
+            let row = chat.row("chat").await;
+            assert_eq!((row.failure, row.prefixes.into_iter().filter_map(|version| version.unsummed).collect::<Vec<_>>()), (None, vec![]));
 
             // Asked without a summary before it, or kept in line for its person to send.
             let kept: Vec<_> = chat.project.folder.walk_now().unwrap().walk.messages.into_iter().map(|message| (message.text, message.goes)).collect();

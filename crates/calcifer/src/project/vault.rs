@@ -1575,6 +1575,12 @@ pub(super) async fn admit_work(project: &super::Project) -> Result<Read, Error> 
     Ok(read)
 }
 
+/// Whether nothing goes on for `project` here any more: it's locking or closed. [`admit_work`] alone lets work through while it's locking,
+/// and what fails then would count as the work's own failure (cl-1739).
+pub(super) async fn closes(project: &super::Project) -> bool {
+    hidden(&project.root) || admit_work(project).await.is_err()
+}
+
 /// [`admit_work`] now or not at all, `project_busy` while a transition waits for the project or has it: what reads every project
 /// (the machines view, the status counts, a driver's busy check, another project's edit) skips one, never waits on one project's lock.
 pub(super) fn try_admit_work(project: &super::Project) -> Result<Read, Error> {
