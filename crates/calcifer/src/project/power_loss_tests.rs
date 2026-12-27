@@ -374,9 +374,10 @@ fn a_calcifer_starts_after_the_power_loss() {
         }
         let made = run.output.first().and_then(|item| fs::read(item.path.as_ref()?).ok());
         let film = api.projects.open(&api, &live.join("film")).unwrap();
-        let on_the_list = run.output.first().and_then(|item| item.sha256.as_ref()).is_some_and(|made| {
-            let files = film.folder.lock().unwrap().files;
-            files.values().any(|file| file.sha256 == made.to_string() && film.folder.file_exists(&file.path))
+        // By what the file is: the record of a run that didn't end names no checksum (cl-1776).
+        let on_the_list = made.as_ref().is_some_and(|made: &Vec<u8>| {
+            let (digest, files) = (api::ids::Digest::of(made).to_string(), film.folder.lock().unwrap().files);
+            files.values().any(|file| file.sha256 == digest && film.folder.file_exists(&file.path))
         });
         let went_on = WentOn {
             knew,
@@ -393,6 +394,17 @@ fn a_calcifer_starts_after_the_power_loss() {
 
 #[test]
 fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
+    outlives(false);
+}
+
+#[test]
+#[ignore = "minutes long: every cut, each night (journeys.yaml)"]
+fn a_run_outlives_a_power_loss_at_every_moment() {
+    outlives(true);
+}
+
+/// A new Calcifer goes on from every state that a power loss could leave of the run, or from a part of them: `a_part`.
+fn outlives(every: bool) {
     // A temporary folder may be on a disk that ends with its machine, where nothing is flushed.
     let mut temp = tempfile::tempdir().unwrap();
     if DiskClass::of(temp.path()) == DiskClass::Ephemeral {
@@ -440,7 +452,9 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
     }
     let mut states: Vec<_> = states.into_values().collect();
     states.sort_unstable();
-    println!("{} states", states.len());
+    let all = states.len();
+    if !every { states = a_part(&states, watched.saved); }
+    println!("{} of {all} states", states.len());
 
     let (mut wrong, mut seen) = (vec![], BTreeMap::<String, usize>::new());
     for (moment, cut, gone) in states {
@@ -479,6 +493,21 @@ fn a_run_outlives_a_power_loss_at_any_moment_once_and_whole() {
         println!("{times} times: {how}");
     }
     assert!(wrong.is_empty(), "{} went wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Where in the order of its flushes a power loss came, where it cut each log, and whether the file that wasn't flushed is gone.
+type State = (usize, [usize; 3], bool);
+
+/// Of `states`, in their order: the first and the last at each flush, all as the file was just said to be `saved` and the project has no more
+/// than that, and every eighth.
+fn a_part(states: &[State], saved: usize) -> Vec<State> {
+    let least = states.iter().filter(|state| state.0 == saved).map(|state| state.1[0]).min();
+    let another = |n: Option<&State>, state: &State| n.is_none_or(|n| n.0 != state.0);
+    let chosen = states.iter().enumerate().filter(|(n, state)| {
+        let edge = another(n.checked_sub(1).map(|n| &states[n]), state) || another(states.get(n + 1), state);
+        edge || state.0 == saved && Some(state.1[0]) == least || n % 8 == 0
+    });
+    chosen.map(|(_, state)| *state).collect()
 }
 
 /// The files that runs made, of the copy or of what goes on from it, which weren't flushed whole before `moment`.
