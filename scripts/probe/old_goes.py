@@ -1,0 +1,17 @@
+"""cl-1762, task 4: old models make room by themselves. What goes, what stays, and what does a person see of it?"""
+from floor_page import *
+s = Page(300, boat=QWEN, gull=FLUX); store = s.vol.at / "store"
+for m, more in (("black-forest-labs/flux-3-klein", ["--lane", "nvfp4"]), ("cyberdelia/cyberrealistic-xl", []), ("madebyollin/texture-fix-vae", [])): o = s.h.cozy("model", "install", m, "--on", "local", "--json", *more); check(f"{m} is here", o.code == 0, o)
+def age(days):
+    at = time.time() - days * 86400
+    for f in (store / "uses").iterdir(): f.is_file() and not f.name.startswith(".") and os.utime(f, (at, at))
+age(20); say("held:", {k: round(v["total_bytes"] / 1e9, 1) for k, v in held(s.h).items()}); names = lambda: sorted(held(s.h))
+s.vol.leave(62.5); s.box("boat"); s.render(); t = time.time(); seen = set()
+while time.time() - t < 420 and not ran(s.runs()):
+    now = s.says(); now and now not in seen and (seen.add(now), say(f"{time.time() - t:.0f} s:", now), s.shot(f"old-notice-{len(seen)}"))
+    for n in s.page.locator(".note-stack").all_inner_texts():
+        if "Removed" in n and n not in seen: seen.add(n); say(f"{time.time() - t:.0f} s, the bell:", n.replace("\n", " | ")); s.shot("old-bell")
+    s.page.wait_for_timeout(300)
+say("after:", names(), s.runs(), f"{s.vol.free():.1f} GB free"); check("it ran, and old models went for it", bool(ran(s.runs())) and "cyberdelia/cyberrealistic-xl" not in names(), names()); check("the one it reads itself stayed", any("texture-fix-vae" in n for n in names()), names()); check("the bell says it", any("Removed" in x for x in seen), seen); check("50 GB stay free", s.vol.free() >= 50, s.vol.free())
+s.page.locator(".tab, [data-machine]", has_text="local").first.click(); s.page.wait_for_timeout(800); s.shot("old-tab"); s.page.goto(s.base.rsplit("/projects", 1)[0] + "/machines" if "/projects" in s.base else s.base + "/machines"); s.page.wait_for_timeout(1500); s.shot("old-machines")
+st = (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}); say("finished:", st.get("finished")); say("the render says:", [r.get("warnings") for r in s.p.runs() or []]); s.end()
