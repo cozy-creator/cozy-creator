@@ -1,6 +1,6 @@
 """cl-1772: what each download says is left, against how long it really took. Five models asked for one after the other, which share the line."""
 from floor_lib import *
-for side in ("rc", "mine"):
+for side in [side for side in ("rc", "mine") if os.path.exists(os.environ["COZY_RC" if side == "rc" else "COZY_MINE"])]:
     h = Home(f"home-{side}", os.environ["COZY_RC" if side == "rc" else "COZY_MINE"]); h.start(); going = []
     for m, lane in (("black-forest-labs/flux-3-klein", ["--lane", "nvfp4"]), ("cyberdelia/cyberrealistic-xl", []), ("dreamfast/qwen3-vl-4b-heretic-klein", []), ("madebyollin/texture-fix-vae", []), ("hzwer/practical-rife", [])): going.append(h.popen("model", "install", m, "--on", "local", "--json", *lane)); time.sleep(.3)
     t = time.time(); rows, quiet = [], 0
