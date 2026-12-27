@@ -437,6 +437,29 @@ mod tests {
         assert!(!h3_edit_default.generate_audio);
         assert_eq!(h3_edit_default.edit, models::minimax_h3::H3EditMode::VfxEdit);
         assert_eq!(h3_edit_default.quality, models::minimax_h3::H3Quality::Standard);
+        assert_eq!(h3_edit_default.composite, models::minimax_h3::VideoCompositeMode::Off);
+
+        for (raw, expected) in [
+            ("off", models::minimax_h3::VideoCompositeMode::Off),
+            ("auto", models::minimax_h3::VideoCompositeMode::Auto),
+            ("on", models::minimax_h3::VideoCompositeMode::On),
+        ] {
+            let parsed = models::minimax_h3::EditInput::from_wire_value(json!({
+                "plate": "sha256:plate0",
+                "prompt": "Swap the jacket to leather.",
+                "composite": raw
+            }))
+            .expect("minimax-h3/edit accepts valid composite mode");
+            assert_eq!(parsed.composite, expected);
+        }
+        assert!(
+            models::minimax_h3::EditInput::from_wire_value(json!({
+                "plate": "sha256:plate0",
+                "prompt": "Swap the jacket to leather.",
+                "composite": "invalid_mode"
+            }))
+            .is_err()
+        );
 
         let h3_edit_alias = models::minimax_h3::EditInput::from_wire_value(json!({
             "plate": "sha256:plate0",

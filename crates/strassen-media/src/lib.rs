@@ -42,6 +42,7 @@ pub mod splice;
 pub mod tiling;
 pub mod timeline;
 pub mod video;
+pub mod video_composite;
 
 use thiserror::Error;
 
@@ -145,7 +146,7 @@ pub use mux::{
 };
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
-    DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
+    DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4FrameStreamReader, Mp4Probe, Mp4Reader,
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
@@ -190,3 +191,17 @@ pub use video::{
     decode_video_file_packed_rgb8_with_audio, decode_video_file_resampled_rgb8,
     decode_video_file_rgb8_with_audio,
 };
+pub use video_composite::{
+    VIDEO_COMPOSITE_BLUR_SIGMA, VIDEO_COMPOSITE_CHANGED_DELTA_E, VIDEO_COMPOSITE_COLOR_EMA_RADIUS,
+    VIDEO_COMPOSITE_GLOBAL_CHANGED_FRACTION, VIDEO_COMPOSITE_GLOBAL_RELIGHT_CHROMA,
+    VIDEO_COMPOSITE_GLOBAL_RELIGHT_DELTA_E, VIDEO_COMPOSITE_GROW_FRACTION,
+    VIDEO_COMPOSITE_MAX_CHUNK_BYTES, VIDEO_COMPOSITE_MAX_EDITED_MATTE_FRACTION,
+    VIDEO_COMPOSITE_MAX_STILL_HALF_RESIDUAL_DE,
+    VIDEO_COMPOSITE_MAX_UPSCALE_TO_GEN, VIDEO_COMPOSITE_MEASURE_SIDE,
+    VIDEO_COMPOSITE_MIN_EDGE_CORR, VIDEO_COMPOSITE_MIN_STILL_FRACTION,
+    VIDEO_COMPOSITE_RATIO_TOLERANCE, VIDEO_COMPOSITE_STILL_DELTA_E,
+    VIDEO_COMPOSITE_TEMPORAL_MASK_RADIUS, VideoCompositeConfig, VideoCompositeReport,
+    VideoSourceAlignment, choose_composite_chunk_frames, composite_video_rgb8_frames,
+};
+#[cfg(feature = "ffmpeg")]
+pub use video_composite::composite_video_files;
