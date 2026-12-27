@@ -7,7 +7,11 @@ QWEN, FLUX = {"kind": "image", "rewriter": "off", "qwen-image-2/image": PROMPT},
 def link(mbit):
     """No more than that comes in, so the runner's one disk keeps up and a person's click is saved at once."""
     dev = re.search(r"dev (\S+)", subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout)[1]; subprocess.run(["sudo", "modprobe", "ifb", "numifbs=1"])
-    for c in (f"ip link add ifb0 type ifb", "ip link set ifb0 up", f"tc qdisc add dev {dev} handle ffff: ingress", f"tc filter add dev {dev} parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0", "tc qdisc add dev ifb0 root handle 1: htb default 1", f"tc class add dev ifb0 parent 1: classid 1:1 htb rate {mbit}mbit"): o = subprocess.run(["sudo", *c.split()], capture_output=True, text=True); o.returncode and say(c, o.stderr.strip())
+    say("before:", subprocess.run(["sudo", "tc", "qdisc", "show", "dev", dev], capture_output=True, text=True).stdout.strip())
+    for c in ("ip link set ifb0 up", "tc qdisc replace dev ifb0 root handle 1: htb default 1", f"tc class replace dev ifb0 parent 1: classid 1:1 htb rate {mbit}mbit", f"tc filter add dev {dev} ingress protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0"):
+        o = subprocess.run(["sudo", *c.split()], capture_output=True, text=True); o.returncode and say(c, o.stderr.strip())
+        if o.returncode and "filter" in c: o = subprocess.run(["sudo", "sh", "-c", f"tc qdisc add dev {dev} clsact; {c}"], capture_output=True, text=True); say("again:", o.returncode, o.stderr.strip())
+    t = time.time(); subprocess.run(["curl", "-s", "-o", "/dev/null", "https://speed.cloudflare.com/__down?bytes=100000000"], timeout=120); say(f"100 MB came in {time.time() - t:.1f} s")
 class Page:
     def __init__(s, free, **boxes):
         s.h, s.errors, s.bad, s.told = Home("home", os.environ["COZY_MINE"]), [], [], []; s.vol = Vol(T / "disk", 500)
