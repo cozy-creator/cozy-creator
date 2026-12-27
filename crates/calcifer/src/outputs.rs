@@ -994,6 +994,7 @@ impl Calcifer {
                     // The file stays: it may be an earlier take's of the same bytes.
                     _ => Failure::Unstored(e.to_string()),
                 })?;
+                if let Some(project) = crate::project::of_landing(&run.out_dir) { crate::project::flushed(project, kept); }
             }
             // Claimed by nobody, it's gone, and this ends its export.
             let kept = kept.as_deref().unwrap_or(dest);

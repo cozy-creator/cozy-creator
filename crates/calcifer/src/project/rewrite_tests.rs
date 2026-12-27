@@ -225,6 +225,28 @@ fn a_render_asked_again_joins_only_its_own_take() {
     });
 }
 
+/// A picture approved by its hash is on the disk before its box names it: refused there, it isn't approved.
+#[cfg(unix)]
+#[test]
+fn a_picture_approved_by_its_hash_is_on_the_disk() {
+    use std::os::unix::fs::PermissionsExt as _;
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        landed(&project, "Frame", 1, "c");
+        let (path, hash) = (format!("files/{}.png", "c".repeat(64)), "c".repeat(64));
+        let at = project.folder.dir.join(&path);
+        let approve = async || super::approve(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(json!({"name": "Frame", "version": hash}).to_string()))).await;
+        project.folder.unsure().insert(path);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Nothing is refused to root.
+        if std::fs::File::open(&at).is_err() { assert!(approve().await.is_err()); }
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(approve().await.is_ok() && project.folder.unsure().is_empty());
+        api.down().await.unwrap();
+    });
+}
+
 /// A cancel saved as its render's walk ends finds nothing left to end, and the project renders on.
 #[test]
 fn a_cancel_saved_as_its_walk_ends_ends_nothing_else() {

@@ -1354,7 +1354,8 @@ struct Shared {
     /// Immutable CAS file sizes under `files/`, cached by relative path (`files/<hex>.<ext>`) so
     /// `orphans()` doesn't stat every orphaned file over FUSE on every revision.
     file_sizes: Mutex<HashMap<String, u64>>,
-    /// The files in `files/` that a power loss could still take, by relative path: stored, and not flushed since (`Folder::sure`).
+    /// The files in `files/` that a power loss could still take, by relative path: stored, and not flushed since (`Folder::sure`). Not those
+    /// of an earlier Calcifer, or from before the project was last closed: of them nobody knows it any more.
     unsure: Mutex<HashSet<String>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
@@ -3105,15 +3106,25 @@ impl Folder {
 
     /// Returns once the file at `path` in `files/` outlives a power loss. For who stored it or found it there, before a row names it. On a
     /// busy disk this takes long: hold nothing that others wait for.
-    fn sure(&self, path: &str) -> Result<(), Error> {
-        let unsure = || self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner());
-        if !unsure().contains(path) {
+    pub(super) fn sure(&self, path: &str) -> Result<(), Error> {
+        if !self.unsure().contains(path) {
             return Ok(());
         }
         let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
         crate::store::blocking(|| durable::for_good(&at)).map_err(|e| io_at(&at, e))?;
-        unsure().remove(path);
+        self.unsure().remove(path);
         Ok(())
+    }
+
+    /// Whoever landed the file at `at` flushed it.
+    pub(super) fn flushed(&self, at: &Path) {
+        if let Some(path) = at.strip_prefix(&self.dir).ok().and_then(Path::to_str) {
+            self.unsure().remove(path);
+        }
+    }
+
+    pub(super) fn unsure(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Words a tool answered, kept as `keep` keeps a file it saved: a box of words' version (xs-204).
@@ -3125,13 +3136,12 @@ impl Folder {
     }
 
     /// A file a run is given, of `sha256`, kept in `files/` unless it's here, and in the lock's table, under what its bytes say it is
-    /// else its own extension: a hard link with `link`, else a copy.
-    pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<(), Error> {
+    /// else its own extension: a hard link with `link`, else a copy. Answers its path, to be made `sure`.
+    pub(crate) fn keep_given(&self, source: &Path, sha256: &str, link: bool) -> Result<String, Error> {
         drop(self.held()?);
-        let held = self.collecting();
+        let _held = self.collecting();
         if let Some(there) = self.lock()?.files.remove(sha256).filter(|file| self.file_exists(&file.path)) {
-            drop(held);
-            return self.sure(&there.path);
+            return Ok(there.path);
         }
         let mut head = Vec::new();
         std::fs::File::open(source).and_then(|file| file.take(8192).read_to_end(&mut head)).map_err(|e| io_at(source, e))?;
@@ -3140,8 +3150,7 @@ impl Folder {
             true => Ok(()),
             false => std::fs::copy(source, part).map(drop),
         })?;
-        drop(held);
-        self.sure(&path)
+        Ok(path)
     }
 
     /// `source`, a file Calcifer made beside the project, moved into `files/` under its hash, and in the lock's table.
@@ -3358,7 +3367,7 @@ impl Folder {
     /// Moves an already-synced `source` directly into `files/` at `path` via same-mount atomic
     /// rename, avoiding `hard_link` fallback copies on filesystems without hard links (e.g.
     /// `securefs-lite-v4`). Falls back to `self.store` if cross-device rename fails; `source`
-    /// stays intact on error.
+    /// stays intact on error. A power loss could still take it until whoever lands it has flushed it (`flushed`).
     fn store_moved(&self, path: &str, source: &Path) -> Result<bool, Error> {
         let at = self.path(path).ok_or_else(|| Error::new(Kind::Validation, "project_file_path", format!("invalid project file path {path}")))?;
         if valid_cas_file(&at) {
@@ -3377,6 +3386,7 @@ impl Folder {
             }
         }
         let before_files = super::stamp(&dir);
+        self.unsure().insert(path.to_owned());
         if durable::rename_over(source, &at).is_ok() {
             sealed(&at);
             self.note_file_stored(path, &before_files);
@@ -3414,7 +3424,7 @@ impl Folder {
                 }
             }
             let before_files = super::stamp(&dir);
-            self.shared.unsure.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned());
+            self.unsure().insert(path.to_owned());
             durable::rename_over(&part, &at)?;
             Ok(before_files)
         });
@@ -4331,6 +4341,36 @@ mod audit_tests {
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));
+    }
+
+    /// A file that isn't on the disk for good is named by nobody before it is: whoever gives the same bytes or finds it by its hash flushes it,
+    /// and is refused if the disk refuses.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_is_not_sure_is_flushed_by_whoever_finds_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let landed = dir.path().join("landed.txt");
+        std::fs::write(&landed, "what a run made").unwrap();
+        let sha256 = hash(&landed).unwrap();
+        let made = RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
+        let at = folder.adopt(&landed, &sha256, made, None, false).unwrap().0.unwrap();
+        let path = at.strip_prefix(&folder.dir).unwrap().to_str().unwrap().to_owned();
+        assert_eq!(folder.unsure().iter().collect::<Vec<_>>(), [&path], "its landing hasn't flushed it yet");
+        let refuses = |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+        refuses(0o000);
+        // Nothing is refused to root.
+        if std::fs::File::open(&at).is_err() {
+            assert!(super::super::keep_file(&folder, &sha256).await.is_err());
+            assert!(folder.unsure().contains(&path), "the next one tries again");
+        }
+        refuses(0o444);
+        assert!(super::super::keep_file(&folder, &sha256).await.is_ok());
+        assert!(folder.unsure().is_empty());
+        folder.unsure().insert(path);
+        folder.flushed(&at);
+        assert!(folder.unsure().is_empty());
     }
 
     /// Two runs made the same bytes. One lands its next revision, and what it replaces stays, as the other is still on its way with it.
