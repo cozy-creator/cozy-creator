@@ -896,6 +896,8 @@ export interface MinimaxH3ImageQuantizeRequest {
 export interface OrbitOrbitRequest {
   prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
+  quality?: "fast" | "standard" | "full";
+  loop_mode?: "pinned" | "bridged";
   seed?: number | null;
 }
 

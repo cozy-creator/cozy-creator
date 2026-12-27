@@ -3588,10 +3588,10 @@ pub struct OpGraph {
     /// A plan gives them no room.
     #[serde(default)]
     pub in_place: BTreeSet<ValId>,
-    /// Values that repeat single rows for a norm or a gate, which on a card reads those rows where they lie: nothing writes
-    /// these, and a plan gives them no room there.
+    /// Values that nothing writes on a card, and that a plan gives no room there: those that repeat single rows for a norm or
+    /// a gate, which reads the rows where they lie, and norms that go straight to 8 bits for the projections that read them.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub by_segment: BTreeSet<ValId>,
+    pub unwritten: BTreeSet<ValId>,
     /// Those a run may bind with fewer rows than they have here, and the axis of the rows: the plan
     /// stays, the kernels work on the rows there are.
     #[serde(default)]
@@ -3630,7 +3630,7 @@ impl OpGraph {
 
     /// Whether a plan for `target` gives `val` no room.
     pub fn has_no_room(&self, val: ValId, target: ExecTarget) -> bool {
-        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.by_segment.contains(&val))
+        self.in_place.contains(&val) || (target != ExecTarget::CpuRef && self.unwritten.contains(&val))
     }
 
     /// This graph with `inputs` read and written in place.
@@ -3850,9 +3850,9 @@ impl OpGraph {
         for &inp in &self.in_place {
             h.write_u32(inp.0);
         }
-        if !self.by_segment.is_empty() {
-            h.write_str("by_segment");
-            for &val in &self.by_segment {
+        if !self.unwritten.is_empty() {
+            h.write_str("unwritten");
+            for &val in &self.unwritten {
                 h.write_u32(val.0);
             }
         }
@@ -4587,7 +4587,7 @@ impl GraphBuilder {
             values: self.values,
             inputs: self.inputs,
             in_place: BTreeSet::new(),
-            by_segment: BTreeSet::new(),
+            unwritten: BTreeSet::new(),
             growing: BTreeMap::new(),
             outputs: self.outputs,
             states: self.states,

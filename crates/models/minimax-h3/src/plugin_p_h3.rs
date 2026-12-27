@@ -174,6 +174,7 @@ fn build_normalized_ph3(
         Some(media) => (vec![media], false),
         None => (prompt_refs, prompt_edit.is_some()),
     };
+    let has_edit_target = !upscale && cozy_plugin_spec::ph3_upsampler::edits_picture_1(found_edit, references.len());
     Ok(NormalizedPH3ImageRequest {
         prompt: prompt_text,
         width,
@@ -182,7 +183,7 @@ fn build_normalized_ph3(
         megapixels,
         aspect_ratio,
         references,
-        has_edit_target: !upscale && found_edit,
+        has_edit_target,
         edit_frame: validated_edit_frame(edit_frame_opt.map(|f| {
             EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
         }))?,
@@ -943,7 +944,39 @@ pub fn p_h3_image_package() -> TypedEntrypointPackage {
 
 #[cfg(test)]
 mod ph3_tap_tests {
+    use serde_json::json;
+    use strassen_model::PrepareMeta;
+
     use super::*;
+
+    /// `<name>` only uses a picture: its prompt goes out as written (#4806), the result is 1:1 (#4859), and the picture keeps its own size
+    /// (#4889). `<edit:name>` and an upscale are made from it.
+    #[test]
+    fn a_plain_picture_is_not_edited() {
+        let package = p_h3_image_package();
+        let prepared = |function: &str, input: serde_json::Value| {
+            let hints = package.prepare_invocation(function, input, &PrepareMeta::default(), None).unwrap();
+            let req = hints.prepared_state::<ResolvedPH3ImageLayout>().unwrap().req.clone();
+            let canvas = resolve_ph3_target_canvas(&req, Some((1024, 1536)), PH3_IMAGE_GRID).unwrap();
+            let picture = resolve_ph3_reference_vae_size(req.upscale, 0, 1024, 1536, canvas.0, canvas.1, PH3_IMAGE_GRID).unwrap();
+            (hints.output_meta.prompt.clone(), canvas, picture)
+        };
+        let with = |role: &str, text: &str| {
+            prepared("generate", json!({"prompt": {"text": text, "references": [{"key": "Picture 1", "type": "image", "file": "sha256:aaaa", "role": role}]}}))
+        };
+        let by_hand = "subject_definitions:\n<Picture 1> is a lighthouse keeper.\nsummary:\n[keyframe completion] She climbs the stairs.";
+        for text in ["<Picture 1> reads in a cafe", "A lighthouse keeper, <Picture 1>, climbs the stairs. 35 mm, dusk.", by_hand] {
+            assert_eq!(with("reference", text), (text.to_owned(), (2048, 2048), (1024, 1536)));
+        }
+        let (text, canvas, picture) = with("edit", "give <Picture 1> a red scarf");
+        assert_eq!((text.as_str(), picture), ("Edit <Picture 1>. give <Picture 1> a red scarf", (1024, 1536)));
+        assert!(canvas.1 > canvas.0, "{canvas:?}");
+        assert_eq!(with("edit", by_hand).0, by_hand);
+
+        let (text, canvas, picture) = prepared("upscale", json!({"image": {"file": "sha256:aaaa"}}));
+        assert!(text.starts_with("Edit <Picture 1>."), "{text}");
+        assert_eq!(picture, canvas);
+    }
 
     #[test]
     fn p_h3_image_taps_match_mixed_block_and_final_norm_order() {

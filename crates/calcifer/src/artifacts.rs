@@ -373,8 +373,7 @@ impl Calcifer {
                     owner.root(),
                     machine,
                 )?;
-                crate::private_io::execution_link(owner.project_id(), owner.root(), &placed, &base)
-                    .await
+                crate::private_io::execution_link(&owner.located(), &placed, &base).await
             }
             None => Ok(base),
         }
@@ -438,14 +437,7 @@ impl Calcifer {
         let sent_id = row.sent_id();
         let link = match self.machine(&machine_name).ok().and_then(|(_, l, ..)| l) {
             Some(base) => match &owner {
-                Some(owner) => crate::private_io::existing_run_link(
-                    owner.project_id(),
-                    owner.root(),
-                    &machine_name,
-                    &base,
-                )
-                .await
-                .ok(),
+                Some(owner) => crate::private_io::existing_run_link(&owner.located(), &machine_name, &base).await.ok(),
                 None => Some(base),
             },
             None => None,

@@ -1635,6 +1635,15 @@ impl CheckpointWeightStore {
             .collect()
     }
 
+    /// Snapshot the active named adapter stack (`(name, AdapterOverlay)` pairs) in stack order.
+    pub fn adapter_stack(&self) -> Vec<(String, AdapterOverlay)> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .adapters
+            .clone()
+    }
+
     pub fn clear_adapters(&self) -> u64 {
         let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
         st.adapters.clear();

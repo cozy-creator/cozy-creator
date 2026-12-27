@@ -43,9 +43,9 @@ pub(crate) async fn serve(
     let link = match project {
         Some(project) => {
             let owner = api.projects.store(&api, project).await.map_err(Refusal)?;
-            let (project_id, root) = owner.execution_scope();
+            let (_, root) = owner.execution_scope();
             if machine == "local" {
-                let scope = crate::private_io::scope_for_project(project_id, root).map_err(Refusal)?;
+                let scope = crate::private_io::scope_for_project(&owner.located()).map_err(Refusal)?;
                 link.with_private(scope)
             } else if crate::project::vault::encrypted(&crate::project::vault::logical(root)) {
                 let Some(scope) = crate::project::vault::worker_scope_for_project(root) else {

@@ -4,7 +4,7 @@ use platform::durable::create_dir_below;
 use platform::process::Birth;
 use crate::{
     journal::{
-        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, ProgressSnapshot,
+        Artifact, CallMemo, Execution, Invocation, Journal, Outcome, Paused, ProgressSnapshot,
         ResultRecord, State, Waits,
     },
     run_table::{Record, What},
@@ -275,9 +275,17 @@ pub(crate) struct Engine {
     preparations_stopped: AtomicBool,
     /// Runs a GPU fault failed (`fault`): their failure, whatever their executor said after.
     faults: Mutex<HashMap<RunKey, crate::journal::Failure>>,
+    /// The runs that are paused now (`observe_pause`). Held while what a run's calls do is put on its box (`calls_moved`).
+    paused: Mutex<HashSet<RunKey>>,
     /// How each run ended that can't be finished yet, until it is (`reconcile`): processes of its still have to end, or the journal
     /// didn't take its end.
     unwritten_ends: Mutex<HashMap<RunKey, (Outcome, Vec<Birth>)>>,
+    /// The runs whose outcome is being written, or is written and not on the disk (`kept_outcome`). None can be told apart, so all wait, if
+    /// the disk refused what an earlier engine left, as this one began (`unsure_since_start`).
+    unsure_outcomes: Mutex<HashSet<RunKey>>,
+    unsure_since_start: AtomicBool,
+    /// The disk refused that a project's records are gone (`retired`).
+    retirement_refused: AtomicBool,
     /// Each running run's previews (cr-282), dropped at its end.
     previews: Mutex<HashMap<RunKey, Previewing>>,
     /// Each running run's text outputs so far (xs-209), and what it thought before them, dropped at its end:
@@ -409,6 +417,11 @@ fn stop_preparation<T>(
     Ok((record, prep_stop, halt))
 }
 
+/// Whether the disk refuses what an earlier engine left in `journal`, just opened: some of it may be in memory alone.
+fn is_unsure(journal: &Journal) -> bool {
+    journal.committed().0.refused().is_some()
+}
+
 /// See `Engine::hold_objects`.
 pub(crate) struct Custody<'a>(&'a Engine, Option<String>);
 impl Drop for Custody<'_> {
@@ -499,7 +512,7 @@ impl Engine {
             let mut journal = Journal::open(root)?;
             journal.forget_lists(|header| store.holds(header))?;
             journal.interrupt_preparations(None, |_| false)?;
-            let reader = Journal::open_reader(root)?;
+            let reader = Journal::open_reader(root, &journal)?;
             // What an earlier run owed its WAL (a reader outside Engine held a retirement's pages) goes now, before any reader here.
             journal.empty_wal();
             (Some(Mutex::new(journal)), Some(Mutex::new(reader)))
@@ -509,6 +522,7 @@ impl Engine {
         } else {
             Arc::new(crate::blob_store::BlobStore::default_local(root))
         };
+        let unsure = journal.as_ref().is_some_and(|journal: &Mutex<Journal>| is_unsure(&journal.lock().unwrap()));
         let records = journal.as_ref().map(|journal: &Mutex<Journal>| journal.lock().unwrap().records()).unwrap_or_default();
         let backend = Arc::new(crate::run_table::JournalBackend {
             journal,
@@ -552,7 +566,11 @@ impl Engine {
             preparations: Mutex::new(HashMap::new()),
             preparations_stopped: AtomicBool::new(false),
             faults: Mutex::new(HashMap::new()),
+            paused: Mutex::new(HashSet::new()),
             unwritten_ends: Mutex::new(HashMap::new()),
+            unsure_outcomes: Mutex::default(),
+            unsure_since_start: unsure.into(),
+            retirement_refused: Default::default(),
             previews: Mutex::new(HashMap::new()),
             texts: Mutex::new(HashMap::new()),
             run_stops: Mutex::new(HashMap::new()),
@@ -1372,7 +1390,7 @@ impl Engine {
         // before entering `with_journal` so zero async writes can land after `retire_project`.
         let _retiring = self.enter_retiring_project(project_id);
         self.flush_project(Some(project_id));
-        self.with_journal(|j| {
+        let ((), flush) = self.with_journal_deferred(|j| {
             if self.run_table.has_active_for_project(project_id) {
                 return Err(io::Error::new(
                     io::ErrorKind::ResourceBusy,
@@ -1391,6 +1409,29 @@ impl Engine {
             self.private_roots.lock().unwrap().remove(project_id);
             j.retire_project(project_id)
         })?;
+        // A disk that refuses it keeps no project open.
+        if let Err(error) = self.retired(flush) { tracing::warn!("a locked project's records are gone here, but not from the disk yet: {error}"); }
+        self.empty_wal();
+        Ok(())
+    }
+    /// Waits until the records of a project are gone from the disk, too. If that refuses it, dispatch goes on asking (`retire_refused`).
+    fn retired(&self, flush: JournalFlush) -> io::Result<()> {
+        let flushed = flush.wait();
+        if flushed.is_err() {
+            self.retirement_refused.store(true, Ordering::Release);
+            self.notify_activity();
+        }
+        flushed
+    }
+    /// What a project's end here left on the disk as that refused it goes as soon as it takes it. The error until then.
+    fn retire_refused(&self) -> io::Result<()> {
+        if !self.retirement_refused.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(error) = self.with_journal(|_| Ok(())) {
+            self.retirement_refused.store(true, Ordering::Release);
+            return Err(error);
+        }
         self.empty_wal();
         Ok(())
     }
@@ -1497,7 +1538,7 @@ impl Engine {
             Ok(!held)
         })?;
         drop(owned);
-        let flushed = flush.wait();
+        let flushed = self.retired(flush);
         if went {
             let left: Vec<RunKey> = left.into_iter().collect();
             for run in &left {
@@ -2124,6 +2165,17 @@ impl Engine {
     pub(crate) fn public_terminal(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
         self.read_journal(|j| j.public_terminal(id)).or_else(|error| if crate::private_journal::lacks(&error) { Ok(None) } else { Err(error) })
     }
+    /// The same, for who goes by it: once it's on the disk, which may have refused it.
+    pub(crate) fn kept_outcome(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        let (held, key) = (self.public_terminal(id)?, self.run_key(id));
+        let unsure = || self.unsure_outcomes.lock().unwrap();
+        if held.is_some() && (self.unsure_since_start.load(Ordering::Acquire) || unsure().contains(&key)) {
+            self.with_journal(|_| Ok(()))?;
+            self.unsure_since_start.store(false, Ordering::Release);
+            unsure().remove(&key);
+        }
+        Ok(held)
+    }
     /// Not waited for: until the run's end is on disk, and this with it, a power loss fails the run anyway.
     pub(crate) fn bind_native_output_for(
         &self,
@@ -2392,7 +2444,13 @@ impl Engine {
             .and_then(|r| r.result)
             .map(|res| res.artifacts.into_iter().map(|a| a.path).collect())
             .unwrap_or_default();
-        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()))?;
+        let key = self.run_key(id);
+        self.unsure_outcomes.lock().unwrap().insert(key.clone());
+        let committed = self.with_journal(|j| j.commit_public_terminal(id, events.clone()));
+        if !committed.as_ref().is_err_and(crate::journal::unwritten) {
+            self.unsure_outcomes.lock().unwrap().remove(&key);
+        }
+        let committed = committed?;
         // Once the public terminal is committed, every output has been retained in the object
         // store; unlink `results/` copies immediately instead of waiting for `reclaim::sweep`.
         if self.private_storage(id).ok().flatten().is_none() && self.backend.sealed_vault.is_some() {
@@ -3271,6 +3329,8 @@ impl Engine {
         drop(owned);
         pending_waiters.fire();
         self.notify_activity();
+        let root = self.root_of(&key);
+        let _ = self.calls_moved(root.clone());
         let engine = self.clone();
         let id = id.to_owned();
         let thread_id = id.clone();
@@ -3316,6 +3376,7 @@ impl Engine {
                     engine.texts.lock().unwrap().remove(&thread_key);
                     engine.run_stops.lock().unwrap().remove(&thread_key);
                     engine.over(&thread_key);
+                    let _ = engine.calls_moved(root);
                 });
             });
         if let Err(error) = launched {
@@ -3889,19 +3950,65 @@ impl Engine {
     /// weights queued and owned by no dispatcher yet, so a queued run is observed whoever owns it (cl-691: its bytes froze at their
     /// first value). An install it waits on meanwhile stays said (`observe_install`).
     pub(crate) fn observe_waits(&self, id: &str, waits: Option<Waits>) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.is_some_and(|held| held.paused)))
+        self.waits(id, |held| Waits::of(waits, held.map(|held| held.installs.clone()).unwrap_or_default(), held.map(|held| held.paused).unwrap_or_default()))
     }
 
     /// The machine's install run `id` waits on while another job builds it (cl-1218): its item's id there and its package, shown
     /// over its own progress as a download it waits on is; `None` once it is built. Downloads it waits on meanwhile stay said.
     pub(crate) fn observe_install(&self, id: &str, install: Option<(&str, &str)>) -> io::Result<()> {
         let installs: Vec<(String, String)> = install.into_iter().map(|(on, package)| (on.to_owned(), package.to_owned())).collect();
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.is_some_and(|held| held.paused)))
+        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), installs, held.map(|held| held.paused).unwrap_or_default()))
     }
 
     /// Whether run `id` is paused while others have its GPUs (cl-1707): its box says so, with the steps it has done, until it goes on.
+    /// So does the box of the run it was called for, once nothing of that goes on.
     pub(crate) fn observe_pause(&self, id: &str, paused: bool) -> io::Result<()> {
-        self.waits(id, |held| Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused))
+        let key = self.run_key(id);
+        let root = self.root_of(&key);
+        let mut all = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        if paused { all.insert(key) } else { all.remove(&key) };
+        drop(all);
+        self.say_paused(id, |held| Paused { itself: paused, ..held })?;
+        self.calls_moved(root)
+    }
+
+    fn say_paused(&self, id: &str, change: impl FnOnce(Paused) -> Paused) -> io::Result<()> {
+        self.waits(id, |held| {
+            let paused = change(held.map(|held| held.paused).unwrap_or_default());
+            Waits::of(held.and_then(Waits::downloads), held.map(|held| held.installs.clone()).unwrap_or_default(), paused)
+        })
+    }
+
+    /// The run that call `key` was made for: its caller's caller and so on. None: it's no call.
+    fn root_of(&self, key: &RunKey) -> Option<RunKey> {
+        let root = self.run_table.get(key)?.invocation.root;
+        (!root.is_empty() && root != key.id).then(|| RunKey::new(key.scope.clone(), &root))
+    }
+
+    /// Something that was called for `root` pauses, goes on, begins or is over: its box says that it's paused while something of that is
+    /// and nothing goes on (cl-1729).
+    fn calls_moved(&self, root: Option<RunKey>) -> io::Result<()> {
+        let Some(root) = root else { return Ok(()) };
+        // One after the other, each after what moved: the last sees all of it.
+        let paused = self.paused.lock().unwrap_or_else(|e| e.into_inner());
+        let says = || self.progress.shown().get(&root).and_then(|held| held.waits.as_ref()).is_some_and(|(waits, _)| waits.paused.its_calls);
+        if paused.is_empty() && !says() {
+            return Ok(());
+        }
+        let its_calls = self.calls_of(&root, &paused).is_some_and(|(paused, goes_on)| paused && !goes_on);
+        self.say_paused(&root.id, |held| Paused { its_calls, ..held })
+    }
+
+    /// Of the calls of `run` that aren't over, whether one is paused and whether one goes on. One that waits for calls of its own is as
+    /// they are, and one in line is neither. None: it has none.
+    fn calls_of(&self, run: &RunKey, paused: &HashSet<RunKey>) -> Option<(bool, bool)> {
+        self.run_table.children_of(run).into_iter().map(|call| {
+            let key = RunKey::new(run.scope.clone(), &call.id);
+            self.calls_of(&key, paused).unwrap_or_else(|| {
+                let paused = paused.contains(&key);
+                (paused, !paused && matches!(call.state, State::Starting | State::Running))
+            })
+        }).reduce(|one, other| (one.0 || other.0, one.1 || other.1))
     }
 
     /// What run `id` waits on becomes what `change` makes of what it waited on.
@@ -4891,7 +4998,7 @@ impl Engine {
         let mut due = self.unsettled.lock().unwrap().clone();
         let ends: Vec<RunKey> = self.unwritten_ends.lock().unwrap().keys().cloned().collect();
         due.extend(ends.iter().filter(|key| key.scope == self.current_vault_scope()).map(|key| self.of_project(&key.id)));
-        let mut failed = None;
+        let mut failed = self.retire_refused().err();
         for project in due {
             failed = failed.or(match project {
                 None => self.settle(None, true).1,
@@ -5354,7 +5461,7 @@ impl Engine {
             return Ok(false);
         }
         match record.invocation.parent.as_str() {
-            "" => Ok(self.public_terminal(id)?.is_some()),
+            "" => Ok(self.kept_outcome(id)?.is_some()),
             parent => Ok(self.get(parent).map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |parent| parent.state.terminal())),
         }
     }
@@ -5828,6 +5935,118 @@ pub(crate) mod tests {
         let engine = Engine::open(&base.join("engine"), crate::storage::open(&base.join("store")).unwrap()).unwrap();
         fs::create_dir(base.join("was")).unwrap();
         (dir, engine, crate::uuid::simple().to_string(), base.join("was"), base.join("now"))
+    }
+
+    /// cl-1659: only a write that begins the journal's log anew is refused with the disk. It goes once the disk takes it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_ends_though_the_journal_was_empty_as_the_disk_refused_it() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal(|_| Ok(())).unwrap();
+        engine.empty_wal();
+        disk.refuse(true);
+        for _ in 0..2 {
+            assert!(crate::journal::unwritten(&engine.finish(&run, failed()).unwrap_err()));
+        }
+        disk.refuse(false);
+        assert_eq!(engine.finish(&run, failed()).unwrap().state, State::Failed);
+    }
+
+    /// cl-1659: an earlier engine left an outcome, and there's no room to write its log anew. Nobody knows whether it's on the disk, so it's
+    /// told once all of that is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_an_earlier_engine_left_waits_for_the_disk() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if rustix::process::geteuid().is_root() {
+            return eprintln!("skipped: root writes to every folder");
+        }
+        let (dir, engine, ..) = a_project_to_move();
+        let run = goes_in_none(&engine, "run");
+        ends(&engine, &run);
+        engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap();
+        for goes in [false, true] {
+            if goes { goes_in_none(&engine, "going"); }
+            let left = dir.path().join(format!("left-{goes}"));
+            fs::create_dir(&left).unwrap();
+            for end in ["", "-wal"] {
+                fs::copy(engine.root.join(format!("executions.sqlite3{end}")), left.join(format!("executions.sqlite3{end}"))).unwrap();
+            }
+            fs::File::create(left.join("executions.sqlite3-shm")).unwrap();
+            // No new file in it, as on a full disk.
+            let mode = |mode| fs::set_permissions(&left, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o555);
+            let journal = Journal::open(&left);
+            mode(0o755);
+            let journal = journal.unwrap();
+            let (disk, commit) = journal.committed();
+            disk.set_wal(true);
+            disk.refuse(true);
+            assert!(is_unsure(&journal) && disk.wait(commit).is_err(), "with a run that goes: {goes}");
+        }
+
+        // As one that opened such a journal.
+        engine.unsure_since_start.store(true, Ordering::Release);
+        let disk = engine.with_journal_coalesced(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        engine.with_journal_coalesced(|j| j.move_catalog()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        disk.refuse(false);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+        disk.refuse(true);
+        assert!(engine.kept_outcome(&run).unwrap().is_some());
+    }
+
+    /// cl-1659: a project locks though the disk refuses that its records are gone here. They go as soon as it takes it, without another write.
+    #[cfg(unix)]
+    #[test]
+    fn a_locked_project_s_records_go_once_the_disk_takes_it() {
+        let (_dir, engine, project, at, _) = a_project_to_move();
+        let storage = project_open(&project, &at, 1);
+        let run = goes_in(&engine, "run", &storage);
+        ends(&engine, &run);
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        let named = || ["", "-wal"].iter().any(|end| {
+            let file = fs::read(engine.root.join(format!("executions.sqlite3{end}"))).unwrap();
+            file.windows(project.len()).any(|part| part == project.as_bytes())
+        });
+        assert!(named());
+        disk.refuse(true);
+        engine.close_private_storage(&project).unwrap();
+        assert!(crate::journal::unwritten(&engine.reconcile_if_needed().unwrap_err()) && named());
+        disk.refuse(false);
+        engine.reconcile_if_needed().unwrap();
+        assert!(!named());
+    }
+
+    /// cl-1659: while the disk refuses the journal, no outcome is told that a power loss could take, however often it's asked for. One from
+    /// before is.
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_that_the_disk_refused_is_not_told() {
+        let (_dir, engine, ..) = a_project_to_move();
+        let (before, run) = (goes_in_none(&engine, "before"), goes_in_none(&engine, "run"));
+        let disk = engine.with_journal(|j| Ok(j.committed().0)).unwrap();
+        disk.set_wal(true);
+        for run in [&before, &run] {
+            let result = ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] };
+            engine.finish(run, Outcome::Completed(result)).unwrap();
+        }
+        engine.commit_public_terminal(&before, b"outcome".to_vec()).unwrap();
+        disk.refuse(true);
+        assert!(crate::journal::unwritten(&engine.commit_public_terminal(&run, b"outcome".to_vec()).unwrap_err()));
+        for _ in 0..3 {
+            assert!(crate::journal::unwritten(&engine.kept_outcome(&run).unwrap_err()));
+        }
+        assert!(engine.result_copies_spent(&run).is_err());
+        assert!(engine.kept_outcome(&before).unwrap().is_some());
+        disk.refuse(false);
+        assert_eq!(engine.kept_outcome(&run).unwrap().as_deref(), Some(b"outcome".as_slice()));
     }
 
     /// cr-571: a result of an ordinary project is one file with two names, the store's and the project's. Any other is read instead.
@@ -7175,6 +7394,64 @@ pub(crate) mod tests {
         works();
         engine.observe_progress(id, 1, said.1.clone()).unwrap();
         assert_eq!(shown().0, 1);
+    }
+
+    /// cl-1729: a run's box says that it's paused while something it called is, and nothing it called goes on.
+    #[test]
+    fn a_run_says_it_is_paused_once_nothing_it_called_goes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let engine = Arc::new(Engine::open(&dir.path().join("engine"), store).unwrap());
+        let accepting = crate::journal::Accepting { id: "run-1", digest: "sha256:test", invocation: Invocation::default(), objects: &[], spec: b"{}" };
+        let (root, _) = engine.accept_runs("actor", vec![accepting], false).unwrap().into_iter().next().unwrap().unwrap();
+        engine.with_journal(|j| { assert!(j.claim(&root.id, 0)?); j.register_process(&root.id, Birth::own()?)?; j.running(&root.id, None) }).unwrap();
+        // As a character says it: it has no count of its own.
+        let own = json!({"stage": "Generating the front view", "step_ms": 0.0}).to_string();
+        engine.observe_progress(&root.id, 1, own.clone()).unwrap();
+        // A call at work until its end is dropped.
+        let calls = |id: &str, caller: &str| {
+            let call = engine.accept_child("actor", id, "sha256:call", Invocation::default(), &engine.get(caller).unwrap(), None).unwrap().0.id;
+            let (end, ends) = std::sync::mpsc::channel::<()>();
+            assert!(engine.dispatch_managed(&call, 0, |_, _| Ok(()), move |engine, id, _| {
+                let _ = ends.recv();
+                engine.finish(&id, Outcome::Failed(crate::journal::Failure::machine("over", "It's over."))).map(drop)
+            }).unwrap());
+            engine.mark_running_output_phase_for_test(&call).unwrap();
+            (call, end)
+        };
+        let says = || engine.get(&root.id).unwrap().progress.unwrap();
+        let paused = |said: &str| said.contains(r#""stage":"paused""#);
+        let comes_to_paused = || {
+            let until = Instant::now() + std::time::Duration::from_secs(10);
+            while !paused(&says()) {
+                assert!(Instant::now() < until, "{}", says());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let (one, one_ends) = calls("one", &root.id);
+        let (_, other_ends) = calls("other", &root.id);
+        engine.observe_pause(&one, true).unwrap();
+        assert_eq!(says(), own, "the other goes on");
+        drop(other_ends);
+        comes_to_paused();
+        let (third, third_ends) = calls("third", &root.id);
+        assert_eq!(says(), own, "the third has begun");
+        // The third waits for a call of its own, which is paused in turn.
+        let (deep, deep_ends) = calls("deep", &third);
+        engine.observe_pause(&deep, true).unwrap();
+        assert!(paused(&says()), "{}", says());
+        engine.observe_pause(&deep, false).unwrap();
+        assert_eq!(says(), own);
+        drop((deep_ends, third_ends));
+        comes_to_paused();
+        // What the run says of itself stays apart from its calls.
+        engine.observe_pause(&root.id, true).unwrap();
+        engine.observe_pause(&one, false).unwrap();
+        assert!(paused(&says()), "it's paused itself: {}", says());
+        engine.observe_pause(&root.id, false).unwrap();
+        assert_eq!(says(), own);
+        drop(one_ends);
     }
 
     /// cr-648: a call waits in line and says why from the first, and each thing it says has a number past the last, however many there are.

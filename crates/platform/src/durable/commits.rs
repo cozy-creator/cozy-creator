@@ -1,4 +1,4 @@
-//! Which commits of a SQLite database in WAL mode are on disk. Its connection commits without a sync (`synchronous=NORMAL`), and
+//! Which commits of a SQLite database in WAL mode are on disk. Its connection commits without a flush (`sealed::flushed_by`), and
 //! whoever needs a commit to outlive a power loss waits for it, with no lock of the database held: one flush covers every commit
 //! made before it. A commit nobody waits for is kept by the next flush or checkpoint, always after the commits before it.
 use crate::durable::{sync_dir, DiskClass};
@@ -39,8 +39,6 @@ pub struct Durable {
     /// `(flushed_commit, wal_dir_synced)`: held while flushing, so one flush runs at a time.
     flushed: Mutex<(u64, bool)>,
     syncs: AtomicU64,
-    /// How long a log without `log` was as it was last flushed, true until it starts over from its beginning.
-    flushed_bytes: AtomicU64,
     /// The log that its database's connections have open (`sealed::flushed_by`).
     #[cfg(feature = "sqlite")]
     log: Mutex<Option<std::sync::Arc<super::log::Log>>>,
@@ -58,7 +56,6 @@ impl Durable {
             changes: AtomicU64::new(0),
             flushed: Mutex::new((0, false)),
             syncs: AtomicU64::new(0),
-            flushed_bytes: AtomicU64::new(0),
             #[cfg(feature = "sqlite")]
             log: Mutex::default(),
         }
@@ -74,11 +71,6 @@ impl Durable {
     /// Whether commits are flushed here (`wait`).
     pub fn flushes(&self) -> bool {
         self.wal_enabled.load(Ordering::Acquire)
-    }
-
-    /// The `PRAGMA synchronous` its database's own connection takes.
-    pub fn synchronous(&self) -> &'static str {
-        if self.flushes() { "NORMAL" } else { "OFF" }
     }
 
     /// Updates whether WAL group-commit flushing is enabled and resets parent-directory sync state
@@ -101,6 +93,7 @@ impl Durable {
 
     /// The newest commit, under the writer lock, its connection having made `changes` in all: numbered now if any came since the last
     /// number, whoever made them. So a step that wrote nothing waits only for what isn't on disk yet, also after a flush that failed.
+    /// SQLite counts rows there, no new or changed table and no `VACUUM`: a step of those takes `committed`.
     pub fn committed_at(&self, changes: u64) -> u64 {
         if self.changes.swap(changes, Ordering::AcqRel) == changes {
             return self.committed.load(Ordering::Acquire);
@@ -128,6 +121,13 @@ impl Durable {
     #[cfg(feature = "sqlite")]
     pub fn refused(&self) -> Option<io::Error> {
         self.log()?.refused()
+    }
+
+    /// For tests: from now on the disk refuses its log, or no more.
+    #[cfg(all(feature = "sqlite", feature = "refusing"))]
+    pub fn refuse(&self, refuses: bool) {
+        let log = self.log().expect("a log that `sealed` flushes");
+        log.refusing.store(refuses, Ordering::SeqCst);
     }
 
     /// Flushes the log through the one file that is asked for every error of it. False if no connection has it open.
@@ -160,12 +160,7 @@ impl Durable {
         let covers = self.committed.load(Ordering::Acquire);
         let logged = match self.settled()? {
             true => Ok(()),
-            false => OpenOptions::new().write(true).open(&self.wal).and_then(|file| {
-                let length = file.metadata()?.len();
-                file.sync_data()?;
-                self.flushed_bytes.store(length, Ordering::Release);
-                Ok(())
-            }),
+            false => OpenOptions::new().write(true).open(&self.wal).and_then(|file| file.sync_data()),
         };
         match logged {
             Ok(()) => {
@@ -178,7 +173,6 @@ impl Durable {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 state.1 = false;
                 OpenOptions::new().write(true).open(&self.db)?.sync_data()?;
-                self.flushed_bytes.store(0, Ordering::Release);
             }
             Err(e) => return Err(e),
         }
@@ -194,13 +188,10 @@ impl Durable {
         self.syncs.load(Ordering::Acquire)
     }
 
-    /// How much of the log a power loss now is sure to leave, for the test that cuts the power.
+    /// How much of a log that `sealed` flushes a power loss now is sure to leave, for the test that cuts the power.
+    #[cfg(feature = "sqlite")]
     pub fn flushed_bytes(&self) -> u64 {
-        #[cfg(feature = "sqlite")]
-        if let Some(log) = self.log() {
-            return log.sure();
-        }
-        self.flushed_bytes.load(Ordering::Acquire)
+        self.log().map_or(0, |log| log.sure())
     }
 
     /// Tells `told` of every flush somebody waits for in this process from now on (`told`), for the test that cuts the power at each.

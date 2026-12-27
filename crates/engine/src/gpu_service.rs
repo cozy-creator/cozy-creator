@@ -11149,15 +11149,13 @@ mod option_b_pool_tests {
     fn what_is_written_and_not_flushed_still_happens() {
         let machine = OneGpu::new();
         let engine = &machine.service.engine;
-        engine.with_journal(|journal| { journal.committed().0.set_wal(true); Ok(()) }).unwrap();
-        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
-        let away = log.with_extension("away");
+        let disk = engine.with_journal(|journal| Ok(journal.committed().0)).unwrap();
+        disk.set_wal(true);
         let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
         let accept = |id: &str| engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: invocation.clone(), objects: &[], spec: &[] }], false).unwrap().into_iter().next().unwrap().unwrap().0.id;
         let (bound, stopped) = (accept("bound"), accept("stopped"));
         let stop = engine.run_stop(&stopped);
-        fs::rename(&log, &away).unwrap();
-        fs::create_dir(&log).unwrap();
+        disk.refuse(true);
         assert!(engine.cancel(&stopped, "u").is_err(), "said to be on disk");
         assert!(stop.is_cancelled(), "the run never heard of its stop");
         engine.bind_prepared(&bound, invocation.clone(), "", Default::default(), None).unwrap();
@@ -11167,11 +11165,11 @@ mod option_b_pool_tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         engine.accept_runs("u", vec![crate::journal::Accepting { id: "late", digest: "sha256:late", invocation: invocation.clone(), objects: &[], spec: b"{}" }], true).unwrap();
-        fs::remove_dir(&log).unwrap();
-        fs::rename(&away, &log).unwrap();
+        disk.refuse(false);
+        assert_eq!(engine.cancel(&stopped, "u").unwrap().state, State::Canceled);
     }
 
-    /// cl-1474: a run whose end is written and can't be flushed is told of once it can.
+    /// cl-1474, cl-1659: a run whose end is written and can't be flushed is told of once it can, and not as it's tried again.
     #[cfg(unix)]
     #[test]
     fn a_run_whose_end_was_not_flushed_is_told_of_once_it_is() {
@@ -11187,15 +11185,12 @@ mod option_b_pool_tests {
         // Its start is on disk before the log goes: what can't be flushed is its end.
         let (disk, started) = machine.service.engine.with_journal(|journal| Ok(journal.committed())).unwrap();
         disk.wait(started).unwrap();
-        let log = machine.dir.path().join("exec/execution/executions.sqlite3-wal");
-        let away = log.with_extension("away");
-        fs::rename(&log, &away).unwrap();
-        fs::create_dir(&log).unwrap();
+        disk.refuse(true);
         drop(answer);
         machine.comes_to(&run, State::Completed);
-        assert!(told.recv_timeout(std::time::Duration::from_millis(500)).is_err(), "told of before its end was on disk");
-        fs::remove_dir(&log).unwrap();
-        fs::rename(&away, &log).unwrap();
+        // Dispatch tries again each second.
+        assert!(told.recv_timeout(std::time::Duration::from_millis(2500)).is_err(), "told of before its end was on disk");
+        disk.refuse(false);
         assert_eq!(told.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), run);
     }
 
@@ -11684,6 +11679,44 @@ mod option_b_pool_tests {
         machine.comes_to(&render, State::Canceled);
         drop(answer);
         machine.comes_to(&question, State::Completed);
+    }
+
+    /// cl-1729: a workflow's picture is a call of its own. A question pauses it, and the workflow's box says so until the picture goes on.
+    #[cfg(unix)]
+    #[test]
+    fn a_workflow_whose_picture_a_question_pauses_says_so() {
+        let machine = OneGpu::new();
+        let engine = &machine.service.engine;
+        let (pause, told) = std::sync::mpsc::channel();
+        *machine.pauses.lock().unwrap() = Some(told);
+        let invocation = crate::journal::Invocation { package: "_/demo".into(), module: "demo:app".into(), entrypoint: "generate".into(), generation: OneGpu::GENERATION.into(), gpus: 1, degree: 1, ..Default::default() };
+        let flow = engine.accept_runs("u", vec![crate::journal::Accepting { id: "flow", digest: "sha256:flow", invocation: crate::journal::Invocation { gpus: 0, degree: 0, ..invocation.clone() }, objects: &[], spec: b"{}" }], false).unwrap().remove(0).unwrap().0;
+        engine.with_journal(|j| { assert!(j.claim(&flow.id, 0)?); j.register_process(&flow.id, Birth::own()?)?; j.running(&flow.id, None) }).unwrap();
+        let own = r#"{"stage":"Generating the front view","step_ms":0.0}"#;
+        engine.observe_progress(&flow.id, 1, own.into()).unwrap();
+        let picture = engine.accept_child("u", "flow/0", "sha256:picture", invocation.clone(), &flow, Some(crate::journal::PREPARING)).unwrap().0.id;
+        engine.bind_prepared(&picture, crate::journal::Invocation { parent: flow.id.clone(), ..invocation }, "", Default::default(), None).unwrap();
+        machine.comes_to(&picture, State::Running);
+        let answers = machine.answers.clone();
+        let answer = answers.lock().unwrap();
+        let question = machine.asks_at("question", OneGpu::GENERATION, api::machine::Priority::Interactive);
+        let says = || engine.get(&flow.id).unwrap().progress.unwrap();
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let end = Instant::now() + std::time::Duration::from_secs(10);
+            while !is() {
+                assert!(Instant::now() < end, "{what}: {}", says());
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        until("the question is in line", &|| machine.service.job(&engine.run_key(&question)).is_some());
+        assert_eq!(says(), own);
+        pause.send(()).unwrap();
+        until("the workflow says it's paused", &|| says().contains(r#""stage":"paused""#));
+        drop(answer);
+        machine.comes_to(&question, State::Completed);
+        until("the workflow says what it said before", &|| says() == own);
+        machine.comes_to(&picture, State::Completed);
+        engine.finish(&flow.id, Outcome::Completed(crate::journal::ResultRecord { value: serde_json::json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] })).unwrap();
     }
 
     /// cl-1518: the scheduler's own thread ends a run that it refuses, and waits there for no other run's outcome, whose maker may be waiting
