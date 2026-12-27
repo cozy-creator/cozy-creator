@@ -817,42 +817,80 @@ async fn a_file_that_nobody_claims_is_not_fetched_again() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// What a run had finished before it was canceled is still saved: the first two of several pictures, and, if a lock canceled it, once its
-/// project is open again.
+/// The disk refuses a take's file once its project has listed it. It lands again, and stays: the take has it on its way, canceled or not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_keeps_its_file_that_lands_twice() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::tempdir().unwrap();
+    let root = project(&temp.path().join("film"), "lands-twice");
+    let api = computer(temp.path());
+    let said = "a picture on its way";
+    put(&working(&api, &root).await.unwrap().1, said).await;
+    api.machines.reach("local").await.unwrap();
+    let id = taken(&api, &root, Some(&format!("project-{:032x}", 1)));
+    let store = RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer).store().unwrap();
+    let (folder, number) = (Folder::at(&root), store.run(id.as_str()).unwrap().unwrap().number);
+    folder.update_walk(|walk| drop(walk.walk.runs.insert(number, None))).unwrap();
+    let landings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Nothing can be refused to root, for whom it lands once.
+    for mode in [0o000, 0o444] {
+        let (files, landings) = (root.join("files"), landings.clone());
+        crate::lock(&crate::outputs::LISTED).push((id.clone(), Box::new(move || {
+            landings.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for file in std::fs::read_dir(files).unwrap() { std::fs::set_permissions(file.unwrap().path(), std::fs::Permissions::from_mode(mode)).unwrap(); }
+        })));
+    }
+    store.settle(id.as_str(), &::api::machine::Outcome { status: "canceled".into(), outputs: vec![made(0, said)], ..Default::default() }, 1).unwrap();
+    api.calcifer.export(&id);
+    until(|| store.outputs_to_export(id.as_str()).unwrap().is_empty()).await;
+    let again = landings.load(std::sync::atomic::Ordering::Relaxed) == 2;
+    assert_eq!(store.run(id.as_str()).unwrap().unwrap().warnings.len(), usize::from(again));
+    assert_eq!((kept(&root), folder.walk_now().unwrap().walk.landing.len()), (vec![said.to_owned()], 1));
+    drop(store);
+    off(&api).await;
+}
+
+/// What a run had finished is saved, whatever stops it: a cancel after the second of several pictures, or a lock, once its project is open
+/// again. So is a finished take's file that a lock kept from coming. (A canceled take keeps none: nobody claims it.)
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_canceled_run_keeps_what_it_had_finished() {
+async fn what_a_run_had_finished_is_saved() {
     use vault::locking_tests::{VAULT_TEST_SERIAL, clocks_off, locked_and_opened, open_test_vault};
     let _serial = VAULT_TEST_SERIAL.lock().await;
-    for by_a_lock in [false, true] {
+    for (lock, take) in [(false, false), (true, false), (true, true)] {
+        let case = format!("a lock: {lock}, a take: {take}");
         let temp = tempfile::tempdir().unwrap();
         let api = computer(temp.path());
-        let vault = by_a_lock.then(|| open_test_vault(&api, temp.path(), "finished", "one"));
+        let vault = lock.then(|| open_test_vault(&api, temp.path(), "finished", "one"));
         let root = vault.as_ref().map_or_else(|| project(&temp.path().join("film"), "canceled-later"), |vault| vault.root.clone());
         clocks_off(&root);
         let link = working(&api, &root).await.unwrap().1;
-        let said = ["the first picture", "the second picture"];
+        let said = &["the first picture", "the second picture"][..if take { 1 } else { 2 }];
         for said in said { put(&link, said).await; }
         api.machines.reach("local").await.unwrap();
-        let id = taken(&api, &root, None);
-        let products = (0..).zip(said).map(|(index, said)| made(index, said)).collect();
+        let id = taken(&api, &root, take.then(|| format!("project-{:032x}", 2)).as_deref());
+        let products: Vec<_> = (0..).zip(said).map(|(index, said)| made(index, said)).collect();
         let store = || RunOwner::of(&api.projects.open(&api, &root).unwrap(), &api.calcifer).store().unwrap();
-        match &vault {
-            Some(vault) => {
-                store().observe(id.as_str(), crate::store::Batch { cursor: 1, products, ..Default::default() }).unwrap();
-                tokio::task::block_in_place(|| locked_and_opened(&api, vault));
-            }
-            None => {
-                store().request_cancel(id.as_str()).unwrap();
-                store().settle(id.as_str(), &::api::machine::Outcome { status: "canceled".into(), outputs: products, ..Default::default() }, 1).unwrap();
-                api.calcifer.export(&id);
-            }
+        let ended = |status: &str| ::api::machine::Outcome { status: status.into(), outputs: products.clone(), ..Default::default() };
+        if take {
+            let (number, files) = (store().run(id.as_str()).unwrap().unwrap().number, folder::Files::from([("text".into(), products[0].digest.clone())]));
+            let version = folder::Version { number: 1, run: Some(number), run_id: Some(id.clone()), files, ..Default::default() };
+            Folder::at(&vault::resolve_path(&root).unwrap()).update_lock(|lock| lock.asset_mut("shot", "text").versions.push(version)).unwrap();
+            store().settle(id.as_str(), &ended("succeeded"), 1).unwrap();
+        } else if lock {
+            store().observe(id.as_str(), crate::store::Batch { cursor: 1, products: products.clone(), ..Default::default() }).unwrap();
+        } else {
+            store().request_cancel(id.as_str()).unwrap();
+            store().settle(id.as_str(), &ended("canceled"), 1).unwrap();
+            api.calcifer.export(&id);
         }
+        if let Some(vault) = &vault { tokio::task::block_in_place(|| locked_and_opened(&api, vault)); }
         let open = api.projects.open(&api, &root).unwrap();
         drop(api.projects.store(&api, &open.id).await.unwrap());
         until(|| store().outputs_to_export(id.as_str()).unwrap().is_empty()).await;
-        assert_eq!(store().run(id.as_str()).unwrap().unwrap().status, Some(::api::calcifer::Status::Canceled), "by a lock: {by_a_lock}");
-        assert_eq!(kept(&root), said, "by a lock: {by_a_lock}");
+        let status = if take { ::api::calcifer::Status::Completed } else { ::api::calcifer::Status::Canceled };
+        assert_eq!((store().run(id.as_str()).unwrap().unwrap().status, kept(&root)), (Some(status), said.iter().map(|said| said.to_string()).collect()), "{case}");
         off(&api).await;
     }
 }

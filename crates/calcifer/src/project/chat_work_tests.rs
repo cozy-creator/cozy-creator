@@ -1183,8 +1183,8 @@ fn settles(store: &impl crate::store::RunJournal, number: u64, picture: &str) ->
     (row, digest)
 }
 
-/// Its picture lands in the project at `dir`, as `Calcifer::land` lands one: where, and why it isn't listed.
-fn lands(dir: &std::path::Path, (row, digest): &(crate::store::RunRow, String), picture: &str) -> (std::path::PathBuf, Option<String>) {
+/// Its picture lands in the project at `dir`, as `Calcifer::land` lands one: where, if somebody claims it, and why it isn't listed.
+fn lands(dir: &std::path::Path, (row, digest): &(crate::store::RunRow, String), picture: &str) -> (Option<std::path::PathBuf>, Option<String>) {
     let run = row.number;
     let dest = super::landing(dir).join(format!("{run}-image.png"));
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
@@ -1202,6 +1202,7 @@ async fn delivers(chat: &Chat, number: u64, made: &str) -> ((crate::store::RunRo
     };
     tell();
     let (picture, unlisted) = lands(&chat.project.folder.dir, &ran, made);
+    let picture = picture.unwrap();
     store.exported(ran.0.id.as_str(), "image", 0, 1, &picture, Default::default()).unwrap();
     tell();
     (ran, picture, unlisted)
@@ -1339,8 +1340,9 @@ fn a_saved_walk_that_cant_be_read_loses_no_picture() {
             let (status, refused) = chat.asks(reqwest::Method::DELETE, "warnings/unread", json!({})).await;
             assert!(status == 409 && refused["error"]["message"].as_str().unwrap().contains(&label), "{broken}: {status} {refused}");
             // Where the whole walk could be read, nothing keeps a file that no take of it is of.
-            assert!(!lands(&copy, &ran, &made).0.exists(), "{broken}");
+            assert!(lands(&copy, &ran, &made).0.is_none(), "{broken}");
             let (picture, unlisted) = lands(&dir, &ran, &made);
+            let picture = picture.unwrap();
             store.exported(row.id.as_str(), "image", 0, 1, &picture, Default::default()).unwrap();
             // A walk that went on in memory as its record broke hears of its run's end.
             let ended = super::Run { id: row.id.clone(), number: run, ..super::audit_tests::sample_run(RunStatus::Completed, None) };

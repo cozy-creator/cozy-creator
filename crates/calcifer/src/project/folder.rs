@@ -3180,7 +3180,9 @@ impl Folder {
                 match earlier {
                     Some(at) => {
                         let next = RunFile { id: rows[at].id.clone(), ..made.clone() };
-                        *old.borrow_mut() = vec![std::mem::replace(&mut rows[at], next).sha256];
+                        let earlier = std::mem::replace(&mut rows[at], next).sha256;
+                        // The same file once more, as its first landing was cut off: it stays.
+                        *old.borrow_mut() = Vec::from_iter(Some(earlier).filter(|earlier| earlier != digest));
                     }
                     None => rows.push(made.clone()),
                 }
