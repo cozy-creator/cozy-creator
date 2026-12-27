@@ -82,8 +82,8 @@ use crate::exec::schedule_opt::{
 use crate::exec::signs::Signs;
 use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, RamToLeaveFor,
-    StateSlot, StateSlotId,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam, RamForTensor, StateSlot,
+    StateSlotId,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::tensor_store::HostBytes;
@@ -1584,27 +1584,16 @@ impl Drop for LiveExecBackend {
 }
 
 fn to_host(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId) -> Result<u64, ExecError> {
-    to_host_ram(engine, store, handle, None)
-}
-
-/// Into RAM that is `reserved` for it, or else into what the store finds.
-fn to_host_ram(engine: &Engine, store: &mut DeviceTensorStore, handle: &DeviceTensorId, reserved: Option<RamToLeaveFor>) -> Result<u64, ExecError> {
     #[cfg(feature = "cuda")]
     if engine.is_cuda() {
         let failed = |at, e| map_strassen_err(at, handle.byte_len(), e);
         let cuda = engine.cuda_inner().map_err(|e| failed("host_ram_tier_evict", e))?;
         cuda.bind_thread_context().map_err(|e| failed("host_ram_tier_evict_ctx", e))?;
-        return match reserved {
-            Some(ram) => store.move_to_ram_cuda(cuda, handle, ram),
-            None => store.evict_to_host_ram_cuda(cuda, handle),
-        };
+        return store.evict_to_host_ram_cuda(cuda, handle);
     }
     #[cfg(not(feature = "cuda"))]
     let _ = engine;
-    match reserved {
-        Some(ram) => store.move_to_ram_cpu(handle, ram),
-        None => store.evict_to_host_ram_cpu(handle),
-    }
+    store.evict_to_host_ram_cpu(handle)
 }
 
 fn lacks_ram(moved: &Result<(), ExecError>) -> bool {
@@ -1872,21 +1861,17 @@ impl LiveExecBackend {
 
     /// Takes a tensor out of the store and into RAM. `None` if the computer has too little: there it is still.
     pub(crate) fn take_to_ram(&mut self, tensor: &DeviceTensorId) -> Option<InRam> {
-        if self.tensor_store.idle_bytes_on_device(tensor)? > 0 {
-            let ram = self.tensor_store.ram_to_leave_store_for(tensor)?;
-            let moved = to_host_ram(&self.engine, &mut self.tensor_store, tensor, Some(ram));
-            let moved = moved.inspect_err(|err| tracing::debug!("a saved chat doesn't leave for RAM: {err}")).ok()?;
-            self.stats.host_ram_evictions_total += 1;
-            self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moved);
-        }
-        let taken = self.tensor_store.take_from_ram(tensor);
+        let moves = self.tensor_store.idle_bytes_on_device(tensor)?;
+        let taken = self.tensor_store.take_to_ram(&self.engine, tensor)?;
+        self.stats.host_ram_evictions_total += u64::from(moves > 0);
+        self.stats.host_ram_evicted_bytes_total = self.stats.host_ram_evicted_bytes_total.saturating_add(moves);
         self.sync_tensor_store_stats();
-        taken
+        Some(taken)
     }
 
     /// See [`crate::exec::copies_ahead`].
     pub(crate) fn copy_ahead(&mut self, tensor: &DeviceTensorId) -> bool {
-        self.tensor_store.copy_ahead(&self.engine, tensor)
+        self.tensor_store.copy_ahead(&self.engine, tensor, false)
     }
 
     #[inline]

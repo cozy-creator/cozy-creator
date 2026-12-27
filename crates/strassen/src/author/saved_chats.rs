@@ -4,7 +4,7 @@
 //! same weights.
 //!
 //! They're the first to go when RAM is short, as they can be read again: the older point of a chat that has been saved again since, then the
-//! one used longest ago. They're in RAM only, never in a file, and go when their project is locked.
+//! one used longest ago. They're in page-locked RAM only, never in a file, and go when their project is locked.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, MutexGuard, Once},
@@ -21,8 +21,11 @@ use crate::exec::{
 
 /// A saved chat without its model.
 pub(crate) struct Chat {
+    /// Without its tokens and its state.
     pub entry: CachedPrefixEntry,
-    /// Which of [`Left::tensors`] it has. Several can have the same.
+    /// Which of [`Left::tensors`] its tokens are.
+    pub tokens: u64,
+    /// Which of them it has. Several can have the same.
     pub state: ModelState<u64>,
     /// A later point of the same chat is saved too, and its next question goes on from that.
     pub earlier: bool,
@@ -39,7 +42,7 @@ pub(crate) struct Left {
 impl Left {
     /// Lets go of the tensors that no chat has any more, and says how many bytes those were.
     fn lets_go(&mut self) -> usize {
-        let had: BTreeSet<u64> = self.chats.iter().flat_map(|chat| chat.state.values().copied()).collect();
+        let had: BTreeSet<u64> = self.chats.iter().flat_map(|chat| chat.state.values().copied().chain([chat.tokens])).collect();
         self.tensors.extract_if(.., |id, _| !had.contains(id)).map(|(_, tensor)| tensor.len()).sum()
     }
 
@@ -102,6 +105,7 @@ pub fn saved_chats_bytes() -> u64 {
 
 /// Drops them until `bytes` are free or none is left: copies first, then earlier points, then the one used longest ago. Returns how many are.
 pub fn drop_saved_chats(bytes: usize) -> usize {
+    let began = std::time::Instant::now();
     let mut freed = copies_ahead::free(bytes);
     let mut all = held(&LEFT);
     while freed < bytes && let Some(at) = (0..all.len()).min_by_key(|&at| all[at].next()) {
@@ -114,7 +118,7 @@ pub fn drop_saved_chats(bytes: usize) -> usize {
     if freed > 0 {
         // Else the allocator keeps it for a while, and the computer has no more free RAM than before.
         platform::heap::give_back();
-        tracing::info!("{} MiB of saved chats made way in RAM", freed >> 20);
+        tracing::info!(mib = freed >> 20, took_ms = began.elapsed().as_millis(), "saved chats made way in RAM");
     }
     freed
 }
@@ -141,10 +145,9 @@ pub fn forget_saved_chats(project: &str) -> usize {
 /// Leaves a chat of `project` with `bytes` of state, as a session does.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn leave_a_chat(project: &str, bytes: usize) {
-    let desc = crate::exec::graph::TensorDesc::contiguous([bytes], crate::exec::graph::DType::U8);
-    let tensor = InRam::zeros(desc, bytes, varena::global_pinned_host_budget()).expect("RAM for a chat");
+    let tensor = InRam::for_test(bytes, varena::global_pinned_host_budget()).expect("RAM for a chat");
     let entry = CachedPrefixEntry { authority_scope: Some(format!("project:{project}:chat")), last_used_seq: now(), ..Default::default() };
-    let chat = Chat { entry, state: ModelState::of_one(1), earlier: false };
+    let chat = Chat { entry, tokens: 1, state: ModelState::of_one(1), earlier: false };
     leave(Left { weights: [0; 32], chats: vec![chat], tensors: BTreeMap::from([(1, tensor)]) });
 }
 

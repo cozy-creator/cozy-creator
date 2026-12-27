@@ -1662,14 +1662,20 @@ impl AuthorSession {
             }
         }
         let mut chats = Vec::new();
-        for mut entry in entries {
+        for (mut entry, tokens) in entries.into_iter().zip((0..=u64::MAX).rev()) {
             let state = std::mem::take(&mut entry.state);
             let stuck: Vec<_> = state.values().filter(|tensor| !tensors.contains_key(&tensor.id())).cloned().collect();
             self.release_saved(&stuck);
-            if stuck.is_empty() {
-                let earlier = state.values().any(|tensor| earlier.contains(&tensor.id()));
+            let budget = self.backend.tensor_store().host_ram_budget();
+            let earlier = state.values().any(|tensor| earlier.contains(&tensor.id()));
+            if stuck.is_empty() && let Some(kept) = InRam::tokens(self.backend.engine(), &entry.tokens, budget, !earlier) {
+                // They're in the locked RAM only from here on.
+                std::hint::black_box(&mut entry.tokens).fill(0);
+                std::hint::black_box(&entry.tokens);
+                entry.tokens = Vec::new();
+                tensors.insert(tokens, kept);
                 let Ok(state) = state.map(|tensor| Ok::<_, std::convert::Infallible>(tensor.id()));
-                chats.push(Chat { entry, state, earlier });
+                chats.push(Chat { entry, tokens, state, earlier });
             }
         }
         self.note_earlier_points();
@@ -1708,7 +1714,10 @@ impl AuthorSession {
         }
         let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else { return };
         let (weights_revision, adapter_digest) = self.weights_revision_pair();
-        for Left { chats, tensors, .. } in saved_chats::take(&weights) {
+        for Left { mut chats, mut tensors, .. } in saved_chats::take(&weights) {
+            for chat in &mut chats {
+                chat.entry.tokens = tensors.remove(&chat.tokens).map_or_else(Vec::new, |kept| kept.as_tokens());
+            }
             let store = self.backend.tensor_store_mut();
             let tensors: BTreeMap<u64, DeviceTensorId> = tensors.into_iter().filter_map(|(id, tensor)| Some((id, store.put_in_ram(tensor).ok()?))).collect();
             tracing::info!("{} saved chats are back with their model", chats.len());
