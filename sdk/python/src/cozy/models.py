@@ -916,7 +916,6 @@ class Ideogram46GenerateRequest(TypedDict, total=False):
     seed: int | None
     steps: int | None
     edit_frame: None | Ideogram46GenerateEditFrame
-    mask: MediaInput | None
 
 
 class Ideogram46ImageEditFrame(TypedDict, total=False):
@@ -935,7 +934,6 @@ class Ideogram46ImageRequest(TypedDict, total=False):
     megapixels: Literal[1, 2, 4, 8, 16]
     seed: int | None
     edit_frame: None | Ideogram46ImageEditFrame
-    mask: MediaInput | None
 
 
 class Ideogram46QuantizeRequest(TypedDict, total=False):
