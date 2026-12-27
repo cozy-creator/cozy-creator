@@ -1260,6 +1260,21 @@ mod tests {
     }
 
     #[test]
+    fn a_transparent_cutout_holds_nothing_of_the_background() {
+        let (w, h, background) = (600usize, 450usize, [200u8, 30, 90]);
+        let distance = |i: usize| ((i % w) as f32 - 90.0).hypot((i / w) as f32 - 100.0);
+        // The network's background isn't quite 0.
+        let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(|i| ((60.0 - distance(i)) / 6.0).clamp(1e-6, 1.0)).collect()).unwrap();
+        let rgb = (0..w * h).flat_map(|i| if distance(i) < 60.0 { [20, 180, 60] } else { background }).collect();
+        let cutout = refine_foreground_rgb(RgbImage::new(w, h, rgb).unwrap(), &matte).unwrap();
+        for (i, pixel) in cutout.data.as_chunks::<3>().0.iter().enumerate().filter(|&(i, _)| matte.alpha_u8[i] == 0) {
+            assert_ne!(*pixel, background, "pixel {},{}", i % w, i / w);
+            // Beyond the disc, both windows and a square.
+            assert!(distance(i) < 60.0 + 48.0 + 192.0 || *pixel == [0; 3], "pixel {},{}", i % w, i / w);
+        }
+    }
+
+    #[test]
     fn bleed_foreground_rgb_fills_all_transparent_pixels_without_altering_foreground() {
         let (w, h) = (16usize, 16usize);
         let mut rgb = vec![0u8; w * h * 3];

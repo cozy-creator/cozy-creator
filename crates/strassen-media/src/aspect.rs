@@ -407,8 +407,12 @@ pub fn fit_video_canvas(
     }
 }
 
+/// The longest side that hardware decoders for H.264 take, by their makers' figures.
+const H264_LONGEST_SIDE: f64 = 4096.0;
+
 /// [`fit_video_canvas`] with SeedVR2's sizes: an `aspect_ratio` wider than 16:9 or taller than 9:16 keeps `tier`'s number of
-/// pixels, as upstream's `NaResize(mode="area")` does (at 1080p `21:9` -> `2200×942`, `4:1` -> `2880×720`).
+/// pixels, as upstream's `NaResize(mode="area")` does (at 1080p `21:9` -> `2200×942`, `4:1` -> `2880×720`), up to 4096 on the
+/// longer side (at 2160p `21:9` -> `4096×1756`).
 pub fn fit_video_canvas_by_area(
     width: usize,
     height: usize,
@@ -419,7 +423,7 @@ pub fn fit_video_canvas_by_area(
     let (tier_w, tier_h) = tier.canvas();
     match aspect_ratio.map(|(aw, ah)| (f64::from(aw), f64::from(ah))) {
         Some((aw, ah)) if aw.max(ah) / aw.min(ah) > tier_w as f64 / tier_h as f64 => {
-            let scale = ((tier_w * tier_h) as f64 / (aw * ah)).sqrt();
+            let scale = ((tier_w * tier_h) as f64 / (aw * ah)).sqrt().min(H264_LONGEST_SIDE / aw.max(ah));
             let canvas = (round_even(aw * scale), round_even(ah * scale));
             Ok((fit_inside(width, height, canvas), canvas))
         }
@@ -551,13 +555,17 @@ mod tests {
             ((854, 480), (1920, 480))
         );
         // By area only what is wider or taller than the tier, and only where a ratio is asked for.
-        let hd = ResolutionTier::R1080p;
-        for (source, ratio, fitted, canvas) in [
-            ((480, 270), (21, 9), (1674, 942), (2200, 942)),
-            ((480, 270), (4, 1), (1280, 720), (2880, 720)),
-            ((270, 480), (1, 4), (720, 1280), (720, 2880)),
+        let (hd, uhd) = (ResolutionTier::R1080p, ResolutionTier::R2160p);
+        for (source, tier, ratio, fitted, canvas) in [
+            ((480, 270), hd, (21, 9), (1674, 942), (2200, 942)),
+            ((480, 270), hd, (4, 1), (1280, 720), (2880, 720)),
+            ((270, 480), hd, (1, 4), (720, 1280), (720, 2880)),
+            ((480, 270), ResolutionTier::R1440p, (4, 1), (1706, 960), (3840, 960)),
+            ((480, 270), uhd, (21, 9), (3122, 1756), (4096, 1756)),
+            ((480, 270), uhd, (4, 1), (1820, 1024), (4096, 1024)),
+            ((270, 480), uhd, (1, 4), (1024, 1820), (1024, 4096)),
         ] {
-            assert_eq!(fit_video_canvas_by_area(source.0, source.1, hd, Some(ratio)).unwrap(), (fitted, canvas), "{ratio:?}");
+            assert_eq!(fit_video_canvas_by_area(source.0, source.1, tier, Some(ratio)).unwrap(), (fitted, canvas), "{tier:?} {ratio:?}");
         }
         for ratio in [None, Some((16, 9)), Some((4, 3)), Some((1, 1)), Some((3, 4)), Some((9, 16))] {
             for (w, h) in [(832, 480), (480, 832), (960, 240)] {
