@@ -45,7 +45,7 @@ use crate::yield_gate::StepYieldGate;
 
 use super::{
     AttentionPolicyRequest, HandleRecord, LaneState, LlmLogitFilter, MemoryPhase, MemorySnapshot,
-    NEXT_REQUEST_NONCE, RequestHost, RequestTransferTotals, RoomBeside, UlyssesTransport,
+    NEXT_REQUEST_NONCE, RequestHost, RequestTransferTotals, UlyssesTransport,
 };
 
 // ============================================================================
@@ -1387,17 +1387,6 @@ impl RequestHost for SessionRequestHost<'_> {
         Ok(Some(results))
     }
 
-    fn room_beside(&mut self, graph: &OpGraph, wanted: u64) -> AuthorResult<RoomBeside> {
-        let (whole, missing) = self.session.whole_bytes(graph)?;
-        let on_card = self.session.request_spec().hw_budget.effective_cap_bytes().saturating_sub(whole);
-        let needed = missing.saturating_add(wanted);
-        if on_card >= wanted && self.speculative_vram_headroom_bytes().is_none_or(|free| free < needed) {
-            self.memory_phase(MemoryPhase::PreDecode { min_free_bytes: needed, aggressive: false });
-        }
-        let now = self.speculative_vram_headroom_bytes().map_or(on_card, |free| free.saturating_sub(missing).min(on_card));
-        Ok(RoomBeside { on_card, now, in_ram: varena::most_pinned_host_bytes() })
-    }
-
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -2620,6 +2609,10 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::MayGoInParts(yes) => {
+                self.session.may_go_in_parts = yes;
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,

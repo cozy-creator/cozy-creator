@@ -88,6 +88,10 @@ pub const RENTAL_PROVIDER_PREFIXES: &[&str] = &["RUNPOD_TCP_PORT_", "VAST_TCP_PO
 /// Prefixes owned by Cozy whose unread variables produce one `"ignoring X"` warning.
 pub const COZY_ENV_PREFIXES: &[&str] = &["COZY_", "TENSORHUB_", "TENSORFS_", "STRASSEN_"];
 
+/// Opt-in GPU memory hygiene environment variables permitted through daemon sanitization and
+/// forwarded into spawned runtime workers (`var-052`).
+pub const RUNTIME_HYGIENE_ENV: &[&str] = &["COZY_ZERO_VRAM_ON_FREE"];
+
 /// OS-standard environment variables allowed inside Unix daemons (`cozy calcifer`,
 /// `cozy machine serve`). Proxies (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`),
 /// `SSL_CERT_*`, `HF_TOKEN`, `CIVITAI_TOKEN`, `TENSORFS_*`, `STRASSEN_*`, `CUDNN_*`, `NCCL_*`,
@@ -113,6 +117,7 @@ const UNIX_DAEMON_ALLOWLIST: &[&str] = &[
     "DYLD_LIBRARY_PATH",
     "DYLD_FALLBACK_LIBRARY_PATH",
     "CUDA_PATH",
+    "COZY_ZERO_VRAM_ON_FREE",
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "RUST_LOG",
@@ -152,6 +157,7 @@ const WINDOWS_DAEMON_ALLOWLIST: &[&str] = &[
     "TMP",
     "TMPDIR",
     "CUDA_PATH",
+    "COZY_ZERO_VRAM_ON_FREE",
     "RUST_LOG",
 ];
 
@@ -285,7 +291,8 @@ pub fn sanitize_daemon_process(role: &str, rental: bool) -> Result<Vec<String>, 
     let raw: BTreeMap<String, String> = std::env::vars().collect();
     check_retired_security_env_in(&raw)?;
     let warnings = ignored_env_warnings(&raw, role, |name| {
-        rental && RENTAL_ENV.iter().any(|(var, _)| *var == name)
+        (rental && RENTAL_ENV.iter().any(|(var, _)| *var == name))
+            || RUNTIME_HYGIENE_ENV.contains(&name)
     });
     #[cfg(unix)]
     {
@@ -324,6 +331,7 @@ mod tests {
             ("LC_ALL".into(), "C.UTF-8".into()),
             ("XDG_RUNTIME_DIR".into(), "/run/user/1000".into()),
             ("CUDA_PATH".into(), "/usr/local/cuda".into()),
+            ("COZY_ZERO_VRAM_ON_FREE".into(), "1".into()),
             ("HTTP_PROXY".into(), "http://evil:8080".into()),
             ("HTTPS_PROXY".into(), "http://evil:8080".into()),
             ("SSL_CERT_FILE".into(), "/tmp/evil.pem".into()),
@@ -349,6 +357,24 @@ mod tests {
         assert!(local_clean.contains_key("LC_ALL"));
         assert!(local_clean.contains_key("XDG_RUNTIME_DIR"));
         assert!(local_clean.contains_key("CUDA_PATH"));
+        assert_eq!(
+            local_clean.get("COZY_ZERO_VRAM_ON_FREE").map(String::as_str),
+            Some("1")
+        );
+        let win_clean = daemon_environment(&source, true, false);
+        assert_eq!(
+            win_clean.get("COZY_ZERO_VRAM_ON_FREE").map(String::as_str),
+            Some("1")
+        );
+        assert!(
+            ignored_env_warnings(
+                &BTreeMap::from([("COZY_ZERO_VRAM_ON_FREE".into(), "1".into())]),
+                "machine",
+                |name| RUNTIME_HYGIENE_ENV.contains(&name),
+            )
+            .is_empty(),
+            "COZY_ZERO_VRAM_ON_FREE must not trigger an ignoring warning"
+        );
         for stripped in [
             "HTTP_PROXY",
             "HTTPS_PROXY",

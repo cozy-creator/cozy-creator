@@ -10,23 +10,22 @@ use std::sync::Arc;
 use cozy_model_catalog::models::qwen_image_2::{
     GenerateInput, GenerateTurboInput, ImageInput, SPEC as QWEN_IMAGE_2_SPEC, UpscaleInput,
 };
-use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use qwen_lm::qwen3_vl;
 use serde::{Deserialize, Serialize};
 use strassen::Error;
-use strassen::adapter::{InferenceProfile, has_outlier_key_gain};
+use strassen::adapter::InferenceProfile;
 use strassen::author::CheckpointWeightStore;
 use strassen::prelude::*;
 use strassen_components::vae::{
-    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_bf16,
+    QWEN2_VAE_SCALE_FACTOR, QwenImage21VaeConfig, mount_qwen_image_vae_fp16,
     postprocess_decoded_nchw_f32, qwen_image_vae_decode_packed_on_request,
     qwen_image_vae_encode_packed_on_request,
 };
 use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
-    settle_pure_outpaint,
+    outpaint_paste_allowed, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
     ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -41,12 +40,12 @@ use strassen_model::prepare::positive_steps;
 use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
     ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
-    ImageDitRequestInput, ImageDitResolvedLayout, ModelError, PDD_SLOT, PddPlan,
-    StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
-    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    apply_in_place_edit_snapback_rgba8, image_dit_package, load_full_res_edit_snapback_source,
-    plan_image_dit_geometry, preserve_outpaint_rgba8, resolve_prepared_or,
-    should_apply_in_place_edit_snapback, vae_slot_mount, validate_ref_grids_tokens,
+    ImageDitRequestInput, ImageDitResolvedLayout, InPlaceEditSnapback, ModelError, PDD_SLOT,
+    PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, catalog_edit_frame,
+    detect_outlier_qk_norm_layers, image_dit_package, maybe_apply_in_place_edit_snapback_rgba8,
+    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
+    validate_compressed_ref_grids_and_offset,
 };
 
 use crate::model::{
@@ -461,42 +460,27 @@ impl Qwen2PrefixOptPolicy {
     }
 }
 
-/// Conservative estimate of resident Qwen-Image 2.1 DiT weights + active step working VRAM +
-/// KV arena/staging headroom so `KvCacheConfig.vram_budget_bytes` preserves resident DiT weights
-/// on 24–32 GiB GPUs (for both BF16 and INT8/FP8 checkpoints) and streams cleanly via Tier 1
-/// (`PinnedHost`) / Tier 2 (`Disk`) under tight 6–12 GiB VRAM caps (`cr-612` / `FIR-549`).
-fn estimate_qwen2_dit_working_bytes(
+/// Reserve exact mounted DiT weight bytes (`req.slot_weight_bytes(DIT_SLOT)`) plus active step
+/// activation & KV staging headroom so `KvCacheConfig.vram_budget_bytes` preserves resident DiT
+/// weights on 24–32 GiB GPUs (BF16 and INT8/FP8 alike) and streams cleanly via Tier 1
+/// (`PinnedHost`) / Tier 2 (`Disk`) under tight 6–12 GiB VRAM caps (`cr-612` / `cr-657`).
+fn qwen2_kv_cache_working_bytes(
+    dit_weight_bytes: u64,
     cfg: &QwenImage2Config,
     prefix_len: usize,
     target_len: usize,
-    sample_to_q_bytes: Option<u64>,
 ) -> u64 {
     let d = cfg.hidden_dim();
     let ff = cfg.mlp_hidden_dim();
-    let layers = cfg.num_layers as u64;
-    let per_layer_params = 4 * d * d + 3 * d * ff;
-    // Derive actual bytes-per-param (x100) from the mounted `to_q.weight` so BF16 (~2.0 B/param,
-    // ~15 GiB total) is never underestimated while INT8/FP8 (~1.15 B/param, ~8.2 GiB) and 4-bit
-    // checkpoints unlock full Tier 0 VRAM residency. Fall back conservatively to BF16 (205).
-    let sample_params = d.saturating_mul(d).max(1);
-    let bpp_x100 = sample_to_q_bytes
-        .filter(|&b| b > 0)
-        .map_or(205u64, |b| {
-            let measured = b.saturating_mul(100).div_ceil(sample_params);
-            // Add 15% overhead for quantization scales/headers, shared embeddings, and norms.
-            measured.saturating_mul(115).div_ceil(100).clamp(60, 240)
-        });
-    let dit_weights_bytes = layers
-        .saturating_mul(per_layer_params)
-        .saturating_mul(bpp_x100)
-        / 100;
     let active_rows = prefix_len.max(target_len) as u64;
-    let act_bytes = active_rows.saturating_mul(d).saturating_mul(8)
-        + active_rows.saturating_mul(ff).saturating_mul(4);
+    let act_bytes = active_rows
+        .saturating_mul(d)
+        .saturating_mul(8)
+        .saturating_add(active_rows.saturating_mul(ff).saturating_mul(4));
     // ~18 B/elem active KV headroom: arena copy (4 B) + BF16 read (4 B) + SDPA concat (4 B) +
     // 2 rotating staging slots (4–6 B).
     let kv_active_bytes = (prefix_len as u64).saturating_mul(d).saturating_mul(18);
-    let base = dit_weights_bytes
+    let base = dit_weight_bytes
         .saturating_add(act_bytes)
         .saturating_add(kv_active_bytes);
     base.saturating_add(base / 10)
@@ -532,23 +516,14 @@ pub fn detect_qwen2_outlier_qk_layers(
     slot: &str,
     num_layers: usize,
 ) -> Vec<usize> {
-    let mut layers = Vec::new();
-    if num_layers > 0 {
-        layers.push(0);
-    }
-    for i in 1..num_layers {
-        let is_outlier = ["norm_q", "norm_k"].iter().any(|norm| {
-            let key = format!("transformer_blocks.{i}.attn.{norm}.weight");
-            store
-                .read_f32(slot, &key)
-                .ok()
-                .is_some_and(|vals| has_outlier_key_gain(&vals))
-        });
-        if is_outlier {
-            layers.push(i);
-        }
-    }
-    layers
+    detect_outlier_qk_norm_layers(
+        store,
+        slot,
+        "transformer_blocks",
+        num_layers,
+        &["norm_q", "norm_k"],
+        true,
+    )
 }
 
 fn resolve_qwen2_attention(req: &Request<'_>) -> DenseAttention {
@@ -720,13 +695,9 @@ async fn denoise_by_block<'r>(
         .with_encrypt_disk(policy.kv_encrypt_disk)
         .with_staging_slots(2);
     if effective_vram > 0 && policy.kv_policy == KvResidencyPolicy::Auto {
-        let sample_to_q_bytes = req.weight_bytes(None, "transformer_blocks.0.attn.to_q.weight");
-        let working_bytes = estimate_qwen2_dit_working_bytes(
-            cfg,
-            joint.prefix_len,
-            joint.target_len,
-            sample_to_q_bytes,
-        );
+        let dit_weight_bytes = req.slot_weight_bytes(DIT_SLOT)?;
+        let working_bytes =
+            qwen2_kv_cache_working_bytes(dit_weight_bytes, cfg, joint.prefix_len, joint.target_len);
         kv_cfg = kv_cfg.with_vram_budget(effective_vram.saturating_sub(working_bytes));
     }
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
@@ -965,9 +936,6 @@ fn decode_qwen2_resume_checkpoint(
             detail: format!("checkpoint turbo/seed ({}, {}) != request ({}, {})", ckpt.meta.turbo, ckpt.meta.seed, layout.turbo, layout.seed),
         });
     }
-    let raw_ref_tokens = validate_ref_grids_tokens(
-        &ckpt.meta.ref_grids, layout.references.len(), QWEN2_MAX_REFERENCES, 1, QWEN2_IMG_TOKENS_PER_SLOT, op,
-    )?;
     if ckpt.meta.ref_spatial_offsets.len() > ckpt.meta.ref_grids.len() {
         return Err(AuthorError::InvalidShape {
             op: op.into(),
@@ -978,14 +946,17 @@ fn decode_qwen2_resume_checkpoint(
             ),
         });
     }
-    let total_ref_tokens = match ckpt.meta.ref_compressed_coords.as_deref() {
-        Some(compressed) => validate_compressed_ref_coords(&ckpt.meta.ref_grids, compressed, 1)
-            .map_err(|e| AuthorError::InvalidShape {
-                op: op.into(),
-                detail: e.to_string(),
-            })?,
-        None => raw_ref_tokens,
-    };
+    let total_ref_tokens = validate_compressed_ref_grids_and_offset(
+        &ckpt.meta.ref_grids,
+        layout.references.len(),
+        QWEN2_MAX_REFERENCES,
+        1,
+        QWEN2_IMG_TOKENS_PER_SLOT,
+        ckpt.meta.ref_compressed_coords.as_deref(),
+        None,
+        (0, 0),
+        op,
+    )?;
     let text_seq_exp = ckpt.meta.text_seq_len;
     let latent = ckpt.take_host_tensor("latent", &[1, target_len, packed_in_ch], TensorDtypeCheck::Exact(DType::F32))?;
     let (prompt_embeds, prompt_seq) = ckpt.take_seq_host_tensor(
@@ -1337,24 +1308,47 @@ async fn run_qwen2_entrypoint<'r>(
         let (width, height) = (picture.width() as usize, picture.height() as usize);
         keep_outline(&mut rgba, (out_w as usize, out_h as usize), &picture.to_rgba8()?, (width, height))?;
     } else if interior_preserve_post {
-        rgba = preserve_outpaint_rgba8(
-            rgba, out_w, out_h, outpaint_mask.as_deref(), edit_source.as_ref(), "qwen_image_2::edit_preserve",
-        )?;
-    } else if should_apply_in_place_edit_snapback(
-        layout.has_edit_target,
-        layout.upscale,
-        interior_preserve_post,
-        layout.edit_frame,
-        !layout.references.is_empty(),
-    ) {
-        let src = load_full_res_edit_snapback_source(
+        if let (Some(mask), Some(canvas), Some(frame), Some(source)) = (
+            outpaint_mask.as_deref(),
+            edit_source.as_ref(),
+            layout.edit_frame.as_ref(),
+            layout.references.first(),
+        ) {
+            let paste = if source.src_width > 0 && source.src_height > 0 {
+                outpaint_paste_allowed(
+                    Some(mask),
+                    frame,
+                    source.src_width,
+                    source.src_height,
+                    out_w,
+                    out_h,
+                )
+            } else {
+                true
+            };
+            paste_original_rgba8(&mut rgba, canvas, mask, paste).map_err(|e| {
+                AuthorError::InvalidOp {
+                    op: "qwen_image_2::paste_original".into(),
+                    detail: e.to_string(),
+                }
+            })?;
+        }
+    } else {
+        rgba = maybe_apply_in_place_edit_snapback_rgba8(
             req,
-            &layout.references[0].artifact_id,
-            layout.edit_frame,
-            "qwen_image_2::edit_snapback",
+            rgba,
+            out_w,
+            out_h,
+            InPlaceEditSnapback {
+                has_edit_target: layout.has_edit_target,
+                upscale: layout.upscale,
+                interior_preserve: interior_preserve_post,
+                edit_frame: layout.edit_frame,
+                primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
+                model_label: "qwen-image-2",
+            },
         )
         .await?;
-        rgba = apply_in_place_edit_snapback_rgba8(&src, rgba, out_w, out_h, "qwen-image-2")?;
     }
 
     tracing::info!(
@@ -1387,9 +1381,6 @@ async fn run_qwen2_entrypoint<'r>(
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage` (0 Raw JSON!)
 // ============================================================================
 
-fn catalog_edit_frame(f: &CatalogEditFrame) -> EditFrame {
-    EditFrame::rect(f.x, f.y, f.w, f.h).with_preserve_interior(f.preserve_interior)
-}
 fn qwen2_from_generate(i: &GenerateInput) -> ImageDitRequestInput {
     ImageDitRequestInput::for_prompt(i.prompt.clone(), i.aspect_ratio.clone(), Some(i.megapixels), i.seed, false, i.edit_frame.as_ref().map(catalog_edit_frame))
 }
@@ -1698,7 +1689,7 @@ fn qwen_image_vae_mount() -> CustomSlotMountFn {
             .map_err(|e| ModelError::Weights(format!("Qwen-Image VAE component `{comp}`: {e}")))?;
         let vae_cfg = QwenImage21VaeConfig::from_config(vae_comp)
             .map_err(|e| ModelError::Weights(format!("invalid Qwen-Image VAE config in `{comp}`: {e}")))?;
-        mount_qwen_image_vae_bf16(store, slot, Arc::clone(&ckpt), comp)
+        mount_qwen_image_vae_fp16(store, slot, Arc::clone(&ckpt), comp)
             .map_err(|e| ModelError::Weights(format!("mount Qwen-Image VAE slot `{slot}`: {e}")))?;
         Ok(vae_cfg)
     });
@@ -3183,15 +3174,13 @@ mod tests {
         assert_eq!(stats.refs_compressed, 1);
         assert!(out_f32.iter().all(|v| v.is_finite()));
 
-        // Verify working-bytes estimator accurately distinguishes BF16 vs INT8 checkpoints and
-        // `memory_phase` honors `hw_budget.vram_cap_bytes`.
+        // Verify `req.slot_weight_bytes(DIT_SLOT)` + `qwen2_kv_cache_working_bytes` accurately
+        // distinguishes BF16 vs INT8 footprints and `memory_phase` honors `hw_budget.vram_cap_bytes`.
         let base = QwenImage2Config::base_21();
-        let d_sq = base.hidden_dim() * base.hidden_dim();
-        let w_int8 = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, Some(d_sq));
-        let w_bf16 = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, Some(d_sq * 2));
-        let w_fallback = estimate_qwen2_dit_working_bytes(&base, 16_384, 4_096, None);
-        assert!(w_bf16 > w_int8 + 5 * (1u64 << 30), "BF16 estimate ({w_bf16}) must exceed INT8 ({w_int8}) by >5 GiB");
-        assert!(w_fallback >= w_int8 + 4 * (1u64 << 30), "missing weight probe must fall back conservatively");
+        let w_int8 = qwen2_kv_cache_working_bytes(8 * (1u64 << 30), &base, 16_384, 4_096);
+        let w_bf16 = qwen2_kv_cache_working_bytes(15 * (1u64 << 30), &base, 16_384, 4_096);
+        assert!(w_bf16 > w_int8 + 7 * (1u64 << 30), "BF16 working bytes ({w_bf16}) must exceed INT8 ({w_int8}) by >7 GiB");
+        assert!(w_int8 > 6 * (1u64 << 30), "INT8 working bytes must exceed 6 GiB cap so KV spills off VRAM");
 
         let cap = 6 * (1u64 << 30);
         let (mut capped_host, _) = make_cpu_host_with_proj(Some(cap));
@@ -3200,15 +3189,16 @@ mod tests {
             vram_cap_bytes: Some(cap),
             ..Default::default()
         });
-        let snap = capped_host
+        let (snap, slot_bytes) = capped_host
             .run_request(&mut env2, 1, |req| {
                 Box::pin(async move {
                     req.sync_compute()?;
-                    Ok(req.memory_phase(MemoryPhase::Inspect))
+                    Ok((req.memory_phase(MemoryPhase::Inspect), req.slot_weight_bytes(DIT_SLOT)?))
                 })
             })
             .unwrap();
         assert_eq!(snap.vram_budget_bytes, cap);
+        assert!(slot_bytes > 0, "mounted DIT_SLOT must report positive exact weight bytes");
     }
 
     #[test]

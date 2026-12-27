@@ -1108,7 +1108,7 @@ async fn cancel(State(m): State<Machine>, Path(id): Path<String>, headers: Heade
 }
 
 /// `DELETE /v1/runs/{id}/artifacts`: immediately unlinks all output/input blobs, results, staging,
-/// scratch, in-memory triage, and journal rows for terminal run `id` owned by the caller.
+/// scratch, in-memory triage, and journal rows for terminal run `id` owned by the caller, and what's held of it for reuse.
 async fn delete_run_artifacts(
     State(m): State<Machine>,
     Path(id): Path<String>,
@@ -1119,7 +1119,7 @@ async fn delete_run_artifacts(
     m.require_scope_unlocked(&headers, &caller)?;
     run_id(&id)?;
     let actor = caller.actor;
-    m.call(move |runs| runs.purge_artifacts(actor, &id)).await?;
+    m.call(move |runs| runs.purge_artifacts(actor, &id, true)).await?;
     crate::activity::status_changed();
     Ok(StatusCode::NO_CONTENT.into_response())
 }

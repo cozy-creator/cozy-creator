@@ -204,38 +204,15 @@ fn apply_separable_rgb8(
     dst
 }
 
-/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
-pub fn resize_lanczos3_plane_u8(
+fn apply_separable_plane_u8(
     src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst_w: usize,
-    dst_h: usize,
+    (src_w, src_h): (usize, usize),
+    (dst_w, dst_h): (usize, usize),
+    wx: &AxisWeights,
+    wy: &AxisWeights,
     rounding: RoundingMode,
-) -> Result<Vec<u8>> {
-    let expected_src = src_w
-        .checked_mul(src_h)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 src overflow".into()))?;
-    let horiz_len = src_h
-        .checked_mul(dst_w)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 horiz overflow".into()))?;
-    let dst_len = dst_h
-        .checked_mul(dst_w)
-        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 dst overflow".into()))?;
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
-        return Err(MediaError::Geometry(format!(
-            "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
-            src.len()
-        )));
-    }
-    if src_w == dst_w && src_h == dst_h {
-        return Ok(src.to_vec());
-    }
-
-    let wx = build_lanczos3_axis_weights(src_w, dst_w);
-    let wy = build_lanczos3_axis_weights(src_h, dst_h);
-
-    let mut horiz = vec![0.0_f64; horiz_len];
+) -> Vec<u8> {
+    let mut horiz = vec![0.0_f64; src_h * dst_w];
     horiz
         .par_chunks_mut(dst_w)
         .enumerate()
@@ -253,7 +230,7 @@ pub fn resize_lanczos3_plane_u8(
             }
         });
 
-    let mut dst = vec![0u8; dst_len];
+    let mut dst = vec![0u8; dst_h * dst_w];
     dst.par_chunks_mut(dst_w)
         .enumerate()
         .for_each(|(r, drow)| {
@@ -268,7 +245,88 @@ pub fn resize_lanczos3_plane_u8(
                 *out_px = rounding.round_f64_to_u8(acc);
             }
         });
-    Ok(dst)
+    dst
+}
+
+/// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for a single `u8` plane.
+pub fn resize_lanczos3_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 src overflow".into()))?;
+    let _horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 horiz overflow".into()))?;
+    let _dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_lanczos3_plane_u8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_lanczos3_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_lanczos3_axis_weights(src_w, dst_w);
+    let wy = build_lanczos3_axis_weights(src_h, dst_h);
+    Ok(apply_separable_plane_u8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
+}
+
+/// Separable bilinear resize (strictly non-negative, monotone non-ringing tent kernel matching
+/// PIL `Image.Resampling.BILINEAR`) for a single `u8` plane such as an RGBA alpha matte.
+pub fn resize_bilinear_plane_u8(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    rounding: RoundingMode,
+) -> Result<Vec<u8>> {
+    let expected_src = src_w
+        .checked_mul(src_h)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 src overflow".into()))?;
+    let _horiz_len = src_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 horiz overflow".into()))?;
+    let _dst_len = dst_h
+        .checked_mul(dst_w)
+        .ok_or_else(|| MediaError::Geometry("resize_bilinear_plane_u8 dst overflow".into()))?;
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src.len() != expected_src {
+        return Err(MediaError::Geometry(format!(
+            "resize_bilinear_plane_u8 invalid dims: src={src_w}x{src_h} (len={}), dst={dst_w}x{dst_h}",
+            src.len()
+        )));
+    }
+    if src_w == dst_w && src_h == dst_h {
+        return Ok(src.to_vec());
+    }
+
+    let wx = build_bilinear_axis_weights(src_w, dst_w);
+    let wy = build_bilinear_axis_weights(src_h, dst_h);
+    Ok(apply_separable_plane_u8(
+        src,
+        (src_w, src_h),
+        (dst_w, dst_h),
+        &wx,
+        &wy,
+        rounding,
+    ))
 }
 
 /// Separable Lanczos-3 resize (`a = 3`, matching PIL `Image.Resampling.LANCZOS`) for packed RGB8.
@@ -991,10 +1049,14 @@ pub fn resize_area_chw_f32(
             (x0, x1)
         })
         .collect();
-    for c in 0..channels {
-        let s_base = c * src_h * src_w;
-        let o_base = c * dst_h * dst_w;
-        for (dy, &(y0, y1)) in y_bounds.iter().enumerate() {
+    out.par_chunks_mut(dst_w)
+        .enumerate()
+        .for_each(|(row_idx, out_row)| {
+            let c = row_idx / dst_h;
+            let dy = row_idx % dst_h;
+            let (y0, y1) = y_bounds[dy];
+            let s_base = c * src_h * src_w;
+            let row_count = y1 - y0;
             for (dx, &(x0, x1)) in x_bounds.iter().enumerate() {
                 let mut sum = 0.0_f64;
                 for sy in y0..y1 {
@@ -1003,11 +1065,10 @@ pub fn resize_area_chw_f32(
                         sum += f64::from(v);
                     }
                 }
-                let area = ((y1 - y0) * (x1 - x0)) as f64;
-                out[o_base + dy * dst_w + dx] = (sum / area) as f32;
+                let area = (row_count * (x1 - x0)) as f64;
+                out_row[dx] = (sum / area) as f32;
             }
-        }
-    }
+        });
     Ok(out)
 }
 
@@ -2310,5 +2371,82 @@ mod tests {
         let constant = vec![0.37_f32; 8 * 8];
         let up = resize_bilinear_planes_f32(&constant, 1, 8, 8, 25, 31).unwrap();
         assert!(up.iter().all(|&v| (v - 0.37).abs() < 1e-6));
+    }
+
+    #[test]
+    fn resize_bilinear_plane_u8_is_monotone_without_lanczos_ghost_rings() {
+        // Sharp 32x32 cutout (solid 255 square [10..22, 10..22], 0 exterior) upscaled 4x to 128x128.
+        let (sw, sh, dw, dh) = (32usize, 32usize, 128usize, 128usize);
+        let mut mask = vec![0u8; sw * sh];
+        for y in 10..22 {
+            for x in 10..22 {
+                mask[y * sw + x] = 255;
+            }
+        }
+        let lanczos =
+            resize_lanczos3_plane_u8(&mask, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero)
+                .unwrap();
+        let bilinear =
+            resize_bilinear_plane_u8(&mask, sw, sh, dw, dh, RoundingMode::HalfAwayFromZero)
+                .unwrap();
+
+        // Confirm Lanczos-3 exhibits positive ghost rings well outside the square (8..12 px away)
+        // and dips below 255 inside the opaque region, whereas bilinear is strictly monotone.
+        let far_exterior_y = 64;
+        assert!(
+            (28..36).any(|x| lanczos[far_exterior_y * dw + x] > 0),
+            "expected Lanczos-3 positive ghost ring outside sharp cutout"
+        );
+        for y in 0..dh {
+            for x in 0..dw {
+                let v = bilinear[y * dw + x];
+                // Strictly zero beyond the 1-src-px (4 dst px) edge band around [40..88].
+                if !(38..90).contains(&x) || !(38..90).contains(&y) {
+                    assert_eq!(v, 0, "bilinear alpha leaked ghost ring {v} at ({x},{y})");
+                }
+                // Strictly 255 inside the opaque interior [42..86].
+                if (42..86).contains(&x) && (42..86).contains(&y) {
+                    assert_eq!(v, 255, "bilinear alpha dipped to {v} inside opaque core ({x},{y})");
+                }
+            }
+        }
+        // Horizontal row across the left edge is monotonically non-decreasing.
+        let row = &bilinear[64 * dw..64 * dw + 64];
+        for w in row.windows(2) {
+            assert!(w[0] <= w[1], "bilinear ramp not monotone: {} > {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn resize_area_chw_f32_rayon_matches_serial_reference_bit_for_bit() {
+        let (ch, sh, sw, dh, dw) = (3usize, 47usize, 63usize, 19usize, 29usize);
+        let src: Vec<f32> = (0..(ch * sh * sw))
+            .map(|i| ((i * 73 + 17) % 1009) as f32 / 504.0 - 1.0)
+            .collect();
+        let got = resize_area_chw_f32(&src, ch, sh, sw, dh, dw).unwrap();
+        assert_eq!(got.len(), ch * dh * dw);
+        for c in 0..ch {
+            for dy in 0..dh {
+                let y0 = (dy * sh) / dh;
+                let y1 = ((dy + 1) * sh).div_ceil(dh).max(y0 + 1).min(sh);
+                for dx in 0..dw {
+                    let x0 = (dx * sw) / dw;
+                    let x1 = ((dx + 1) * sw).div_ceil(dw).max(x0 + 1).min(sw);
+                    let mut sum = 0.0_f64;
+                    for sy in y0..y1 {
+                        for sx in x0..x1 {
+                            sum += f64::from(src[(c * sh + sy) * sw + sx]);
+                        }
+                    }
+                    let want = (sum / ((y1 - y0) * (x1 - x0)) as f64) as f32;
+                    let actual = got[(c * dh + dy) * dw + dx];
+                    assert_eq!(
+                        actual.to_bits(),
+                        want.to_bits(),
+                        "bit mismatch at ({c},{dy},{dx})"
+                    );
+                }
+            }
+        }
     }
 }

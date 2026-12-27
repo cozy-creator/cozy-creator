@@ -49,10 +49,10 @@ use crate::exec::executor::{
     export_bound_outputs, outputs_leave, refuse_away_from_its_place, release_exported_device_outputs,
 };
 use crate::exec::graph::{
-    AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
-    GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
-    OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
-    staged_bytes,
+    AttentionMask, AttnBiasKind, AttnSegKind, CausalPadding, DType, ElementwiseOp, FfnAct,
+    FramesBefore, GGML_WEIGHT_TAIL_BYTES, GateMode, GraphFingerprint, Layout, MoeExpertWeights,
+    NodeId, NormKind, OpGraph, OpKind, OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc,
+    ValId, WeightEncoding, WeightRef, causal_conv3d_shapes, staged_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -9087,23 +9087,48 @@ fn ggml_float_type(context: &str, dtype: DType) -> Result<i32, ExecError> {
         })
 }
 
-/// The convolution of an [`OpKind::CausalConv3d`], from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
-fn causal_conv3d_reference(
+/// The padding of an [`OpKind::CausalConv3d`], from its definition: `x`, `[N, T, H, W, C]`, becomes `[n, t, h, w, c]`.
+fn causal_pad3d_reference(x: &[f32], x_shape: &[usize], [n, t, h, w, c]: [usize; 5], given: Option<&[f32]>, padding: CausalPadding) -> Vec<f32> {
+    let (&[_, tx, hx, wx, _], [left, _, top, _]) = (x_shape, padding.edges) else { unreachable!("bound as [N, T, H, W, C]") };
+    let front = t - tx;
+    // One pixel beyond an edge is the second one inside it, or nothing.
+    let inside = |at: usize, before: usize, size: usize| {
+        let mirrored = at.abs_diff(before);
+        let mirrored = if mirrored < size { mirrored } else { 2 * (size - 1) - mirrored };
+        (padding.mirror || (before..before + size).contains(&at)).then_some(mirrored)
+    };
+    let mut out = Vec::with_capacity(n * t * h * w * c);
+    for at in 0..n * t * h * w {
+        let (at, wo) = (at / w, at % w);
+        let (at, ho) = (at / h, at % h);
+        let (n, to) = (at / t, at % t);
+        if let (Some(given), true) = (given, to < front) {
+            let pixel = (((n * front + to) * h + ho) * w + wo) * c;
+            out.extend_from_slice(&given[pixel..pixel + c]);
+            continue;
+        }
+        let ti = if padding.before == FramesBefore::First { Some(to.saturating_sub(front)) } else { to.checked_sub(front) };
+        match (ti, inside(ho, top, hx), inside(wo, left, wx)) {
+            (Some(ti), Some(hi), Some(wi)) => {
+                let pixel = (((n * tx + ti) * hx + hi) * wx + wi) * c;
+                out.extend_from_slice(&x[pixel..pixel + c]);
+            }
+            _ => out.resize(out.len() + c, 0.0),
+        }
+    }
+    out
+}
+
+/// A 3D convolution from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
+fn conv3d_ndhwc_reference(
     x: &[f32],
-    x_shape: &[usize],
+    [_, t, h, w, c]: [usize; 5],
     weight: &[f32],
     y_shape: &[usize],
     [kt, kh, kw]: [usize; 3],
     [st, sh, sw]: [usize; 3],
-    front: usize,
-    [left, _, top, _]: [usize; 4],
 ) -> Vec<f32> {
-    let (&[_, t, h, w, c], &[n, t_out, h_out, w_out, k]) = (x_shape, y_shape) else { unreachable!("bound as [N, T, H, W, C]") };
-    // One pixel beyond an edge is the second one inside it.
-    let mirror = |at: usize, before: usize, size: usize| {
-        let at = at.abs_diff(before);
-        if at < size { at } else { 2 * (size - 1) - at }
-    };
+    let &[n, t_out, h_out, w_out, k] = y_shape else { unreachable!("bound as [N, T, H, W, C]") };
     let mut y = Vec::with_capacity(y_shape.iter().product());
     for at in 0..n * t_out * h_out * w_out * k {
         let (at, k) = (at / k, at % k);
@@ -9112,8 +9137,7 @@ fn causal_conv3d_reference(
         let (n, to) = (at / t_out, at % t_out);
         let mut sum = 0.0f64;
         for (tk, hk, wk) in (0..kt).flat_map(|t| (0..kh).flat_map(move |h| (0..kw).map(move |w| (t, h, w)))) {
-            let Some(ti) = (to * st + tk).checked_sub(front) else { continue };
-            let pixel = (((n * t + ti) * h + mirror(ho * sh + hk, top, h)) * w + mirror(wo * sw + wk, left, w)) * c;
+            let pixel = (((n * t + to * st + tk) * h + ho * sh + hk) * w + wo * sw + wk) * c;
             for ci in 0..c {
                 sum += f64::from(x[pixel + ci]) * f64::from(weight[(((k * c + ci) * kt + tk) * kh + hk) * kw + wk]);
             }
@@ -11268,6 +11292,24 @@ impl LiveExecBackend {
         }
     }
 
+    /// Retire this backend's idle ephemeral scratch/staging buffers and scrub all cached free
+    /// VRAM on its engine (`var-052`). Fails closed without retiring scratch if CUDA Graph
+    /// capture is active.
+    pub fn scrub_free_vram(&mut self) -> crate::Result<varena::ScrubStats> {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda()
+            && (self.engine.is_capturing()
+                || varena::GpuMemoryManager::get(self.engine.device_ordinal())
+                    .is_some_and(|mgr| mgr.is_any_stream_capturing_or_pending()))
+        {
+            return Err(crate::cuda_ffi::map_varena_err(varena::Error::CaptureMap {
+                requested_bytes: 0,
+            }));
+        }
+        self.reclaim_idle_scratch(usize::MAX);
+        self.engine.scrub_free_vram()
+    }
+
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {
         #[cfg(feature = "cuda")]
         let cuda_victims = if self.engine.is_cuda() && target != usize::MAX {
@@ -11523,6 +11565,25 @@ fn conv3d_cudnn_spans(
     (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
 }
 
+/// Total planned workspace slice bytes for a cuDNN 9 FP16 NCHW Conv2d (`nhwc_scratch` aligned to
+/// 256 bytes, followed by `workspace`), or `None` when cuDNN is absent / declines the shape.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn f16_conv2d_workspace_bytes(cudnn: Option<(usize, usize)>) -> Option<usize> {
+    let (scratch, ws) = cudnn?;
+    scratch.checked_next_multiple_of(256)?.checked_add(ws)
+}
+
+/// `(offset, bytes)` of cuDNN's NHWC scratch and workspace inside a planned slice of `len` bytes
+/// for an FP16 NCHW Conv2d.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn f16_conv2d_cudnn_spans(
+    (scratch, ws): (usize, usize),
+    len: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let at = scratch.checked_next_multiple_of(256)?;
+    (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
+}
+
 /// How an [`OpKind::CausalConv3d`] runs on the card, and the `(offset, bytes)` of each part of its workspace.
 #[cfg(feature = "cuda")]
 struct CausalConvPlan {
@@ -11546,19 +11607,20 @@ impl CausalConvPlan {
     fn new(
         ops: &crate::cuda_ffi::StrassenKernelOps,
         x: &TensorDesc,
+        given: Option<&TensorDesc>,
         out_channels: usize,
         kernel: [usize; 3],
         stride: [usize; 3],
-        front: usize,
-        edges: [usize; 4],
+        padding: CausalPadding,
+        keep: usize,
         groups: Option<usize>,
     ) -> Option<Self> {
+        let given = given.map(|given| given.shape.as_slice());
+        let (mut input, _) = causal_conv3d_shapes(&x.shape, given, out_channels, kernel, stride, padding)?;
         let &[n, t, h, w, c] = x.shape.as_slice() else { return None };
-        let [left, right, top, bottom] = edges;
-        let taps = if t == 1 && front + 1 == kernel[0] { 1 } else { kernel[0] };
-        let front = if taps == 1 { 0 } else { front };
-        let input = [n, t + front, h + top + bottom, w + left + right, c];
-        let reads_x = groups.is_none() && front == 0 && edges == [0; 4];
+        let taps = if t == 1 && padding.before == FramesBefore::Zeros && keep == 0 { 1 } else { kernel[0] };
+        input[1] -= kernel[0] - taps;
+        let reads_x = groups.is_none() && input[..] == x.shape;
         let stats = match groups {
             Some(groups) => ops.group_norm_silu_pad3d_workspace_bytes([n, t, h, w, c], groups)?,
             None => 0,
@@ -11576,7 +11638,7 @@ impl CausalConvPlan {
             at += bytes.next_multiple_of(256);
             span
         });
-        Some(Self { input, taps, front, padded, weight, scratch })
+        Some(Self { input, taps, front: input[1] - t, padded, weight, scratch })
     }
 
     fn bytes(&self) -> usize {
@@ -11701,6 +11763,21 @@ mod workspace_query_tests {
             assert_eq!(ws_at % 256, 0);
         }
         assert_eq!(conv3d_cudnn_spans((300, 1000), 1511), None);
+    }
+
+    #[test]
+    fn f16_conv2d_workspace_and_spans_align_and_bound() {
+        assert_eq!(f16_conv2d_workspace_bytes(None), None);
+        for need in [(0, 4096), (300, 1000), (3000, 1 << 20), (1 << 22, 0), (256, 0)] {
+            let len = f16_conv2d_workspace_bytes(Some(need)).unwrap();
+            let ((s_at, s), (ws_at, ws)) = f16_conv2d_cudnn_spans(need, len).unwrap();
+            assert_eq!(s_at, 0);
+            assert!(s >= need.0 && ws >= need.1 && ws_at == s && ws_at + ws == len);
+            assert_eq!(ws_at % 256, 0);
+        }
+        // `300.next_multiple_of(256) == 512`, `512 + 1000 == 1512`; 1511 must be refused.
+        assert_eq!(f16_conv2d_cudnn_spans((300, 1000), 1511), None);
+        assert_eq!(f16_conv2d_workspace_bytes(Some((usize::MAX, 1))), None);
     }
 }
 
@@ -12691,6 +12768,36 @@ impl LiveExecBackend {
                 .map(|(col, out)| bf16_conv2d_workspace_bytes(cudnn, col.max(out)) as u64)
             }
             (
+                "cudnn_conv2d_f16_workspace_bytes",
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    stride,
+                    padding,
+                    groups,
+                    ..
+                },
+            ) if choice.kernel_id == "cudnn_conv2d_f16_ex" => {
+                if *groups == *in_channels && *groups == *out_channels && *groups > 1 {
+                    return Ok(0);
+                }
+                let x = input(0, 4)?;
+                let cudnn = cuda.ops().conv2d_f16_cudnn_bytes(
+                    x.shape[0],
+                    *in_channels,
+                    x.shape[2],
+                    x.shape[3],
+                    *out_channels,
+                    *kernel,
+                    *stride,
+                    *padding,
+                );
+                f16_conv2d_workspace_bytes(cudnn)
+                    .map(|b| b as u64)
+                    .ok_or_else(|| Error::Unsupported("cuDNN f16 conv2d declined".into()))
+            }
+            (
                 "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
                 OpKind::Conv2d {
                     in_channels,
@@ -12775,10 +12882,11 @@ impl LiveExecBackend {
             }
             (
                 "cudnn_conv3d_workspace_bytes",
-                OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, .. },
+                OpKind::CausalConv3d { out_channels, kernel, stride, padding, keep, norm, .. },
             ) => {
                 let x = input(0, 5)?;
-                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                let given = (padding.before == FramesBefore::Given).then(|| input(1, 5)).transpose()?;
+                CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
                     .map(|plan| plan.bytes() as u64)
                     .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
             }
@@ -17002,25 +17110,48 @@ impl LiveExecBackend {
                         Ok(())
                     }
                     DType::Fp16 => {
+                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA FP16 Conv2d requires workspace slice".to_owned(),
+                        })?;
+                        let (base, len) = (ptr_of(ws)?, ws.len as usize);
+                        let view = |(at, bytes): (usize, usize)| ArenaSliceMemView {
+                            ptr: base + at as u64,
+                            bytes,
+                        };
+                        let (c_in, c_out) = (*in_channels, *out_channels);
+                        let need = cuda
+                            .ops()
+                            .conv2d_f16_cudnn_bytes(
+                                batch, c_in, h_in, w_in, c_out, *kernel, *stride, *padding,
+                            )
+                            .ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: "cuDNN FP16 Conv2d declined shape".to_owned(),
+                            })?;
+                        let (scratch_span, ws_span) =
+                            f16_conv2d_cudnn_spans(need, len).ok_or_else(|| ExecError::Backend {
+                                context: node.name.clone(),
+                                detail: format!(
+                                    "CUDA FP16 Conv2d workspace slice ({len} B) smaller than required scratch={} B + ws={} B",
+                                    need.0, need.1
+                                ),
+                            })?;
                         cuda.ops()
-                            .cudnn_conv2d_f16(
+                            .cudnn_conv2d_f16_planned(
                                 x_ptr,
                                 w_ptr,
                                 out_ptr,
-                                batch as i32,
-                                *in_channels as i32,
-                                h_in as i32,
-                                w_in as i32,
-                                *out_channels as i32,
-                                kernel[0] as i32,
-                                kernel[1] as i32,
-                                stride[0] as i32,
-                                stride[1] as i32,
-                                padding[0] as i32,
-                                padding[1] as i32,
-                                1,
-                                1,
-                                cuda.cublas_workspace(),
+                                batch,
+                                c_in,
+                                h_in,
+                                w_in,
+                                c_out,
+                                *kernel,
+                                *stride,
+                                *padding,
+                                &view(scratch_span),
+                                &view(ws_span),
                                 stream,
                             )
                             .map_err(|e| map_strassen_err(&node.name, 0, e))?;
@@ -17033,7 +17164,7 @@ impl LiveExecBackend {
                                 out_ptr,
                                 bp,
                                 batch,
-                                *out_channels,
+                                c_out,
                                 h_out * w_out,
                                 stream,
                             )
@@ -17300,12 +17431,16 @@ impl LiveExecBackend {
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
             }
-            OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, weight, bias, .. } => {
+            OpKind::CausalConv3d { out_channels, kernel, stride, padding, keep, norm, weight, bias, .. } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
+                let given = padding.before == FramesBefore::Given;
+                let sum = 1 + usize::from(given);
                 let ops = cuda.ops();
                 let run = |node: &OpNode| -> Result<(), ExecError> {
                     let failed = |e| map_strassen_err(&node.name, 0, e);
-                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                    let before = given.then(|| input_descs[1]);
+                    let groups = norm.as_ref().map(|norm| norm.groups);
+                    let plan = CausalConvPlan::new(ops, x, before, *out_channels, *kernel, *stride, *padding, *keep, groups)
                         .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
                     let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
@@ -17329,10 +17464,25 @@ impl LiveExecBackend {
                             None => None,
                         };
                         let padded = part(plan.padded).ptr;
-                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *edges, &part(plan.scratch), stream)
+                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *padding, &part(plan.scratch), stream)
                             .map_err(failed)?;
                         padded
                     };
+
+                    // The kernel leaves the frames ahead zero. What else belongs there is copied, and so is what's kept.
+                    let frame = plan.input[2..].iter().product::<usize>() * x.dtype.byte_size();
+                    let copy = |to: u64, from: u64, frames: usize| cuda.dtod_async(to, from, frames * frame).map_err(failed);
+                    for n in 0..n {
+                        let at = |t: usize| read + ((n * plan.input[1] + t) * frame) as u64;
+                        match padding.before {
+                            FramesBefore::Zeros | FramesBefore::Included => {}
+                            FramesBefore::First => (0..plan.front).try_for_each(|t| copy(at(t), at(plan.front), 1))?,
+                            FramesBefore::Given => copy(at(0), in_ptr(1)? + (n * plan.front * frame) as u64, plan.front)?,
+                        }
+                        if *keep > 0 {
+                            copy(ptr_of(&output_slices[1].1)? + (n * keep * frame) as u64, at(plan.input[1] - keep), *keep)?;
+                        }
+                    }
 
                     // `[K, C, T, H, W]` in the checkpoint, of which a lone frame needs the last tap only.
                     let [kt, kh, kw] = *kernel;
@@ -17366,8 +17516,8 @@ impl LiveExecBackend {
                         }
                         .map_err(failed)?;
                     }
-                    if input_descs.len() == 2 {
-                        let sum = in_ptr(1)?;
+                    if input_descs.len() > sum {
+                        let sum = in_ptr(sum)?;
                         match x.dtype {
                             DType::Bf16 => cv.add_residual_bf16(out, out, sum, numel, stream),
                             _ => cv.add_residual_f16(out, out, sum, numel, stream),
@@ -17405,8 +17555,10 @@ impl LiveExecBackend {
                                 cv.add_residual_f16(out_ptr, a_ptr, b_ptr, numel, stream)
                             }
                             DType::F32 => {
-                                cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
-                                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                if out_ptr != a_ptr {
+                                    cuda.dtod_async(out_ptr, a_ptr, input_slices[0].1.len as usize)
+                                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                                }
                                 cuda.ops()
                                     .add_f32_inplace(out_ptr, b_ptr, numel as i64, stream)
                             }
@@ -18382,8 +18534,10 @@ impl LiveExecBackend {
                 let base_ptr = in_ptr(0)?;
                 let upd_ptr = in_ptr(1)?;
                 let dst_ptr = ptr_of(&output_slices[0].1)?;
-                cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
-                    .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                if dst_ptr != base_ptr {
+                    cuda.dtod_async(dst_ptr, base_ptr, input_slices[0].1.len as usize)
+                        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                }
                 let mut axis_starts = vec![0usize; base_desc.shape.len()];
                 let mut bound_cursor = 2usize;
                 for (&ax, &st) in axes.iter().zip(const_starts.iter()) {
@@ -18408,16 +18562,30 @@ impl LiveExecBackend {
                     };
                     axis_starts[ax] = s;
                 }
-                let runs = crate::exec::tensor_store::compute_write_slice_runs(
-                    &base_desc.shape,
-                    &upd_desc.shape,
-                    &axis_starts,
-                    base_desc.dtype.byte_size(),
-                    &node.name,
-                )?;
-                for (dst_off, src_off, len) in runs {
-                    cuda.dtod_async(dst_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
-                        .map_err(|e| map_strassen_err(&node.name, len as u64, e))?;
+                let (base, update) = (&base_desc.shape, &upd_desc.shape);
+                let mut shorter = (0..base.len().min(update.len())).filter(|&axis| base[axis] != update[axis]);
+                if let (Some(axis), None, true) = (shorter.next(), shorter.next(), base.len() == update.len())
+                    && axis_starts[axis] + update[axis] <= base[axis]
+                    && base[..axis].iter().product::<usize>() > 1
+                    && (0..base.len()).all(|other| other == axis || axis_starts[other] == 0)
+                {
+                    // Rows of a picture lie in one piece for each frame of each channel. All of them go in one copy.
+                    let row = base[axis + 1..].iter().product::<usize>() * base_desc.dtype.byte_size();
+                    let (width, height) = (update[axis] * row, base[..axis].iter().product());
+                    cuda.memcpy_2d_dtod_async(dst_ptr, base[axis] * row, axis_starts[axis] * row, upd_ptr, width, 0, width, height)
+                        .map_err(|e| map_strassen_err(&node.name, (width * height) as u64, e))?;
+                } else {
+                    let runs = crate::exec::tensor_store::compute_write_slice_runs(
+                        base,
+                        update,
+                        &axis_starts,
+                        base_desc.dtype.byte_size(),
+                        &node.name,
+                    )?;
+                    for (dst_off, src_off, len) in runs {
+                        cuda.dtod_async(dst_ptr + dst_off as u64, upd_ptr + src_off as u64, len)
+                            .map_err(|e| map_strassen_err(&node.name, len as u64, e))?;
+                    }
                 }
                 Ok(())
             }
@@ -25736,8 +25904,10 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
-            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
                 let (x, y) = (input_descs[0], output_descs[0]);
+                let given = padding.before == FramesBefore::Given;
+                let sum = 1 + usize::from(given);
                 let weights = |w: &WeightRef| -> Result<Vec<f32>, ExecError> {
                     let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?;
                     let dtype = weight_dtype(w)?;
@@ -25768,16 +25938,26 @@ impl LiveExecBackend {
                         }
                     }
                 }
-                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *front, *edges);
+                let given = given.then(|| values(1)).transpose()?;
+                let given_shape = given.is_some().then(|| input_descs[1].shape.as_slice());
+                let (shape, _) = causal_conv3d_shapes(&x.shape, given_shape, *out_channels, *kernel, *stride, *padding)
+                    .ok_or_else(|| ExecError::Backend { context: node.name.clone(), detail: format!("causal_conv3d can't take {:?}", x.shape) })?;
+                let input = causal_pad3d_reference(&input, &x.shape, shape, given.as_deref(), *padding);
+                let mut out = conv3d_ndhwc_reference(&input, shape, &weights(weight)?, &y.shape, *kernel, *stride);
                 if let Some(bias) = bias {
                     let bias = weights(bias)?;
                     out.chunks_exact_mut(*out_channels).for_each(|pixel| pixel.iter_mut().zip(&bias).for_each(|(v, b)| *v += b));
                 }
-                if input_descs.len() == 2 {
-                    out.iter_mut().zip(values(1)?).for_each(|(v, r)| *v += r);
+                if input_descs.len() > sum {
+                    out.iter_mut().zip(values(sum)?).for_each(|(v, r)| *v += r);
                 }
-                let at = output_slices[0].1.offset as usize;
-                out.into_iter().enumerate().try_for_each(|(i, v)| write_elem_f32(&mut self.cpu_arena, at, i, y.dtype, v))
+                let frame: usize = shape[2..].iter().product();
+                let kept: Vec<f32> = input.chunks_exact(shape[1] * frame).flat_map(|clip| &clip[clip.len() - keep * frame..]).copied().collect();
+                for (values, (_, slice)) in [out, kept].into_iter().zip(output_slices) {
+                    let write = |(i, v)| write_elem_f32(&mut self.cpu_arena, slice.offset as usize, i, y.dtype, v);
+                    values.into_iter().enumerate().try_for_each(write)?;
+                }
+                Ok(())
             }
             OpKind::Elementwise(ew) => {
                 let numel = super::executor::cpu_elementwise_len(
@@ -26423,8 +26603,8 @@ impl LiveExecBackend {
             }
             OpKind::Concat {
                 axis,
+                update_in0_tail,
                 has_snap_out,
-                ..
             } => {
                 let out_desc = output_descs[0];
                 let elem_bytes = out_desc.dtype.byte_size();
@@ -26454,6 +26634,26 @@ impl LiveExecBackend {
                             .copy_within(src_off..src_off + chunk_bytes, dst_off);
                     }
                     axis_cursor += chunk_axis;
+                }
+                if *has_snap_out && input_descs.len() >= 3 {
+                    let snap_base = input_slices[data_in_count].1.offset as usize;
+                    let total_bytes = outer * out_axis * inner * elem_bytes;
+                    self.cpu_arena
+                        .copy_within(dst_base..dst_base + total_bytes, snap_base);
+                }
+                if *update_in0_tail && !input_descs.is_empty() {
+                    let keep = input_descs[0].shape[*axis];
+                    let total = out_desc.shape[*axis];
+                    let tail_start = total.saturating_sub(keep);
+                    let keep_bytes = keep * inner * elem_bytes;
+                    let in0_base = input_slices[0].1.offset as usize;
+                    for o in 0..outer {
+                        let src_off =
+                            dst_base + ((o * out_axis + tail_start) * inner) * elem_bytes;
+                        let dst_off = in0_base + o * keep_bytes;
+                        self.cpu_arena
+                            .copy_within(src_off..src_off + keep_bytes, dst_off);
+                    }
                 }
                 Ok(())
             }
@@ -34902,6 +35102,110 @@ mod qwen4_primitives_tests {
             max_vs_bf16_roundtrip > 1e-4,
             "gate must retain sub-BF16 F32 precision (diff from bf16 roundtrip={max_vs_bf16_roundtrip})"
         );
+    }
+
+    #[test]
+    fn cpu_ref_concat_updates_in0_tail_and_writes_snap_out() {
+        use crate::author::MemoryWeightResolver;
+
+        let resolver = MemoryWeightResolver::new();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 16 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let to_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let from_bytes = |bytes: &[u8]| -> Vec<f32> {
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+
+        // Exercise multi-outer (`batch=2`, `axis=1`, `keep=3`, `step=2`, `inner=2`) with two
+        // chained `concat_update_in0_tail` ops so the second op observes the mutated `hist` tail
+        // written by the first op, and verify both `snap_out` and final `hist` state.
+        let (outer, keep, step, inner) = (2usize, 3usize, 2usize, 2usize);
+        let hist_desc = TensorDesc::contiguous(vec![outer, keep, inner], DType::F32);
+        let x_desc = TensorDesc::contiguous(vec![outer, step, inner], DType::F32);
+        let snap_desc = TensorDesc::contiguous(vec![outer, keep + step, inner], DType::F32);
+
+        let g = Net::record_multi(
+            &[
+                ("hist", hist_desc.clone()),
+                ("x1", x_desc.clone()),
+                ("x2", x_desc.clone()),
+                ("snap", snap_desc.clone()),
+            ],
+            &resolver,
+            |net, xs| {
+                let cat1 = net.concat_update_in0_tail(xs[0], xs[1], 1, Some(xs[3]))?;
+                let cat2 = net.concat_update_in0_tail(xs[0], xs[2], 1, None)?;
+                Ok(vec![cat1, cat2, xs[3], xs[0]])
+            },
+        )
+        .unwrap();
+        let plan = compile_plan_ladder(&g, ExecTarget::CpuRef, &budget)
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut be = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+
+        // Initial history rows per outer batch:
+        // b=0: [1,2], [3,4], [5,6];  b=1: [101,102], [103,104], [105,106]
+        let hist0: Vec<f32> = vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+            101.0, 102.0, 103.0, 104.0, 105.0, 106.0,
+        ];
+        // x1 rows:
+        // b=0: [7,8], [9,10];  b=1: [107,108], [109,110]
+        let x1: Vec<f32> = vec![7.0, 8.0, 9.0, 10.0, 107.0, 108.0, 109.0, 110.0];
+        // x2 rows:
+        // b=0: [11,12], [13,14];  b=1: [111,112], [113,114]
+        let x2: Vec<f32> = vec![11.0, 12.0, 13.0, 14.0, 111.0, 112.0, 113.0, 114.0];
+        let snap0 = vec![0.0_f32; outer * (keep + step) * inner];
+
+        let out = execute_plan(
+            &g,
+            &plan,
+            &mut be,
+            &BTreeMap::from([
+                (g.inputs[0], to_bytes(&hist0)),
+                (g.inputs[1], to_bytes(&x1)),
+                (g.inputs[2], to_bytes(&x2)),
+                (g.inputs[3], to_bytes(&snap0)),
+            ]),
+        )
+        .unwrap();
+
+        let got_cat1 = from_bytes(&out.outputs[&g.outputs[0]]);
+        let got_cat2 = from_bytes(&out.outputs[&g.outputs[1]]);
+        let got_snap = from_bytes(&out.outputs[&g.outputs[2]]);
+        let got_hist = from_bytes(&out.outputs[&g.outputs[3]]);
+
+        let exp_cat1 = vec![
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+            101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0, 108.0, 109.0, 110.0,
+        ];
+        // After step 1, `hist` tail must be rows [5,6],[7,8],[9,10] (b=0) and [105,106],[107,108],[109,110] (b=1).
+        let exp_cat2 = vec![
+            5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+            105.0, 106.0, 107.0, 108.0, 109.0, 110.0, 111.0, 112.0, 113.0, 114.0,
+        ];
+        // After step 2, `hist` tail must be rows [9,10],[11,12],[13,14] (b=0) and [109,110],[111,112],[113,114] (b=1).
+        let exp_hist = vec![
+            9.0, 10.0, 11.0, 12.0, 13.0, 14.0,
+            109.0, 110.0, 111.0, 112.0, 113.0, 114.0,
+        ];
+        assert_eq!(got_cat1, exp_cat1);
+        assert_eq!(got_snap, exp_cat1, "has_snap_out must copy full concatenated window");
+        assert_eq!(got_cat2, exp_cat2, "second concat must read updated in0 tail from step 1");
+        assert_eq!(got_hist, exp_hist, "update_in0_tail must refresh in0 with trailing rows");
     }
 }
 

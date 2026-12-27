@@ -107,6 +107,8 @@ pub(crate) struct Machines {
     pub(crate) lists: crate::prefetch::Lists,
     /// Whether state.db may hold an owed clean-up (`owed`): true at start, so the first answer looks; false once a look finds none.
     pub(crate) maybe_owed: std::sync::atomic::AtomicBool,
+    /// The encrypted projects whose earlier runs joined computers are asked to forget (`elsewhere`); true for one opened again meanwhile.
+    pub(crate) forgetting: Mutex<HashMap<String, bool>>,
     /// Moves when a machine becomes ready or ends: what plans re-plan on (cl-967).
     pub(crate) arrivals: tokio::sync::watch::Sender<u64>,
     /// Anonymous performance data: whether it's sent, and the reports waiting (cl-1006).
@@ -298,6 +300,7 @@ impl Machines {
             by_hand: Mutex::default(),
             lists: crate::prefetch::Lists::default(),
             maybe_owed: true.into(),
+            forgetting: Mutex::default(),
             arrivals: tokio::sync::watch::channel(0).0,
             reports,
             dev_ssh: Mutex::new((config.dev, config.calcifer.use_ssh)),
@@ -1166,6 +1169,8 @@ impl Machines {
                 if starts {
                     let machines = Arc::downgrade(self);
                     machine.forget_gone(Arc::new(move |project| machines.upgrade().is_some_and(|me| crate::project::nowhere(me.store(), project))));
+                    let calcifer = Arc::downgrade(&self.calcifer);
+                    machine.keeps(Arc::new(move || calcifer.upgrade().and_then(|calcifer| calcifer.api.get()?.upgrade()).map(|api| api.projects.waited_for()).unwrap_or_default()));
                 }
                 self.put_local_in_process(endpoint, machine)
             }
@@ -1824,7 +1829,7 @@ impl Machines {
             machine.state = MachineState::Ending;
             machine.reason = Some(reason);
         }
-        let (mut held, mut activity, mut queue) = (vec![], vec![], vec![]);
+        let (mut held, mut activity, mut finished, mut queue) = (vec![], vec![], vec![], vec![]);
         // Copied under the lock and worked out after it: a picture never holds up what a machine's Status says.
         let seen = lock(&self.seen).get(&row.name).map(|seen| Seen { frame: seen.frame.clone(), boot: seen.boot.clone(), attempt: seen.attempt.clone(), unreachable: seen.unreachable.clone(), silent: seen.silent.clone(), vouched: seen.vouched.clone(), unanswered: seen.unanswered, ..*seen });
         if let Some(seen) = seen {
@@ -1838,6 +1843,7 @@ impl Machines {
             });
             held = seen.frame.as_ref().map(|f| f.runs.clone()).unwrap_or_default();
             activity = seen.frame.as_ref().map(|f| f.activity.clone()).unwrap_or_default();
+            finished = seen.frame.as_ref().map(|f| f.finished.clone()).unwrap_or_default();
             queue = seen.frame.as_ref().and_then(|f| f.queue.clone()).unwrap_or_default();
             if row.kind == MachineKind::Local {
                 let followed = lock(&self.project_activity);
@@ -1895,6 +1901,7 @@ impl Machines {
                     gpus,
                 });
             }
+            status.finished = finished.iter().filter_map(|operation| self.operation(&row.name, operation, projects, &[])).collect();
             status.activity = merged(activity).iter().filter_map(|operation| self.operation(&row.name, operation, projects, &waiters)).collect();
             // Every other client's runs there, as the machine says them (cl-1193): counted with this computer's.
             let packages = self.calcifer.packages();
@@ -2121,9 +2128,9 @@ impl Machines {
         );
         Some(wire::Operation {
             id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
-            components:operation.components.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
+            components:operation.components.clone(),lane:operation.lane.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
             bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,runs,names,unnamed,project,speculative,label,display_label,
+            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),runs,names,unnamed,project,speculative,label,display_label,
         })
     }
 
@@ -3717,6 +3724,7 @@ fn status(frame: &v1::StatusFrame, hubs: &Hubs) -> MachineStatus {
             .unwrap_or(0),
         runs: vec![],
         activity: vec![],
+        finished: vec![],
         models: frame
             .models
             .iter()

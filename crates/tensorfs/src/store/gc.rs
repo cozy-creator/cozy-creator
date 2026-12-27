@@ -12,7 +12,7 @@ use std::sync::PoisonError;
 use std::time::{Duration, SystemTime};
 
 use super::retention::{list, Use};
-use super::{fail, invalid, is_digest, same_family, Result, Store};
+use super::{fail, invalid, is_digest, same_family, Error, Result, Store};
 use crate::format::{self, is_header, Header, ObjectRef, Tree, HEADER_FORMAT, TREE_FORMAT};
 
 /// What removing one local repository reference did to its cached objects.
@@ -221,8 +221,10 @@ impl Store {
     }
 
     /// Retire only caller-proven use keys and object candidates after their verified copy.
-    /// Uses containing an unrequested digest are retained, as are independent refs, header
-    /// roots, live holds, authoritative peer requests and open file readers. A use past the
+    /// A use named for an object is retained if it contains an unrequested digest, as are
+    /// independent refs, header roots, live holds, authoritative peer requests and open file
+    /// readers. Any other use asked for (a run's own of a tree) goes whatever it names: a file
+    /// that's needed elsewhere has another, and would stay for good by this one. A use past the
     /// TTL keeps nothing: only a root kept it from the last collection, and what a root holds
     /// is retained above. A use naming candidates beside nothing but manifests listing only
     /// candidates (a machine's record of a run's held files, `[manifest, files]`) goes with
@@ -261,18 +263,19 @@ impl Store {
         for root in authoritative_keep {
             keep.extend(self.closure(root)?.into_iter().map(|object| object.sha256));
         }
-        let mut retired = RetiredObjects::default();
+        let (mut retired, mut failed) = (RetiredObjects::default(), None);
         let uses = self.uses(&BTreeSet::new(), false)?;
         let mut manifests = BTreeSet::new();
         for used in uses {
             let others: Vec<&String> = used.digests.iter().filter(|digest| !candidates.contains(*digest)).collect();
             let free = !keep.contains(&used.name) && used.digests.iter().all(|digest| !keep.contains(digest));
-            let owned = requested.contains(&used.name) && free && others.is_empty();
+            let owned = requested.contains(&used.name) && !keep.contains(&used.name)
+                && (!candidates.contains(&used.name) || free && others.is_empty());
             let listing = free && others.len() < used.digests.len() && !others.is_empty()
                 && others.iter().all(|digest| self.lists_only(digest, &candidates));
             if owned || listing {
                 self.remove_record(&self.root.join("uses").join(&used.name))?;
-                manifests.extend(others.into_iter().cloned());
+                if listing { manifests.extend(others.into_iter().cloned()); }
                 retired.removed_uses.push(used.name);
             } else {
                 keep.insert(used.name);
@@ -284,31 +287,38 @@ impl Store {
                 retired.retained.push(object.clone());
                 continue;
             }
-            let path = self.path(object)?;
-            match fs::symlink_metadata(&path) {
+            match fs::symlink_metadata(self.path(object)?) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Ok(metadata) if metadata.is_file() && metadata.len() == object.length => (),
-                Ok(_) => {
-                    return Err(invalid(
-                        &path,
-                        "retirement candidate changed type or length",
-                    ));
-                }
-                Err(error) => return Err(fail("stat", &path)(error)),
-            }
-            match self.discard(&object.sha256)? {
-                Some(_) => retired.removed.push(object.clone()),
-                None => retired.retained.push(object.clone()),
+                Ok(metadata) if !metadata.is_file() => retired.retained.push(object.clone()),
+                // What's left of a damaged one, of another length, goes too.
+                _ => match self.discard(&object.sha256) {
+                    Ok(Some(_)) => retired.removed.push(object.clone()),
+                    Ok(None) => retired.retained.push(object.clone()),
+                    Err(error) => {
+                        failed.get_or_insert(error);
+                        retired.retained.push(object.clone());
+                    }
+                },
             }
         }
         for manifest in manifests.into_iter().filter(|manifest| !keep.contains(manifest)) {
-            match self.discard(&manifest)? {
+            let removed = self.discard(&manifest).unwrap_or_else(|error| {
+                failed.get_or_insert(error);
+                None
+            });
+            match removed {
                 Some(length) => retired.removed.push(ObjectRef { sha256: manifest, length }),
-                // A reader still has it: kept, said, for the caller to retire again.
+                // A reader still has it, or it can't go: kept, said, for the caller to retire again.
                 None => if let Ok(metadata) = fs::metadata(self.blob(&manifest)?) {
                     retired.retained.push(ObjectRef { sha256: manifest, length: metadata.len() });
                 }
             }
+        }
+        // One that can't go keeps no other. Its path has its hash, which stays out of the log.
+        match failed {
+            Some(Error::Io { op, source, .. }) => tracing::warn!("tensorfs: not every file that nothing needs could be deleted: {op}: {source}"),
+            Some(_) => tracing::warn!("tensorfs: not every file that nothing needs could be deleted"),
+            None => {}
         }
         if !retired.removed.is_empty() {
             self.stamp_eviction()?;
@@ -529,7 +539,7 @@ impl Store {
             if free >= need {
                 break;
             }
-            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), is_guess(lane), room_for) {
+            if *held || lane.used > since || (guessed_only && !is_guess(lane)) || !self.goes(&lane.names(&names), lane.used, is_guess(lane), room_for) {
                 continue;
             }
             let mut bytes = 0;
@@ -545,6 +555,18 @@ impl Store {
         }
         if free < need && need != u64::MAX && !guessed_only {
             return Ok(none);
+        }
+        // One that frees next to nothing, as another that stays has its weights too (a newer release), would go for nothing.
+        if room_for == For::Model {
+            let mut going: HashMap<&str, usize> = HashMap::new();
+            plan.iter().flat_map(|(lane, _)| lane.digests.iter().copied()).for_each(|digest| *going.entry(digest).or_default() += 1);
+            plan.retain(|(lane, bytes)| {
+                let for_nothing = *bytes < need / 20 && free - bytes >= need && lane.digests.iter().all(|digest| going[digest] == 1);
+                if for_nothing {
+                    free -= bytes;
+                }
+                !for_nothing
+            });
         }
         let mut dropped_lanes = vec![];
         for (lane, bytes) in &plan {

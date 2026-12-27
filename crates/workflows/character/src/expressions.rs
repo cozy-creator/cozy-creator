@@ -7,6 +7,11 @@ use strassen::prelude::*;
 /// Target resolution per square facial-expression panel (`2 MP` for sharper facial likeness, `cr-677`).
 pub(super) const EXPRESSION_MEGAPIXELS: f64 = 2.0;
 
+#[inline]
+pub(super) fn smile_seed(seed: Option<u64>) -> Option<u64> {
+    seed.map(|s| s.wrapping_add(1))
+}
+
 pub(super) async fn sheet(
     req: &mut Request<'_>,
     views: &Views,
@@ -15,7 +20,7 @@ pub(super) async fn sheet(
     req.stage("Generating the neutral portrait");
     let neutral = portrait(req, views, false, seed).await?;
     req.stage("Generating the smiling portrait");
-    let smile = portrait(req, views, true, seed).await?;
+    let smile = portrait(req, views, true, smile_seed(seed)).await?;
     for panel in [&neutral, &smile] {
         if panel.width() == 0 || panel.width() != panel.height() {
             return Err(invalid("Expected a square generated portrait."));

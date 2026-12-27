@@ -28,8 +28,8 @@ pub(super) struct H3ContextSource<'a> {
     pub(super) width: u32,
     pub(super) audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
     /// When `true`, slice the **trailing** `AUDIO_TICKS` (40) ticks after encoding up to 5 s
-    /// of causal lead-in audio (`retake_prefix` / `pickup_video`, `cr-669`); when `false`,
-    /// trim the leading `AUDIO_TICKS` (`retake_suffix`).
+    /// of causal lead-in audio (`retake_prefix`, `retake_suffix`, and `pickup_video`, `cr-669` /
+    /// `cr-710`); when `false`, trim the leading `AUDIO_TICKS`.
     pub(super) slice_trailing_audio: bool,
     pub(super) provenance: &'static str,
 }

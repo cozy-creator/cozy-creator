@@ -163,7 +163,9 @@ fn a_render_that_waits_for_its_rewriter_holds_up_no_other() {
         };
         let target = soon(goes).await;
         assert!(target.contains("p-h3-image"), "{target}");
-        assert_eq!(held(&project), [REWRITER_WAITS]);
+        // The other's models take 6 GB of the room, and it says so once they're coming.
+        let still = held(&project);
+        assert!(matches!(&still[..], [why] if why == REWRITER_WAITS || *why == REWRITER_WAITS.replace("10 GB", "4 GB")), "{still:?}");
         api.down().await.unwrap();
     });
 }

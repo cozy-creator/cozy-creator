@@ -38,7 +38,7 @@ pub use bindings::{Bindings, Conditioning, StateBindings};
 pub use bindings::__bindings_private;
 pub use distributed::{Distributed, DistributedPlan, DistributedRun, LeaderPrep};
 pub use host::{
-    AttentionPolicyRequest, LaneState, LlmLogitFilter, MemoryPhase, MemorySnapshot, RoomBeside,
+    AttentionPolicyRequest, LaneState, LlmLogitFilter, MemoryPhase, MemorySnapshot,
     SampleOutcome, UlyssesTransport, YieldCheck,
 };
 pub(crate) use host::RequestHost;

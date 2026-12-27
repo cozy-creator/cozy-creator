@@ -33,7 +33,6 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     weights_output("nvfp4"),
     weights_output("q4_k"),
     weights_output("q8_0"),
-    weights_output("svdq-nvfp4"),
     weights_output("w4a8"),
 ];
 
@@ -162,11 +161,6 @@ const RECIPES: &[RecipeSpec] = &[
         "sha256:3dec10f48da5cb8ae8314df1ba7061b28be79622b98fa85b387ef7b62db1cd78",
         None, "int8.convrot",
         &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "nvfp4")],
-    ),
-    klein_quant_recipe(
-        "svdq_nvfp4", "svdq-nvfp4", "SVDQ_NVFP4",
-        "", Some("flux_3_klein.quantize:calibrate"), "int8.convrot",
-        &[("text_encoder.*", "ggml.q8_0"), ("transformer.*blocks.*", "svdq.nvfp4")],
     ),
     upsampler_quant_recipe(
         "upsampler_q8_0", "q8_0", "UPSAMPLER_Q8_0",

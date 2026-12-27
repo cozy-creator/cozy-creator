@@ -35,6 +35,7 @@ use crate::exec::executor::{
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::heads::{has_groups, in_groups};
+use crate::exec::parts::{has_parts, in_parts};
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -636,6 +637,8 @@ pub struct AuthorSession {
     fits: HashMap<ExecutableKey, Fit>,
     /// This request's graphs that have [`Ways`].
     ways: HashMap<GraphFingerprint, Ways>,
+    /// Whether this request's steps may go in parts of the picture's rows (`MemoryPhase::MayGoInParts`).
+    pub(super) may_go_in_parts: bool,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
     draft_head: DraftHead,
@@ -976,6 +979,7 @@ impl AuthorSession {
             ),
             fits: HashMap::new(),
             ways: HashMap::new(),
+            may_go_in_parts: false,
             running_fit: true,
             draft_head: DraftHead::default(),
             #[cfg(test)]
@@ -1912,17 +1916,6 @@ impl AuthorSession {
         self.backend.drain_ephemeral_keep_pinned();
     }
 
-    /// What `graph` takes on the card with all its weights, inputs and outputs there, and how much of it isn't there yet.
-    pub(crate) fn whole_bytes(&self, graph: &OpGraph) -> AuthorResult<(u64, u64)> {
-        let all = HardwareBudget { usable_vram_bytes: 1 << 50, vram_cap_bytes: None, ..self.spec.hw_budget };
-        let whole = compile_plan_for_with_policy(graph, &self.backend, &all, PlanSearchPolicy::default())?;
-        let ends = graph.inputs.iter().copied().chain(graph.unique_outputs());
-        let ends = ends.filter_map(|value| graph.value_desc(value)?.byte_len().ok()).sum::<u64>();
-        let plan = whole.primary()?;
-        let missing = self.backend.bytes_beside_weights(graph, plan, 0)?;
-        Ok((plan.peak_total_vram_bytes.saturating_add(ends), missing.saturating_add(ends)))
-    }
-
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary
     /// non-`"model"` slots first so hot DiT blocks stay resident across warm prompts on 24 GiB GPUs).
     pub fn evict_pinned_to_free_bytes(&mut self, target_bytes: u64) -> u64 {
@@ -2005,7 +1998,7 @@ impl AuthorSession {
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
-    /// which it does; and the room for which they are the right ones. They're given up for others only once there's a block's
+    /// which it does, or what lies between its norms in the fewest parts of the rows; and the room for which they are the right ones. They're given up for others only once there's a block's
     /// weights more room than those need, so that two steps don't make each other change plans.
     fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
@@ -2017,15 +2010,19 @@ impl AuthorSession {
             Err(_) => None,
         };
         let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
-        for groups in [2, 4, 8] {
+        let (by_heads, by_rows) = (has_groups(graph), self.may_go_in_parts && has_parts(graph));
+        let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
+        let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (false, parts));
+        for (heads, count) in groups.chain(parts) {
             let Some(needs) = least(&plans) else { break };
             if needs <= room {
-                chosen_for.start = if groups > 2 || has_groups(graph) { needs } else { 0 };
+                chosen_for.start = needs;
                 break;
             }
-            let Some(cut) = in_groups(graph, groups) else { break };
-            tracing::info!(groups, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and its attention goes by groups of heads");
-            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, ..policy });
+            let Some(cut) = (if heads { in_groups(graph, count) } else { in_parts(graph, count) }) else { continue };
+            let by = if heads { "groups of heads" } else { "parts of the picture's rows" };
+            tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
+            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, over_operands: !heads, ..policy });
             // Less than the whole needs, and no refusal in place of plans that run.
             if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
                 (plans, chosen_for.end) = (cut, needs + block);
@@ -2058,6 +2055,7 @@ impl AuthorSession {
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
         self.ways.clear();
+        self.may_go_in_parts = false;
         self.backend.others_stay = false;
         self.ends_prompt = false;
         let plans = &self.plan_cache.entries;
@@ -2958,6 +2956,26 @@ mod tests {
             assert_eq!(session.resolve_compiled(&graph).unwrap().0.room, 0..u64::MAX);
         }
         assert_eq!(session.plan_cache_misses(), 1);
+    }
+
+    /// A decoder that has tiles is refused, and takes smaller ones. Only who says that it has nothing smaller goes in parts.
+    #[test]
+    fn a_network_goes_in_parts_only_where_its_caller_says_so() {
+        use crate::exec::parts::tests::{Size, graph};
+        let (graph, store) = graph(crate::DType::F32, Size { channels: 64, frames: 9, rows: 64, wide: 32 });
+        let mut spec = make_spec(1, 25.0, 1);
+        spec.hw_budget.usable_vram_bytes = 1 << 30;
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        session.rebind_weights(store);
+        let nodes_and_bytes = |session: &mut AuthorSession| {
+            session.resolve_compiled(&graph).map(|(plans, ..)| (plans.ladder.graph.nodes.len(), plans.ladder.least_bytes().unwrap()))
+        };
+        let (whole, needs) = nodes_and_bytes(&mut session).unwrap();
+        session.spec.hw_budget.usable_vram_bytes = needs - 1;
+        assert!(nodes_and_bytes(&mut session).is_err());
+        session.may_go_in_parts = true;
+        let (in_parts, less) = nodes_and_bytes(&mut session).unwrap();
+        assert!(in_parts > whole && less < needs, "{in_parts} nodes for {whole}, {less} bytes for {needs}");
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.

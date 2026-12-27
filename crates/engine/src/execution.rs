@@ -1435,8 +1435,8 @@ impl Engine {
         self.empty_wal();
         Ok(())
     }
-    /// After a retirement: the WAL emptied on the status reader's connection, so that reader is held off and only one outside
-    /// Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
+    /// After a retirement or a whole purge: the WAL emptied on the status reader's connection, so that reader is held off and only
+    /// one outside Engine can hold an older snapshot of the retired pages. One that does leaves it owed, said once, to the next write. The journal
     /// is held meanwhile: a write that doesn't wait (`Journal::at_once`) would take this for another program.
     fn empty_wal(&self) {
         if let (Some(journal), Some(reader)) = (&self.backend.journal, &self.backend.reader) {
@@ -1943,7 +1943,7 @@ impl Engine {
             ProjectLeaseDelete::Deleted { sha256, released_actors, candidate_objects, owned_uses } => DeleteLeaseOutcome::Deleted {
                 sha256,
                 native_candidates: self.read_journal(|j| j.native_candidates(&released_actors, &ended))?,
-                purged: crate::journal::PurgedExecution { purged: !candidate_objects.is_empty(), execution_ids: vec![], candidate_objects, owned_uses },
+                purged: crate::journal::PurgedExecution { purged: !candidate_objects.is_empty(), execution_ids: vec![], candidate_objects, owned_uses, memos: vec![] },
             },
         })
     }
@@ -4483,8 +4483,9 @@ impl Engine {
     }
 
     /// Immediately unlinks all output/input blobs, `results/`, `staging/<id>/`, `scratch/<id>/`,
-    /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged.
-    pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str) -> io::Result<bool> {
+    /// in-memory triage/previews/texts, and purges the run's journal rows. Idempotent if already purged. `wholly`, for a computer that
+    /// asked: also what's held of it for reuse, and the journal's WAL is emptied.
+    pub(crate) fn purge_run_artifacts(&self, actor: Option<&str>, request_id: &str, wholly: bool) -> io::Result<bool> {
         self.backend.write_records(&self.run_key(request_id));
         let _custody = self.hold_objects();
         let prior = self.get_public(actor, request_id).ok();
@@ -4502,15 +4503,15 @@ impl Engine {
                 )
             })
         });
-        let purged = self.with_journal(|j| match actor {
-            Some(actor) => j.purge_execution_for_actor(Some(actor), request_id),
-            None => j.purge_execution(request_id),
-        })?;
+        let purged = self.with_journal(|j| j.purge_execution(actor, request_id, wholly))?;
         if !purged.purged {
             return Ok(false);
         }
         if let Some((memo_actor, memo_private, computation)) = purged_memo {
             self.evict_memo_in_memory_for(&memo_actor, memo_private.as_ref(), &computation);
+        }
+        for (actor, computation) in &purged.memos {
+            self.evict_memo_in_memory_for(actor, None, computation);
         }
         if let Some(vault) = &self.backend.sealed_vault {
             if let Some(scope_id) = crate::sealed_vault::current_scope() {
@@ -4527,6 +4528,9 @@ impl Engine {
             }
         }
         self.reclaim_purged_artifacts(&purged)?;
+        if wholly {
+            self.empty_wal();
+        }
         self.notify_activity();
         Ok(true)
     }
@@ -4630,26 +4634,50 @@ impl Engine {
                 }
             }
         }
+        let private = crate::private_io::current();
+        let (mut objects, mut uses) = (purged.candidate_objects.clone(), purged.owned_uses.clone());
+        let mut noted = false;
+        if private.is_none() {
+            let owed = self.read_journal(|j| j.purges_owed())?;
+            noted = !owed.1.is_empty();
+            objects.extend(owed.0);
+            uses.extend(owed.1);
+        }
         let keep = crate::objects::reroot_live(self)?;
-        if !purged.candidate_objects.is_empty() {
+        if !objects.is_empty() || !uses.is_empty() {
             let keep_set: HashSet<&str> = keep.iter().map(|o| o.sha256.as_str()).collect();
-            let private = crate::private_io::current();
             if private.is_none() && self.backend.sealed_vault.is_some() {
                 if let Ok(scope) = self.active_scope() {
-                    for obj in &purged.candidate_objects {
+                    for obj in &objects {
                         if !keep_set.contains(obj.sha256.as_str()) {
                             scope.remove_sealed(&obj.sha256);
                         }
                     }
                 }
             }
-            let store = match private {
-                Some(scope) => crate::private_io::store(&scope)?,
+            let store = match &private {
+                Some(scope) => crate::private_io::store(scope)?,
                 None => self.run_store().clone(),
             };
-            let _ = store.retire_objects(&purged.candidate_objects, &purged.owned_uses, &keep);
+            match store.retire_objects(&objects, &uses, &keep) {
+                Ok(retired) if noted => drop(self.with_journal_deferred(|j| j.purges_took(&retired.retained))?),
+                Ok(_) => {}
+                Err(error) => tracing::warn!("files of deleted runs stay until the next deletion or start: {error}"),
+            }
         }
         Ok(())
+    }
+
+    /// Takes out of the store what a stop or a reader kept a purge from.
+    pub(crate) fn finish_purges(&self) {
+        let _custody = self.hold_objects();
+        let finished = self.read_journal(|j| j.purges_owed()).and_then(|(_, uses)| {
+            if uses.is_empty() { return Ok(()); }
+            self.reclaim_purged_artifacts(&crate::journal::PurgedExecution::default())?;
+            self.empty_wal();
+            Ok(())
+        });
+        if let Err(error) = finished { tracing::warn!("what deleted runs had in the store stays until the next start: {error}"); }
     }
 
     pub(crate) fn watch_process(
@@ -5762,6 +5790,156 @@ pub(crate) mod tests {
             done.store(true, Ordering::Relaxed);
             assert_eq!(refused, 0);
         });
+    }
+
+    /// A file that two runs name goes with the last of them, in either order. It stays while anything needs it: a run that reads it or has
+    /// yet to, a held result, somebody's lease, one who puts it there again, or one who has it open. After a stop in the middle, or once
+    /// it's closed, the next start has neither the file nor any use of it left.
+    #[test]
+    fn a_file_of_two_runs_goes_with_the_last_of_them() {
+        let bytes = &b"where a segment ends"[..];
+        let file = tensorfs::format::ObjectRef::of(bytes);
+        let (dir, slot) = (tempfile::tempdir().unwrap(), std::cell::RefCell::new(None::<Arc<Engine>>));
+        let machine = dir.path().join("machine");
+        let starts = || {
+            slot.take();
+            // In the order of the machine's start: until its leases are looked through, the store deletes nothing.
+            let (writer, store) = crate::storage::open_writer(&dir.path().join("store"), false, None).unwrap();
+            let service = crate::service::Service::open(&machine, &dir.path().join("generations"), 1, store).unwrap();
+            service.configure_store_writer(writer);
+            crate::objects::restore(&service.engine).unwrap();
+            service.complete_store_reconciliation().unwrap();
+            service.force_stop().unwrap();
+            drop(service);
+            let engine = Engine::open(&machine.join("execution"), crate::storage::open(&dir.path().join("store")).unwrap()).unwrap();
+            crate::objects::restore(&engine).unwrap();
+            slot.replace(Some(engine));
+        };
+        starts();
+        let now = || slot.borrow().clone().unwrap();
+        let accepted = |id: &str, reads: &[tensorfs::format::ObjectRef]| {
+            let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(id.as_bytes()));
+            let run = crate::journal::Accepting { id, digest: &digest, invocation: Default::default(), objects: reads, spec: b"{}" };
+            now().accept_runs("actor", vec![run], false).unwrap().remove(0).unwrap().0.id
+        };
+        let begins = |id: &str, reads: &[tensorfs::format::ObjectRef]| {
+            let run = accepted(id, reads);
+            assert!(now().with_journal(|j| j.claim(&run, 0)).unwrap());
+            run
+        };
+        let done = || Outcome::Completed(crate::journal::ResultRecord { value: json!({}), artifacts: vec![], asset_bindings: vec![], adjustments: vec![] });
+        let ends = |run: &str| drop(now().finish(run, done()).unwrap());
+        let makes = |id: &str| {
+            let run = begins(id, &[]);
+            crate::products::retain(&now(), "actor", &run, &format!("owner:{id}:latents:0"), &mut &*bytes, &file).unwrap();
+            ends(&run);
+        };
+        let goes = |id: &str| assert!(now().purge_run_artifacts(Some("actor"), id, true).unwrap());
+        // Nor may the store take it when it's short of room.
+        let stays = |why: &str| {
+            now().run_store().collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+            assert!(now().run_store().holds(&file), "{why}");
+        };
+        let gone = |why: &str| {
+            assert!(!now().run_store().holds(&file), "{why}: the file is still there");
+            let uses = fs::read_dir(dir.path().join("store/uses")).unwrap().flatten().filter(|at| fs::read_to_string(at.path()).is_ok_and(|names| names.contains(&file.sha256)));
+            assert_eq!(uses.count(), 0, "{why}: a use of it is left");
+            assert!(now().read_journal(|j| j.purges_owed()).unwrap().1.is_empty(), "{why}");
+            assert!(crate::objects::Objects::new(now()).read("actor", &file.id()).unwrap().is_none(), "{why}");
+        };
+        for (first, last) in [("one", "two"), ("two", "one")] {
+            makes("one");
+            makes("two");
+            goes(first);
+            stays("the other made it too");
+            goes(last);
+            gone(last);
+        }
+
+        makes("made");
+        let reads = begins("reads", std::slice::from_ref(&file));
+        goes("made");
+        stays("a run that's going reads it");
+        ends(&reads);
+        stays("a run that's over read it");
+        goes("reads");
+        gone("reads");
+        makes("made");
+        ends(&begins("read", std::slice::from_ref(&file)));
+        goes("read");
+        stays("who made it is still there");
+        now().create_artifact_lease("somebody's", "actor", &file, i64::MAX, 0).unwrap();
+        goes("made");
+        stays("somebody has a lease on it");
+        now().release_artifact_lease("actor", "somebody's").unwrap();
+        gone("the lease");
+
+        makes("made");
+        let (holds, computation) = (accepted("holds", &[]), "sha256:a-cut-out");
+        now().with_journal(|j| {
+            j.bind_prepared(&holds, Default::default(), "holds", crate::journal::CallMemo { computation: computation.into(), ..Default::default() }, None)?;
+            j.claim(&holds, 0)?;
+            let held = crate::journal::HeldMemo { actor: "actor".into(), computation: computation.into(), record: b"{}".to_vec(), objects: vec![file.sha256.clone()] };
+            j.finish_observed(&holds, done(), None, Some(held))
+        }).unwrap();
+        goes("made");
+        stays("a result that's held for reuse names it");
+        goes("holds");
+        gone("the held result");
+
+        makes("made");
+        let mut open = now().open_run_part(None, &file).unwrap();
+        goes("made");
+        let mut read = vec![];
+        open.read_to_end(&mut read).unwrap();
+        assert_eq!(read, bytes);
+        drop(open);
+        starts();
+        gone("one who had it open");
+        makes("made");
+        let (_, puts) = now().run_store().put_pinned(bytes, Some(&file)).unwrap();
+        goes("made");
+        stays("somebody puts it there again");
+        now().with_journal(|j| j.bind_object("actor", &file)).unwrap();
+        drop(puts);
+        let reads = begins("reads", std::slice::from_ref(&file));
+        makes("another");
+        goes("another");
+        stays("it was put there for this run");
+        ends(&reads);
+        goes("reads");
+        gone("what was put there again");
+
+        // The machine stops once the runs are deleted, before their files are.
+        for id in ["one", "two"] { makes(id); }
+        for id in ["one", "two"] { assert!(now().with_journal(|j| j.purge_execution(Some("actor"), id, true)).unwrap().purged); }
+        assert!(now().run_store().holds(&file));
+        starts();
+        gone("a stop in between");
+        // One that's cut short on the disk goes as well, and one that's no file there any more keeps no other.
+        let at = |file: &tensorfs::format::ObjectRef| now().run_store().path(file).unwrap();
+        let whole = tensorfs::format::ObjectRef::of(b"another");
+        for no_file in [false, true] {
+            makes("made");
+            let run = begins("another", &[]);
+            crate::products::retain(&now(), "actor", &run, "owner:another:latents:0", &mut &b"another"[..], &whole).unwrap();
+            ends(&run);
+            fs::remove_file(at(&file)).unwrap();
+            if no_file { fs::create_dir(at(&file)).unwrap() } else { fs::write(at(&file), b"where").unwrap() }
+            goes("made");
+            goes("another");
+            assert!(!at(&whole).exists());
+            assert_eq!(at(&file).exists(), no_file);
+            if no_file { fs::remove_dir(at(&file)).unwrap(); starts(); }
+            gone("a damaged one");
+        }
+        // Of these two only one was deleted.
+        for id in ["one", "two"] { makes(id); }
+        assert!(now().with_journal(|j| j.purge_execution(Some("actor"), "one", true)).unwrap().purged);
+        starts();
+        stays("the other is still there after a stop");
+        goes("two");
+        gone("the other, after a stop");
     }
 
     /// A run accepted just before the machine stops registers its preparation after the stop went by.
@@ -7796,9 +7974,9 @@ pub(crate) mod tests {
         );
 
         // 4. Purge run artifacts (as `DELETE /v1/runs/{id}/artifacts` does).
-        assert!(engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        assert!(engine.purge_run_artifacts(Some(actor), req_id, false).unwrap());
         // Idempotent second purge.
-        assert!(!engine.purge_run_artifacts(Some(actor), req_id).unwrap());
+        assert!(!engine.purge_run_artifacts(Some(actor), req_id, false).unwrap());
         assert_eq!(
             engine.get_public(Some(actor), req_id).unwrap_err().kind(),
             io::ErrorKind::NotFound
@@ -8557,7 +8735,7 @@ pub(crate) mod tests {
             assert_eq!(engine.reconcile().is_err(), !comes_with_it, "{link}");
             assert!(!left.exists() && engine.get(&free).unwrap().state.terminal(), "{link}");
             assert!(refused(&engine, &project).is_some(), "{link}");
-            crate::private_io::within(Some(project), || drop(engine.purge_run_artifacts(Some("actor"), "in it")));
+            crate::private_io::within(Some(project), || drop(engine.purge_run_artifacts(Some("actor"), "in it", false)));
             assert_eq!(kept.iter().filter(|folder| !folder.join("letter").exists()).collect::<Vec<_>>(), Vec::<&PathBuf>::new(), "{link}");
         }
     }
@@ -8627,7 +8805,7 @@ pub(crate) mod tests {
         assert!(kept.iter().all(|folder| folder.exists()), "a run still going keeps its own");
 
         ends(&engine, &going);
-        crate::private_io::within(Some(project.clone()), || assert!(engine.purge_run_artifacts(Some("actor"), "going").unwrap()));
+        crate::private_io::within(Some(project.clone()), || assert!(engine.purge_run_artifacts(Some("actor"), "going", false).unwrap()));
         assert!(!kept.iter().any(|folder| folder.exists()));
     }
 

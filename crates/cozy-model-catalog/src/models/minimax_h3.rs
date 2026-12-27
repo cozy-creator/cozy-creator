@@ -780,6 +780,7 @@ pub struct UpscaleInput {
     pub to: String,
     #[cozy(default = 0.7, range(0.7..=0.909), advanced)]
     pub denoise: f64,
+    pub seed: Option<u64>,
 }
 
 const fn h3_plate_slot(
