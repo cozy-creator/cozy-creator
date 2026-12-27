@@ -593,8 +593,8 @@ fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
 ///   (`post_quant_conv`, `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never
 ///   downcasting `F32` norms or LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own
 ///   type: 36 blocks over all of its frames in `F32` make decoding nearly half as long again, without a visible gain.
-/// - Aligns only tiny (`<= 262_144` elements) mismatched decoder block biases via a single batched
-///   parallel `read_targets_host` call.
+/// - A decoder's blocks stored in `F32` work in `BF16`, as there is no attention in `F32` (`cr-695`). Of other blocks it aligns
+///   only tiny (`<= 262_144` elements) mismatched biases via a single batched parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -645,17 +645,16 @@ pub fn mount_h3_vae_on_store(
                     .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
             });
         match probe.map(|t| &t.dtype) {
-            Some(tensorfs::format::Dtype::F32) => strassen::DType::F32,
             Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
             _ => strassen::DType::Bf16,
         }
     };
 
     let want_tfs = match native {
-        strassen::DType::F32 => tensorfs::format::Dtype::F32,
         strassen::DType::Fp16 => tensorfs::format::Dtype::F16,
         _ => tensorfs::format::Dtype::BF16,
     };
+    let in_f32 = |dtype: &tensorfs::format::Dtype| *dtype == tensorfs::format::Dtype::F32;
     align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
         if (is_decoder_slot
             && (meta.key.starts_with("encoder.") || meta.key.starts_with("quant_conv.")))
@@ -699,9 +698,10 @@ pub fn mount_h3_vae_on_store(
                 .find(|t| t.key.strip_suffix(".weight") == Some(stem))
             && matches!(w_meta.body, tensorfs::format::Body::Data(_))
             && w_meta.shape.iter().copied().product::<u64>() > 262_144
+            && !in_f32(&w_meta.dtype)
         {
             w_meta.dtype.clone()
-        } else if meta.shape.len() == 1 || numel <= 262_144 {
+        } else if meta.shape.len() == 1 || numel <= 262_144 || in_f32(&meta.dtype) {
             want_tfs.clone()
         } else {
             return None;
@@ -739,33 +739,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn mount_h3_vae_on_store_preserves_f32_decoder_residual_and_boundary_tensors() {
-        let dir = tempfile::tempdir().unwrap();
-        let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
-
-        let scale_exact = [0.003_f32, -0.003, 0.0015, 0.0045];
-        let specs: Vec<(&str, Dtype, Vec<u64>, Vec<u8>)> = vec![
-            // Alphabetically before `decoder.transformer_blocks.*` to also verify `native` probing.
-            ("decoder.norm_out.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
-            ("decoder.norm_out.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
-            ("decoder.proj_in.bias", Dtype::BF16, vec![4], encode_bf16_bytes(&[0.0; 4])),
-            ("decoder.proj_in.weight", Dtype::BF16, vec![4, 2], encode_bf16_bytes(&[0.5; 8])),
-            ("decoder.proj_out.bias", Dtype::BF16, vec![12], encode_bf16_bytes(&[0.0; 12])),
-            ("decoder.proj_out.weight", Dtype::BF16, vec![12, 4], encode_bf16_bytes(&[0.25; 48])),
-            ("decoder.register_tokens", Dtype::BF16, vec![1, 1, 4], encode_bf16_bytes(&[0.0; 4])),
-            ("decoder.transformer_blocks.0.attn.to_q.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
-            ("decoder.transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![4, 4], encode_bf16_bytes(&[0.1; 16])),
-            ("decoder.transformer_blocks.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
-            ("decoder.transformer_blocks.0.norm2.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
-            ("decoder.transformer_blocks.0.scale1", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
-            ("decoder.transformer_blocks.0.scale2", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
-            ("post_quant_conv.bias", Dtype::BF16, vec![2], encode_bf16_bytes(&[0.0; 2])),
-            ("post_quant_conv.weight", Dtype::BF16, vec![2, 2, 1, 1], encode_bf16_bytes(&[1.0; 4])),
-            ("encoder.down_blocks.0.resnets.0.conv1.weight", Dtype::BF16, vec![4, 4, 1, 1, 1], encode_bf16_bytes(&[0.1; 16])),
-            ("encoder.down_blocks.0.resnets.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
-        ];
-
+    /// A VAE in one part, `vae`, of these tensors.
+    fn checkpoint_of(tfs: &tensorfs::store::Store, specs: Vec<(&str, Dtype, Vec<u64>, Vec<u8>)>) -> Arc<Checkpoint> {
         let mut blob = Vec::new();
         let mut tensors = Vec::with_capacity(specs.len());
         for (key, dtype, shape, bytes) in specs {
@@ -803,7 +778,97 @@ mod tests {
         };
         let header = Header::new_v2(vec![obj], None, vec![comp], Metadata::new()).unwrap();
         let href = tfs.put_bytes(&header.to_cbor().unwrap()).unwrap();
-        let ck = Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap());
+        Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap())
+    }
+
+    /// H3-Image's `bf16-full` has its whole VAE in F32, and no kernel computes attention in that.
+    #[test]
+    fn a_vae_stored_in_f32_decodes_with_kernels_that_exist() {
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+        use strassen::exec::{OpKind, bind_cuda_plan};
+        use strassen::prelude::*;
+
+        use crate::video_vae::{H3ViTDecoderConfig, forward_h3_vit_decoder_tiles};
+
+        let cfg = H3ViTDecoderConfig { num_layers: 1, num_attention_heads: 8, ..H3ViTDecoderConfig::image_2d() };
+        let (dim, ffn, latent, out) = (cfg.dim() as u64, cfg.ffn_dim() as u64, cfg.latent_channels as u64, cfg.proj_out_dim() as u64);
+        let mut shapes: Vec<(String, Vec<u64>)> = vec![
+            ("post_quant_conv.weight".into(), vec![latent, latent, 1, 1]), ("post_quant_conv.bias".into(), vec![latent]),
+            ("decoder.register_tokens".into(), vec![1, cfg.num_register_tokens as u64, dim]),
+        ];
+        let block = "decoder.transformer_blocks.0";
+        shapes.extend(["norm1.weight", "norm2.weight", "scale1", "scale2"].map(|name| (format!("{block}.{name}"), vec![dim])));
+        shapes.push(("decoder.norm_out.weight".into(), vec![dim]));
+        shapes.push(("decoder.norm_out.bias".into(), vec![dim]));
+        let mut linear = |name: &str, rows: u64, columns: u64| {
+            shapes.extend([(format!("{name}.weight"), vec![rows, columns]), (format!("{name}.bias"), vec![rows])]);
+        };
+        linear("decoder.proj_in", dim, latent);
+        linear("decoder.proj_out", out, dim);
+        for name in ["to_q", "to_k", "to_v", "to_out.0"] {
+            linear(&format!("{block}.attn.{name}"), dim, dim);
+        }
+        linear(&format!("{block}.ff.net.0.proj"), 2 * ffn, dim);
+        linear(&format!("{block}.ff.net.2"), dim, ffn);
+        let specs = shapes.iter().map(|(key, shape)| (key.as_str(), Dtype::F32, shape.clone(), vec![0; 4 * shape.iter().product::<u64>() as usize])).collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+        let (ws, slot) = (CheckpointWeightStore::new(), "vae_decoder");
+        assert_eq!(mount_h3_vae_on_store(&ws, slot, checkpoint_of(&tfs, specs), "vae", false).unwrap(), DType::Bf16);
+
+        let (tiles, side) = (2, 2);
+        let rope = vec![side * side + cfg.num_suffix_tokens(), cfg.rotary_dim() / 2];
+        let graph = Ops::record(
+            &[
+                ("z", TensorDesc::contiguous(vec![tiles, cfg.latent_channels, side, side], DType::F32)),
+                ("cos", TensorDesc::contiguous(rope.clone(), DType::F32)),
+                ("sin", TensorDesc::contiguous(rope, DType::F32)),
+                ("cls", TensorDesc::contiguous(vec![1, 1, cfg.dim()], DType::F32)),
+            ],
+            &ws,
+            |ops, xs| forward_h3_vit_decoder_tiles(&ops.slot(slot)?, &cfg, xs[0], xs[1], xs[2], xs[3]),
+        )
+        .unwrap();
+        let types = |of: fn(&OpKind) -> bool| graph.nodes.iter().filter(|n| of(&n.op)).map(|n| graph.value_desc(n.inputs[0]).unwrap().dtype).collect::<Vec<_>>();
+        assert_eq!(types(|op| matches!(op, OpKind::Attention(_))), [DType::Bf16]);
+        assert_eq!(types(|op| matches!(op, OpKind::GateResidual { .. })), [DType::F32; 2]);
+        let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+            let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap_or_else(|e| panic!("plan on {target}: {e}"));
+            bind_cuda_plan(&graph, ladder.primary().expect("tier 0")).unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));
+        }
+    }
+
+    #[test]
+    fn mount_h3_vae_on_store_preserves_f32_decoder_residual_and_boundary_tensors() {
+        let dir = tempfile::tempdir().unwrap();
+        let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
+
+        let scale_exact = [0.003_f32, -0.003, 0.0015, 0.0045];
+        let specs: Vec<(&str, Dtype, Vec<u64>, Vec<u8>)> = vec![
+            // Alphabetically before `decoder.transformer_blocks.*` to also verify `native` probing.
+            ("decoder.norm_out.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
+            ("decoder.norm_out.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.proj_in.bias", Dtype::BF16, vec![4], encode_bf16_bytes(&[0.0; 4])),
+            ("decoder.proj_in.weight", Dtype::BF16, vec![4, 2], encode_bf16_bytes(&[0.5; 8])),
+            ("decoder.proj_out.bias", Dtype::BF16, vec![12], encode_bf16_bytes(&[0.0; 12])),
+            ("decoder.proj_out.weight", Dtype::BF16, vec![12, 4], encode_bf16_bytes(&[0.25; 48])),
+            ("decoder.register_tokens", Dtype::BF16, vec![1, 1, 4], encode_bf16_bytes(&[0.0; 4])),
+            ("decoder.transformer_blocks.0.attn.to_q.bias", Dtype::F32, vec![4], encode_f32_bytes(&[0.0; 4])),
+            ("decoder.transformer_blocks.0.attn.to_q.weight", Dtype::BF16, vec![4, 4], encode_bf16_bytes(&[0.1; 16])),
+            ("decoder.transformer_blocks.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.transformer_blocks.0.norm2.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+            ("decoder.transformer_blocks.0.scale1", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
+            ("decoder.transformer_blocks.0.scale2", Dtype::F32, vec![4], encode_f32_bytes(&scale_exact)),
+            ("post_quant_conv.bias", Dtype::BF16, vec![2], encode_bf16_bytes(&[0.0; 2])),
+            ("post_quant_conv.weight", Dtype::BF16, vec![2, 2, 1, 1], encode_bf16_bytes(&[1.0; 4])),
+            ("encoder.down_blocks.0.resnets.0.conv1.weight", Dtype::BF16, vec![4, 4, 1, 1, 1], encode_bf16_bytes(&[0.1; 16])),
+            ("encoder.down_blocks.0.resnets.0.norm1.weight", Dtype::F32, vec![4], encode_f32_bytes(&[1.0; 4])),
+        ];
+
+        let ck = checkpoint_of(&tfs, specs);
 
         let ws = CheckpointWeightStore::new();
         let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae", false).unwrap();
