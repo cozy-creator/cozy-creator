@@ -73,7 +73,7 @@ impl Wal {
         {
             self.retried.store(0, Ordering::Release);
             tracing::warn!(
-                "{}: its WAL still holds deleted rows' pages, as a reader outside this process holds an older snapshot; it's emptied after the next write",
+                "{}: its WAL still holds deleted rows' pages, as a reader outside this process holds an older snapshot, or the disk refuses it; it's emptied after the next write",
                 self.name
             );
         }
