@@ -77,6 +77,8 @@ pub(crate) struct Config {
     /// Whether worker run objects and results are encrypted at rest (`machine.encrypt_objects`).
     /// Defaults to `Off` for local machines and `Ephemeral` for `--rental`.
     pub encrypt_objects: EncryptObjects,
+    /// Opt-in GPU VRAM zero-on-free sanitization (`machine.zero_vram_on_free`, `var-052`).
+    pub zero_vram_on_free: bool,
     /// Explicit CLI override (`cozy machine serve --allow-unpinned-kernels`) permitting unpinned
     /// local kernel sidecars while keeping ABI/schema_hash/SM checks active (`cl-1446`).
     pub allow_unpinned_kernels: bool,
@@ -117,6 +119,7 @@ pub(crate) fn for_local(home: &platform::paths::Home, config: &shared::Config) -
         vault_enabled: machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(Lifetime::Local, machine),
+        zero_vram_on_free: machine.zero_vram_on_free,
         allow_unpinned_kernels: false,
     })
 }
@@ -139,6 +142,7 @@ pub(crate) fn reread(config: &mut Config) -> io::Result<()> {
         config.grant.lifetime == Lifetime::Local && loaded.config.machine.vault_enabled;
     config.vault_quota_bytes = loaded.config.machine.vault_quota_bytes;
     config.encrypt_objects = encrypt_objects(config.grant.lifetime, &loaded.config.machine);
+    config.zero_vram_on_free = loaded.config.machine.zero_vram_on_free;
     Ok(())
 }
 
@@ -205,6 +209,7 @@ fn from_loaded(
         vault_enabled: !rental && machine.vault_enabled,
         vault_quota_bytes: machine.vault_quota_bytes,
         encrypt_objects: encrypt_objects(lifetime, machine),
+        zero_vram_on_free: machine.zero_vram_on_free,
         allow_unpinned_kernels: false,
     })
 }

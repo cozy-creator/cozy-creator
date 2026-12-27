@@ -379,6 +379,10 @@ pub struct Start {
     /// The machine's mode: idle memory yields to foreign programs too. Peers donate either way.
     #[serde(default)]
     pub shared: bool,
+    /// Opt-in GPU memory sanitization (`machine.zero_vram_on_free`, `var-052`): asynchronously
+    /// zero freed persistent VRAM ranges before reuse or unmapping.
+    #[serde(default)]
+    pub zero_vram_on_free: bool,
     /// Each GPU's limit while it drives this computer's display, in the session's device order:
     /// its total less what the display keeps free at the driver (0: it drives none; empty: none
     /// does). The development `gpu_memory_limit` holds where it is lower.
@@ -409,6 +413,7 @@ impl Default for Start {
             memo: None,
             gpu_memory_limit: None,
             shared: false,
+            zero_vram_on_free: false,
             display_limit: Vec::new(),
             display_pace: None,
             wasm_module: None,

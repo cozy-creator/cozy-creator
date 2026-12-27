@@ -36,6 +36,10 @@ pub use regime::{
 pub mod hooks;
 pub use hooks::{FnReclaimHook, HookGuard, HookPriority, ReclaimHook};
 
+/// Opt-in GPU VRAM zero-on-free configuration and scrub statistics (`var-052`).
+pub mod scrub;
+pub use scrub::{MemoryManagerConfig, ScrubStats};
+
 /// Apple Silicon Metal unified-memory buffer pool (`MTLResourceStorageModeShared`).
 #[cfg(feature = "metal")]
 pub mod metal;

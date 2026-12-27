@@ -11292,6 +11292,18 @@ impl LiveExecBackend {
         }
     }
 
+    /// Retire idle scratch/staging buffers and explicitly scrub all free GPU VRAM via
+    /// `varena::GpuMemoryManager::scrub_free_vram` (`var-052` / `cr-721`).
+    pub fn scrub_free_vram(&mut self) -> crate::Result<varena::ScrubStats> {
+        if self.engine.is_capturing() {
+            return Err(crate::Error::Kernel(
+                "cannot scrub free VRAM while CUDA graph capture is active".into(),
+            ));
+        }
+        self.reclaim_idle_scratch(usize::MAX);
+        self.engine.scrub_free_vram()
+    }
+
     fn drain_ephemeral_internal(&mut self, clear_pinned: bool, target: usize) {
         #[cfg(feature = "cuda")]
         let cuda_victims = if self.engine.is_cuda() && target != usize::MAX {

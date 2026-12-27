@@ -1133,6 +1133,7 @@ mod tests {
                     memo: None,
                     gpu_memory_limit: None,
                     shared: false,
+                    zero_vram_on_free: false,
                     display_limit: vec![],
                     display_pace: None,
                     wasm_module: None,

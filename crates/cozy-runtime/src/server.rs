@@ -1005,6 +1005,7 @@ pub struct ExecutorSession {
     start_gpu_memory_limit: Option<u64>,
     start_display_limit: Vec<u64>,
     shared_gpu: bool,
+    zero_vram_on_free: bool,
     constructions: BTreeMap<String, LoadedConstruction>,
     places: Places,
     weightless_constructions: BTreeMap<String, WeightlessConstruction>,
@@ -1126,6 +1127,7 @@ impl ExecutorSession {
             start_gpu_memory_limit: None,
             start_display_limit: Vec::new(),
             shared_gpu: false,
+            zero_vram_on_free: false,
             constructions: BTreeMap::new(),
             places: Places::default(),
             weightless_constructions: BTreeMap::new(),
@@ -2400,11 +2402,14 @@ impl ExecutorSession {
         self.stage_memo_settings = start.memo;
         self.worker_state.stage_memo_cache().configure(start.memo);
         self.shared_gpu = start.shared;
+        self.zero_vram_on_free = start.zero_vram_on_free;
         strassen::engine::set_default_shared_gpu(self.shared_gpu);
+        strassen::engine::set_default_zero_vram_on_free(self.zero_vram_on_free);
         #[cfg(feature = "cuda")]
         for dev in parse_all_cuda_devices(&self.devices) {
             if let Some(mgr) = varena::GpuMemoryManager::get(dev) {
                 mgr.set_shared(self.shared_gpu);
+                mgr.set_zero_vram_on_free(self.zero_vram_on_free);
             }
         }
         self.refresh_live_vram_policy();
@@ -12106,6 +12111,7 @@ mod tests {
             memo: None,
             gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
             shared: false,
+            zero_vram_on_free: false,
             display_limit: vec![],
             display_pace: None,
                 wasm_module: None,
@@ -12333,6 +12339,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: vec![],
                 display_pace: None,
                 wasm_module: None,
@@ -12480,6 +12487,7 @@ mod tests {
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
+                    zero_vram_on_free: false,
                     display_limit: vec![],
                     display_pace: None,
                     wasm_module: None,
@@ -12544,6 +12552,7 @@ mod tests {
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
+                    zero_vram_on_free: false,
                     display_limit: vec![],
                     display_pace: None,
                     wasm_module: None,
@@ -13297,6 +13306,7 @@ mod tests {
                     memo: None,
                     gpu_memory_limit: Some(24 * 1024 * 1024 * 1024),
                     shared: false,
+                    zero_vram_on_free: false,
                     display_limit: vec![],
                     display_pace: None,
                     wasm_module: None,
@@ -13363,6 +13373,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: vec![],
                 display_pace: None,
                 wasm_module: None,
@@ -13446,6 +13457,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(6 * 1024 * 1024 * 1024),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: vec![],
                 display_pace: None,
                 wasm_module: None,
@@ -13605,6 +13617,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: None,
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: Vec::new(),
                 display_pace: None,
                 wasm_module: None,
@@ -13629,6 +13642,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(16 * gib),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: Vec::new(),
                 display_pace: None,
                 wasm_module: None,
@@ -13655,6 +13669,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: None,
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: vec![20 * gib],
                 display_pace: None,
                 wasm_module: None,
@@ -13682,6 +13697,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: None,
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: Vec::new(),
                 display_pace: None,
                 wasm_module: None,
@@ -13702,6 +13718,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(8 * gib),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: Vec::new(),
                 display_pace: None,
                 wasm_module: None,
@@ -13727,6 +13744,7 @@ mod tests {
                 memo: None,
                 gpu_memory_limit: Some(16 * gib),
                 shared: false,
+                zero_vram_on_free: false,
                 display_limit: Vec::new(),
                 display_pace: None,
                 wasm_module: None,
@@ -14661,6 +14679,7 @@ mod tests {
             ..ServerConfig::default()
         });
         assert!(!session.shared_gpu);
+        assert!(!session.zero_vram_on_free);
 
         let shared_reply = session.on_start(executor_api::Start {
             devices: "cuda:0,cuda:1".into(),
@@ -14671,6 +14690,7 @@ mod tests {
             memo: None,
             gpu_memory_limit: None,
             shared: true,
+            zero_vram_on_free: true,
             display_limit: Vec::new(),
             display_pace: None,
             wasm_module: None,
@@ -14678,6 +14698,7 @@ mod tests {
         });
         assert!(shared_reply.ok);
         assert!(session.shared_gpu);
+        assert!(session.zero_vram_on_free);
 
         let exclusive_reply = session.on_start(executor_api::Start {
             devices: "cuda:0".into(),
@@ -14688,6 +14709,7 @@ mod tests {
             memo: None,
             gpu_memory_limit: None,
             shared: false,
+            zero_vram_on_free: false,
             display_limit: Vec::new(),
             display_pace: None,
             wasm_module: None,
@@ -14695,6 +14717,7 @@ mod tests {
         });
         assert!(exclusive_reply.ok);
         assert!(!session.shared_gpu);
+        assert!(!session.zero_vram_on_free);
     }
 
     #[test]

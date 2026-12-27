@@ -96,6 +96,11 @@ pub trait VmmBackend: Send + Sync + 'static {
     /// Asynchronous device memset on `stream`.
     fn memset_async(&self, dst_va: u64, value: u8, bytes: usize, stream: u64) -> Result<()>;
 
+    /// Synchronize a single CUDA stream (`cuStreamSynchronize`) without blocking unrelated streams.
+    fn stream_synchronize(&self, _stream: u64) -> Result<()> {
+        Ok(())
+    }
+
     /// Query live `(free_bytes, total_bytes)` on the device.
     fn mem_info(&self) -> Result<(usize, usize)>;
 
@@ -813,6 +818,13 @@ impl VmmBackend for CudaBackend {
         }))
     }
 
+    fn stream_synchronize(&self, stream: u64) -> Result<()> {
+        let _ctx = self.push_ctx()?;
+        check_status("cuStreamSynchronize", unsafe {
+            (self.syms.stream_synchronize)(stream as usize as Object)
+        })
+    }
+
     fn mem_info(&self) -> Result<(usize, usize)> {
         let _ctx = self.push_ctx()?;
         let (mut free, mut total) = (0usize, 0usize);
@@ -867,9 +879,18 @@ pub(crate) mod mock {
         dtoh_calls: usize,
         unmap_counts: HashMap<u64, usize>,
         stream_wait_events: Vec<(u64, u64)>,
+        memset_calls: Vec<(u64, u8, usize, u64)>,
+        stream_sync_calls: Vec<u64>,
+        stream_is_capturing_calls: usize,
+        capturing_streams: std::collections::HashSet<u64>,
+        pending_memset_ranges: Vec<(u64, usize, u64)>,
+        event_streams: HashMap<u64, u64>,
         fail_next_record_event: Option<Error>,
         fail_next_query_event: Option<Error>,
         fail_next_sync_event: Option<Error>,
+        fail_next_stream_wait: Option<Error>,
+        fail_next_memset: Option<Error>,
+        fail_next_stream_sync: Option<Error>,
         fail_next_map_on_call: Option<usize>,
         map_calls: usize,
         create_physical_calls: usize,
@@ -888,6 +909,7 @@ pub(crate) mod mock {
         events_start_pending: AtomicBool,
         state: Mutex<MockState>,
         on_sync_event: Mutex<Option<Box<dyn Fn(u64) + Send + Sync>>>,
+        on_stream_sync: Mutex<Option<Box<dyn Fn(u64) + Send + Sync>>>,
     }
 
     impl MockBackend {
@@ -915,9 +937,18 @@ pub(crate) mod mock {
                     dtoh_calls: 0,
                     unmap_counts: HashMap::new(),
                     stream_wait_events: Vec::new(),
+                    memset_calls: Vec::new(),
+                    stream_sync_calls: Vec::new(),
+                    stream_is_capturing_calls: 0,
+                    capturing_streams: std::collections::HashSet::new(),
+                    pending_memset_ranges: Vec::new(),
+                    event_streams: HashMap::new(),
                     fail_next_record_event: None,
                     fail_next_query_event: None,
                     fail_next_sync_event: None,
+                    fail_next_stream_wait: None,
+                    fail_next_memset: None,
+                    fail_next_stream_sync: None,
                     fail_next_map_on_call: None,
                     map_calls: 0,
                     create_physical_calls: 0,
@@ -928,6 +959,7 @@ pub(crate) mod mock {
                     on_create_physical: None,
                 }),
                 on_sync_event: Mutex::new(None),
+                on_stream_sync: Mutex::new(None),
             }
         }
 
@@ -937,6 +969,51 @@ pub(crate) mod mock {
 
         pub(crate) fn set_on_sync_event(&self, cb: impl Fn(u64) + Send + Sync + 'static) {
             *self.on_sync_event.lock().unwrap() = Some(Box::new(cb));
+        }
+
+        pub(crate) fn set_on_stream_sync(&self, cb: impl Fn(u64) + Send + Sync + 'static) {
+            *self.on_stream_sync.lock().unwrap() = Some(Box::new(cb));
+        }
+
+        pub(crate) fn memset_calls(&self) -> Vec<(u64, u8, usize, u64)> {
+            self.state.lock().unwrap().memset_calls.clone()
+        }
+
+        pub(crate) fn clear_memset_calls(&self) {
+            self.state.lock().unwrap().memset_calls.clear();
+        }
+
+        pub(crate) fn stream_sync_calls(&self) -> Vec<u64> {
+            self.state.lock().unwrap().stream_sync_calls.clone()
+        }
+
+        pub(crate) fn stream_is_capturing_calls(&self) -> usize {
+            self.state.lock().unwrap().stream_is_capturing_calls
+        }
+
+        pub(crate) fn reset_stream_is_capturing_calls(&self) {
+            self.state.lock().unwrap().stream_is_capturing_calls = 0;
+        }
+
+        pub(crate) fn set_driver_stream_capturing(&self, stream: u64, capturing: bool) {
+            let mut st = self.state.lock().unwrap();
+            if capturing {
+                st.capturing_streams.insert(stream);
+            } else {
+                st.capturing_streams.remove(&stream);
+            }
+        }
+
+        pub(crate) fn set_fail_next_stream_wait(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_stream_wait = err;
+        }
+
+        pub(crate) fn set_fail_next_memset(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_memset = err;
+        }
+
+        pub(crate) fn set_fail_next_stream_sync(&self, err: Option<Error>) {
+            self.state.lock().unwrap().fail_next_stream_sync = err;
         }
 
         pub(crate) fn allocated_bytes(&self) -> usize {
@@ -982,9 +1059,16 @@ pub(crate) mod mock {
 
         pub(crate) fn complete_all_pending_events(&self) {
             let mut st = self.state.lock().unwrap();
+            let completed_streams: std::collections::HashSet<u64> = st
+                .events
+                .keys()
+                .filter_map(|ev| st.event_streams.get(ev).copied())
+                .collect();
             for complete in st.events.values_mut() {
                 *complete = true;
             }
+            st.pending_memset_ranges
+                .retain(|&(_, _, s)| !completed_streams.contains(&s));
         }
 
         pub(crate) fn set_fail_next_record_event(&self, err: Option<Error>) {
@@ -1121,8 +1205,17 @@ pub(crate) mod mock {
             Ok(())
         }
 
-        fn unmap(&self, va: u64, _bytes: usize) -> Result<()> {
+        fn unmap(&self, va: u64, bytes: usize) -> Result<()> {
             let mut st = self.state.lock().unwrap();
+            let end = va.saturating_add(bytes as u64);
+            if st.pending_memset_ranges.iter().any(|&(m_va, m_len, _)| {
+                let m_end = m_va.saturating_add(m_len as u64);
+                m_va < end && va < m_end
+            }) {
+                return Err(Error::Invalid(
+                    "mock unmap before synchronizing in-flight memset_async on overlapping VA",
+                ));
+            }
             st.mapped_ranges.remove(&va);
             st.total_unmap_calls += 1;
             *st.unmap_counts.entry(va).or_insert(0) += 1;
@@ -1138,7 +1231,7 @@ pub(crate) mod mock {
             Ok(())
         }
 
-        fn record_event(&self, _stream: u64) -> Result<u64> {
+        fn record_event(&self, stream: u64) -> Result<u64> {
             let mut st = self.state.lock().unwrap();
             if let Some(err) = st.fail_next_record_event.take() {
                 return Err(err);
@@ -1147,6 +1240,10 @@ pub(crate) mod mock {
             st.next_event += 1;
             let complete = !self.events_start_pending.load(Ordering::Acquire);
             st.events.insert(ev, complete);
+            st.event_streams.insert(ev, stream);
+            if complete {
+                st.pending_memset_ranges.retain(|&(_, _, s)| s != stream);
+            }
             Ok(ev)
         }
 
@@ -1155,7 +1252,11 @@ pub(crate) mod mock {
             if let Some(err) = st.fail_next_query_event.take() {
                 return Err(err);
             }
-            Ok(*st.events.get(&event).unwrap_or(&true))
+            let done = *st.events.get(&event).unwrap_or(&true);
+            if done && let Some(&stream) = st.event_streams.get(&event) {
+                st.pending_memset_ranges.retain(|&(_, _, s)| s != stream);
+            }
+            Ok(done)
         }
 
         fn sync_event(&self, event: u64) -> Result<()> {
@@ -1168,26 +1269,32 @@ pub(crate) mod mock {
                 return Err(err);
             }
             st.events.insert(event, true);
+            if let Some(&stream) = st.event_streams.get(&event) {
+                st.pending_memset_ranges.retain(|&(_, _, s)| s != stream);
+            }
             Ok(())
         }
 
         fn destroy_event(&self, event: u64) -> Result<()> {
             let mut st = self.state.lock().unwrap();
             st.events.remove(&event);
+            st.event_streams.remove(&event);
             Ok(())
         }
 
         fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
-            self.state
-                .lock()
-                .unwrap()
-                .stream_wait_events
-                .push((stream, event));
+            let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.fail_next_stream_wait.take() {
+                return Err(err);
+            }
+            st.stream_wait_events.push((stream, event));
             Ok(())
         }
 
-        fn stream_is_capturing(&self, _stream: u64) -> Result<bool> {
-            Ok(false)
+        fn stream_is_capturing(&self, stream: u64) -> Result<bool> {
+            let mut st = self.state.lock().unwrap();
+            st.stream_is_capturing_calls += 1;
+            Ok(st.capturing_streams.contains(&stream))
         }
 
         fn ctx_synchronize(&self) -> Result<()> {
@@ -1196,6 +1303,7 @@ pub(crate) mod mock {
             for done in st.events.values_mut() {
                 *done = true;
             }
+            st.pending_memset_ranges.clear();
             Ok(())
         }
 
@@ -1214,11 +1322,54 @@ pub(crate) mod mock {
 
         fn memset_async(
             &self,
-            _dst_va: u64,
-            _value: u8,
-            _bytes: usize,
-            _stream: u64,
+            dst_va: u64,
+            value: u8,
+            bytes: usize,
+            stream: u64,
         ) -> Result<()> {
+            if bytes == 0 {
+                return Ok(());
+            }
+            let mut st = self.state.lock().unwrap();
+            if let Some(err) = st.fail_next_memset.take() {
+                return Err(err);
+            }
+            // Verify `[dst_va .. dst_va + bytes)` is completely covered by contiguous mapped VAs.
+            let target_end = dst_va
+                .checked_add(bytes as u64)
+                .ok_or(Error::Invalid("mock memset VA overflow"))?;
+            let mut cursor = dst_va;
+            for (&base, &(len, _)) in &st.mapped_ranges {
+                let range_end = base.saturating_add(len as u64);
+                if range_end <= cursor {
+                    continue;
+                }
+                if base > cursor {
+                    break;
+                }
+                cursor = cursor.max(range_end);
+                if cursor >= target_end {
+                    break;
+                }
+            }
+            if cursor < target_end {
+                return Err(Error::Invalid("mock memset_async on unmapped VA range"));
+            }
+            st.memset_calls.push((dst_va, value, bytes, stream));
+            st.pending_memset_ranges.push((dst_va, bytes, stream));
+            Ok(())
+        }
+
+        fn stream_synchronize(&self, stream: u64) -> Result<()> {
+            if let Some(cb) = self.on_stream_sync.lock().unwrap().as_ref() {
+                cb(stream);
+            }
+            let mut st = self.state.lock().unwrap();
+            st.stream_sync_calls.push(stream);
+            if let Some(err) = st.fail_next_stream_sync.take() {
+                return Err(err);
+            }
+            st.pending_memset_ranges.retain(|&(_, _, s)| s != stream);
             Ok(())
         }
 

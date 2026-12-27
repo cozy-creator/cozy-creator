@@ -174,6 +174,11 @@ pub struct MachineConfig {
     /// Whether worker run objects and results are encrypted at rest (`off` or `ephemeral`).
     /// Absent: `off` on a local machine, `ephemeral` on a rental (`--rental`).
     pub encrypt_objects: Option<EncryptObjects>,
+    /// Opt-in GPU memory sanitization (`var-052`): asynchronously zero freed persistent VRAM
+    /// ranges before reuse or unmapping. Defaults to `false` (zero extra CUDA driver calls).
+    /// On rentals, may be set via `COZY_ZERO_VRAM_ON_FREE=1|true` in the rental contract.
+    #[serde(deserialize_with = "flag")]
+    pub zero_vram_on_free: bool,
 }
 
 /// How a machine encrypts its worker object store at rest (`machine.encrypt_objects`).
@@ -242,6 +247,26 @@ fn list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error>
         List::Spelled(text) => split(&text),
         List::Items(items) => items,
     })
+}
+
+/// A boolean as TOML writes it, or as the rental environment spells it (`RENTAL_ENV`).
+fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Bool(bool),
+        Spelled(String),
+    }
+    match Flag::deserialize(d)? {
+        Flag::Bool(b) => Ok(b),
+        Flag::Spelled(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Ok(true),
+            "0" | "false" | "no" | "off" => Ok(false),
+            _ => Err(serde::de::Error::custom(format!(
+                "{text:?} is not a boolean (expected true/false or 1/0)"
+            ))),
+        },
+    }
 }
 
 /// A port as TOML writes it, or as the environment spells it.
@@ -918,6 +943,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "machine.vault_enabled", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "machine.vault_quota_bytes", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Size },
     KeySpec { key: "machine.encrypt_objects", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
+    KeySpec { key: "machine.zero_vram_on_free", secret: false, dev_only: false, applies_live: false, kind: KeyKind::Bool },
     KeySpec { key: "machine.idle_seconds", secret: false, dev_only: true, applies_live: false, kind: KeyKind::U32 },
     KeySpec { key: "machine.gpu_samples", secret: false, dev_only: true, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "machine.provider_api_origin", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
@@ -979,6 +1005,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "machine.vault_enabled" => config.machine.vault_enabled.to_string(),
         "machine.vault_quota_bytes" => config.machine.vault_quota_bytes.map_or_else(String::new, |b| b.to_string()),
         "machine.encrypt_objects" => config.machine.encrypt_objects.map_or_else(String::new, |e| e.name().to_owned()),
+        "machine.zero_vram_on_free" => config.machine.zero_vram_on_free.to_string(),
         "machine.idle_seconds" => config.machine.idle_seconds.map_or_else(String::new, |s| s.to_string()),
         "machine.gpu_samples" => config.machine.gpu_samples.as_ref().map_or_else(String::new, |p| p.display().to_string()),
         "machine.provider_api_origin" => config.machine.provider_api_origin.clone().unwrap_or_default(),
@@ -1213,6 +1240,44 @@ mod tests {
             Some(EncryptObjects::Ephemeral)
         );
         assert!(Config::parse("[machine]\nencrypt_objects = \"bogus\"\n", "test").is_err());
+    }
+
+    #[test]
+    fn machine_zero_vram_on_free_parses_toml_and_rental_env_only() {
+        assert!(!Config::parse("", "test").unwrap().0.machine.zero_vram_on_free);
+        assert!(
+            Config::parse("[machine]\nzero_vram_on_free = true\n", "test")
+                .unwrap()
+                .0
+                .machine
+                .zero_vram_on_free
+        );
+        assert!(
+            !Config::parse("[machine]\nzero_vram_on_free = false\n", "test")
+                .unwrap()
+                .0
+                .machine
+                .zero_vram_on_free
+        );
+        assert!(Config::parse("[machine]\nzero_vram_on_free = \"bogus\"\n", "test").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("COZY_ZERO_VRAM_ON_FREE".into(), "1".into());
+
+        // Rental mode maps COZY_ZERO_VRAM_ON_FREE via RENTAL_ENV.
+        let rental = load_from_mode(&env, dir.path().to_path_buf(), LoadMode::Rental, None).unwrap();
+        assert!(rental.config.machine.zero_vram_on_free);
+        assert!(rental.warnings.is_empty());
+
+        // Local daemon and CLI modes ignore COZY_ZERO_VRAM_ON_FREE and warn once.
+        let daemon = load_from_mode(&env, dir.path().to_path_buf(), LoadMode::Daemon, None).unwrap();
+        assert!(!daemon.config.machine.zero_vram_on_free);
+        assert!(daemon.warnings.iter().any(|w| w.contains("COZY_ZERO_VRAM_ON_FREE")));
+
+        let cli = load_from_mode(&env, dir.path().to_path_buf(), LoadMode::Cli, None).unwrap();
+        assert!(!cli.config.machine.zero_vram_on_free);
+        assert!(cli.warnings.iter().any(|w| w.contains("COZY_ZERO_VRAM_ON_FREE")));
     }
 
     #[test]

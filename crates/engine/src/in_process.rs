@@ -302,6 +302,7 @@ impl InProcessHost {
                 vault_enabled,
                 vault_quota_bytes,
                 encrypt_objects,
+                zero_vram_on_free,
                 ..
             } = loaded;
             let layout = grant.layout.clone();
@@ -513,6 +514,7 @@ impl InProcessHost {
                     "host": {"mode": mode.name()},
                     "gpu_samples": gpu_samples,
                     "dev": dev,
+                    "zero_vram_on_free": zero_vram_on_free,
                     "broken": broken.as_ref().map(|b| format!("broken: {}", b.message)),
                 });
                 let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(gpu_cfg)

@@ -151,6 +151,9 @@ pub(crate) struct GpuConfig {
     /// `TMPDIR`/`TEMP`/`TMP` into `ephemeral_root`, and deletes executor logs immediately on exit.
     #[serde(default)]
     pub zero_trace: bool,
+    /// Opt-in GPU VRAM zero-on-free sanitization (`machine.zero_vram_on_free`, `var-052`).
+    #[serde(default)]
+    pub zero_vram_on_free: bool,
     /// In zero-trace mode, the folder of `tmp/`, and of the executors' roots and logs where there is no `memory_root`.
     #[serde(default)]
     pub ephemeral_root: Option<PathBuf>,
@@ -5235,6 +5238,7 @@ impl Pool {
             }),
             gpu_memory_limit: self.config.gpu_memory_limit,
             shared: self.config.host.mode == HostMode::Shared,
+            zero_vram_on_free: self.config.zero_vram_on_free,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
@@ -6160,6 +6164,7 @@ impl Pool {
             memo: worker.executor.memo_settings(),
             gpu_memory_limit: self.config.gpu_memory_limit,
             shared: self.config.host.mode == HostMode::Shared,
+            zero_vram_on_free: self.config.zero_vram_on_free,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
             wasm_module: wasm.map(|(p, _)| p.to_path_buf()),
@@ -6630,6 +6635,7 @@ impl Pool {
                     }),
                     gpu_memory_limit: self.config.gpu_memory_limit,
                     shared: self.config.host.mode == HostMode::Shared,
+                    zero_vram_on_free: self.config.zero_vram_on_free,
                     ..Start::default()
                 },
                 load_template: Some(Load {

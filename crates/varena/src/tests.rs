@@ -4709,3 +4709,317 @@ fn prefix_request_fills_nonmonotonic_budget_and_varena_redecides() {
         .count();
     assert!(prefix >= 30, "varena's own prefix: {prefix}");
 }
+
+#[test]
+fn zero_vram_on_free_disabled_is_exact_zero_overhead_single_lock_path() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    assert!(!mgr.is_zero_vram_on_free());
+
+    backend.reset_stream_is_capturing_calls();
+    let small = mgr.alloc_persistent(4096, 1).unwrap();
+    let large = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    let mut grown = mgr.alloc_persistent_to_grow(2 * MIB, 6 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(grown, 4 * MIB, 1).unwrap());
+    // Disabled path: fresh maps & grows perform ZERO extra `cuStreamIsCapturing` calls.
+    assert_eq!(backend.stream_is_capturing_calls(), 0);
+    assert_eq!(mgr.bytes_in_use_for(None), 10 * MIB);
+
+    mgr.free_persistent(small, 1).unwrap();
+    mgr.free_persistent(large, 1).unwrap();
+    mgr.free_persistent(grown, 1).unwrap();
+    grown = 0;
+    let _ = grown;
+
+    assert_eq!(mgr.trim_fast().unwrap(), 10 * MIB);
+    assert_eq!(mgr.bytes_in_use_for(None), 0);
+    assert_eq!(backend.allocated_bytes(), 0);
+    assert!(
+        backend.memset_calls().is_empty(),
+        "zero_vram_on_free=false must perform 0 memsets"
+    );
+    assert!(
+        backend.stream_sync_calls().is_empty(),
+        "zero_vram_on_free=false must perform 0 stream_synchronize calls"
+    );
+    assert!(
+        backend.stream_wait_events().is_empty(),
+        "zero_vram_on_free=false must perform 0 stream_wait_event calls"
+    );
+
+    // Reclaim on stream 1 while a sibling stream 2 is capturing must NOT be blocked by any
+    // stream-0 guard when zero_vram_on_free is disabled.
+    let live = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    mgr.free_persistent(live, 1).unwrap();
+    let _cap_sibling = mgr.enter_capture(2).unwrap();
+    backend.reset_stream_is_capturing_calls();
+    let report = mgr.reclaim_on_stream(2 * MIB, 1, ReclaimProtect::NONE).unwrap();
+    assert_eq!(report.reclaimed_bytes, 2 * MIB);
+    assert!(backend.memset_calls().is_empty());
+}
+
+#[test]
+fn zero_vram_on_free_enabled_zeroes_freed_ranges_with_stream_ordering_and_single_lock_trim() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+    assert!(mgr.is_zero_vram_on_free());
+
+    let small = mgr.alloc_persistent(4096, 1).unwrap();
+    let large = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    let grown = mgr.alloc_persistent_to_grow(2 * MIB, 6 * MIB, 1).unwrap();
+    assert!(mgr.grow_persistent(grown, 4 * MIB, 1).unwrap());
+    mgr.record_stream_persistent(large, 2).unwrap();
+
+    mgr.free_persistent(small, 1).unwrap();
+    mgr.free_persistent(large, 1).unwrap();
+    mgr.free_persistent(grown, 1).unwrap();
+
+    let calls = backend.memset_calls();
+    assert_eq!(
+        calls,
+        vec![
+            (small, 0, 4096, 1),
+            (large, 0, 4 * MIB, 1),
+            (grown, 0, 4 * MIB, 1),
+        ],
+        "each freed range must be async zero-filled on its owning stream with exact VA & length"
+    );
+    assert_eq!(
+        backend.stream_wait_events().len(),
+        1,
+        "primary stream 1 must order behind extra consumer stream 2 before memset_async"
+    );
+    assert_eq!(backend.stream_wait_events()[0].0, 1);
+
+    // Allocations already zeroed on drop_on_stream unmap cleanly under the single lock with ZERO
+    // extra host-blocking `stream_synchronize` calls and ZERO duplicate memsets!
+    assert_eq!(mgr.trim_fast().unwrap(), 10 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+    assert!(
+        backend.stream_sync_calls().is_empty(),
+        "already-zeroed idle ranges must unmap under one lock without extra stream_synchronize"
+    );
+    assert_eq!(backend.memset_calls().len(), 3);
+}
+
+#[test]
+fn zero_vram_on_free_defers_during_capture_and_handles_transient_capture_stream_wait() {
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+        backend.clone(),
+        0,
+        crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+    );
+
+    // (a) Free on a capturing stream (plus legacy stream 0 while a sibling stream captures)
+    //     defers memset_async cleanly until capture exits.
+    let ptr_cap = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    let ptr_s0 = mgr.alloc_persistent(2 * MIB, 0).unwrap();
+    let cap = mgr.enter_capture(1).unwrap();
+    mgr.free_persistent(ptr_cap, 1).unwrap();
+    mgr.free_persistent(ptr_s0, 0).unwrap();
+    assert!(
+        backend.memset_calls().is_empty(),
+        "must never inject cuMemsetD8Async onto a capturing stream or stream 0 during capture"
+    );
+    assert!(!mgr.is_poisoned());
+    drop(cap);
+
+    // Capture exit flushes both deferred zero-fills automatically.
+    assert_eq!(
+        backend.memset_calls(),
+        vec![(ptr_cap, 0, 2 * MIB, 1), (ptr_s0, 0, 2 * MIB, 0)]
+    );
+    assert_eq!(mgr.trim_fast().unwrap(), 4 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+
+    // (a2) External driver-level capture (`cuStreamIsCapturing` without `enter_capture`) also
+    //      defers `memset_async` cleanly without injecting into the capturing stream.
+    backend.clear_memset_calls();
+    let ptr_drv = mgr.alloc_persistent(2 * MIB, 9).unwrap();
+    backend.set_driver_stream_capturing(9, true);
+    mgr.free_persistent(ptr_drv, 9).unwrap();
+    assert!(backend.memset_calls().is_empty());
+    assert!(!mgr.is_poisoned());
+    backend.set_driver_stream_capturing(9, false);
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert_eq!(backend.memset_calls(), vec![(ptr_drv, 0, 2 * MIB, 9)]);
+    assert_eq!(backend.allocated_bytes(), 0);
+
+    // (b) Transient CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED (900) from stream_wait_event defers
+    //     without latching TrackedEvent::failed or poisoning the manager.
+    backend.clear_memset_calls();
+    let ptr_multi = mgr.alloc_persistent(2 * MIB, 3).unwrap();
+    mgr.record_stream_persistent(ptr_multi, 4).unwrap();
+    backend.set_fail_next_stream_wait(Some(Error::Cuda {
+        operation: "cuStreamWaitEvent",
+        code: 900,
+    }));
+    mgr.free_persistent(ptr_multi, 3).unwrap();
+    assert!(!mgr.is_poisoned());
+    assert!(backend.memset_calls().is_empty());
+
+    // Subsequent poll retries stream_wait_event cleanly, runs memset_async, and unmaps.
+    assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+    assert!(!mgr.is_poisoned());
+    assert_eq!(backend.memset_calls(), vec![(ptr_multi, 0, 2 * MIB, 3)]);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn scrub_free_vram_zeroes_dirty_ranges_and_partial_slab_slots_without_inflating_bytes_in_use() {
+    use std::sync::Barrier;
+
+    let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+    // Start with zero_vram_on_free = false (explicit cr-721 handoff/teardown scrub scenario).
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+    backend.set_events_start_pending(true);
+
+    // Live 2 MiB allocation (must stay untouched).
+    let live_large = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    // NCCL-pinned 2 MiB idle allocation (freed first, then pinned so scrub must skip it).
+    let nccl_buf = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    mgr.free_persistent(nccl_buf, 1).unwrap();
+    backend.complete_all_pending_events();
+    let _nccl_guard = mgr.register_nccl_pinned_range_guard(nccl_buf, 2 * MIB).unwrap();
+    // Partially-live 2 MiB SmallSlab: slot 0 stays live, slot 1 freed without zeroing.
+    let live_slot = mgr.alloc_persistent(4096, 1).unwrap();
+    let dirty_slot = mgr.alloc_persistent(4096, 1).unwrap();
+    mgr.free_persistent(dirty_slot, 1).unwrap();
+    // Dirty 4 MiB large allocation (pending fence).
+    let dirty_large = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+    mgr.free_persistent(dirty_large, 1).unwrap();
+    // WarmCache hook holding a 2 MiB buffer returned to PersistentPool during scrub.
+    let hook_buf = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+    let mgr_hook = Arc::clone(&mgr);
+    let released = Arc::new(AtomicBool::new(false));
+    let released_hook = Arc::clone(&released);
+    let _hook = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "warm_cache_buf",
+        HookPriority::WarmCache,
+        move |_| {
+            if !released_hook.swap(true, Ordering::AcqRel) {
+                mgr_hook.free_persistent(hook_buf, 1).unwrap();
+            }
+            0
+        },
+    )));
+
+    // Capture refusal check.
+    {
+        let _cap = mgr.enter_capture(7).unwrap();
+        assert!(matches!(mgr.scrub_free_vram(), Err(Error::CaptureMap { .. })));
+    }
+
+    // Live bytes remaining in use once hook_buf is returned:
+    // live_large (2 MiB) + partially-live SmallSlab (2 MiB) = 4 MiB.
+    // Physical bytes remaining allocated after scrub also include NCCL-pinned idle nccl_buf (2 MiB).
+    let expected_mid_scrub_in_use = 4 * MIB;
+    let expected_remaining_alloc = 6 * MIB;
+
+    // Intercept the FIRST stream_synchronize(0) (while dirty idle ranges are detached off-lock!)
+    // to prove a concurrent session querying `bytes_in_use_for` NEVER sees inflated usage!
+    let hit_sync = Arc::new(AtomicBool::new(false));
+    let in_sync = Arc::new(Barrier::new(2));
+    let release_sync = Arc::new(Barrier::new(2));
+    let hit_sync_cb = Arc::clone(&hit_sync);
+    let in_sync_cb = Arc::clone(&in_sync);
+    let release_sync_cb = Arc::clone(&release_sync);
+    backend.set_on_stream_sync(move |stream| {
+        assert_eq!(stream, 0);
+        if !hit_sync_cb.swap(true, Ordering::AcqRel) {
+            in_sync_cb.wait();
+            release_sync_cb.wait();
+        }
+    });
+
+    let mgr_scrub = Arc::clone(&mgr);
+    let scrub_thread = std::thread::spawn(move || mgr_scrub.scrub_free_vram());
+
+    // Wait until off-lock dirty idle scrub is parked inside stream_synchronize(0).
+    in_sync.wait();
+    let mid_scrub_in_use = mgr.bytes_in_use_for(None);
+    assert_eq!(
+        mid_scrub_in_use, expected_mid_scrub_in_use,
+        "concurrent bytes_in_use_for must NEVER inflate while dirty idle ranges are detached for off-lock scrub"
+    );
+    release_sync.wait();
+
+    let stats = scrub_thread.join().unwrap().unwrap();
+    // 4 MiB (dirty_large) + 2 MiB (hook_buf) freed & zeroed; 4096 B (dirty_slot) zeroed in place.
+    assert_eq!(stats.bytes_freed, 6 * MIB);
+    assert_eq!(stats.bytes_zeroed, 6 * MIB + 4096);
+    assert_eq!(stats.ranges_zeroed, 3);
+    assert_eq!(backend.allocated_bytes(), expected_remaining_alloc);
+
+    let memsets = backend.memset_calls();
+    assert!(memsets.contains(&(dirty_large, 0, 4 * MIB, 0)));
+    assert!(memsets.contains(&(hook_buf, 0, 2 * MIB, 0)));
+    assert!(memsets.contains(&(dirty_slot, 0, 4096, 0)));
+    assert!(
+        !memsets.iter().any(|&(va, _, _, _)| va == live_large || va == live_slot || va == nccl_buf),
+        "live allocations and NCCL-pinned ranges must NEVER be zeroed"
+    );
+
+    // Clean up remaining live allocations.
+    drop(_nccl_guard);
+    mgr.free_persistent(live_large, 1).unwrap();
+    mgr.free_persistent(live_slot, 1).unwrap();
+    let final_stats = mgr.scrub_free_vram().unwrap();
+    assert_eq!(final_stats.bytes_freed, 6 * MIB);
+    assert_eq!(backend.allocated_bytes(), 0);
+}
+
+#[test]
+fn zero_vram_on_free_fault_quarantines_without_unmap_and_fails_closed() {
+    // (a) memset_async failure during free_persistent quarantines without unmap & poisons.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_reserve_and_config(
+            backend.clone(),
+            0,
+            crate::MemoryManagerConfig::default().with_zero_vram_on_free(true),
+        );
+        let ptr = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        backend.set_fail_next_memset(Some(Error::DeviceFault {
+            operation: "cuMemsetD8Async",
+            code: 700,
+        }));
+        assert!(matches!(
+            mgr.free_persistent(ptr, 1),
+            Err(Error::DeviceFault { .. })
+        ));
+        assert!(mgr.is_poisoned());
+        assert_eq!(backend.total_unmap_calls(), 0);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB);
+        assert!(matches!(mgr.scrub_free_vram(), Err(Error::Poisoned(_))));
+    }
+
+    // (b) stream_synchronize(0) failure during scrub_free_vram quarantines without unmap & poisons.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let ptr = mgr.alloc_persistent(4 * MIB, 1).unwrap();
+        mgr.free_persistent(ptr, 1).unwrap();
+        backend.set_fail_next_stream_sync(Some(Error::DeviceFault {
+            operation: "cuStreamSynchronize",
+            code: 719,
+        }));
+        assert!(matches!(
+            mgr.scrub_free_vram(),
+            Err(Error::DeviceFault { .. })
+        ));
+        assert!(mgr.is_poisoned());
+        assert_eq!(
+            backend.total_unmap_calls(),
+            0,
+            "failed stream_synchronize must NEVER unmap VRAM while async memset may still be in flight"
+        );
+        assert_eq!(backend.allocated_bytes(), 4 * MIB);
+        assert!(matches!(mgr.scrub_free_vram(), Err(Error::Poisoned(_))));
+    }
+}

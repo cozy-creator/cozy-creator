@@ -70,6 +70,7 @@ pub const RENTAL_ENV: &[(&str, &str)] = &[
     ("TENSORHUB_CA_DER_B64URL", "machine.hub_ca_der"),
     ("TENSORHUB_OBJECT_STORAGE_HOSTS", "machine.object_storage_hosts"),
     ("CUDA_VISIBLE_DEVICES", "machine.visible_devices"),
+    ("COZY_ZERO_VRAM_ON_FREE", "machine.zero_vram_on_free"),
 ];
 
 /// Provider-supplied rental environment variables (read only by `cozy machine serve --rental`).

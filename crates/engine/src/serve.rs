@@ -214,6 +214,7 @@ fn run_machine(
         vault_enabled,
         vault_quota_bytes,
         encrypt_objects,
+        zero_vram_on_free,
         allow_unpinned_kernels,
         ..
     } = config;
@@ -456,6 +457,7 @@ fn run_machine(
             "dev": dev,
             "broken": broken.as_ref().map(|broken| format!("broken: {}", broken.message)),
             "zero_trace": zero_trace,
+            "zero_vram_on_free": zero_vram_on_free,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
             "memory_root": service.engine.memory_root(),
         });
