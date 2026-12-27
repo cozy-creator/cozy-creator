@@ -1223,19 +1223,16 @@ impl StrassenNativeTeService {
             .with_taps(taps)
             .with_special(add_special, parse_special)
             .with_drop_prefix(drop_prefix as u32)
-            .with_overflow(if media_items.is_empty() {
-                Overflow::Truncate
-            } else {
+            .with_overflow(if !media_items.is_empty() || req.fail_on_overflow {
                 Overflow::Fail
+            } else {
+                Overflow::Truncate
             });
         if req.max_tokens > 0 {
             enc_spec = enc_spec.with_max_tokens(req.max_tokens as u32);
         }
         if let Some(pad_to) = pad_to_opt {
             enc_spec = enc_spec.with_pad_to(pad_to);
-        }
-        if let Some(pid) = req.pad_position_id {
-            enc_spec = enc_spec.with_pad_position_id(pid);
         }
 
         let cfg_for_depth = self.mounted.config_json_for_depth(depth);

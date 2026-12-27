@@ -746,7 +746,7 @@ struct H3TileDecodeState<'r, 'u, S> {
     user: &'u mut S,
 }
 
-/// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode + atomic MP4 mux
+/// Unified symmetric single-GPU & multi-GPU MiniMax-H3 tiled Video VAE decode + MP4 mux
 /// delegating to [`decode_tiled_distributed_to_mp4`]: called identically by rank 0
 /// (`rank0 = Some((z_host_f32, latent_shape, sink))`) and every follower rank (`rank0 = None`),
 /// keeping H3's `256×256` tile geometry, `SpatialBlendMode::EndpointRamp`,

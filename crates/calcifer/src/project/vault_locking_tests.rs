@@ -489,7 +489,23 @@ fn run_row(api: &Arc<Api>, vault: &TestVault, run: &crate::RunId) -> crate::stor
 
 /// `vault` locked as a person does it, whatever goes on there, and opened again.
 pub(crate) fn locked_and_opened(api: &Arc<Api>, vault: &TestVault) {
-    assert_eq!(operated(api, vault, "lock", None).unwrap().vault.state, "locked");
+    let locked = tokio::task::block_in_place(|| operated(api, vault, "lock", None).and_then(|changed| once_locked(&vault.root, changed)));
+    assert_eq!(locked.unwrap().vault.state, "locked");
+    opened_again(api, vault);
+}
+
+/// `vault` locked as the longest it may be open is over, whatever goes on there, and opened again.
+pub(crate) async fn lapsed_and_opened(api: &Arc<Api>, vault: &TestVault) {
+    clocks_off(&vault.root);
+    held(&vault.root).unwrap().lock().unwrap().timer = timer(DEFAULT_IDLE, 1);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (locks, root) = (api.clone(), vault.root.clone());
+    tokio::task::spawn_blocking(move || lapse(&locks, &root)).await.unwrap();
+    assert_eq!(status(&vault.root).state, "locked");
+    opened_again(api, vault);
+}
+
+fn opened_again(api: &Arc<Api>, vault: &TestVault) {
     let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
     let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
     hold(api, &vault.root, &vault.mount.view, keybag, secret);
@@ -547,6 +563,24 @@ async fn a_lock_waits_for_no_machine() {
     }
 }
 
+/// A render that was just being sent as its project locks says that the lock ended it, as those in line do, and its box hasn't failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_being_sent_as_its_project_locks_says_so() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let api = make_api(temp.path());
+    let vault = open_test_vault(&api, temp.path(), "sending", "one");
+    clocks_off(&vault.root);
+    let project = api.projects.open(&api, &vault.root).unwrap();
+    super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
+    mark_closing(&mut entered(&held(&vault.root).unwrap()));
+    let mut first = None;
+    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
+    assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
+    assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
+}
+
 /// Who tells of a change may have to wait for the project's session, which a lock has. What the lock tells of itself with is free meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telling_of_a_change_holds_nothing_a_lock_needs() {
@@ -600,6 +634,135 @@ async fn a_save_that_begins_as_a_project_closes_doesn_t_keep_it_open() {
         forget_with(&api, &vault.root, &turn, false).unwrap();
         assert!(api.calcifer.exporting_into(&vault.id).is_some());
     });
+}
+
+/// cl-1733: a lock waits for no disk either. If that refuses to take down that the project's work ended, the view closes at once all the same,
+/// the machine is told and what was ordered buys nothing more. As the project opens next its run is canceled, for the machine to end, and what
+/// waited goes. One that the machine had finished keeps its result. If Calcifer can't keep that the work ended either, the lock says so.
+///
+/// While the project can't take it down then, whatever the reason or while another is at it, it opens to be read: nothing of it goes on, and
+/// nothing new is taken or rented for. It's tried again by itself. What's asked for after it is no more ended by that lock, though Calcifer
+/// can't cross off its note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_waits_for_no_disk() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for case in ["", "calcifer keeps no note", "the run had finished", "the disk refuses on", "the project can't for another reason", "calcifer's note stays", "calcifer started again"] {
+        let (kept, finished) = (case != "calcifer keeps no note", case == "the run had finished");
+        let temp = tempfile::tempdir().unwrap();
+        let api = super::super::copied_tests::computer(temp.path());
+        let vault = open_test_vault(&api, temp.path(), "refused", "one");
+        clocks_off(&vault.root);
+        let (run, told) = runs_silently(&api, &vault, "silent", temp.path().join("pod.key")).await;
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        let mut boxes = written::Written::default();
+        boxes.boxes.push(written::Boxed { name: "Shot".into(), fields: vec![("node_kind".into(), serde_json::json!("image"))], ..Default::default() });
+        let (digest, asked) = boxes.snapshot();
+        let project_db = |sql: &str| rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute_batch(sql).unwrap();
+        let state_db = |sql: &str| rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap().execute_batch(sql).unwrap();
+        rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("INSERT INTO asked (digest, text) VALUES (?1, ?2)", (&digest, asked)).unwrap();
+        let take = super::super::folder::Take { key: "waits".into(), asset: "Shot".into(), number: 1, ..Default::default() };
+        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take], ..Default::default() };
+        project.folder.act(|| project.folder.update_walk(|walk| walk.walk.asks.push(waits))).unwrap();
+        let rents = super::super::copied_tests::asked_of(&api, &vault.root, None);
+        project_db(&format!("UPDATE runs SET wants = 'new:rtx-5090' WHERE id = '{rents}'"));
+        match case {
+            "calcifer keeps no note" => state_db("CREATE TRIGGER refuses BEFORE INSERT ON ended_by_lock BEGIN SELECT RAISE(ABORT, 'for a test'); END"),
+            "calcifer's note stays" => state_db("CREATE TRIGGER refuses BEFORE DELETE ON ended_by_lock BEGIN SELECT RAISE(ABORT, 'for a test'); END"),
+            "the project can't for another reason" => project_db("CREATE TRIGGER refuses BEFORE INSERT ON meta WHEN NEW.key = 'unsaved-lock' BEGIN SELECT RAISE(ABORT, 'for a test'); END"),
+            _ => {}
+        }
+        project.folder.durable().refuse(true);
+        assert!(project.folder.act(|| project.folder.update_walk(|walk| walk.unread.push(serde_json::json!("refused")))).is_err());
+        if finished {
+            let done = api::machine::Outcome { status: "succeeded".into(), result: Some(api::machine::Json::parse(r#"{"text":"done"}"#).unwrap()), ..Default::default() };
+            *told.ended.lock().unwrap() = Some(done);
+        }
+
+        let began = Instant::now();
+        let changed = operated(&api, &vault, "lock", None).unwrap();
+        assert_eq!((changed.vault.state.as_str(), changed.ended.len(), changed.owed.is_none()), ("locked", 2, kept), "{case}");
+        assert!(held(&vault.root).is_none() && began.elapsed() < Duration::from_secs(20), "{:?}", began.elapsed());
+        assert!(!told.canceled.lock().unwrap().is_empty(), "its machine goes on with it");
+        let order = crate::machines::Machines::project_run_order_key(&rents);
+        assert!(api.machines.renders.lock().unwrap().get(&order).is_some_and(|over| over()), "what it ordered is still bought");
+        project.folder.durable().refuse(false);
+        drop(project);
+
+        let keybag = Keybag::load(&vault.root.join(KEYBAG_FILE)).unwrap();
+        let secret = keybag.unlock(Credential::Passphrase(SecretString::from(vault.passphrase.clone()))).unwrap();
+        hold(&api, &vault.root, &vault.mount.view, keybag, secret);
+        if case == "calcifer started again" {
+            api.calcifer.ended_by_lock.lock().unwrap().clear();
+            api.calcifer.project_owners.lock().unwrap().clear();
+        }
+        let project = api.projects.open(&api, &vault.root).unwrap();
+        assert!(api.calcifer.ends_by_lock(&vault.id), "{case}: it isn't known before its first request");
+        let waiting = || project.folder.walk_now().unwrap().walk.asks.into_iter().flat_map(|ask| ask.takes).map(|take| take.key).collect::<Vec<_>>();
+        let opens = || async { api.projects.store(&api, &vault.id).await.unwrap().admit_new_work() };
+        let to_be_read = |admitted: crate::store::Result<()>| {
+            assert!(matches!(&admitted, Err(crate::store::StoreError::Locked(code)) if code == super::super::UNSAID), "{case}: {admitted:?}");
+            assert!(api.calcifer.ends_by_lock(&vault.id) && api.calcifer.unplaced().unwrap().is_empty() && project.unsaid.lock().unwrap().is_some(), "{case}");
+            assert_eq!((*project.walking.lock().unwrap(), api.calcifer.settling_into(&vault.id)), (false, None), "{case}");
+        };
+        {
+            let _another = project.making_up.lock().unwrap();
+            to_be_read(opens().await);
+            assert_eq!((waiting(), run_row(&api, &vault, &run).cancel_requested), (vec!["waits".into()], false));
+        }
+        let until = Instant::now() + Duration::from_secs(30);
+        if matches!(case, "the disk refuses on" | "the project can't for another reason") {
+            project.folder.durable().refuse(case == "the disk refuses on");
+            for _ in 0..2 {
+                to_be_read(opens().await);
+                assert!(project.unsaid.lock().unwrap().as_ref().is_some_and(|why| !why.is_empty()), "it doesn't say why");
+            }
+            project.folder.durable().refuse(false);
+            if case != "the disk refuses on" { project_db("DROP TRIGGER refuses"); }
+            while api.calcifer.ends_by_lock(&vault.id) {
+                assert!(Instant::now() < until, "it isn't tried again");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } else {
+            // What waited says why it goes, until the next walk's board. Once taken down, it isn't again as the project opens.
+            super::super::end_locked(&api, &project, &api.calcifer.lock_owes(&vault.id).unwrap().unwrap()).unwrap();
+            let row = project.jobs.board().jobs.into_iter().find(|job| job.id == "waits").map(|job| (job.state, job.why));
+            assert_eq!(row, Some((api::calcifer::project::JobState::Canceled, Some("Shot: the project was locked".into()))), "{case}");
+        }
+        if case.is_empty() {
+            // A page asks for much at once: a request that comes late, held up as it takes up the project's runs, doesn't warn again once
+            // another has put it right.
+            let held_up = api.calcifer.run_owners.lock().unwrap();
+            let (computer, id) = (api.clone(), vault.id.clone());
+            let late = tokio::spawn(async move { computer.projects.store(&computer, &id).await.map(drop) });
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!late.is_finished());
+            api.calcifer.lock_said(&vault.id);
+            *project.unsaid.lock().unwrap() = None;
+            drop(held_up);
+            late.await.unwrap().unwrap();
+            assert!(project.unsaid.lock().unwrap().is_none(), "it still says that its last lock isn't saved");
+        }
+        opens().await.unwrap();
+        assert!(project.unsaid.lock().unwrap().is_none() && run_row(&api, &vault, &rents).state == crate::store::State::Settled, "{case}");
+        assert!(waiting().is_empty(), "{case}: what waited goes on");
+
+        let since = super::super::copied_tests::asked_of(&api, &vault.root, Some("silent"));
+        assert_eq!(api.calcifer.store().lock_owes(&vault.id).unwrap().is_some(), case == "calcifer's note stays");
+        for started_again in [false, true] {
+            if started_again { api.calcifer.ended_by_lock.lock().unwrap().clear(); }
+            opens().await.unwrap();
+            assert!(!run_row(&api, &vault, &since).cancel_requested, "{case}: the lock ended a run that was asked for after it");
+        }
+        while finished && run_row(&api, &vault, &run).state != crate::store::State::Settled {
+            assert!(Instant::now() < until, "{:?}", run_row(&api, &vault, &run));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ended = run_row(&api, &vault, &run);
+        assert!(ended.cancel_requested, "{ended:?}");
+        assert_eq!(ended.status == Some(api::calcifer::Status::Completed), finished, "{ended:?}");
+        assert_eq!(told.sent.lock().unwrap().iter().filter(|sent| *sent == run.as_str()).count(), 1, "it was sent again");
+        super::super::copied_tests::off(&api).await;
+    }
 }
 
 /// A lock that this computer's machine can't hear of yet is told to it later, by the project's id: when it answers again, though the

@@ -194,18 +194,18 @@ async fn remove_background(
     let enc = image_encode_for(plan.output_mode, plan.output_format)?;
     let rgba_bytes = match plan.output_mode {
         BiRefNetOutputMode::RgbaCutout => {
-            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            let fg = refine_foreground_rgb(rgb_img, &alpha).map_err(media_author_err)?;
             composite_rgba_cutout(&fg, &alpha)
                 .map_err(media_author_err)?
                 .data
         }
         BiRefNetOutputMode::WhiteBackground => {
-            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            let fg = refine_foreground_rgb(rgb_img, &alpha).map_err(media_author_err)?;
             let white = composite_on_white(&fg, &alpha).map_err(media_author_err)?;
             strassen_media::image::rgb8_to_rgba8(&white.data)
         }
         BiRefNetOutputMode::CustomRgb(bg) => {
-            let fg = refine_foreground_rgb(&rgb_img, &alpha).map_err(media_author_err)?;
+            let fg = refine_foreground_rgb(rgb_img, &alpha).map_err(media_author_err)?;
             let comp = composite_on_rgb(&fg, &alpha, bg).map_err(media_author_err)?;
             strassen_media::image::rgb8_to_rgba8(&comp.data)
         }

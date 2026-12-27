@@ -20,4 +20,4 @@ This guards against React's update-depth limit: an effect that sets state on eve
 
 ## Rewrite drawer check
 
-`COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:rewrite` checks a box's rewritten prompt in Focus: it's only read, one box can skip it, it goes when anything it was written from changes, and it waits for a mentioned box that isn't made. The rewriter's answers are stubbed, so nothing runs on a machine. It needs `ffmpeg`.
+`COZY_UI_URL=http://127.0.0.1:8818 agent-run --mem 3G -- pnpm --dir web/journeys smoke:rewrite` checks a box's rewritten prompt in Focus: it's only read, one box can skip it, it goes when anything it was written from changes, each model has its own, and it waits for a mentioned box that isn't made. The rewriter's answers are stubbed, so nothing runs on a machine. It needs `ffmpeg`.

@@ -20,7 +20,7 @@ const LLLITE: &str = "cozy.lllite.control/1";
 const QWEN4_HF: &str = "cozy.qwen4_hf.mm/1";
 
 /// Upstream classes that are one architecture each.
-const CLASSES: [(&str, &str); 25] = [
+const CLASSES: [(&str, &str); 26] = [
     ("AnimaTextConditioner", "cozy.anima.text_conditioner/1"),
     ("AutoencoderKL", COZY_ARCH_AUTOENCODER_KL),
     ("AutoencoderKLFlux2", COZY_ARCH_AUTOENCODER_KL),
@@ -34,7 +34,8 @@ const CLASSES: [(&str, &str); 25] = [
     ("Gemma4ForConditionalGeneration", "cozy.gemma4.lm/1"),
     ("Gemma4UnifiedForConditionalGeneration", "cozy.gemma4.lm/1"),
     ("HunyuanImage3ForCausalMM", COZY_ARCH_HUNYUAN_IMAGE_3),
-    ("Ideogram46Transformer2DModel", "cozy.ideogram_4_6.dit/1"),
+    ("Ideogram46Transformer2DModel", crate::format::COZY_ARCH_IDEOGRAM_4_6_DIT),
+    ("Ideogram4_6Transformer", crate::format::COZY_ARCH_IDEOGRAM_4_6_DIT),
     ("Ideogram4Transformer2DModel", "cozy.ideogram_4.dit/1"),
     ("Krea2Transformer2DModel", "cozy.krea_2.dit/1"),
     ("LTX2LatentUpsamplerModel", "cozy.ltx_2_5.latent_upsampler/1"),

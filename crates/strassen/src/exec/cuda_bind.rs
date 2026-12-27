@@ -8,8 +8,8 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
-    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, FramesBefore, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef, causal_conv3d_shapes,
 };
 use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
@@ -1327,20 +1327,30 @@ fn check_operands(
             check_weight(weight, x.dtype, out_channels * per_out)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_channels)
         }
-        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
-            ensure(matches!(ins.len(), 1 | 2) && outs.len() == 1, || {
-                format!("causal_conv3d takes 1 or 2 inputs and gives 1 output, got {} and {}", ins.len(), outs.len())
+        OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, padding, keep, norm, weight, bias } => {
+            let given = usize::from(padding.before == FramesBefore::Given);
+            ensure((1 + given..=2 + given).contains(&ins.len()) && outs.len() == 1 + usize::from(*keep > 0), || {
+                format!("causal_conv3d with {:?} got {} inputs and {} outputs", padding.before, ins.len(), outs.len())
             })?;
             let (x, y) = (ins[0], outs[0]);
-            let expect = crate::exec::graph::causal_conv3d_shape(&x.shape, *out_channels, *kernel, *stride, *front, *edges);
-            ensure(
-                x.layout == Layout::Contiguous && x.shape.last() == Some(in_channels) && x.dtype == y.dtype && expect.as_ref() == Some(&y.shape),
-                || format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape),
-            )?;
-            if let Some(sum) = ins.get(1) {
-                same(sum, y, "causal_conv3d's second input")?;
+            let before = (given == 1).then(|| ins[1]);
+            let expect = causal_conv3d_shapes(&x.shape, before.map(|b| b.shape.as_slice()), *out_channels, *kernel, *stride, *padding);
+            let Some((read, _)) = expect.filter(|(read, out)| {
+                x.layout == Layout::Contiguous && read[4] == *in_channels && x.dtype == y.dtype && *out == y.shape && *keep <= read[1]
+            }) else {
+                return Err(format!("causal_conv3d {:?} -> {:?} disagrees with its geometry", x.shape, y.shape));
+            };
+            let frames = |t: usize| TensorDesc::contiguous(vec![read[0], t, read[2], read[3], read[4]], x.dtype);
+            if let Some(before) = before {
+                same(before, &frames(before.shape[1]), "causal_conv3d's frames before")?;
             }
-            ensure(in_channels.is_multiple_of(8) || norm.is_none() && *edges == [0; 4] && *front == 0, || {
+            if let Some(kept) = outs.get(1) {
+                same(kept, &frames(*keep), "causal_conv3d's kept frames")?;
+            }
+            if let Some(sum) = ins.get(1 + given) {
+                same(sum, y, "causal_conv3d's sum")?;
+            }
+            ensure(in_channels.is_multiple_of(8) || norm.is_none() && read[..] == x.shape, || {
                 format!("{in_channels} channels can't be padded with channels last: not a multiple of 8")
             })?;
             if let Some(norm) = norm {
@@ -3855,67 +3865,6 @@ mod tests {
                 vals.iter().all(|&v| (v - 0.75).abs() < 1e-5),
                 "constant image must be preserved under bicubic(align={align})"
             );
-        }
-    }
-
-    #[test]
-    fn kv_attention_right_pad_queries_binds_on_sm89_and_sm120_non_capture_safe() {
-        let r = MemoryWeightResolver::new();
-        let (batch, seq_q, heads, kv_heads, hd) = (1usize, 80usize, 32usize, 8usize, 128usize);
-        let g = Net::record(
-            &[
-                ("q", TensorDesc::new(vec![batch, seq_q, heads, hd], DType::Bf16, Layout::Bshd)),
-                ("k", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
-                ("v", TensorDesc::new(vec![batch, seq_q, kv_heads, hd], DType::Bf16, Layout::Bshd)),
-                ("vlen", TensorDesc::contiguous(Vec::new(), DType::I64)),
-            ],
-            &r,
-            |net, xs| {
-                net.kv_attention(
-                    "qwen3_vl_right_pad_attn",
-                    xs[0],
-                    Some(xs[1]),
-                    Some(xs[2]),
-                    None,
-                    None,
-                    None,
-                    xs[3],
-                    None,
-                    None,
-                    false,
-                    heads,
-                    kv_heads,
-                    hd,
-                    AttentionMask::Causal,
-                    None,
-                    None,
-                    None,
-                    0,
-                    0,
-                    true,
-                    None,
-                )
-            },
-        )
-        .unwrap();
-
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let plan = ladder_on(&g, target)
-                .unwrap_or_else(|e| panic!("right-pad KvAttention failed to plan on {target:?}: {e}"))
-                .primary()
-                .expect("tier 0")
-                .clone();
-            assert_eq!(plan.arena.kernel_choices.len(), 1);
-            assert_eq!(
-                plan.arena.kernel_choices[0].kernel_id,
-                "cuda_backend::kv_attention_causal"
-            );
-            assert!(
-                !plan.arena.kernel_choices[0].capture_safe,
-                "stateless right-pad KvAttention uses host valid_q_len readback and must be non-capture_safe on {target:?}"
-            );
-            bind_cuda_plan(&g, &plan)
-                .unwrap_or_else(|e| panic!("right-pad KvAttention failed to bind on {target:?}: {e}"));
         }
     }
 }

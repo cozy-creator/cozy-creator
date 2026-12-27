@@ -1609,7 +1609,7 @@ pub(super) fn plan_analyzed_range(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::exec::graph::{GraphBuilder, PrecisionReq, TensorDesc, WeightRef};
@@ -1646,7 +1646,7 @@ mod tests {
         compile_cuda_ladder(graph).primary().expect("primary plan").clone()
     }
 
-    fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
+    pub(in crate::exec) fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
         compile_cuda_ladder_within(graph, &big_budget())
     }
 
@@ -2643,7 +2643,7 @@ mod tests {
                 let (q, k) = (n.rope_pos_sections(q, x[8], DIM, false, 1e4, [0; 4])?, n.rope_pos_sections(k, x[8], DIM, false, 1e4, [0; 4])?);
                 let out = n.kv_attention(
                     "attn", q, Some(k), Some(x[2]), Some(x[3]), Some(x[4]), Some(x[5]), x[6], Some(x[7]), Some(x[8]), true, HEADS, KV_HEADS, DIM,
-                    AttentionMask::Causal, None, None, None, 0, 0, false, None,
+                    AttentionMask::Causal, None, None, None, 0, 0, None,
                 )?;
                 Ok(vec![out])
             })

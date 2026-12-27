@@ -38,6 +38,9 @@ pub(crate) const TABLES: &str = "
         project TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (machine, view)
     ) STRICT;
+    -- Projects whose last lock ended their work while their disk refused to take that down (cl-1733): it ends there as they open next, for
+    -- that lock once. By the digest of their ids, as nothing here names a locked project.
+    CREATE TABLE IF NOT EXISTS ended_by_lock (project_sha256 TEXT PRIMARY KEY, lock TEXT NOT NULL) STRICT, WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS purge_due (
         project TEXT PRIMARY KEY,
         at_ms INTEGER NOT NULL
@@ -587,6 +590,21 @@ impl Store {
     /// `machine` did the clean-up owed for `view`.
     pub(crate) fn paid(&self, machine: &str, view: &Path) -> Result<()> {
         self.erase(|tx| Ok(tx.execute("DELETE FROM machine_owed WHERE machine = ?1 AND view = ?2", params![machine, view.to_string_lossy()]).map(drop)?))
+    }
+
+    /// `project`'s lock, called `lock`, ended its work, which its own database couldn't take (cl-1733).
+    pub(crate) fn ended_by_lock(&self, project: &str, lock: &str) -> Result<()> {
+        self.write(|tx| tx.execute("INSERT OR REPLACE INTO ended_by_lock (project_sha256, lock) VALUES (?1, ?2)", [&digest(project), lock]).map(drop).map_err(Into::into))
+    }
+
+    /// The lock that `project`'s database has yet to take that down of.
+    pub(crate) fn lock_owes(&self, project: &str) -> Result<Option<String>> {
+        self.read(|conn| Ok(conn.query_row("SELECT lock FROM ended_by_lock WHERE project_sha256 = ?1", [digest(project)], |row| row.get(0)).optional()?))
+    }
+
+    /// It has.
+    pub(crate) fn lock_paid(&self, project: &str) -> Result<()> {
+        self.erase(|tx| tx.execute("DELETE FROM ended_by_lock WHERE project_sha256 = ?1", [digest(project)]).map(drop).map_err(Into::into))
     }
 
     /// Whether each project is being walked, which the next start walks again.

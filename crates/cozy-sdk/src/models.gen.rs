@@ -26,6 +26,9 @@ pub const ALL_TARGETS: &[&str] = &[
     "flux.3-klein/image",
     "flux.3-klein/quantize",
     "flux.3-klein/upscale",
+    "ideogram-4-6/generate",
+    "ideogram-4-6/image",
+    "ideogram-4-6/quantize",
     "minimax-h3-image/generate",
     "minimax-h3-image/quantize",
     "minimax-h3/edit",
@@ -88,6 +91,13 @@ pub mod targets {
         pub const IMAGE: &str = "flux.3-klein/image";
         pub const QUANTIZE: &str = "flux.3-klein/quantize";
         pub const UPSCALE: &str = "flux.3-klein/upscale";
+    }
+    /// Canonical endpoint targets for `_/ideogram-4-6`.
+    pub mod ideogram_4_6 {
+        pub const PACKAGE: &str = "ideogram-4-6";
+        pub const GENERATE: &str = "ideogram-4-6/generate";
+        pub const IMAGE: &str = "ideogram-4-6/image";
+        pub const QUANTIZE: &str = "ideogram-4-6/quantize";
     }
     /// Canonical endpoint targets for `_/minimax-h3`.
     pub mod minimax_h3 {
@@ -397,6 +407,82 @@ pub struct Flux3KleinUpscaleRequest {
 
 impl ModelRequest for Flux3KleinUpscaleRequest {
     const TARGET: &'static str = "flux.3-klein/upscale";
+}
+
+/// Structured field payload for `Ideogram46GenerateEditFrame`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ideogram46GenerateEditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
+}
+
+/// Request payload for `ideogram-4-6/generate`: Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ideogram46GenerateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub megapixels: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_frame: Option<Ideogram46GenerateEditFrame>,
+}
+
+impl ModelRequest for Ideogram46GenerateRequest {
+    const TARGET: &'static str = "ideogram-4-6/generate";
+}
+
+/// Structured field payload for `Ideogram46ImageEditFrame`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ideogram46ImageEditFrame {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_interior: Option<bool>,
+}
+
+/// Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ideogram46ImageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub megapixels: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_frame: Option<Ideogram46ImageEditFrame>,
+}
+
+impl ModelRequest for Ideogram46ImageRequest {
+    const TARGET: &'static str = "ideogram-4-6/image";
+}
+
+/// Request payload for `ideogram-4-6/quantize`: The package's recipe that writes `lane` (or the one named `recipe`) from `source`; the lane's header records it (`provenance`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ideogram46QuantizeRequest {
+    pub lane: String,
+    pub package: String,
+    pub release: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<String>,
+}
+
+impl ModelRequest for Ideogram46QuantizeRequest {
+    const TARGET: &'static str = "ideogram-4-6/quantize";
 }
 
 /// Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.
@@ -901,6 +987,9 @@ pub struct PromptEnhancerEnhanceRequest {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inferable_params: Option<Vec<Value>>,
+    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<i64>,
 }
 
 impl ModelRequest for PromptEnhancerEnhanceRequest {
@@ -1805,6 +1894,11 @@ impl<'a> CozyModels<'a> {
         Flux3KleinModels { ctx: self.ctx }
     }
 
+    /// Typed entrypoints for `_/ideogram-4-6`.
+    pub fn ideogram_4_6(&self) -> Ideogram46Models<'a> {
+        Ideogram46Models { ctx: self.ctx }
+    }
+
     /// Typed entrypoints for `_/minimax-h3`.
     pub fn minimax_h3(&self) -> MinimaxH3Models<'a> {
         MinimaxH3Models { ctx: self.ctx }
@@ -1965,6 +2059,42 @@ impl<'a> Flux3KleinModels<'a> {
 
     /// Build a [`CallSpec`] for `flux.3-klein/upscale` (for `CozyCtx::join_all` or memoized calls).
     pub fn upscale_spec(&self, req: &Flux3KleinUpscaleRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+}
+
+/// Typed endpoint helpers for `_/ideogram-4-6`.
+#[derive(Clone, Copy)]
+pub struct Ideogram46Models<'a> {
+    ctx: &'a CozyCtx,
+}
+
+impl<'a> Ideogram46Models<'a> {
+    /// Invoke `ideogram-4-6/generate`.
+    pub async fn generate(&self, req: Ideogram46GenerateRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `ideogram-4-6/generate` (for `CozyCtx::join_all` or memoized calls).
+    pub fn generate_spec(&self, req: &Ideogram46GenerateRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `ideogram-4-6/image`.
+    pub async fn image(&self, req: Ideogram46ImageRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `ideogram-4-6/image` (for `CozyCtx::join_all` or memoized calls).
+    pub fn image_spec(&self, req: &Ideogram46ImageRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `ideogram-4-6/quantize`.
+    pub async fn quantize(&self, req: Ideogram46QuantizeRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `ideogram-4-6/quantize` (for `CozyCtx::join_all` or memoized calls).
+    pub fn quantize_spec(&self, req: &Ideogram46QuantizeRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
 }

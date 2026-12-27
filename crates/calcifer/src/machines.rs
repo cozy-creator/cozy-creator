@@ -2865,7 +2865,7 @@ impl Machines {
     /// takes the first of its machines that takes work now (`placement::takes`), as the install of a run naming none does. A job
     /// every machine refuses for the request itself fails with that refusal, once.
     async fn place_unplaced(self: &Arc<Self>) {
-        let unplaced = match self.calcifer.each_store(|store| store.unplaced()).map(|lists| lists.into_iter().flatten().collect::<Vec<_>>()) {
+        let unplaced = match self.calcifer.unplaced() {
             Ok(unplaced) => unplaced,
             Err(e) => return warn!("reading unplaced runs: {e}"),
         };

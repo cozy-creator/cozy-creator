@@ -13,7 +13,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use ::api::{
@@ -45,6 +48,14 @@ use crate::{
 
 /// Maximum cached enhanced prompts held in memory (FIFO eviction).
 const MAX_CACHE_ENTRIES: usize = 256;
+
+/// A seed for a rewrite somebody asked to have anew: another each time, so that neither the model nor what it answered before gives the same
+/// words. Never 0, which is what a rewrite without one is sampled with.
+fn fresh_seed() -> u64 {
+    let mut bytes = [0u8; 8];
+    getrandom::fill(&mut bytes).expect("OS provides randomness");
+    (u64::from_le_bytes(bytes) >> 11).max(1)
+}
 
 /// Successful enhanced prompt result with provenance metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,6 +197,14 @@ pub(crate) struct Rewriting {
     pub(crate) inferable_params: Vec<InferableParamSpec>,
 }
 
+impl Rewriting {
+    /// The same words written another way: they take the place of those written before (`cache_key`).
+    fn anew(mut self) -> Self {
+        self.input.insert("seed".into(), json!(fresh_seed()));
+        self
+    }
+}
+
 /// Where a rewrite's run goes, and who waits for it.
 #[derive(Default)]
 pub(crate) struct Place {
@@ -203,18 +222,19 @@ pub(crate) struct Place {
 
 #[derive(Default)]
 struct CacheState {
-    entries: HashMap<String, EnhancedResult>,
+    /// Each with the number of the rewrite that made it (`EnhancerService::numbers`).
+    entries: HashMap<String, (u64, EnhancedResult)>,
     order: VecDeque<String>,
 }
 
 impl CacheState {
     fn get(&self, key: &str) -> Option<&EnhancedResult> {
-        self.entries.get(key)
+        self.entries.get(key).map(|(_, kept)| kept)
     }
 
-    fn insert(&mut self, key: String, value: EnhancedResult) {
+    fn insert(&mut self, key: String, number: u64, value: EnhancedResult) {
         if self.entries.contains_key(&key) {
-            self.entries.insert(key, value);
+            self.entries.insert(key, (number, value));
             return;
         }
         if self.entries.len() >= MAX_CACHE_ENTRIES
@@ -223,7 +243,7 @@ impl CacheState {
             self.entries.remove(&oldest);
         }
         self.order.push_back(key.clone());
-        self.entries.insert(key, value);
+        self.entries.insert(key, (number, value));
     }
 }
 
@@ -298,15 +318,21 @@ type Rewrite = BoxFuture<'static, Result<EnhancedResult, RewriteError>>;
 #[derive(Clone, Default)]
 pub(crate) struct EnhancerService {
     cache: Arc<Mutex<CacheState>>,
-    in_flight: Arc<Mutex<HashMap<String, WeakShared<Rewrite>>>>,
+    /// The newest rewrite under way of each key, with its number.
+    in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
+    /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
+    numbers: Arc<AtomicU64>,
 }
 
-/// A rewrite's place in `in_flight`, until it ends.
-struct InFlight(EnhancerService, String);
+/// A rewrite's place in `in_flight` by its key and number, until it ends or a newer one has it.
+struct InFlight(EnhancerService, String, u64);
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        self.0.in_flight.lock().expect("enhancer in_flight lock").remove(&self.1);
+        let mut in_flight = self.0.in_flight.lock().expect("enhancer in_flight lock");
+        if in_flight.get(&self.1).is_some_and(|(number, _)| *number == self.2) {
+            in_flight.remove(&self.1);
+        }
     }
 }
 
@@ -390,7 +416,7 @@ impl EnhancerService {
         loop {
             let (rewrite, joined) = {
                 let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-                match in_flight.get(&cache_key).filter(|_| !force).and_then(WeakShared::upgrade) {
+                match in_flight.get(&cache_key).filter(|_| !force).and_then(|(_, going)| going.upgrade()) {
                     Some(going) => {
                         // That one's run is in line, or as good as.
                         drop(in_line.take());
@@ -398,8 +424,9 @@ impl EnhancerService {
                     }
                     None => {
                         let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
-                        let rewrite = self.rewrite(cache_key.clone(), mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
-                        in_flight.insert(cache_key.clone(), rewrite.downgrade().expect("not polled yet"));
+                        let number = self.numbers.fetch_add(1, Ordering::Relaxed);
+                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take()));
+                        in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
                         (rewrite, false)
                     }
                 }
@@ -416,19 +443,20 @@ impl EnhancerService {
         }
     }
 
-    /// The rewrite `run_enhancer` makes, kept in the cache if it can be used.
+    /// The rewrite `run_enhancer` makes, kept in the cache if it can be used. Once a newer one with its key has answered, it answers the same
+    /// instead, however it ended, and keeps nothing.
     fn rewrite(
         &self,
         key: String,
+        number: u64,
         mode: EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
-        let place = InFlight(self.clone(), key);
+        let place = InFlight(self.clone(), key, number);
         let scope = crate::private_io::current();
-        crate::private_io::context(scope, async move {
-            let InFlight(service, key) = &place;
+        let made = async move {
             let started_ms = crate::store::now_ms();
             let reply = run_enhancer.await.map_err(|error| {
                 let note = format!(
@@ -470,7 +498,7 @@ impl EnhancerService {
                     validated_params.insert(k, clean);
                 }
             }
-            let done = EnhancedResult {
+            Ok(EnhancedResult {
                 prompt,
                 rewriter,
                 rewriter_label,
@@ -478,9 +506,19 @@ impl EnhancerService {
                 reused: false,
                 timing_ms,
                 params: validated_params,
-            };
-            service.cache.lock().expect("enhancer cache lock").insert(key.clone(), done.clone());
-            Ok(done)
+            })
+        };
+        crate::private_io::context(scope, async move {
+            let InFlight(service, key, number) = &place;
+            let made = made.await;
+            let mut cache = service.cache.lock().expect("enhancer cache lock");
+            if let Some((_, newer)) = cache.entries.get(key).filter(|(by, _)| by > number) {
+                return Ok(EnhancedResult { reused: true, timing_ms: 0, ..newer.clone() });
+            }
+            if let Ok(done) = &made {
+                cache.insert(key.clone(), *number, done.clone());
+            }
+            made
         })
         .boxed()
         .shared()
@@ -497,6 +535,7 @@ impl EnhancerService {
     ) -> Result<EnhanceOutcome, Error> {
         match prompt.rewriting() {
             None => Ok(EnhanceOutcome::Off),
+            Some(rewriting) if force => self.rewritten(api, rewriting.anew(), place, force, hard_fail).await,
             Some(rewriting) => self.rewritten(api, rewriting, place, force, hard_fail).await,
         }
     }
@@ -510,13 +549,30 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, input, cache_key, mode, label, inferable_params } = rewriting;
+        let Rewriting { target, mut input, cache_key, mode, label, inferable_params } = rewriting;
+        let own = matches!(mode, EnhancerMode::Custom(_));
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
         self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
+            if own {
+                without_unknown_seed(&api, &place, &target, &mut input).await;
+            }
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
         })
         .await
+    }
+}
+
+/// A person's own rewriter that doesn't declare `seed` isn't sent it, as it would refuse the whole call: that came after the first such
+/// rewriters (cl-1740). If its package can't be read here, the call itself says why.
+async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
+    let on = place.on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
+    let Ok(package) = crate::project::host::Host::new(api).read_published(&place.hub, target, &on).await else { return };
+    let function = target.split('@').next().and_then(|target| target.rsplit('/').next()).unwrap_or_default();
+    let interface = Interface::parse(package.document()).ok();
+    let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
+    if !callable.request.open && !callable.has_field("seed") {
+        input.remove("seed");
     }
 }
 
@@ -1831,6 +1887,54 @@ mod tests {
             ),
             EnhancerMode::Off
         );
+    }
+
+    /// A Refresh overtakes the rewrite before it, which waits for a busy card (cl-1740): its words count for both and stay, however the older
+    /// one ends. If the older one fails first, whoever asks then still joins the newer.
+    #[tokio::test]
+    async fn a_refresh_counts_over_the_rewrite_it_overtakes() {
+        type Answer = oneshot::Receiver<Result<&'static str, &'static str>>;
+        let ask = |service: &EnhancerService, force: bool, answer: Answer| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                let run = || async move {
+                    let words = answer.await.unwrap().map_err(|why| Error::new(Kind::Unavailable, "failed", why))?;
+                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() })
+                };
+                match service.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen4".into(), force, false, run).await.unwrap() {
+                    EnhanceOutcome::Enhanced(result) => result.prompt,
+                    other => format!("{other:?}"),
+                }
+            })
+        };
+        let begun = async |service: &EnhancerService, count: u64| while service.numbers.load(Ordering::Relaxed) < count { tokio::task::yield_now().await };
+        for older_ends in [Ok("older"), Err("no")] {
+            let service = EnhancerService::default();
+            let ((older, old), (newer, new)) = (oneshot::channel(), oneshot::channel());
+            let older_ask = ask(&service, false, old);
+            begun(&service, 1).await;
+            let newer_ask = ask(&service, true, new);
+            begun(&service, 2).await;
+            newer.send(Ok("newer")).unwrap();
+            assert_eq!(newer_ask.await.unwrap(), "newer");
+            older.send(older_ends).unwrap();
+            assert_eq!(older_ask.await.unwrap(), "newer", "{older_ends:?}");
+            assert_eq!(ask(&service, false, oneshot::channel().1).await.unwrap(), "newer", "what's kept, {older_ends:?}");
+        }
+
+        let service = EnhancerService::default();
+        let ((older, old), (newer, new)) = (oneshot::channel(), oneshot::channel());
+        let older_ask = ask(&service, false, old);
+        begun(&service, 1).await;
+        let newer_ask = ask(&service, true, new);
+        begun(&service, 2).await;
+        older.send(Err("no")).unwrap();
+        assert!(older_ask.await.unwrap().contains("Skipped"));
+        let joins = ask(&service, false, oneshot::channel().1);
+        tokio::task::yield_now().await;
+        newer.send(Ok("newer")).unwrap();
+        assert_eq!((newer_ask.await.unwrap(), joins.await.unwrap()), ("newer".into(), "newer".into()));
+        assert_eq!(service.numbers.load(Ordering::Relaxed), 2, "a third began");
     }
 
     #[test]

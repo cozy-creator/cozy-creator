@@ -26,6 +26,7 @@ use platform::{
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
+pub use crate::reclaim::share;
 use crate::{
     api::{
         auth::VerifiedActor,
@@ -355,7 +356,7 @@ impl InProcessHost {
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
             let (owner_lock, store_writer, store) =
                 crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
-            store.leave_free_of_models(lifecycle.models_leave());
+            crate::reclaim::share(&store);
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }

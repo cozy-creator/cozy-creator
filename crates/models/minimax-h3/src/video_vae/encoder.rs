@@ -5,7 +5,7 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use strassen::author::PreNorm;
+use strassen::author::{Before, CausalConv3d, PreNorm};
 use strassen::prelude::*;
 
 use strassen_media::tiling::{
@@ -120,7 +120,8 @@ fn conv_in<'g>(ops: &Ops<'g>, x: Value<'g>, out_channels: usize) -> AuthorResult
         let size = ops.shape(x)?[axis];
         x = ops.concat(&[ops.slice(x, axis, 1, 1)?, x, ops.slice(x, axis, size - 2, 1)?], axis)?;
     }
-    ops.causal_conv3d("conv_in", x, out_channels, [3, 3, 3], [1, 1, 1], 0, [0; 4], None, None)
+    let with = CausalConv3d { before: Before::Included, ..CausalConv3d::default() };
+    ops.causal_conv3d("conv_in", x, out_channels, [3, 3, 3], with).map(|(y, _)| y)
 }
 
 /// Pure stateless `Ops<'g>` forward pass for one MiniMax-H3 Causal 3D VAE Encoder clip
@@ -135,6 +136,10 @@ pub fn forward_h3_vae_encoder_clip<'g>(
     let first_ch = cfg.block_out_channels[0];
     let moments_ch = 2 * cfg.latent_channels;
     let norm = |name| Some(PreNorm { name, groups: cfg.norm_num_groups, eps: cfg.norm_eps });
+    let conv = |ops: &Ops<'g>, name: &str, x, out_ch, kernel, stride, edges, pre_norm, residual| {
+        let with = CausalConv3d { stride, edges, mirror: true, pre_norm, residual, ..CausalConv3d::default() };
+        ops.causal_conv3d(name, x, out_ch, kernel, with).map(|(y, _)| y)
+    };
 
     let mut h = conv_in(&enc, x, first_ch)?;
     let mut in_ch = first_ch;
@@ -146,21 +151,21 @@ pub fn forward_h3_vae_encoder_clip<'g>(
                 let skip = if in_ch == out_ch {
                     h
                 } else {
-                    r.causal_conv3d("conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], 0, [0; 4], None, None)?
+                    conv(&r, "conv_shortcut", h, out_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?
                 };
-                let y = r.causal_conv3d("conv1", h, out_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm1"), None)?;
-                h = r.causal_conv3d("conv2", y, out_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm2"), Some(skip))?;
+                let y = conv(&r, "conv1", h, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm1"), None)?;
+                h = conv(&r, "conv2", y, out_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm2"), Some(skip))?;
                 in_ch = out_ch;
             }
             if tf * sf > 1 {
                 let edges = if sf == 2 { [0, 1, 0, 1] } else { [0; 4] };
-                h = blk.sub("downsamplers.0").causal_conv3d("conv", h, out_ch, [3, 3, 3], [tf, sf, sf], 2, edges, None, None)?;
+                h = conv(&blk.sub("downsamplers.0"), "conv", h, out_ch, [3, 3, 3], [tf, sf, sf], edges, None, None)?;
             }
             Ok(h)
         })?;
     }
-    let h = enc.causal_conv3d("conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], 2, AROUND, norm("norm_out"), None)?;
-    let h = ops.causal_conv3d("quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], 0, [0; 4], None, None)?;
+    let h = conv(&enc, "conv_out", h, moments_ch, [3, 3, 3], [1, 1, 1], AROUND, norm("norm_out"), None)?;
+    let h = conv(ops, "quant_conv", h, moments_ch, [1, 1, 1], [1, 1, 1], [0; 4], None, None)?;
     ops.permute(h, &[0, 4, 1, 2, 3])
 }
 

@@ -6,7 +6,7 @@ use crate::author::facade::{
     HandleRecord, RequestHost, Tensor, lineage_for_host_tensor, lineage_for_llm_encoded,
 };
 use crate::author::host_tensor::HostTensor;
-use crate::author::net::{AuthorError, AuthorResult};
+use crate::author::net::{AuthorError, AuthorResult, Value};
 use crate::author::ops::{Ops, SegKind, SeqLayout};
 use crate::author::session::ReusableResultKey;
 use crate::author::text::{
@@ -28,9 +28,61 @@ use super::{
 // Headless On-Device `execute_encode_text` (`f0fb08ccc` §4)
 // ============================================================================
 
+/// Pack selected hidden-state taps according to [`LayerPack`]:
+/// - `Concat`: concatenate along the last (feature) axis -> `[B?, S, L * D]`.
+/// - `Stack`: insert a layer axis at dim 1 -> `[B?, L, S, D]` (or `[S, L, D]` for rank-2).
+/// - `Interleaved`: feature-interleave `(B?, S, D, L) -> (B?, S, D * L)` so `out[.., c * L + l] == layer[l][.., c]`.
+pub(super) fn pack_tapped_layers<'g>(
+    ops: &Ops<'g>,
+    selected_layers: &[Value<'g>],
+    pack: LayerPack,
+) -> AuthorResult<Value<'g>> {
+    if selected_layers.len() == 1 {
+        return Ok(selected_layers[0]);
+    }
+    let first_desc = ops.desc(selected_layers[0])?;
+    let rank = first_desc.shape.len();
+    match pack {
+        LayerPack::Concat => ops.concat(selected_layers, rank - 1),
+        LayerPack::Stack => {
+            let mut unsqueezed = Vec::with_capacity(selected_layers.len());
+            for &lv in selected_layers {
+                let mut s = first_desc.shape.clone();
+                s.insert(1, 1);
+                unsqueezed.push(ops.reshape(lv, s)?);
+            }
+            ops.concat(&unsqueezed, 1)
+        }
+        LayerPack::Interleaved => {
+            let num_layers = selected_layers.len();
+            let cat = ops.concat(selected_layers, rank - 1)?;
+            let d = first_desc.shape[rank - 1];
+            if rank == 2 {
+                let s = first_desc.shape[0];
+                let r3 = ops.reshape(cat, [s, num_layers, d])?;
+                let p3 = ops.permute(r3, &[0, 2, 1])?;
+                ops.reshape(p3, [s, d * num_layers])
+            } else if rank == 3 {
+                let (b, s) = (first_desc.shape[0], first_desc.shape[1]);
+                let r4 = ops.reshape(cat, [b, s, num_layers, d])?;
+                let p4 = ops.permute(r4, &[0, 1, 3, 2])?;
+                ops.reshape(p4, [b, s, d * num_layers])
+            } else {
+                Err(AuthorError::InvalidShape {
+                    op: "Request::encode_text(LayerPack::Interleaved)".into(),
+                    detail: format!(
+                        "LayerPack::Interleaved expects rank 2 or 3 hidden states, got shape {:?}",
+                        first_desc.shape
+                    ),
+                })
+            }
+        }
+    }
+}
+
 fn encode_text_cache_fingerprint(cond_digest: &[u8; 32]) -> GraphFingerprint {
     let mut h = Sha256::new();
-    h.update(b"strassen.encode_text.cache/2:");
+    h.update(b"strassen.encode_text.cache/1:");
     h.update(cond_digest);
     let d = h.finish();
     GraphFingerprint([
@@ -39,20 +91,6 @@ fn encode_text_cache_fingerprint(cond_digest: &[u8; 32]) -> GraphFingerprint {
         u64::from_le_bytes([d[16], d[17], d[18], d[19], d[20], d[21], d[22], d[23]]),
         u64::from_le_bytes([d[24], d[25], d[26], d[27], d[28], d[29], d[30], d[31]]),
     ])
-}
-
-/// Resolve the pad token ID for right-padded causal text encoding (`pad_in_graph`):
-/// 1. Tokenizer's configured `pad_token` (`<|endoftext|>` = `151643` on Qwen3 / Qwen3-VL).
-/// 2. Explicit `<|endoftext|>` lookup if present in the vocabulary.
-/// 3. Tokenizer's `eos_token` fallback, or `0`.
-pub(crate) fn resolve_right_pad_token_id(tok: &crate::tokenizer::Tokenizer) -> u32 {
-    tok.special_tokens()
-        .pad
-        .as_ref()
-        .map(|(_, id)| *id)
-        .or_else(|| tok.token_to_id("<|endoftext|>"))
-        .or_else(|| tok.special_tokens().eos.as_ref().map(|(_, id)| *id))
-        .unwrap_or(0)
 }
 
 /// Execute `spec.model.forward` headlessly (`Pos::needs_logits() == false`) under the active
@@ -223,15 +261,9 @@ where
         let use_mrope_4d = tokens.mrope_positions().is_some();
 
         // When `pad_to` is requested for a text-only causal encode (`effective_drop == 0`), run the
-        // causal LM at fixed `graph_len = out_len` with HuggingFace right-padding semantics:
-        // - Pad `tok_ids` with the tokenizer's pad token (`<|endoftext|>` = 151643 on Qwen3 / Qwen3-VL).
-        // - Pad `pos_ids` with `spec.pad_position_id` when specified (e.g. `Some(1)` for Qwen3-VL /
-        //   FLUX.3 Klein, matching Diffusers `modular_pipelines/flux3/encoders.py:279-282`), or
-        //   sequentially (`next_pos_start + k`) when `None` (matching HF `Qwen3Model` / FLUX.2 Klein).
-        // - Pass `valid_q_len = valid_len` and `right_pad_queries = true` so attention uses
-        //   `kv <= q && kv < valid_len` (real queries attend causally over `0..valid_len` and never
-        //   to pad keys; pad queries attend densely over valid keys `0..valid_len`).
-        // - Keep the resulting contextualized non-zero hidden states on padded rows (do NOT zero!).
+        // causal LM at fixed `graph_len = out_len` and zero padded rows (`valid_len..out_len`) via a
+        // device mask input. Causal attention guarantees rows `0..valid_len` are bit-identical while
+        // every prompt with `valid_len <= out_len` reuses ONE compiled plan and captured CUDA Graph!
         let pad_in_graph = spec.pad_to.is_some()
             && encoded_media.is_none()
             && effective_drop == 0
@@ -259,6 +291,10 @@ where
         TensorDesc::contiguous(vec![graph_len], DType::I32),
         TensorDesc::contiguous(Vec::new(), DType::I64),
     ];
+    if pad_in_graph {
+        base_names.push("valid_row_mask".into());
+        base_descs_owned.push(TensorDesc::contiguous(vec![graph_len, 1], DType::F32));
+    }
     let mut ds_layers_order: Vec<usize> = Vec::new();
     if let Some(ref em) = encoded_media {
         base_names.push("media_primary".into());
@@ -326,8 +362,7 @@ where
                 true,  // all rows needed for selected taps!
                 causal_seq, causal_seq,
             );
-            let mut kv = Kv::new(true, 0, None, vals[4], ops.input_recorder())
-                .with_right_pad_queries(pad_in_graph);
+            let mut kv = Kv::new(true, 0, None, vals[4], ops.input_recorder());
             let lm_out = (spec.model.forward)(ops, &toks, &pos, &mut kv)?;
             if lm_out.logits.is_some() {
                 return Err(AuthorError::InvalidOp {
@@ -339,11 +374,34 @@ where
             host_table_reqs = toks.host_table_requests();
             let recorded = ops.recorded_taps();
             let mut selected_layers = Vec::with_capacity(spec.taps.ordered.len());
+            let mut cached_row_mask: Option<(Vec<usize>, DType, Value<'_>)> = None;
             for tap in &spec.taps.ordered {
                 let mut v = resolve_tap_value(tap, &recorded)?;
                 let desc = ops.desc(v)?;
                 let seq_axis = if desc.shape.len() >= 3 { 1 } else { 0 };
-                if !pad_in_graph {
+                if pad_in_graph {
+                    let mask_val = match cached_row_mask.as_ref() {
+                        Some((s, dt, mv)) if *s == desc.shape && *dt == desc.dtype => *mv,
+                        _ => {
+                            let cast_m = if desc.dtype == DType::F32 {
+                                vals[5]
+                            } else {
+                                ops.cast(vals[5], desc.dtype)?
+                            };
+                            let reshaped_m = if desc.shape.len() >= 3 {
+                                let mut m_shape = vec![1usize; desc.shape.len()];
+                                m_shape[seq_axis] = graph_len;
+                                ops.reshape(cast_m, m_shape)?
+                            } else {
+                                cast_m
+                            };
+                            let exp_m = ops.expand(reshaped_m, &desc.shape)?;
+                            cached_row_mask = Some((desc.shape.clone(), desc.dtype, exp_m));
+                            exp_m
+                        }
+                    };
+                    v = ops.mul(v, mask_val)?;
+                } else {
                     if effective_drop > 0 {
                         v = ops.slice(v, seq_axis, effective_drop, kept_len)?;
                     }
@@ -355,28 +413,7 @@ where
                 }
                 selected_layers.push(v);
             }
-            let packed_hidden = if selected_layers.len() == 1 {
-                selected_layers[0]
-            } else {
-                let first_desc = ops.desc(selected_layers[0])?;
-                let rank = first_desc.shape.len();
-                match spec.taps.pack {
-                    LayerPack::Concat => ops.concat(&selected_layers, rank - 1)?,
-                    LayerPack::Stack => {
-                        let mut unsqueezed = Vec::with_capacity(selected_layers.len());
-                        for &lv in &selected_layers {
-                            let mut s = first_desc.shape.clone();
-                            s.insert(1, 1);
-                            unsqueezed.push(ops.reshape(lv, s)?);
-                        }
-                        ops.concat(&unsqueezed, 1)?
-                    }
-                    LayerPack::Interleaved => {
-                        let seq_axis = if rank >= 3 { 1 } else { 0 };
-                        ops.concat(&selected_layers, seq_axis)?
-                    }
-                }
-            };
+            let packed_hidden = pack_tapped_layers(ops, &selected_layers, spec.taps.pack)?;
             let mut outs = Vec::with_capacity(1 + selected_layers.len());
             outs.push(packed_hidden);
             outs.extend(selected_layers);
@@ -401,22 +438,11 @@ where
         None => tokens.positions().to_vec(),
     };
     if pad_in_graph && graph_len > valid_len {
-        let pad_tok = resolve_right_pad_token_id(&tok) as i32;
+        let pad_tok = ids_i32.last().copied().unwrap_or(0);
         ids_i32.resize(graph_len, pad_tok);
-        match spec.pad_position_id {
-            Some(pid) => {
-                // Qwen3-VL right-padding (`modular_pipelines/flux3/encoders.py:279-282`):
-                // `position_ids = attention_mask.cumsum(-1) - 1; position_ids.masked_fill_(attention_mask == 0, 1)`.
-                pos_i32.resize(graph_len, pid);
-            }
-            None => {
-                // Standard HF causal LM right-padding (e.g. `Qwen3Model` / FLUX.2 Klein):
-                // sequential positions `valid_len..graph_len`.
-                let next_pos_start = pos_i32.last().copied().map_or(0, |p| p + 1);
-                for k in 0..(graph_len - valid_len) {
-                    pos_i32.push(next_pos_start + k as i32);
-                }
-            }
+        let next_pos_start = pos_i32.last().copied().map_or(0, |p| p + 1);
+        for k in 0..(graph_len - valid_len) {
+            pos_i32.push(next_pos_start + k as i32);
         }
     }
     let out_rows_i32 = vec![(valid_len - 1) as i32];
@@ -436,14 +462,23 @@ where
             ephemeral.push(hid);
             in_handles.push(hid);
         }
-        let valid_q_scalar = if pad_in_graph {
-            valid_len as i64
-        } else {
-            graph_len as i64
-        };
-        let (vql_hid, _, _) = host.create_scalar_i64(valid_q_scalar)?;
+        let (vql_hid, _, _) = host.create_scalar_i64(graph_len as i64)?;
         ephemeral.push(vql_hid);
         in_handles.push(vql_hid);
+        if pad_in_graph {
+            let mut mask_bytes = Vec::with_capacity(graph_len * 4);
+            for r in 0..graph_len {
+                let v: f32 = if r < valid_len { 1.0 } else { 0.0 };
+                mask_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            let m_ht = HostTensor::from_raw(
+                TensorDesc::contiguous(vec![graph_len, 1], DType::F32),
+                mask_bytes,
+            )?;
+            let (m_hid, _, _) = host.import_host_tensor(m_ht)?;
+            ephemeral.push(m_hid);
+            in_handles.push(m_hid);
+        }
         if let Some(ref em) = encoded_media {
             in_handles.push(em.primary_handle);
             let (vg_hid, _, _) = import_i32_vec(host, vec![graph_len], &em.vis_gather_idx)?;

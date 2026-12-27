@@ -70,6 +70,8 @@ pub struct EnhanceInput {
     /// Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`).
     #[cozy(default, max_length = 32)]
     pub inferable_params: Vec<Value>,
+    /// Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`).
+    pub seed: Option<u64>,
 }
 
 /// The times one shot's segments cover, in seconds of the whole shot.

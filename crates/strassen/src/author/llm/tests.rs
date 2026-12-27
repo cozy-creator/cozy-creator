@@ -1844,51 +1844,102 @@ mod prefix_cache_tests {
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(cache.entries[0].bytes(), 16);
     }
+}
+
+#[cfg(test)]
+mod encode_text_tests {
+    use super::*;
 
     #[test]
-    fn right_pad_token_id_resolution_prefers_pad_then_endoftext_then_eos() {
-        let make_bpe = |vocab: serde_json::Value, added: serde_json::Value, cfg: serde_json::Value| {
-            let tok_json = serde_json::json!({
-                "added_tokens": added,
-                "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
-                "decoder": {"type": "ByteLevel"},
-                "model": { "type": "BPE", "vocab": vocab, "merges": [] }
-            });
-            Tokenizer::from_hf_tokenizer_json(&serde_json::to_vec(&tok_json).unwrap())
-                .unwrap()
-                .with_hf_tokenizer_config_json(&serde_json::to_vec(&cfg).unwrap())
-                .unwrap()
+    fn layer_pack_interleaved_packs_feature_major_dl_for_rank2_and_rank3() {
+        use crate::author::{MemoryWeightResolver, decode_f32_slice, encode_f32_slice};
+        use crate::exec::executor::execute_plan;
+        use crate::exec::planner::compile_plan_ladder_prepared;
+        use crate::exec::{ExecTarget, HardwareBudget, LiveExecBackend};
+        use crate::{Engine, SmArch};
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 28,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
         };
+        let empty = MemoryWeightResolver::new();
+        let (s, d, l_cnt) = (2usize, 3usize, 4usize);
 
-        // 1. Explicit configured `pad_token` wins.
-        let tok_with_pad = make_bpe(
-            serde_json::json!({"<unk>": 0, "<|endoftext|>": 1, "<|im_end|>": 2, "<pad>": 3, "hi": 4}),
-            serde_json::json!([
-                {"id": 1, "content": "<|endoftext|>", "special": true},
-                {"id": 2, "content": "<|im_end|>", "special": true},
-                {"id": 3, "content": "<pad>", "special": true}
-            ]),
-            serde_json::json!({"eos_token": "<|im_end|>", "pad_token": "<pad>"}),
-        );
-        assert_eq!(encode_text::resolve_right_pad_token_id(&tok_with_pad), 3);
+        // Rank-2 `[S, D]` -> `[S, D * L]` with `out[t, c * L + l] == layer[l][t, c]`.
+        let layer_vals: Vec<Vec<f32>> = (0..l_cnt)
+            .map(|l| (0..(s * d)).map(|idx| (l * 100 + idx) as f32).collect())
+            .collect();
+        let descs2: Vec<(&str, TensorDesc)> = (0..l_cnt)
+            .map(|_| ("l", TensorDesc::contiguous([s, d], DType::F32)))
+            .collect();
+        let g2 = Ops::record(&descs2, &empty, |ops, ins| {
+            pack_tapped_layers(ops, ins, LayerPack::Interleaved)
+        })
+        .unwrap();
+        assert_eq!(g2.value_desc(g2.outputs[0]).unwrap().shape, vec![s, d * l_cnt]);
+        let plan2 = compile_plan_ladder_prepared(&g2, ExecTarget::CpuRef, &budget, |_, _| Ok(1 << 20))
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm90));
+        let mut ins2 = BTreeMap::new();
+        for (&id, vals) in g2.inputs.iter().zip(&layer_vals) {
+            ins2.insert(id, encode_f32_slice(vals, DType::F32).unwrap());
+        }
+        let out2 = decode_f32_slice(
+            &execute_plan(&g2, &plan2, &mut backend, &ins2).unwrap().outputs[&g2.outputs[0]],
+            DType::F32,
+        )
+        .unwrap();
+        for t in 0..s {
+            for c in 0..d {
+                for l in 0..l_cnt {
+                    assert_eq!(out2[t * (d * l_cnt) + c * l_cnt + l], layer_vals[l][t * d + c]);
+                }
+            }
+        }
 
-        // 2. Without configured `pad_token`, `<|endoftext|>` in vocab wins over `<|im_end|>`.
-        let tok_endoftext =
-            Tokenizer::from_whitespace_vocab(&["<unk>", "<|endoftext|>", "<|im_end|>"]);
-        assert_eq!(tok_endoftext.special_tokens().pad, None);
-        assert_eq!(encode_text::resolve_right_pad_token_id(&tok_endoftext), 1);
-
-        // 3. Without `pad_token` or `<|endoftext|>`, falls back to `eos_token`.
-        let tok_eos = make_bpe(
-            serde_json::json!({"<unk>": 0, "hi": 1, "</s>": 2}),
-            serde_json::json!([{"id": 2, "content": "</s>", "special": true}]),
-            serde_json::json!({"eos_token": "</s>", "pad_token": null}),
-        );
-        assert_eq!(tok_eos.special_tokens().pad, None);
-        assert_eq!(encode_text::resolve_right_pad_token_id(&tok_eos), 2);
-
-        // 4. Without any special tokens, falls back safely to `0`.
-        let fallback_tok = Tokenizer::from_whitespace_vocab(&["<unk>", "cat", "sat"]);
-        assert_eq!(encode_text::resolve_right_pad_token_id(&fallback_tok), 0);
+        // Rank-3 `[B=2, S, D]` -> `[2, S, D * L]` with `out[b, t, c * L + l] == layer[l][b, t, c]`.
+        let b = 2usize;
+        let layer_vals3: Vec<Vec<f32>> = (0..l_cnt)
+            .map(|l| (0..(b * s * d)).map(|idx| (l * 1000 + idx) as f32).collect())
+            .collect();
+        let descs3: Vec<(&str, TensorDesc)> = (0..l_cnt)
+            .map(|_| ("l", TensorDesc::contiguous([b, s, d], DType::F32)))
+            .collect();
+        let g3 = Ops::record(&descs3, &empty, |ops, ins| {
+            pack_tapped_layers(ops, ins, LayerPack::Interleaved)
+        })
+        .unwrap();
+        assert_eq!(g3.value_desc(g3.outputs[0]).unwrap().shape, vec![b, s, d * l_cnt]);
+        let plan3 = compile_plan_ladder_prepared(&g3, ExecTarget::CpuRef, &budget, |_, _| Ok(1 << 20))
+            .unwrap()
+            .primary()
+            .unwrap()
+            .clone();
+        let mut ins3 = BTreeMap::new();
+        for (&id, vals) in g3.inputs.iter().zip(&layer_vals3) {
+            ins3.insert(id, encode_f32_slice(vals, DType::F32).unwrap());
+        }
+        let out3 = decode_f32_slice(
+            &execute_plan(&g3, &plan3, &mut backend, &ins3).unwrap().outputs[&g3.outputs[0]],
+            DType::F32,
+        )
+        .unwrap();
+        for bi in 0..b {
+            for t in 0..s {
+                for c in 0..d {
+                    for l in 0..l_cnt {
+                        let got = out3[(bi * s + t) * (d * l_cnt) + c * l_cnt + l];
+                        let want = layer_vals3[l][(bi * s + t) * d + c];
+                        assert_eq!(got, want);
+                    }
+                }
+            }
+        }
     }
 }

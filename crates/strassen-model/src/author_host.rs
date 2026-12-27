@@ -259,6 +259,7 @@ fn build_text_encode_request(
 
     req.add_special_tokens = spec.special.add_special;
     req.parse_special = spec.special.parse_special;
+    req.fail_on_overflow = spec.overflow == strassen::prelude::Overflow::Fail;
     if spec.drop_prefix > 0 {
         req.drop_idx = spec.drop_prefix as usize;
         req.drop_prefix = None;
@@ -267,9 +268,6 @@ fn build_text_encode_request(
     }
     if let Some(pad_to) = spec.pad_to {
         req.pad_multiple = Some(pad_to as usize);
-    }
-    if let Some(pid) = spec.pad_position_id {
-        req.pad_position_id = Some(pid);
     }
 
     match spec.template {
@@ -3437,5 +3435,41 @@ mod tests {
         v1_weights.insert_checkpoint("model", v1_ck, None);
         let v1_err = host.mount_plan(&v1_weights, &plan).unwrap_err();
         assert!(v1_err.to_string().contains(V2_REQUIRED_ERROR), "{v1_err}");
+    }
+
+    #[test]
+    fn build_text_encode_request_propagates_overflow_policy() {
+        use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
+        use strassen::prelude::{Ops, Overflow, TextEncode};
+        fn dummy_forward<'g>(
+            _ops: &Ops<'g>,
+            _toks: &Toks<'g>,
+            _pos: &Pos<'g>,
+            _kv: &mut Kv<'g>,
+        ) -> strassen::prelude::Result<LmOut<'g>> {
+            Ok(LmOut {
+                logits: None,
+                hidden: None,
+            })
+        }
+        static DUMMY_LM: Lm = Lm {
+            forward: dummy_forward,
+            media: None,
+            draft: None,
+            chat_dialect: None,
+        };
+        let artifacts = ArtifactStore::new();
+        let spec_fail = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Fail);
+        let req_fail = build_text_encode_request(&spec_fail, None, &artifacts).unwrap();
+        assert_eq!(req_fail.max_tokens, 2048);
+        assert!(req_fail.fail_on_overflow);
+
+        let spec_trunc = TextEncode::raw(&DUMMY_LM, "hello")
+            .with_max_tokens(2048)
+            .with_overflow(Overflow::Truncate);
+        let req_trunc = build_text_encode_request(&spec_trunc, None, &artifacts).unwrap();
+        assert!(!req_trunc.fail_on_overflow);
     }
 }

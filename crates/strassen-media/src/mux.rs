@@ -1169,9 +1169,10 @@ impl Mp4StreamWriterConfig {
         self
     }
 
-    /// For a model's video that's kept: written so that `splice_video` can put a part behind it without encoding it again.
+    /// For a model's video that's kept: written so that `splice_video` can put a part behind it without encoding it again. x264's faster
+    /// presets leave false edges, which build up until the next key frame and are gone there at once (cr-696).
     pub fn for_keeping(self) -> Self {
-        let (preset, crf) = crate::splice::WRITTEN[1];
+        let (preset, crf) = crate::splice::WRITTEN[0];
         self.with_preset(preset).with_crf(crf)
     }
 
