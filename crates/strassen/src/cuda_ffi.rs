@@ -6108,8 +6108,8 @@ impl StrassenKernelOps {
         (rc == 0).then_some(bytes)
     }
 
-    /// GroupNorm over each frame and SiLU (`norm`: groups, eps, weight, bias), then `front` zero frames and mirrored
-    /// `edges` (left, right, top, bottom), in one pass over `x` (`[N, T, H, W, C]`). Without `norm` it only pads.
+    /// GroupNorm over each frame and SiLU (`norm`: groups, eps, weight, bias), then `front` zero frames and the edges of
+    /// `padding`, in one pass over `x` (`[N, T, H, W, C]`). Without `norm` it only pads.
     #[allow(clippy::too_many_arguments)]
     pub fn group_norm_silu_pad3d(
         &self,
@@ -6119,7 +6119,7 @@ impl StrassenKernelOps {
         [n, t, h, w, c]: [usize; 5],
         norm: Option<(usize, f32, CuDevicePtr, CuDevicePtr)>,
         front: usize,
-        [left, right, top, bottom]: [usize; 4],
+        crate::exec::graph::CausalPadding { edges: [left, right, top, bottom], mirror, .. }: crate::exec::graph::CausalPadding,
         workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<()> {
@@ -6157,7 +6157,7 @@ impl StrassenKernelOps {
                 bottom as c_int,
                 front as c_int,
                 c_int::from(norm.is_some()),
-                0,
+                c_int::from(!mirror),
                 (w * c) as i64,
                 code,
                 stream.raw(),
