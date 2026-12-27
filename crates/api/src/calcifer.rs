@@ -1575,7 +1575,7 @@ pub struct Machine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Why nothing can run on it (cl-977): its own word (`stuck_in_driver`: the engine before its own can't exit, and its GPUs
-    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it).
+    /// can't be opened), or this computer's (`silent_after_update`: a rental that hasn't answered since an update restarted it; `key_lost`: one whose key is gone).
     /// It takes no work; a rental is released, by itself or by the computer that ordered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<crate::machine::Broken>,

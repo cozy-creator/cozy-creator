@@ -55,9 +55,11 @@ export function brokenWords(machine: Machine): string {
       ? "Cozy won't send it work. It stops after 2 idle minutes, and checks itself again the next time it's needed."
       : machine.status?.phase === "releasing"
         ? "It's ending itself."
-        : broken.code === "silent_after_update"
-          ? "Cozy is ending it, since it costs money and can't do any work."
-          : "Cozy won't send it work, and it ends itself once nothing is running on it."
+        : broken.code === "key_lost"
+          ? "Nothing can be sent to it any more. End it: it costs money until then."
+          : broken.code === "silent_after_update"
+            ? "Cozy is ending it, since it costs money and can't do any work."
+            : "Cozy won't send it work, and it ends itself once nothing is running on it."
   return `This machine can't run anything right now: ${broken.message.replace(/\.$/, "")}. ${then}`
 }
 

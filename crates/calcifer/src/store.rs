@@ -202,6 +202,18 @@ pub(crate) enum StoreError {
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 
+fn machines_in(conn: &Connection) -> Result<Vec<MachineRow>> {
+    let mut statement = conn.prepare(&format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY name"))?;
+    let rows = statement.query_map([], machine_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    rows.into_iter().collect()
+}
+
+fn pending_asks_in(conn: &Connection) -> Result<Vec<Ask>> {
+    let mut statement = conn.prepare(&format!("SELECT {ASK_COLUMNS} FROM asks WHERE state = 'pending' ORDER BY created_at"))?;
+    let rows = statement.query_map([], ask_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    unlocked_rows(rows)
+}
+
 fn unlocked_rows<T>(rows: Vec<Result<T>>) -> Result<Vec<T>> {
     let mut open = Vec::new();
     for row in rows {
@@ -1046,13 +1058,7 @@ pub(crate) trait RunJournal {
 
     /// Asks not yet answered: what a starting Calcifer asks again.
     fn pending_asks(&self) -> Result<Vec<Ask>> {
-        self.journal_read(|conn| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT {ASK_COLUMNS} FROM asks WHERE state = 'pending' ORDER BY created_at"
-            ))?;
-            let rows = statement.query_map([], ask_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            unlocked_rows(rows)
-        })
+        self.journal_read(pending_asks_in)
     }
 
     /// Forgets a pending ask that was never placed and has no live owner on boot (cl-1367),
@@ -2624,10 +2630,14 @@ impl Store {
     }
 
     pub(crate) fn machines(&self) -> Result<Vec<MachineRow>> {
+        self.read(machines_in)
+    }
+
+    /// Every machine and every ask not answered, as they were at one moment: an order that becomes a machine meanwhile is one of the two.
+    pub(crate) fn machines_and_asks(&self) -> Result<(Vec<MachineRow>, Vec<Ask>)> {
         self.read(|conn| {
-            let mut statement = conn.prepare(&format!("SELECT {MACHINE_COLUMNS} FROM machines ORDER BY name"))?;
-            let rows = statement.query_map([], machine_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows.into_iter().collect()
+            let moment = conn.unchecked_transaction()?;
+            Ok((machines_in(&moment)?, pending_asks_in(&moment)?))
         })
     }
 
