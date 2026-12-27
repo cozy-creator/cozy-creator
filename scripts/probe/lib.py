@@ -135,7 +135,7 @@ def package(h):
     d = T / "pkg"; d.mkdir(exist_ok=True)
     (d/"module.wasm").write_bytes(bytes(wasmtime.wat2wasm((HERE/"echo.wat").read_text())))
     fn = lambda n: f'[[functions]]\nname = "{n}"\naccelerator = false\n[functions.request]\nfields = [{{ name = "input", type = "str", wire = "required" }}]\n[functions.result]\nfields = [{{ name = "input", type = "str" }}]\n\n'
-    (d/"cozy.toml").write_text('[package]\nname = "journeys/echo"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + fn("echo") + fn("spin"))
+    (d/"cozy.toml").write_text('[package]\nname = "journeys/echo"\nversion = "0.1.0"\nsummary = "Answers its request"\n\n' + fn("echo") + fn("spin") + fn("nap"))
     o = h.cozy("package", "build", d, "--json"); check("the package builds", o.code == 0, o)
     shutil.copy(d/"manifest.json", d/"interface.json"); say((d/"interface.json").read_text())
 

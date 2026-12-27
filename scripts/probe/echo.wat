@@ -1,4 +1,4 @@
-;; `echo` answers its request and logs it; `spin` logs it and works on until it is stopped.
+;; `echo` answers its request and logs it; `spin` logs it and works on until it is stopped; `nap` works for some seconds and answers.
 (component
   (import "cozy:package/host@0.3.0" (instance $host
     (type $err_t (record (field "code" string) (field "message" string) (field "retryable" bool)))
@@ -24,15 +24,16 @@
     (import "mem" "memory" (memory 1))
     (import "host" "log" (func $log (param i32 i32 i32)))
     (func (export "invoke") (param $name i32) (param $name_len i32) (param $request i32) (param $request_len i32) (result i32)
-      (local $x f64)
+      (local $x f64) (local $n i64)
       (call $log (i32.const 1) (local.get $request) (local.get $request_len))
-      (if (i32.eq (i32.load8_u (local.get $name)) (i32.const 115)) ;; "s"
+      (if (i32.or (i32.eq (i32.load8_u (local.get $name)) (i32.const 115)) (i32.eq (i32.load8_u (local.get $name)) (i32.const 110))) ;; "s", "n"
         (then
           (local.set $x (f64.const 2))
           (loop $on
             (local.set $x (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt
               (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (f64.sqrt (local.get $x))))))))))))))))))
-            (br_if $on (f64.gt (local.get $x) (f64.const 0))))))
+            (local.set $n (i64.add (local.get $n) (i64.const 1)))
+            (br_if $on (i32.and (f64.gt (local.get $x) (f64.const 0)) (i32.or (i32.eq (i32.load8_u (local.get $name)) (i32.const 115)) (i64.lt_u (local.get $n) (i64.const 60000000))))))))
       (i32.store (i32.const 0) (i32.const 0))
       (i32.store (i32.const 4) (local.get $request))
       (i32.store (i32.const 8) (local.get $request_len))

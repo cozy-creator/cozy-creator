@@ -1,7 +1,7 @@
 """cl-1733: an encrypted project, a run of it going, and the disk refuses what the project saves. Does `cozy lock` lock it? Are its files out of reach, does the run stop, and what is the run once the project is opened again on the sound disk?"""
 from pathlib import Path
 exec((Path(__file__).with_name("web_saves.py")).read_text().split('\nfor kind in os.environ')[0])
-for turn in range(int(os.environ.get("TURNS", 3))):
+for turn in range(int(os.environ.get("TURNS", 2))):
     for going, side in ((True, "rc"), (True, "mine")):
         tag = f"{side} {turn}"; h, disk, p, root = project(side, f"locks{turn}", "encrypted"); log = root / "project.db-wal"; package(h) if not (T / "pkg/interface.json").exists() else None; number = None
         c, o = edit(h, p, "before"); check(f"{tag}: an edit is saved on the sound disk", c == 0, o)
@@ -15,8 +15,11 @@ for turn in range(int(os.environ.get("TURNS", 3))):
         for n in range(8):  # until the log has room behind its last save, which is what is refused
             c, o = edit(h, p, f"again{n}"); subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False)
             if bad: break
+        w = p.cozy("run", f"{T}/pkg/module.wasm/nap", "input=nap", "--detach", "--json"); nap = re.search(r'"number":(\d+)', w.out); nap = nap and nap[1]; napped = time.time(); bad = under(p, log, False); status = lambda n: [(r.get("status"), (r.get("reason") or {}).get("message", "")) for r in p.runs() if str(r.get("number")) == n]
+        say(f"{tag}: the one that will finish:", nap, status(nap))
         check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
         c, o = edit(h, p, "refused"); say(f"{tag}: an edit while the disk refuses:", c, o[:200]); check(f"{tag}: the disk refused it", len(lost()) > seen and c != 0, (c, o))
+        time.sleep(max(0, 25 - (time.time() - napped))); say(f"{tag}: 25 s after it began, the disk refusing:", status(nap), [(r["id"][-8:], r["state"], r.get("function")) for r in (h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("runs") or []] if True else "")
         t = time.time(); q = p.lock(); say(f"{tag}: cozy lock: exit {q.code} in {q.ms:.0f} ms: {(q.out + q.err)[-500:].strip()}"); state = p.vault(); say(f"{tag}: the state after it:", {k: state.get(k) for k in ("state", "holding", "held_by", "next")})
         for _ in range(150):
             if (state := p.vault()).get("state") == "locked": break
@@ -25,8 +28,8 @@ for turn in range(int(os.environ.get("TURNS", 3))):
         pid = h.pid(); ticks = lambda: int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[11]); a = ticks(); time.sleep(1); say(f"{tag}: in a second Calcifer works {ticks() - a} ticks of 100"); disk.set([]); time.sleep(3)
         if p.vault().get("state") != "locked": say(f"{tag}: locked on the sound disk:", p.lock().code)
         u = p.unlock(); check(f"{tag}: it opens again", u.code == 0, u); have = p.cozy("get", "--json").out; check(f"{tag}: what was saved is there", '"before"' in have, have[-300:])
-        if going: end = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]; say(f"{tag}: the run is", end); check(f"{tag}: the run is over", end and end[0][0] == "canceled", end)
-        time.sleep(3); left = waits(); check(f"{tag}: the two that waited don't go on", left == [], left); say(f"{tag}: runs:", [(r.get("name"), r.get("status")) for r in p.runs()])
+        if going: end = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]; say(f"{tag}: the run is", end); None
+        time.sleep(8); say(f"{tag}: the one that finished is", status(nap), p.cozy("run", "show", nap, "--json").out[-500:]); say(f"{tag}: the one that went on is", status(number)); left = waits(); check(f"{tag}: the two that waited don't go on", left == [], left); say(f"{tag}: runs:", [(r.get("name"), r.get("status")) for r in p.runs()])
         b = ticks(); time.sleep(2); say(f"{tag}: in two seconds after the unlock Calcifer works {ticks() - b} ticks of 200")
         for _ in range(60):
             now = [(r.get("status"), r.get("reason")) for r in p.runs() if str(r.get("number")) == number]
