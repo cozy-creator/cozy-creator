@@ -29,6 +29,7 @@ def rents():
     page.route("**/render-quotes", lambda r: (asked.append(("quote", r.request.post_data)), r.fulfill(status=200, content_type="application/json", body=json.dumps({"sku": "rtx-4090", "gpus": 1, "quote": quote})))[-1])
     try:
         again(); page.wait_for_timeout(1500); page.locator(".no-room button", has_text="new rental").first.click(); page.wait_for_timeout(800); shot("2-the-box-rental"); page.locator(".no-room select").first.select_option(index=1); page.wait_for_timeout(1500); shot("2-the-box-price")
+        page.route("**/machines", lambda r: (asked.append(("project", r.request.post_data)), r.fulfill(status=200, content_type="application/json", body=json.dumps({"machines": ["local", "calcite"]})))[-1] if r.request.method == "PUT" else r.fallback())
         b = page.locator(".no-room button.primary").first; say("its button:", b.inner_text()); b.click(); page.wait_for_timeout(1500); say("the page asked:", asked); say("it says:", page.evaluate("() => [...document.querySelectorAll('.note, .toast')].map((e) => e.innerText)"), "| its notice:", note.first.inner_text().split("\n")); shot("2-the-box-ordered")
         check("one order, for the card and the price shown", [json.loads(a[1]) for a in asked if a[0] == "order"] == [{"kind": "rent", "sku": "rtx-4090", "agreed": price}] and "0.69" in str(asked) or len([a for a in asked if a[0] == "order"]) == 1, asked)
     except Exception as e: say("the rental's way:", str(e)[:400]); shot("2-the-box-rental-failed"); check("the rental's way", False, str(e)[:200])
