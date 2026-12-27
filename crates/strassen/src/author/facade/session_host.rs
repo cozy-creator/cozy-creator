@@ -2620,6 +2620,10 @@ impl RequestHost for SessionRequestHost<'_> {
         }
         let ffn_row_stripes = match phase {
             MemoryPhase::Inspect => 1,
+            MemoryPhase::MayGoInParts(yes) => {
+                self.session.may_go_in_parts = yes;
+                1
+            }
             MemoryPhase::PreDenoise { rows, ffn_dim } => crate::exec::recommend_ffn_row_stripes(
                 &self.session.request_spec().hw_budget,
                 rows,

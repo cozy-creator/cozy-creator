@@ -151,6 +151,9 @@ pub enum MemoryPhase {
         min_free_bytes: u64,
         aggressive: bool,
     },
+    /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
+    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    MayGoInParts(bool),
 }
 
 /// Host memory snapshot returned by [`Request::memory_phase`].
