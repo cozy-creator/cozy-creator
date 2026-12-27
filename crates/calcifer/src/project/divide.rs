@@ -105,7 +105,8 @@ pub(super) async fn divide_shot(
     let Some(Asked { from, ends, input }) = asked else {
         return Ok(Json(json!({"segments": []})));
     };
-    // Asked while a person types, as a rewrite made ahead is: only of an idle machine, and nothing is rented for it.
+    // Asked while a person types, as a rewrite made ahead is: only of an idle machine that has Qwen4, and nothing is rented or downloaded for
+    // it. Refused, it's divided as it's rendered.
     let place = Place {
         project: Some(project.id.clone()), on: ask.on, hub: api.machines.hubs.default_origin(), priority: Priority::Batch,
         cancel: Some(project_cancel_signal(&api, &project.root)), ..Default::default()

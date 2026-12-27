@@ -93,8 +93,7 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
     deep(async {
         let root = tempfile::tempdir().unwrap();
         let (api, project, _) = plain_tests::stage(root.path()).await;
-        let machines = api.calcifer.maintenance_store();
-        machines.put_machine(&MachineRow { state: api::calcifer::MachineState::Ready, ..machines.machine("rental").unwrap().unwrap() }).unwrap();
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
         let made = json!({"name": "Walk", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "a walk"}});
         let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
         // As the page saves it.
@@ -114,6 +113,9 @@ fn a_long_shot_is_divided_where_its_model_ends_a_go() {
         save(&shots).await.unwrap();
         assert_eq!(divided("short").await.unwrap().0, json!({"segments": []}));
 
+        // Nobody pressed anything: it's no reason to download Qwen4. Render divides it then.
+        assert_eq!(divided("long").await.unwrap_err().0.code, crate::vlm::DEFERRED);
+        plain_tests::has_qwen4(&api);
         let asking = tokio::spawn(divided("long"));
         let (target, payload) = tokio::time::timeout(Duration::from_secs(60), plain_tests::first_run(&api, &project)).await.unwrap();
         assert!(target.contains("prompt-enhancer/divide"), "{target}");
