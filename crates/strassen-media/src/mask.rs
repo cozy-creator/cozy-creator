@@ -919,6 +919,12 @@ fn refine_foreground_in_tiles(mut image: RgbImage, alpha: &AlphaMatte, side: usi
             .map_init(ForegroundScratch::default, |scratch, area| (area, scratch.refine(&image, alpha, area)))
             .collect()
     });
+    let rows = image.data.par_chunks_mut(w * 3).zip(alpha.alpha_u8.par_chunks(w));
+    rows.for_each(|(row, levels)| {
+        for (pixel, &level) in row.as_chunks_mut::<3>().0.iter_mut().zip(levels) {
+            *pixel = if level == 0 { [0; 3] } else { *pixel };
+        }
+    });
     for (area, rgb) in refined {
         for (row, rgb) in area.rows(w).zip(rgb.chunks_exact((area.x1 - area.x0) * 3)) {
             image.data[row.start * 3..row.end * 3].copy_from_slice(rgb);
@@ -930,8 +936,8 @@ fn refine_foreground_in_tiles(mut image: RgbImage, alpha: &AlphaMatte, side: usi
 /// The colors of the foreground alone, without what shines through from the background at hair, fur and glass
 /// (`FB_blur_fusion_foreground_estimator_2`, as in `ZhengPeng7/BiRefNet/image_proc.py::refine_foreground`).
 ///
-/// Only what a soft pixel reaches through both blurs is computed, in squares side by side. Everywhere else a pixel keeps its
-/// bytes: a solid one's estimate rounds to them, and an empty one isn't seen.
+/// Only what a soft pixel reaches through both blurs is computed, in squares side by side. Everywhere else a solid pixel keeps
+/// its bytes, as its estimate rounds to them, and an empty one is black: a transparent file holds nothing of the background.
 pub fn refine_foreground_rgb(image: RgbImage, alpha: &AlphaMatte) -> Result<RgbImage> {
     refine_foreground_in_tiles(image, alpha, FOREGROUND_TILE)
 }
@@ -1207,7 +1213,8 @@ mod tests {
         }
     }
 
-    /// In squares or in one piece, every pixel that is seen has the same bytes, and so has every one near a soft edge.
+    /// In squares or in one piece, every pixel that is seen has the same bytes, and so has every one near a soft edge. The
+    /// others are the same or black.
     #[test]
     fn refine_foreground_in_tiles_is_the_whole_picture() {
         let (w, h) = (420usize, 300usize);
@@ -1244,7 +1251,7 @@ mod tests {
                 let seen = matte.alpha_u8[i] != 0;
                 if whole.data[i * 3..i * 3 + 3] != tiled.data[i * 3..i * 3 + 3] {
                     let near = (y - reach..=y + reach).any(|y| (x - reach..=x + reach).any(|x| soft(x, y)));
-                    assert!(!seen && !near, "{name}: pixel {x},{y}");
+                    assert!(!seen && !near && tiled.data[i * 3..i * 3 + 3] == [0; 3], "{name}: pixel {x},{y}");
                 }
             }
         }
