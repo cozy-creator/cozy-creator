@@ -291,7 +291,8 @@ fn a_rewrite_that_is_lost_each_time_is_not_asked_without_end() {
         }
         let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.failed.clone());
         until("the render ends", &|| failed().is_some()).await;
-        assert_eq!(failed().unwrap().error.message, "The prompt couldn't be rewritten. No machine can take it.");
+        let error = failed().unwrap().error;
+        assert_eq!((error.message.as_str(), error.remedy.as_deref()), ("The prompt couldn't be rewritten.", Some("No machine can take it.")));
         assert_eq!((runs("prompt-enhancer/enhance").len(), runs("p-h3-image").len()), (2 + super::PLACED_AGAIN as usize, 0));
         api.down().await.unwrap();
     });

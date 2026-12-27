@@ -7861,7 +7861,8 @@ impl Walk {
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
                                     if let Some(mut unsent) = unsent {
-                                        unsent.message = format!("The prompt couldn't be rewritten. {}", unsent.message);
+                                        // Why, and what can be done, stands under it.
+                                        unsent.remedy = Some(std::mem::replace(&mut unsent.message, "The prompt couldn't be rewritten.".into()));
                                         return Err(unsent);
                                     }
                                     if waits {
