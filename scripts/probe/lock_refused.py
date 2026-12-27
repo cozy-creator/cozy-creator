@@ -12,7 +12,10 @@ for turn in range(int(os.environ.get("TURNS", 3))):
             if waits() == ["boat", "gull"]: break
             time.sleep(.5)
         check(f"{tag}: two renders wait", waits() == ["boat", "gull"], (o.stdout + o.stderr)[-300:]); renders.kill()
-        c, o = edit(h, p, "again"); subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False); say(f"{tag}: the log has {log.stat().st_size} bytes"); check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
+        for n in range(8):  # until the log has room behind its last save, which is what is refused
+            c, o = edit(h, p, f"again{n}"); subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False)
+            if bad: break
+        check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
         c, o = edit(h, p, "refused"); say(f"{tag}: an edit while the disk refuses:", c, o[:200]); check(f"{tag}: the disk refused it", len(lost()) > seen and c != 0, (c, o))
         t = time.time(); q = p.lock(); say(f"{tag}: cozy lock: exit {q.code} in {q.ms:.0f} ms: {(q.out + q.err)[-500:].strip()}"); state = p.vault(); say(f"{tag}: the state after it:", {k: state.get(k) for k in ("state", "holding", "held_by", "next")})
         for _ in range(150):
