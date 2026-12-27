@@ -2342,10 +2342,14 @@ impl Calcifer {
     /// Places an unplaced run on `machine`.
     pub(crate) fn place(&self, id: &RunId, machine: &str) -> Result<bool, Error> {
         // Noted first: once it's there, the machine's end can take it back before this goes on (cl-1799).
-        let note = |machine: String| lock(&self.awaited).get_mut(id).map(|last| std::mem::replace(last, machine));
-        let before = note(machine.to_owned());
+        let before = lock(&self.awaited).get_mut(id).map(|last| std::mem::replace(last, machine.to_owned()));
         let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine));
-        if !matches!(placed, Ok(true)) && let Some(before) = before { note(before); }
+        if !matches!(placed, Ok(true))
+            && let Some(before) = before
+            && let Some(last) = lock(&self.awaited).get_mut(id).filter(|last| last.as_str() == machine)
+        {
+            *last = before;
+        }
         let placed = placed?;
         self.wake(id);
         Ok(placed)
