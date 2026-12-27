@@ -909,11 +909,11 @@ impl Calcifer {
                         // The file stands where it landed if `files/` itself can't take it.
                         Err(why) => {
                             unlisted = Some(format!("{name} is in .runs/, but the project couldn't keep it: {why}"));
-                            dest.to_owned()
+                            Some(dest.to_owned())
                         }
                     }
                 }
-                None => dest.to_owned(),
+                None => Some(dest.to_owned()),
             };
             let project_ms = project_began.elapsed().as_secs_f64() * 1000.0;
             let store_began = Instant::now();
@@ -926,10 +926,20 @@ impl Calcifer {
             // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
             // for it only if this one replaced another, which the row still names.
             let placing = item.exported_rev.is_some().then_some(placing);
-            // Refused, it's tried again, and the file stays: it may be an earlier take's of the same bytes.
-            platform::durable::for_good(&kept).map_err(|e| Failure::Unstored(e.to_string()))?;
+            #[cfg(test)]
+            listed_now(&run.id);
+            if let Some(kept) = &kept {
+                platform::durable::for_good(kept).map_err(|e| match e.kind() {
+                    // Its project let go of it since: tried again, it lands, or nobody claims it.
+                    std::io::ErrorKind::NotFound => Failure::Again("it went as it was saved".into()),
+                    // The file stays: it may be an earlier take's of the same bytes.
+                    _ => Failure::Unstored(e.to_string()),
+                })?;
+            }
+            // Claimed by nobody, it's gone, and this ends its export.
+            let kept = kept.as_deref().unwrap_or(dest);
             let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
-            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
+            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);
@@ -952,6 +962,16 @@ impl Calcifer {
         remove(&old);
         Ok(())
     }
+}
+
+/// What a test does once a run's file is in its project, before it's flushed.
+#[cfg(test)]
+pub(crate) static LISTED: Mutex<Vec<(RunId, Box<dyn FnOnce() + Send>)>> = Mutex::new(vec![]);
+
+#[cfg(test)]
+fn listed_now(id: &RunId) {
+    let then = lock(&LISTED).extract_if(.., |(run, _)| run == id).next();
+    if let Some((_, then)) = then { then() }
 }
 
 /// Which item of a list output; 0 (the default) for a single output. A folder's `member`: one of its files, by its tree path.

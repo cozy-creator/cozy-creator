@@ -1185,8 +1185,9 @@ pub(crate) fn measured(tools: &FsPath, path: &FsPath, media_type: &str) -> Optio
 }
 
 /// A run's output, landed at `dest`, kept in its project's `files/` and listed there. An operation's run takes its files off the
-/// list when it lands them on its version. Answers the file's path, and what to say if its project couldn't list it.
-pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(PathBuf, Option<String>), String> {
+/// list when it lands them on its version. Answers the file's path, none if nobody claims it and it's gone, and what to say if its project
+/// couldn't list it.
+pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(Option<PathBuf>, Option<String>), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     let project = physical.as_path();
     let output = match made.index {
@@ -1197,7 +1198,7 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
     let folder = Folder::at(project);
     let take = folder.take_run(made.run_id);
     let (kept, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.into_message())?;
-    // The file is in `files/` now. An output that grows reads its next revision whole, with nothing here to extend.
+    // The file is in `files/` now, or nobody claims it. An output that grows reads its next revision whole, with nothing here to extend.
     let _ = std::fs::remove_file(dest);
     let said = unlisted.map(|why| format!("{} is saved in files/, but Cozy couldn't add it to the project: {}.", made.output, inner(&why.message)));
     Ok((kept, said))
