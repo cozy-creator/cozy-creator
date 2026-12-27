@@ -766,6 +766,12 @@ pub(super) async fn enhance_asset(
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
+    // The page lets go of the rewrite before this one as it asks for this one: once that has gone, its run is being stopped.
+    let turn = asked.speculative.then(|| project.ahead.lock().expect("ahead lock").entry(canonical_name.clone()).or_default().clone());
+    let _turn = match turn {
+        Some(turn) => Some(turn.lock_owned().await),
+        None => None,
+    };
 
     let prompt = PromptFor {
         package: &package,

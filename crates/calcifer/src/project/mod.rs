@@ -290,6 +290,8 @@ pub(crate) struct Project {
     canceled_ids: Mutex<Canceled>,
     /// The takes that wait for rewrites, their own prompt's or those of others they go with, by id.
     rewriting: Mutex<HashSet<String>>,
+    /// Whose turn it is to rewrite a box's prompt ahead, by the box's name: one at a time (cl-1766).
+    ahead: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -688,6 +690,7 @@ impl Projects {
                     canceled: Notify::new(),
                     canceled_ids: Mutex::default(),
                     rewriting: Mutex::default(),
+                    ahead: Mutex::default(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),

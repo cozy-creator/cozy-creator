@@ -183,9 +183,31 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
         qwen4_weighs(&api);
         put_off("rental has to download 37").await;
         has_qwen4(&api);
-        let typed = typed();
-        sent(&api, &project, "prompt-enhancer/enhance", async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) }).await;
+        let ask = || {
+            let typed = typed();
+            tokio::spawn(async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) })
+        };
+        let first = ask();
+        let (target, _) = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await.expect("no run was recorded");
+        assert!(target.contains("prompt-enhancer/enhance"), "{target}");
         assert_eq!(priority(&api, &project).await, Priority::Normal);
+
+        // Typing goes on: the page asks for the new words' as it lets go of the first, which its machine works on. That one holds up nothing.
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let newest = || store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0).id;
+        let run = newest();
+        store.place(run.as_str(), "rental").unwrap();
+        store.mark_sent(run.as_str(), "rental").unwrap();
+        store.accept(run.as_str(), "rental", &v1::RunState { id: run.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+        let mut second = ask();
+        first.abort();
+        let went = async { while newest() == run { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::select! {
+            () = went => {}
+            said = &mut second => panic!("put off: {said:?}"),
+            () = tokio::time::sleep(Duration::from_secs(60)) => panic!("never sent"),
+        }
+        second.abort();
     });
 }
 
