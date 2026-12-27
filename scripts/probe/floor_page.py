@@ -12,7 +12,7 @@ class Page:
         s.pw = sync_playwright().start(); s.chrome = s.pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = s.chrome.new_page(viewport={"width": 1440, "height": 900})
         s.page.on("console", lambda m: m.type == "error" and s.errors.append(m.text[:300])); s.page.on("response", lambda r: r.status >= 500 and s.bad.append((r.status, r.url)))
         s.page.goto(s.p.cozy("open", "--json").json()["url"]); s.page.locator(".canvas-root").wait_for(timeout=30000); s.base = s.page.url.split("?")[0].rstrip("/")
-    def box(s, name): s.page.goto(f"{s.base}/nodes/{name}"); s.page.get_by_role("button", name="Render", exact=True).first.wait_for(timeout=30000)
+    def box(s, name): s.page.goto(f"{s.base}/nodes/{name}", timeout=120000); s.page.get_by_role("button", name="Render", exact=True).first.wait_for(timeout=120000)
     def render(s): s.page.get_by_role("button", name="Render", exact=True).first.click(); say("Render pressed")
     def says(s):
         note = s.page.locator(".no-room")
@@ -24,7 +24,7 @@ class Page:
         except Exception as e: say("no picture", name, str(e)[:80])
     def coming(s): return [(a.get("display_label") or a["subject"], round(a["bytes_done"] / 1e9, 1), round(a["bytes_total"] / 1e9, 1)) for a in (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or [] if a["bytes_total"] > 1e8]
     def runs(s): return [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:220]) for r in s.p.runs() or []]
-    def queued(s): return {q.get("name"): (q.get("no_room") or {}).get("line", "") for q in (s.p.cozy("status", "--json").json() or {}).get("queue") or []}
+    def latest(s, name): return next((n.get("latest") for n in (s.p.cozy("get", "--json").json() or {}).get("nodes") or [] if n["name"] == name), None)
     def end(s):
         for r in s.p.runs() or []: r["status"] in ("queued", "in_progress") and s.p.cozy("run", "cancel", r["name"], "-y")
         say("5xx:", s.bad, "console:", s.errors[:5]); s.page.close(); s.chrome.close(); s.pw.stop(); s.h.kill(); finish()
