@@ -788,6 +788,47 @@ fn wan_fp32_time_embedder_scale_shift_table_and_noise_sub_bind_on_sm89_and_sm120
 }
 
 #[test]
+fn mp4_ftyp_header_and_odd_bypass_padding_guards() {
+    use crate::entrypoints::{has_mp4_ftyp_header, pad_odd_bypass_rgb8};
+
+    // Standard MP4 headers (`isom`, `mp42`, `M4V `, and compatible-brand `mp41`) pass.
+    let ftyp = |major: &[u8; 4], compat: &[u8; 4]| -> Vec<u8> {
+        let mut h = Vec::with_capacity(24);
+        h.extend_from_slice(&24u32.to_be_bytes());
+        h.extend_from_slice(b"ftyp");
+        h.extend_from_slice(major);
+        h.extend_from_slice(&0u32.to_be_bytes());
+        h.extend_from_slice(compat);
+        h.extend_from_slice(b"avc1");
+        h
+    };
+    assert!(has_mp4_ftyp_header(&ftyp(b"isom", b"iso2")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"mp42", b"isom")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"M4V ", b"mp42")));
+    assert!(has_mp4_ftyp_header(&ftyp(b"dash", b"mp41")));
+
+    // Non-MP4 containers (EBML WebM/MKV, QuickTime `qt  `, RIFF/AVI, truncated) are rejected.
+    assert!(!has_mp4_ftyp_header(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(!has_mp4_ftyp_header(&ftyp(b"qt  ", b"qt  ")));
+    assert!(!has_mp4_ftyp_header(&ftyp(b"qt  ", b"isom")));
+    assert!(!has_mp4_ftyp_header(b"RIFF\x24\x00\x00\x00AVI LIST\x00\x00\x00\x00"));
+    assert!(!has_mp4_ftyp_header(b"short"));
+
+    // Odd-dimension re-encode fallback pads symmetrically to even H.264 dimensions.
+    let odd_rgb = vec![
+        10, 20, 30, 40, 50, 60, 70, 80, 90,
+        11, 21, 31, 41, 51, 61, 71, 81, 91,
+        12, 22, 32, 42, 52, 62, 72, 82, 92,
+    ];
+    let padded = pad_odd_bypass_rgb8(odd_rgb, 3, 3, 4, 4).unwrap();
+    assert_eq!(padded.len(), 4 * 4 * 3);
+    // Rightmost column replicates x=2, bottom row replicates y=2.
+    let px = |x: usize, y: usize| &padded[(y * 4 + x) * 3..(y * 4 + x + 1) * 3];
+    assert_eq!(px(3, 0), &[70, 80, 90]);
+    assert_eq!(px(3, 3), &[72, 82, 92]);
+}
+
+#[test]
 fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
     use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs, StagedMedia};
     use crate::entrypoints::try_bypass_staged_video;
@@ -797,15 +838,19 @@ fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
     }
     let dir = tempfile::tempdir().unwrap();
 
-    // Generate both a standard even 1920x1080 MP4 and an odd-dimension 1921x1080 yuv444p MP4
-    // (which previously crashed `ThreadedMp4Muxer`'s yuv420p even-dimension check, `cr-711`).
+    // Generate even 1920x1080 MP4, odd 1921x1080 yuv444p MP4, below-target 640x360 MP4,
+    // and non-MP4 1920x1080 containers (QuickTime `.mov` + MKV/EBML) to verify container gating.
     let even_mp4 = dir.path().join("even_1080p.mp4");
     let odd_mp4 = dir.path().join("odd_1921x1080.mp4");
     let small_mp4 = dir.path().join("small_480p.mp4");
+    let qt_mov = dir.path().join("quicktime_1080p.mov");
+    let ebml_mkv = dir.path().join("ebml_1080p.mkv");
     for (path, size, pix_fmt) in [
         (&even_mp4, "1920x1080", "yuv420p"),
         (&odd_mp4, "1921x1080", "yuv444p"),
         (&small_mp4, "640x360", "yuv420p"),
+        (&qt_mov, "1920x1080", "yuv420p"),
+        (&ebml_mkv, "1920x1080", "yuv420p"),
     ] {
         let status = std::process::Command::new("ffmpeg")
             .args([
@@ -880,6 +925,22 @@ fn bypass_streams_staged_container_untouched_including_odd_dimensions() {
         })
         .unwrap();
     assert!(non_bypass.is_none(), "640x360 must not bypass 1080p upscale");
+
+    // 3. Non-MP4 containers (QuickTime `.mov` `qt  ` and EBML `.mkv`) MUST NOT raw-bypass under
+    //    `media_type = "video/mp4"` — they return `None` so the caller transcodes cleanly to MP4.
+    for (label, path) in [("quicktime_mov", &qt_mov), ("ebml_mkv", &ebml_mkv)] {
+        let staged = make_staged(label, path);
+        let opts = UpscaleOptions::default();
+        let res = host
+            .run_request(&mut env, 1, move |req| {
+                Box::pin(async move { try_bypass_staged_video(req, &staged, &opts, 42) })
+            })
+            .unwrap();
+        assert!(
+            res.is_none(),
+            "{label} must not raw-bypass as video/mp4"
+        );
+    }
 }
 
 #[test]

@@ -981,12 +981,14 @@ pub fn refine_foreground_rgb(image: RgbImage, alpha: &AlphaMatte) -> Result<RgbI
 }
 
 /// Minimum alpha level seeded as trusted foreground by [`bleed_foreground_rgb_into_transparent`]
-/// when any pixel reaches `>= 128` (prevents noisy `alpha == 1` background fringe from flooding
-/// transparent regions with edge garbage before VAE encode, `cr-711`).
-const BLEED_SEED_ALPHA_MIN: u8 = 128;
+/// when any pixel reaches `>= 16` (matching `color.rs`'s `ALPHA_MASK_THRESHOLD = 16`: excludes
+/// noisy `alpha == 1..15` background fringe from flooding transparent regions while preserving
+/// genuine visible translucent foreground such as drop shadows, tinted glass, and wispy hair tips,
+/// `cr-711`).
+const BLEED_SEED_ALPHA_MIN: u8 = 16;
 
-/// Dilate/bleed trusted foreground RGB (`alpha >= 128`, falling back to `alpha > 0` only when no
-/// pixel reaches `128`) outward into transparent and faint-fringe pixels via O(W·H) isotropic
+/// Dilate/bleed trusted foreground RGB (`alpha >= 16`, falling back to `alpha > 0` only when no
+/// pixel reaches `16`) outward into transparent and faint-fringe pixels via O(W·H) isotropic
 /// 8-neighbor multi-source BFS averaging.
 ///
 /// Preserves every seed pixel identically while ensuring transparent/low-alpha regions carry
@@ -1353,45 +1355,63 @@ mod tests {
 
     #[test]
     fn refine_foreground_zeros_sub_u8_background_alpha_tail() {
-        // Reproduces cr-711 #2: ~90 px of wispy dark hair (`[20, 20, 20]`, alpha = 0.25) inside a
-        // 128x128 bright white `[255, 255, 255]` background whose raw network sigmoid sits at
-        // `0.0015` (< 0.5/255, so `alpha_u8 == 0`). Without zeroing the sub-u8 tail, ~8,000 bright
-        // background pixels dominate the 90x90 coarse box and wash dark hair out to >100/255 gray.
+        // Reproduces cr-711 #2: wispy dark hair (`[20, 20, 20]`, alpha = 0.25) extending from an
+        // opaque dark hair root (`alpha = 1.0`, `[20, 20, 20]`) inside a 128x128 bright white
+        // `[255, 255, 255]` background whose raw network sigmoid sits at `0.0015` (< 0.5/255,
+        // `alpha_u8 == 0`). Quantizing through `alpha_u8 / 255.0` zeros the sub-u8 background tail
+        // identically to `alpha_f32 = 0.0` so dark foreground propagates cleanly into the wisp.
         let (w, h) = (128usize, 128usize);
-        let mut alpha_f32 = vec![0.0015_f32; w * h];
+        let mut alpha_tail = vec![0.0015_f32; w * h];
+        let mut alpha_zero = vec![0.0_f32; w * h];
         let mut rgb = vec![255u8; w * h * 3];
         let hair_fg = [20.0_f32, 20.0_f32, 20.0_f32];
         let bg = [255.0_f32, 255.0_f32, 255.0_f32];
+        // Opaque dark foreground root adjacent to the wispy hair strip inside the 90x90 window.
+        for y in 49..79 {
+            for x in 43..63 {
+                let idx = y * w + x;
+                alpha_tail[idx] = 1.0;
+                alpha_zero[idx] = 1.0;
+                rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+        // Thin 3x30 wispy dark hair strip (`alpha = 0.25`) extending into bright white background.
         let mut hair_pixels = Vec::new();
-        // Thin 3x30 dark hair wisp centered in the bright background.
         for y in 49..79 {
             for x in 63..66 {
                 let idx = y * w + x;
                 let a = 0.25_f32;
-                alpha_f32[idx] = a;
+                alpha_tail[idx] = a;
+                alpha_zero[idx] = a;
                 for c in 0..3 {
                     rgb[idx * 3 + c] = (a * hair_fg[c] + (1.0 - a) * bg[c]).round() as u8;
                 }
                 hair_pixels.push(idx);
             }
         }
-        let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
-        assert_eq!(matte.alpha_u8[0], 0, "0.0015 background tail must quantize to u8 0");
+        let matte_tail = AlphaMatte::from_f32(w, h, alpha_tail).unwrap();
+        let matte_zero = AlphaMatte::from_f32(w, h, alpha_zero).unwrap();
+        assert_eq!(matte_tail.alpha_u8[0], 0, "0.0015 background tail must quantize to u8 0");
 
-        let refined = refine_foreground_rgb(RgbImage::new(w, h, rgb).unwrap(), &matte).unwrap();
+        let img = RgbImage::new(w, h, rgb).unwrap();
+        let refined_tail = refine_foreground_rgb(img.clone(), &matte_tail).unwrap();
+        let refined_zero = refine_foreground_rgb(img, &matte_zero).unwrap();
+        assert_eq!(
+            refined_tail.data, refined_zero.data,
+            "sub-u8 alpha_f32 background tail must produce identical output to exact 0.0 background"
+        );
+
         let center_idx = 64 * w + 64;
-        let center_px = &refined.data[center_idx * 3..center_idx * 3 + 3];
-        // Clean foreground estimate should stay dark (close to `[20, 20, 20]`), not washed bright.
+        let center_px = &refined_tail.data[center_idx * 3..center_idx * 3 + 3];
         for (c, &v) in center_px.iter().enumerate() {
             assert!(
                 v <= 40,
-                "channel {c} of wispy dark hair washed out by background alpha_f32 tail: got {v} (pixel {center_px:?})"
+                "channel {c} of wispy dark hair washed out: got {v} (pixel {center_px:?})"
             );
         }
-        // All background pixels with `alpha_u8 == 0` never leak raw white background into hair mean.
         let mean_hair: f32 = hair_pixels
             .iter()
-            .map(|&i| f32::from(refined.data[i * 3]))
+            .map(|&i| f32::from(refined_tail.data[i * 3]))
             .sum::<f32>()
             / hair_pixels.len() as f32;
         assert!(
@@ -1401,41 +1421,95 @@ mod tests {
     }
 
     #[test]
-    fn bleed_foreground_seeds_from_opaque_and_ignores_alpha_1_fringe() {
-        // Reproduces cr-711 #3: solid green subject (`alpha = 255`) surrounded by a 1-px noisy
-        // `alpha == 1` magenta fringe (`[255, 0, 255]`) and `alpha == 0` black background.
+    fn bleed_foreground_preserves_translucent_shadow_and_ignores_alpha_1_fringe() {
+        // Reproduces cr-711 #3 + review P1-1:
+        // - Opaque white square (`a = 255`, `[250, 250, 250]`)
+        // - Adjacent translucent dark drop shadow (`a = 64`, `[10, 10, 10]`) -> MUST be preserved!
+        // - Noisy `a = 1` magenta fringe (`[255, 0, 255]`) -> MUST be overwritten, never seeded!
+        // - `a = 0` black background -> bled cleanly from `a >= 16` foreground.
         let (w, h) = (16usize, 16usize);
         let mut rgb = vec![0u8; w * h * 3];
         let mut alpha = vec![0u8; w * h];
+        // Opaque white square: x in 4..8, y in 4..10
+        for y in 4..10 {
+            for x in 4..8 {
+                let idx = y * w + x;
+                alpha[idx] = 255;
+                rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[250, 250, 250]);
+            }
+        }
+        // Translucent dark drop shadow: x in 8..11, y in 5..11
+        for y in 5..11 {
+            for x in 8..11 {
+                let idx = y * w + x;
+                alpha[idx] = 64;
+                rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[10, 10, 10]);
+            }
+        }
+        // Noisy `a = 1` magenta fringe around x == 3 and x == 11
+        for y in 4..11 {
+            for x in [3usize, 11usize] {
+                let idx = y * w + x;
+                alpha[idx] = 1;
+                rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[255, 0, 255]);
+            }
+        }
+
+        let img = RgbImage::new(w, h, rgb).unwrap();
+        let bled = bleed_foreground_rgb_into_transparent(&img, &alpha).unwrap();
+        for i in 0..(w * h) {
+            let px = &bled.data[i * 3..i * 3 + 3];
+            assert_ne!(
+                px,
+                &[255, 0, 255],
+                "pixel {i} (alpha={}) polluted by alpha==1 magenta fringe",
+                alpha[i]
+            );
+            if alpha[i] == 255 {
+                assert_eq!(px, &[250, 250, 250], "opaque foreground pixel {i} altered");
+            } else if alpha[i] == 64 {
+                assert_eq!(
+                    px,
+                    &[10, 10, 10],
+                    "translucent shadow pixel {i} (alpha=64) overwritten by bleed"
+                );
+            } else {
+                // Bled pixels (`a == 0` and `a == 1`) inherit clean foreground color (not black/magenta).
+                assert!(
+                    px[0] >= 10 && px[1] >= 10 && px[2] >= 10,
+                    "pixel {i} (alpha={}) not bled from foreground: {px:?}",
+                    alpha[i]
+                );
+            }
+        }
+
+        // Pure solid cutout + `a = 1` fringe fills entire exterior uniformly with foreground color.
+        let mut solid_rgb = vec![0u8; w * h * 3];
+        let mut solid_alpha = vec![0u8; w * h];
         for y in 5..11 {
             for x in 5..11 {
                 let idx = y * w + x;
                 if (6..10).contains(&y) && (6..10).contains(&x) {
-                    alpha[idx] = 255;
-                    rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[20, 180, 60]);
+                    solid_alpha[idx] = 255;
+                    solid_rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[20, 180, 60]);
                 } else {
-                    // Noisy alpha == 1 fringe carrying garbage background color.
-                    alpha[idx] = 1;
-                    rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[255, 0, 255]);
+                    solid_alpha[idx] = 1;
+                    solid_rgb[idx * 3..idx * 3 + 3].copy_from_slice(&[255, 0, 255]);
                 }
             }
         }
-        let img = RgbImage::new(w, h, rgb).unwrap();
-        let bled = bleed_foreground_rgb_into_transparent(&img, &alpha).unwrap();
+        let solid_bled =
+            bleed_foreground_rgb_into_transparent(&RgbImage::new(w, h, solid_rgb).unwrap(), &solid_alpha)
+                .unwrap();
         for i in 0..(w * h) {
-            assert_eq!(
-                &bled.data[i * 3..i * 3 + 3],
-                &[20, 180, 60],
-                "pixel {i} (alpha={}) polluted by alpha==1 fringe",
-                alpha[i]
-            );
+            assert_eq!(&solid_bled.data[i * 3..i * 3 + 3], &[20, 180, 60]);
         }
 
-        // Fallback when NO pixel reaches `alpha >= 128` (translucent mist/glass): seeds from `a > 0`.
+        // Fallback when NO pixel reaches `alpha >= 16` (ultra-faint mist): seeds from `a > 0`.
         let mut mist_rgb = vec![0u8; 8 * 8 * 3];
         let mut mist_alpha = vec![0u8; 8 * 8];
         let seed = 4 * 8 + 4;
-        mist_alpha[seed] = 48;
+        mist_alpha[seed] = 8;
         mist_rgb[seed * 3..seed * 3 + 3].copy_from_slice(&[90, 140, 210]);
         let mist_img = RgbImage::new(8, 8, mist_rgb).unwrap();
         let mist_bled = bleed_foreground_rgb_into_transparent(&mist_img, &mist_alpha).unwrap();

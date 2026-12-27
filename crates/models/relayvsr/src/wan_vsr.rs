@@ -311,12 +311,13 @@ impl<'r> WanKvRing<'r> {
         let seq = self.spill_seq;
         self.spill_seq = self.spill_seq.wrapping_add(1);
         let path = dir.join(format!("kv_{seq:08}.bin"));
-        std::fs::write(&path, tensor.bytes()).map_err(|e| {
-            AuthorError::Strassen(strassen::Error::Runtime(format!(
+        if let Err(e) = std::fs::write(&path, tensor.bytes()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(AuthorError::Strassen(strassen::Error::Runtime(format!(
                 "failed to spill WanVSR KV tensor ({len} B) to {}: {e}",
                 path.display()
-            )))
-        })?;
+            ))));
+        }
         Ok(HostKvTensor::Spilled {
             path,
             desc: tensor.desc().clone(),
@@ -371,11 +372,17 @@ impl<'r> WanKvRing<'r> {
                     detail: format!("missing host KV slot {slot_idx} layer {layer}"),
                 }
             })?;
-            let k = hk.take(&mut self.host_ram_bytes)?;
+            let k = match hk.take(&mut self.host_ram_bytes) {
+                Ok(k) => k,
+                Err(err) => {
+                    hv.drop_storage(&mut self.host_ram_bytes);
+                    return Err(err);
+                }
+            };
             let v = hv.take(&mut self.host_ram_bytes)?;
             Ok((k, v))
         } else {
-            let (ref hk, ref hv) = self.host_slots[slot_idx][layer].as_ref().ok_or_else(|| {
+            let (hk, hv) = self.host_slots[slot_idx][layer].as_ref().ok_or_else(|| {
                 AuthorError::InvalidOp {
                     op: "WanKvRing::read_host_layer".into(),
                     detail: format!("missing host KV slot {slot_idx} layer {layer}"),

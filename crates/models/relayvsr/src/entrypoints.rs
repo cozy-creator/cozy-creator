@@ -17,6 +17,7 @@ use strassen::prelude::*;
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas, parse_reduced_aspect_ratio};
 use strassen_media::async_mux::ThreadedMp4Muxer;
 use strassen_media::mux::Mp4Reader;
+use strassen_media::resize::{PadMode, pad_rgb8};
 use strassen_model::entrypoint_pkg::{
     EntrypointMountPlan, EntrypointPrepareHints, EntrypointSlotMount, SlotMountKind,
     TypedEntrypointPackage, slot_config_extractor,
@@ -155,10 +156,83 @@ fn resolve_input_to_request(input: &UpscaleInput) -> ModelResult<RelayVsrResolve
     })
 }
 
-/// Check if a staged input video already meets or exceeds `options.resolution` without
-/// letterboxing/aspect change (`is_bypass`), and if so stream the untouched container bytes
-/// directly into the output artifact without decoding frames or re-encoding (preserving exact
-/// quality, audio, and odd dimensions such as `1921x1080`, `cr-711`).
+/// Standard ISO BMFF major/compatible brands representing MP4 containers safe to pass through
+/// untouched under `media_type = "video/mp4"` (rejecting QuickTime `qt  `, WebM/MKV EBML,
+/// RIFF/AVI, etc.).
+const MP4_BRANDS: &[[u8; 4]] = &[
+    *b"isom", *b"iso2", *b"iso3", *b"iso4", *b"iso5", *b"iso6", *b"mp41", *b"mp42", *b"avc1",
+    *b"M4V ", *b"M4VH", *b"M4VP",
+];
+
+/// Return `true` iff `header` starts with an ISO BMFF `ftyp` box carrying a standard MP4 brand
+/// (rejecting QuickTime `qt  `, EBML/WebM/MKV, RIFF/AVI, and malformed headers).
+pub(crate) fn has_mp4_ftyp_header(header: &[u8]) -> bool {
+    if header.len() < 16 || &header[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+    if box_size < 16 || !box_size.is_multiple_of(4) {
+        return false;
+    }
+    let major = &header[8..12];
+    if major == b"qt  " {
+        return false;
+    }
+    if MP4_BRANDS.iter().any(|b| b.as_slice() == major) {
+        return true;
+    }
+    let end = box_size.min(header.len());
+    header[16..end]
+        .chunks_exact(4)
+        .any(|brand| MP4_BRANDS.iter().any(|b| b.as_slice() == brand))
+}
+
+fn is_mp4_container_file(path: &std::path::Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let mut read = 0usize;
+    while read < buf.len() {
+        match std::io::Read::read(&mut file, &mut buf[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    has_mp4_ftyp_header(&buf[..read])
+}
+
+/// Round odd frame dimensions up to even H.264 `yuv420p`-safe dimensions and symmetrically pad
+/// `frame_data` when needed (used on the re-encode fallback path for odd-dimension non-MP4 inputs).
+pub(crate) fn pad_odd_bypass_rgb8(
+    frame_data: Vec<u8>,
+    src_w: usize,
+    src_h: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> AuthorResult<Vec<u8>> {
+    if src_w == dst_w as usize && src_h == dst_h as usize {
+        return Ok(frame_data);
+    }
+    pad_rgb8(
+        &frame_data,
+        (src_w as u32, src_h as u32),
+        (dst_w, dst_h),
+        (0, 0),
+        PadMode::Symmetric,
+    )
+    .map_err(media_author_err)
+}
+
+/// Check if a staged input video is an MP4 container that already meets or exceeds
+/// `options.resolution` without letterboxing/aspect change (`is_bypass`), and if so stream the
+/// untouched MP4 bytes directly into the output artifact without decoding frames or re-encoding
+/// (preserving exact quality, audio, and odd dimensions such as `1921x1080`, `cr-711`).
+///
+/// Non-MP4 containers (WebM, MKV, MOV/QuickTime, AVI, etc.) return `Ok(None)` so they fall through
+/// to clean H.264/MP4 transcoding instead of emitting non-MP4 bytes labeled `video/mp4`.
 pub(crate) fn try_bypass_staged_video(
     req: &mut Request<'_>,
     video: &StagedMedia,
@@ -171,6 +245,9 @@ pub(crate) fn try_bypass_staged_video(
     let Some(path) = resolved.path() else {
         return Ok(None);
     };
+    if !is_mp4_container_file(path) {
+        return Ok(None);
+    }
     let Ok(probe) = Mp4Reader::probe(path) else {
         return Ok(None);
     };
@@ -188,9 +265,8 @@ pub(crate) fn try_bypass_staged_video(
     }
 
     let frame_count_u64 = match probe.frame_count {
-        Some(0) => 0,
-        Some(n) => n,
-        None => Mp4Reader::video_frame_times(path)
+        Some(n) if n > 0 => n,
+        Some(0) | None => Mp4Reader::video_frame_times(path)
             .ok()
             .map(|times| times.len() as u64)
             .or_else(|| {
@@ -214,10 +290,6 @@ pub(crate) fn try_bypass_staged_video(
     } else {
         24.0
     };
-    let rat_fps = match fps_rational {
-        Some((num, den)) => RationalFps::new(num, den),
-        None => RationalFps::new(exact_fps.round().clamp(1.0, 240.0) as u32, 1),
-    };
 
     req.check_cancelled()?;
     let bytes = std::fs::read(path).map_err(|e| {
@@ -228,45 +300,26 @@ pub(crate) fn try_bypass_staged_video(
     })?;
     req.progress(1, 1, "");
 
-    let media_type = if resolved.media_type.starts_with("video/") {
-        resolved.media_type.clone()
-    } else {
-        "video/mp4".to_owned()
-    };
     let warnings = vec![format!(
         "this video is {src_w}x{src_h}, already {}: it comes back as it is",
         options.resolution.as_str()
     )];
-    let video_meta = BTreeMap::from([
-        ("has_audio".into(), json!(probe.has_audio)),
-        ("num_frames".into(), json!(frame_count)),
-        ("fps".into(), json!(exact_fps)),
-        ("seed".into(), json!(seed)),
-    ]);
-    let output_meta = BTreeMap::from([
-        ("width".into(), json!(probe.width)),
-        ("height".into(), json!(probe.height)),
-        ("num_frames".into(), json!(frame_count)),
-        ("frame_count".into(), json!(frame_count)),
-        ("fps".into(), json!(exact_fps)),
-        ("seed".into(), json!(seed)),
-        ("resolution".into(), json!(options.resolution.as_str())),
-        ("keyframes_generated".into(), json!(0usize)),
-        ("warnings".into(), json!(warnings)),
-    ]);
-    let emitted = req.emit_encoded_video(EncodedVideoOutput {
+    let emitted = emit_mp4_video(
+        req,
         bytes,
-        media_type,
-        width: probe.width,
-        height: probe.height,
-        fps: rat_fps,
+        probe.width,
+        probe.height,
         frame_count,
-        has_audio: probe.has_audio,
-        video_meta,
-        output_meta,
-        model_override: None,
-        sidecars: Vec::new(),
-    })?;
+        exact_fps,
+        fps_rational,
+        probe.has_audio,
+        seed,
+        BTreeMap::from([
+            ("resolution".into(), json!(options.resolution.as_str())),
+            ("keyframes_generated".into(), json!(0usize)),
+            ("warnings".into(), json!(warnings)),
+        ]),
+    )?;
     Ok(Some(emitted))
 }
 
@@ -327,7 +380,9 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
     .map_err(media_author_err)?;
     let is_bypass = fitted.0 <= src_w && fitted.1 <= src_h && canvas == fitted;
     let (out_w, out_h) = if is_bypass {
-        (src_w as u32, src_h as u32)
+        // Re-encode fallback for non-MP4 bypass inputs (e.g. odd-dimension WebM/MOV): round odd
+        // dimensions up to even so H.264 yuv420p mux validation never crashes (`cr-711`).
+        ((src_w + (src_w & 1)) as u32, (src_h + (src_h & 1)) as u32)
     } else {
         (canvas.0 as u32, canvas.1 as u32)
     };
@@ -362,15 +417,17 @@ async fn upscale(req: &mut Request<'_>, input: UpscaleInput) -> AuthorResult<Vid
         &options,
         DType::Bf16,
         |frame| {
+            let (fw, fh) = (frame.width, frame.height);
+            let packed = pad_odd_bypass_rgb8(frame.data, fw, fh, out_w, out_h)?;
             if taps_enabled {
                 if frame_idx == 0 {
-                    first_frame_tap = Some((frame.width, frame.height, frame.data.clone()));
+                    first_frame_tap = Some((out_w as usize, out_h as usize, packed.clone()));
                 }
                 if frame_idx + 1 == n_frames {
-                    last_frame_tap = Some((frame.width, frame.height, frame.data.clone()));
+                    last_frame_tap = Some((out_w as usize, out_h as usize, packed.clone()));
                 }
             }
-            muxer.push_rgb8_frame(frame.data).map_err(media_author_err)?;
+            muxer.push_rgb8_frame(packed).map_err(media_author_err)?;
             frame_idx += 1;
             Ok(())
         },
