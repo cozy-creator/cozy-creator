@@ -108,7 +108,8 @@ pub(super) async fn finish_context_video_on_request(
 }
 
 /// Stage 7: Export `AVContext` v3 `.safetensors` continuation sidecar + provenance metadata. It is the end of
-/// the sample, so only a video that ends there has one.
+/// the sample, so only a video that ends there has one. An edit laid over its source has none: they show it without that
+/// (`xs-293`), and a pickup that went on from them would jump.
 pub(super) fn export_h3_av_context_sidecar(
     cfg: &MinimaxH3Config,
     eff_req: &MinimaxH3Request,
@@ -121,6 +122,7 @@ pub(super) fn export_h3_av_context_sidecar(
     let a_channels = cfg.audio_in_channels as usize;
     let effective_num_frames = post_meta.effective_num_frames;
     if !(eff_req.export_av_context
+        && decoded.composite_report.as_ref().is_none_or(|report| report.bypassed)
         && post_meta.deliver_end_frame == effective_num_frames as usize
         && carries(eff_req.height, eff_req.width)
         && v_channels == 24

@@ -8,9 +8,10 @@ use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind}
 use strassen::exec::ExecError;
 use strassen::prelude::*;
 use strassen_media::mux::{
-    Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
+    Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
     mux_rgb8_mp4_bytes,
 };
+use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{ModelError, WeightSlots};
 
@@ -21,10 +22,12 @@ use super::adapters::{
 use super::audio::{
     H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
 };
+use super::av_context::export_h3_av_context_sidecar;
+use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3InputPreparation, H3ResumePolicy, VideoFor,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, H3InputPreparation, H3ResumePolicy, VideoFor,
     decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
     prepare_or_resume_h3_inputs, resolve_video_source_grid, ticks_before,
 };
@@ -41,6 +44,7 @@ use crate::plugin_video_req::{
 use crate::ref2va::{
     H3_QWEN_VIDEO_SAMPLE_FPS, RefKind, clip_canvas_size, slice_trailing_stereo_audio_latent_ticks,
 };
+use crate::runner::H3DenoiseOutput;
 use crate::{H3_AUDIO_SAMPLING_RATE, MinimaxH3Config, MinimaxH3Modulation};
 
 #[test]
@@ -138,6 +142,37 @@ fn latents_without_sound_go_on_with_their_takes_to_the_sample() {
     let pickup = PickupRequest { take_video: Some(MediaSource::Staged(take)), start_s: 8.0, carry_frames: 22, carry_audio: true, joined: true };
     latents.audio = Some(AVContextAudio { shape: [2 * AUDIO_TICKS, 32], data: vec![0.0; 2 * AUDIO_TICKS * 32] });
     assert_eq!(sound_for_latents(&latents, Some(&pickup), H3_AUDIO_DEFAULT_HOP).unwrap(), None, "they have their own");
+}
+
+#[test]
+fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
+    use cozy_plugin_spec::ModelInputs as _;
+    let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "A kite over a beach."}})).unwrap();
+    let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else {
+        panic!("expected Standard request");
+    };
+    (req.width, req.height) = (128, 128);
+    let video: Mp4Probe = serde_json::from_value(json!({
+        "width": 128, "height": 128, "fps_num": 24, "fps_den": 1, "frame_count": 124, "duration_secs": null, "has_audio": false, "time_base": [1, 24], "metadata": {},
+    })).unwrap();
+    let laid_over: VideoCompositeReport = serde_json::from_value(json!({
+        "bypassed": false, "frames_processed": 124, "input_src_dims": [256, 256], "input_gen_dims": [128, 128], "output_dims": [256, 256], "measure_dims": [128, 128],
+        "active_region": {"x": 0, "y": 0, "width": 256, "height": 256}, "mean_edited_fraction": 0.2, "median_changed_fraction": 0.2, "median_still_fraction": 0.7,
+        "median_global_lab_shift": 0.0, "median_global_chroma_shift": 0.0, "median_still_half_residual_de": 0.0, "median_edge_corr": 1.0,
+        "mean_ring_lab_shift": [0.0, 0.0, 0.0], "peak_frame_chunk_bytes": 0, "elapsed_ms": 0,
+    })).unwrap();
+    let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
+    let mut decoded = H3DecodedMuxResult {
+        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_report: None,
+        video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
+    };
+    let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
+    let meta = H3PostDenoiseMeta { effective_num_frames: 124, deliver_end_frame: 124, ..Default::default() };
+    for (report, there) in [(None, true), (Some(left_as_it_is), true), (Some(laid_over), false)] {
+        decoded.composite_report = report;
+        let (latents, _) = export_h3_av_context_sidecar(&MinimaxH3Config::fl2va(), &req, &H3RequestAdapterBundle::default(), &sample, &decoded, &meta).unwrap();
+        assert_eq!(latents.is_some(), there, "{:?}", decoded.composite_report.as_ref().map(|report| report.bypassed));
+    }
 }
 
 #[test]
