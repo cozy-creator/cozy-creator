@@ -1186,8 +1186,9 @@ impl<'s> Part<'s> {
         let (Some(mut writer), bytes, at) = (self.writer.take(), std::mem::take(&mut self.buffer), self.written) else {
             return refuse(Code::IO_FAILED, "the range's writer is gone");
         };
+        let last = self.reached >= self.end();
         let written = tokio::task::spawn_blocking(move || {
-            let written = writer.write_at(at, &bytes);
+            let written = writer.write_at(at, &bytes).and_then(|()| if last { writer.finish() } else { Ok(()) });
             (writer, bytes, written)
         })
         .await;

@@ -60,6 +60,10 @@ pub(in crate::durable) fn pace_range(
     Ok(())
 }
 
+pub(in crate::durable) fn wait_range(_file: &File, _range: (u64, u64)) -> io::Result<()> {
+    Ok(())
+}
+
 pub(in crate::durable) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }

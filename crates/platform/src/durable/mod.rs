@@ -222,22 +222,52 @@ pub fn for_good(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Paces a bulk writer to the disk: each `Paced::WINDOW` it writes starts for the disk at once,
-/// and the one before it is waited for, so at most two of its windows are ever unwritten. ext4
-/// commits its journal with every file's data in it: unpaced, a download leaves gigabytes for any
-/// fsync to wait behind, and its own last flush takes as long. Linux only; elsewhere nothing.
-/// Waiting takes the disk's word for what it waited for: a failure here is the only one there is.
+/// Paces a bulk writer to the disk: each step it writes starts for the disk at once and is waited for, so little of it is ever unwritten.
+/// ext4 commits its journal with every file's data in it, and all share the disk's queue: unpaced, a download leaves gigabytes for any fsync to
+/// wait behind, a person's save too, and its own last flush takes as long. Linux only; elsewhere nothing.
+/// Each waits for its own file only, as waiting takes the disk's word for what it waited for: a failure here is the only one there is.
 /// The last flush succeeds, and what is kept of the file looks whole until it leaves memory.
 #[derive(Default)]
 pub struct Paced {
     /// Written, not yet started.
     open: Option<(u64, u64)>,
-    /// Started, not yet waited for.
+    /// Started, not yet waited for: the next step is written meanwhile.
     started: Option<(u64, u64)>,
+    /// One of many that write at once (`one_of_many`).
+    many: bool,
+}
+
+/// How many of `Paced::one_of_many` the disk has a step of now.
+static TURNS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct Turn;
+
+impl Turn {
+    const MOST: usize = 8;
+
+    fn take() -> Self {
+        let taken = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *TURNS.1.wait_while(taken, |taken| *taken >= Self::MOST).unwrap_or_else(|e| e.into_inner()) += 1;
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *TURNS.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        TURNS.1.notify_one();
+    }
 }
 
 impl Paced {
-    pub(crate) const WINDOW: u64 = 8 << 20;
+    const STEP: u64 = 8 << 20;
+    const STEP_OF_MANY: u64 = 1 << 20;
+
+    /// For one of many writers, as a download's requests are: each waits for its steps at once, and only `Turn::MOST` of them have one in the
+    /// disk's queue. So a save finds little before it there, however many write.
+    pub fn one_of_many() -> Self {
+        Self { many: true, ..Self::default() }
+    }
 
     /// `len` bytes were just written to `file` at `offset`. Err: the disk refused some of what
     /// was written before, and nothing of `file` may be kept.
@@ -250,14 +280,24 @@ impl Paced {
             }
         };
         self.open = Some((start, offset + len));
-        if offset + len - start >= Self::WINDOW {
+        if offset + len - start >= if self.many { Self::STEP_OF_MANY } else { Self::STEP } {
             self.start(file)?;
         }
         Ok(())
     }
 
+    /// Returns once the disk has all that was written: a writer that ends leaves nothing for others to wait behind.
+    pub fn finish(&mut self, file: &File) -> io::Result<()> {
+        self.start(file)?;
+        self.started.take().map_or(Ok(()), |started| sys::wait_range(file, started))
+    }
+
     fn start(&mut self, file: &File) -> io::Result<()> {
         let Some(open) = self.open.take() else { return Ok(()) };
+        if self.many {
+            let _turn = Turn::take();
+            return sys::wait_range(file, open);
+        }
         let before = self.started.replace(open);
         sys::pace_range(file, open, before)
     }
@@ -557,6 +597,23 @@ mod tests {
         assert!(made.iter().chain([&dir]).all(|file| whole.contains(file)), "{whole:?}");
         assert!(for_good(&dir.join("gone")).is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One of many waits for each step as it's whole and for the rest as it ends, and gives its turn back. A single writer has one step on its
+    /// way while it writes the next.
+    #[test]
+    fn a_bulk_writer_leaves_nothing_unwritten_behind() {
+        let file = tempfile::tempfile().unwrap();
+        for (mut paced, step, on_its_way) in [(Paced::one_of_many(), Paced::STEP_OF_MANY, None), (Paced::default(), Paced::STEP, Some((0, Paced::STEP)))] {
+            paced.wrote(&file, 0, step - 1).unwrap();
+            assert_eq!(paced.open, Some((0, step - 1)));
+            paced.wrote(&file, step - 1, 1).unwrap();
+            assert_eq!((paced.open, paced.started), (None, on_its_way));
+            paced.wrote(&file, step, 1).unwrap();
+            paced.finish(&file).unwrap();
+            assert_eq!((paced.open, paced.started), (None, None));
+        }
+        assert_eq!(*TURNS.0.lock().unwrap(), 0);
     }
 
     fn scratch_dir(label: &str) -> PathBuf {

@@ -1331,6 +1331,14 @@ impl Stretch {
         Ok(())
     }
 
+    /// Returns once the disk has all that this one wrote. Its last write: another begins with nothing of it to wait behind.
+    pub fn finish(&mut self) -> crate::err::Result<()> {
+        let open = self.file.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(file) = open.as_ref() else { return Ok(()) };
+        let finished = self.paced.finish(file);
+        finished.map_err(|error| self.refuse(error))
+    }
+
     /// Nothing of the partial is resumed: its files go at once, for a kill that comes before its drop.
     fn refuse(&self, error: io::Error) -> crate::err::Refusal {
         let refusal = fail("write", &self.path)(error).refusal();
@@ -1375,7 +1383,7 @@ impl Partial {
             held: self.held.clone(),
             refused: self.refused.clone(),
             path: self.temp.clone(),
-            paced: durable::Paced::default(),
+            paced: durable::Paced::one_of_many(),
             pending: None,
         }
     }
