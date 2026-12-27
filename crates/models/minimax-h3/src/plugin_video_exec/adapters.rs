@@ -12,8 +12,8 @@ use strassen::engine::Engine;
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_model::{
-    EntrypointPrepareHints, INVOKE_UNBOUND_RESOURCE_KEY, ModelError, PeftParseOptions,
-    HeldAdapters, ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
+    EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError, PeftParseOptions,
+    ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
     parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
 };
 use tensorfs::store::Checkpoint;

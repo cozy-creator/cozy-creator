@@ -1024,11 +1024,15 @@ impl WarmEntrypointSession {
     /// Lets go of the last request's adapters before others are read: both at once can be more than the computer's RAM (cr-704).
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     pub(crate) fn let_go_of_adapters(&mut self) -> strassen_model::Result<()> {
+        if self.active_adapters.is_empty() && self.custom_adapter_fingerprint.is_none() {
+            return Ok(());
+        }
         self.active_adapters.clear();
         self.custom_adapter_fingerprint = None;
         self.custom_adapter_resources.clear();
         self.active_loras = LoraSet::empty_arc();
-        self.host.sync_loras(&self.active_loras).map(drop)
+        let (heads, config) = ((strassen_model::PDD_SLOT, "pdd_head", None), (strassen_model::PDD_SLOT, None));
+        self.host.sync_loras_with_dim0_slices(&self.active_loras, Some(heads), Some(config)).map(drop)
     }
 
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]

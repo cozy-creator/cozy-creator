@@ -468,7 +468,7 @@ fn video_for_reference_and_guide_resolve_identical_downscale_only_768p_grids() {
 
 #[test]
 fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_weights() {
-    use cozy_model_catalog::models::minimax_h3::GenerateInput;
+    use cozy_model_catalog::models::minimax_h3::{GenerateInput, UpscaleInput};
     use cozy_plugin_spec::ModelInputs as _;
     use strassen_model::EntrypointPrepareHints;
     use tensorfs::format::{
@@ -477,7 +477,7 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
     };
     use tensorfs::store::Store;
 
-    use crate::plugin_video_req::prepare_generate_request;
+    use crate::plugin_video_req::{prepare_generate_request, prepare_upscale_request};
 
     let dir = tempfile::tempdir().unwrap();
     let store = Store::shared(dir.path().join("store")).unwrap();
@@ -582,6 +582,38 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
             "pruned: {}, turbo: {with_turbo}",
             Arc::ptr_eq(trunk, &pruned)
         );
+    }
+
+    // An upscale's LoRA serves every size, and every start if it has a table of its own steps: the next upscale keeps it as it is.
+    // One that doesn't goes before another is read (cr-704).
+    for own_steps in [true, false] {
+        let mut config = serde_json::json!({});
+        if own_steps {
+            config["table_keys"] = make_cfg(MinimaxH3Modulation::Full)["table_keys"].clone();
+        }
+        let lora = checkpoint("fl2va_regenerate", COZY_ARCH_LORA, config, &[
+            ("transformer_blocks.0.attn.to_q.lora_A.weight", &[1, 4]),
+            ("transformer_blocks.0.attn.to_q.lora_B.weight", &[8, 1]),
+        ]);
+        let mut slots = WeightSlots::new();
+        slots.insert_checkpoint("primary", Arc::clone(&pruned), None);
+        slots.insert_checkpoint("regenerate_lora", lora, None);
+        let upscale = |to: &str, denoise: f64, fingerprint: Option<Vec<String>>| {
+            let input = UpscaleInput::from_wire_value(serde_json::json!({"video": {"file": "clip"}, "to": to, "denoise": denoise})).unwrap();
+            let hints = EntrypointPrepareHints::typed("upscale").with_prepared_state(prepare_upscale_request(&input).unwrap());
+            let mut gone = false;
+            let mut let_go = || gone = true;
+            let resolved = resolve_h3_request_adapters(&hints, &slots, &mut strassen_model::HeldAdapters::new(fingerprint, &mut let_go)).unwrap();
+            (resolved, gone)
+        };
+        let (first, gone) = upscale("1440p", 0.7, None);
+        let first = first.unwrap();
+        assert!(!gone && first.loras.len() == 1);
+        for (to, denoise) in [("1440p", 0.7), ("1080p", 0.7), ("1440p", 0.8)] {
+            let (next, gone) = upscale(to, denoise, Some(first.fingerprint.clone()));
+            let another = denoise != 0.7 && !own_steps;
+            assert_eq!((next.is_some(), gone), (another, another), "{to}, denoise {denoise}, own steps: {own_steps}");
+        }
     }
 }
 
