@@ -815,9 +815,9 @@ fn mount_ph3_vae_and_meta(
         mount_h3_image_dit_trunk(store, primary_ck, &mut dit_cfg, None)?;
     let connector = TextConnector::mount_on_store(store, PH3_TEXT_CONNECTOR_SLOT, conn_ck, &conn_name)
         .map_err(|e| ModelError::Weights(format!("p-h3-image TextConnector mount: {e}")))?;
-    let vae_encoder_dtype = mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(&vae_ck), vae_comp_name, false)
+    let vae_encoder_dtype = mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(&vae_ck), vae_comp_name, H3DecoderMode::PH3Image3d)
         .map_err(|e| ModelError::Weights(format!("mount p-h3 vae_encoder: {e}")))?;
-    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, vae_ck, vae_comp_name, false)
+    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, vae_ck, vae_comp_name, H3DecoderMode::PH3Image3d)
         .map_err(|e| ModelError::Weights(format!("mount p-h3 vae_decoder: {e}")))?;
 
     resources.insert(

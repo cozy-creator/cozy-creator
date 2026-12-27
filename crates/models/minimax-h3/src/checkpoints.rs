@@ -24,6 +24,7 @@ use crate::plates::{
     is_h3_curve_tensor_key, load_h3_adapter_from_checkpoint, parse_h3_adapter_key,
     select_h3_adapter_component,
 };
+use crate::video_vae::H3DecoderMode;
 use crate::{MinimaxH3Config, MinimaxH3Error, MinimaxH3Variant};
 
 /// Canonical MiniMax-H3 AdaLN projection tensor patterns skipped when a precomputed side-file
@@ -593,15 +594,18 @@ fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
 ///   (`post_quant_conv`, `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never
 ///   downcasting `F32` norms or LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own
 ///   type: 36 blocks over all of its frames in `F32` make decoding nearly half as long again, without a visible gain.
-/// - A decoder's blocks stored in `F32` work in `BF16`, as there is no attention in `F32` (`cr-695`). Of other blocks it aligns
-///   only tiny (`<= 262_144` elements) mismatched biases via a single batched parallel `read_targets_host` call.
+/// - H3-Image's attention and feed-forward work in `FP16` unless they're quantized (`cr-709`). So do the other decoders' that are
+///   stored in `F32`, as there is no attention in that (`cr-695`); else those keep their type.
+/// - Of other blocks it aligns only tiny (`<= 262_144` elements) mismatched biases via a single batched parallel
+///   `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
     ck: Arc<Checkpoint>,
     comp_name: &str,
-    video: bool,
+    mode: H3DecoderMode,
 ) -> Result<strassen::DType> {
+    let video = mode == H3DecoderMode::Video3d;
     if !ck.header().is_v2() {
         return Err(Error::Weights(
             tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
@@ -645,7 +649,8 @@ pub fn mount_h3_vae_on_store(
                     .find(|t| t.key.ends_with(".weight") && t.shape.len() >= 2)
             });
         match probe.map(|t| &t.dtype) {
-            Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
+            Some(tensorfs::format::Dtype::F16 | tensorfs::format::Dtype::F32) => strassen::DType::Fp16,
+            _ if is_decoder_slot && mode == H3DecoderMode::Image2d => strassen::DType::Fp16,
             _ => strassen::DType::Bf16,
         }
     };
@@ -654,7 +659,6 @@ pub fn mount_h3_vae_on_store(
         strassen::DType::Fp16 => tensorfs::format::Dtype::F16,
         _ => tensorfs::format::Dtype::BF16,
     };
-    let in_f32 = |dtype: &tensorfs::format::Dtype| *dtype == tensorfs::format::Dtype::F32;
     align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
         if (is_decoder_slot
             && (meta.key.starts_with("encoder.") || meta.key.starts_with("quant_conv.")))
@@ -698,16 +702,21 @@ pub fn mount_h3_vae_on_store(
                 .find(|t| t.key.strip_suffix(".weight") == Some(stem))
             && matches!(w_meta.body, tensorfs::format::Body::Data(_))
             && w_meta.shape.iter().copied().product::<u64>() > 262_144
-            && !in_f32(&w_meta.dtype)
         {
             w_meta.dtype.clone()
-        } else if meta.shape.len() == 1 || numel <= 262_144 || in_f32(&meta.dtype) {
+        } else if meta.shape.len() == 1 || numel <= 262_144 {
             want_tfs.clone()
         } else {
             return None;
         };
         (meta.dtype != desired_tfs).then_some(desired_tfs)
     })?;
+    if is_decoder_slot && native == strassen::DType::Fp16 {
+        let in_fp16 = |key: &str| key.starts_with("decoder.transformer_blocks.") && (video || !is_h3_vit_decoder_f32_tensor(key));
+        store
+            .convert_slot(slot, strassen::exec::WeightEncoding::F16, in_fp16)
+            .map_err(|e| Error::Weights(format!("H3 VAE {comp_name} in FP16: {e}")))?;
+    }
     Ok(native)
 }
 
@@ -781,9 +790,10 @@ mod tests {
         Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap())
     }
 
-    /// H3-Image's `bf16-full` has its whole VAE in F32, and no kernel computes attention in that.
+    /// A picture's decoder works in FP16, but for what its makers pin to F32: H3-Image's `bf16-full`, whose whole VAE is stored in F32,
+    /// and the lanes that store it in BF16.
     #[test]
-    fn a_vae_stored_in_f32_decodes_with_kernels_that_exist() {
+    fn a_picture_is_decoded_in_fp16_from_either_type() {
         use strassen::exec::kernels::ExecTarget;
         use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
         use strassen::exec::{OpKind, bind_cuda_plan};
@@ -811,33 +821,44 @@ mod tests {
         }
         linear(&format!("{block}.ff.net.0.proj"), 2 * ffn, dim);
         linear(&format!("{block}.ff.net.2"), dim, ffn);
-        let specs = shapes.iter().map(|(key, shape)| (key.as_str(), Dtype::F32, shape.clone(), vec![0; 4 * shape.iter().product::<u64>() as usize])).collect();
 
         let dir = tempfile::tempdir().unwrap();
         let tfs = tensorfs::store::Store::shared(dir.path().join("store")).unwrap();
-        let (ws, slot) = (CheckpointWeightStore::new(), "vae_decoder");
-        assert_eq!(mount_h3_vae_on_store(&ws, slot, checkpoint_of(&tfs, specs), "vae", false).unwrap(), DType::Bf16);
+        for (stored, bytes) in [(Dtype::F32, 4), (Dtype::BF16, 2)] {
+            let specs = shapes.iter().map(|(key, shape)| (key.as_str(), stored.clone(), shape.clone(), vec![0; bytes * shape.iter().product::<u64>() as usize])).collect();
+            let (ws, slot) = (CheckpointWeightStore::new(), "vae_decoder");
+            let ck = checkpoint_of(&tfs, specs);
+            assert_eq!(mount_h3_vae_on_store(&ws, slot, Arc::clone(&ck), "vae", H3DecoderMode::Image2d).unwrap(), DType::Fp16);
+            // A video's and P-H3-Image's keep the type they're stored in, but for F32. A video's norms are in the blocks' type too.
+            let (dtype, encoding) = if stored == Dtype::F32 { (DType::Fp16, WeightEncoding::F16) } else { (DType::Bf16, WeightEncoding::Bf16) };
+            for (slot, mode, norms) in [("video_decoder", H3DecoderMode::Video3d, encoding), ("p_h3_decoder", H3DecoderMode::PH3Image3d, WeightEncoding::F32)] {
+                assert_eq!(mount_h3_vae_on_store(&ws, slot, Arc::clone(&ck), "vae", mode).unwrap(), dtype);
+                for (name, encoding) in [("norm1.weight", norms), ("scale1", norms), ("attn.to_q.weight", encoding), ("ff.net.2.weight", encoding), ("ff.net.2.bias", encoding)] {
+                    assert_eq!(ws.resolve(slot, &format!("{block}.{name}")).unwrap().encoding, encoding, "{slot} {name}");
+                }
+            }
 
-        let (tiles, side) = (2, 2);
-        let rope = vec![side * side + cfg.num_suffix_tokens(), cfg.rotary_dim() / 2];
-        let graph = Ops::record(
-            &[
-                ("z", TensorDesc::contiguous(vec![tiles, cfg.latent_channels, side, side], DType::F32)),
-                ("cos", TensorDesc::contiguous(rope.clone(), DType::F32)),
-                ("sin", TensorDesc::contiguous(rope, DType::F32)),
-                ("cls", TensorDesc::contiguous(vec![1, 1, cfg.dim()], DType::F32)),
-            ],
-            &ws,
-            |ops, xs| forward_h3_vit_decoder_tiles(&ops.slot(slot)?, &cfg, xs[0], xs[1], xs[2], xs[3]),
-        )
-        .unwrap();
-        let types = |of: fn(&OpKind) -> bool| graph.nodes.iter().filter(|n| of(&n.op)).map(|n| graph.value_desc(n.inputs[0]).unwrap().dtype).collect::<Vec<_>>();
-        assert_eq!(types(|op| matches!(op, OpKind::Attention(_))), [DType::Bf16]);
-        assert_eq!(types(|op| matches!(op, OpKind::GateResidual { .. })), [DType::F32; 2]);
-        let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
-        for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
-            let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap_or_else(|e| panic!("plan on {target}: {e}"));
-            bind_cuda_plan(&graph, ladder.primary().expect("tier 0")).unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));
+            let (tiles, side) = (2, 2);
+            let rope = vec![side * side + cfg.num_suffix_tokens(), cfg.rotary_dim() / 2];
+            let graph = Ops::record(
+                &[
+                    ("z", TensorDesc::contiguous(vec![tiles, cfg.latent_channels, side, side], DType::F32)),
+                    ("cos", TensorDesc::contiguous(rope.clone(), DType::F32)),
+                    ("sin", TensorDesc::contiguous(rope, DType::F32)),
+                    ("cls", TensorDesc::contiguous(vec![1, 1, cfg.dim()], DType::F32)),
+                ],
+                &ws,
+                |ops, xs| forward_h3_vit_decoder_tiles(&ops.slot(slot)?, &cfg, xs[0], xs[1], xs[2], xs[3]),
+            )
+            .unwrap();
+            let types = |of: fn(&OpKind) -> bool| graph.nodes.iter().filter(|n| of(&n.op)).map(|n| graph.value_desc(n.inputs[0]).unwrap().dtype).collect::<Vec<_>>();
+            assert_eq!(types(|op| matches!(op, OpKind::Attention(_))), [DType::Fp16]);
+            assert_eq!(types(|op| matches!(op, OpKind::GateResidual { .. })), [DType::F32; 2]);
+            let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+            for target in [ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap_or_else(|e| panic!("plan on {target}: {e}"));
+                bind_cuda_plan(&graph, ladder.primary().expect("tier 0")).unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));
+            }
         }
     }
 
@@ -871,8 +892,8 @@ mod tests {
         let ck = checkpoint_of(&tfs, specs);
 
         let ws = CheckpointWeightStore::new();
-        let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae", false).unwrap();
-        assert_eq!(dec_dt, strassen::DType::Bf16);
+        let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae", H3DecoderMode::Image2d).unwrap();
+        assert_eq!(dec_dt, strassen::DType::Fp16);
 
         for f32_key in [
             "decoder.transformer_blocks.0.scale1",
@@ -900,19 +921,13 @@ mod tests {
         // LayerScale values must survive bit-for-bit in F32 (never BF16-rounded).
         let read_s1 = ws.read_f32("vae_decoder", "decoder.transformer_blocks.0.scale1").unwrap();
         assert_eq!(read_s1, scale_exact);
-        // Attention block weights and biases stay BF16 for Tensor Core GEMMs.
-        assert_eq!(
-            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.weight").unwrap().encoding,
-            WeightEncoding::Bf16
-        );
-        assert_eq!(
-            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.bias").unwrap().encoding,
-            WeightEncoding::Bf16
-        );
+        for key in ["decoder.transformer_blocks.0.attn.to_q.weight", "decoder.transformer_blocks.0.attn.to_q.bias"] {
+            assert_eq!(ws.resolve("vae_decoder", key).unwrap().encoding, WeightEncoding::F16, "{key}");
+        }
 
         // Encoder slot must keep GroupNorm weights aligned to native BF16 (CUDA GroupNorm is half-only).
         // A video's blocks work in their own type, and only what surrounds them in F32.
-        mount_h3_vae_on_store(&ws, "video_decoder", Arc::clone(&ck), "vae", true).unwrap();
+        mount_h3_vae_on_store(&ws, "video_decoder", Arc::clone(&ck), "vae", H3DecoderMode::Video3d).unwrap();
         for (key, encoding) in [
             ("decoder.transformer_blocks.0.norm1.weight", WeightEncoding::Bf16),
             ("decoder.transformer_blocks.0.scale2", WeightEncoding::Bf16),
@@ -923,7 +938,7 @@ mod tests {
         }
 
         // The encoder is in FP16 throughout, whatever the checkpoint holds.
-        let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae", false).unwrap();
+        let enc_dt = mount_h3_vae_on_store(&ws, "vae_encoder", ck, "vae", H3DecoderMode::Image2d).unwrap();
         assert_eq!(enc_dt, strassen::DType::Fp16);
         for key in ["encoder.down_blocks.0.resnets.0.conv1.weight", "encoder.down_blocks.0.resnets.0.norm1.weight"] {
             assert_eq!(ws.resolve("vae_encoder", key).unwrap().encoding, WeightEncoding::F16, "{key}");
