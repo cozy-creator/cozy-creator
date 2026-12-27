@@ -4,6 +4,10 @@ from playwright.sync_api import sync_playwright
 SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True)
 PROMPT = {"prompt": "a wooden sailing boat leaves the harbour at dawn"}
 QWEN, FLUX = {"kind": "image", "rewriter": "off", "qwen-image-2/image": PROMPT}, {"kind": "image", "rewriter": "off", "flux.3-klein/image": PROMPT}
+def link(mbit):
+    """No more than that comes in, so the runner's one disk keeps up and a person's click is saved at once."""
+    dev = re.search(r"dev (\S+)", subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout)[1]; subprocess.run(["sudo", "modprobe", "ifb", "numifbs=1"])
+    for c in (f"ip link add ifb0 type ifb", "ip link set ifb0 up", f"tc qdisc add dev {dev} handle ffff: ingress", f"tc filter add dev {dev} parent ffff: protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0", "tc qdisc add dev ifb0 root handle 1: htb default 1", f"tc class add dev ifb0 parent 1: classid 1:1 htb rate {mbit}mbit"): o = subprocess.run(["sudo", *c.split()], capture_output=True, text=True); o.returncode and say(c, o.stderr.strip())
 class Page:
     def __init__(s, free, **boxes):
         s.h, s.errors, s.bad, s.told = Home("home", os.environ["COZY_MINE"]), [], [], []; s.vol = Vol(T / "disk", 500)
