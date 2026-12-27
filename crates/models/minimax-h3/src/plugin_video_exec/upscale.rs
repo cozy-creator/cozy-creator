@@ -373,7 +373,7 @@ async fn prepare_h3_upscale_on_request<'r>(
     let cfg = &meta.model_cfg;
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
-    let seed = up_req.effective_seed();
+    let seed = up_req.seed;
     let mut warnings = up_req.warnings.clone();
     let src = probe_upscale_source_video(&up_req.video)?;
     let work_dir = strassen_model::resolve_work_dir(req)?;
