@@ -5,17 +5,17 @@ use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// An open project, and a file of it that stayed on the machine `away`.
-struct Away {
-    api: Arc<Api>,
-    open: Arc<Project>,
+pub(super) struct Away {
+    pub(super) api: Arc<Api>,
+    pub(super) open: Arc<Project>,
     told: Arc<crate::compute_machine::tests::Told>,
     bytes: Vec<u8>,
-    digest: String,
+    pub(super) digest: String,
     _temp: tempfile::TempDir,
 }
 
 impl Away {
-    async fn of(id: &str, media_type: &str, bytes: Vec<u8>) -> Self {
+    pub(super) async fn of(id: &str, media_type: &str, bytes: Vec<u8>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let root = project(&temp.path().join("film"), id);
         let api = computer(temp.path());
@@ -30,7 +30,7 @@ impl Away {
         let kept = ::api::machine::Product { output: "kept".into(), rev: 1, length: bytes.len() as u64, digest: digest.clone(), media_type: media_type.into(), ..Default::default() };
         store.settle(run.as_str(), &::api::machine::Outcome { status: "succeeded".into(), outputs: vec![kept], ..Default::default() }, 1).unwrap();
         drop(store);
-        open.folder.stays(&digest, "away", bytes.len() as u64).unwrap();
+        api.calcifer.note_stays(&run).unwrap();
         Self { api, open, told, bytes, digest, _temp: temp }
     }
 
@@ -42,16 +42,16 @@ impl Away {
     fn scope(&self) -> Option<crate::private_io::Scope> { crate::private_io::of_output(&landing(&self.open.root)).unwrap() }
 
     /// The machine's answer to the next read of the file.
-    fn sends(&self) -> UnboundedSender<Bytes> {
+    pub(super) fn sends(&self) -> UnboundedSender<Bytes> {
         let (send, sent) = tokio::sync::mpsc::unbounded_channel();
         self.told.sends.lock().unwrap().push_back((self.bytes.len() as u64, sent));
         send
     }
 
-    fn bytes(&self, range: std::ops::Range<usize>) -> Bytes { Bytes::copy_from_slice(&self.bytes[range]) }
+    pub(super) fn bytes(&self, range: std::ops::Range<usize>) -> Bytes { Bytes::copy_from_slice(&self.bytes[range]) }
 
     /// Something needs the file.
-    fn brings(&self) -> tokio::task::JoinHandle<Result<(), String>> {
+    pub(super) fn brings(&self) -> tokio::task::JoinHandle<Result<(), String>> {
         let (api, digest, scope) = (self.api.clone(), self.digest.clone(), self.scope());
         tokio::spawn(async move { crate::private_io::context(scope, api.calcifer.bring(&digest, "away")).await })
     }
@@ -132,11 +132,25 @@ async fn a_file_is_finished_by_what_it_holds() {
     off(&away.api).await;
 }
 
-/// Named by its hash, it's found by the name it lands under, which has its ending.
+/// What reads a file that stays elsewhere takes its name, then has it fetched: it lands under that name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_stays_has_the_name_it_lands_under() {
+    let away = Away::of("the-name-it-lands-under", "video/mp4", b"the finished video".to_vec()).await;
+    away.sends().send(away.bytes(0..away.bytes.len())).unwrap();
+    let noted = away.open.folder.lock().unwrap().files[&away.digest].clone();
+    assert_eq!((noted.media(), noted.stays(), away.open.folder.file_exists(&noted.path)), (Some("video"), true, false));
+    assert_eq!(away.brings().await.unwrap(), Ok(()));
+    away.whole();
+    assert!(away.open.folder.file_exists(&noted.path), "{}", noted.path);
+    off(&away.api).await;
+}
+
+/// Named by its hash, it's found by the name it lands under, also if it was noted without its ending, as Cozy did before cl-1773.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_named_by_its_hash_is_found_as_it_lands() {
     let away = Away::of("found-as-it-lands", "text/plain", b"the finished picture".to_vec()).await;
     away.sends().send(away.bytes(0..away.bytes.len())).unwrap();
+    away.open.folder.stays(&away.digest, "away", away.bytes.len() as u64, "").unwrap();
     let holding = Holding::new(away.api.calcifer.clone(), away.open.root.clone());
     let found = crate::private_io::context(away.scope(), holding.file(&away.digest)).await.unwrap().unwrap();
     assert!(found.extension().is_some() && std::fs::read(&found).is_ok_and(|here| here == away.bytes), "{}", found.display());

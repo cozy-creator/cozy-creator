@@ -73,11 +73,9 @@ pub use llm::{
     TextDelta, ThinkingCutoffFn, Tokens, Toks, Turn, Usage, UserPart,
 };
 pub use media::{
-    AlphaMode, Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, AudioSpec, Bounded,
-    CallId, Canvas, EncodedVideoOutput, Enhance, ErrorInfo, HostImage, HostMedia, HostPixelFormat,
-    Image, ImageChannels, ImageCodec, ImageEncode, Images, Mask, Outcome, PixelRange, PixelSpec,
-    Prompt, RationalFps, SidecarArtifactSpec, StagedVideo, TensorArtifact, TensorSpace, Text, UnpackedVideo, Video, VideoInfo,
-    VideoReader, VideoSpec, VideoWriter,
+    Artifact, ArtifactKind, ArtifactRef, ArtifactStore, Audio, Bounded, EncodedVideoOutput,
+    HostImage, HostMedia, HostPixelFormat, Image, ImageChannels, ImageCodec, ImageEncode, Images,
+    PixelRange, RationalFps, SidecarArtifactSpec, StagedVideo, UnpackedVideo, Video, VideoSpec,
 };
 pub use multi_stream::{MAX_MULTI_STREAM_COUNT, MultiStreamSampler, StreamUpdateSchedule};
 pub use needs::{

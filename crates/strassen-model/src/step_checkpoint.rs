@@ -240,6 +240,45 @@ impl<M: Serialize> StepCheckpointWriter<M> {
         Ok(self)
     }
 
+    pub fn push_f64_slice(&mut self, name: &str, values: &[f64]) -> AuthorResult<&mut Self> {
+        let op = format!("{}::pack_step_checkpoint", self.kind);
+        let byte_len = values.len().checked_mul(8).ok_or_else(|| {
+            invalid_shape(&op, format!("checkpoint f64 slice {name:?} len {} overflows usize", values.len()))
+        })?;
+        if let Some((idx, &v)) = values.iter().enumerate().find(|&(_, v)| !v.is_finite()) {
+            return Err(invalid_op(&op, format!("checkpoint f64 slice {name:?} has non-finite value {v} at {idx}")));
+        }
+        let mut bytes = Vec::with_capacity(byte_len);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.push_raw_blob(name, bytes)
+    }
+
+    pub fn push_f64_triples(&mut self, name: &str, triples: &[[f64; 3]]) -> AuthorResult<&mut Self> {
+        let op = format!("{}::pack_step_checkpoint", self.kind);
+        let byte_len = triples.len().checked_mul(24).ok_or_else(|| {
+            invalid_shape(&op, format!("checkpoint f64 triples {name:?} len {} overflows usize", triples.len()))
+        })?;
+        for (idx, triple) in triples.iter().enumerate() {
+            for (axis, &v) in triple.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(invalid_op(
+                        &op,
+                        format!("checkpoint f64 triples {name:?} has non-finite value {v} at [{idx}][{axis}]"),
+                    ));
+                }
+            }
+        }
+        let mut bytes = Vec::with_capacity(byte_len);
+        for triple in triples {
+            for &v in triple {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.push_raw_blob(name, bytes)
+    }
+
     pub fn push_outpaint_artifacts(&mut self, outpaint_mask: Option<&[u8]>, edit_source: Option<&SourceImage>) -> AuthorResult<&mut Self> {
         let op = format!("{}::pack_step_checkpoint", self.kind);
         if let Some(mask) = outpaint_mask { self.push_raw_blob(OUTPAINT_MASK_BLOB, mask.to_vec())?; }
@@ -383,6 +422,22 @@ impl<M> StepCheckpointReader<M> {
         Ok(ht)
     }
 
+    pub fn take_opt_host_tensor(
+        &mut self,
+        name: &str,
+        expected_shape: &[usize],
+        dtype: TensorDtypeCheck,
+        allowed: bool,
+    ) -> AuthorResult<Option<HostTensor>> {
+        let op = self.op_name();
+        let Some(ht) = self.tensors.remove(name) else { return Ok(None); };
+        if !allowed {
+            return Err(invalid_op(&op, format!("unexpected checkpoint tensor {name:?}")));
+        }
+        expect_tensor(&ht, expected_shape, dtype, &op, name)?;
+        Ok(Some(ht))
+    }
+
     pub fn take_seq_host_tensor(
         &mut self,
         name: &str,
@@ -439,6 +494,58 @@ impl<M> StepCheckpointReader<M> {
             })
             .collect::<AuthorResult<Vec<_>>>()
             .map(Some)
+    }
+
+    pub fn take_f64_slice(&mut self, name: &str, expected_len: usize) -> AuthorResult<Vec<f64>> {
+        let op = self.op_name();
+        let expected_bytes = expected_len.checked_mul(8).ok_or_else(|| {
+            invalid_shape(&op, format!("checkpoint f64 slice {name:?} expected_len {expected_len} overflows usize"))
+        })?;
+        let bytes = self.blobs.remove(name).ok_or_else(|| {
+            invalid_op(&op, format!("missing required checkpoint blob {name:?}"))
+        })?;
+        if bytes.len() != expected_bytes {
+            return Err(invalid_shape(
+                &op,
+                format!("checkpoint f64 slice {name:?} len {} B != expected {expected_bytes} B ({expected_len} values)", bytes.len()),
+            ));
+        }
+        let mut out = Vec::with_capacity(expected_len);
+        for (idx, chunk) in bytes.chunks_exact(8).enumerate() {
+            let v = f64::from_le_bytes(chunk.try_into().expect("8-byte f64 chunk"));
+            if !v.is_finite() {
+                return Err(invalid_op(&op, format!("checkpoint f64 slice {name:?} has non-finite value {v} at {idx}")));
+            }
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    pub fn take_f64_triples(&mut self, name: &str, expected_len: usize) -> AuthorResult<Vec<[f64; 3]>> {
+        let op = self.op_name();
+        let expected_bytes = expected_len.checked_mul(24).ok_or_else(|| {
+            invalid_shape(&op, format!("checkpoint f64 triples {name:?} expected_len {expected_len} overflows usize"))
+        })?;
+        let bytes = self.blobs.remove(name).ok_or_else(|| {
+            invalid_op(&op, format!("missing required checkpoint blob {name:?}"))
+        })?;
+        if bytes.len() != expected_bytes {
+            return Err(invalid_shape(
+                &op,
+                format!("checkpoint f64 triples {name:?} len {} B != expected {expected_bytes} B ({expected_len} triples)", bytes.len()),
+            ));
+        }
+        let mut out = Vec::with_capacity(expected_len);
+        for (idx, chunk) in bytes.chunks_exact(24).enumerate() {
+            let t0 = f64::from_le_bytes(chunk[0..8].try_into().expect("8-byte f64[0]"));
+            let t1 = f64::from_le_bytes(chunk[8..16].try_into().expect("8-byte f64[1]"));
+            let t2 = f64::from_le_bytes(chunk[16..24].try_into().expect("8-byte f64[2]"));
+            if !t0.is_finite() || !t1.is_finite() || !t2.is_finite() {
+                return Err(invalid_op(&op, format!("checkpoint f64 triples {name:?} has non-finite value at {idx}")));
+            }
+            out.push([t0, t1, t2]);
+        }
+        Ok(out)
     }
 
     pub fn take_outpaint_artifacts(&mut self, canvas_w: u32, canvas_h: u32, allowed: bool) -> AuthorResult<(Option<Vec<u8>>, Option<SourceImage>)> {
@@ -650,5 +757,113 @@ mod tests {
         assert!(validate_ref_grids_tokens(&[(3, 3)], 1, 16, 1, 4, "test").is_err());
         assert!(validate_ref_grids_tokens(&[(0, 4)], 1, 16, 1, 1, "test").is_err());
         assert_eq!(validate_ref_grids_tokens(&[(4, 6), (2, 2)], 2, 16, 2, 1, "test").unwrap(), 7);
+    }
+
+    #[test]
+    fn f64_slice_triples_and_opt_host_tensor_roundtrip_and_fail_closed() {
+        let vals = [0.0_f64, -0.0, 1.25, -42.5, std::f64::consts::PI];
+        let triples = [
+            [0.0_f64, -16.0, 16.0],
+            [5.0 / 3.0, 0.0, -32.0],
+            [123.456, 7.89, -0.0],
+        ];
+        let opt_t = HostTensor::from_f32(&[0.5, -1.5, 2.0, 3.5], [2, 2]).unwrap();
+
+        let mut w = StepCheckpointWriter::new("model-f64", 2, 8, sample_meta());
+        w.push_f64_slice("vals", &vals).unwrap();
+        w.push_f64_slice("empty_vals", &[]).unwrap();
+        w.push_f64_triples("pos", &triples).unwrap();
+        w.push_f64_triples("empty_pos", &[]).unwrap();
+        w.push_opt_host_tensor("opt_present", Some(opt_t.clone())).unwrap();
+        w.push_opt_host_tensor("opt_absent", None).unwrap();
+        let raw = w.finish().unwrap();
+
+        let mut r = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+        let dec_vals = r.take_f64_slice("vals", vals.len()).unwrap();
+        assert_eq!(
+            dec_vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(r.take_f64_slice("empty_vals", 0).unwrap().is_empty());
+        let dec_triples = r.take_f64_triples("pos", triples.len()).unwrap();
+        assert_eq!(
+            dec_triples.iter().map(|t| t.map(f64::to_bits)).collect::<Vec<_>>(),
+            triples.iter().map(|t| t.map(f64::to_bits)).collect::<Vec<_>>()
+        );
+        assert!(r.take_f64_triples("empty_pos", 0).unwrap().is_empty());
+        assert_eq!(
+            r.take_opt_host_tensor("opt_present", &[2, 2], TensorDtypeCheck::Exact(DType::F32), true).unwrap(),
+            Some(opt_t.clone())
+        );
+        assert_eq!(
+            r.take_opt_host_tensor("opt_absent", &[2, 2], TensorDtypeCheck::Exact(DType::F32), true).unwrap(),
+            None
+        );
+        assert_eq!(
+            r.take_opt_host_tensor("opt_absent", &[2, 2], TensorDtypeCheck::Exact(DType::F32), false).unwrap(),
+            None
+        );
+        assert_eq!(r.finish().unwrap(), sample_meta());
+
+        // `push_f64_slice` and `push_f64_triples` reject NaN and +/-Inf on write.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bw = StepCheckpointWriter::new("model-f64", 1, 4, sample_meta());
+            assert!(matches!(bw.push_f64_slice("s", &[1.0, bad]), Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(bw.push_f64_triples("t", &[[1.0, 2.0, bad]]), Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(bw.push_f64_triples("t", &[[bad, 2.0, 3.0]]), Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(bw.push_f64_triples("t", &[[1.0, bad, 3.0]]), Err(AuthorError::InvalidOp { .. })));
+        }
+
+        // `take_f64_slice` / `take_f64_triples` reject non-finite values crafted in raw blobs,
+        // plus truncated, oversized, checked_mul-overflowing, and huge pre-allocation lengths.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bw = StepCheckpointWriter::new("model-f64", 1, 4, sample_meta());
+            bw.push_raw_blob("bad_s", bad.to_le_bytes().to_vec()).unwrap();
+            let mut triple_bytes = Vec::with_capacity(24);
+            triple_bytes.extend_from_slice(&1.0_f64.to_le_bytes());
+            triple_bytes.extend_from_slice(&bad.to_le_bytes());
+            triple_bytes.extend_from_slice(&3.0_f64.to_le_bytes());
+            bw.push_raw_blob("bad_t", triple_bytes).unwrap();
+            let bad_raw = bw.finish().unwrap();
+            let mut br = StepCheckpointReader::<TestMeta>::open(&bad_raw, "model-f64", 4).unwrap();
+            assert!(matches!(br.take_f64_slice("bad_s", 1), Err(AuthorError::InvalidOp { .. })));
+            assert!(matches!(br.take_f64_triples("bad_t", 1), Err(AuthorError::InvalidOp { .. })));
+        }
+
+        // Length checks happen BEFORE `Vec::with_capacity(expected_len)`: huge lengths and
+        // `usize::MAX` overflow fail cleanly with `InvalidShape` without OOM.
+        for bad_len in [0usize, 2, 10, 1usize << 40, usize::MAX] {
+            let mut r = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+            assert!(matches!(r.take_f64_slice("vals", bad_len), Err(AuthorError::InvalidShape { .. })));
+            let mut r2 = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+            assert!(matches!(r2.take_f64_triples("pos", bad_len), Err(AuthorError::InvalidShape { .. })));
+        }
+        // Truncated (non-multiple) raw blobs and missing blobs fail closed.
+        let mut tw = StepCheckpointWriter::new("model-f64", 1, 4, sample_meta());
+        tw.push_raw_blob("trunc_s", vec![0u8; 7]).unwrap();
+        tw.push_raw_blob("trunc_t", vec![0u8; 23]).unwrap();
+        let trunc_raw = tw.finish().unwrap();
+        let mut tr = StepCheckpointReader::<TestMeta>::open(&trunc_raw, "model-f64", 4).unwrap();
+        assert!(matches!(tr.take_f64_slice("trunc_s", 1), Err(AuthorError::InvalidShape { .. })));
+        assert!(matches!(tr.take_f64_triples("trunc_t", 1), Err(AuthorError::InvalidShape { .. })));
+        assert!(matches!(tr.take_f64_slice("missing", 1), Err(AuthorError::InvalidOp { .. })));
+        assert!(matches!(tr.take_f64_triples("missing", 1), Err(AuthorError::InvalidOp { .. })));
+
+        // `take_opt_host_tensor` fails closed when disallowed, wrong shape, or wrong dtype.
+        let mut r_dis = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+        assert!(matches!(
+            r_dis.take_opt_host_tensor("opt_present", &[2, 2], TensorDtypeCheck::Exact(DType::F32), false),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        let mut r_shape = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+        assert!(matches!(
+            r_shape.take_opt_host_tensor("opt_present", &[1, 4], TensorDtypeCheck::Exact(DType::F32), true),
+            Err(AuthorError::InvalidShape { .. })
+        ));
+        let mut r_dt = StepCheckpointReader::<TestMeta>::open(&raw, "model-f64", 8).unwrap();
+        assert!(matches!(
+            r_dt.take_opt_host_tensor("opt_present", &[2, 2], TensorDtypeCheck::Exact(DType::Bf16), true),
+            Err(AuthorError::InvalidShape { .. })
+        ));
     }
 }

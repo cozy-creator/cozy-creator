@@ -161,6 +161,24 @@ jobs:
             echo "run_cpu=false" >> "$GITHUB_OUTPUT"
           fi
 
+  power-loss:
+    name: A power loss at every moment of a run (nightly)
+    needs: preflight
+    # The unit tests of `ci.yaml` take a part of the cuts. What failed stands at the end of the log, one line for each.
+    if: github.event_name == 'schedule' && needs.preflight.outputs.run_cpu == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.preflight.outputs.target_ref }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: |
+          set -euo pipefail
+          test=project::power_loss_tests::a_run_outlives_a_power_loss_at_every_moment
+          cargo test --locked -p calcifer --lib -- --ignored --exact "$test" --nocapture | tee "$RUNNER_TEMP/power-loss.txt"
+          grep -q '^test result: ok. 1 passed' "$RUNNER_TEMP/power-loss.txt" || { echo "::error::$test did not run"; exit 1; }
+
   cli-journeys:
     name: CLI CPU Journeys (J1, J2, J7a, J8)
     needs: preflight

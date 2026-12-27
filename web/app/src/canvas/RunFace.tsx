@@ -184,7 +184,10 @@ function faceNow(seen: Seen): Face {
   if (unread) return face("queued", "")
   if (!run) {
     // None of its machines has room on its disk for its models (cl-1175): it waits, nothing of them downloaded.
-    if (view.ui.noRoom) return face("queued", "Needs", "Waiting for disk space", `${view.ui.noRoom.short} more`)
+    if (view.ui.noRoom) {
+      const { short } = view.ui.noRoom
+      return face("queued", short ? "Needs" : "After", "Waiting for disk space", short ? `${short} more` : "other downloads")
+    }
     // Its machines lack a GPU or memory for it (cl-1279, cl-1585): it waits for a machine that can run it.
     if (view.ui.noMachine) return face("queued", "Needs", "Waiting for a machine", view.ui.noMachine.needs)
     // Its rewriter's model is another than the box's own, and may be 35 GB: named, with its size, where any other wait says "Waiting for download".

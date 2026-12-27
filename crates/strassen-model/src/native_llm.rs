@@ -16,7 +16,7 @@ use serde_json::Value as Json;
 use strassen::author::{
     CheckpointMount, CheckpointWeightStore, WeightResolver, is_lm_head_key,
 };
-use strassen::prelude::Lm;
+use strassen::llm::prelude::Lm;
 use strassen::tokenizer::{GgufTokenizerMetadata, Tokenizer};
 use strassen::{Error, Result};
 use tensorfs::format::{
@@ -1085,7 +1085,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use serde_json::json;
-    use strassen::prelude::{Kv, LmOut, Ops, Pos, Toks};
+    use strassen::llm::prelude::{Kv, LmOut, Pos, Toks};
+    use strassen::prelude::Ops;
     use tensorfs::format::{
         COZY_ARCH_PROCESSOR, ClassRef, Component, ComponentV2, Config, Dtype, GROUP_PINNED_SHARED,
         GroupKind, GroupMeta, Header, Location, Metadata, ObjectRef, Tensor,

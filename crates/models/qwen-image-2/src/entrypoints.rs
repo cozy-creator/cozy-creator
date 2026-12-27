@@ -1818,6 +1818,13 @@ mod tests {
     }
 
     #[test]
+    fn the_catalogue_has_the_models_canvas() {
+        let said = cozy_model_catalog::models::qwen_image_2::SPEC.canvas.unwrap();
+        let own = (QWEN2_CANVAS.aspect_grid, QWEN2_CANVAS.min_side, QWEN2_CANVAS.max_side, QWEN2_CANVAS.max_pixels);
+        assert_eq!((said.grid, said.min_side, said.max_side, (said.max_mp * strassen_media::BINARY_MEGAPIXEL) as u64), own);
+    }
+
+    #[test]
     fn entrypoints_register_with_real_wire_schema_hashes_and_executable_descriptors() {
         let pkg = package();
         let reg = pkg.build_registry().unwrap();

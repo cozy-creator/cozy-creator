@@ -3076,6 +3076,7 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
         let reason_code = optional_text(&run_context(&id, "reason_code"), reason_code)?;
         let reason = optional_text(&run_context(&id, "reason"), reason)?;
         let outcome = outcome.map(|bytes| open_bytes(&run_context(&id, "outcome"), &bytes)).transpose()?;
+        let outcome: Option<v1::Outcome> = outcome.map(|bytes| serde_json::from_slice(&bytes).map_err(|_| corrupt("an outcome"))).transpose()?;
         Ok(RunRow {
             project_root,
             owner:r.get(27)?,
@@ -3114,11 +3115,6 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
                 Some("canceled") => Some(Status::Canceled),
                 Some(_) => return Err(corrupt("a run status")),
             },
-            reason: reason_code.zip(reason).map(|(code, message)| Reason {
-                code,
-                message,
-                ..Default::default()
-            }),
             state_seq: r.get::<_, i64>(16)? as u64,
             created_at_ms: r.get(17)?,
             accepted_at_ms: r.get(18)?,
@@ -3126,10 +3122,13 @@ fn run_row(r: &Row) -> rusqlite::Result<Result<RunRow>> {
             settled_at_ms: r.get(19)?,
             warnings: serde_json::from_str(&warnings).map_err(|_| corrupt("a run's warnings"))?,
             inputs: serde_json::from_str(&inputs).map_err(|_| corrupt("a run's inputs"))?,
-            outcome: match outcome {
-                Some(bytes) => Some(serde_json::from_slice(&bytes).map_err(|_| corrupt("an outcome"))?),
-                None => None,
-            },
+            reason: reason_code.zip(reason).map(|(code, message)| Reason {
+                code,
+                message,
+                needs_bytes: outcome.as_ref().and_then(|outcome| outcome.reason.as_ref()).map_or(0, |reason| reason.needs_bytes),
+                ..Default::default()
+            }),
+            outcome,
             wants: wants.unwrap_or_else(|| "any".into()),
             agreed: (agreed.as_deref().map(serde_json::from_str).transpose()).map_err(|_| corrupt("a run's agreed price"))?,
             attempt: r.get::<_, i64>(28)?.max(1) as u32,

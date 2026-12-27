@@ -27,13 +27,17 @@ use std::thread::Thread;
 
 mod consumer_qwen_image_edit {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
     pub struct QwenEditInput {
-        pub prompt: Prompt,
+        pub prompt: String,
+        #[cozy(default)]
+        pub references: Option<Images>,
         pub seed: Seed,
-        pub size: Canvas,
+        pub width: u32,
+        pub height: u32,
         pub steps: Steps,
         #[cozy(default)]
         pub loras: Loras,
@@ -51,6 +55,7 @@ mod consumer_qwen_image_edit {
     }
 
     fn qwen_needs(i: &QwenEditInput) -> Result<Needs> {
+        let has_refs = i.references.as_deref().is_some_and(|r| !r.is_empty());
         Ok(Needs::new()
             .role("dit")
             .role("text_encoder")
@@ -61,7 +66,7 @@ mod consumer_qwen_image_edit {
                     slot: "edit_lora",
                     strength: 1.0,
                 }
-                .when(!i.prompt.references.is_empty()),
+                .when(has_refs),
             )
             .adapter("dit", AdapterUse::Caller(i.loras.clone())))
     }
@@ -87,33 +92,28 @@ mod consumer_qwen_image_edit {
 
     #[entrypoint(package = "consumer-qwen", needs = qwen_needs)]
     async fn edit(req: &mut Request<'_>, input: QwenEditInput) -> Result<QwenEditOutput> {
-        if input.size.width == 0
-            || input.size.height == 0
-            || !input.size.width.is_multiple_of(8)
-            || !input.size.height.is_multiple_of(8)
+        if input.width == 0
+            || input.height == 0
+            || !input.width.is_multiple_of(8)
+            || !input.height.is_multiple_of(8)
         {
             return Err(AuthorError::InvalidShape {
                 op: "consumer_qwen::edit".into(),
                 detail: format!(
                     "canvas {}x{} must be positive multiples of 8",
-                    input.size.width, input.size.height
+                    input.width, input.height
                 ),
             });
         }
 
         // Role-scoped multimodal text encoding preserving ordered references, mask, and image spans.
-        let media: Vec<Media> = input
-            .prompt
-            .references
-            .iter()
-            .cloned()
-            .map(Media::Image)
-            .collect();
+        let refs = input.references.as_deref().unwrap_or(&[]);
+        let media: Vec<Media> = refs.iter().cloned().map(Media::Image).collect();
         let encoded = req
             .reusable()
             .encode_text(
                 "text_encoder",
-                &TextEncode::chat(&TEST_LM, input.prompt.effective()).with_media(&media),
+                &TextEncode::chat(&TEST_LM, &input.prompt).with_media(&media),
             )
             .await?;
 
@@ -122,14 +122,12 @@ mod consumer_qwen_image_edit {
             op: "consumer_qwen::edit".into(),
             detail: "text_encoder output missing required attention mask".into(),
         })?;
-        if !input.prompt.references.is_empty()
-            && encoded.meta.image_spans.len() != input.prompt.references.len()
-        {
+        if !refs.is_empty() && encoded.meta.image_spans.len() != refs.len() {
             return Err(AuthorError::InvalidOp {
                 op: "consumer_qwen::edit".into(),
                 detail: format!(
                     "expected {} image_spans for ordered references, got {}",
-                    input.prompt.references.len(),
+                    refs.len(),
                     encoded.meta.image_spans.len()
                 ),
             });
@@ -147,8 +145,8 @@ mod consumer_qwen_image_edit {
             .await?;
 
         // Exact package-owned latent shape `[1, 16, H/8, W/8]` (no magic 4-channel shortcut).
-        let lat_h = (input.size.height / 8) as usize;
-        let lat_w = (input.size.width / 8) as usize;
+        let lat_h = (input.height / 8) as usize;
+        let lat_w = (input.width / 8) as usize;
         let noise_spec = NoiseSpec::torch_cpu(input.seed, vec![1, 16, lat_h, lat_w], DType::F32);
         let noise = req.noise(&noise_spec)?;
 
@@ -213,11 +211,12 @@ mod consumer_qwen_image_edit {
 
 mod consumer_klein_base {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
     pub struct KleinInput {
-        pub prompt: Prompt,
+        pub prompt: String,
         pub uncond_prompt: String,
         pub seed: Seed,
         pub steps: Steps,
@@ -287,7 +286,7 @@ mod consumer_klein_base {
         let cond_enc = req
             .encode_text(
                 "text_encoder",
-                &TextEncode::raw(&TEST_LM, input.prompt.effective()),
+                &TextEncode::raw(&TEST_LM, &input.prompt),
             )
             .await?;
         let uncond_enc = req
@@ -401,12 +400,14 @@ mod consumer_klein_base {
 // ============================================================================
 
 mod consumer_coupled_av {
+    use std::collections::BTreeMap;
+
     use serde::{Deserialize, Serialize};
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
     pub struct CoupledAvInput {
-        pub prompt: Prompt,
+        pub prompt: String,
         pub seed: Seed,
         pub steps: Steps,
         pub keep_snapshot: bool,
@@ -416,7 +417,7 @@ mod consumer_coupled_av {
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct CoupledAvOutput {
         pub video: Video,
-        pub audio: Audio,
+        pub audio_samples: usize,
         pub final_version: u64,
         pub retries_recovered: u32,
         pub snapshot_video_head: Option<f32>,
@@ -548,15 +549,29 @@ mod consumer_coupled_av {
         let final_video_head = req.readback(&v_fin).await?.to_f32()?[0];
         let final_audio_head = req.readback(&a_fin).await?.to_f32()?[0];
 
-        let audio = req.audio(&wave, &AudioSpec::wav(16_000, 1)).await?;
-        let mut vw = req.video_writer(&VideoSpec::mp4(2, 2, RationalFps::new(24, 1)))?;
-        vw.audio(audio.clone())?;
-        req.video_append(&mut vw, &frame)?;
-        let video = vw.finish().await?;
+        let frame_bytes = req.readback(&frame).await?.bytes().to_vec();
+        let wave_host = req.readback(&wave).await?;
+        let audio_samples = wave_host.to_f32()?.len();
+        let mut muxed_bytes = Vec::with_capacity(frame_bytes.len() + wave_host.bytes().len());
+        muxed_bytes.extend_from_slice(&frame_bytes);
+        muxed_bytes.extend_from_slice(wave_host.bytes());
+        let video = req.emit_encoded_video(EncodedVideoOutput {
+            bytes: muxed_bytes,
+            media_type: "video/mp4".into(),
+            width: 2,
+            height: 2,
+            fps: RationalFps::new(24, 1),
+            frame_count: 1,
+            has_audio: true,
+            video_meta: BTreeMap::new(),
+            output_meta: BTreeMap::new(),
+            model_override: None,
+            sidecars: Vec::new(),
+        })?;
 
         Ok(CoupledAvOutput {
             video,
-            audio,
+            audio_samples,
             final_version,
             retries_recovered,
             snapshot_video_head,
@@ -578,27 +593,58 @@ mod consumer_workflow_only {
     pub struct WorkItem {
         pub index: u32,
         pub image: Image,
-        pub latent: TensorArtifact,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct WorkItemResult {
         pub index: u32,
         pub image: Image,
-        pub latent: TensorArtifact,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum WorkItemOutcome {
+        Ok(WorkItemResult),
+        Failed(String),
+        Canceled,
+    }
+
+    impl WorkItemOutcome {
+        pub fn is_ok(&self) -> bool {
+            matches!(self, Self::Ok(_))
+        }
+
+        pub fn is_canceled(&self) -> bool {
+            matches!(self, Self::Canceled)
+        }
+    }
+
+    impl From<Result<WorkItemResult>> for WorkItemOutcome {
+        fn from(res: Result<WorkItemResult>) -> Self {
+            match res {
+                Ok(v) => Self::Ok(v),
+                Err(AuthorError::Cancelled | AuthorError::ChildCancelled { .. }) => Self::Canceled,
+                Err(err) => Self::Failed(err.to_string()),
+            }
+        }
+    }
+
+    impl WireSchema for WorkItemOutcome {
+        fn wire_schema_json() -> serde_json::Value {
+            serde_json::json!({ "outcome": WorkItemResult::wire_schema_json() })
+        }
     }
 
     #[derive(ModelInputs, Serialize)]
     pub struct WorkflowInput {
         pub images: Images,
-        pub latents: Bounded<TensorArtifact, 4>,
         pub cancel_slot: Option<usize>,
     }
 
     #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, WireSchema)]
     pub struct WorkflowOutput {
         pub completion_order: Vec<usize>,
-        pub outcomes: Bounded<Outcome<WorkItemResult>, 4>,
+        pub outcomes: Bounded<WorkItemOutcome, 4>,
     }
 
     #[entrypoint(package = "consumer-workflow")]
@@ -606,20 +652,15 @@ mod consumer_workflow_only {
         Ok(WorkItemResult {
             index: item.index,
             image: item.image,
-            latent: item.latent,
         })
     }
 
     #[entrypoint(package = "consumer-workflow")]
     async fn run_workflow(req: &mut Request<'_>, input: WorkflowInput) -> Result<WorkflowOutput> {
-        if input.images.len() != 4 || input.latents.len() != 4 {
+        if input.images.len() != 4 {
             return Err(AuthorError::InvalidOp {
                 op: "consumer_workflow::run_workflow".into(),
-                detail: format!(
-                    "expected 4 image handles and 4 tensor handles, got {} and {}",
-                    input.images.len(),
-                    input.latents.len()
-                ),
+                detail: format!("expected 4 image handles, got {}", input.images.len()),
             });
         }
 
@@ -631,7 +672,6 @@ mod consumer_workflow_only {
                 WorkItem {
                     index: idx as u32,
                     image: input.images[idx].clone(),
-                    latent: input.latents[idx].clone(),
                 },
             );
             children.push(child);
@@ -643,18 +683,18 @@ mod consumer_workflow_only {
         }
 
         let mut completion_order = Vec::with_capacity(4);
-        let mut per_slot: [Option<Outcome<WorkItemResult>>; 4] = [None, None, None, None];
+        let mut per_slot: [Option<WorkItemOutcome>; 4] = [None, None, None, None];
         while let Some((slot, res)) = jobs.next_completed().await {
             completion_order.push(slot);
-            per_slot[slot] = Some(Outcome::from(res));
+            per_slot[slot] = Some(WorkItemOutcome::from(res));
         }
 
         // Independent child cancellation MUST NOT cancel the parent workflow request!
         req.check_cancelled()?;
 
-        let mut outcomes = Bounded::<Outcome<WorkItemResult>, 4>::empty();
+        let mut outcomes = Bounded::<WorkItemOutcome, 4>::empty();
         for item in per_slot {
-            outcomes.push(item.unwrap_or(Outcome::Canceled))?;
+            outcomes.push(item.unwrap_or(WorkItemOutcome::Canceled))?;
         }
 
         Ok(WorkflowOutput {
@@ -670,6 +710,7 @@ mod consumer_workflow_only {
 
 mod consumer_routed_stateful {
     use serde::{Deserialize, Serialize};
+    use strassen::llm::prelude::*;
     use strassen::prelude::*;
 
     #[derive(ModelInputs, Serialize)]
@@ -809,10 +850,7 @@ use strassen::author::{
     HostTensor, ImageSpan, OperationId, OperationRegistry, PendingChild, PermitReleaseGuard,
     RequestSpec, TextEncoderRole, TextMeta, checked_max_abs_diff_f32,
 };
-use strassen::prelude::{
-    Bounded, Canvas, DType, Image, Loras, Media, Prompt, TensorArtifact, TensorDesc, TensorSpace,
-    TextEncode,
-};
+use strassen::prelude::{Bounded, DType, Image, Loras, Media, TensorDesc, TextEncode};
 use strassen::{Engine, HardwareBudget, SmArch};
 use tensorfs::format::{
     Body as TfsBody, ClassRef as TfsClassRef, Component as TfsComponent, Dtype as TfsDtype,
@@ -947,7 +985,7 @@ fn consumer_1_qwen_image_edit() {
         .unwrap();
     let desc = reg.describe("consumer-qwen", "edit").unwrap();
     assert!(desc.has_needs);
-    assert!(desc.media_roles.iter().any(|r| r.field == "prompt"));
+    assert!(desc.media_roles.iter().any(|r| r.field == "references"));
 
     // Setup multi-slot CheckpointWeightStore (`dit` + `vae`).
     let store = Arc::new(CheckpointWeightStore::new());
@@ -981,9 +1019,11 @@ fn consumer_1_qwen_image_edit() {
 
     // Verify `evaluate_needs` includes package `edit_lora` ONLY when references are present!
     let mk_input = |refs: Vec<Image>| consumer_qwen_image_edit::QwenEditInput {
-        prompt: Prompt::from_text("make the fox wear a blue hat").with_references(refs),
+        prompt: "make the fox wear a blue hat".into(),
+        references: (!refs.is_empty()).then(|| Bounded::new(refs).unwrap()),
         seed: 77,
-        size: Canvas::new(16, 16),
+        width: 16,
+        height: 16,
         steps: 2,
         loras: Loras::empty(),
     };
@@ -1203,7 +1243,7 @@ fn consumer_2_klein_base() {
                 consumer_klein_base::GENERATE,
                 req,
                 consumer_klein_base::KleinInput {
-                    prompt: Prompt::from_text("bright alpine lake"),
+                    prompt: "bright alpine lake".into(),
                     uncond_prompt: String::new(),
                     seed: 19,
                     steps: 3,
@@ -1241,7 +1281,7 @@ fn consumer_2_klein_base() {
                 consumer_klein_base::GENERATE,
                 req,
                 consumer_klein_base::KleinInput {
-                    prompt: Prompt::from_text("bright alpine lake"),
+                    prompt: "bright alpine lake".into(),
                     uncond_prompt: String::new(),
                     seed: 19,
                     steps: 3,
@@ -1326,9 +1366,7 @@ fn consumer_3_coupled_av() {
         .insert_f32("audio_vae", "vocoder.weight", [4, 4], &diag_matrix(4, 0.75))
         .unwrap();
 
-    let artifacts = Arc::new(Mutex::new(
-        ArtifactStore::new().with_host_budget(varena::PinnedHostBudget::with_limit(1024)),
-    ));
+    let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
     let mut session = cpu_session(store, "consumer-av", "generate_av");
 
     // 1. Clean 3-step baseline run.
@@ -1342,7 +1380,7 @@ fn consumer_3_coupled_av() {
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
-                    prompt: Prompt::from_text("waves crashing on shore"),
+                    prompt: "waves crashing on shore".into(),
                     seed: 101,
                     steps: 3,
                     keep_snapshot: false,
@@ -1355,7 +1393,8 @@ fn consumer_3_coupled_av() {
     assert_eq!(baseline.final_version, 3);
     assert_eq!(baseline.retries_recovered, 0);
     assert!(baseline.video.has_audio());
-    assert_eq!(baseline.audio.sample_rate(), 16_000);
+    assert_eq!(baseline.video.frame_count(), 1);
+    assert_eq!(baseline.audio_samples, 16);
 
     // 2. Negative control (a): inject slot-2 failure during advance -> atomic rollback preserves
     //    both original video & audio versions/bytes, and retry produces bit-exact match!
@@ -1370,7 +1409,7 @@ fn consumer_3_coupled_av() {
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
-                    prompt: Prompt::from_text("waves crashing on shore"),
+                    prompt: "waves crashing on shore".into(),
                     seed: 101,
                     steps: 3,
                     keep_snapshot: false,
@@ -1397,7 +1436,7 @@ fn consumer_3_coupled_av() {
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
-                    prompt: Prompt::from_text("long sequence"),
+                    prompt: "long sequence".into(),
                     seed: 202,
                     steps: 15,
                     keep_snapshot: true,
@@ -1437,7 +1476,7 @@ fn consumer_3_coupled_av() {
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
-                    prompt: Prompt::from_text("cancelled"),
+                    prompt: "cancelled".into(),
                     seed: 303,
                     steps: 4,
                     keep_snapshot: false,
@@ -1460,7 +1499,7 @@ fn consumer_3_coupled_av() {
                 consumer_coupled_av::GENERATE_AV,
                 req,
                 consumer_coupled_av::CoupledAvInput {
-                    prompt: Prompt::from_text("healthy reuse"),
+                    prompt: "healthy reuse".into(),
                     seed: 101,
                     steps: 3,
                     keep_snapshot: false,
@@ -1511,7 +1550,6 @@ fn consumer_4_workflow_only() {
                 let out = consumer_workflow_only::WorkItemResult {
                     index: parsed.index,
                     image: parsed.image,
-                    latent: parsed.latent,
                 };
                 item.completer
                     .complete(Ok(serde_json::to_string(&out).unwrap()));
@@ -1568,32 +1606,20 @@ fn consumer_4_workflow_only() {
         }
     }
 
-    // Stage 4 immutable Image + TensorArtifact handles in ArtifactStore (large raw pixel buffers
+    // Stage 4 immutable Image handles in ArtifactStore (large raw pixel buffers
     // live ONLY in ArtifactStore, NEVER in serialized child JSON payloads!).
-    const LATENT_SPACE: TensorSpace = TensorSpace::new("consumer-workflow/latent@1", DType::F32, 2);
     let artifacts = Arc::new(Mutex::new(ArtifactStore::new()));
-    let (images, latents) = {
+    let images = {
         let mut art = artifacts.lock().unwrap();
         let mut imgs = Vec::new();
-        let mut lats = Vec::new();
         for i in 0..4u8 {
             // 32x32 RGB = 3072 raw bytes per image; handle JSON must stay tiny (< 512 B)!
             imgs.push(
                 art.register_image_rgb8(32, 32, vec![i.wrapping_mul(40); 32 * 32 * 3])
                     .unwrap(),
             );
-            lats.push(
-                art.register_tensor(
-                    &LATENT_SPACE,
-                    HostTensor::from_f32(&[f32::from(i); 16], [1, 16]).unwrap(),
-                )
-                .unwrap(),
-            );
         }
-        (
-            Bounded::<Image, 16>::new(imgs).unwrap(),
-            Bounded::<TensorArtifact, 4>::new(lats).unwrap(),
-        )
+        Bounded::<Image, 16>::new(imgs).unwrap()
     };
 
     // 1. Reverse completion `[3, 2, 1, 0]` + compact handle-only JSON payloads!
@@ -1621,7 +1647,6 @@ fn consumer_4_workflow_only() {
                 req,
                 consumer_workflow_only::WorkflowInput {
                     images: images.clone(),
-                    latents: latents.clone(),
                     cancel_slot: None,
                 },
             ))
@@ -1660,7 +1685,6 @@ fn consumer_4_workflow_only() {
                 req,
                 consumer_workflow_only::WorkflowInput {
                     images: images.clone(),
-                    latents: latents.clone(),
                     cancel_slot: Some(1),
                 },
             ))
@@ -1724,7 +1748,6 @@ fn consumer_4_workflow_only() {
                 let res = consumer_workflow_only::WorkItemResult {
                     index: item.index,
                     image: item.image,
-                    latent: item.latent,
                 };
                 c.complete(Ok(serde_json::to_string(&res).unwrap()));
             });
@@ -1752,7 +1775,6 @@ fn consumer_4_workflow_only() {
                 req,
                 consumer_workflow_only::WorkflowInput {
                     images: images.clone(),
-                    latents: latents.clone(),
                     cancel_slot: None,
                 },
             ))
@@ -1813,7 +1835,6 @@ fn consumer_4_workflow_only() {
                 consumer_workflow_only::WorkItem {
                     index: 0,
                     image: images[0].clone(),
-                    latent: latents[0].clone(),
                 },
             );
             block_on(child)

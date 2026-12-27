@@ -246,6 +246,11 @@ pub(crate) fn now_ms() -> i64 {
 impl Lifecycle {
     pub(crate) fn is_local(&self) -> bool { !self.rental }
 
+    /// What models leave free on its disk (`Store::models_leave`): on a person's own computer 50 GB, on a rental no more than any write.
+    pub(crate) fn models_leave(&self) -> u64 {
+        if self.rental { 0 } else { crate::reclaim::OWN_COMPUTER }
+    }
+
     /// `fresh` starts this root's first idle clock; a rental's restart keeps the persisted
     /// ledger. Each start of this computer's machine is a use: its clock starts again, and an
     /// exit it took is over.

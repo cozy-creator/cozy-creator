@@ -11,9 +11,10 @@
 //! - Model-published default sampling resolution via [`LlmArchSpec::default_sampling`] and MTP
 //!   [`DraftPolicy`] parsing (`"auto"`, `"off"`, `"force:1..16"`).
 //! - Unified streaming generation runner ([`run_llm_plan`], [`run_llm_batch_entrypoint`],
-//!   [`run_llm_text_entrypoint`]) executing exclusively over `strassen::prelude::*` (`Request`,
-//!   `Chat`, `Turn`, `GenerateOptions`) with architecture resolution performed strictly once at
-//!   checkpoint mount time via [`MountedLlmRuntime`] (`cr-470` zero-overhead hot-path invariant).
+//!   [`run_llm_text_entrypoint`]) executing exclusively over `strassen::prelude::*` +
+//!   `strassen::llm::prelude::*` (`Request`, `Chat`, `Turn`, `GenerateOptions`) with architecture
+//!   resolution performed strictly once at checkpoint mount time via [`MountedLlmRuntime`]
+//!   (`cr-470` zero-overhead hot-path invariant).
 //! - Declarative [`llm_package`] builder configuring [`BoundaryWirePolicy::strict`],
 //!   [`validate_llm_before_load`], and [`build_llm_mount_plan`].
 //!
@@ -27,6 +28,7 @@ use std::collections::BTreeMap;
 use cozy_plugin_spec::{MediaKind, ModelSpec, PromptInput, StagedInputs, StagedMedia};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::boundary::{BoundaryWirePolicy, TypedPrepareCtx};

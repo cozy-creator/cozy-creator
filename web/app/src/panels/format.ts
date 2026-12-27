@@ -8,17 +8,22 @@ export function usdAnHour(micros: number): string {
   return `$${(mills / 1000).toFixed(mills % 10 ? 3 : 2)}`
 }
 
-/** Bytes as Paul writes them, in the binary units GPUs and disks are sold in: `24GB`, `4.3GB`, `340MB`. */
-export function bytes(n: number): string {
+/** Bytes as Paul writes them, in the binary units GPUs are sold in: `24GB`, `4.3GB`, `340MB`. */
+export const bytes = (n: number): string => scaled(n, 1024)
+
+/** Bytes on a disk, decimal as disks are sold and as the terminal says them (cl-1084): `50 GB`, `1.2 TB`. */
+export const diskBytes = (n: number): string => scaled(n, 1000, " ")
+
+function scaled(n: number, step: number, gap = ""): string {
   const units = ["B", "KB", "MB", "GB", "TB", "PB"]
   let value = n
   let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
+  while (value >= step && unit < units.length - 1) {
+    value /= step
     unit += 1
   }
-  if (unit === 0) return `${n}B`
-  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : value.toFixed(0)}${units[unit]}`
+  if (unit === 0) return `${n}${gap}B`
+  return `${value < 10 ? value.toFixed(1).replace(/\.0$/, "") : value.toFixed(0)}${gap}${units[unit]}`
 }
 
 /** A span of seconds as Paul writes it: `41s`, `3m 12s`, `5m`, `2h 5m`, `1d 4h`. */
@@ -29,6 +34,15 @@ export function span(s: number): string {
   if (whole < 3600) return two(Math.floor(whole / 60), "m", whole % 60, "s")
   if (whole < 86400) return two(Math.floor(whole / 3600), "h", Math.floor((whole % 3600) / 60), "m")
   return two(Math.floor(whole / 86400), "d", Math.floor((whole % 86400) / 3600), "h")
+}
+
+const AGO = new Intl.RelativeTimeFormat("en", { numeric: "auto" })
+const AGES = [["month", 30 * 86_400_000], ["week", 7 * 86_400_000], ["day", 86_400_000], ["hour", 3_600_000]] as const
+
+/** How long ago, roughly: `3 weeks ago`, `yesterday`, `5 hours ago`. */
+export function ago(ms: number): string {
+  const [unit, each] = AGES.find(([, each]) => ms >= each) ?? ["hour", 3_600_000]
+  return ms < 3_600_000 ? "within the hour" : AGO.format(-Math.floor(ms / each), unit)
 }
 
 /** Time still to go, as a span says it, to the minute past 90 s: `40s left`, `6m left`, `2h 5m left`. */

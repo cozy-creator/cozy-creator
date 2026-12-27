@@ -1,6 +1,6 @@
 import type { Environment, MachineStatus, Model } from "../../api/calcifer"
 import { Section } from "../common"
-import { bytes, shown } from "../format"
+import { diskBytes as bytes, shown } from "../format"
 import { packageWords } from "./activity"
 
 /** How far in a package is, past installed, as a person says it; installed says nothing. */

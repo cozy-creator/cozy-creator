@@ -2688,12 +2688,15 @@ fn forget(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition) -> Resu
 /// finishes once they settle.
 fn forget_with(api: &Arc<Api>, root: &FsPath, transition: &ProjectTransition, snapshot: bool) -> Result<(), Error> {
     let available = !encrypted(root) || held(root).is_some_and(|session| entered(&session).mount.is_mounted().unwrap_or(false));
+    let closing = held(root).is_some_and(|session| entered(&session).closing);
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
         let store = api.projects.transition_store(api, &project.id, transition)?;
         if !store.unsettled().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
             || !store.unsettled_here().map_err(|_| error("project_journal", "the project journal could not be checked"))?.is_empty()
-            // A finished call's outputs still being saved into it (cl-1060).
-            || api.calcifer.writing_into(&project.id).is_some()
+            || api.calcifer.settling_into(&project.id).is_some()
+            // A finished call's outputs still being saved into it (cl-1060). Not one that begins as its view closes: `close` stopped those
+            // before, and this one has nothing open there and gets no turn. Often it owes nothing (cl-1765).
+            || !closing && api.calcifer.exporting_into(&project.id).is_some()
         {
             holds(root, RUNS);
             return Err(Error::new(Kind::Conflict, "project_busy", "the project's work is still stopping; retry after it settles"));
@@ -2759,14 +2762,14 @@ fn save_first(root: &FsPath, within: Duration) -> usize {
     tokio::runtime::Handle::current().block_on(crate::events::save_first(&[id], within))
 }
 
-/// A run still writing into the project, as a deadline's or an explicit lock waits on it (cl-1060). It names no run and no project:
-/// this refusal is logged, outside the project.
+/// A run's driver still writing into the project, as a deadline's or an explicit lock waits on it (cl-1060): what saves its outputs was
+/// stopped (`close`). It names no run and no project: this refusal is logged, outside the project.
 fn saving(api: &Arc<Api>, root: &FsPath) -> Option<Error> {
     let id = project_id(root).or_else(|| {
         let projects = api.projects.now_open();
         projects.iter().find(|project| project.root == root).map(|project| project.id.clone())
     })?;
-    api.calcifer.writing_into(&id)?;
+    api.calcifer.settling_into(&id)?;
     holds(root, RUNS);
     Some(Error::new(Kind::Conflict, "project_busy", "a run is still writing into the project; it locks once that's done"))
 }

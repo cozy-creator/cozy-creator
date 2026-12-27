@@ -324,9 +324,9 @@ impl Machines {
         Ok(quote_of(&self.quoted(&origin, &request).await?))
     }
 
-    /// What `hub` has for rent now, cheapest first by its fewest GPUs.
+    /// What `hub` has for rent now, cheapest first by its fewest GPUs: for this account, as it may differ by who asks.
     pub(crate) async fn rental_skus(&self, hub: &str) -> Result<RentalSkus, Error> {
-        let reader = self.hubs.anonymous(hub)?;
+        let reader = self.hubs.reader(hub)?;
         let mut skus = reader.list_rental_skus().await.map_err(|e| hub_refusal(hub, e))?;
         skus.retain(|sku| !sku.widths.is_empty());
         let hourly = |sku: &RentalSku| sku.widths[0].price_usd_micros_per_hour;
@@ -338,7 +338,7 @@ impl Machines {
     /// `rtx4090`); as written when the catalog has no such product, for the Hub to refuse by name.
     pub(crate) async fn spelled_sku(&self, hub: &str, sku: &str) -> String {
         let plain = |text: &str| text.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
-        let listed = match self.hubs.anonymous(hub) {
+        let listed = match self.hubs.reader(hub) {
             Ok(reader) => reader.list_rental_skus().await.unwrap_or_default(),
             Err(_) => vec![],
         };
@@ -347,10 +347,9 @@ impl Machines {
     }
 
     /// An explicit ask for `gpus` of `sku` is honoured or refused, never widened to another card
-    /// or count; the refusal names which absence it hit. A product the Hub cannot sell, for
-    /// whatever reason, reads as out of stock.
+    /// or count; the refusal names which absence it hit.
     pub(crate) async fn admit_sku(&self, hub: &str, sku: &str, gpus: u32) -> Result<(), Error> {
-        let reader = self.hubs.anonymous(hub)?;
+        let reader = self.hubs.reader(hub)?;
         let status = reader.get_rental_sku_status(sku, gpus).await.map_err(|e| hub_refusal(hub, e))?;
         match status.known && status.offered {
             true => Ok(()),
@@ -1964,7 +1963,10 @@ fn quote_of(quote: &types::RentalQuote) -> Quote {
 /// A Hub's failure as the API answers it, naming the Hub.
 pub(crate) fn hub_refusal(origin: &str, e: ::api::hub::Error) -> Error {
     let mut error = e.refusal(|| login(origin));
-    error.message = format!("{origin}: {}", error.message);
+    // What it says to the person renting, as it says it.
+    if !matches!(error.code.as_str(), "rental.paused" | "rental.sku_paused") {
+        error.message = format!("{origin}: {}", error.message);
+    }
     error
 }
 
@@ -2812,6 +2814,41 @@ pub(crate) mod tests {
         calcifer.store().delete_ask(&key).unwrap();
         assert!(calcifer.store().ask(&key).unwrap().is_none());
 
+        machines.close();
+        calcifer.close();
+    }
+
+    /// The Hub lists what this account may rent, so it has to know who asks; and what it says when nothing is, is said (cl-1120).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_list_is_asked_as_who_is_signed_in_and_says_when_rentals_are_paused() {
+        use axum::{Json, Router, http::{HeaderMap, StatusCode}, routing::get};
+        let answer = |headers: HeaderMap| async move {
+            match headers.get("authorization").and_then(|value| value.to_str().ok()) {
+                Some(bearer) if bearer.eq_ignore_ascii_case("bearer test") => {
+                    let paused = serde_json::json!({"error": {"code": "rental.paused", "message": "Rentals are unavailable for the moment."}});
+                    (StatusCode::CONFLICT, Json(paused))
+                }
+                _ => (StatusCode::OK, Json(serde_json::json!([]))),
+            }
+        };
+        let app = Router::new().route("/v1/rental-skus", get(answer)).route("/v1/rental-skus/{name}", get(answer));
+        let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap();
+        let hub_gone = tokio::spawn(async move { axum::serve(listen, app).await.unwrap() }).abort_handle();
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        crate::runs::tests::signed_in(&home, &hub);
+        let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+        let cfg = api::config::Config { hub_url: hub.clone(), ..Default::default() };
+        let machines = Machines::start_with_resume(calcifer.clone(), home, dir.path(), &cfg, false);
+        for refused in [machines.rental_skus(hub.as_str()).await.err(), machines.admit_sku(hub.as_str(), "rtx-4090", 1).await.err()] {
+            let refused = refused.expect("rentals are paused");
+            assert_eq!(refused.message, "Rentals are unavailable for the moment.");
+            // Final: an order answered so isn't asked again until the Hub takes it.
+            assert_ne!(refused.kind, Kind::Unavailable, "{refused:?}");
+        }
+        hub_gone.abort();
         machines.close();
         calcifer.close();
     }
