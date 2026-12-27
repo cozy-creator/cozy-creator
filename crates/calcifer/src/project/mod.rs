@@ -277,6 +277,8 @@ pub(crate) struct Project {
     measuring: Mutex<Option<bool>>,
     /// Its walk and its chats' calls as they go, stopped if its folder is opened elsewhere (`stop`).
     tasks: Mutex<Tasks>,
+    /// Held by the one that stops it (`stop`).
+    stopping: Mutex<()>,
     /// Its folder, open: where that is now tells it, moved, from a copy (`copied_from`). None of an encrypted one's.
     place: Option<std::fs::File>,
     /// Tells the walker something was asked.
@@ -501,6 +503,14 @@ impl Projects {
     }
 
     fn found(&self, api: &Arc<Api>, named: &str) -> Result<Arc<Project>, Refusal> {
+        match self.found_now(api, named) {
+            // It was moved just then: found where it is now, if it was opened there.
+            Err(Refusal(error)) if error.code == crate::private_io::MOVED_AWAY => self.found_now(api, named),
+            found => found,
+        }
+    }
+
+    fn found_now(&self, api: &Arc<Api>, named: &str) -> Result<Arc<Project>, Refusal> {
         if let Some(project) = self.open_now(named) {
             return Ok(project);
         }
@@ -514,7 +524,7 @@ impl Projects {
             return Err(Refusal(Error::new(Kind::NotFound, "project_unknown", said).next("cozy open")));
         }
         // Opened for a call: used now, which the index lists by.
-        api.calcifer.store().project_opened(&project.id, &identity(&project.folder.dir).1, &project.root, Some(now_ms()), Some(&project.code))?;
+        api.calcifer.store().project_opened_while(&project.id, &project.root, Some(now_ms()), Some(&project.code), &|| project.in_place()).map_err(|error| Refusal(not_opened(error)))?;
         used_now(api, &project.id);
         Ok(project)
     }
@@ -604,26 +614,42 @@ impl Projects {
     /// The project in `dir` (canonical), opened if it isn't, given its id and name and recorded in the index; its walk goes on when
     /// one is owed. It stays open while the answer is held.
     fn open(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Arc<Project>, Error> {
+        let loaded = self.load(api, dir)?;
+        self.take(api, loaded)
+    }
+
+    fn load(&self, api: &Arc<Api>, dir: &FsPath) -> Result<Loaded, Error> {
         let root = vault::logical(&vault::real(dir));
         vault::recover_opening(&root)?;
         let mount_id = vault::mount_identity(&root);
         let physical = current_view(&root)?;
         let dir = physical.as_path();
         self.let_go_replaced(api, dir)?;
-        let (folder, Identified { id, name, code, key }) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
+        let place = Place::of(dir);
+        let (folder, identified) = tokio::task::block_in_place(|| Folder::open_with(dir, api.machines.hubs.home(), |folder| {
             folder.knows(&api.packages);
-            let identified = identify_loaded(api, dir, folder)?;
+            let identified = identify_loaded(api, folder, &place)?;
             let id = &identified.id;
             // Open somewhere else: its folder was moved here, since a copy has an id of its own by now.
-            let moved = self.open.lock().expect("projects lock").get(id).and_then(Weak::upgrade)
-                .filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
+            let moved = {
+                let open = self.open.lock().expect("projects lock");
+                // Asked with the turn held that an open where it is now needs: that one goes on, and stops this one.
+                place.or_moved()?;
+                open.get(id).and_then(Weak::upgrade)
+            }.filter(|open| open.root != root || open.mount_id != mount_id || open.folder.dir != dir);
             if let Some(open) = moved && let Err(error) = stop(api, &open) { warn!("a project: its work where it was before its folder moved hasn't stopped: {}", error.code); }
             Ok(identified)
-        }))?;
+        })).map_err(|error| place.why(error))?;
+        Ok(Loaded { place, mount_id, folder, identified })
+    }
+
+    fn take(&self, api: &Arc<Api>, loaded: Loaded) -> Result<Arc<Project>, Error> {
+        let Loaded { place, mount_id, folder, identified: Identified { id, name, code, key } } = loaded;
+        let (dir, root) = (place.dir.as_path(), place.root.clone());
         IDENTITIES.lock().expect("identities lock").insert(dir.to_owned(), (id.clone(), name));
         crate::events::project_opened(dir);
-        crate::runs::files::leave(&id, Some(dir));
         let mut open = self.open.lock().expect("projects lock");
+        place.or_moved()?;
         let file = db_file(dir);
         let project = match open.get(&id).and_then(Weak::upgrade)
             .filter(|project| project.root == root && project.mount_id == mount_id && project.folder.dir == dir && project.db_file == file) {
@@ -653,6 +679,7 @@ impl Projects {
                     sums: tokio::sync::watch::Sender::default(),
                     measuring: Mutex::new(None),
                     tasks: Mutex::default(),
+                    stopping: Mutex::default(),
                     place,
                     asked: Notify::new(),
                     canceled: Notify::new(),
@@ -680,6 +707,7 @@ impl Projects {
             }
         };
         drop(open);
+        crate::runs::files::leave(&project.id, Some(dir));
         // Calcifer finds its journal while anything holds it open.
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
@@ -758,6 +786,35 @@ impl Located {
     }
 }
 
+/// A project's folder as an open comes to it, taken before its database is opened. Moved while that goes on, the project may be open where it
+/// is now before this open ends: then this one writes nothing of it, and takes nothing's place.
+struct Place { dir: PathBuf, root: PathBuf, project: bool, sealed: bool, file: Option<(u64, u64)> }
+
+impl Place {
+    fn of(dir: &FsPath) -> Self {
+        let root = vault::logical(dir);
+        Self { dir: dir.to_owned(), project: Folder::is_project(dir), sealed: vault::has_keybag(&root), root, file: db_file(dir) }
+    }
+
+    /// Whether what was there then still is.
+    fn still(&self) -> bool {
+        let sealed = vault::has_keybag(&self.root);
+        let same = || Folder::is_project(&self.dir) && db_file(&self.dir) == self.file;
+        // A view stays for a while though its folder is gone.
+        if self.dir != self.root { sealed && same() } else { sealed == self.sealed && (sealed || same()) }
+    }
+
+    fn or_moved(&self) -> Result<(), Error> {
+        if self.still() { Ok(()) } else { Err(not_opened(crate::store::StoreError::ProjectMoved)) }
+    }
+
+    /// `error` as whoever asked hears it: of a project that went while it was read, only that.
+    fn why(&self, error: Error) -> Error { if self.project { self.or_moved().err().unwrap_or(error) } else { error } }
+}
+
+/// A project read and known by its id, before it's open to others.
+struct Loaded { place: Place, mount_id: Option<vault::MountIdentity>, folder: Folder, identified: Identified }
+
 /// Which file `dir`'s project.db is: its device and inode. Elsewhere none: Windows can't delete a database a process has open.
 fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -826,7 +883,10 @@ pub(crate) fn readable(api: &Api, id: &str) -> bool {
 /// Where project `id` was, if its folder is gone: it leaves the index as `indexed` lets it go. None while it's there, or can't be told.
 pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
     match api.calcifer.store().known_project(id) {
-        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => let_go(api, std::slice::from_ref(&entry.id)).ok().map(|()| entry.path),
+        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => {
+            let gone = (entry.id, entry.path);
+            let_go(api, std::slice::from_ref(&gone)).is_ok_and(|left| left).then_some(gone.1)
+        }
         _ => None,
     }
 }
@@ -840,11 +900,15 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
 
 /// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
 /// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
-/// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.
-fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
-    api.calcifer.store().projects_gone(ids).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    went(api, ids);
-    Ok(())
+/// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
+/// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
+fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
+    let store = api.calcifer.store();
+    let left = store.projects_gone(gone).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    let all = left.len() == gone.len();
+    // One that was opened somewhere else while the index let it go is followed there.
+    went(api, &left.into_iter().filter(|id| !matches!(store.known_project(id), Ok(Some(_)))).collect::<Vec<_>>());
+    Ok(all)
 }
 
 /// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
@@ -873,8 +937,9 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
         }
     }).map(|entry| entry.id.clone()).collect();
     let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| stuck.contains(&entry.id) || vault::keeps_index(&entry.path));
-    if !gone.is_empty() {
-        let_go(api, &gone.into_iter().map(|entry| entry.id).collect::<Vec<_>>())?;
+    // One that was moved and opened there since this began is looked for again, where it is now.
+    if !gone.is_empty() && !let_go(api, &gone.into_iter().map(|entry| (entry.id, entry.path)).collect::<Vec<_>>())? {
+        return indexed(api);
     }
     // An earlier Calcifer may have opened one of its own folders: its row stays, unlisted and unopened.
     here.retain(|entry| !own_folder(&entry.path));
@@ -1378,27 +1443,29 @@ fn identify(api: &Api, dir: &FsPath) -> Result<Identified, Error> {
     if !path.is_file() {
         return Err(Folder::not_a_project(dir));
     }
+    let place = Place::of(dir);
     let mut conn = db::open(&path)?;
     let _turn = copy_turn(api, dir, db::identity(&conn))?;
     let kept = db::identity(&conn);
     let code = db::meta(&conn, "code");
     let keys = db::keys(&conn);
     let review = db::key_review(&conn);
-    identify_with(api, dir, kept, code, keys, review, |keep| match keep {
+    identify_with(api, dir, kept, code, keys, review, &|| place.still(), |keep| match keep {
         Keep::Identity { id, name, code } => db::set_identity(&mut conn, &path, id, name, Some(code)),
         Keep::Key { key, fresh } => db::set_key_now(&conn, &path, key, fresh).map(drop),
     })
 }
 
-fn identify_loaded(api: &Api, dir: &FsPath, folder: &Folder) -> Result<Identified, Error> {
+fn identify_loaded(api: &Api, folder: &Folder, place: &Place) -> Result<Identified, Error> {
+    let dir = place.dir.as_path();
     let _turn = copy_turn(api, dir, folder.canonical_identity()?)?;
-    identify_with(api, dir, folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?, |keep| match keep {
+    identify_with(api, dir, folder.canonical_identity()?, folder.public_code()?, folder.keys()?, folder.key_review()?, &|| place.still(), |keep| match keep {
         Keep::Identity { id, name, code } => folder.set_identity(id, name, code),
         Keep::Key { key, fresh } => folder.set_key_now(key, fresh).map(drop),
     })
 }
 
-fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
+fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_code: Option<String>, kept_keys: Vec<String>, review: bool, still: &dyn Fn() -> bool, mut keep: impl FnMut(Keep<'_>) -> Result<(), Error>) -> Result<Identified, Error> {
     let store = api.calcifer.store();
     // Not a view whose project is locked: it would pass for a copy of it, and be given another id.
     let logical = vault::of_a_project(dir)?;
@@ -1426,11 +1493,13 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
     };
     // Moved here by hand: its row says so in one write, before what's on its way to it hears that it left, and asks where it is.
     let known = store.known_project(&id).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    if !encrypted && let Some(was) = known.filter(|was| was.path != logical && !vault::keeps_index(&was.path)) && store.project_moved(&was.path, &logical).is_ok() {
+    if !encrypted && still() && let Some(was) = known.filter(|was| was.path != logical && !vault::keeps_index(&was.path)) && store.project_moved(&was.path, &logical).is_ok() {
         went(api, std::slice::from_ref(&id));
     }
     // Its name is its folder's (cl-1097): the index lists it so, and a folder renamed, here or by hand, renames it.
     let name = unique_name(api, &id, dir, folder_name(&logical))?;
+    // Or it would take itself, where it is now, for its original, and be given another id there.
+    if !still() { return Err(not_opened(crate::store::StoreError::ProjectMoved)); }
     if let Some((original, at)) = copy_of {
         let said = format!("{} is a copy of {original} ({}), so Cozy opened it as a separate project called {name}.", logical.display(), at.display());
         crate::private_io::diagnose(dir, || said.clone());
@@ -1447,7 +1516,7 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
         }),
         None => kept_code.clone(),
     };
-    let code = reserve_code(store, &id, &name, &logical, wanted.as_deref())?;
+    let code = store.project_opened_while(&id, &logical, None, wanted.as_deref(), still).map_err(not_opened)?;
     if encrypted { vault::keep_code(&logical, &code)?; }
     if kept.as_ref() != Some(&(id.clone(), name.clone())) || kept_code.as_deref() != Some(&code) {
         keep(Keep::Identity { id: &id, name: &name, code: &code })?;
@@ -1494,14 +1563,18 @@ pub(crate) fn left(api: &Api, id: &str) {
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
 /// its walk and its chats' calls. Its machines go on with its runs. `project_busy`: its database is still in use where it was.
-fn stop(api: &Api, open: &Project) -> Result<(), Error> {
+/// Several may find it there at once: one stops it, the others wait for that, and none takes anything from what has opened since.
+fn stop(api: &Api, open: &Arc<Project>) -> Result<(), Error> {
+    let _one = open.stopping.lock().expect("stopping lock");
+    let still = api.projects.open.lock().expect("projects lock").get(&open.id).is_some_and(|now| now.as_ptr() == Arc::as_ptr(open));
+    if !still { return Ok(()); }
     left(api, &open.id);
     open.stops();
-    api.projects.lingering.lock().expect("lingering lock").remove(&open.id);
+    api.projects.lingering.lock().expect("lingering lock").retain(|_, held| !Arc::ptr_eq(&held.project, open));
     crate::events::release_project_readers(&open.id);
     crate::events::project_closed(&open.id);
     open.folder.close_connections(false, Instant::now() + vault::LOCK_DRAIN)?;
-    api.projects.open.lock().expect("projects lock").remove(&open.id);
+    api.projects.open.lock().expect("projects lock").retain(|_, now| now.as_ptr() != Arc::as_ptr(open));
     Ok(())
 }
 
@@ -1531,10 +1604,16 @@ fn refuse_own_folder(dir: &FsPath) -> Result<(), Error> {
 /// The index reserves the code atomically. If recording it in project.db fails, the next open
 /// recovers the index's assignment before answering with a public URL.
 fn reserve_code(store: &crate::store::Store, id: &str, name: &str, dir: &FsPath, preferred: Option<&str>) -> Result<String, Error> {
-    store.project_opened(id, name, dir, None, preferred).map_err(|error| match error {
+    store.project_opened(id, name, dir, None, preferred).map_err(not_opened)
+}
+
+/// Why the index doesn't have a project as it was opened.
+fn not_opened(error: crate::store::StoreError) -> Error {
+    match error {
         crate::store::StoreError::ProjectCode(message) => Error::new(Kind::Conflict, "project_code_conflict", message),
+        crate::store::StoreError::ProjectMoved => crate::private_io::moved_away("This project's folder was moved as Cozy opened it there. Open it where it is now."),
         other => Error::internal("calcifer_store", other.to_string()),
-    })
+    }
 }
 
 /// `wanted`, or the first of `wanted_2`, `wanted_3`, … no other project in the index has, in any case: what `-p` names it by. The
@@ -2231,6 +2310,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         let name = folder_name(&path);
         tokio::task::block_in_place(|| create_new(&api, &path, &name, open.starter, open.passphrase.take(), engine.as_ref())).map_err(Refusal)?
     };
+    let place = Place::of(&dir);
     // A project nothing reads is only identified: the call that reads it opens it. One open, maybe where it was before it moved, is
     // opened here.
     let unread = match dir.join(db::DB).is_file() {
@@ -2250,7 +2330,7 @@ async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum
         }
     };
     let opened = opened(id, code, key, &dir);
-    api.calcifer.store().project_opened(&opened.id, &opened.name, &dir, Some(now_ms()), Some(&opened.code))?;
+    api.calcifer.store().project_opened_while(&opened.id, &dir, Some(now_ms()), Some(&opened.code), &|| place.still()).map_err(|error| Refusal(not_opened(error)))?;
     used_now(&api, &opened.id);
     let next = vec!["cozy open".into()];
     let response = Json(Opened { next, said, recovery_secret, ..opened }).into_response();
@@ -2317,7 +2397,8 @@ pub(crate) fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Re
     // Its code and key are in it from its first moment. The index has them first, and keeps a folder that's changing.
     let _changing = vault::Converting::begin(&canonical);
     new_database_with(&canonical, written, |conn, part| {
-        identify_with(api, &canonical, Some((id, name)), None, vec![], false, |keep| match keep {
+        // Its database has its name only once it's whole.
+        identify_with(api, &canonical, Some((id, name)), None, vec![], false, &|| true, |keep| match keep {
             Keep::Identity { id, name, code } => db::set_identity(conn, part, id, name, Some(code)),
             Keep::Key { key, fresh } => db::set_key(conn, part, key, fresh),
         }).map(drop)
@@ -6634,7 +6715,9 @@ impl Walk {
 
     /// The ready jobs, as many as there is room for, each given its turn; whether there were any.
     async fn turns<'a>(&'a self, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<bool, Error> {
-        if !self.project.walker.lock().expect("walker lock").graph.has_ready() {
+        // A render joins the walk on its own task. What it brings during this round has its turn in the next, with a plan that knows it (cl-1788).
+        let ready: HashSet<usize> = self.project.walker.lock().expect("walker lock").graph.ready(usize::MAX).into_iter().collect();
+        if ready.is_empty() {
             return Ok(false);
         }
         // Their quotes wait for their packages' installs off this turn: each has its turn once its quote is in (owner, cl-973). A
@@ -6651,7 +6734,7 @@ impl Walk {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, .. } = &mut *walker;
             let names = self.names_now(names);
-            for id in graph.take_ready(usize::MAX) {
+            for id in graph.take_ready(&ready) {
                 let (key, ask_id, node, kind, asset) = {
                     let job = &graph.jobs[id];
                     (job.key.clone(), job.ask.clone(), job.node, job.kind, job.asset.clone())
@@ -7038,8 +7121,8 @@ impl Walk {
     /// where the folder opens next.
     fn in_place(&self) -> Result<(), Error> {
         if self.project.in_place() { return Ok(()); }
-        let root = &self.project.root;
-        left(&self.host.api(), &self.project.id);
+        let (root, api) = (&self.project.root, self.host.api());
+        if !api.calcifer.open_elsewhere(&RunOwner::of(&self.project, &api.calcifer)) { left(&api, &self.project.id); }
         Err(Error::new(Kind::Conflict, "project_moved", format!("{} isn't in {} any more. Its render goes on once you open it where it is now.", folder_name(root), root.parent().unwrap_or(root).display())))
     }
 

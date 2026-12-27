@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use api::error::{Error, Kind};
 use axum::{Json, body::Bytes, extract::{Path, Query, State}, http::HeaderMap};
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use super::{
     Doc, Read, binder, db, format, history, identify, made_new, migrate, new_database, new_database_with, state,
@@ -17,8 +18,11 @@ pub(super) fn build_test_api(root: &std::path::Path) -> std::sync::Arc<crate::ap
     home.open().unwrap();
     std::fs::create_dir_all(home.calcifer()).unwrap();
     let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
+    // A Hub of its own, where nothing answers, and the same one when its folder is opened again: what a test says of a model
+    // (`fit::weighs`) is kept by Hub, for all tests at once.
+    let of = Sha256::digest(root.as_os_str().as_encoded_bytes());
     let config = api::config::Config {
-        hub_url: api::config::Origin::parse("http://127.0.0.1:9").unwrap(),
+        hub_url: api::config::Origin::parse(&format!("http://127.{}.{}.{}:9", of[0], of[1], of[2])).unwrap(),
         machine: api::config::MachineConfig { root: Some(root.join("engine")), visible_devices: Some(String::new()), ..Default::default() },
         ..Default::default()
     };

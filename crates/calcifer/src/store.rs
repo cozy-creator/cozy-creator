@@ -194,6 +194,8 @@ pub(crate) enum StoreError {
     ProjectCode(String),
     #[error("{0}")]
     ProjectKey(String),
+    #[error("a project's folder was moved as it was opened there")]
+    ProjectMoved,
     #[error("Calcifer's store could not flush its journal: {0}")]
     Flush(std::io::Error),
 }
