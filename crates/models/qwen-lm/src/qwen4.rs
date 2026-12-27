@@ -64,8 +64,6 @@ pub struct Qwen4PleConfig {
     #[serde(default = "default_qwen4_eos_id")]
     pub eos_token_id: u32,
     #[serde(default)]
-    pub image_token_id: Option<u32>,
-    #[serde(default)]
     pub layer_multipliers: Vec<u64>,
     #[serde(default)]
     pub head_offsets: Vec<u64>,
@@ -333,9 +331,6 @@ impl Qwen4Config {
                     .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
                     .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
                     .unwrap_or(default_qwen4_eos_id()),
-                image_token_id: opt_u32(ple_obj, "image_token_id")
-                    .or_else(|| opt_u32(text_obj, "image_token_id"))
-                    .or_else(|| opt_u32(root_obj, "image_token_id")),
                 layer_multipliers,
                 head_offsets,
                 head_vocab_sizes: opt_u64_vec(ple_obj, "head_vocab_sizes"),
@@ -367,9 +362,6 @@ impl Qwen4Config {
                     .or_else(|| opt_u32_or_first(text_obj, "eos_token_id"))
                     .or_else(|| opt_u32_or_first(root_obj, "eos_token_id"))
                     .unwrap_or(default_qwen4_eos_id()),
-                image_token_id: opt_u32(text_obj, "ple_image_token_id")
-                    .or_else(|| opt_u32(text_obj, "image_token_id"))
-                    .or_else(|| opt_u32(root_obj, "image_token_id")),
                 layer_multipliers,
                 head_offsets,
                 head_vocab_sizes: opt_u64_vec(text_obj, "ple_head_vocab_sizes"),
@@ -760,7 +752,8 @@ pub fn ple_ngram_hash_exact_u64(
 /// Host-resident Qwen4 PLE n-gram table gather (0 B GPU VRAM): computes exact 64-bit prime n-gram
 /// row indices over `history_ids[..cursor] ++ token_ids` and reads only those rows, times the table's
 /// scale, as `[seq_len, n_heads * embd_dim]` of `ctx.dtype` (compatible with `FastGraphInput::Host`
-/// CUDA-graph replay).
+/// CUDA-graph replay). A picture's and a video's tokens are looked up under their own ids, as Transformers does; llama.cpp has only the
+/// picture's, as it reads a video as pictures.
 fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     let ple = ctx.payload.and_then(|p| p.downcast_ref::<Qwen4PleConfig>()).ok_or_else(|| AuthorError::InvalidOp {
         op: "qwen4::gather_ple_bytes".into(),
@@ -771,29 +764,11 @@ fn gather_qwen4_ple_bytes(ctx: &HostTableCtx<'_>) -> AuthorResult<Vec<u8>> {
     let tail_keep = ple.ngram_size.saturating_sub(1);
     let prefix_len = ctx.cursor.min(ctx.history_ids.len());
     let tail_start = prefix_len.saturating_sub(tail_keep);
-    // Match `llama.cpp` `qwen4exp.cpp:117-119, 1648-1655`: every image/video media embedding
-    // position hashes as `img_tok = ple_image_token_id != 0 ? ple_image_token_id : ple_eos`.
-    let img_tok = ple
-        .image_token_id
-        .filter(|&id| id != 0)
-        .unwrap_or(ple.eos_token_id);
     let mut scratch = Vec::with_capacity((prefix_len - tail_start) + seq_len);
-    for (offset, &tok) in ctx.history_ids[tail_start..prefix_len].iter().enumerate() {
-        let is_media = ctx.history_kinds.get(tail_start + offset) == Some(&TokenKind::Vision);
-        scratch.push(if is_media { img_tok } else { tok });
-    }
+    scratch.extend_from_slice(&ctx.history_ids[tail_start..prefix_len]);
     let mut flat_rows: Vec<usize> = Vec::with_capacity(seq_len * n_heads);
     for (idx, &tok) in ctx.token_ids.iter().enumerate() {
-        let eff_tok = if idx < ctx.valid_rows {
-            if ctx.token_kinds.get(idx) == Some(&TokenKind::Vision) {
-                img_tok
-            } else {
-                tok
-            }
-        } else {
-            ple.eos_token_id
-        };
-        scratch.push(eff_tok);
+        scratch.push(if idx < ctx.valid_rows { tok } else { ple.eos_token_id });
         let rows = ple_ngram_hash_exact_u64(
             &scratch,
             ple.ngram_size,
@@ -1515,7 +1490,6 @@ mod tests {
                 conv_kernel: 4,
                 dilation: None,
                 eos_token_id: 248_044,
-                image_token_id: Some(248_056),
                 layer_multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
                 head_offsets: (0..16).map(|h| h * 10_000_000).collect(),
                 head_vocab_sizes: vec![10_000_000; 16],
@@ -1573,168 +1547,49 @@ mod tests {
         assert_eq!(h_cut, h_ref);
     }
 
+    /// The rows are what Transformers' `Qwen4ExpTextNGramEmbedding` looks up for the same ids: `input_ids` as they are, so a video's under
+    /// `<|video_pad|>` (cr-725).
     #[test]
-    fn qwen4_ple_host_gather_substitutes_image_token_id_for_media_and_falls_back_to_eos() {
-        // cr-672 [P1-3]: Every image/video media token (`TokenKind::Vision`) must hash as
-        // `img_tok = if ple.image_token_id != 0 { ple.image_token_id } else { ple.eos_token_id }`,
-        // both inside the current chunk AND in the history tail across chunk boundaries!
+    fn a_videos_tokens_are_looked_up_under_their_own_number() {
         let store = CheckpointWeightStore::new();
-        let embd_dim = 2usize;
-        let table_rows = 64usize;
-        let mut table = vec![0.0_f32; table_rows * embd_dim];
-        for r in 0..table_rows {
-            table[r * embd_dim] = r as f32;
-            table[r * embd_dim + 1] = (r as f32) * 0.5;
-        }
-        store
-            .insert_f32("model", "per_layer_token_embd.weight", [table_rows, embd_dim], &table)
-            .unwrap();
-
-        let make_ple = |image_token_id: Option<u32>| {
-            std::sync::Arc::new(Qwen4PleConfig {
-                layers: vec![1],
-                ngram_size: 3,
-                heads_per_ngram: 1,
-                embd_dim,
-                conv_kernel: 4,
-                dilation: None,
-                eos_token_id: 248_044,
-                image_token_id,
-                layer_multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
-                head_offsets: vec![0, 32],
-                head_vocab_sizes: vec![32, 32],
-            })
+        let rows: Vec<f32> = (0..64).map(|row| row as f32).collect();
+        store.insert_f32("model", "per_layer_token_embd.weight", [64, 1], &rows).unwrap();
+        let ple = Qwen4PleConfig {
+            layers: vec![1],
+            ngram_size: 3,
+            heads_per_ngram: 1,
+            embd_dim: 1,
+            conv_kernel: 4,
+            dilation: None,
+            eos_token_id: 248_044,
+            layer_multipliers: vec![23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071],
+            head_offsets: vec![0, 32],
+            head_vocab_sizes: vec![32, 32],
         };
-
-        let gather = |ple: &std::sync::Arc<Qwen4PleConfig>,
-                      hist_ids: &[u32],
-                      hist_kinds: &[TokenKind],
-                      cursor: usize,
-                      tok_ids: &[u32],
-                      tok_kinds: &[TokenKind]| {
-            let payload: std::sync::Arc<dyn std::any::Any + Send + Sync> =
-                std::sync::Arc::<Qwen4PleConfig>::clone(ple);
-            let ctx = HostTableCtx {
+        let looked_up = |ids: &[u32], from: usize| -> Vec<f32> {
+            let bytes = gather_qwen4_ple_bytes(&HostTableCtx {
                 resolver: &store,
                 role: "model",
-                payload: Some(payload.as_ref()),
+                payload: Some(&ple),
                 tag: "qwen4_ple",
                 cols: ple.concat_dim(),
                 dtype: DType::F32,
-                history_ids: hist_ids,
-                history_kinds: hist_kinds,
-                cursor,
-                token_ids: tok_ids,
-                token_kinds: tok_kinds,
-                valid_rows: tok_ids.len(),
-            };
-            gather_qwen4_ple_bytes(&ctx).unwrap()
-        };
-
-        let image_pad = 248_056u32;
-        let video_pad = 248_057u32;
-        let vision_start = 248_053u32;
-        let vision_end = 248_054u32;
-
-        // 1. With `ple.image_token_id = Some(248_056)`: `<|video_pad|>` media rows and the
-        //    `ngram_size - 1 = 2` following text tokens MUST hash identically to `<|image_pad|>`,
-        //    both in a single chunk and when split right after the video pad!
-        let ple_img = make_ple(Some(image_pad));
-        let vid_ids = [vision_start, video_pad, video_pad, vision_end, 42, 77];
-        let img_ids = [vision_start, image_pad, image_pad, vision_end, 42, 77];
-        let kinds = [
-            TokenKind::Special,
-            TokenKind::Vision,
-            TokenKind::Vision,
-            TokenKind::Special,
-            TokenKind::Text,
-            TokenKind::Text,
-        ];
-        let got_vid = gather(&ple_img, &[], &[], 0, &vid_ids, &kinds);
-        let got_img = gather(&ple_img, &[], &[], 0, &img_ids, &kinds);
-        assert_eq!(
-            got_vid, got_img,
-            "<|video_pad|> media span + trailing text must hash identically to ple.image_token_id"
-        );
-        // Cross-chunk tail check: chunk 2 starts right after the two `<|video_pad|>` tokens.
-        let chunk2_vid = gather(&ple_img, &vid_ids, &kinds, 3, &vid_ids[3..], &kinds[3..]);
-        let chunk2_img = gather(&ple_img, &img_ids, &kinds, 3, &img_ids[3..], &kinds[3..]);
-        assert_eq!(chunk2_vid, chunk2_img);
-        assert_eq!(
-            chunk2_vid,
-            got_vid[3 * ple_img.concat_dim() * 4..],
-            "cross-chunk history_kinds must preserve ple.image_token_id substitution"
-        );
-
-        // 2. With `ple.image_token_id == Some(0)` or `None`: media positions fall back to
-        //    `ple.eos_token_id` (matching `llama.cpp` `qwen4exp.cpp:117-119, 1648-1655`).
-        let eos = 248_044u32;
-        let eos_ids = [vision_start, eos, eos, vision_end, 42, 77];
-        let all_text = [TokenKind::Text; 6];
-        for fallback_img_id in [Some(0), None] {
-            let ple_fb = make_ple(fallback_img_id);
-            let got_fb = gather(&ple_fb, &[], &[], 0, &vid_ids, &kinds);
-            let got_eos = gather(&ple_fb, &[], &[], 0, &eos_ids, &all_text);
-            assert_eq!(
-                got_fb, got_eos,
-                "ple.image_token_id={fallback_img_id:?} must fall back to ple.eos_token_id on media rows"
-            );
-        }
-    }
-
-    #[test]
-    fn qwen4_nested_ple_config_falls_back_image_token_id_to_text_and_root() {
-        let base_ple = |extra_ple: &str, text_img: Option<u32>, root_img: Option<u32>| {
-            let mut text_obj = serde_json::json!({
-                "vocab_size": 248320,
-                "hidden_size": 2048,
-                "num_hidden_layers": 4,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 2,
-                "head_dim": 256,
-                "linear_num_value_heads": 32,
-                "linear_value_head_dim": 128,
-                "num_experts": 8,
-                "num_experts_per_tok": 2,
-                "ple": {
-                    "layers": [1],
-                    "ngram_size": 3,
-                    "heads_per_ngram": 1,
-                    "layer_multipliers": [23703573157769u64, 20109073645365u64, 8052911324071u64],
-                    "head_offsets": [0u64, 10000000u64],
-                    "head_vocab_sizes": [10000000u64, 10000000u64]
-                }
+                history_ids: ids,
+                cursor: from,
+                token_ids: &ids[from..],
+                valid_rows: ids.len() - from,
             });
-            if !extra_ple.is_empty() {
-                let extra: serde_json::Value = serde_json::from_str(extra_ple).unwrap();
-                for (k, v) in extra.as_object().unwrap() {
-                    text_obj["ple"][k] = v.clone();
-                }
-            }
-            if let Some(id) = text_img {
-                text_obj["image_token_id"] = serde_json::json!(id);
-            }
-            let mut root = serde_json::json!({ "text_config": text_obj });
-            if let Some(id) = root_img {
-                root["image_token_id"] = serde_json::json!(id);
-            }
-            Qwen4Config::from_hf_config_json(&serde_json::to_vec(&root).unwrap()).unwrap()
+            bytes.unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
         };
-
-        // 1. Explicit `ple.image_token_id` wins over `text_config` and root.
-        let c1 = base_ple(r#"{"image_token_id": 248099}"#, Some(248056), Some(248055));
-        assert_eq!(c1.ple.as_ref().unwrap().image_token_id, Some(248099));
-
-        // 2. Omitted in nested `ple` falls back to `text_config.image_token_id`.
-        let c2 = base_ple("", Some(248056), Some(248055));
-        assert_eq!(c2.ple.as_ref().unwrap().image_token_id, Some(248056));
-
-        // 3. Omitted in both nested `ple` and `text_config` falls back to root `image_token_id`.
-        let c3 = base_ple("", None, Some(248055));
-        assert_eq!(c3.ple.as_ref().unwrap().image_token_id, Some(248055));
-
-        // 4. Omitted everywhere yields `None`.
-        let c4 = base_ple("", None, None);
-        assert_eq!(c4.ple.as_ref().unwrap().image_token_id, None);
+        let (start, image, video, end) = (248_053, 248_056, 248_057, 248_054);
+        let clip = [start, video, video, end, 42, 77];
+        let rows: [f32; 12] = [1.0, 53.0, 24.0, 44.0, 12.0, 63.0, 11.0, 36.0, 20.0, 59.0, 7.0, 61.0];
+        assert_eq!(looked_up(&clip, 0), rows);
+        // The words after a clip look back at it, from the next chunk too.
+        assert_eq!(looked_up(&clip, 3), rows[6..]);
+        assert_eq!(
+            looked_up(&[start, image, image, end, 42, 77], 0),
+            [1.0, 53.0, 1.0, 53.0, 0.0, 51.0, 30.0, 54.0, 20.0, 60.0, 7.0, 61.0]
+        );
     }
 }
