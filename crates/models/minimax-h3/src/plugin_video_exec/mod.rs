@@ -41,7 +41,7 @@ use strassen_media::splice::{SpliceAt, splice_video};
 use strassen_media::video::slice_stereo_audio_for_frame_range;
 use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::{
-    DistributedMp4Sink, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
+    DistributedMp4Sink, FramesOfClip, TiledVaeOomPolicy, TiledVaePlan, decode_tiled_distributed,
     decode_tiled_distributed_to_mp4,
 };
 use strassen_model::{
