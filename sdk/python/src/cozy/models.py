@@ -1350,6 +1350,7 @@ class Qwen3AskRequest(TypedDict, total=False):
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
     tools: Mapping[str, JsonValue] | None
+    system_after: str
     draft_policy: str | None
 
 
@@ -1458,6 +1459,7 @@ class Qwen35AskRequest(TypedDict, total=False):
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
     tools: Mapping[str, JsonValue] | None
+    system_after: str
     draft_policy: str | None
 
 
@@ -1579,6 +1581,7 @@ class Qwen4AskRequest(TypedDict, total=False):
     video_end: float | None
     schema: Mapping[str, JsonValue] | None
     tools: Mapping[str, JsonValue] | None
+    system_after: str
     draft_policy: str | None
 
 

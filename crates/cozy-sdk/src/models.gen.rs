@@ -1206,6 +1206,9 @@ pub struct Qwen3AskRequest {
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
+    /// Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -1408,6 +1411,9 @@ pub struct Qwen35AskRequest {
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
+    /// Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }
@@ -1634,6 +1640,9 @@ pub struct Qwen4AskRequest {
     /// Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<BTreeMap<String, Value>>,
+    /// Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_after: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_policy: Option<String>,
 }

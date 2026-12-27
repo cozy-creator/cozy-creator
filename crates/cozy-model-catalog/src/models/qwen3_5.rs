@@ -65,6 +65,9 @@ pub struct AskInput {
     /// "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here.
     #[cozy(type_json = OPT_JSON_MAP_TYPE_JSON)]
     pub tools: Option<Value>,
+    /// Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are.
+    #[cozy(default = "", max_length = 1048576, prose, advanced)]
+    pub system_after: String,
     #[cozy(advanced)]
     pub draft_policy: Option<String>,
 }

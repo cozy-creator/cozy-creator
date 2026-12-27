@@ -49,6 +49,7 @@ macro_rules! ask_req {
             prompts: &i.prompts,
             messages: &i.messages,
             system: &i.system,
+            system_after: &i.system_after,
             thinking: i.thinking,
             reasoning_effort: i.reasoning_effort.as_deref(),
             max_tokens: i.max_tokens,
@@ -77,6 +78,7 @@ macro_rules! caption_ask_req {
             prompts: &i.prompts,
             messages: &[],
             system: &i.system,
+            system_after: "",
             thinking: i.thinking,
             reasoning_effort: i.reasoning_effort.as_deref(),
             max_tokens: Some(i.max_tokens),
@@ -613,7 +615,7 @@ mod tests {
         };
         let picture = |n: usize| format!("sha256:{}", format!("{n:x}").repeat(64));
         let read = |plan: &LlmResolvedPlan, default: Option<&str>| {
-            let (system, asked) = opened(&plan.system, default, None, &plan.conversations[0], |_| {
+            let (system, asked) = opened(&plan.system, &plan.system_after, default, None, &plan.conversations[0], |_| {
                 Ok((1024, 576))
             })
             .unwrap();

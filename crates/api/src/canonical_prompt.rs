@@ -349,6 +349,20 @@ pub fn resolve_prompt_guide(package: &str, interface: Option<&Interface>) -> Opt
     (!rules.is_empty()).then(|| rules.to_owned())
 }
 
+/// Fallback Markdown prompting guide used when neither the caller nor the target model supplies one.
+pub const DEFAULT_FALLBACK_GUIDE: &str = "\
+You write and format prompts for generative image and video models.\n\
+Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N):\n\
+- When `media` is empty (text-to-image / text-to-video): if the user's draft is brief, expand concrete, visually helpful details (framing, lighting, atmosphere, textures, and natural environment) that fulfill the user's premise, while strictly preserving any explicit medium/style, restraint words (`minimalist`, `empty`, `clean`), and exact quoted text (never drifting stylized art into photorealism or adding clutter to minimalist scenes).\n\
+- When `media` is non-empty (image editing / multi-reference): stay strictly grounded in what is visible in the attached media plus only the changes the user requested, preserving every `media[].label` verbatim without dropping any attached media or inventing unrequested props, outfits, or text.\n\
+Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
+
+/// What a rewriter that isn't Cozy's is sent as its guide: `package`'s, or the one for any, and the content rule.
+pub fn guide_for_others(package: &str, interface: Option<&Interface>) -> String {
+    let guide = resolve_prompt_guide(package, interface).unwrap_or_else(|| DEFAULT_FALLBACK_GUIDE.to_owned());
+    format!("{}\n\n{}", guide.trim_end(), cozy_plugin_spec::content_rule::FOR_REWRITERS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

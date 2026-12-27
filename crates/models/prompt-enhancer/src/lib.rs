@@ -15,6 +15,7 @@
 #![deny(unused_variables)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+mod asking;
 pub mod divide;
 pub mod image_cap;
 pub mod official;
@@ -27,20 +28,19 @@ use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
 use api::param_inference::{
     InferableParamSpec, sanitize_param_value, strip_markdown_fence,
 };
-use cozy_model_catalog::models::{prompt_enhancer, qwen3_5, qwen4};
+use cozy_model_catalog::models::prompt_enhancer;
 use cozy_plugin_spec::StagedInputs;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen::prelude::*;
-use strassen_model::child_call::{
-    ChildCallEnvelope, ChildCallResponse, LlmAskChildOp, build_child_model_override,
-    has_child_spool, llm_ask_child_op, llm_ask_schema_hash,
-};
+use strassen_model::child_call::{ChildCallResponse, build_child_model_override, has_child_spool};
 use strassen_model::{
     EntrypointPrepareHints, Result as ModelResult, STAGED_INPUTS_RESOURCE_KEY,
     TypedEntrypointPackage, TypedPrepareCtx,
 };
 
+use asking::{Question, ask};
+pub use asking::{qwen3_5_ask_schema_hash, qwen4_ask_schema_hash};
 pub use image_cap::{
     CappedImage, ENHANCE_IMAGE_MAX_EDGE, SavedChildFile, cap_image_file, cap_image_for_child,
 };
@@ -86,19 +86,6 @@ impl WireSchema for EnhanceOutput {
         })
     }
 }
-
-/// Exact wire-schema compatibility hash matching `qwen_lm::qwen4_ops::ASK`.
-pub fn qwen4_ask_schema_hash() -> u64 {
-    llm_ask_schema_hash::<qwen4::AskInput>("_/qwen4")
-}
-
-/// Exact wire-schema compatibility hash matching `qwen_lm::qwen3_5_ops::ASK`.
-pub fn qwen3_5_ask_schema_hash() -> u64 {
-    llm_ask_schema_hash::<qwen3_5::AskInput>("_/qwen3.5")
-}
-
-const QWEN4_ASK_OP: LlmAskChildOp = llm_ask_child_op("_/qwen4", qwen4_ask_schema_hash);
-const QWEN3_5_ASK_OP: LlmAskChildOp = llm_ask_child_op("_/qwen3.5", qwen3_5_ask_schema_hash);
 
 /// Prepared staged image paths extracted once at prepare/resolve time.
 #[derive(Clone, Debug, Default)]
@@ -370,9 +357,8 @@ pub mod ops {
             let wrong = best.as_ref().map(|(_, wrong)| wrong.clone()).unwrap_or_default();
             let mut payload = divide::asked(&input.prompt, &input.segments, &input.pictures, &wrong);
             payload.insert("seed".into(), attempt.into());
-            let env = ChildCallEnvelope::new(Value::Object(payload))
-                .with_models(build_child_model_override("model", checkpoint, &[]));
-            let reply = req.spawn(QWEN4_ASK_OP, env).await?;
+            let models = build_child_model_override("model", checkpoint, &[]);
+            let reply = ask(req, Question { target: "qwen4/ask", payload, models, saved: vec![], says_content_rule: false }).await?;
             let read = check_finish_reason(reply.finish_reason.as_deref()).map_err(|why| why.to_string())
                 .and_then(|()| divide::answered(reply.raw_text(), &input.prompt, input.segments.len(), &input.pictures));
             match read {
@@ -556,19 +542,14 @@ pub mod ops {
             }
             api::builtins::plain_sampling(plan.target, &mut payload);
 
-            let env = ChildCallEnvelope::new(Value::Object(payload))
-                .with_models(build_child_model_override("model", &plan.checkpoint, &plan.loras))
-                .with_saved(saved_files);
-            let resp = match plan.target {
-                "qwen3.5/ask" | "_/qwen3.5/ask" => req.spawn(QWEN3_5_ASK_OP, env).await?,
-                "qwen4/ask" | "_/qwen4/ask" => req.spawn(QWEN4_ASK_OP, env).await?,
-                other => {
-                    return Err(AuthorError::InvalidOp {
-                        op: "official_enhancer_unsupported_target".into(),
-                        detail: format!("unsupported official rewriter target {other:?}"),
-                    });
-                }
+            let question = Question {
+                target: plan.target,
+                payload,
+                models: build_child_model_override("model", &plan.checkpoint, &plan.loras),
+                saved: saved_files,
+                says_content_rule: plan.says_content_rule,
             };
+            let resp = ask(req, question).await?;
             check_finish_reason(resp.finish_reason.as_deref())?;
             let raw = resp.raw_text();
             if api::think::has_unclosed_think_block(raw) {
@@ -694,10 +675,14 @@ pub mod ops {
                     );
                     payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
                 }
-                let env = ChildCallEnvelope::new(Value::Object(payload.clone()))
-                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
-                    .with_saved(saved_files.clone());
-                match usable(&canonical, &req.spawn(QWEN4_ASK_OP, env).await?, &inferable_specs) {
+                let question = Question {
+                    target: "qwen4/ask",
+                    payload: payload.clone(),
+                    models: build_child_model_override("model", &checkpoint, &input.loras),
+                    saved: saved_files.clone(),
+                    says_content_rule: false,
+                };
+                match usable(&canonical, &ask(req, question).await?, &inferable_specs) {
                     Ok((prompt, params)) => {
                         return Ok(EnhanceOutput {
                             prompt,
@@ -815,6 +800,20 @@ mod tests {
         std::result::Result<Value, strassen_model::ModelError>,
         Vec<CapturedChildCall>,
     ) {
+        run_with_mock("enhance", ENHANCE.schema_hash(), input_json, staged, spool_dir, child_response)
+    }
+
+    fn run_with_mock(
+        function: &str,
+        schema_hash: u64,
+        input_json: Value,
+        staged: StagedInputs,
+        spool_dir: PathBuf,
+        child_response: Value,
+    ) -> (
+        std::result::Result<Value, strassen_model::ModelError>,
+        Vec<CapturedChildCall>,
+    ) {
         let pkg = package();
         assert!(pkg.is_weightless(), "prompt-enhancer must be weightless");
 
@@ -823,8 +822,8 @@ mod tests {
             ops_reg.register(entry).expect("register enhance");
         }
         let hints = pkg
-            .prepare_invocation("enhance", input_json, &PrepareMeta::default(), Some(&staged))
-            .expect("prepare enhance");
+            .prepare_invocation(function, input_json, &PrepareMeta::default(), Some(&staged))
+            .expect("prepared");
 
         let dispatcher = MockAskDispatcher::new(child_response);
         let mut harness = LocalRunHarness::new()
@@ -845,8 +844,8 @@ mod tests {
                 &mut env,
                 &ops_reg,
                 "_/prompt-enhancer",
-                "enhance",
-                Some(ENHANCE.schema_hash()),
+                function,
+                Some(schema_hash),
                 &hints,
                 Default::default(),
                 &extra,
@@ -977,6 +976,42 @@ mod tests {
             trunc_err.is_err(),
             "enhance must reject finish_reason=length"
         );
+    }
+
+    /// Every model, also one that's new in the catalogue, by both kinds of rewriter, with and without a picture, asked once and asked again;
+    /// and the dividing of a long shot. Only H3-Image's own rewriter is told by its makers' checkpoint alone.
+    #[test]
+    fn every_rewriter_is_told_the_content_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let picture = json!({"slot": 1, "kind": "image", "asset": format!("sha256:{}", "1".repeat(64))});
+        let run = |function: &str, hash, input: Value| run_with_mock(function, hash, input, StagedInputs::new(), dir.path().to_path_buf(), json!({"texts": [""], "finish_reason": "stop"})).1;
+        let told = |call: &CapturedChildCall| call.payload["payload"]["system_after"] == cozy_plugin_spec::content_rule::FOR_REWRITERS;
+        let mut own = std::collections::BTreeSet::new();
+        let targets = cozy_model_catalog::ALL_SPECS.iter().flat_map(|spec| spec.entrypoints.iter().map(move |entry| format!("{}/{}", spec.id, entry.name)));
+        for target in targets.chain(["acme/another/generate".to_owned()]) {
+            for mode in ["qwen4", "official"] {
+                for media in [json!([]), json!([picture])] {
+                    let calls = run("enhance", ENHANCE.schema_hash(), json!({"prompt": "a barn in snow", "mode": mode, "target_model": target, "media": media}));
+                    assert!(!calls.is_empty(), "{target}, {mode}");
+                    for call in calls.iter().filter(|call| !told(call)) {
+                        assert_eq!(call.payload["payload"].get("system"), None, "{target}, {mode}");
+                        own.insert(target.clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(own.into_iter().collect::<Vec<_>>(), ["_/minimax-h3-image/generate"]);
+        // As Calcifer sends it, its checkpoint named; another one brings other instructions.
+        let slots = cozy_model_catalog::models::minimax_h3_image::SPEC.slots;
+        let stock = slots.iter().find(|slot| slot.name == "expander").and_then(|slot| slot.default_ref).unwrap();
+        let named = run("enhance", ENHANCE.schema_hash(), json!({"prompt": "a barn in snow", "mode": "official", "target_model": "minimax-h3-image/generate", "checkpoint": stock}));
+        assert!(!named.is_empty() && !named.iter().any(told));
+        let another = run("enhance", ENHANCE.schema_hash(), json!({"prompt": "a barn in snow", "mode": "official", "target_model": "minimax-h3-image/generate", "checkpoint": "acme/expander@1.0.0"}));
+        assert!(!another.is_empty() && another.iter().all(told));
+        let divided = run("divide", DIVIDE.schema_hash(), json!({"prompt": "A dog runs along a beach.", "segments": [{"start_s": 0.0, "end_s": 15.0}, {"start_s": 15.0, "end_s": 30.0}]}));
+        assert_eq!((divided.len(), divided.iter().all(told)), (2, true));
+        // A new function here belongs in this test.
+        assert_eq!(prompt_enhancer::SPEC.entrypoints.iter().map(|entry| entry.name).collect::<Vec<_>>(), ["enhance", "divide"]);
     }
 
     #[test]

@@ -2,19 +2,12 @@
 //! (`cl-1454`, moved out of `crates/calcifer/src/enhance.rs` in `cl-1496`).
 
 use api::canonical_prompt::CanonicalPrompt;
+pub use api::canonical_prompt::DEFAULT_FALLBACK_GUIDE;
 use cozy_plugin_spec::{
     ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat,
     SlotSpec, ph3_upsampler::edits_picture_1,
 };
 use serde_json::{Map, Value};
-
-/// Fallback Markdown prompting guide used when neither the caller nor the target model supplies one.
-pub const DEFAULT_FALLBACK_GUIDE: &str = "\
-You write and format prompts for generative image and video models.\n\
-Given a JSON request with `prompt` and optional ordered `media` slots (plus attached images in slot order 1..N):\n\
-- When `media` is empty (text-to-image / text-to-video): if the user's draft is brief, expand concrete, visually helpful details (framing, lighting, atmosphere, textures, and natural environment) that fulfill the user's premise, while strictly preserving any explicit medium/style, restraint words (`minimalist`, `empty`, `clean`), and exact quoted text (never drifting stylized art into photorealism or adding clutter to minimalist scenes).\n\
-- When `media` is non-empty (image editing / multi-reference): stay strictly grounded in what is visible in the attached media plus only the changes the user requested, preserving every `media[].label` verbatim without dropping any attached media or inventing unrequested props, outfits, or text.\n\
-Output ONLY the final prompt text with no headings, markdown fences, or commentary.";
 
 /// Default Qwen-4 checkpoint derived from `cozy_model_catalog::models::qwen4::SPEC`.
 pub fn default_qwen4_checkpoint() -> &'static str {
@@ -77,6 +70,8 @@ pub struct OfficialPlan {
     pub thinking: bool,
     pub stop: Vec<String>,
     pub unwrap: NativeOutputUnwrapSpec,
+    /// Its instructions hold the content rule already ([`NativeRewriterSpec::says_content_rule`]).
+    pub says_content_rule: bool,
 }
 
 fn find_slot<'a>(spec: &'a ModelSpec, entrypoint: Option<&str>, leaf: &str) -> Option<&'a SlotSpec> {
@@ -134,6 +129,12 @@ pub fn resolve_official_plan(
         }
     }
 
+    let own = nr.slots_for(has_images).iter().find_map(|want| {
+        let slot = find_slot(spec, entrypoint.as_deref(), want)?;
+        let default_ref = slot.default_ref?.trim();
+        (!default_ref.is_empty())
+            .then(|| api::model_ref::with_components(default_ref, slot.components))
+    });
     let checkpoint = if let Some(ov) = checkpoint_override.map(str::trim).filter(|s| !s.is_empty())
     {
         let matched_slot = nr
@@ -142,16 +143,11 @@ pub fn resolve_official_plan(
             .find_map(|want| find_slot(spec, entrypoint.as_deref(), want));
         api::model_ref::with_components(ov, matched_slot.map_or(&[], |slot| slot.components))
     } else {
-        nr.slots_for(has_images)
-            .iter()
-            .find_map(|want| {
-                let slot = find_slot(spec, entrypoint.as_deref(), want)?;
-                let default_ref = slot.default_ref?.trim();
-                (!default_ref.is_empty())
-                    .then(|| api::model_ref::with_components(default_ref, slot.components))
-            })
+        own.clone()
             .ok_or_else(|| format!("official prompt enhancer slot is unavailable for {target}"))?
     };
+    // Another checkpoint brings other instructions, or none.
+    let says_content_rule = nr.says_content_rule && own.as_ref() == Some(&checkpoint);
 
     let loras = loras_override.to_vec();
 
@@ -189,6 +185,7 @@ pub fn resolve_official_plan(
         thinking: nr.thinking.unwrap_or(false),
         stop: nr.stop.iter().map(|s| (*s).to_owned()).collect(),
         unwrap: nr.unwrap,
+        says_content_rule,
     })
 }
 

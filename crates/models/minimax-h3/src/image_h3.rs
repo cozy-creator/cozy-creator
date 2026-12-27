@@ -1499,6 +1499,10 @@ mod pe_asset_tests {
             &[(1024, 576), (800, 800)],
         );
         assert!(edit_sys.contains(H3_IMAGE_PE_XHIGH_PREAMBLE));
+        // Its spec says so (`says_content_rule`), so it isn't told again.
+        for system in [&t2i_sys, &edit_sys] {
+            assert!(system.contains(cozy_plugin_spec::content_rule::NOBODY));
+        }
         assert!(edit_sys.contains("Depict exactly what the User Editing Instruction asks for"));
         assert!(edit_usr.starts_with(
             "Verbatim Edit task header.\nReference Image Count:\n2 input image(s), labeled <Picture 1> through <Picture 2>."
@@ -1521,6 +1525,7 @@ mod pe_asset_tests {
             },
         ]);
         let (opened_sys, opened_conv) = strassen_model::opened(
+            "",
             "",
             None,
             Some(fmt.as_ref()),

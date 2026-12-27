@@ -600,6 +600,8 @@ pub struct NativeRewriterSpec {
     pub stop: &'static [&'static str],
     /// Response unwrapper applied on completion.
     pub unwrap: NativeOutputUnwrapSpec,
+    /// Its instructions hold [`crate::content_rule::NOBODY`] already, so it isn't said to it again.
+    pub says_content_rule: bool,
 }
 
 impl NativeRewriterSpec {
@@ -626,6 +628,7 @@ impl NativeRewriterSpec {
         thinking: Some(false),
         stop: &[],
         unwrap: NativeOutputUnwrapSpec::None,
+        says_content_rule: false,
     };
 
     /// Whether this native rewriter applies to `entrypoint` (not listed in `excluded_entrypoints`).

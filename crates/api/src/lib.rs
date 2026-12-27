@@ -46,6 +46,7 @@ pub mod tree;
 pub mod update;
 pub mod yaml;
 
+pub use cozy_plugin_spec::content_rule;
 pub use cozy_plugin_spec::{
     AcceleratorBackend, ConcurrencyMode, EntrypointCapabilities,
 };

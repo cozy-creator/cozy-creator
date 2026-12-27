@@ -773,7 +773,7 @@ pub(crate) fn build_enhancer_input(
 /// Returns the Markdown guide forwarded to the enhancer package for `mode`:
 /// - For external `.wasm` drop-in enhancers (`EnhancerMode::Custom`), always resolves the full
 ///   `PROMPT_GUIDE.md` (TensorHub override or built-in catalog guide) because third-party packages
-///   do not embed `cozy-model-catalog`.
+///   do not embed `cozy-model-catalog`, and the content rule, which Cozy's own says itself.
 /// - For built-in `_/prompt-enhancer/enhance`, only forwards a TensorHub override or non-built-in
 ///   guide so built-in models resolve directly from the package's embedded catalog.
 fn resolve_guide_for_mode(
@@ -782,7 +782,7 @@ fn resolve_guide_for_mode(
     interface: Option<&Interface>,
 ) -> Option<String> {
     if matches!(mode, EnhancerMode::Custom(_)) {
-        return resolve_prompt_guide(package, interface);
+        return Some(::api::canonical_prompt::guide_for_others(package, interface));
     }
     resolve_guide_override(package, interface)
 }
@@ -1649,6 +1649,10 @@ mod tests {
         let custom_guide = resolve_guide_for_mode(&custom_mode, builtin.package, Some(&iface))
             .expect("custom enhancer must receive built-in PROMPT_GUIDE.md");
         assert!(custom_guide.contains("<Picture 1>"));
+        // And the content rule, also for a model without a guide, which gets the one for any.
+        assert!(custom_guide.contains(::api::content_rule::NOBODY));
+        let any = resolve_guide_for_mode(&custom_mode, "acme/another", None).unwrap();
+        assert!(any.starts_with(::api::canonical_prompt::DEFAULT_FALLBACK_GUIDE) && any.contains(::api::content_rule::NOBODY));
     }
 
     /// A negative prompt that names only a box that's gone is bound to nothing: the rewriter isn't told the name instead.

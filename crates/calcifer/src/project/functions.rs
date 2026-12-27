@@ -207,14 +207,14 @@ pub(super) fn theirs(tools: &mut Value) -> Vec<Value> {
     listed.map(|listed| listed.retain(|held| !held.is_string())).and_then(|()| tools["functions"].as_array().cloned()).unwrap_or_default()
 }
 
-/// `payload`, a chat box's call of its model, which takes the fields `accepts`, as every chat on a canvas sends it: where it is, before its
-/// own System text, and Cozy's functions before its app's. Which of Cozy's those are: none if its model calls no functions, nor one that its
+/// `payload`, a chat box's call of its model, which takes the fields `accepts`, as every chat on a canvas sends it: where it is and the content
+/// rule, before its own System text, and Cozy's functions before its app's. Which of Cozy's those are: none if its model calls no functions, nor one that its
 /// app has another of by that name. When no person asked (`asked`), it never has to call something, or it would never end.
 pub(super) fn offered(payload: &mut Map<String, Value>, accepts: &BTreeSet<String>, asked: bool) -> BTreeSet<String> {
     let calls = accepts.contains(FIELD);
     if accepts.contains(SYSTEM) {
         let own = payload.get(SYSTEM).and_then(Value::as_str).unwrap_or_default().trim();
-        let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
+        let said = [HERE, if calls { ABLE } else { UNABLE }, MATERIAL, ::api::content_rule::FOR_CHATS, own].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n\n");
         payload.insert(SYSTEM.into(), said.into());
     }
     if !calls {

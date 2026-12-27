@@ -334,6 +334,7 @@ pub const SPEC: ModelSpec = ModelSpec {
             // Empty `system` instructs the LLM runtime to load each enhancer checkpoint's own
             // embedded `system_prompt.txt` verbatim (cl-1432 / QP-4), passing the user's draft
             // unmodified without Cozy-injected addenda (Owner decision, 2026-12-23).
+            // The content rule that every rewriter is told follows it (cl-1813).
             system_t2i: NativeSystemPrompt::Static(""),
             system_i2i: NativeSystemPrompt::Static(""),
             user_t2i: NativeUserFormat::PlainDraft,

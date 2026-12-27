@@ -141,6 +141,9 @@ pub struct PlanMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmResolvedPlan {
     pub system: String,
+    /// Said after the instructions in effect ([`opened`]).
+    #[serde(default)]
+    pub system_after: String,
     /// One conversation per requested answer, each ending with a `user` turn, or what calls returned.
     pub conversations: Vec<Vec<PlanMessage>>,
     pub batch_output: bool,
@@ -327,12 +330,29 @@ pub fn placed(files: Vec<PlanPart>, text: &str) -> Vec<PlanPart> {
     parts
 }
 
-/// Resolve the effective `(system_prompt, conversation)` for one request item.
+/// Resolve the effective `(system_prompt, conversation)` for one request item, `after` behind the instructions in effect.
 ///
 /// When `system` is empty, applies an optional checkpoint-bundled [`CheckpointTurnFormatter`] to the
 /// first question, read again as it was as the conversation goes on, if it has no text before files (placing attached files at any
 /// [`MEDIA_MARKER`] emitted by the formatter), or falls back to `default_system`.
 pub fn opened<'a>(
+    system: &'a str,
+    after: &'a str,
+    default_system: Option<&'a str>,
+    prompt_formatter: Option<&dyn CheckpointTurnFormatter>,
+    conversation: &'a [PlanMessage],
+    size: impl Fn(&PlanPart) -> strassen::prelude::Result<(u32, u32)>,
+) -> strassen::prelude::Result<(Cow<'a, str>, Cow<'a, [PlanMessage]>)> {
+    let (system, conversation) = in_effect(system, default_system, prompt_formatter, conversation, size)?;
+    let system = match (system.trim().is_empty(), after.is_empty()) {
+        (_, true) => system,
+        (true, false) => after.into(),
+        (false, false) => format!("{}\n\n{after}", system.trim_end()).into(),
+    };
+    Ok((system, conversation))
+}
+
+fn in_effect<'a>(
     system: &'a str,
     default_system: Option<&'a str>,
     prompt_formatter: Option<&dyn CheckpointTurnFormatter>,
@@ -558,6 +578,7 @@ pub async fn run_llm_plan(
 
         let (system, conversation) = opened(
             &plan.system,
+            &plan.system_after,
             default_system_prompt.as_deref(),
             prompt_formatter.as_deref(),
             conversation,
@@ -1147,6 +1168,8 @@ pub struct LlmAskRequest<'a> {
     pub prompts: &'a [Value],
     pub messages: &'a [Value],
     pub system: &'a str,
+    /// Said after `system`, or after the checkpoint's own instructions where that is empty.
+    pub system_after: &'a str,
     pub thinking: bool,
     pub reasoning_effort: Option<&'a str>,
     pub max_tokens: Option<i64>,
@@ -1207,6 +1230,7 @@ pub fn build_llm_ask_plan(
     )?;
     let plan = LlmResolvedPlan {
         system,
+        system_after: req.system_after.trim().to_owned(),
         conversations,
         batch_output: req.batch_output,
         thinking: req.thinking,
@@ -1247,6 +1271,7 @@ pub fn build_llm_prompt_turn_plan(
     }
     let plan = LlmResolvedPlan {
         system: whole_system(req.system.to_owned(), said),
+        system_after: String::new(),
         conversations: vec![turns],
         batch_output: false,
         thinking: req.thinking,
@@ -1410,6 +1435,8 @@ mod tests {
         messages: Vec<Value>,
         #[cozy(default = "")]
         system: String,
+        #[cozy(default = "")]
+        system_after: String,
         #[cozy(default = false)]
         thinking: bool,
         reasoning_effort: Option<String>,
@@ -1479,6 +1506,7 @@ mod tests {
             prompts: &i.prompts,
             messages: &i.messages,
             system: &i.system,
+            system_after: &i.system_after,
             thinking: i.thinking,
             reasoning_effort: i.reasoning_effort.as_deref(),
             max_tokens: i.max_tokens,
@@ -1716,7 +1744,7 @@ mod tests {
             }
         }
         let conv = user_message(vec![img("img0"), txt("red barn")]);
-        let (sys, asked) = opened("", Some("Fallback"), Some(&MockFormatter), &conv, |_| {
+        let (sys, asked) = opened("", "", Some("Fallback"), Some(&MockFormatter), &conv, |_| {
             Ok((1024, 576))
         })
         .unwrap();
@@ -1736,7 +1764,7 @@ mod tests {
             call: String::new(),
         });
         going_on.extend(user_message(vec![txt("make it night")]));
-        let (sys, read) = opened("", None, Some(&MockFormatter), &going_on, |_| {
+        let (sys, read) = opened("", "", None, Some(&MockFormatter), &going_on, |_| {
             Ok((1024, 576))
         })
         .unwrap();
@@ -1747,6 +1775,7 @@ mod tests {
         // Explicit system overrides both checkpoint formatter and default_system_prompt.
         let (sys2, asked2) = opened(
             "Caller System",
+            "",
             Some("Fallback"),
             Some(&MockFormatter),
             &conv,
@@ -1757,8 +1786,22 @@ mod tests {
         assert_eq!(asked2.as_ref(), conv.as_slice());
 
         // Without formatter, empty system inherits default_system_prompt.
-        let (sys3, _) = opened("", Some("Fallback"), None, &conv, |_| Ok((0, 0))).unwrap();
+        let (sys3, _) = opened("", "", Some("Fallback"), None, &conv, |_| Ok((0, 0))).unwrap();
         assert_eq!(sys3, "Fallback");
+
+        // Whichever is in effect stays word for word, with what's to be said after it behind, and the question is asked the same.
+        let formatter: Option<&dyn CheckpointTurnFormatter> = Some(&MockFormatter);
+        for (system, default, formatter, said) in [
+            ("Caller System\n", Some("Fallback"), formatter, "Caller System\n\nRULE"),
+            ("", Some("Fallback"), formatter, "Mock System\n\nRULE"),
+            ("", Some("Fallback"), None, "Fallback\n\nRULE"),
+            ("", None, None, "RULE"),
+        ] {
+            let read = |after| opened(system, after, default, formatter, &conv, |_| Ok((1024, 576))).unwrap();
+            let ((heard, asked), (_, before)) = (read("RULE"), read(""));
+            assert_eq!(heard, said);
+            assert_eq!(asked, before);
+        }
     }
 
     /// A question answered in JSON is said again as it was asked, its schema with it.

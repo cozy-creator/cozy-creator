@@ -1500,6 +1500,7 @@ fn a_box_lists_only_its_apps_functions() {
     assert_eq!(names, all().into_iter().map(str::to_owned).collect());
     let said = bare["system"].as_str().unwrap();
     assert!(said.contains("the canvas of Cozy Creator") && said.contains("with your functions"), "{said}");
+    assert!(said.contains(::api::content_rule::NOBODY), "{said}");
     // One saved before now, with some of Cozy's, all of them or none, sends the same.
     for functions in [json!([]), json!(["look_at"]), json!(["look_at", "gone"])] {
         assert_eq!(offered(json!({"system": " ", "tools": {"functions": functions}}), &both, true).1, bare);
@@ -1516,6 +1517,7 @@ fn a_box_lists_only_its_apps_functions() {
     // A model that calls none is told so, and one that takes no System text is sent what it takes.
     let (names, talks) = offered(json!({}), &["system"], true);
     assert!(names.is_empty() && talks.get("tools").is_none() && talks["system"].as_str().unwrap().contains("can't call functions"), "{talks}");
+    assert!(talks["system"].as_str().unwrap().contains(::api::content_rule::NOBODY), "{talks}");
     assert_eq!(offered(json!({"prompt": "Hi"}), &[], true), (BTreeSet::new(), json!({"prompt": "Hi"})));
 }
 

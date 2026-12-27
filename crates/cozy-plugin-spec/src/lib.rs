@@ -10,6 +10,7 @@
 #![deny(unreachable_pub)]
 
 pub mod assets;
+pub mod content_rule;
 mod error;
 mod output;
 pub mod ph3_upsampler;

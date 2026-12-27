@@ -256,6 +256,7 @@ pub const SPEC: ModelSpec = ModelSpec {
                 aspect_key: Some("target_aspect_ratio"),
                 ratio_follow_key: Some("aspect_ratio"),
             },
+            says_content_rule: true,
             ..NativeRewriterSpec::DEFAULT
         }),
     },

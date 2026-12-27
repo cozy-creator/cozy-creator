@@ -1140,6 +1140,8 @@ export interface Qwen3AskRequest {
   schema?: Record<string, JsonValue> | null;
   /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
+  /** Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are. */
+  system_after?: string;
   draft_policy?: string | null;
 }
 
@@ -1215,6 +1217,8 @@ export interface Qwen35AskRequest {
   schema?: Record<string, JsonValue> | null;
   /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
+  /** Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are. */
+  system_after?: string;
   draft_policy?: string | null;
 }
 
@@ -1297,6 +1301,8 @@ export interface Qwen4AskRequest {
   schema?: Record<string, JsonValue> | null;
   /** Functions the model may call, and whether it may: `{"functions": [{"name", "description", "parameters", "strict"}], "choice": "auto" | "none" | "required" | "closed" (it reads of them and can call none), "allowed": [names], "parallel": true}`. The result's `items` hold its `calls`; nothing runs them here. */
   tools?: Record<string, JsonValue> | null;
+  /** Said after the instructions in effect: `system`, or the checkpoint's own where that is empty, which so stay as they are. */
+  system_after?: string;
   draft_policy?: string | null;
 }
 
