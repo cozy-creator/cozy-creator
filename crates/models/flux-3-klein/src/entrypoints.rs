@@ -15,7 +15,6 @@ use qwen_lm::qwen3_vl::{self, hf_hidden_state_to_tap};
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
 use strassen::prelude::*;
-use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::vae::autoencoder_kl_net::{
     AutoencoderKlConfig, decode_flux2_tokens_adaptive, encode_flux2_rgb_adaptive,
     mount_autoencoder_kl_slot,
@@ -1008,6 +1007,7 @@ fn build_klein_layout(
     let steps = bounded_steps(spec.common.steps, default_steps(&meta.variant_name, spec.common.turbo), FLUX3_BASE_MAX_STEPS as i64)?;
     let guidance_scale = image_guidance(spec.common.guidance, default_guidance(&meta.variant_name, spec.common.turbo))?;
     let upscale_denoise = spec.common.upscale.then_some(denoise);
+    const DEFAULT_TEXT_TOKEN_BUDGET: u32 = 512;
     Ok(planned.finish(spec.common, ImageDitPlanExtras {
         effective_prompt, steps, guidance_scale: Some(guidance_scale), denoise, upscale_denoise,
         text_tokens: DEFAULT_TEXT_TOKEN_BUDGET, edit_preserve, single_ref_crop_box,

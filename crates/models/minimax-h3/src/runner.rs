@@ -76,44 +76,6 @@ pub fn detect_outlier_key_blocks(
     flags
 }
 
-#[inline]
-fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
-    if ops.dtype(v)? != target {
-        ops.cast(v, target)
-    } else {
-        Ok(v)
-    }
-}
-
-/// Apply `ops.linear` / `ops.linear_bias` casting `x` to match the stored dense weight dtype
-/// when a checkpoint stores boundary projections (`proj_in`, `proj_out`, `audio_proj_*`,
-/// `pdd_proj_out.*`) in strict `F32` while internal blocks run in `BF16`.
-pub fn linear_auto_cast<'g>(
-    ops: &Ops<'g>,
-    name: &str,
-    x: Value<'g>,
-    out_features: usize,
-    bias_mode: BiasMode,
-) -> AuthorResult<Value<'g>> {
-    let x_dt = ops.dtype(x)?;
-    let w_dt = match ops.weight_encoding(&format!("{name}.weight"))? {
-        WeightEncoding::F32 => DType::F32,
-        WeightEncoding::Bf16 => DType::Bf16,
-        WeightEncoding::F16 => DType::Fp16,
-        _ => x_dt,
-    };
-    let x_in = if x_dt != w_dt {
-        ops.cast(x, w_dt)?
-    } else {
-        x
-    };
-    match bias_mode {
-        BiasMode::None => ops.linear(name, x_in, out_features),
-        BiasMode::Required => ops.linear_bias(name, x_in, out_features),
-        BiasMode::Optional => ops.linear_opt_bias(name, x_in, out_features),
-    }
-}
-
 /// Apply a dynamic FP32 step head `(w [out_dim, H], b [out_dim])` via `cuBLASLt` `ops.bmm_nt` +
 /// `ops.expand` + `ops.add`, keeping the 50-block DiT `GraphFingerprint` 100% invariant across
 /// PDD-8 / PDD-6 steps (0 pinned-weight evictions and 100% CUDA Graphlet cache hit!).
@@ -123,7 +85,7 @@ pub fn dynamic_linear_f32<'g>(
     w_f32: Value<'g>,
     b_f32: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    let x_f32 = cast_if_needed(ops, x, DType::F32)?;
+    let x_f32 = ops.cast_if_needed(x, DType::F32)?;
     let mm = ops.bmm_nt(x_f32, w_f32)?;
     let sh = ops.shape(mm)?;
     let b_exp = ops.expand(b_f32, &sh)?;
@@ -208,31 +170,15 @@ fn forward_h3_adaln_time_embed_with_out_dtype<'g>(
     temb_out_dtype: DType,
 ) -> AuthorResult<(Value<'g>, Value<'g>)> {
     let te = ops.sub("time_embedder");
-    let sin_f32 = cast_if_needed(ops, sinusoid, DType::F32)?;
-    let l1 = linear_auto_cast(
-        &te,
-        "linear_1",
-        sin_f32,
-        cfg.time_embed_hidden_dim as usize,
-        BiasMode::Required,
-    )?;
-    let h1 = ops.silu(cast_if_needed(ops, l1, DType::F32)?)?;
-    let l2 = linear_auto_cast(
-        &te,
-        "linear_2",
-        h1,
-        cfg.time_embed_dim as usize,
-        BiasMode::Required,
-    )?;
-    let temb_silu_f32 = ops.silu(cast_if_needed(ops, l2, DType::F32)?)?;
-    let temb_silu = cast_if_needed(ops, temb_silu_f32, temb_out_dtype)?;
-    let norm_out_raw = linear_auto_cast(
-        &ops.sub("norm_out"),
-        "linear",
-        temb_silu,
-        2 * cfg.hidden_size as usize,
-        BiasMode::Required,
-    )?;
+    let sin_f32 = ops.cast_if_needed(sinusoid, DType::F32)?;
+    let l1 = te.linear_bias_auto_cast("linear_1", sin_f32, cfg.time_embed_hidden_dim as usize)?;
+    let h1 = ops.silu(ops.cast_if_needed(l1, DType::F32)?)?;
+    let l2 = te.linear_bias_auto_cast("linear_2", h1, cfg.time_embed_dim as usize)?;
+    let temb_silu_f32 = ops.silu(ops.cast_if_needed(l2, DType::F32)?)?;
+    let temb_silu = ops.cast_if_needed(temb_silu_f32, temb_out_dtype)?;
+    let norm_out_raw = ops
+        .sub("norm_out")
+        .linear_bias_auto_cast("linear", temb_silu, 2 * cfg.hidden_size as usize)?;
     Ok((temb_silu, norm_out_raw))
 }
 
@@ -244,13 +190,8 @@ pub fn forward_h3_adaln_block_proj<'g>(
     blk_idx: usize,
     temb_silu: Value<'g>,
 ) -> AuthorResult<Value<'g>> {
-    linear_auto_cast(
-        &ops.sub(format!("transformer_blocks.{blk_idx}.adaln_proj")),
-        "linear",
-        temb_silu,
-        cfg.adaln_out_dim() as usize,
-        BiasMode::Required,
-    )
+    ops.sub(format!("transformer_blocks.{blk_idx}.adaln_proj"))
+        .linear_bias_auto_cast("linear", temb_silu, cfg.adaln_out_dim() as usize)
 }
 
 /// Per-step execution policy for the shared 50-block MiniMax-H3 DiT stack.
@@ -723,8 +664,8 @@ pub(crate) fn project_h3_modality_velocity_f32<'g>(
     if let Some((w, b)) = pdd_head {
         dynamic_linear_f32(ops, norm_h, w, b)
     } else {
-        let pred = linear_auto_cast(ops, proj_name, norm_h, out_dim, BiasMode::Required)?;
-        cast_if_needed(ops, pred, DType::F32)
+        let pred = ops.linear_bias_auto_cast(proj_name, norm_h, out_dim)?;
+        ops.cast_if_needed(pred, DType::F32)
     }
 }
 
@@ -750,25 +691,22 @@ pub fn forward_h3_project_static_rows<'g>(
 ) -> AuthorResult<Value<'g>> {
     let h = cfg.hidden_size as usize;
     let refined_text = match text_embeds {
-        Some(t) => Some(cast_if_needed(
-            ops,
+        Some(t) => Some(ops.cast_if_needed(
             forward_h3_token_refiner(ops, cfg, t)?,
             act_dtype,
         )?),
         None => None,
     };
     let cond_v_h = match cond_video_f32 {
-        Some(cv) => Some(cast_if_needed(
-            ops,
-            linear_auto_cast(ops, "proj_in", cv, h, BiasMode::Required)?,
+        Some(cv) => Some(ops.cast_if_needed(
+            ops.linear_bias_auto_cast("proj_in", cv, h)?,
             act_dtype,
         )?),
         None => None,
     };
     let cond_a_h = match cond_audio_f32 {
-        Some(ca) => Some(cast_if_needed(
-            ops,
-            linear_auto_cast(ops, "audio_proj_in", ca, h, BiasMode::Required)?,
+        Some(ca) => Some(ops.cast_if_needed(
+            ops.linear_bias_auto_cast("audio_proj_in", ca, h)?,
             act_dtype,
         )?),
         None => None,
@@ -895,16 +833,16 @@ pub(crate) fn pack_h3_ref2va_step_inputs<'g>(
         detail: msg.into(),
     };
     let tv_h = if target_video_len > 0 {
-        let p = linear_auto_cast(ops, "proj_in", video_state_f32, h, BiasMode::Required)?;
-        Some(cast_if_needed(ops, p, act_dtype)?)
+        let p = ops.linear_bias_auto_cast("proj_in", video_state_f32, h)?;
+        Some(ops.cast_if_needed(p, act_dtype)?)
     } else {
         None
     };
     let ta_h = if target_audio_len > 0 {
         let a_in = audio_state_f32
             .ok_or_else(|| missing("audio_state_f32 required when target_audio_len > 0"))?;
-        let p = linear_auto_cast(ops, "audio_proj_in", a_in, h, BiasMode::Required)?;
-        Some(cast_if_needed(ops, p, act_dtype)?)
+        let p = ops.linear_bias_auto_cast("audio_proj_in", a_in, h)?;
+        Some(ops.cast_if_needed(p, act_dtype)?)
     } else {
         None
     };

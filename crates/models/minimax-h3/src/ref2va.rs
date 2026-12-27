@@ -1923,14 +1923,14 @@ pub trait GaussianRng {
 
 #[derive(Debug, Clone)]
 pub struct DeterministicNormalRng {
-    inner: strassen_components::fixture::DeterministicNormalRng,
+    inner: strassen::noise::DeterministicNormalRng,
     pub trace: Vec<(String, Vec<usize>)>,
 }
 
 impl DeterministicNormalRng {
     pub fn new(seed: u64) -> Self {
         Self {
-            inner: strassen_components::fixture::DeterministicNormalRng::with_offset_seed(seed),
+            inner: strassen::noise::DeterministicNormalRng::with_offset_seed(seed),
             trace: Vec::new(),
         }
     }

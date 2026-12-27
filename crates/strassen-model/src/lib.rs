@@ -5,8 +5,8 @@
 //! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `varena`, `serde`,
 //!   `serde_json`, and `thiserror` — **ZERO `cozy-runtime`, `strassen-components`, or
 //!   model-crate dependency!**
-//! - Exposes declarative [`EntrypointPackage`], [`HostAuthorSession`], [`InvocationEnv`],
-//!   [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
+//! - Exposes declarative [`TypedEntrypointPackage`], [`child_call`], [`HostAuthorSession`],
+//!   [`InvocationEnv`], [`ExecOutcome`], [`TextEncoderService`], and [`WeightSlots`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -14,6 +14,7 @@
 pub mod adapters;
 pub mod author_host;
 pub mod boundary;
+pub mod child_call;
 pub mod ctx;
 pub mod diffusion;
 pub mod entrypoint_pkg;
@@ -47,10 +48,9 @@ pub use crate::author_host::{
     VramHighWaterMonitor,
 };
 pub use crate::ctx::{
-    BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
-    EmittedVideo, ExecOutcome, InvocationEnv, InvokeMeta, LocalRunHarness, NoopProgressSink,
-    PreviewFrame, RecordingProgressSink, RunArtifactMeta, RunProgressSink, UlyssesContext,
-    VramReliever,
+    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, ExecOutcome, InvocationEnv,
+    InvokeMeta, LocalRunHarness, NoopProgressSink, PreviewFrame, RecordingProgressSink,
+    RunArtifactMeta, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::exec_core::{ExecHostCore, IdleReclaimReport, ResidencyAtomics};
 pub use crate::diffusion::{
@@ -77,12 +77,11 @@ pub use crate::boundary::{
     TypedPrepareCtx, decode_boundary_request, resolve_boundary_staged,
 };
 pub use crate::entrypoint_pkg::{
-    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPackage,
-    EntrypointPrepareHints, EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn,
-    PrepareMeta, RegisteredPackage, ResolveRequestAdaptersFn, ResolvedRequestAdapters,
-    SlotConfigExtractFn, SlotMountKind, StagedMediaRegistration, StagedVideoRegistration,
-    TypedEntrypointPackage, TypedPrepareFn, WarmSessionKeySpec, resolve_vae_checkpoint_component,
-    slot_config_extractor, vae_slot_mount,
+    CompanionSlotSpec, CustomSlotMountFn, EntrypointMountPlan, EntrypointPrepareHints,
+    EntrypointSlotMount, ImageDitPrepareSummary, MountPlanFn, PrepareMeta,
+    ResolveRequestAdaptersFn, ResolvedRequestAdapters, SlotConfigExtractFn, SlotMountKind,
+    StagedMediaRegistration, StagedVideoRegistration, TypedEntrypointPackage, TypedPrepareFn,
+    WarmSessionKeySpec, resolve_vae_checkpoint_component, slot_config_extractor, vae_slot_mount,
 };
 pub use crate::llm_arch::{
     CheckpointPromptAssetLoader, CheckpointTurnFormatter, CozytensorsConfigCtx,
@@ -228,7 +227,7 @@ mod tests {
         id: "_/dummy-standalone",
         aliases: &["dummy-standalone"],
         title: "Dummy Standalone Entrypoint Package",
-        summary: "Proves #[entrypoint] + EntrypointPackage executes with ZERO cozy-runtime dependency",
+        summary: "Proves #[entrypoint] + TypedEntrypointPackage executes with ZERO cozy-runtime dependency",
         runtime: RuntimeKind::Strassen,
         family: "dummy-standalone",
         application: "dummy:app",
@@ -272,23 +271,8 @@ mod tests {
 
     #[test]
     fn standalone_entrypoint_package_runs_with_yield_gate_and_raii_artifact_cleanup() {
-        let pkg = EntrypointPackage {
-            spec: &DUMMY_SPEC,
-            companion_specs: &[],
-            companion_slots: &[],
-            entrypoints: &[&GENERATE_REGISTRATION],
-            workload: None,
-            resolve_alias: None,
-            wire_fields: None,
-            prepare: |_ep, payload, _meta, _staged| {
-                let norm = normalize_request_for_spec(&DUMMY_SPEC, "generate", payload)?;
-                Ok(EntrypointPrepareHints::new("generate", norm))
-            },
-            mount_plan: None,
-            validate_before_load: None,
-            is_excluded_adapter_slot: None,
-            resolve_request_adapters: None,
-        };
+        let pkg = TypedEntrypointPackage::new(&DUMMY_SPEC)
+            .with_default_entrypoint(&GENERATE_REGISTRATION);
         let registry = pkg.build_registry().unwrap();
         let gate = StepYieldGate::new_arc();
         let handle = gate.request_yield();
@@ -401,6 +385,8 @@ mod tests {
         assert!(env.is_ulysses_follower());
         assert_eq!((env.ulysses_world_size(), env.ulysses_rank()), (2, 1));
         assert!(env.process_group().is_some());
+
+        use crate::ctx::{BinaryPacketReader, BinaryPacketWriter};
 
         let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
         let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];

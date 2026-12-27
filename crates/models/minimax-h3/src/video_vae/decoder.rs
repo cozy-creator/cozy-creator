@@ -25,15 +25,6 @@ use crate::{MinimaxH3Error, Result};
 /// Fixed rotary temporal coordinate used by `p-h3-image`: `2.0 * (0.5 / 7.0) - 1.0 = -6.0 / 7.0`.
 pub const PH3_IMAGE_FRAME_POSITION: f64 = 2.0 * (0.5 / 7.0) - 1.0;
 
-#[inline]
-fn cast_if_needed<'g>(ops: &Ops<'g>, v: Value<'g>, target: DType) -> AuthorResult<Value<'g>> {
-    if ops.dtype(v)? != target {
-        ops.cast(v, target)
-    } else {
-        Ok(v)
-    }
-}
-
 /// Operating mode of the 4-for-1 parameterized H3 ViT Decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -467,7 +458,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
         Ok(WeightEncoding::F16) => DType::Fp16,
         _ => ops.dtype(tiles_latent)?,
     };
-    let pq_in = cast_if_needed(ops, tiles_latent, pq_dt)?;
+    let pq_in = ops.cast_if_needed(tiles_latent, pq_dt)?;
     let x = if cfg.mode.uses_conv3d_post_quant() {
         ops.conv3d_grouped(
             "post_quant_conv",
@@ -495,10 +486,10 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     let tokens = ops.reshape(ops.permute(x_4d, &[0, 2, 3, 1])?, [tiles, num_patches, channels])?;
 
     let dec = ops.sub("decoder");
-    let patch_hidden = crate::runner::linear_auto_cast(&dec, "proj_in", tokens, dim, BiasMode::Required)?;
-    let patch_hidden = cast_if_needed(&dec, patch_hidden, stream_dtype)?;
+    let patch_hidden = dec.linear_bias_auto_cast("proj_in", tokens, dim)?;
+    let patch_hidden = dec.cast_if_needed(patch_hidden, stream_dtype)?;
     let reg = dec.weight_tensor_cast("register_tokens", &[1, cfg.num_register_tokens, dim], stream_dtype)?;
-    let zero_cls = cast_if_needed(&dec, zero_cls, stream_dtype)?;
+    let zero_cls = dec.cast_if_needed(zero_cls, stream_dtype)?;
     let suffix_1 = dec.concat(&[reg, zero_cls], 1)?;
     let suffix_tiled = if tiles == 1 {
         suffix_1
@@ -509,7 +500,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
 
     for i in 0..cfg.num_layers {
         h = dec.block(i, "transformer_blocks", |blk| {
-            let n1 = cast_if_needed(blk, blk.rms_norm_weighted("norm1", h, cfg.norm_eps)?, act_dtype)?;
+            let n1 = blk.cast_if_needed(blk.rms_norm_weighted("norm1", h, cfg.norm_eps)?, act_dtype)?;
             let attn = blk.sub("attn");
             let q = blk.reshape(attn.linear_bias("to_q", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
             let k = blk.reshape(attn.linear_bias("to_k", n1, dim)?, [tiles, seq_len, heads, head_dim])?;
@@ -535,7 +526,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
                 [tiles, seq_len, dim],
             )?;
             let attn_out = attn.sub("to_out").linear_bias("0", sdpa, dim)?;
-            let attn_out = cast_if_needed(blk, attn_out, stream_dtype)?;
+            let attn_out = blk.cast_if_needed(attn_out, stream_dtype)?;
             let scale1 = blk.weight_tensor_cast("scale1", &[dim], stream_dtype)?;
             let scale1 = if tiles > 1 {
                 blk.expand(blk.reshape(scale1, [1, dim])?, &[tiles, dim])?
@@ -544,7 +535,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
             };
             let h1 = blk.gate_residual(h, attn_out, scale1, Rows::PerBatch, GateMode::Linear)?;
 
-            let n2 = cast_if_needed(blk, blk.rms_norm_weighted("norm2", h1, cfg.norm_eps)?, act_dtype)?;
+            let n2 = blk.cast_if_needed(blk.rms_norm_weighted("norm2", h1, cfg.norm_eps)?, act_dtype)?;
             let proj = blk.sub("ff.net.0").linear_bias("proj", n2, 2 * ffn_dim)?;
             // Value-first SwiGLU: fuse directly into `CozyInt8Prologue::ACT_SWIGLU` on BF16/INT8!
             let ff_out = if act_dtype == DType::Bf16 {
@@ -555,7 +546,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
                 let gate = blk.slice(proj, 2, ffn_dim, ffn_dim)?;
                 blk.sub("ff.net").linear_bias("2", blk.silu_mul(gate, up)?, dim)?
             };
-            let ff_out = cast_if_needed(blk, ff_out, stream_dtype)?;
+            let ff_out = blk.cast_if_needed(ff_out, stream_dtype)?;
             let scale2 = blk.weight_tensor_cast("scale2", &[dim], stream_dtype)?;
             let scale2 = if tiles > 1 {
                 blk.expand(blk.reshape(scale2, [1, dim])?, &[tiles, dim])?
@@ -566,16 +557,10 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
         })?;
     }
 
-    let patch_h = cast_if_needed(&dec, dec.slice(h, 1, 0, num_patches)?, DType::F32)?;
+    let patch_h = dec.cast_if_needed(dec.slice(h, 1, 0, num_patches)?, DType::F32)?;
     let normed = dec.layer_norm("norm_out", patch_h, cfg.norm_eps, true)?;
-    let projected = crate::runner::linear_auto_cast(
-        &dec,
-        "proj_out",
-        normed,
-        cfg.proj_out_dim(),
-        BiasMode::Required,
-    )?;
-    let projected = cast_if_needed(&dec, projected, DType::Fp16)?;
+    let projected = dec.linear_bias_auto_cast("proj_out", normed, cfg.proj_out_dim())?;
+    let projected = dec.cast_if_needed(projected, DType::Fp16)?;
 
     let (out_c, pt, ps) = (cfg.out_channels, cfg.patch_size_t, cfg.patch_size_s);
     let s1 = ops.permute(

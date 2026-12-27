@@ -806,7 +806,8 @@ mod tests {
         let req = test_req(128, 128, 8, true, true);
         let (plan, _, _) = make_sample_plan(&cfg, &sched, 22, true, false);
 
-        // Construct an authentic pre-change unframed `BinaryPacketWriter` checkpoint blob.
+        // Construct an authentic pre-change unframed `[u32 json_len][json][u64 blob_len][bytes]...`
+        // checkpoint blob (matching the retired public `BinaryPacketWriter` framing).
         let mut plan_hdr = plan.clone();
         let v_lat = std::mem::take(&mut plan_hdr.video_latents);
         let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
@@ -814,17 +815,26 @@ mod tests {
             .into_iter()
             .flatten()
             .collect();
-        let mut w = strassen_model::BinaryPacketWriter::new(&H3DenoiseHeader {
+        let hdr_json = serde_json::to_vec(&H3DenoiseHeader {
             plan_hdr,
             schedule: sched,
             start_step: 3,
         })
         .unwrap();
-        w.push_f32_slice(&v_lat);
-        w.push_f32_slice(&a_lat);
-        w.push_f64_slice(&pos_flat);
-        w.push_bytes(&vec![0u8; plan.text_indices.len() * (cfg.text_dim as usize) * 2]);
-        let legacy_raw = w.finish();
+        let mut legacy_raw = Vec::new();
+        legacy_raw.extend_from_slice(&(hdr_json.len() as u32).to_le_bytes());
+        legacy_raw.extend_from_slice(&hdr_json);
+        let push_bytes = |dst: &mut Vec<u8>, bytes: &[u8]| {
+            dst.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            dst.extend_from_slice(bytes);
+        };
+        let v_bytes: Vec<u8> = v_lat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let a_bytes: Vec<u8> = a_lat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let pos_bytes: Vec<u8> = pos_flat.iter().flat_map(|v| v.to_le_bytes()).collect();
+        push_bytes(&mut legacy_raw, &v_bytes);
+        push_bytes(&mut legacy_raw, &a_bytes);
+        push_bytes(&mut legacy_raw, &pos_bytes);
+        push_bytes(&mut legacy_raw, &vec![0u8; plan.text_indices.len() * (cfg.text_dim as usize) * 2]);
 
         let err = unpack_h3_step_checkpoint(&legacy_raw, &cfg, &req).err().expect("legacy blob must fail closed");
         assert!(
