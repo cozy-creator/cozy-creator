@@ -580,19 +580,18 @@ pub fn composite_inpaint_rgb_u8(
 // Soft Alpha Matte & Background Compositors (BiRefNet / Cutouts)
 // ============================================================================
 
-/// Predicted soft alpha matte in both `[0.0, 1.0]` `f32` and `[0, 255]` `u8` representations.
+/// A predicted soft alpha matte, in levels of `0..=255`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AlphaMatte {
     pub width: usize,
     pub height: usize,
-    pub alpha_f32: Vec<f32>,
     pub alpha_u8: Vec<u8>,
 }
 
 impl AlphaMatte {
     /// Construct a validated [`AlphaMatte`] from `[H * W]` `f32` probabilities (clamped to `[0, 1]`,
     /// quantized via `round_ties_even`).
-    pub fn from_f32(width: usize, height: usize, mut alpha_f32: Vec<f32>) -> Result<Self> {
+    pub fn from_f32(width: usize, height: usize, alpha_f32: &[f32]) -> Result<Self> {
         let pixels = width
             .checked_mul(height)
             .ok_or_else(|| MediaError::Config("AlphaMatte dimension overflow".into()))?;
@@ -602,32 +601,23 @@ impl AlphaMatte {
                 alpha_f32.len()
             )));
         }
-        for a in &mut alpha_f32 {
-            *a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
-        }
-        let alpha_u8 = alpha_f32.iter().map(|&a| level(a)).collect();
+        let alpha_u8 = alpha_f32.iter().map(|&a| level(if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 })).collect();
         Ok(Self {
             width,
             height,
-            alpha_f32,
             alpha_u8,
         })
     }
 
-    /// Validate that `width > 0`, `height > 0`, and both alpha planes have length `width * height`.
+    /// Validate that `width > 0`, `height > 0`, and the alpha plane has length `width * height`.
     pub fn validate(&self) -> Result<()> {
         let pixels = self
             .width
             .checked_mul(self.height)
             .ok_or_else(|| MediaError::Config("AlphaMatte dimension overflow".into()))?;
-        if self.width == 0
-            || self.height == 0
-            || self.alpha_f32.len() != pixels
-            || self.alpha_u8.len() != pixels
-        {
+        if self.width == 0 || self.height == 0 || self.alpha_u8.len() != pixels {
             return Err(MediaError::Config(format!(
-                "AlphaMatte invalid buffer lengths (f32={}, u8={}) for {}x{}",
-                self.alpha_f32.len(),
+                "AlphaMatte invalid buffer length {} for {}x{}",
                 self.alpha_u8.len(),
                 self.width,
                 self.height
@@ -1185,7 +1175,7 @@ mod tests {
 
         // AlphaMatte compositors
         let img = RgbImage::new(2, 2, [0, 0, 0].repeat(4)).unwrap();
-        let matte = AlphaMatte::from_f32(2, 2, vec![0.0, 0.5, 1.0, 0.0]).unwrap();
+        let matte = AlphaMatte::from_f32(2, 2, &[0.0, 0.5, 1.0, 0.0]).unwrap();
         let white = composite_on_white(&img, &matte).unwrap();
         assert_eq!(&white.data[0..3], &[255, 255, 255]);
         assert_eq!(&white.data[6..9], &[0, 0, 0]);
@@ -1224,7 +1214,7 @@ mod tests {
                 }
             }
             let src = RgbImage::new(w, h, rgb).unwrap();
-            let matte = AlphaMatte::from_f32(w, h, alpha_f32).unwrap();
+            let matte = AlphaMatte::from_f32(w, h, &alpha_f32).unwrap();
 
             let raw_white = composite_on_white(&src, &matte).unwrap();
             let refined = refine_foreground_rgb(src.clone(), &matte).unwrap();
@@ -1283,7 +1273,7 @@ mod tests {
         ];
         let reach = 48isize;
         for (name, mask) in masks {
-            let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(mask).collect()).unwrap();
+            let matte = AlphaMatte::from_f32(w, h, &(0..w * h).map(mask).collect::<Vec<_>>()).unwrap();
             let blue = |i: usize| if (i % w).is_multiple_of(29) { 0 } else { 255 - noise(i * 3) };
             let rgb = (0..w * h).flat_map(|i| [(noise(i) + i % w / 5) as u8, (i / w / 3) as u8, blue(i) as u8]);
             let picture = RgbImage::new(w, h, rgb.collect()).unwrap();
@@ -1313,7 +1303,7 @@ mod tests {
         let (w, h, background) = (600usize, 450usize, [200u8, 30, 90]);
         let distance = |i: usize| ((i % w) as f32 - 90.0).hypot((i / w) as f32 - 100.0);
         // The network's background isn't quite 0.
-        let matte = AlphaMatte::from_f32(w, h, (0..w * h).map(|i| ((60.0 - distance(i)) / 6.0).clamp(1e-6, 1.0)).collect()).unwrap();
+        let matte = AlphaMatte::from_f32(w, h, &(0..w * h).map(|i| ((60.0 - distance(i)) / 6.0).clamp(1e-6, 1.0)).collect::<Vec<_>>()).unwrap();
         let rgb = (0..w * h).flat_map(|i| if distance(i) < 60.0 { [20, 180, 60] } else { background }).collect();
         let cutout = refine_foreground_rgb(RgbImage::new(w, h, rgb).unwrap(), &matte).unwrap();
         for (i, pixel) in cutout.data.as_chunks::<3>().0.iter().enumerate().filter(|&(i, _)| matte.alpha_u8[i] == 0) {
@@ -1389,8 +1379,8 @@ mod tests {
                 hair_pixels.push(idx);
             }
         }
-        let matte_tail = AlphaMatte::from_f32(w, h, alpha_tail).unwrap();
-        let matte_zero = AlphaMatte::from_f32(w, h, alpha_zero).unwrap();
+        let matte_tail = AlphaMatte::from_f32(w, h, &alpha_tail).unwrap();
+        let matte_zero = AlphaMatte::from_f32(w, h, &alpha_zero).unwrap();
         assert_eq!(matte_tail.alpha_u8[0], 0, "0.0015 background tail must quantize to u8 0");
 
         let img = RgbImage::new(w, h, rgb).unwrap();

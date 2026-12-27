@@ -856,7 +856,7 @@ fn declarative_birefnet_mount_plan_aligns_fp16_preserves_rpb_bn_f32_filters_unus
 #[test]
 fn compositing_helpers_exact_extremes() {
     let img = RgbImage::new(2, 1, vec![10, 20, 30, 100, 150, 200]).unwrap();
-    let alpha = AlphaMatte::from_f32(2, 1, vec![0.0, 1.0]).unwrap();
+    let alpha = AlphaMatte::from_f32(2, 1, &[0.0, 1.0]).unwrap();
     assert_eq!(alpha.alpha_u8, vec![0, 255]);
 
     let cutout = composite_rgba_cutout(&img, &alpha).unwrap();
@@ -936,14 +936,13 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         height: 4,
         data: vec![0; 3],
     };
-    let good_alpha = AlphaMatte::from_f32(4, 4, vec![0.5; 16]).unwrap();
+    let good_alpha = AlphaMatte::from_f32(4, 4, &[0.5; 16]).unwrap();
     assert!(composite_rgba_cutout(&bad_rgb, &good_alpha).is_err());
     assert!(composite_on_rgb(&bad_rgb, &good_alpha, [0, 0, 0]).is_err());
     let good_rgb = RgbImage::new(4, 4, vec![10; 48]).unwrap();
     let bad_alpha = AlphaMatte {
         width: 4,
         height: 4,
-        alpha_f32: vec![0.5; 2],
         alpha_u8: vec![128; 2],
     };
     assert!(composite_rgba_cutout(&good_rgb, &bad_alpha).is_err());
@@ -952,7 +951,7 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     assert!(RgbImage::new(0, 4, vec![]).is_err());
     assert!(RgbImage::new(2, 2, vec![0; 5]).is_err());
     assert!(RgbaImage::new(2, 2, vec![0; 15]).is_err());
-    assert!(AlphaMatte::from_f32(2, 2, vec![0.5; 3]).is_err());
+    assert!(AlphaMatte::from_f32(2, 2, &[0.5; 3]).is_err());
     let valid_img = RgbImage::new(2, 2, vec![128; 12]).unwrap();
     assert!(matches!(
         preprocess_rgb_imagenet(&valid_img, 0, [0.0; 3], [1.0; 3]),
