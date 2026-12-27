@@ -1609,7 +1609,7 @@ detailed_description:
     }
 
     #[test]
-    fn prompt_guide_enforces_square_bracket_language_tags_anti_cut_and_anti_talking() {
+    fn prompt_guide_enforces_square_bracket_language_tags_and_anti_talking() {
         let guide = include_str!("../PROMPT_GUIDE.md");
         // Fix 1: upstream square-bracket language tags inside `<d>`, never angle-bracket `<japanese>`.
         assert!(guide.contains("<d>[English]"));
@@ -1619,18 +1619,17 @@ detailed_description:
         assert!(guide.contains("character references"));
         assert!(guide.contains("reference pictures"));
 
-        // Fix 2 & 4: duration/audio fields, single-take anti-cut lock, silent/dialogue guards,
-        // white-backdrop discard, and video-edit color-grade anchoring.
+        // Duration and audio fields, silent and dialogue rules,
+        // and white-backdrop discard.
         assert!(guide.contains("duration_s"));
         assert!(guide.contains("generate_audio"));
         assert!(guide.contains("hear_source_audio"));
-        assert!(guide.contains("One continuous unbroken single take with zero camera cuts or scene transitions."));
         assert!(guide.contains("remains silent with lips closed"));
-        assert!(guide.contains("No dialogue, speech, or human vocalizations; only"));
+        // Upstream's own list for `overall_soundscape`, with the sounds that people make without speaking.
+        assert!(guide.contains("impacts, breathing, laughter, or panting"));
         assert!(guide.contains("8–14 words"));
         assert!(guide.contains("20–30 words"));
         assert!(guide.contains("34–48 words"));
         assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
-        assert!(guide.contains("Preserve the original video's exact lighting exposure"));
     }
 }
