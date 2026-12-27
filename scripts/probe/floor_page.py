@@ -4,14 +4,11 @@ from playwright.sync_api import sync_playwright
 SHOTS = T / "damaged"; SHOTS.mkdir(parents=True, exist_ok=True)
 PROMPT = {"prompt": "a wooden sailing boat leaves the harbour at dawn"}
 QWEN, FLUX = {"kind": "image", "rewriter": "off", "qwen-image-2/image": PROMPT}, {"kind": "image", "rewriter": "off", "flux.3-klein/image": PROMPT}
-def link(mbit):
-    """No more than that comes in, so the runner's one disk keeps up and a person's click is saved at once."""
-    dev = re.search(r"dev (\S+)", subprocess.run(["ip", "route", "get", "1.1.1.1"], capture_output=True, text=True).stdout)[1]; subprocess.run(["sudo", "modprobe", "ifb", "numifbs=1"])
-    say("before:", subprocess.run(["sudo", "tc", "qdisc", "show", "dev", dev], capture_output=True, text=True).stdout.strip())
-    for c in ("ip link set ifb0 up", "tc qdisc replace dev ifb0 root handle 1: htb default 1", f"tc class replace dev ifb0 parent 1: classid 1:1 htb rate {mbit}mbit", f"tc filter add dev {dev} ingress protocol ip u32 match u32 0 0 action mirred egress redirect dev ifb0"):
-        o = subprocess.run(["sudo", *c.split()], capture_output=True, text=True); o.returncode and say(c, o.stderr.strip())
-        if o.returncode and "filter" in c: o = subprocess.run(["sudo", "sh", "-c", f"tc qdisc add dev {dev} clsact; {c}"], capture_output=True, text=True); say("again:", o.returncode, o.stderr.strip())
-    t = time.time(); subprocess.run(["curl", "-s", "-o", "/dev/null", "https://speed.cloudflare.com/__down?bytes=100000000"], timeout=120); say(f"100 MB came in {time.time() - t:.1f} s")
+def link(mb):
+    """No more than that many MB a second come in, so the runner's one disk keeps up and a person's click is saved at once."""
+    for c in ("add table inet slow", "add chain inet slow in { type filter hook input priority 0 ; }", f"add rule inet slow in tcp sport 443 limit rate over {mb} mbytes/second burst 8 mbytes drop"):
+        o = subprocess.run(["sudo", "nft", c], capture_output=True, text=True); o.returncode and say(c, o.stderr.strip())
+    t = time.time(); subprocess.run(["curl", "-s", "-o", "/dev/null", "https://speed.cloudflare.com/__down?bytes=300000000"], timeout=120); say(f"300 MB came in {time.time() - t:.1f} s")
 class Page:
     def __init__(s, free, **boxes):
         s.h, s.errors, s.bad, s.told = Home("home", os.environ["COZY_MINE"]), [], [], []; s.vol = Vol(T / "disk", 500)
@@ -34,6 +31,7 @@ class Page:
         try: s.page.screenshot(path=str(SHOTS / f"{name}.png"), timeout=90000); say("picture", name)
         except Exception as e: say("no picture", name, str(e)[:80])
     def coming(s): return [(a.get("display_label") or a["subject"], round(a["bytes_done"] / 1e9, 1), round(a["bytes_total"] / 1e9, 1)) for a in (s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status", {}).get("activity") or [] if a["bytes_total"] > 1e8]
+    def disk(s): d = ((s.h.cozy("machine", "show", "local", "--json").json() or {}).get("status") or {}).get("disk") or {}; tmp = [f for f in (s.vol.at / "store").rglob("partial-*") if not f.name.endswith(".held")]; return {k: round(v / 1e9, 2) for k, v in d.items() if v}, f"{len(tmp)} partials with {sum(f.stat().st_blocks for f in tmp) * 512 / 1e9:.1f} GB"
     def runs(s): return [(r.get("name"), r.get("status"), (r.get("reason") or {}).get("message", "")[:220]) for r in s.p.runs() or []]
     def latest(s, name): return next((n.get("latest") for n in (s.p.cozy("get", "--json").json() or {}).get("nodes") or [] if n["name"] == name), None)
     def end(s):

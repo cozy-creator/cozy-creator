@@ -1,6 +1,6 @@
 """cl-1762: two renders with different models at once: each fits, both don't. 80 GB free, 26 GB and 15 GB of models."""
 from floor_page import *
-link(1500); s = Page(80, boat=QWEN, gull=FLUX); s.box("gull"); q = s.h.popen("render", "gull", "boat", cwd=s.p.dir); began = time.time(); said, least = [], s.vol.free()
+link(150); s = Page(80, boat=QWEN, gull=FLUX); s.box("gull"); q = s.h.popen("render", "gull", "boat", cwd=s.p.dir); began = time.time(); said, least = [], s.vol.free()
 def look(until, most):
     global least
     t = time.time()
