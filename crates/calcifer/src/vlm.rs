@@ -899,7 +899,7 @@ async fn submit_internal_run(
         let (owner, ask) = (api.clone(), ask.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
-            if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), String::new()); }
+            if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default()); }
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
             Ok::<_, Error>((submitted, guard))
         };

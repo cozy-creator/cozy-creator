@@ -114,7 +114,7 @@ pub(crate) struct Calcifer {
     project_owners: Mutex<HashMap<String, project::OpenProject>>,
     /// Projects whose last lock ended their work, which they didn't say then (`end_unrecorded`).
     ended_by_lock: Mutex<HashMap<String, EndedByLock>>,
-    /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it had that ended (empty: none did).
+    /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
     inputs: PathBuf,
@@ -2126,7 +2126,6 @@ impl Calcifer {
         }
         let mut woken = HashSet::new();
         for (id, event) in events {
-            if let Some(last) = lock(&self.awaited).get_mut(&id) { *last = name.to_owned(); }
             self.publish(&id, vec![event]);
             woken.insert(id);
         }
@@ -2317,6 +2316,8 @@ impl Calcifer {
 
     /// Places an unplaced run on `machine`.
     pub(crate) fn place(&self, id: &RunId, machine: &str) -> Result<bool, Error> {
+        // Noted first: once it's there, the machine's end can take it back before this goes on (cl-1799).
+        if let Some(last) = lock(&self.awaited).get_mut(id) { *last = machine.to_owned(); }
         let placed = self.with_run_store(id.as_str(), |store| store.place(id.as_str(), machine))?;
         self.wake(id);
         Ok(placed)
