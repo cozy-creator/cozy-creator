@@ -15,7 +15,7 @@ for turn in range(int(os.environ.get("TURNS", 2))):
         for n in range(8):  # until the log has room behind its last save, which is what is refused
             c, o = edit(h, p, f"again{n}"); subprocess.run(["sync"]); seen = len(lost()); bad = under(p, log, False)
             if bad: break
-        w = p.cozy("run", f"{T}/pkg/module.wasm/nap", "input=nap", "--detach", "--json"); nap = re.search(r'"number":(\d+)', w.out); nap = nap and nap[1]; napped = time.time(); bad = under(p, log, False); status = lambda n: [(r.get("status"), (r.get("reason") or {}).get("message", "")) for r in p.runs() if str(r.get("number")) == n]
+        w = p.cozy("run", f"{T}/pkg/module.wasm/nap", "input=nap", "--detach", "--json"); nap = re.search(r'"number":(\d+)', w.out); nap = nap and nap[1]; napped = time.time(); time.sleep(2.5); bad = under(p, log, False); status = lambda n: [(r.get("status"), (r.get("reason") or {}).get("message", "")) for r in p.runs() if str(r.get("number")) == n]
         say(f"{tag}: the one that will finish:", nap, status(nap))
         check(f"{tag}: the log's place on the disk is found", bool(bad), bad); disk.set(bad)
         c, o = edit(h, p, "refused"); say(f"{tag}: an edit while the disk refuses:", c, o[:200]); check(f"{tag}: the disk refused it", len(lost()) > seen and c != 0, (c, o))
