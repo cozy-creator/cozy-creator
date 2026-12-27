@@ -865,6 +865,16 @@ pub(crate) trait RunJournal {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+    /// How many of the function runs `machine` accepted are being stopped.
+    fn stopping(&self, machine: &str) -> Result<u32> {
+        self.journal_read(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM runs WHERE machine = ?1 AND state = 'accepted' AND cancel_requested <> 0 AND kind = 'call' AND (?2 IS NULL OR owner=?2)",
+                params![machine, self.journal_owner_id()],
+                |r| r.get(0),
+            )?)
+        })
+    }
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
     fn working(&self, machine: &str) -> Result<u32> {
         self.journal_read(|conn| {

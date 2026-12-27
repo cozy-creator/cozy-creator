@@ -817,7 +817,9 @@ async fn submit_internal_run(
     if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
-        // placement to already-ready, currently idle machines (running == 0).
+        // placement to already-ready, currently idle machines: what is being stopped there, as this box's last rewrite once its words
+        // changed, holds up nothing (cl-1766).
+        let stopping = |machine: &str| api.calcifer.each_store(|store| store.stopping(machine)).map_or(0, |held| held.iter().sum::<u32>());
         let idle_ready: Vec<String> = api
             .machines
             .list(false)
@@ -825,7 +827,7 @@ async fn submit_internal_run(
             .map(|list| {
                 list.machines
                     .into_iter()
-                    .filter(|m| m.state == ::api::calcifer::MachineState::Ready && m.running == 0)
+                    .filter(|m| m.state == ::api::calcifer::MachineState::Ready && (m.running == 0 || m.running <= stopping(&m.name)))
                     .map(|m| m.name)
                     .collect()
             })
