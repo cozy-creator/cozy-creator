@@ -933,14 +933,14 @@ mod tests {
             let in_parts = [4, 8, 16].map(|parts| {
                 let cut = in_parts(&graph, parts).unwrap();
                 // The card writes a part's rows in one copy if they're shorter along one axis only. One copy for each run of rows
-                // would be 9 million to 2160p in 8 parts.
+                // would be over 5 million to 2160p in 8 parts. The convolutions before the picture grows are small and stay whole.
                 let mut writes = 0;
                 for node in cut.nodes.iter().filter(|node| matches!(node.op, OpKind::WriteSlice { .. })) {
                     let [whole, part] = [0, 1].map(|input| &cut.value_desc(node.inputs[input]).unwrap().shape);
                     assert_eq!(whole.iter().zip(part).filter(|(whole, part)| whole != part).count(), 1);
                     writes += 1;
                 }
-                assert_eq!(writes, 60 * parts, "so many copies");
+                assert_eq!(writes, 36 * parts, "so many copies");
                 planned(&cut, true)
             });
             let counted = latent_resizer_bytes(&cfg, 37, to);
