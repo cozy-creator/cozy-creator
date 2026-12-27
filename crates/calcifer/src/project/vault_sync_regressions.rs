@@ -2084,3 +2084,38 @@ mod texts;
 
 #[path = "vault_sync_tools_tests.rs"]
 mod tools;
+
+/// Takes in a form that this Cozy can't read, which come with a sync: their box says so, each time it's read. Deleted here and brought back,
+/// they're there on both computers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_this_cozy_cant_read_come_with_a_sync_and_stay() {
+    let f = Fixture::new().await;
+    edit(&f.a, |lock, _| lock.asset_mut("one", "image").list(folder::Version { id: "take-1".into(), number: 1, text: Some("a lamp".into()), ..Default::default() }));
+    let load = |dir: &FsPath| {
+        let at = dir.join(db::DB);
+        db::load(&db::open(&at).unwrap(), &at).unwrap()
+    };
+    let id = load(&f.a).written.get("one").unwrap().id.clone();
+    crate::project::newer_tests::unreadable(&f.a, &id, "take-1");
+    f.replicas().await;
+    let unread = |dir: &FsPath| load(dir).lock.asset("one").map_or(0, |held| held.unread.len());
+    assert_eq!((unread(&f.b), unread(&f.b)), (1, 1));
+    let boxed = load(&f.b).written.get("one").unwrap().clone();
+    edit(&f.b, |lock, written| {
+        written.removed("one").map(drop).unwrap();
+        lock.set_aside("one", &id, None, BTreeSet::new());
+    });
+    for dir in [&f.b, &f.a] { f.sync(dir).await; }
+    assert!(load(&f.a).written.get("one").is_none());
+    edit(&f.b, |lock, written| {
+        assert!(lock.restore("one", &id));
+        written.boxes.push(boxed);
+    });
+    for dir in [&f.b, &f.a] { f.sync(dir).await; }
+    assert_eq!((unread(&f.a), unread(&f.b)), (1, 1));
+    for dir in [&f.a, &f.b] {
+        let at = dir.join(db::DB);
+        let take = db::document(&db::open(&at).unwrap(), &at).unwrap().record_in("assets", &id).unwrap()["versions"]["take-1"].clone();
+        assert_eq!((take["purged"].clone(), take["files"][0]["in"].clone()), (serde_json::json!(false), serde_json::json!("another shape")), "{}", dir.display());
+    }
+}

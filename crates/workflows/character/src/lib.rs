@@ -731,7 +731,7 @@ async fn crop(req: &mut Request<'_>, input: CropInput) -> Result<Image> {
     .await
 }
 
-const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one person standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
+const FRONT_VIEW: &str = "Single head-to-toe studio catalog photograph of one adult standing upright and square to the camera. Head upright and level, eyes straight at the lens, with a calm neutral resting facial expression, relaxed cheeks, and closed lips at rest even if a source photo smiles. Arms relaxed slightly clear of the sides, open hands, feet shoulder-width apart, full shoes and top of head visible with comfortable margin. Copy this person's exact facial identity, facial proportions, skin texture, hairline, coloring, and age from <image2>. Take their clothing and build from <image1>. Pose them afresh with all props and scenery removed on a plain solid pure white seamless studio background with soft even light. No extra figures, split panels, lettering, or borders.";
 
 const BACK_VIEW: &str = "Single head-to-toe studio catalog photograph of the exact same person from <image1> rotated 180 degrees to face directly away from the camera, showing strictly the rear view. Only the back of their head, hair, neck, shoulders, back of their outfit, back of their open hands, and heels and backs of their shoes are visible; do NOT show their face, eyes, nose, mouth, or front torso, and do not turn the head back toward the camera. Arms relaxed slightly clear of the sides and feet shoulder-width apart. Match the exact body proportions, height, head-to-toe framing, scale, footwear, outfit fabric and colors, soft even lighting, and plain solid pure white seamless studio background of <image1>. Full shoes and top of head visible with comfortable margin. No extra figures, split panels, lettering, or borders.";
 
@@ -1059,9 +1059,8 @@ mod tests {
     }
 
     #[test]
-    fn front_view_uses_age_neutral_person_and_smile_seed_increments() {
-        assert!(FRONT_VIEW.contains("one person"));
-        assert!(!FRONT_VIEW.contains("one adult"));
+    fn front_view_shows_an_adult_and_smile_seed_increments() {
+        assert!(FRONT_VIEW.contains("one adult"));
         assert_eq!(expressions::smile_seed(Some(42)), Some(43));
         assert_eq!(expressions::smile_seed(Some(u64::MAX)), Some(0));
         assert_eq!(expressions::smile_seed(None), None);
