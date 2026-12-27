@@ -862,7 +862,7 @@ impl CozyRunner {
     }
 }
 
-/// A run's whole record, by its name, its number in the project of `dir`, or its id.
+/// A run's whole record, by its name, or by its number or id in the project of `dir`. One that didn't complete is an error.
 pub(super) fn show_run(cozy_bin: &Path, run: &str, dir: Option<&Path>) -> Result<Value> {
     let mut cmd = cozy_cmd(cozy_bin);
     if let Some(path) = dir {
@@ -875,12 +875,14 @@ pub(super) fn show_run(cozy_bin: &Path, run: &str, dir: Option<&Path>) -> Result
     let stdout = String::from_utf8_lossy(&out.stdout);
     let said = serde_json::from_str::<Value>(stdout.trim());
     if !out.status.success() {
-        // With `--json` it says why on stdout.
-        let why = match said.as_ref().ok().and_then(|said| said["error"]["message"].as_str()) {
-            Some(why) => why.to_owned(),
-            None => tail_chars(&combine_run_diagnostics(&stdout, &String::from_utf8_lossy(&out.stderr)), 300),
+        // It says why on stdout, or gives the record of a run that failed or was canceled. That has the prompt in it, so it's never quoted.
+        let said = said.unwrap_or_default();
+        let why = match (said["error"]["message"].as_str(), said["status"].as_str()) {
+            (Some(why), _) => why.to_owned(),
+            (None, Some(status)) => format!("{status}: {}", said["reason"]["message"].as_str().unwrap_or_default()),
+            (None, None) => format!("exited {:?}. {}", out.status.code(), tail_chars(&String::from_utf8_lossy(&out.stderr), 300)),
         };
-        return Err(EvalError::Runner(format!("cozy run show {run}: {why}")));
+        return Err(EvalError::Runner(format!("cozy run show {run}: {}", why.trim_end_matches([' ', ':']))));
     }
     said.map_err(EvalError::Json)
 }

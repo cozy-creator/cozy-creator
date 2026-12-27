@@ -91,7 +91,7 @@ impl Took {
         };
         took.ok_or_else(|| {
             EvalError::Config(format!(
-                "{} is no finished run with its stages. This takes a run's name such as SE-5, or a file with the lines that `cozy run --json` prints or the record from `cozy run show <run> --full --json`",
+                "{} has no stages of a finished run. This takes a run's name such as SE-5, or a file with the lines that `cozy run --json` prints or the record from `cozy run show <run> --full --json`. Some records lack the stages, such as those of qwen4/ask and of older engines: there only the printed lines have them",
                 run.display()
             ))
         })
@@ -563,7 +563,10 @@ mod tests {
                 "measurements": {"attribution": {"stages": {"encoding prompt": stage(100, 1_000), "decoding": stage(1_100, decoding)}, "steps": {}}}});
             fs::write(dir.path().join(name), run.to_string()).unwrap();
         }
-        let script = format!("#!/bin/sh\n[ \"$1 $2 $4 $5\" = 'run show --full --json' ] && cat '{}'/\"$3\" 2>/dev/null && exit\necho '{{\"error\": {{\"code\": \"run_not_found\", \"message\": \"No run is called that.\"}}}}'; exit 4\n", dir.path().display());
+        // Of a run that didn't complete it prints the record all the same, and ends with 1.
+        let canceled = json!({"status": "canceled", "reason": {"code": "canceled", "message": "Stopped by its owner."}, "request": {"input": {"prompt": "a heron"}}});
+        fs::write(dir.path().join("canceled"), canceled.to_string()).unwrap();
+        let script = format!("#!/bin/sh\ncd '{}'; [ \"$3\" = SE-8 ] && cat canceled && exit 1\n[ \"$1 $2 $4 $5\" = 'run show --full --json' ] && cat \"$3\" 2>/dev/null && exit\necho '{{\"error\": {{\"code\": \"run_not_found\", \"message\": \"No run is called that.\"}}}}'; exit 4\n", dir.path().display());
         fs::write(dir.path().join("cozy.sh"), script).unwrap();
         let cozy = dir.path().join("cozy");
         // `install` writes it, so no process forked here meanwhile holds it open.
@@ -576,6 +579,8 @@ mod tests {
         assert!(compare(dir.path().join("SE-5"), "SE-6").unwrap().contains("Slower: decoding."));
         let missing = compare("SE-5".into(), "SE-7").unwrap_err().to_string();
         assert!(missing.ends_with("cozy run show SE-7: No run is called that."), "{missing}");
+        let canceled = compare("SE-5".into(), "SE-8").unwrap_err().to_string();
+        assert!(canceled.ends_with("cozy run show SE-8: canceled: Stopped by its owner."), "{canceled}");
     }
 
     /// The record has the same as the lines, and also what was asked and the card's power limit.

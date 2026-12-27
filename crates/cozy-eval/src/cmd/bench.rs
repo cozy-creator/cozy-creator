@@ -97,7 +97,7 @@ enum BenchCommand {
 
 #[derive(Debug, Args)]
 struct StagesArgs {
-    /// Runs of the program without the change, by name (`SE-5`, from any folder), number in this project, or id. Or files with what `cozy run --json` or `cozy run show <run> --full --json` printed.
+    /// Runs of the program without the change, by name (`SE-5`, from any folder), or by number or id in their project's folder. Or files with what `cozy run --json` or `cozy run show <run> --full --json` printed.
     #[arg(long, required = true, num_args = 1.., value_name = "RUN|FILE")]
     before: Vec<PathBuf>,
     /// Runs of the program with it, on the same card and with the same request. The first run given for a side only shows that the others were warm: four on each side show differences from 5 %.
