@@ -70,23 +70,6 @@ int launch_gdn(const StrassenGgmlGdnDesc & d, cudaStream_t stream) {
     return static_cast<int>(cudaGetLastError());
 }
 
-int launch_ssm_conv(const StrassenGgmlSsmConvDesc & d, cudaStream_t stream) {
-    if (d.apply_silu != 0) {
-        ssm_conv_f32_cuda<true>(
-            d.src0, d.src1, d.bias,
-            d.src0_nb0, d.src0_nb1, d.src0_nb2, d.src1_nb1,
-            d.dst, d.dst_nb0, d.dst_nb1, d.dst_nb2,
-            d.nc, d.nr, d.n_t, d.n_s, stream);
-    } else {
-        ssm_conv_f32_cuda<false>(
-            d.src0, d.src1, nullptr,
-            d.src0_nb0, d.src0_nb1, d.src0_nb2, d.src1_nb1,
-            d.dst, d.dst_nb0, d.dst_nb1, d.dst_nb2,
-            d.nc, d.nr, d.n_t, d.n_s, stream);
-    }
-    return static_cast<int>(cudaGetLastError());
-}
-
 int launch_ssm_conv_state(const StrassenGgmlSsmConvStateDesc & d, cudaStream_t stream) {
     constexpr int kThreads = 128;
     ggml_cuda_ssm_conv_state args{};

@@ -334,41 +334,6 @@ extern "C" void launch_group_norm_silu_pad3d(
     cudaStream_t stream);
 #endif
 
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
-extern "C" bool launch_cutlass_fp16_conv3d(
-    const void* x,
-    const void* w,
-    const void* bias,
-    const void* resid,
-    bool resid_full,
-    void* out,
-    int N,
-    int D,
-    int H,
-    int W,
-    int C,
-    int K,
-    int T,
-    int R,
-    int S,
-    int Z,
-    int P,
-    int Q,
-    int sd,
-    int sh,
-    int sw,
-    int config,
-    int xs_w,
-    int xs_h,
-    int xs_d,
-    int xs_n,
-    int os_w,
-    int os_h,
-    int os_d,
-    int os_n,
-    cudaStream_t stream);
-#endif
-
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_INT8
 extern "C" bool launch_cutlass_int8_dequant_strided(
     const void* A,
@@ -1191,75 +1156,6 @@ STRASSEN_EXPORT int group_norm_silu_pad3d(
 }
 
 #endif  // STRASSEN_HAVE_COMFY_KITCHEN_GROUP_NORM_PAD3D
-
-#ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
-
-// CUTLASS implicit-GEMM FP16 NDHWC 3D convolution with fused bias and optional residual
-// (`comfy-kitchen v0.2.44` `ops/cutlass_conv3d_fp16.cu`, zero workspace, 100% CUDA Graph safe).
-// When `resid_full == 0`, `resid` must point to a K-element FP16 broadcast vector (e.g. zeros).
-// Returns `cudaErrorNotSupported` if the shape/config should fall back to cuDNN.
-STRASSEN_EXPORT int ck_conv3d_fp16(
-    const void* x,
-    const void* w,
-    const void* bias,
-    const void* resid,
-    int resid_full,
-    void* out,
-    int n,
-    int d,
-    int h,
-    int w_in,
-    int c,
-    int k,
-    int t,
-    int r,
-    int s,
-    int z,
-    int p,
-    int q,
-    int sd,
-    int sh,
-    int sw,
-    int config,
-    int xs_w,
-    int xs_h,
-    int xs_d,
-    int xs_n,
-    int os_w,
-    int os_h,
-    int os_d,
-    int os_n,
-    cudaStream_t stream) {
-    if (x == nullptr || w == nullptr || bias == nullptr || resid == nullptr || out == nullptr ||
-        n <= 0 || d <= 0 || h <= 0 || w_in <= 0 || c <= 0 || k <= 0 ||
-        t <= 0 || r <= 0 || s <= 0 || z <= 0 || p <= 0 || q <= 0 ||
-        sd <= 0 || sh <= 0 || sw <= 0 || d < t || h < r || w_in < s) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if ((c % 8) != 0 || (k % 8) != 0) {
-        return static_cast<int>(cudaErrorNotSupported);
-    }
-    try {
-        const bool ok = launch_cutlass_fp16_conv3d(
-            x, w, bias, resid, resid_full != 0, out,
-            n, d, h, w_in, c, k, t, r, s, z, p, q,
-            sd, sh, sw, config,
-            xs_w, xs_h, xs_d, xs_n, os_w, os_h, os_d, os_n,
-            stream);
-        if (!ok) {
-            return static_cast<int>(cudaErrorNotSupported);
-        }
-        return static_cast<int>(cudaGetLastError());
-    } catch (const std::overflow_error&) {
-        (void)cudaGetLastError();
-        return static_cast<int>(cudaErrorNotSupported);
-    } catch (...) {
-        const cudaError_t err = cudaGetLastError();
-        return static_cast<int>(err != cudaSuccess ? err : cudaErrorUnknown);
-    }
-}
-
-#endif  // STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_CONV3D
 
 #ifdef STRASSEN_HAVE_COMFY_KITCHEN_CUTLASS_INT8
 

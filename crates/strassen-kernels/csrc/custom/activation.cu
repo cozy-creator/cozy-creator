@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Activation kernels (SiLU, SwiGLU, GELU tanh, GEGLU, SiTU, sigmoid gate, unary activations, Snake/SnakeBeta).
+// Activation kernels (SiLU, SwiGLU, GELU tanh, sigmoid gate, unary activations, Snake/SnakeBeta).
 // Compiled WITHOUT `--use_fast_math` (exact IEEE-754 float32 reductions).
 
 #include "cuda_common.cuh"
@@ -82,46 +82,6 @@ __global__ void gelu_tanh_bf16_kernel(
     out[idx] = f32_to_bf16(y);
 }
 
-__global__ void situ_bf16_kernel(
-    const __nv_bfloat16* __restrict__ gate_up,
-    const __nv_bfloat16* __restrict__ up,
-    __nv_bfloat16* __restrict__ out,
-    int64_t rows,
-    int inner_dim,
-    int64_t in_row_stride,
-    int64_t out_row_stride,
-    int gate_first) {
-    const int64_t total = rows * static_cast<int64_t>(inner_dim);
-    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total;
-         idx += stride) {
-        const int64_t row = idx / inner_dim;
-        const int col = static_cast<int>(idx % inner_dim);
-
-        float g = 0.0f;
-        float u = 0.0f;
-        if (up != nullptr) {
-            const int64_t base = row * in_row_stride + col;
-            g = bf16_to_f32(gate_up[base]);
-            u = bf16_to_f32(up[base]);
-        } else {
-            const int64_t row_base = row * in_row_stride;
-            if (gate_first != 0) {
-                g = bf16_to_f32(gate_up[row_base + col]);
-                u = bf16_to_f32(gate_up[row_base + inner_dim + col]);
-            } else {
-                u = bf16_to_f32(gate_up[row_base + col]);
-                g = bf16_to_f32(gate_up[row_base + inner_dim + col]);
-            }
-        }
-        const float sig_g = __fdiv_rn(1.0f, 1.0f + expf(-g));
-        const float soft_g = 4.0f * tanhf(g * 0.25f) * sig_g;
-        const float soft_u = 25.0f * tanhf(__fdiv_rn(u, 25.0f));
-        out[row * out_row_stride + col] = f32_to_bf16(soft_g * soft_u);
-    }
-}
-
 __global__ void sigmoid_gate_kernel(
     const __nv_bfloat16* x,
     const __nv_bfloat16* gate,
@@ -136,26 +96,6 @@ __global__ void sigmoid_gate_kernel(
         const float sig = __fdiv_rn(1.0f, 1.0f + expf(-gv));
         out[idx] = f32_to_bf16(xv * sig);
     }
-}
-
-__global__ void geglu_bf16_kernel(
-    const __nv_bfloat16* __restrict__ proj,
-    __nv_bfloat16* __restrict__ out,
-    int64_t rows,
-    int inner_dim) {
-    const int64_t total = rows * inner_dim;
-    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= total) {
-        return;
-    }
-    const int64_t row = idx / inner_dim;
-    const int col = static_cast<int>(idx % inner_dim);
-    const int64_t base = row * (static_cast<int64_t>(inner_dim) * 2);
-    const float val = bf16_to_f32(proj[base + col]);
-    const float gate = bf16_to_f32(proj[base + inner_dim + col]);
-    // Exact PyTorch GELU(approximate="none"): 0.5 * x * (1 + erf(x / sqrt(2))).
-    const float gelu_gate = 0.5f * gate * (1.0f + erff(gate * 0.70710678118654752440f));
-    out[idx] = f32_to_bf16(val * gelu_gate);
 }
 
 __device__ __forceinline__ float exact_softplus_f32(float v) {
@@ -402,43 +342,6 @@ STRASSEN_EXPORT int gelu_tanh_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-STRASSEN_EXPORT int situ_bf16(
-    const void* gate_up,
-    const void* up,
-    void* out,
-    int64_t rows,
-    int inner_dim,
-    int64_t in_row_stride,
-    int64_t out_row_stride,
-    int gate_first,
-    cudaStream_t stream) {
-    if (rows < 0 || inner_dim <= 0 || in_row_stride < 0 || out_row_stride < 0) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    if (rows == 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    if (gate_up == nullptr || out == nullptr) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const int64_t eff_in_stride =
-        in_row_stride == 0 ? (up != nullptr ? inner_dim : 2LL * inner_dim) : in_row_stride;
-    const int64_t eff_out_stride = out_row_stride == 0 ? inner_dim : out_row_stride;
-    const int64_t total = rows * static_cast<int64_t>(inner_dim);
-    constexpr int kThreads = 256;
-    const unsigned int blocks = grid_1d_ew(total, kThreads);
-    situ_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(gate_up),
-        static_cast<const __nv_bfloat16*>(up),
-        static_cast<__nv_bfloat16*>(out),
-        rows,
-        inner_dim,
-        eff_in_stride,
-        eff_out_stride,
-        gate_first);
-    return static_cast<int>(cudaGetLastError());
-}
-
 STRASSEN_EXPORT int sigmoid_gate_bf16(
     const void* x,
     const void* gate,
@@ -461,26 +364,6 @@ STRASSEN_EXPORT int sigmoid_gate_bf16(
         static_cast<const __nv_bfloat16*>(gate),
         static_cast<__nv_bfloat16*>(out),
         count);
-    return static_cast<int>(cudaGetLastError());
-}
-
-STRASSEN_EXPORT int geglu_bf16(
-    const void* proj,
-    void* out,
-    int64_t rows,
-    int inner_dim,
-    cudaStream_t stream) {
-    if (rows <= 0 || inner_dim <= 0) {
-        return static_cast<int>(cudaSuccess);
-    }
-    const int64_t total = rows * inner_dim;
-    constexpr int kThreads = 256;
-    const unsigned int blocks = static_cast<unsigned int>((total + kThreads - 1) / kThreads);
-    geglu_bf16_kernel<<<blocks, kThreads, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(proj),
-        static_cast<__nv_bfloat16*>(out),
-        rows,
-        inner_dim);
     return static_cast<int>(cudaGetLastError());
 }
 

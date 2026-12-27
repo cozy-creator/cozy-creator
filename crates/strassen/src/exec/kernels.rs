@@ -619,7 +619,7 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
-    conv2d("cudnn_conv2d_bf16", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
+    conv2d("cudnn_conv2d_bf16_ex", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
     conv2d("cudnn_conv2d_f16", F16, W_F16, "cudnn_conv2d_f16_workspace_bytes"),
     sidecar("cudnn_conv3d_bf16_ex", OpTag::Conv3d, BF16, W_BF16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
     sidecar("cudnn_conv3d_f16_ex", OpTag::Conv3d, F16, W_F16, WorkspaceRule::Prepared { query: "cudnn_conv3d_workspace_bytes" }),
