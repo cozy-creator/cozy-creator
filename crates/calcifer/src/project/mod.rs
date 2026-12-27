@@ -6634,7 +6634,9 @@ impl Walk {
 
     /// The ready jobs, as many as there is room for, each given its turn; whether there were any.
     async fn turns<'a>(&'a self, work: &mut FuturesUnordered<BoxFuture<'a, Done>>, first: &mut Option<Error>) -> Result<bool, Error> {
-        if !self.project.walker.lock().expect("walker lock").graph.has_ready() {
+        // A render joins the walk on its own task. What it brings during this round has its turn in the next, with a plan that knows it (cl-1788).
+        let ready: HashSet<usize> = self.project.walker.lock().expect("walker lock").graph.ready(usize::MAX).into_iter().collect();
+        if ready.is_empty() {
             return Ok(false);
         }
         // Their quotes wait for their packages' installs off this turn: each has its turn once its quote is in (owner, cl-973). A
@@ -6651,7 +6653,7 @@ impl Walk {
             let mut walker = self.project.walker.lock().expect("walker lock");
             let Walker { graph, readings, names, placed, .. } = &mut *walker;
             let names = self.names_now(names);
-            for id in graph.take_ready(usize::MAX) {
+            for id in graph.take_ready(&ready) {
                 let (key, ask_id, node, kind, asset) = {
                     let job = &graph.jobs[id];
                     (job.key.clone(), job.ask.clone(), job.node, job.kind, job.asset.clone())

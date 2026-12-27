@@ -1,9 +1,10 @@
 //! A function without a model of its own is quoted what those it calls need (cl-1763).
 use api::{calcifer::On, canonical_prompt::EnhancerMode, machine as v1};
+use axum::{body::Bytes, extract::{Path, State}};
 use serde_json::{Map, Value, json};
 
 use crate::enhance::PromptFor;
-use super::{files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::deep};
+use super::{assets, files_room_tests::rental, fit, host::Host, migrate_tests::build_test_api, plain_tests::{self, deep}};
 
 const QWEN4: &str = "openuncensored/qwen4-35b-a3b-uncensored";
 const GB: u64 = 1_000_000_000;
@@ -97,4 +98,38 @@ fn an_official_rewriter_is_sent_its_checkpoint_by_name() {
     assert_eq!(sent("minimax-h3-image/generate", false, json!({})), "minimaxai/minimax-h3-image-pe@0.1.0");
     let chosen = json!({"models": {"expander": {"ref": "prunaai/p-h3-image@0.2.2"}}});
     assert_eq!(sent("p-h3-image/generate", false, chosen), "prunaai/p-h3-image@0.2.2:prompt_upsampler");
+}
+
+/// A render asked for right after the walk planned for another is planned before it's sent (cl-1788): it waits too, as the rental has no
+/// room for its model. Each comes in the moment in which the one before was found to have none.
+#[test]
+fn a_render_that_comes_after_the_plan_waits_for_the_next() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        rental(&api, "rental", 1, Some(1 << 40));
+        fit::weighs(&api.machines.hubs.default_origin(), "prunaai/p-h3-image@0.2.1", 12 * GB);
+        let mut frame = api.machines.frame("rental").unwrap();
+        frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: 10 * GB, ..Default::default() });
+        api.machines.stream_test_frame("rental", frame);
+        let names: Vec<String> = (1..=8).map(|n| format!("shot{n}")).collect();
+        for name in &names {
+            let made = json!({"name": name, "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": "A lit street at night."}});
+            let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        }
+        for (before, name) in names.iter().enumerate() {
+            let ask = serde_json::from_value(json!({"names": [name], "on": ["rental"], "no_enhance": true})).unwrap();
+            super::render(&api, &project.id, ask).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            let waits = async {
+                while project.walker.lock().unwrap().unable.len() <= before {
+                    let walk = project.folder.walk_now().unwrap();
+                    let sent: Vec<&str> = walk.pending.values().filter(|pending| pending.run > 0).map(|pending| pending.asset.as_str()).collect();
+                    assert!(sent.is_empty(), "sent with no plan: {sent:?}");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(300), waits).await.unwrap_or_else(|_| panic!("{name} never waited"));
+        }
+        api.down().await.unwrap();
+    });
 }
