@@ -238,7 +238,8 @@ pub struct Paced {
 }
 
 /// The steps that the disk has of all `Paced::one_of_many` now, and how many it may have: as many as it takes within `Turn::WAIT`. So a slow
-/// disk has few of them before a person's save, and a fast or distant one enough to be kept busy. With less time some disks took a tenth less.
+/// disk has few of them before a person's save, and a fast or distant one enough to be kept busy.
+/// 250 ms is measured (cl-1792): a download takes as long as unpaced. At 100 ms it took longer.
 struct Turns {
     taken: usize,
     most: usize,
