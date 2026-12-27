@@ -105,6 +105,13 @@ impl Drop for Replacing<'_> {
     }
 }
 
+/// Says as it goes that a machine may have changed.
+struct Tells<'a>(&'a Calcifer);
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) { self.0.machine_changed(); }
+}
+
 /// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
 /// two would write into one `.part`.
 struct Coming<'a> {
@@ -724,6 +731,8 @@ impl Calcifer {
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
     ) -> Result<(), Failure> {
+        // Let go after `coming`, however this ends: its row in the machine's queue (`results_from`) is gone then, which a view that found it hears.
+        let tells = run.machine.as_deref().is_some_and(|on| !on.eq_ignore_ascii_case("local")).then(|| Tells(self));
         let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
         if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
@@ -817,8 +826,6 @@ impl Calcifer {
         tokio::pin!(work);
         // Its bytes as they come, each second: the run's record says them, and its followers hear them.
         let mut ticks = tokio::time::interval(std::time::Duration::from_secs(1));
-        // Its machine's queue has it (`results_from`).
-        let mut listed = false;
         let done = loop {
             let told = tokio::select! {
                 done = &mut work => break done,
@@ -827,7 +834,6 @@ impl Calcifer {
                     let ended = matches!(self.row_store(run).and_then(|store|store.run(run.id.as_str())), Ok(Some(now)) if now.state == crate::store::State::Settled);
                     if ended && let Some(progress) = self.arriving(&run.id) {
                         let _ = self.events.send((run.id.clone(), Event::Arriving { progress }));
-                        listed = true;
                         self.machine_changed();
                     }
                     continue;
@@ -865,9 +871,7 @@ impl Calcifer {
             }
         };
         drop(coming);
-        if listed {
-            self.machine_changed();
-        }
+        drop(tells);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -931,7 +935,7 @@ impl Calcifer {
         }
         let runs: std::collections::HashSet<RunId> = lock(&self.exports.moving).keys().map(|(id, ..)| id.clone()).collect();
         let mut coming: Vec<_> = (runs.into_iter())
-            .filter_map(|id| self.active_run(id.as_str()))
+            .filter_map(|id| self.run_store_by(id.as_str(), crate::project::RunOwner::try_store).and_then(|store| store.run(id.as_str())).ok().flatten())
             .filter(|run| run.state == crate::store::State::Settled && run.machine.as_deref().is_some_and(|on| self.machine_name_now(on) == machine))
             .filter_map(|run| self.arriving(&run.id).map(|progress| (run, progress)))
             .collect();

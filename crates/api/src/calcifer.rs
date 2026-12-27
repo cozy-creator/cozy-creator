@@ -1894,8 +1894,9 @@ pub enum OperationKind {
     Publish,
     /// This computer's Cozy.
     Update,
-    /// What a newer machine does and this Cozy has no word for.
+    /// What a newer machine or Cozy does and this one has no word for.
     #[default]
+    #[serde(other)]
     Other,
 }
 
