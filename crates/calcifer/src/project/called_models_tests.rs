@@ -168,6 +168,69 @@ fn a_render_that_waits_for_its_rewriter_holds_up_no_other() {
     });
 }
 
+/// A render that has no room goes to a machine that's rented for it, and that never comes up (cl-1799). Neither it nor its prompt's
+/// rewrite is left in Calcifer's queue without a word: it waits as it did before, its box says what became of the machine, and it's sent
+/// once there's room.
+#[test]
+fn a_render_whose_rental_never_came_waits_as_before() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = waits_for_its_rewriter(root.path()).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let went = |target: &str, machine: &str| {
+            let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+            rows.iter().any(|run| run.target.contains(target) && run.machine.as_deref() == Some(machine))
+        };
+        let until = async |what: &str, is: &(dyn Fn() -> bool + Sync)| {
+            let waited = async { while !is() { tokio::time::sleep(Duration::from_millis(20)).await } };
+            tokio::time::timeout(Duration::from_secs(120), waited).await.unwrap_or_else(|_| {
+                let runs = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+                let runs: Vec<_> = runs.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
+                panic!("never: {what}; {:?}, {runs:?}", held(&project))
+            });
+        };
+        // A rental with room, which nobody ever reached.
+        let reached_by_nobody = |name: &str, n: u8| {
+            rental(&api, name, n, Some(1 << 40));
+            let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+            assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = ?1", [name]).unwrap(), 1);
+        };
+        let missed = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Shot").and_then(|row| row.no_room?.missed);
+        for (n, target, name) in [(2, "prompt-enhancer/enhance", "for-the-rewrite"), (3, "minimax-h3", "for-the-render")] {
+            if n == 3 {
+                free(&api, 52);
+                super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+                until("its own model has no room", &|| held(&project).iter().any(|why| why != REWRITER_WAITS)).await;
+            }
+            let waits = held(&project);
+            reached_by_nobody(name, n);
+            project.folder.set_machines(&["rental".into(), name.into()]).unwrap();
+            api.calcifer.machine_changed();
+            until("it goes to the new one", &|| went(target, name)).await;
+            assert_eq!((missed(), held(&project).len()), (None, 0));
+            api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
+            api.machines.place_unplaced().await;
+            until("it waits as before", &|| missed().is_some()).await;
+            assert_eq!(missed().unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
+            assert_eq!(held(&project), waits);
+            assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
+        }
+        // One that was asked on the new machine alone has nowhere to go back to: it fails, and says the same.
+        reached_by_nobody("for-boat-alone", 4);
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
+        until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
+        api.calcifer.machine_ended("for-boat-alone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+        api.machines.place_unplaced().await;
+        let failed = || project.folder.lock().unwrap().asset("Boat").and_then(|boat| boat.versions.first()?.failure.clone());
+        until("it fails", &|| failed().is_some()).await;
+        assert!(failed().unwrap().message.contains("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider"), "{:?}", failed());
+        free(&api, 60);
+        until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
+        assert!(project.walker.lock().unwrap().missed.is_empty());
+        api.down().await.unwrap();
+    });
+}
+
 const REWRITER_WAITS: &str = "Qwen4, which rewrites the prompt, needs 37 GB, and rental has room for 10 GB.";
 
 /// A project whose box `Shot` waits for Qwen4 on a rental with room for 10 GB. Its own model needs 6 GB there, and so does that of
@@ -186,7 +249,8 @@ async fn waits_for_its_rewriter(root: &std::path::Path) -> (Arc<Api>, Arc<Projec
     free(&api, 60);
     makes(&api, &project, "Boat", "p-h3-image/generate").await;
     makes(&api, &project, "Shot", "minimax-h3/generate").await;
-    renders(&api, &project, json!({"names": ["Shot"], "on": ["rental"]})).await;
+    project.folder.set_machines(&["rental".into()]).unwrap();
+    renders(&api, &project, json!({"names": ["Shot"], "on": []})).await;
     let waits = async {
         while held(&project).is_empty() {
             assert!(project.folder.walk_now().unwrap().pending.values().all(|pending| pending.run == 0), "it was sent as it was typed");

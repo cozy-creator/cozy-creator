@@ -1028,7 +1028,7 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
-    /// How often a machine refused its run as its disk had no room for the models (cl-1762).
+    /// How often a machine refused its run as its disk had no room for the models (cl-1762), or none took it (cl-1799).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roomless: u32,
 }

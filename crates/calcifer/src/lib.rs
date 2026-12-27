@@ -113,6 +113,9 @@ pub(crate) struct Calcifer {
     project_owners: Mutex<HashMap<String, project::OpenProject>>,
     /// Projects whose last lock ended their work, which they didn't say then (`end_unrecorded`).
     ended_by_lock: Mutex<HashMap<String, EndedByLock>>,
+    /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it had that ended (empty: none did).
+    /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
+    pub(crate) awaited: Mutex<HashMap<RunId, String>>,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -654,6 +657,7 @@ impl Calcifer {
             run_owners: Mutex::default(),
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
+            awaited: Mutex::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -2121,6 +2125,7 @@ impl Calcifer {
         }
         let mut woken = HashSet::new();
         for (id, event) in events {
+            if let Some(last) = lock(&self.awaited).get_mut(&id) { *last = name.to_owned(); }
             self.publish(&id, vec![event]);
             woken.insert(id);
         }

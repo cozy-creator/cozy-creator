@@ -935,6 +935,7 @@ impl Store {
     }
 
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> { self.put(bytes, None) }
+    /// For a part of a model (`admit`). `WriterHandle`'s, called the same, is for a run's own bytes: it says which they are.
     pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> { self.put_pinned(bytes, None) }
 
     /// Admits `path` and atomically pins it under `gc_read` (skips opening `path` if `expect` exists).
