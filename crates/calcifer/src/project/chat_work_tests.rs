@@ -386,7 +386,7 @@ fn undo_goes_back_to_what_a_person_wrote_in_between() {
     });
 }
 
-/// What a chat's model reads of what was stopped is true whatever else the same answer did to those boxes, before or after it.
+/// What a chat's model reads of what was stopped is true whatever else the same answer has done to those boxes by then.
 #[test]
 fn what_was_stopped_is_told_as_the_boxes_stand() {
     deep(async {
