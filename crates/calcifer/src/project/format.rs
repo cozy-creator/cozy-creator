@@ -74,8 +74,6 @@ pub(crate) struct EnhancedPrompt {
     pub timing_ms: Option<u64>,
     /// Invocation parameters inferred by the enhancer for user-unset inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
-    /// 1-indexed media slots selected by dynamic reference-image selection (`xs-294`).
-    pub selected_slots: Vec<usize>,
 }
 
 impl EnhancedPrompt {
@@ -122,9 +120,6 @@ impl EnhancedPrompt {
         }
         if !self.inferred_params.is_empty() {
             map.insert("inferred_params".to_owned(), json!(self.inferred_params));
-        }
-        if !self.selected_slots.is_empty() {
-            map.insert("selected_slots".to_owned(), json!(self.selected_slots));
         }
         Value::Object(map)
     }
@@ -245,18 +240,6 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                         }
                     }
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.inferred_params must be an object or null."))),
-                },
-                "selected_slots" => match v {
-                    Value::Null => {}
-                    Value::Array(items) => {
-                        for item in items {
-                            let Some(slot) = item.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) else {
-                                return Err(invalid(ENHANCED, format!("enhanced.{model_key}.selected_slots must be an array of positive integers or null.")));
-                            };
-                            ep.selected_slots.push(slot);
-                        }
-                    }
-                    _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.selected_slots must be an array of positive integers or null."))),
                 },
                 // Fields earlier builds stored: pre-#5100 `beats`, and `manual` on a rewrite edited by hand (cl-1476).
                 // Ignore and drop them on read so existing projects open cleanly instead of failing `Doc::of`.
@@ -1644,7 +1627,6 @@ impl Doc {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
                 inferred_params: ep.inferred_params.clone(),
-                selected_slots: ep.selected_slots.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -2551,21 +2533,6 @@ mod tests {
             "beats-only inactive entry should drop cleanly once beats is ignored"
         );
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
-
-        // `selected_slots` round-trips cleanly and rejects non-positive / non-integer entries (`xs-294`).
-        let with_slots = enhanced_map(Some(&json!({
-            "minimax-h3-image/generate": {
-                "prompt": "Headshot of <Picture 2>",
-                "active": true,
-                "selected_slots": [1, 2, 4]
-            }
-        })))
-        .expect("valid selected_slots parses");
-        let ep = with_slots.get("minimax-h3-image/generate").unwrap();
-        assert_eq!(ep.selected_slots, vec![1, 2, 4]);
-        assert_eq!(ep.to_value()["selected_slots"], json!([1, 2, 4]));
-        assert!(enhanced_map(Some(&json!({"m/f": {"prompt": "x", "selected_slots": [0]}}))).is_err());
-        assert!(enhanced_map(Some(&json!({"m/f": {"prompt": "x", "selected_slots": ["1"]}}))).is_err());
     }
 
     #[test]

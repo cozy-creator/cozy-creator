@@ -90,9 +90,6 @@ pub(crate) struct Bound {
     /// Invocation parameters actually applied from `enhanced.inferred_params` for user-unset
     /// inferable fields (`xs-291`).
     pub inferred_params: BTreeMap<String, Value>,
-    /// 1-indexed media slots applied from `enhanced.selected_slots` when dynamic reference-image
-    /// selection was active (`xs-294`). Empty when no dynamic selection was applied.
-    pub selected_slots: Vec<usize>,
 }
 
 /// A box a mention names, as a function is sent it.
@@ -1561,137 +1558,15 @@ impl<'a> Binder<'a> {
         let six_section = !state.characters.is_empty()
             && api::guides::for_tool(self.call.package.rsplit('/').next().unwrap_or(self.call.package), None, None)
                 .is_some_and(|g| g.prompting.dialect == "six_section");
-
-        // 2.5. Apply dynamic reference-image selection (`enhanced.selected_slots`, `xs-294`) when
-        //      enhancing an expandable `<Character>` prompt, enforcing all fail-closed invariants
-        //      and keeping a snapshot of unfiltered state so any rewrite fallback restores all refs.
-        let mut unfiltered_snapshot: Option<(Vec<Value>, Vec<character::Subject>, Option<Vec<PromptToken>>)> = None;
-        let mut applied_selected_slots: Vec<usize> = Vec::new();
-        let mut invalid_selection_fallback = false;
-        if carried.is_some()
-            && let Some(enhanced) = self.call.enhanced
-            && !enhanced.selected_slots.is_empty()
-        {
-            let has_plate = self.video_plate().is_some_and(|p| {
-                self.slot_bindings.contains_key(p)
-                    || self.bound.payload.contains_key(p)
-                    || self.peek_slot_file(p, "video").is_some()
-            });
-            let slot_offset = usize::from(has_plate);
-            let mut media_meta: Vec<api::canonical_prompt::CanonicalMedia> =
-                Vec::with_capacity(state.references.len() + slot_offset);
-            if has_plate {
-                media_meta.push(api::canonical_prompt::CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "video".into(),
-                    label: String::new(),
-                    asset: String::new(),
-                    description: None,
-                    character_group: None,
-                    sheet_kind: None,
-                    pinned: true,
-                });
-            }
-            for (idx, r) in state.references.iter().enumerate() {
-                let role = r
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("reference")
-                    .to_owned();
-                let kind = r
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("image")
-                    .to_owned();
-                let asset = r
-                    .get("file")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let (character_group, sheet_kind, pinned) =
-                    crate::enhance::extract_media_selection_meta(r, &role);
-                media_meta.push(api::canonical_prompt::CanonicalMedia {
-                    slot: slot_offset + idx + 1,
-                    role,
-                    kind,
-                    label: String::new(),
-                    asset,
-                    description: None,
-                    character_group,
-                    sheet_kind,
-                    pinned,
-                });
-            }
-            // Mirror `compile_project_prompt`'s trailing pinned `first_frame` / `last_frame` slots
-            // (resolving `<BoxName>` mentions because `prompt` is bound before those fields!).
-            for slot_role in ["first_frame", "last_frame"] {
-                if self.declared_slot(slot_role).is_some()
-                    && let Some(bound_file) = self.peek_slot_file(slot_role, "image")
-                    && bound_file.starts_with("sha256:")
-                    && !media_meta
-                        .iter()
-                        .any(|m| m.asset == bound_file && m.role == slot_role)
-                {
-                    let slot = media_meta.len() + 1;
-                    media_meta.push(api::canonical_prompt::CanonicalMedia {
-                        slot,
-                        role: slot_role.to_owned(),
-                        kind: "image".to_owned(),
-                        label: String::new(),
-                        asset: bound_file,
-                        description: None,
-                        character_group: None,
-                        sheet_kind: None,
-                        pinned: true,
-                    });
-                }
-            }
-            // Mirror `EnhancerService::rewrite`: fail closed to Original whenever `selected_slots`
-            // is out-of-range OR attempts to drop any mandatory/pinned/edit/whole-character slot,
-            // so prose models can never silently alias renumbered labels against unfiltered refs.
-            let raw_set: BTreeSet<usize> = enhanced.selected_slots.iter().copied().collect();
-            let ordered_requested: Vec<usize> = media_meta
-                .iter()
-                .filter(|m| raw_set.contains(&m.slot))
-                .map(|m| m.slot)
-                .collect();
-            let valid_selection = api::canonical_prompt::validate_selected_slots(
-                &media_meta,
-                &enhanced.selected_slots,
-            )
-            .filter(|validated| *validated == ordered_requested);
-            if let Some(validated) = valid_selection {
-                let kept_set: BTreeSet<usize> = validated.iter().copied().collect();
-                let mut ref_idx = 0usize;
-                let will_filter = (0..state.references.len())
-                    .any(|idx| !kept_set.contains(&(slot_offset + idx + 1)));
-                if will_filter {
-                    unfiltered_snapshot = Some((
-                        state.references.clone(),
-                        state.characters.clone(),
-                        original_tokens.clone(),
-                    ));
-                    state.references.retain(|_| {
-                        let slot = slot_offset + ref_idx + 1;
-                        ref_idx += 1;
-                        kept_set.contains(&slot)
-                    });
-                    state.sync_character_sheets_to_references();
-                }
-                applied_selected_slots = validated;
-            } else {
-                invalid_selection_fallback = true;
-                state.said.push(
-                    "The rewrite had an invalid reference selection. Using the original prompt."
-                        .into(),
-                );
-            }
-        }
-
         if six_section && let Err(why) = state.number_character_images() {
             self.character_error.get_or_insert_with(|| why.to_owned());
             return Value::Null;
+        }
+        // 3. Record cut slots against the final post-promotion, post-truncation reference indices.
+        for (idx, r) in state.references.iter().enumerate() {
+            if let Some(file) = r.get("file").and_then(Value::as_str) {
+                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
+            }
         }
 
         // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
@@ -1700,96 +1575,23 @@ impl<'a> Binder<'a> {
             request_map.insert(k.clone(), v.clone());
         }
         let request_ctx = Value::Object(request_map);
-        let request_schema = &self.call.callable.request;
-        let build_labels = |refs: &[Value], names: &HashMap<String, String>, is_enhanced: bool| {
-            let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(refs.len());
-            for (idx, r) in refs.iter().enumerate() {
-                let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
-                let display_name = names.get(key).map(String::as_str).unwrap_or(key);
-                let rendered = render_label(
-                    spec,
-                    request_schema,
-                    &request_ctx,
-                    refs,
-                    idx,
-                    display_name,
-                    is_enhanced,
-                );
-                label_by_key.insert(key.to_owned(), rendered);
-            }
-            label_by_key
-        };
-        let label_by_key = build_labels(
-            &state.references,
-            &state.names,
-            carried.is_some() && !invalid_selection_fallback,
-        );
+        let mut label_by_key: HashMap<String, String> = HashMap::with_capacity(state.references.len());
+        for (idx, r) in state.references.iter().enumerate() {
+            let key = r.get("key").and_then(Value::as_str).unwrap_or_default();
+            let display_name = state.names.get(key).map(String::as_str).unwrap_or(key);
+            let rendered = render_label(
+                spec, &self.call.callable.request, &request_ctx, &state.references,
+                idx, display_name, carried.is_some(),
+            );
+            label_by_key.insert(key.to_owned(), rendered);
+        }
 
         // 5. Render final prompt text from tokenized segments.
-        let mut rendered_text = if invalid_selection_fallback {
-            let orig_tokens = original_tokens.unwrap_or(segments);
-            if state.characters.is_empty() {
-                render_tokenized_prompt(orig_tokens, &label_by_key)
-            } else {
-                state
-                    .character_text(
-                        orig_tokens,
-                        None,
-                        label_by_key,
-                        six_section,
-                        spec.renders_description(),
-                        self.video_plate().is_some(),
-                    )
-                    .0
-            }
-        } else if state.characters.is_empty() {
+        let mut rendered_text = if state.characters.is_empty() {
             render_tokenized_prompt(segments, &label_by_key)
         } else {
-            let (text, fell_back) = state.character_text(
-                segments,
-                original_tokens,
-                label_by_key,
-                six_section,
-                spec.renders_description(),
-                self.video_plate().is_some(),
-            );
-            if fell_back {
-                applied_selected_slots.clear();
-                if let Some((orig_refs, orig_chars, Some(orig_tokens))) = unfiltered_snapshot {
-                    state.references = orig_refs;
-                    state.characters = orig_chars;
-                    if six_section && let Err(why) = state.number_character_images() {
-                        self.character_error.get_or_insert_with(|| why.to_owned());
-                        return Value::Null;
-                    }
-                    let orig_labels = build_labels(&state.references, &state.names, false);
-                    state
-                        .character_text(
-                            orig_tokens,
-                            None,
-                            orig_labels,
-                            six_section,
-                            spec.renders_description(),
-                            self.video_plate().is_some(),
-                        )
-                        .0
-                } else {
-                    text
-                }
-            } else {
-                text
-            }
+            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description(), self.video_plate().is_some())
         };
-
-        // 3. Record cut slots against the final post-promotion, post-truncation, post-selection reference indices.
-        for (idx, r) in state.references.iter().enumerate() {
-            if let Some(file) = r.get("file").and_then(Value::as_str) {
-                self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
-            }
-        }
-        if !applied_selected_slots.is_empty() {
-            self.bound.selected_slots = applied_selected_slots;
-        }
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
             // while preserving intentional line breaks.
@@ -1799,71 +1601,6 @@ impl<'a> Binder<'a> {
         state.said.into_iter().for_each(|line| self.warn(line));
         self.nothing.extend(state.nothing);
         json!({"text": rendered_text, "references": state.references})
-    }
-
-    /// Side-effect-free lookup of a top-level media slot (`plate`, `first_frame`, `last_frame`)
-    /// resolving raw `"sha256:..."` digests, short lock digests, and `<BoxName>` mentions while
-    /// binding `prompt` (which is declared ahead of those slots in tool schemas, `xs-294`).
-    fn peek_slot_file(&self, slot_role: &str, expected_kind: &str) -> Option<String> {
-        if let Some(file) = self
-            .slot_bindings
-            .get(slot_role)
-            .and_then(|v| v.first())
-            .map(|b| b.file.as_str())
-            .filter(|f| f.starts_with("sha256:") || f.starts_with(CUT))
-        {
-            return Some(file.to_owned());
-        }
-        if let Some(file) = self
-            .bound
-            .payload
-            .get(slot_role)
-            .and_then(|v| v.as_str().or_else(|| v.get("file").and_then(Value::as_str)))
-            .filter(|f| f.starts_with("sha256:") || f.starts_with(CUT))
-        {
-            return Some(file.to_owned());
-        }
-        let raw = self
-            .call
-            .fields
-            .get(slot_role)
-            .and_then(|v| v.as_str().or_else(|| v.get("file").and_then(Value::as_str)))?
-            .trim();
-        if raw.is_empty() {
-            return None;
-        }
-        let said = mentions(raw);
-        if !said.is_empty() {
-            for inner in said {
-                let Some(mention) = self.mention_of(inner) else {
-                    continue;
-                };
-                let Some(Some(named)) = self.found(&mention) else {
-                    continue;
-                };
-                if named.kind == expected_kind && named.file.starts_with("sha256:") {
-                    return Some(named.file);
-                }
-            }
-            return None;
-        }
-        if raw.starts_with("sha256:") {
-            return Some(raw.to_owned());
-        }
-        match self
-            .call
-            .lock
-            .matching(&raw.trim_start_matches("sha256:").to_ascii_lowercase())
-            .as_slice()
-        {
-            [file]
-                if file.media().is_none_or(|media| media == expected_kind)
-                    && file.sha256.starts_with("sha256:") =>
-            {
-                Some(file.sha256.clone())
-            }
-            _ => None,
-        }
     }
 
     /// What's said of `<inner>`, written at `at`, whose file isn't here: its name goes instead.
@@ -2441,7 +2178,6 @@ enum PromptAction {
     Strip,
 }
 
-#[derive(Clone)]
 enum PromptToken {
     Literal(String),
     BoundRef { key: String },
@@ -3152,7 +2888,7 @@ mod tests {
 
         // 1. MiniMax-H3-Image (`dialect: "natural"`): realistic Qwen-4 prose rewrite survives with
         //    ZERO warnings and is NOT wrapped in H3 Video 6-section headers.
-        let h3_img_rewrite = "<Picture 1> shows two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 1>. The woman shown in <Picture 4> is <Subject 2>. The target image edits <Picture 1> so that <Subject 1> is seated in a headlock held by <Subject 2> inside a dimly lit stone dungeon with zero watermarks.";
+        let h3_img_rewrite = "<Picture 1> is <Subject 1>, showing two women in a headlock pose in a studio. The woman shown in <Picture 2> (face) and <Picture 3> (build and black leather armor) is <Subject 2>. The woman shown in <Picture 4> is <Subject 3>. The target image shows <Subject 2> seated in a headlock held by <Subject 3> inside a dimly lit stone dungeon with zero watermarks.";
         let h3_ok = bind_tool(
             "minimax-h3-image",
             "generate",
@@ -3289,345 +3025,6 @@ mod tests {
             "image 20 must not satisfy image 2 label check: {:?}",
             klein_spoof.warnings
         );
-    }
-
-    #[test]
-    fn dynamic_reference_selection_filters_sheets_and_fails_closed_in_binder() {
-        let dir = tempfile::tempdir().unwrap();
-        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
-        let mut lock = Lock::default();
-        for (c, ext) in [
-            ('a', "png"),
-            ('b', "png"),
-            ('c', "png"),
-            ('d', "png"),
-            ('e', "png"),
-            ('f', "png"),
-            ('v', "mp4"),
-        ] {
-            lock.files.insert(
-                hash(c),
-                folder::File {
-                    sha256: hash(c),
-                    path: format!("files/{c}.{ext}"),
-                    here: true,
-                    ..Default::default()
-                },
-            );
-        }
-        let mk_char = |id: &str, name: &str, face: char, body: char, desc: &str| Boxed {
-            id: id.into(),
-            name: name.into(),
-            at: None,
-            fields: vec![
-                ("node_kind".into(), json!("image")),
-                (
-                    "character".into(),
-                    json!({
-                        "raws": [],
-                        "looks": [{
-                            "id": "default",
-                            "name": "Default",
-                            "approved": "t1",
-                            "description": desc,
-                            "takes": [{ "id": "t1", "face": hash(face), "body": hash(body), "description": desc }]
-                        }]
-                    }),
-                ),
-            ],
-        };
-        let written = Written {
-            head: vec![],
-            boxes: vec![
-                Boxed { id: "hold-id".into(), name: "hold".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
-                mk_char("alice-id", "Alice", 'b', 'c', "red-haired archer"),
-                mk_char("bob-id", "Bob", 'd', 'e', "tall knight"),
-                Boxed { id: "sophia-id".into(), name: "Sophia".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
-                Boxed { id: "vid-id".into(), name: "Video1".into(), at: None, fields: vec![("node_kind".into(), json!("video")), ("approved".into(), json!("v".repeat(64)))] },
-                Boxed { id: "shot-id".into(), name: "Shot".into(), at: None, fields: vec![("node_kind".into(), json!("image"))] },
-            ],
-        };
-        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
-        let stand = vec![
-            Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash('a'))])), ..Default::default() },
-            Standing::default(),
-            Standing::default(),
-            Standing { state: AssetState::Current(1), files: Some(Files::from([("image".into(), hash('f'))])), ..Default::default() },
-            Standing { state: AssetState::Current(1), files: Some(Files::from([("video".into(), hash('v'))])), ..Default::default() },
-            Standing::default(),
-        ];
-        let gone = BTreeSet::new();
-
-        let bind_with = |pkg_slug: &str, fn_name: &str, tool_name: &str, fields: &Map<String, Value>, enh: &EnhancedPrompt| {
-            let builtin = api::builtins::find(pkg_slug).unwrap();
-            let iface = builtin.interface();
-            let callable = iface.callables.iter().find(|c| c.name == fn_name).unwrap();
-            bind(&Call {
-                name: "shot",
-                tool: tool_name,
-                package: builtin.package,
-                title: builtin.spec.title,
-                callable,
-                fields,
-                reserved: &[],
-                doc: &doc,
-                own: None,
-                lock: &lock,
-                stand: &stand,
-                gone: &gone,
-                pickup: None,
-                inline: &[],
-                enhanced: Some(enh),
-            })
-            .unwrap()
-        };
-
-        // 1. Headshot selecting `[1, 2, 4]` drops Alice body (`hash('c')`), keeps `[hold, Alice face, Sophia]`,
-        //    and accepts atomically renumbered `<Picture 1>`, `<Picture 2>`, `<Picture 3>` with zero warnings.
-        let headshot_fields = Map::from_iter([(
-            "prompt".into(),
-            json!("Edit <edit:hold> to put a tight headshot of <Alice> beside <Sophia>."),
-        )]);
-        let headshot_enh = EnhancedPrompt {
-            prompt: Some("<Picture 1> is edited so the woman in <Picture 2> (<Subject 1>) appears in a tight headshot beside the woman in <Picture 3> (<Subject 2>).".into()),
-            selected_slots: vec![1, 2, 4],
-            ..Default::default()
-        };
-        let headshot_bound = bind_with("minimax-h3-image", "generate", "minimax-h3-image/generate", &headshot_fields, &headshot_enh);
-        assert!(headshot_bound.warnings.is_empty(), "{:?}", headshot_bound.warnings);
-        assert_eq!(headshot_bound.selected_slots, vec![1, 2, 4]);
-        let hs_files: Vec<_> = headshot_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(hs_files, vec![json!(hash('a')), json!(hash('b')), json!(hash('f'))]);
-        assert_eq!(headshot_bound.payload["prompt"]["text"], json!(headshot_enh.prompt.as_deref().unwrap()));
-
-        // 2. Body-only selecting `[1, 3, 4]` drops Alice face (`hash('b')`), keeps `[hold, Alice body, Sophia]`.
-        let body_enh = EnhancedPrompt {
-            prompt: Some("Edit <image1> using the silhouette from <image2> beside <image3>.".into()),
-            selected_slots: vec![1, 3, 4],
-            ..Default::default()
-        };
-        let body_bound = bind_with("qwen-image-2", "image", "qwen-image-2/image", &headshot_fields, &body_enh);
-        assert!(body_bound.warnings.is_empty(), "{:?}", body_bound.warnings);
-        assert_eq!(body_bound.selected_slots, vec![1, 3, 4]);
-        let body_files: Vec<_> = body_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(body_files, vec![json!(hash('a')), json!(hash('c')), json!(hash('f'))]);
-
-        // 3. Full-body multi-character keeping `[1, 2, 3, 4, 5]` sends both face + body for Alice and Bob.
-        let full_fields = Map::from_iter([(
-            "prompt".into(),
-            json!("Edit <edit:hold> full-body swap <Alice> and <Bob>."),
-        )]);
-        let full_enh = EnhancedPrompt {
-            prompt: Some("<Picture 1> edited so <Picture 2> and <Picture 3> (<Subject 1>) stand beside <Picture 4> and <Picture 5> (<Subject 2>).".into()),
-            selected_slots: vec![1, 2, 3, 4, 5],
-            ..Default::default()
-        };
-        let full_bound = bind_with("minimax-h3-image", "generate", "minimax-h3-image/generate", &full_fields, &full_enh);
-        assert!(full_bound.warnings.is_empty(), "{:?}", full_bound.warnings);
-        assert_eq!(full_bound.selected_slots, vec![1, 2, 3, 4, 5]);
-        let full_files: Vec<_> = full_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(full_files, ['a', 'b', 'c', 'd', 'e'].map(|c| json!(hash(c))));
-
-        // 4. `minimax-h3/edit` with video plate in slot 1 + `<Alice>` + `<Bob>` selecting `[1, 2, 4, 5]`
-        //    drops Alice body (`hash('c')`) and renumbers remaining images `<Picture 1>`, `<Picture 2>`, `<Picture 3>`.
-        let video_fields = Map::from_iter([
-            ("prompt".into(), json!("<Edit:Video1> Close-up of <Alice> beside <Bob>.")),
-            ("edit".into(), json!("character_swap")),
-        ]);
-        let video_enh = EnhancedPrompt {
-            prompt: Some("subject_definitions:\n<Subject 1> from <Picture 1>.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\n[video editing] Close-up swap.\nretention_analysis:\n<Subject 1>: partially_preserved - keep face.\n<Subject 2>: fully_preserved - keep appearance.\ndetailed_description:\n[Shot 1] <Subject 1> talks to <Subject 2>.".into()),
-            selected_slots: vec![1, 2, 4, 5],
-            ..Default::default()
-        };
-        let video_bound = bind_with("minimax-h3", "edit", "minimax-h3/edit", &video_fields, &video_enh);
-        assert!(video_bound.warnings.is_empty(), "{:?}", video_bound.warnings);
-        assert_eq!(video_bound.selected_slots, vec![1, 2, 4, 5]);
-        assert_eq!(video_bound.payload["plate"], json!(hash('v')));
-        let vid_files: Vec<_> = video_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(vid_files, vec![json!(hash('b')), json!(hash('d')), json!(hash('e'))]);
-
-        // 5. Fail-closed fallback: if rewrite drops a kept Character label, binder restores ALL unfiltered references!
-        let broken_enh = EnhancedPrompt {
-            prompt: Some("Edit <Picture 1> with <Picture 3> only (dropped Alice!).".into()),
-            selected_slots: vec![1, 2, 4],
-            ..Default::default()
-        };
-        let fallback_bound = bind_with("minimax-h3-image", "generate", "minimax-h3-image/generate", &headshot_fields, &broken_enh);
-        assert!(fallback_bound.warnings.iter().any(|w| w.contains("The rewrite lost a Character grouping")));
-        assert!(fallback_bound.selected_slots.is_empty(), "fallback must clear selected_slots");
-        let fb_files: Vec<_> = fallback_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(
-            fb_files,
-            vec![json!(hash('a')), json!(hash('b')), json!(hash('c')), json!(hash('f'))],
-            "fallback to original prompt must restore all unfiltered references"
-        );
-
-        // 6. `minimax-h3/generate` with `<Alice>` + `first_frame = "<Sophia>"` (a `<BoxName>` mention
-        //    declared AFTER `prompt`): both `compile_project_prompt` and `binder::bind` must include
-        //    the trailing pinned `first_frame` slot at slot 3 so selecting `[1, 3]` (Alice face +
-        //    StartImg) succeeds cleanly with zero warnings!
-        let ff_fields = Map::from_iter([
-            ("prompt".into(), json!("Close-up headshot of <Alice> looking at the camera.")),
-            ("first_frame".into(), json!("<Sophia>")),
-        ]);
-        let h3_builtin = api::builtins::find("minimax-h3").unwrap();
-        let h3_iface = h3_builtin.interface();
-        let h3_gen_callable = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
-        let ff_canonical = crate::enhance::compile_project_prompt(&Call {
-            name: "shot",
-            tool: "minimax-h3/generate",
-            package: h3_builtin.package,
-            title: h3_builtin.spec.title,
-            callable: h3_gen_callable,
-            fields: &ff_fields,
-            reserved: &[],
-            doc: &doc,
-            own: None,
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: None,
-        })
-        .unwrap()
-        .expect("minimax-h3/generate with first_frame compiles");
-        assert_eq!(ff_canonical.media.len(), 3);
-        assert_eq!(ff_canonical.media[2].role, "first_frame");
-        assert_eq!(ff_canonical.media[2].slot, 3);
-        assert!(ff_canonical.media[2].pinned);
-        let ff_enh = EnhancedPrompt {
-            prompt: Some("subject_definitions:\n<Subject 1> from <Picture 1>.\nsummary:\n[reference generation] Tight headshot.\nretention_analysis:\n<Subject 1>: partially_preserved - keep face.\ndetailed_description:\n[Shot 1] Close-up of <Subject 1>.".into()),
-            selected_slots: vec![1, 3],
-            ..Default::default()
-        };
-        let ff_bound = bind_with("minimax-h3", "generate", "minimax-h3/generate", &ff_fields, &ff_enh);
-        assert!(ff_bound.warnings.is_empty(), "first_frame mention must resolve for slot 3: {:?}", ff_bound.warnings);
-        assert_eq!(ff_bound.selected_slots, vec![1, 3]);
-        assert_eq!(ff_bound.payload["first_frame"], json!(hash('f')));
-        let ff_refs: Vec<_> = ff_bound.payload["prompt"]["references"]
-            .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-        assert_eq!(ff_refs, vec![json!(hash('b'))], "only Alice face kept while body dropped");
-
-        // 7. Fail-closed prose-model guard: stale/out-of-range (`[1, 2, 99]`) or illegal (`[2, 4]`,
-        //    `[1, 2]`, `[1, 4]`) `selected_slots` on `minimax-h3-image` MUST force immediate fallback
-        //    to Original even when the rewrite contains `<Picture 1>`, `<Picture 2>`, `<Picture 3>`
-        //    (preventing `<Picture 3>` from silently aliasing Alice body instead of Sophia!).
-        for bad_slots in [vec![1, 2, 99], vec![2, 4], vec![1, 2], vec![1, 4]] {
-            let stale_enh = EnhancedPrompt {
-                prompt: Some("<Picture 1> is edited so <Picture 2> (<Subject 1>) stands beside Sophia in <Picture 3> (<Subject 2>).".into()),
-                selected_slots: bad_slots.clone(),
-                ..Default::default()
-            };
-            let stale_bound = bind_with(
-                "minimax-h3-image",
-                "generate",
-                "minimax-h3-image/generate",
-                &headshot_fields,
-                &stale_enh,
-            );
-            assert!(
-                stale_bound.warnings.iter().any(|w| w.contains("invalid reference selection")),
-                "bad selected_slots {bad_slots:?} must warn and fall back to Original, got: {:?}",
-                stale_bound.warnings
-            );
-            assert!(stale_bound.selected_slots.is_empty());
-            let stale_files: Vec<_> = stale_bound.payload["prompt"]["references"]
-                .as_array().unwrap().iter().map(|r| r["file"].clone()).collect();
-            assert_eq!(
-                stale_files,
-                vec![json!(hash('a')), json!(hash('b')), json!(hash('c')), json!(hash('f'))],
-                "bad selected_slots {bad_slots:?} must restore all 4 unfiltered references"
-            );
-            let stale_text = stale_bound.payload["prompt"]["text"].as_str().unwrap();
-            assert!(
-                stale_text.contains("<Picture 4>") && !stale_text.contains("Sophia in <Picture 3>"),
-                "bad selected_slots {bad_slots:?} must render Original prompt, never aliased rewrite: {stale_text}"
-            );
-        }
-
-        // 8. Stale CRDT `first_frame` retained after switching a box from `minimax-h3/generate`
-        //    to `minimax-h3-image/generate` (which has no `first_frame` slot) MUST NOT append a
-        //    phantom pinned slot 3 in `binder` — selecting `[1]` (Alice face only) succeeds cleanly!
-        let stale_ff_fields = Map::from_iter([
-            ("prompt".into(), json!("Tight headshot portrait of <Alice>.")),
-            ("first_frame".into(), json!("<Sophia>")),
-        ]);
-        let h3_img_builtin = api::builtins::find("minimax-h3-image").unwrap();
-        let h3_img_iface = h3_img_builtin.interface();
-        let h3_img_callable = h3_img_iface.callables.iter().find(|c| c.name == "generate").unwrap();
-        let stale_ff_canonical = crate::enhance::compile_project_prompt(&Call {
-            name: "Shot",
-            tool: "minimax-h3-image/generate",
-            package: h3_img_builtin.package,
-            title: h3_img_builtin.spec.title,
-            callable: h3_img_callable,
-            fields: &stale_ff_fields,
-            reserved: &[],
-            doc: &doc,
-            own: Some(5),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: None,
-        })
-        .unwrap()
-        .expect("minimax-h3-image with stale first_frame compiles");
-        assert_eq!(
-            stale_ff_canonical.media.len(),
-            2,
-            "undeclared stale first_frame must not enter compiled media"
-        );
-        let stale_ff_enh = EnhancedPrompt {
-            prompt: Some("The woman shown in <Picture 1> is <Subject 1>. The target image shows a tight headshot portrait of <Subject 1>.".into()),
-            selected_slots: vec![1],
-            ..Default::default()
-        };
-        let stale_ff_bound = bind(&Call {
-            name: "Shot",
-            tool: "minimax-h3-image/generate",
-            package: h3_img_builtin.package,
-            title: h3_img_builtin.spec.title,
-            callable: h3_img_callable,
-            fields: &stale_ff_fields,
-            reserved: &[],
-            doc: &doc,
-            own: Some(5),
-            lock: &lock,
-            stand: &stand,
-            gone: &gone,
-            pickup: None,
-            inline: &[],
-            enhanced: Some(&stale_ff_enh),
-        })
-        .unwrap();
-        assert!(
-            !stale_ff_bound
-                .warnings
-                .iter()
-                .any(|w| w.contains("invalid reference selection")),
-            "stale undeclared first_frame must not create a phantom pinned slot: {:?}",
-            stale_ff_bound.warnings
-        );
-        assert_eq!(stale_ff_bound.selected_slots, vec![1]);
-        assert_eq!(
-            stale_ff_bound.payload["prompt"]["text"],
-            json!(stale_ff_enh.prompt.as_deref().unwrap())
-        );
-        let stale_ff_refs: Vec<_> = stale_ff_bound.payload["prompt"]["references"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["file"].clone())
-            .collect();
-        assert_eq!(stale_ff_refs, vec![json!(hash('b'))]);
     }
 
     #[test]

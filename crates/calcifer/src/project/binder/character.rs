@@ -6,14 +6,11 @@ use super::{
 
 use api::canonical_prompt::{contains_media_label, six_section};
 
-#[derive(Clone)]
 pub(super) struct Subject {
     asset: usize,
-    face: Option<String>,
+    face: String,
     body: Option<String>,
     description: String,
-    /// `true` when the author explicitly pinned `<Face:Character>` (always enforce face-only retention).
-    face_pinned: bool,
 }
 
 impl Subject {
@@ -71,10 +68,9 @@ impl Binder<'_> {
         let body = take.body.as_deref().map(|hash| add("body", hash, "")).transpose()?;
         let subject = Subject {
             asset: j,
-            face: Some(face),
+            face,
             body,
             description: take.description,
-            face_pinned: face_only,
         };
         let token = subject.token();
         state.characters.push(subject);
@@ -83,25 +79,6 @@ impl Binder<'_> {
 }
 
 impl PromptBindState {
-    /// Drops any Character sheet keys removed from `self.references` by dynamic reference-image
-    /// selection (`xs-294`). Fail-closed validation guarantees at least one sheet remains per
-    /// bound Character.
-    pub(super) fn sync_character_sheets_to_references(&mut self) {
-        let kept_keys: std::collections::HashSet<&str> = self
-            .references
-            .iter()
-            .filter_map(|r| r.get("key").and_then(serde_json::Value::as_str))
-            .collect();
-        for subject in &mut self.characters {
-            if subject.face.as_deref().is_some_and(|k| !kept_keys.contains(k)) {
-                subject.face = None;
-            }
-            if subject.body.as_deref().is_some_and(|k| !kept_keys.contains(k)) {
-                subject.body = None;
-            }
-        }
-    }
-
     /// The six-section dialect numbers pictures independently of videos and
     /// sounds. Group definitions use these labels, even with a plate in slot 1.
     pub(super) fn number_character_images(&mut self) -> Result<(), &'static str> {
@@ -115,8 +92,8 @@ impl PromptBindState {
                 continue;
             };
             for subject in &mut self.characters {
-                let name = if let Some(face) = subject.face.as_mut().filter(|f| key == f.as_str()) {
-                    face
+                let name = if key == subject.face {
+                    &mut subject.face
                 } else if let Some(body) = subject.body.as_mut().filter(|b| key == b.as_str()) {
                     body
                 } else {
@@ -147,16 +124,12 @@ impl PromptBindState {
 
     /// Natural-prose rewrites (e.g. `qwen-image-2`, `minimax-h3-image`, `p-h3-image`,
     /// `flux.3-klein`) do not repeat the verbatim `Character N is one person...` boilerplate;
-    /// accept them when every bound Character's kept sheet media label(s) survive cleanly
-    /// (`cl-1629`, `xs-294`).
+    /// accept them when every bound Character's required face (and full-look body) media label
+    /// survives cleanly (`cl-1629`).
     fn keeps_prose_bindings(&self, text: &str, labels: &HashMap<String, String>) -> bool {
         self.characters.iter().all(|subject| {
-            let has_any = subject.face.is_some() || subject.body.is_some();
-            has_any
-                && subject
-                    .face
-                    .as_ref()
-                    .is_none_or(|face| contains_media_label(text, labels[face].as_str()))
+            let face = labels[&subject.face].as_str();
+            contains_media_label(text, face)
                 && subject
                     .body
                     .as_ref()
@@ -164,7 +137,6 @@ impl PromptBindState {
         })
     }
 
-    /// Renders bound Character prompt text, returning `(rendered_text, fell_back_to_original)`.
     pub(super) fn character_text(
         &mut self,
         segments: Vec<PromptToken>,
@@ -173,7 +145,7 @@ impl PromptBindState {
         six_section: bool,
         renders_description: bool,
         editing: bool,
-    ) -> (String, bool) {
+    ) -> String {
         let mut definitions = vec![];
         let mut faces = vec![];
         for (i, subject) in self.characters.iter().enumerate() {
@@ -184,37 +156,23 @@ impl PromptBindState {
                 format!("Character {n}")
             };
             labels.insert(subject.token(), name.clone());
-            let mut line = match (&subject.face, &subject.body) {
-                (Some(face), Some(body)) => {
-                    if renders_description {
-                        format!("{name}:")
-                    } else {
-                        format!(
-                            "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
-                            labels[face], labels[body]
-                        )
-                    }
-                }
-                (Some(face), None) => {
-                    if subject.face_pinned {
-                        faces.push(n);
-                    }
-                    let face_label = &labels[face];
-                    let mut text = format!(
-                        "{name} is one person. Use {face_label} for facial identity only. Show this person once, without the sheet layout."
-                    );
-                    if editing && subject.face_pinned {
-                        text.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
-                    }
-                    text
-                }
-                (None, Some(body)) => {
-                    let body_label = &labels[body];
+            let mut line = if let Some(body) = &subject.body {
+                if renders_description {
+                    format!("{name}:")
+                } else {
                     format!(
-                        "{name} is one person. Use {body_label} for build and clothing. Show this person once, without the sheet layout."
+                        "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
+                        labels[&subject.face], labels[body]
                     )
                 }
-                (None, None) => format!("{name}:"),
+            } else {
+                faces.push(n);
+                let face = &labels[&subject.face];
+                let mut text = format!("{name} is one person. Use {face} for facial identity only. Show this person once, without the sheet layout.");
+                if editing {
+                    text.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
+                }
+                text
             };
             if !subject.description.is_empty() {
                 line.push(' ');
@@ -224,44 +182,31 @@ impl PromptBindState {
         }
         let mut text = render_tokenized_prompt(segments, &labels);
         if let Some(original) = original {
-            // Keep a rewrite only if it preserves all approved (and kept) bindings.
+            // Keep a rewrite only if it preserves all approved bindings.
             if six_section {
-                let groups: Vec<(&str, Option<&str>)> = self
+                let groups = self
                     .characters
                     .iter()
-                    .filter_map(|s| match (&s.face, &s.body) {
-                        (Some(f), Some(b)) => Some((labels[f].as_str(), Some(labels[b].as_str()))),
-                        (Some(f), None) => Some((labels[f].as_str(), None)),
-                        (None, Some(b)) => Some((labels[b].as_str(), None)),
-                        (None, None) => None,
-                    })
-                    .collect();
-                if groups.len() == self.characters.len()
-                    && six_section::keeps_groups(&text, &groups)
+                    .map(|s| (labels[&s.face].as_str(), s.body.as_ref().map(|k| labels[k].as_str())))
+                    .collect::<Vec<_>>();
+                if six_section::keeps_groups(&text, &groups)
                     && let Some(rewritten) = six_section::render_rewrite(&text, &definitions, &faces)
                 {
-                    return (rewritten, false);
+                    return rewritten;
                 }
             } else if definitions.iter().all(|line| text.contains(line))
                 || (!renders_description && self.keeps_prose_bindings(&text, &labels))
             {
-                return (text, false);
+                return text;
             }
             self.said
                 .push("The rewrite lost a Character grouping. Using the original prompt.".into());
             text = render_tokenized_prompt(original, &labels);
-            let rendered = if six_section {
-                six_section::render(&text, &definitions, &faces)
-            } else {
-                format!("{}\n{text}", definitions.join("\n"))
-            };
-            return (rendered, true);
         }
-        let rendered = if six_section {
+        if six_section {
             six_section::render(&text, &definitions, &faces)
         } else {
             format!("{}\n{text}", definitions.join("\n"))
-        };
-        (rendered, false)
+        }
     }
 }

@@ -170,14 +170,9 @@ export function TakeDetailsView({
       (originalOpen ||
         (hasMeasured ? measuredOverflow!.overflows : isLongOriginalPrompt(originalPrompt))),
   )
-  const selectedSlots = details?.selectedSlots ?? []
   const hasDetailsBody = Boolean(
     details &&
-      (details.model ||
-        details.loras.length > 0 ||
-        details.seed !== null ||
-        selectedSlots.length > 0 ||
-        details.negativePrompt),
+      (details.model || details.loras.length > 0 || details.seed !== null || details.negativePrompt),
   )
 
   const expandedToggleButton = enhancedPrompt ? (
@@ -398,10 +393,7 @@ export function TakeDetailsView({
                 </p>
               ) : (
                 <>
-                  {(details.model ||
-                    details.loras.length > 0 ||
-                    details.seed !== null ||
-                    selectedSlots.length > 0) && (
+                  {(details.model || details.loras.length > 0 || details.seed !== null) && (
                     <dl className="take-details-meta">
                       {details.model && (
                         <div className="take-details-row" data-detail-row="model">
@@ -457,15 +449,6 @@ export function TakeDetailsView({
                           <dt>Seed</dt>
                           <dd>
                             <code className="take-details-seed">{details.seed}</code>
-                          </dd>
-                        </div>
-                      )}
-
-                      {selectedSlots.length > 0 && (
-                        <div className="take-details-row" data-detail-row="selected-slots">
-                          <dt>Reference slots</dt>
-                          <dd>
-                            <code>{selectedSlots.join(", ")}</code>
                           </dd>
                         </div>
                       )}

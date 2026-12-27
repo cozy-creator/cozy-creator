@@ -180,11 +180,7 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue },
-/**
- * 1-indexed media slots selected by dynamic reference-image selection during enhancement (`xs-294`).
- */
-selected_slots?: Array<number>, };
+inferred_params?: { [key in string]: JsonValue }, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -4501,10 +4497,6 @@ routed?: AutoRouteProvenance | null,
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
 inferred_params?: { [key in string]: JsonValue },
-/**
- * 1-indexed media slots selected by dynamic reference-image selection during enhancement (`xs-294`).
- */
-selected_slots?: Array<number>,
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

@@ -969,8 +969,8 @@ export interface PromptEnhancerDivideRequest {
 export interface PromptEnhancerEnhanceRequest {
   /** Raw or compiled prompt text (preserving target-model reference labels such as `<Picture 1>`, `<image1>`, `image 1`). */
   prompt: string;
-  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description?, character_group?, sheet_kind?, pinned? }`). */
-  media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null; character_group?: string | null; sheet_kind?: string | null; pinned?: boolean }>;
+  /** Ordered 1-indexed media descriptors (`{ slot, role, kind, label, asset, description? }`). */
+  media?: Array<{ slot?: number; role?: string; kind?: string; label?: string; asset?: string; description?: string | null }>;
   /** Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`). */
   images?: ModelMediaInput[];
   /** Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide). */
@@ -981,8 +981,6 @@ export interface PromptEnhancerEnhanceRequest {
   target_model?: string | null;
   /** Optional target aspect ratio (e.g. `"16:9"`, `"1:1"`). */
   aspect_ratio?: string | null;
-  /** Optional outward canvas-expansion metadata derived from an outpainting `edit_frame`. */
-  canvas_expansion?: string | null;
   /** Optional negative prompt authored by the caller. */
   negative_prompt?: string | null;
   /** Optional video-plate edit mode when editing a video plate. */
@@ -999,8 +997,6 @@ export interface PromptEnhancerEnhanceRequest {
   loras?: string[];
   /** Optional descriptors of user-unset inferable invocation parameters (`{ name, type, choices?, min?, max?, default? }`). */
   inferable_params?: JsonValue[];
-  /** Optional deterministic seed override for the underlying rewriter (omit for default `seed: 0`). */
-  seed?: number | null;
 }
 
 /** Request payload for `qwen-image-2/generate`: Qwen-Image-2.1, the 40-step base model. */

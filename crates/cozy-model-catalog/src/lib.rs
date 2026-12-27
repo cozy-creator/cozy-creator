@@ -586,11 +586,11 @@ mod tests {
     #[test]
     fn prompt_guide_markdown_is_exported_in_package_manifests_for_core_models() {
         let required: &[(&str, &[&str])] = &[
-            ("_/flux.3-klein", &["image 1", "image 2", "canvas_expansion", "selected_slots", "character references"]),
-            ("_/qwen-image-2", &["<image1>", "<image2>", "canvas_expansion", "selected_slots", "character references"]),
-            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:", "selected_slots", "character references"]),
-            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\"", "canvas_expansion", "selected_slots", "character references"]),
-            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>", "canvas_expansion", "selected_slots", "character references"]),
+            ("_/flux.3-klein", &["image 1", "image 2"]),
+            ("_/qwen-image-2", &["<image1>", "<image2>"]),
+            ("_/minimax-h3", &["subject_definitions:", "retention_analysis:"]),
+            ("_/minimax-h3-image", &["<Picture 1>", "<Subject 1>", "role: \"edit\""]),
+            ("_/p-h3-image", &["Edit <Picture 1>.", "<Picture 2>"]),
         ];
         for &(id, expected_tokens) in required {
             let spec = find_spec(id).unwrap_or_else(|| panic!("missing catalog spec for {id}"));
@@ -598,10 +598,6 @@ mod tests {
                 .prompt_guide
                 .unwrap_or_else(|| panic!("{id} must export prompt_guide from PROMPT_GUIDE*.md"));
             assert!(!guide.trim().is_empty(), "{id} prompt_guide must be non-empty");
-            assert!(
-                !guide.to_ascii_lowercase().contains("character plate"),
-                "{id} prompt_guide must use 'character references'/'reference pictures', never 'character plate'"
-            );
             let manifest = spec.to_package_manifest_json();
             let emitted = manifest
                 .get("prompt_guide")
@@ -615,33 +611,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn minimax_h3_image_prompt_guide_keeps_picture_1_as_edit_base_not_subject_1() {
-        let guide = find_spec("_/minimax-h3-image")
-            .and_then(|s| s.prompt_guide)
-            .expect("minimax-h3-image prompt_guide");
-        assert!(
-            !guide.contains("bind `<Picture 1>` first as `<Subject 1>`"),
-            "PROMPT_GUIDE_IMAGE.md must never instruct binding <Picture 1> as <Subject 1> on edit"
-        );
-        assert!(
-            !guide.to_ascii_lowercase().contains("character plate"),
-            "PROMPT_GUIDE_IMAGE.md must use 'character references' / 'reference pictures' wording"
-        );
-        assert!(
-            guide.contains("NEVER assign `<Subject 1>` to `<Picture 1>`"),
-            "PROMPT_GUIDE_IMAGE.md must explicitly forbid assigning <Subject 1> to <Picture 1> when role is edit"
-        );
-        assert!(
-            guide.contains("The person shown in <Picture 2> and <Picture 3> is <Subject 1>."),
-            "PROMPT_GUIDE_IMAGE.md must start reference-picture subject numbering at <Subject 1>"
-        );
-        assert!(
-            guide.contains("The target image edits <Picture 1> so that"),
-            "PROMPT_GUIDE_IMAGE.md Stage 2 must reference <Picture 1> directly as the base image being edited"
-        );
     }
 
     /// Re-noising an existing picture or latent is `denoise`; `strength` is a LoRA's weight (xs-282). Where `strength` was the
