@@ -235,13 +235,11 @@ impl PickupRequest {
         CONTEXT_FRAMES.into_iter().filter(|&c| c <= self.carry_frames && c as usize <= there).max()
     }
 
-    /// Whether a take's latents carry all that its video would: the picture at the size the pickup works at, and the sound where
-    /// it's to go on. An edit that keeps its source's sound leaves none.
-    fn holds_as_much(held: &AVContext, take: Option<&MediaSource>, sound: bool) -> bool {
-        let Some(take) = take else { return true };
-        let size = take.probe_video_dimensions().and_then(|(width, height)| clip_canvas_size(width, height).ok());
+    /// Whether a take's latents hold its picture at the size the pickup works at. Sound that they lack, as an edit's that keeps
+    /// its source's, comes from the take.
+    fn holds_picture(held: &AVContext, take: Option<&MediaSource>) -> bool {
+        let size = take.and_then(MediaSource::probe_video_dimensions).and_then(|(width, height)| clip_canvas_size(width, height).ok());
         size.is_none_or(|size| held.canvas() == Some((size.height, size.width)))
-            && (!sound || held.audio.is_some() || take.probe_video_has_audio() == Some(false))
     }
 
     /// A pickup at `out_frame`, counted in the take's own frames, and what it carries in. `latents` are the
@@ -269,7 +267,7 @@ impl PickupRequest {
                 }
                 _ => None,
             };
-            if held.as_ref().is_none_or(|held| Self::holds_as_much(held, take_video.as_ref(), carry_audio)) {
+            if held.as_ref().is_none_or(|held| Self::holds_picture(held, take_video.as_ref())) {
                 carry_frames = held.map_or(carry_frames, |held| held.carry().head_frames());
                 continuation = Some(ContinuationRequest { source, carry_frames, carry_audio });
             }
@@ -2575,7 +2573,7 @@ mod tests {
         assert_eq!(context, None);
         assert_eq!((inside.start_s, inside.carry_frames), (2.4, RETAKE_PREFIX_FRAMES));
 
-        // Latents of another size than the pickup works at, or without the sound the video has, aren't gone on from.
+        // Latents of another size than the pickup works at aren't gone on from.
         let context = AVContext::decode_safetensors(&std::fs::read(&latents).unwrap()).unwrap();
         let of = |name: &str, args: &[&str]| {
             let made = dir.path().join(name);
@@ -2583,12 +2581,9 @@ mod tests {
             assert!(run.unwrap().success());
             MediaSource::Staged(made)
         };
-        let silent = of("silent.mp4", &["color=s=64x64:r=24:d=2"]);
-        assert!(PickupRequest::holds_as_much(&context, Some(&silent), true));
-        assert!(!PickupRequest::holds_as_much(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"])), true));
         let heard = of("heard.mp4", &["color=s=64x64:r=24:d=2", "-f", "lavfi", "-i", "sine=d=2"]);
-        assert!(!PickupRequest::holds_as_much(&context, Some(&heard), true));
-        assert!(PickupRequest::holds_as_much(&context, Some(&heard), false));
+        assert!(PickupRequest::holds_picture(&context, Some(&heard)));
+        assert!(!PickupRequest::holds_picture(&context, Some(&of("wide.mp4", &["color=s=128x64:r=24:d=2"]))));
 
         // Played at 30 fps, then at 15: Calcifer counts it at its average rate, some 20 a second.
         let phone = dir.path().join("phone.mp4");

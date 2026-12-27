@@ -8,9 +8,10 @@ use strassen::author::{AuthorError, CheckpointWeightStore, MediaInfo, MediaKind}
 use strassen::exec::ExecError;
 use strassen::prelude::*;
 use strassen_media::mux::{
-    Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
+    Mp4AudioConfig, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available,
     mux_rgb8_mp4_bytes,
 };
+use strassen_media::video_composite::VideoCompositeReport;
 use strassen_model::tiled_vae::decode_tiled_distributed;
 use strassen_model::{ModelError, WeightSlots};
 
@@ -18,25 +19,32 @@ use super::adapters::{
     BoundH3Plate, H3RequestAdapterBundle, is_orbit_bridge_kept_adapter,
     orbit_bridge_loras_without_orb360, resolve_h3_request_adapters,
 };
-use super::audio::{H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, with_source_sound};
+use super::audio::{
+    H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
+};
+use super::av_context::export_h3_av_context_sidecar;
+use super::pause_packet::H3PostDenoiseMeta;
 use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tokens};
 use super::upscale::upscale_window_step_attention_policy;
 use super::{
-    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3InputPreparation, H3ResumePolicy, VideoFor,
+    H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, H3InputPreparation, H3ResumePolicy, VideoFor,
     decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
     prepare_or_resume_h3_inputs, resolve_video_source_grid, ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
-use crate::continuation::{AUDIO_TICKS, CONTEXT_FRAMES, Carry};
+use crate::continuation::{
+    AUDIO_TICKS, AVContext, AVContextAudio, AVContextVideo, CONTEXT_FRAMES, Carry, Rational,
+};
 use crate::orbit::{orbit_mp4_config, plan_bridged_loop, splice_bridged_rgb8_frames};
 use crate::plates::{H3AdapterStack, PlateMode};
 use crate::plugin_video_req::{
-    H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request,
+    H3ReferenceInput, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request, PickupRequest,
     h3_upscale_sparse_schedule,
 };
 use crate::ref2va::{
     H3_QWEN_VIDEO_SAMPLE_FPS, RefKind, clip_canvas_size, slice_trailing_stereo_audio_latent_ticks,
 };
+use crate::runner::H3DenoiseOutput;
 use crate::{H3_AUDIO_SAMPLING_RATE, MinimaxH3Config, MinimaxH3Modulation};
 
 #[test]
@@ -97,6 +105,74 @@ fn a_pickup_hears_its_sound_from_the_first_delivered_frame_on() {
         assert!(silence < 800 && (heard_at - first as f64 / 24.0).abs() < 1.0 / 32_000.0, "{frames}: {heard_at}");
     }
     assert_eq!(ticks_before(0), (0, 0));
+}
+
+#[test]
+fn latents_without_sound_go_on_with_their_takes_to_the_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    // Eight seconds that rise from 200 to 3,000 Hz: one sample earlier or later is far off everywhere.
+    let rate = f64::from(H3_AUDIO_SAMPLING_RATE);
+    let sweep = |at: usize| {
+        let t = at as f64 / rate;
+        (0.4 * (std::f64::consts::TAU * (200.0 * t + 175.0 * t * t)).sin()) as f32
+    };
+    let left: Vec<f32> = (0..8 * H3_AUDIO_SAMPLING_RATE as usize).map(sweep).collect();
+    let right: Vec<f32> = left.iter().map(|v| -0.5 * v).collect();
+    let take = dir.path().join("take.mp4");
+    let mut config = Mp4StreamWriterConfig::new(&take, 64, 64).with_fps(24).with_preset("ultrafast");
+    config.audio = Mp4AudioConfig { sample_rate: H3_AUDIO_SAMPLING_RATE, bitrate_kbps: 192 };
+    let mut writer = Mp4StreamWriter::start(config, Some((&left, &right))).unwrap();
+    writer.push_rgb8_chunk(&vec![90; 64 * 64 * 3 * 192], 192).unwrap();
+    writer.finish().unwrap();
+
+    let manifest = r#"{"model_manifest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+    let video = AVContextVideo { shape: [1, 24, 12, 4, 4], data: vec![0.0; 24 * 12 * 16] };
+    let mut latents = AVContext::new(Some(video), None, Rational::from_int(0), manifest).unwrap();
+    for start_s in [8.0, 6.25] {
+        let pickup = PickupRequest { take_video: Some(MediaSource::Staged(take.clone())), start_s, carry_frames: 22, carry_audio: true, joined: true };
+        let (l, r) = sound_for_latents(&latents, Some(&pickup), H3_AUDIO_DEFAULT_HOP).unwrap().unwrap();
+        assert_eq!((l.len(), r.len()), (5 * 32_000, 5 * 32_000), "at {start_s} s");
+        let from = (start_s * rate) as usize - l.len();
+        for (i, (l, r)) in l.iter().zip(&r).enumerate() {
+            let was = sweep(from + i);
+            assert!((l - was).abs() < 0.01 && (r + 0.5 * was).abs() < 0.01, "at {start_s} s, sample {i}: {l} and {r}, was {was}");
+        }
+    }
+
+    let pickup = PickupRequest { take_video: Some(MediaSource::Staged(take)), start_s: 8.0, carry_frames: 22, carry_audio: true, joined: true };
+    latents.audio = Some(AVContextAudio { shape: [2 * AUDIO_TICKS, 32], data: vec![0.0; 2 * AUDIO_TICKS * 32] });
+    assert_eq!(sound_for_latents(&latents, Some(&pickup), H3_AUDIO_DEFAULT_HOP).unwrap(), None, "they have their own");
+}
+
+#[test]
+fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
+    use cozy_plugin_spec::ModelInputs as _;
+    let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "A kite over a beach."}})).unwrap();
+    let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else {
+        panic!("expected Standard request");
+    };
+    (req.width, req.height) = (128, 128);
+    let video: Mp4Probe = serde_json::from_value(json!({
+        "width": 128, "height": 128, "fps_num": 24, "fps_den": 1, "frame_count": 124, "duration_secs": null, "has_audio": false, "time_base": [1, 24], "metadata": {},
+    })).unwrap();
+    let laid_over: VideoCompositeReport = serde_json::from_value(json!({
+        "bypassed": false, "frames_processed": 124, "input_src_dims": [256, 256], "input_gen_dims": [128, 128], "output_dims": [256, 256], "measure_dims": [128, 128],
+        "active_region": {"x": 0, "y": 0, "width": 256, "height": 256}, "mean_edited_fraction": 0.2, "median_changed_fraction": 0.2, "median_still_fraction": 0.7,
+        "median_global_lab_shift": 0.0, "median_global_chroma_shift": 0.0, "median_still_half_residual_de": 0.0, "median_edge_corr": 1.0,
+        "mean_ring_lab_shift": [0.0, 0.0, 0.0], "peak_frame_chunk_bytes": 0, "elapsed_ms": 0,
+    })).unwrap();
+    let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
+    let mut decoded = H3DecodedMuxResult {
+        mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_report: None,
+        video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
+    };
+    let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
+    let meta = H3PostDenoiseMeta { effective_num_frames: 124, deliver_end_frame: 124, ..Default::default() };
+    for (report, there) in [(None, true), (Some(left_as_it_is), true), (Some(laid_over), false)] {
+        decoded.composite_report = report;
+        let (latents, _) = export_h3_av_context_sidecar(&MinimaxH3Config::fl2va(), &req, &H3RequestAdapterBundle::default(), &sample, &decoded, &meta).unwrap();
+        assert_eq!(latents.is_some(), there, "{:?}", decoded.composite_report.as_ref().map(|report| report.bypassed));
+    }
 }
 
 #[test]

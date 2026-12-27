@@ -54,11 +54,11 @@ use tensorfs::sha256::digest as sha256_digest;
 use self::audio::{
     H3_AUDIO_DEFAULT_HOP, decode_audio_source, decode_audio_stereo_on_request,
     decode_video_audio_lead_in, encode_audio_condition_on_request,
-    extract_h3_audio_window_at_frame, with_source_sound,
+    extract_h3_audio_window_at_frame, sound_for_latents, with_source_sound,
 };
 use self::av_context::{
-    H3ContextSource, export_h3_av_context_sidecar, finish_context_video_on_request,
-    read_media_raw_bytes,
+    H3ContextSource, encode_context_sound, export_h3_av_context_sidecar,
+    finish_context_video_on_request, read_media_raw_bytes,
 };
 use self::pause_packet::{
     H3PostDenoiseMeta, finish_h3_step_paused, pack_h3_denoise_plan, unpack_h3_denoise_plan,
@@ -1216,6 +1216,17 @@ async fn prepare_and_encode_h3_conditions(
         if !cont.carry_audio || (!eff_req.generate_audio && !eff_req.hear_source_audio) {
             ctx_v3.audio = None;
             ctx_v3.audio_offset = crate::continuation::Rational::new(0, 1).expect("0/1 rational");
+        } else if let Some(sound) =
+            sound_for_latents(&ctx_v3, eff_req.pickup.as_ref(), meta.audio_cfg.hop_length())?
+        {
+            let audio = encode_context_sound(req, meta, a_channels, sound, true).await?;
+            ctx_v3 = AVContext::new(
+                ctx_v3.video,
+                Some(audio),
+                crate::continuation::Rational::from_int(0),
+                ctx_v3.provenance,
+            )
+            .map_err(|e| invalid_op("AVContext::new", e))?;
         }
         Some((ctx_v3.video.is_some() || ctx_v3.audio.is_some()).then_some(ctx_v3))
     } else {

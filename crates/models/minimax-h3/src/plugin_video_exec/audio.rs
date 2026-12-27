@@ -19,7 +19,8 @@ use crate::audio_vae::{
     forward_h3_audio_encode, normalize_and_pack_stereo_audio_latents,
     unpack_and_denormalize_stereo_audio_latents,
 };
-use crate::plugin_video_req::MediaSource;
+use crate::continuation::AVContext;
+use crate::plugin_video_req::{MediaSource, PickupRequest};
 use crate::{H3_AUDIO_SAMPLING_RATE, H3_FPS, H3_MAX_DURATION_S};
 
 /// Upstream causal lead-in duration (`_SOUND_LEAD_S = 5` seconds, `packages/minimax-h3/minimax_h3/official.py:142`)
@@ -210,6 +211,19 @@ pub(super) fn decode_video_audio_lead_in(
         seam_sample,
         hop,
     )))
+}
+
+/// The sound ahead of a pickup that goes on from a take's latents, if they hold none: an edit that keeps its source's sound
+/// leaves them so, and the take has it.
+pub(super) fn sound_for_latents(
+    latents: &AVContext,
+    pickup: Option<&PickupRequest>,
+    hop: usize,
+) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
+    match pickup.and_then(|pickup| Some((pickup, pickup.take_video.as_ref()?))) {
+        Some((pickup, take)) if latents.audio.is_none() => decode_video_audio_lead_in(take, pickup.start_s, hop),
+        _ => Ok(None),
+    }
 }
 
 pub(super) fn extract_h3_audio_window_at_frame(
