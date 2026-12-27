@@ -1554,7 +1554,7 @@ fn warp_chw(
 
 /// Separable Gaussian blur over `[C, H, W]` with edge replication (`keep.py::_blur`,
 /// delegated per channel to [`crate::mask::gaussian_blur_mask_separable_f32`]).
-fn gaussian_blur_chw(
+pub(crate) fn gaussian_blur_chw(
     x: &[f32],
     channels: usize,
     h: usize,
@@ -1572,7 +1572,7 @@ fn gaussian_blur_chw(
 }
 
 #[inline]
-fn srgb_to_linear(c: f32) -> f32 {
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -1581,7 +1581,7 @@ fn srgb_to_linear(c: f32) -> f32 {
 }
 
 #[inline]
-fn linear_to_srgb(c: f32) -> f32 {
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
     if c <= 0.0031308 {
         12.92 * c
     } else {
@@ -1591,7 +1591,7 @@ fn linear_to_srgb(c: f32) -> f32 {
 
 /// sRGB `[0, 1]` pixel to CIE Lab (D65), matching IEC 61966-2-1 & `keep.py::_lab`.
 #[inline]
-fn rgb_pixel_to_lab(rgb: [f32; 3]) -> [f32; 3] {
+pub(crate) fn rgb_pixel_to_lab(rgb: [f32; 3]) -> [f32; 3] {
     const DELTA: f32 = 6.0 / 29.0;
     const DELTA3: f32 = DELTA * DELTA * DELTA;
     const INV_3DELTA2: f32 = 1.0 / (3.0 * DELTA * DELTA);
@@ -1616,7 +1616,7 @@ fn rgb_pixel_to_lab(rgb: [f32; 3]) -> [f32; 3] {
 
 /// Exact inverse of [`rgb_pixel_to_lab`] returning clamped sRGB `[0, 1]`.
 #[inline]
-fn lab_pixel_to_rgb(lab: [f32; 3]) -> [f32; 3] {
+pub(crate) fn lab_pixel_to_rgb(lab: [f32; 3]) -> [f32; 3] {
     const DELTA: f32 = 6.0 / 29.0;
     const THREE_DELTA2: f32 = 3.0 * DELTA * DELTA;
     let f_inv = |t: f32| -> f32 {
@@ -1712,7 +1712,7 @@ fn edt_1d_sq(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
 
 /// Exact 2D squared Euclidean distance transform (`O(W·H)`): `0.0` on `core == true`, squared L2
 /// distance in pixels to the nearest `core == true` pixel outside (`f32::INFINITY` if empty).
-fn euclidean_distance_transform_sq(core: &[bool], w: usize, h: usize) -> Vec<f32> {
+pub(crate) fn euclidean_distance_transform_sq(core: &[bool], w: usize, h: usize) -> Vec<f32> {
     let mut tmp = vec![0.0_f32; w * h];
     let max_dim = w.max(h).max(1);
     let mut f_buf = vec![0.0_f32; max_dim];
@@ -1786,7 +1786,7 @@ fn sample_bilinear_chw(
     out
 }
 
-fn rgb_to_lab_chw(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
+pub(crate) fn rgb_to_lab_chw(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
     let hw = h * w;
     let mut lab = vec![0.0_f32; 3 * hw];
     let (l_plane, ab) = lab.split_at_mut(hw);
@@ -1808,7 +1808,7 @@ fn rgb_to_lab_chw(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
     lab
 }
 
-fn mean_rgb_gray(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
+pub(crate) fn mean_rgb_gray(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
     let hw = h * w;
     let mut gray = vec![0.0_f32; hw];
     for i in 0..hw {
@@ -1818,7 +1818,7 @@ fn mean_rgb_gray(rgb: &[f32], h: usize, w: usize) -> Vec<f32> {
 }
 
 /// Gradient magnitude, optionally Hann-windowed (`keep.py::_edges`).
-fn edge_map(gray: &[f32], h: usize, w: usize, window: bool, hann_h: &[f32], hann_w: &[f32]) -> Vec<f32> {
+pub(crate) fn edge_map(gray: &[f32], h: usize, w: usize, window: bool, hann_h: &[f32], hann_w: &[f32]) -> Vec<f32> {
     let hw = h * w;
     let mut e = vec![0.0_f32; hw];
     for y in 0..h {
@@ -1860,7 +1860,7 @@ fn hann_window_periodic(n: usize) -> Vec<f32> {
 }
 
 /// Normalized Pearson correlation of two edge maps inside a 4% border margin (`keep.py::_match`).
-fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
+pub(crate) fn match_edges(a: &[f32], b: &[f32], h: usize, w: usize) -> f64 {
     let raw_m = ((0.04 * (h.max(w) as f64)).round() as usize).max(1);
     let m = raw_m.min((h.min(w).saturating_sub(1)) / 2);
     let mut count = 0usize;

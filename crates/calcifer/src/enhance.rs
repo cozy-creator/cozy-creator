@@ -247,6 +247,26 @@ pub(crate) fn effective_enhancer_mode(
     mode.clone()
 }
 
+/// The models that rewrite a prompt for built-in `target` (`package/function`) in `mode`, by their repositories: what its render needs beside
+/// its own. None where nothing rewrites it.
+pub(crate) fn rewriters(mode: &EnhancerMode, target: &str) -> Vec<String> {
+    let named = |checkpoint: &str| checkpoint.split(['@', ':']).next().unwrap_or_default().to_owned();
+    let (package, entrypoint) = target.split('@').next().and_then(|target| target.rsplit_once('/')).unwrap_or((target, ""));
+    let interface = ::api::builtins::find(package).map(|builtin| builtin.interface());
+    let callable = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == entrypoint));
+    if *mode == EnhancerMode::Off || is_non_enhanced_package(package) || callable.is_some_and(|it| it.no_enhance || !it.allows_prompt_enhancement()) {
+        return vec![];
+    }
+    let official = match effective_enhancer_mode(mode, package, interface.as_ref(), entrypoint) {
+        EnhancerMode::Official => ::api::calcifer::tool::resolve_native_rewriter_config(package, interface.as_ref(), entrypoint),
+        _ => None,
+    };
+    let Some((config, callable)) = official.zip(callable) else { return vec![named(crate::vlm::default_qwen4_checkpoint())] };
+    let slots = [config.slots_for(false), config.slots_for(true)].concat();
+    let own = callable.models.iter().filter(|slot| slots.iter().any(|name| slot.param.eq_ignore_ascii_case(name)));
+    own.filter_map(|slot| slot.default.as_deref().map(named)).collect()
+}
+
 /// Built-in LLM and enhancer packages that must never recursively enhance their own prompts.
 pub(crate) fn is_non_enhanced_package(package: &str) -> bool {
     let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
@@ -1326,6 +1346,16 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    /// What a waiting render needs right after its room is there, and isn't offered for removal (cl-1762).
+    #[test]
+    fn a_renders_rewriter_is_known_before_its_prompt_is() {
+        let qwen4 = vec!["openuncensored/qwen4-35b-a3b-uncensored".to_owned()];
+        assert_eq!(rewriters(&EnhancerMode::Qwen4, "flux.3-klein/image"), qwen4);
+        assert_eq!(rewriters(&EnhancerMode::Official, "qwen-image-2/image@0.1.0"), ["darrellbest/qwen-image-2.1-pe-i2i-abliterated", "pottokao/qwen-image-2.1-pe-t2i-abliterated"]);
+        assert_eq!(rewriters(&EnhancerMode::Off, "flux.3-klein/image"), Vec::<String>::new());
+        assert_eq!(rewriters(&EnhancerMode::Qwen4, "qwen4/ask"), Vec::<String>::new());
+    }
 
     fn sample_canonical() -> CanonicalPrompt {
         CanonicalPrompt {

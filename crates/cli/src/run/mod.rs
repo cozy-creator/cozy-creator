@@ -274,6 +274,9 @@ async fn retry(ctx: &Context, run: &str) -> Result<ExitCode, Error> {
     let Some(project) = held.project_id.clone() else {
         return Err(Error::new(Kind::Usage, "retry_no_project", format!("{} is Calcifer's own work, not a run to retry", held.name)));
     };
+    if held.short() {
+        anstream::eprintln!("note: {} is made again from its first segment on", held.name);
+    }
     let id = held.id.to_string();
     let at = crate::calcifer_client::path(&["v1", "projects", &project, "runs", &id, "retry"]);
     // The project's stream, from before the ask: a take it renders is followed with nothing missed.

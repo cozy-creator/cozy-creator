@@ -161,7 +161,8 @@ impl Store {
             }
         }
         keep.extend(other_models.iter().cloned());
-        let uses = self.uses(&keep, true)?;
+        // Removing one is no use of the others: when each was last used stays as it was.
+        let uses = self.uses(&keep, false)?;
         let mut remove_uses = Vec::new();
         for used in uses {
             if own_uses.contains(&used.name) && !other_models.contains(&used.name) {
@@ -601,7 +602,7 @@ impl Store {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(rest) = name.strip_prefix("partial-") else { continue };
             let sha = rest.strip_suffix(".held").unwrap_or(rest);
-            if active.partials.contains(sha) { continue; }
+            if active.partials.contains_key(sha) { continue; }
             if rest.ends_with(".held") { journals.push(entry); } else { data.push(entry); }
         }
         for entry in data {
@@ -629,7 +630,7 @@ impl Store {
         let entries = list(&self.root.join("tmp"))?;
         let (active_partials, active_temps) = {
             let a = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            (a.partials.clone(), a.temps.clone())
+            (a.partials.keys().cloned().collect::<BTreeSet<_>>(), a.temps.clone())
         };
         let (mut swept_partials, mut swept_staging) = (0, 0);
         let mut partial_data = Vec::new();

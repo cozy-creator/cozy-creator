@@ -18,7 +18,10 @@ impl Goes {
     /// None: with these numbers some shot would have a go its model can't make.
     pub fn new(fps: u32, grid: FrameGrid, carries: u32) -> Option<Self> {
         let goes = Self { fps, grid, carries };
-        if fps == 0 || grid.stride == 0 || grid.offset > grid.max_frames || carries + grid.stride > grid.max_frames {
+        // More than any model makes, and a bound for what's tried below.
+        const MOST: u32 = 1 << 14;
+        let adds = grid.max_frames.checked_sub(carries).is_some_and(|adds| adds >= grid.stride);
+        if fps == 0 || grid.stride == 0 || grid.offset > grid.max_frames || grid.max_frames > MOST || !adds {
             return None;
         }
         // Longer shots repeat what shots of up to three goes have.
@@ -256,6 +259,7 @@ mod tests {
         // Not where the model can end a go; a go shorter than it makes; nothing left to add.
         assert_eq!((goes(124, 362, 24), goes(209, 362, 22), goes(5, 22, 22), goes(5, 22, 5)), (None, None, None, Some(Goes { fps: 24, grid: FrameGrid::new(17, 5, 5, 22), carries: 5 })));
         assert_eq!((Goes::new(0, H3.grid, 22), Goes::new(24, FrameGrid::new(0, 5, 124, 362), 22)), (None, None));
+        assert_eq!((goes(124, u32::MAX, 22), goes(124, 362, u32::MAX)), (None, None));
     }
 
     #[test]

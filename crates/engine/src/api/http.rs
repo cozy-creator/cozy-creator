@@ -890,6 +890,7 @@ async fn remove_model(State(m): State<Machine>, headers: HeaderMap, body: Bytes)
                 None => refused,
             });
         }
+        runs.service.let_go_of(&model);
         let result = runs.service.engine.store.remove_cached_model(&model)
             .map_err(|e| Error::internal("model_remove_failed", e.to_string()))?;
         if result.removed {
@@ -2623,8 +2624,13 @@ mod tests {
         states(["going", "going"]).await;
         let engine = &runs.service.engine;
         let number = record(&ids[0]).unwrap().id;
+        let preparing = || crate::sealed_vault::within_scope(SCOPE.into(), || engine.is_preparing(&number));
+        // Its record comes before its thread, which would take the place of `ending` below.
+        while !preparing() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         crate::sealed_vault::within_scope(SCOPE.into(), || runs.cancel(signer, &ids[0])).unwrap();
-        while crate::sealed_vault::within_scope(SCOPE.into(), || engine.is_preparing(&number)) {
+        while preparing() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let ending = crate::sealed_vault::within_scope(SCOPE.into(), || engine.stoppable(&number));

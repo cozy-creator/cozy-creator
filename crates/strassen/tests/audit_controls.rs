@@ -30,6 +30,7 @@ use strassen::exec::adapter_cache::bake_int8_convrot_weight_bytes;
 use strassen::exec::executor::ExecError;
 use strassen::exec::graph::WeightEncoding;
 use strassen::exec::planner::HardwareBudget;
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::{Engine, SmArch};
@@ -692,7 +693,7 @@ mod pkg_original {
 
     #[derive(ModelInputs)]
     pub struct Generate {
-        pub prompt: Prompt,
+        pub prompt: String,
         #[cozy(default = 4)]
         pub count: u32,
     }
@@ -719,7 +720,7 @@ mod pkg_renamed_struct {
 
     #[derive(ModelInputs)]
     pub struct RenderArgs {
-        pub prompt: Prompt,
+        pub prompt: String,
         #[cozy(default = 4)]
         pub count: u32,
     }
@@ -735,7 +736,7 @@ mod pkg_extra_required_field {
 
     #[derive(ModelInputs)]
     pub struct Generate {
-        pub prompt: Prompt,
+        pub prompt: String,
         #[cozy(default = 4)]
         pub count: u32,
         pub steps: u32,
@@ -826,7 +827,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
             pkg_original::WORKFLOW,
             req,
             pkg_original::Generate {
-                prompt: Prompt::from_text("hello"),
+                prompt: "hello".into(),
                 count: 7,
             },
         ))
@@ -839,7 +840,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
     assert_eq!(recorded[0].1, "generate");
     assert_eq!(recorded[0].2, pkg_original::GENERATE.schema_hash());
     let payload: serde_json::Value = serde_json::from_str(&recorded[0].3).unwrap();
-    assert_eq!(payload["prompt"]["text"], "hello");
+    assert_eq!(payload["prompt"], "hello");
     assert_eq!(payload["count"], 7);
     drop(host);
 
@@ -884,7 +885,7 @@ fn wire_schema_hash_and_single_derive_spawn_and_descriptor() {
         ready(req.spawn(
             pkg_original::RENDER_IMG,
             pkg_original::Generate {
-                prompt: Prompt::from_text("fox"),
+                prompt: "fox".into(),
                 count: 1,
             },
         ))

@@ -166,6 +166,7 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 - **A group** (a struct of these, or a list of them with `Count`): its members the same way, as deep as it nests.
 - **A number, choice, shape or list** past what it takes is clamped to it, with a warning. A required field left empty, or one of a type this cozy can't fill, fails the box before anything is sent, free, naming the fix.
 - **A pickup** (`Pickup`) is filled only by Pick up from here: `{take, out_frame, …}`, on the frames its `Snap` allows.
+- **A length** past what its function makes in one go isn't clamped if the function says how it goes on (`goes_on`): one run makes it in as many segments as it takes.
 
 `@app.tool(label=, named=, reserved=)` says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
 

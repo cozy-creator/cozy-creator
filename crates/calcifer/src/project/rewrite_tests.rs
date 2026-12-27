@@ -1,7 +1,7 @@
 //! A box's prompt is what a person or an agent wrote. Its rewrite is the rewriter's: shown, never edited, and skipped when they say so (cl-1476).
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use api::{calcifer::{On, Run, SubmitRun}, error::{Error, Kind}, machine as v1};
+use api::{calcifer::{On, Run, SubmitRun, project::JobState}, error::{Error, Kind}, machine as v1};
 use axum::{body::Bytes, extract::{Path, Query, State}};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
@@ -880,15 +880,21 @@ fn a_take_that_is_ready_waits_for_no_rewrite() {
             let waits = walk.walk.asks.iter().flat_map(|ask| &ask.takes).find(|take| take.asset == "shot").unwrap();
             match end {
                 Some(end) => rewrite_ends(&api, &store, &rewrite().unwrap(), end),
-                None => drop(super::stop_jobs(&api, &project, &|name, _| name == "shot", &|_| "canceled".into()).unwrap()),
+                None => {
+                    // Its walk hears of the stop once this is saved, and lets go of the take after that (cl-1767).
+                    let said = project.folder.act(|| {
+                        super::cancelled(&api, &project, &["shot".into()], &[], &|_| "canceled".into()).map_err(|refusal| refusal.0)?;
+                        let rows: Vec<_> = project.jobs.board().jobs.into_iter().filter(|job| job.asset == "shot").map(|job| job.state).collect();
+                        Ok((rows, says().contains_key("shot")))
+                    }).unwrap();
+                    assert_eq!(said, (vec![JobState::Canceled], false));
+                }
             }
             let went = decided(&project, &waits.key).await.map(|pending| store.run_by_number(pending.run).unwrap().unwrap());
             let sent = went.map(|run| serde_json::from_str::<Value>(run.spec.payload.as_ref().unwrap().get()).unwrap()["prompt"]["text"].clone());
             assert_eq!(sent, words.map(|words| json!(words)));
             until("ended", || rewrite().unwrap().status.is_some()).await;
-            // One that's sent has its new words. A stopped one is rewritten until its walk lets go of it, which is later than its stop.
-            assert!(words.is_none() || says().get("shot") != Some(&true));
-            until("let go", || says().values().all(|rewriting| !rewriting)).await;
+            assert!(says().values().all(|rewriting| !rewriting));
             api.down().await.unwrap();
         }
     });
@@ -923,7 +929,7 @@ fn rewritten_takes_go_together() {
         let on = On::Machine("rental".into());
         let run = SubmitRun {
             project: Some(project.id.clone()), on: on.clone(), hub: String::new(), kind: api::calcifer::Kind::Call, target: TOOL.into(), spec: v1::RunSpec::default(), inputs: vec![],
-            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(),
+            held: vec![], out: None, warnings: vec![], agreed: None, stays: vec![], placed: false, prompt: Default::default(), goes: None,
         };
         let together = Host::for_project(&api, &project.id).together(&project, on);
         let [first, second, third, fourth, stopped] = [(); 5].map(|()| together.member());

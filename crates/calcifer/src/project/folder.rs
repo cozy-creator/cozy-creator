@@ -292,6 +292,9 @@ pub(crate) struct Version {
     /// Segment boundaries reported by the run, independent of subsequent run history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seams: Option<Vec<u32>>,
+    /// Its segments and their words, if it was made in several goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shot: Option<api::calcifer::goes::Shot>,
     /// The last run that made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<u64>,
@@ -353,9 +356,10 @@ impl Version {
         self.turn.is_some() && (!self.is_failed() || self.files.contains_key(super::format::TEXT))
     }
 
-    /// Whether someone stopped it partway: its words end where they had got to.
+    /// Whether it ended partway: an answer someone stopped, whose words end where they had got to, or a shot that's shorter than it was
+    /// asked for.
     pub(crate) fn stopped(&self) -> bool {
-        self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
+        self.shot.as_ref().is_some_and(api::calcifer::goes::Shot::short) || self.metadata.get(super::format::TEXT).and_then(|said| said.get(super::chat::CUT_SHORT)?.as_str()) == Some(super::chat::STOPPED)
     }
 
     /// Whether it answers what was said before it, too.
@@ -514,7 +518,8 @@ impl Asset {
         self.versions.iter().filter(|version| !version.is_failed())
     }
 
-    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from.
+    /// Its newest succeeded version: what it stands on when nothing is chosen. An answer someone stopped is one only its chat goes on from,
+    /// and a shot that ended early one only a person chooses.
     pub(crate) fn latest_succeeded(&self) -> Option<&Version> {
         self.succeeded_versions().rev().find(|version| !version.stopped())
     }
@@ -1023,6 +1028,9 @@ pub(crate) struct Take {
     /// Per-render opt-out of automatic prompt enhancement (`cozy render --no-enhance`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_enhance: bool,
+    /// How often a machine refused its run as its disk had no room for the models (cl-1762).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub roomless: u32,
 }
 
 impl Take {
@@ -1290,16 +1298,14 @@ impl Lock {
         self.deleted_box(name, "").is_some_and(|held| !held.lapsed(now) && held.files().next().is_some())
     }
 
-    /// `sha256` is on `machine`, and not here: for good, or with `name`, on its way here as the file that makes.
-    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: Option<&str>) {
-        let path = file_of(sha256, Path::new(name.unwrap_or_default()));
+    /// `sha256` is on `machine`, and not here: for good, or `coming`. `name` is the file it lands as: what reads it goes by that name, and has
+    /// it fetched by it.
+    pub(crate) fn away(&mut self, sha256: &str, machine: &str, length: u64, name: &str, coming: bool) {
+        let path = file_of(sha256, Path::new(name));
         let ext = path.rsplit_once('.').map(|(_, ext)| format!(".{ext}")).unwrap_or_default();
         let held = self.files.entry(sha256.to_owned()).or_default();
-        if name.is_none() || !held.stays() {
-            (held.machine, held.length) = (machine.to_owned(), length);
-            if name.is_some() {
-                held.ext = ext;
-            }
+        if !coming || !held.stays() {
+            (held.machine, held.length, held.ext) = (machine.to_owned(), length, ext);
         }
         // Whole as `fill` makes a row: a reader bound before the next fill finds its hash and where it lands (cl-815).
         held.sha256 = sha256.to_owned();
@@ -1334,6 +1340,8 @@ struct Shared {
     journal: Mutex<JournalReaders>,
     /// The pages in `project.db`'s WAL as `writing`'s last commit left it, and whether a checkpoint is going.
     logged: Arc<std::sync::atomic::AtomicI32>,
+    /// The pages past which it's too long (`Shared::checkpoint`).
+    long: std::sync::atomic::AtomicI32,
     checkpointing: std::sync::atomic::AtomicBool,
     /// Group-commit WAL durability for `writing` (when `project.db` is in WAL mode): flushes
     /// run outside `writing` and `held` so readers never stall on `fdatasync` and concurrent
@@ -1359,6 +1367,28 @@ struct Shared {
     unsure: Mutex<HashSet<String>>,
     /// The packages installed here, once the project is opened with them.
     packages: OnceLock<Arc<PackagesStore>>,
+}
+
+impl Shared {
+    /// Moves what the WAL holds into the database beside the writes, until it has caught up with them: the next commit then begins the WAL
+    /// again, unless somebody still reads what it held before. While that never happens it only grows, so past `long` the writes wait for
+    /// the rest (cl-1657). If a reader stands in the way of that, it's tried again once the WAL is twice as long.
+    fn checkpoint(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut before = 0;
+        loop {
+            let moved = db::checkpoint(conn)?;
+            let pages = self.logged.load(Relaxed);
+            if pages >= self.long.load(Relaxed) {
+                let _writing = self.writing.lock();
+                let long = if db::begin_wal_anew(conn) { crate::store::LONG_WAL_PAGES } else { pages.saturating_mul(2) };
+                self.long.store(long, Relaxed);
+                return Ok(());
+            }
+            if moved >= pages || moved <= before { return Ok(()); }
+            before = moved;
+        }
+    }
 }
 
 /// Idle journal readers, and how many are reading now.
@@ -1659,6 +1689,7 @@ fn shared(dir: &Path) -> Arc<Shared> {
         reading: Used::new(None, &ended),
         journal: Mutex::default(),
         logged: Arc::default(),
+        long: crate::store::LONG_WAL_PAGES.into(),
         checkpointing: std::sync::atomic::AtomicBool::default(),
         durable,
         refused: std::sync::atomic::AtomicBool::default(),
@@ -2707,13 +2738,19 @@ impl Folder {
     }
 
     /// After a commit: once the WAL holds CHECKPOINT_PAGES, a checkpoint moves them into the database beside the writes, and the next
-    /// commit begins the WAL again. One that commits outran leaves them there, for the one a later commit starts.
+    /// commit begins the WAL again.
     fn checkpoint_beside(&self) {
         let full = self.shared.logged.load(std::sync::atomic::Ordering::Relaxed) >= crate::store::CHECKPOINT_PAGES;
         if full && !self.shared.checkpointing.swap(true, std::sync::atomic::Ordering::AcqRel) {
             let (shared, path) = (self.shared.clone(), self.db());
             std::thread::spawn(move || {
-                db::checkpoint(&path);
+                let copied = |conn| match shared.checkpoint(&conn) {
+                    // It met a save just then, and the next one copies it (cl-1708).
+                    Err(error) if error.sqlite_error().is_some_and(|error| error.extended_code == rusqlite::ffi::SQLITE_BUSY_RECOVERY) => Ok(()),
+                    done => done.map_err(|error| format!("{:?}", error.sqlite_error_code())),
+                };
+                let done = db::open(&path).map_err(|error| error.code.to_string()).and_then(copied);
+                if let Err(why) = done { tracing::warn!("a project: its log couldn't be copied into its database: {why}"); }
                 shared.checkpointing.store(false, std::sync::atomic::Ordering::Release);
                 shared.ended.ring();
             });
@@ -3169,10 +3206,10 @@ impl Folder {
 
     /// What a run landed at `dest`, of `digest`, kept in `files/` by hash: a hard link where the filesystem allows. In this order: what's
     /// `measured` of it in project.db, its file in `files/`, then its row as here and its run's listing, in place of what an earlier revision
-    /// of that output was, which goes if nothing else names it. So a file here is a file measured.
+    /// of that output was, which it answers: that goes (`drop_unused`) once its run's record names the new one. So a file here is a file measured.
     /// Unsupported folders are refused before their files are changed; a current project's write
     /// contention can still leave a measured file awaiting its listing. No path: nobody claims it, and it isn't kept.
-    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Option<Error>), Error> {
+    pub(crate) fn adopt(&self, dest: &Path, digest: &str, made: RunFile, measured: Option<&File>, take: bool) -> Result<(Option<PathBuf>, Vec<String>, Option<Error>), Error> {
         drop(self.held()?);
         // A take's run that no version on record is of, and none the walk has on its way: its take was deleted and purged before this
         // landed (an export that resumed late, cl-1093), so nothing of the project is its and nothing keeps it here. While a run is being
@@ -3181,7 +3218,7 @@ impl Folder {
         if take && self.reading_walk(unclaimed)?
             && !self.reading_lock(|lock| lock.assets.values().flat_map(Asset::on_record).any(|version| made.of(version)))?
         {
-            return Ok((None, None));
+            return Ok((None, vec![], None));
         }
         let (path, old, unlisted) = {
             let _held = self.shared.collecting.lock().unwrap_or_else(|e| e.into_inner());
@@ -3263,15 +3300,36 @@ impl Folder {
             };
             (at, old.into_inner(), listed.err())
         };
-        if unlisted.is_none() {
-            self.drop_unused(&old)?;
+        Ok((Some(path), if unlisted.is_none() { old } else { vec![] }, unlisted))
+    }
+
+    /// See `project::only_film`.
+    pub(super) fn only_film(&self, run: &api::ids::RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
+        let other = |row: &RunFile| row.run_id.as_ref() == Some(run) && row.output == "video" && Some(row.sha256.as_str()) != film;
+        let mut gone: Vec<String> = earlier.into_iter().filter(|sha256| Some(sha256.as_str()) != film).collect();
+        gone.extend(self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| other(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
         }
-        Ok((Some(path), unlisted))
+        let right = |rows: &mut Vec<RunFile>, film: Option<&str>| match film {
+            Some(film) => rows.iter_mut().filter(|row| other(row)).for_each(|row| row.sha256 = film.to_owned()),
+            None => rows.retain(|row| !other(row)),
+        };
+        self.act(|| {
+            self.update_walk(|walk| right(&mut walk.walk.landing, film))?;
+            self.update_lock(|lock| {
+                // What its take has already isn't listed beside it.
+                let taken = lock.assets.values().flat_map(Asset::on_record).any(|version| lock.runs.iter().any(|row| other(row) && row.of(version)));
+                right(&mut lock.runs, film.filter(|_| !taken));
+            })
+        })?;
+        self.drop_unused(&gone)
     }
 
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
-    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64) -> Result<(), Error> {
-        self.update_lock(|lock| lock.away(sha256, machine, length, None))
+    pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
+        self.update_lock(|lock| lock.away(sha256, machine, length, name, false))
     }
 
     /// The file `sha256` as the project has it, here or kept by a machine: nothing need come for it.
@@ -4071,23 +4129,30 @@ pub(super) fn sealed(path: &Path) {
 /// Hashes a regular file without following symlinks.
 pub(super) fn hash_regular(path: &Path) -> Result<String, Error> {
     let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
+}
+
+/// [`hash_regular`], given up as `stop` says so: None.
+pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
+    let mut file = open_regular(path).map_err(|e| io_at(path, e))?;
+    hash_reader(&mut file, path, stop)
 }
 
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
-    hash_reader(&mut file, path)
+    Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }
 
-fn hash_reader(file: &mut std::fs::File, path: &Path) -> Result<String, Error> {
+fn hash_reader(file: &mut std::fs::File, path: &Path, stop: impl Fn() -> bool) -> Result<Option<String>, Error> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
-    loop {
+    while !stop() {
         match file.read(&mut buffer).map_err(|e| io_at(path, e))? {
-            0 => return Ok(format!("sha256:{}", hex::encode(hasher.finalize()))),
+            0 => return Ok(Some(format!("sha256:{}", hex::encode(hasher.finalize())))),
             n => hasher.update(&buffer[..n]),
         }
     }
+    Ok(None)
 }
 
 fn io(error: platform::Error) -> Error {
@@ -4330,14 +4395,14 @@ mod audit_tests {
         folder.update_lock(|lock| {
             lock.asset_mut("shot", "text").versions.push(Version { number: 1, run: Some(7), files: Files::from([("text".into(), sha.clone())]), ..Default::default() });
         }).unwrap();
-        folder.stays(&sha, "m1", 20).unwrap();
+        folder.stays(&sha, "m1", 20, "text.txt").unwrap();
         let copied = |to: &str| {
             let to = dir.path().join(to);
             rusqlite::Connection::open(root.join("project.db")).unwrap().execute("VACUUM INTO ?1", [to.to_str().unwrap()]).unwrap();
             to
         };
         let before = copied("before.db");
-        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().1.is_none());
+        assert!(folder.adopt(&landed, &sha, RunFile { run: 7, function: "f".into(), output: "text".into(), sha256: sha.clone(), ..Default::default() }, None, true).unwrap().2.is_none());
         let after = copied("after.db");
         let newer = |one: &Path, other: &Path| crate::project::db::ProjectVersion::of(one).unwrap().newer(crate::project::db::ProjectVersion::of(other).unwrap());
         assert!(newer(&after, &before) && !newer(&before, &after));
@@ -4384,8 +4449,9 @@ mod audit_tests {
             std::fs::write(&landed, said).unwrap();
             let sha256 = hash(&landed).unwrap();
             let made = RunFile { run, function: "f".into(), output: "text".into(), sha256: sha256.clone(), ..Default::default() };
-            let (path, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
+            let (path, replaced, unlisted) = folder.adopt(&landed, &sha256, made, None, true).unwrap();
             assert!(unlisted.is_none());
+            folder.drop_unused(&replaced).unwrap();
             path.unwrap()
         };
         let both = lands(7, "the same bytes");
@@ -4581,5 +4647,35 @@ mod audit_tests {
             folder.durable().sync_count() > syncs_after_durable,
             "durable Folder::act must complete fdatasync before returning"
         );
+    }
+
+    /// Saves that follow each other closely outrun each checkpoint beside them, and somebody always reads: the WAL still begins again
+    /// (cl-1657).
+    #[test]
+    fn a_wal_stays_short_while_saves_follow_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = init_project(dir.path());
+        let save = |n: usize| {
+            let document = format!(r#"{{"of":"{}"}}"#, format!("{n:08}").repeat(50_000)); // every page of it changes
+            let write = "INSERT INTO project_view(singleton,document) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET document=excluded.document";
+            folder.journal_write(|tx| Ok(tx.execute(write, [&document])?)).unwrap();
+            std::fs::metadata(dir.path().join("project.db-wal")).unwrap().len()
+        };
+        let saved = std::sync::atomic::AtomicBool::new(false);
+        let longest = std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| while !saved.load(std::sync::atomic::Ordering::Relaxed) {
+                    let reader = db::connect(&folder.db(), true).unwrap();
+                    let tx = reader.unchecked_transaction().unwrap();
+                    tx.query_row("SELECT length(document) FROM project_view", [], |_| Ok(())).ok();
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+            let savers = [0, 1, 2, 3].map(|own| scope.spawn(move || (0..375).map(|n| save(4 * n + own)).max().unwrap()));
+            let longest = savers.map(|saver| saver.join());
+            saved.store(true, std::sync::atomic::Ordering::Relaxed);
+            longest.map(Result::unwrap).into_iter().max().unwrap()
+        });
+        assert!(longest < 150_000_000, "600 MB written, and the WAL had {} MB", longest / 1_000_000);
     }
 }

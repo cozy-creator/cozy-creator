@@ -1048,9 +1048,10 @@ components:
         The filesystem holding the machine's store. What fills it, as the machine's last sweep measured (0 before
         one): its TensorFS model store (`models_bytes`), held package generations (`environments_bytes`), legacy
         runtime bucket (`runtime_bytes`, always 0 on unified Strassen builds), and run files/outputs
-        (`runs_bytes`); the rest is other. `reserve_bytes` is what no download writes into, and `reclaimable_bytes`
-        is the models no process holds that the store could free: a call's weights fit when they are within free
-        past the reserve plus reclaimable (cl-1175).
+        (`runs_bytes`); the rest is other. `reserve_bytes` is what no model's download writes into (50 GB on a person's own
+        computer, cl-1762), and `reclaimable_bytes` is what the store could free for one: on a rental the models no process
+        holds, on a person's own computer only what nothing refers to. A call's weights fit when they are within free past the
+        reserve plus reclaimable (cl-1175).
       properties:
         environments_bytes: {type: integer, format: int64, minimum: 0}
         free_bytes: {type: integer, format: int64, minimum: 0}
@@ -1365,6 +1366,10 @@ components:
           format: int64
           description: Reached by no other held repository.
           minimum: 0
+        used_ms:
+          type: integer
+          format: int64
+          description: When a run last read one of its checkpoints, or it came (Unix ms).
     RemoveModel:
       type: object
       required: [model]

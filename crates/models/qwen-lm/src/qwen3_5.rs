@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
+use strassen::llm::prelude::*;
 use strassen::prelude::*;
 
 use crate::common::{

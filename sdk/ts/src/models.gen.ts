@@ -769,6 +769,7 @@ export interface MinimaxH3EditRequest {
   duration_s?: number | null;
   turbo?: boolean;
   quality?: "fast" | "standard" | "full";
+  composite?: "off" | "auto" | "on";
   seed?: number | null;
 }
 

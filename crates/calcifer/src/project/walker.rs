@@ -3,7 +3,7 @@
 //! already on its way. Most jobs are one-offs running side by side, and assets come and go while they do. It reads a project only through
 //! `Frozen`, so neither its format nor where its versions are kept reach this. Nothing here walks the project per event: an event touches
 //! its job's readers, and a job's turn looks only at what it reads.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::graph::name_key;
 
@@ -306,14 +306,14 @@ impl Graph {
         }
     }
 
-    /// The jobs `take_ready` would take, left ready.
+    /// The jobs ready for their turn, smallest rank first, at most `room`.
     pub(crate) fn ready(&self, room: usize) -> Vec<usize> {
         self.ready.iter().take(room).map(|(_, id)| *id).collect()
     }
 
-    /// The jobs ready for their turn, smallest rank first, at most `room`. Each stays the caller's until `going`, `end` or it waits again.
-    pub(crate) fn take_ready(&mut self, room: usize) -> Vec<usize> {
-        let taken: Vec<(u64, usize)> = self.ready.iter().take(room).copied().collect();
+    /// Of `these`, the jobs still ready for their turn, smallest rank first. Each stays the caller's until `going`, `end` or it waits again.
+    pub(crate) fn take_ready(&mut self, these: &HashSet<usize>) -> Vec<usize> {
+        let taken: Vec<(u64, usize)> = self.ready.iter().filter(|(_, id)| these.contains(id)).copied().collect();
         for entry in &taken {
             self.ready.remove(entry);
         }

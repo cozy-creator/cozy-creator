@@ -27,7 +27,7 @@ use axum::{
 };
 use futures_util::StreamExt as _;
 use ::api::{
-    calcifer::{Event, MachineState},
+    calcifer::{Event, MachineState, goes::{FILM, LATENTS}},
     error::Kind,
     ids::{Digest, RunId},
     machine as v1,
@@ -89,7 +89,8 @@ pub(crate) struct Exports {
     /// Each exporter's task: a lock stops it cleanly after its write batch in flight, leaving outputs owed (`cl-1374`).
     tasks: Mutex<HashMap<RunId, tokio::task::AbortHandle>>,
     /// Terminal remote runs whose artifacts Calcifer already marked saved (`POST /v1/outputs/saved`).
-    purged: Mutex<std::collections::HashSet<RunId>>,
+    /// By the id its machine knows the run by.
+    purged: Mutex<std::collections::HashSet<String>>,
 }
 
 /// An output, by its run, name and index.
@@ -103,6 +104,13 @@ impl Drop for Replacing<'_> {
         lock(&self.0.replacing).remove(&self.1);
         self.0.replaced.notify_all();
     }
+}
+
+/// Says as it goes that a machine may have changed.
+struct Tells<'a>(&'a Calcifer);
+
+impl Drop for Tells<'_> {
+    fn drop(&mut self) { self.0.machine_changed(); }
 }
 
 /// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
@@ -158,7 +166,7 @@ impl Exports {
     }
 
     /// `read` of `key`'s row and its file, while neither is replaced.
-    fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
+    pub(crate) fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
         let replacing = lock(&self.replacing);
         let _none_begins = self.replaced.wait_while(replacing, |replacing| replacing.contains(key)).unwrap_or_else(|e| e.into_inner());
         read()
@@ -210,7 +218,7 @@ impl Calcifer {
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
-        lock(&self.exports.purged).retain(|id| !ids.contains(id.as_str()));
+        lock(&self.exports.purged).retain(|id| !ids.contains(crate::store::calcifer_id(id)));
     }
 
     /// Starts an exporter for each run that owes one, then for each run whose outputs change.
@@ -310,7 +318,8 @@ impl Calcifer {
         let Ok(run) = self.record(&row) else { return Ok(()) };
         for item in run.output.iter().filter(|item| item.stays && item.path.is_none()) {
             let Some(sha256) = &item.sha256 else { continue };
-            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length) {
+            let name = file_name(run.number, &item.name, item.index, &item.media_type);
+            if let Err(why) = crate::project::stays(project, &sha256.to_string(), machine, item.length, &name) {
                 export_warning(&row, format_args!("output {} not in its project lock: {why}", item.name));
             }
         }
@@ -404,6 +413,7 @@ impl Calcifer {
             let (run, items) = match self.next_exports(id) {
                 Ok(Some(next)) => next,
                 Ok(None) => {
+                    if let Err(e) = self.only_its_film(id) { warn!("a film that's no part of its run stays in its project: {e}"); }
                     self.mark_remote_outputs_saved(id);
                     return self.release_run(id);
                 }
@@ -450,7 +460,8 @@ impl Calcifer {
             for (item, exported) in items.iter().zip(exported) {
                 let (name, index, rev) = (&item.name, item.index, item.rev);
                 let exported = match exported {
-                    Err(Failure::Refused(message)) if run.state == RunState::Settled => {
+                    // Queued with something to come: a go of several that has ended there.
+                    Err(Failure::Refused(message)) if matches!(run.state, RunState::Settled | RunState::Queued) => {
                         let machine = run.machine.as_deref().unwrap_or("the machine");
                         Err(Failure::Lost { code: "output_refused", why: format!("{machine} refused to send it ({message})") })
                     }
@@ -469,7 +480,7 @@ impl Calcifer {
                     Err(Failure::Lost { code, why: reason }) => {
                         export_warning(&run, format_args!("output {name} revision {rev} not exported: {reason}"));
                         if let Ok(out_dir) = crate::project::vault::resolve_path(&run.out_dir) {
-                            let dest = out_dir.join(file_name(run.number, name, index, &item.media_type));
+                            let dest = out_dir.join(file_name(run.number, called(name), index, &item.media_type));
                             remove(&suffixed(&dest, ".part"));
                             remove(&suffixed(&dest, HELD));
                             remove(&suffixed(&dest, LINKED));
@@ -482,6 +493,8 @@ impl Calcifer {
                                 again = true;
                             }
                         }
+                        // What a go of several made and lost costs that go, or nothing: `went_home` says so.
+                        if [FILM, LATENTS].contains(&name.as_str()) { continue }
                         // Its run never reads completed with an output that isn't saved (cl-1060), typed by why.
                         let lost = ::api::calcifer::Reason { code: code.into(), message: format!("output {name} wasn't saved: {reason}"), ..Default::default() };
                         if let Ok(events) = self.with_run_store(id.as_str(), |store| store.outputs_not_saved(id.as_str(), &lost)) { self.publish(id, events); }
@@ -546,6 +559,16 @@ impl Calcifer {
         next
     }
 
+    /// Of a run of several goes that has ended, and of which nothing comes any more, its project has the film that its record has, and no other:
+    /// none that landed just as the run ended without it, nor an earlier one that was still to go when this computer went down.
+    fn only_its_film(&self, id: &RunId) -> Result<(), Error> {
+        let Some(row) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?.filter(|row| row.state == RunState::Settled) else { return Ok(()) };
+        let (Some(project), Some(goes)) = (crate::project::of_landing(&row.out_dir), self.prompt(&row)?.goes) else { return Ok(()) };
+        let film = self.with_run_store(id.as_str(), |store| store.output(id.as_str(), "video", 0))?.map(|film| film.digest);
+        let earlier = goes.made.into_iter().map(|made| made.film.digest).collect();
+        tokio::task::block_in_place(|| crate::project::only_film(project, id, film.as_deref(), earlier)).map_err(Error::Refused)
+    }
+
     /// On non-local machines, marks a settled run's durably exported outputs as saved
     /// (`POST /v1/outputs/saved`) once all non-`stays` outputs have landed locally with verified
     /// digests. Outputs, inputs, prompts, and run records stay encrypted on the worker until the
@@ -558,19 +581,18 @@ impl Calcifer {
         if row.state != RunState::Settled {
             return;
         }
-        let Some(machine_name) = row.machine.as_deref() else {
-            return;
-        };
-        if machine_name == "local" {
-            return;
-        }
         let Ok(record) = self.record(&row) else {
             return;
         };
         let marks = saved_marks(&row, record);
-        if marks.is_empty() {
+        self.mark_saved(row, marks);
+    }
+
+    /// Tells the machine of `row` that `marks`, of its attempt now, are saved here: once for each attempt.
+    pub(super) fn mark_saved(&self, row: RunRow, marks: Vec<v1::SavedOutputMark>) {
+        let Some(machine_name) = row.machine.as_deref().filter(|name| *name != "local" && !marks.is_empty()) else {
             return;
-        }
+        };
         let Ok((machine, Some(link), _, _)) = self.machine(machine_name) else {
             return;
         };
@@ -582,7 +604,7 @@ impl Calcifer {
             if marked.len() > 4096 {
                 marked.clear();
             }
-            if !marked.insert(id.clone()) {
+            if !marked.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
@@ -630,7 +652,7 @@ impl Calcifer {
             if purged.len() > 4096 {
                 purged.clear();
             }
-            if !purged.insert(row.id.clone()) {
+            if !purged.insert(row.sent_id().as_str().to_owned()) {
                 return;
             }
         }
@@ -723,6 +745,8 @@ impl Calcifer {
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
     ) -> Result<(), Failure> {
+        // Let go after `coming`, however this ends: its row in the machine's queue (`results_from`) is gone then, which a view that found it hears.
+        let tells = run.machine.as_deref().is_some_and(|on| !on.eq_ignore_ascii_case("local")).then(|| Tells(self));
         let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
         if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
@@ -736,7 +760,7 @@ impl Calcifer {
         let began = Instant::now();
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = item.length, phase = "output_export", state = "begin"); }
-        let name = file_name(run.number, &item.name, item.index, &item.media_type);
+        let name = file_name(run.number, called(&item.name), item.index, &item.media_type);
         // Its project, whose read each write batch holds (cl-1060): a lock and a write never interleave.
         let gate = self.row_owner(run).map_err(|_| Failure::Again("the project isn't open right now".into()))?;
         let resolved = |path: &Path| crate::project::vault::resolve_path(path).map_err(|error| Failure::Again(error.into_message()));
@@ -745,8 +769,9 @@ impl Calcifer {
         // Read by the id its machine knows this attempt by: a run sent again (moved, retried) is `<id>~<attempt>` there (cl-1116).
         let target = machine_client::OutputAt {
             run: run.sent_id(),
-            output: item.name.clone(),
-            index: item.index,
+            // What a go of a run of several left to go on from is its latents there.
+            output: if item.name == LATENTS { "latents".into() } else { called(&item.name).to_owned() },
+            index: if item.name == LATENTS { 0 } else { item.index },
             member: String::new(),
         };
         let moved = coming.bytes.clone();
@@ -805,7 +830,12 @@ impl Calcifer {
             let measured = self.measured(item, &staged).await;
             let _batch = batch(&gate).await.map_err(Failure::Again)?;
             // It waits on its project's turn and the store's commit: off the async workers, which answer the page.
-            tokio::task::block_in_place(|| there().and_then(|()| self.land(run, item, &staged, &dest, measured.as_ref())))?;
+            tokio::task::block_in_place(|| {
+                there()?;
+                // The file it takes the place of is all there is of a run that ended without this one.
+                if superseded()? { return Err(Failure::Superseded); }
+                self.land(run, item, &staged, &dest, measured.as_ref())
+            })?;
             // What a copy cut off earlier left, when this one was linked.
             remove(&suffixed(&dest, ".part"));
             remove(&suffixed(&dest, HELD));
@@ -824,6 +854,7 @@ impl Calcifer {
                     let ended = matches!(self.row_store(run).and_then(|store|store.run(run.id.as_str())), Ok(Some(now)) if now.state == crate::store::State::Settled);
                     if ended && let Some(progress) = self.arriving(&run.id) {
                         let _ = self.events.send((run.id.clone(), Event::Arriving { progress }));
+                        self.machine_changed();
                     }
                     continue;
                 }
@@ -860,6 +891,7 @@ impl Calcifer {
             }
         };
         drop(coming);
+        drop(tells);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -916,12 +948,32 @@ impl Calcifer {
         })
     }
 
+    /// The runs that have ended on `machine`, not this computer's own, and whose results are on their way here, with how far those are.
+    pub(crate) fn results_from(&self, machine: &str) -> Vec<(RunRow, ::api::calcifer::Progress)> {
+        if machine.eq_ignore_ascii_case("local") {
+            return vec![];
+        }
+        let runs: std::collections::HashSet<RunId> = lock(&self.exports.moving).keys().map(|(id, ..)| id.clone()).collect();
+        let mut coming: Vec<_> = (runs.into_iter())
+            .filter_map(|id| self.run_store_by(id.as_str(), crate::project::RunOwner::try_store).and_then(|store| store.run(id.as_str())).ok().flatten())
+            .filter(|run| run.state == crate::store::State::Settled && run.machine.as_deref().is_some_and(|on| self.machine_name_now(on) == machine))
+            .filter_map(|run| self.arriving(&run.id).map(|progress| (run, progress)))
+            .collect();
+        coming.sort_by_key(|(run, _)| run.settled_at_ms);
+        coming
+    }
+
     /// What's measured of a revision about to land, a picture, video or sound, once, as its project measures its files: the run's record
     /// and its project both say it from the moment it lands. Nothing with no ffprobe here, or of what it doesn't read.
     async fn measured(&self, item: &OutputRow, staged: &Path) -> Option<crate::project::Facts> {
         let machines = self.machines()?;
         let (tools, staged, media_type) = (machines.hubs.home().tools(), staged.to_owned(), item.media_type.clone());
         tokio::task::spawn_blocking(move || crate::project::measured(&tools, &staged, &media_type)).await.ok().flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lands(&self, run: &RunRow, item: &OutputRow, staged: &Path, dest: &Path) {
+        self.land(run, item, staged, dest, None).unwrap_or_else(|why| panic!("{why:?}"));
     }
 
     /// Puts the staged bytes in the item's place and records them, one step as `serve` sees it: its project's file measured before it's
@@ -940,7 +992,8 @@ impl Calcifer {
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
             // The first time no row names a file of it yet, so nobody can read the wrong one. One output lands once at a time (`Coming`).
-            let _replacing = item.exported_rev.map(|_| self.exports.replace((run.id.clone(), item.name.clone(), item.index)));
+            // A go's film has none, but takes the place of the one before it.
+            let _replacing = (item.exported_rev.is_some() || item.name == FILM).then(|| self.exports.replace((run.id.clone(), called(&item.name).to_owned(), item.index)));
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
                 // A directory is not replaced by a rename: the old one moves aside first.
@@ -958,13 +1011,13 @@ impl Calcifer {
             // Its bytes reached the disk before its name (`check`). The name it keeps is flushed below.
             let (id, name, index, rev) = (run.id.as_str(), &item.name, item.index, item.rev);
             let project_began = Instant::now();
-            let mut unlisted = None;
+            let (mut unlisted, mut replaced) = (None, vec![]);
             let kept = match crate::project::of_landing(&run.out_dir).filter(|_| item.media_type != tree::MEDIA) {
                 Some(project) => {
-                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: name, index, digest: &item.digest, measured };
+                    let made = crate::project::Landed { run_id: &run.id, run: run.number, target: &run.target, output: called(name), index, digest: &item.digest, measured };
                     match crate::project::landed(project, &made, dest) {
-                        Ok((kept, said)) => {
-                            unlisted = said;
+                        Ok((kept, earlier, said)) => {
+                            (unlisted, replaced) = (said, earlier);
                             kept
                         }
                         // The file stands where it landed if `files/` itself can't take it.
@@ -998,10 +1051,19 @@ impl Calcifer {
             }
             // Claimed by nobody, it's gone, and this ends its export.
             let kept = kept.as_deref().unwrap_or(dest);
-            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
+            let recorded = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
+            // What was there goes only once the run's record has the new one. If it hasn't, the new one goes as the run ends (`only_its_film`).
+            let (mut events, before) = recorded.unwrap_or_else(|| {
+                replaced.clear();
+                Default::default()
+            });
+            replaced.extend(before);
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);
+            }
+            if let Some(Err(why)) = crate::project::of_landing(&run.out_dir).map(|project| crate::project::drop_replaced(project, &replaced)) {
+                export_warning(run, format_args!("an earlier {name} stays in files/: {}", why.code));
             }
             let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
             let publish_began = Instant::now();
@@ -1062,7 +1124,7 @@ pub(crate) struct OutputPath {
 pub(crate) fn saved_marks(row: &RunRow, record: ::api::calcifer::Run) -> Vec<v1::SavedOutputMark> {
     let ephemeral = row.project_root.is_none() || is_ephemeral_target(&row.target);
     let here = |path: PathBuf| crate::project::vault::resolve_path(&path).is_ok_and(|path| path.exists());
-    let saved = record.output.into_iter().filter_map(|output| {
+    let saved = record.output.into_iter().filter(|output| output.name != LATENTS).filter_map(|output| {
         let digest = output.sha256?.to_string();
         (ephemeral || here(output.path?)).then(|| v1::SavedOutputMark { digest, run_id: row.sent_id().as_str().to_owned(), output: output.name })
     });
@@ -1203,6 +1265,11 @@ async fn folder(dir: &Path, member: Option<&str>, number: &str, name: &str, head
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
     crate::files::send(file, len, &media_type, &etag, headers, pieces).map_err(|e| api::refuse(Kind::Internal, "output_unreadable", e.to_string()))
+}
+
+/// What output `name` is called on its machine and as a file here: a go's film is the run's video.
+fn called(name: &str) -> &str {
+    if name == FILM { "video" } else { name }
 }
 
 /// The item's name in its run's output directory (`api::calcifer::output_file_name`).
@@ -2238,6 +2305,36 @@ mod security_tests {
         std::fs::write(&downloaded, "ffconcat version 1.0\nfile marker.mp4\n").unwrap();
         let measured = crate::project::measured(dir.path(), &downloaded, "video/mp4");
         assert!(measured.is_none(), "a downloaded playlist is not measured as a media file");
+    }
+
+    /// A result is on its way once its run has ended, until then the run says what it does; and only from another machine (cl-1761).
+    #[tokio::test]
+    async fn a_result_comes_home_once_its_run_has_ended() {
+        use crate::{Calcifer, store::{self, NewRun, RunJournal as _}};
+        use ::api::{calcifer::{MachineKind, MachineState, OperationKind}, ids::RunId, machine as v1};
+        let dir = tempfile::tempdir().unwrap();
+        let calcifer = Calcifer::open(dir.path()).unwrap();
+        for (byte, machine, kind) in [(1, "pod", MachineKind::Rental), (2, "local", MachineKind::Local)] {
+            calcifer.store.put_machine(&store::MachineRow {
+                name: machine.into(), kind, trust: store::Trust::Own, hub: String::new(), rental_id: None, endpoint: None,
+                key: dir.path().join("key"), state: MachineState::Ready, served: true, reason: None, tier: None,
+            }).unwrap();
+            let id = RunId::mint([byte; 12]);
+            calcifer.store.submit(machine, machine, NewRun {
+                project: None, id: id.clone(), kind: ::api::calcifer::Kind::Call, target: "ltx-2.5/generate".into(),
+                hub: None, machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(machine),
+                warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![], batch: String::new(), job: None, task: store::Task::None,
+            }).unwrap();
+            assert!(calcifer.store.place(id.as_str(), machine).unwrap() && calcifer.store.mark_sent(id.as_str(), machine).unwrap());
+            calcifer.store.accept(id.as_str(), machine, &v1::RunState { id: id.to_string(), number: byte.into(), state: "running".into(), ..Default::default() }).unwrap();
+            let moved = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(12));
+            crate::lock(&calcifer.exports.moving).insert((id.clone(), "video".into(), 0), (moved, 40));
+            assert!(calcifer.operations_with(machine, &[]).is_empty());
+            calcifer.store.settle(id.as_str(), &v1::Outcome { status: "succeeded".into(), ..Default::default() }, 1).unwrap();
+        }
+        let coming = calcifer.operations_with("pod", &[]);
+        assert_eq!((coming.len(), coming[0].kind, coming[0].bytes_done, coming[0].bytes_total), (1, OperationKind::Result, 12, 40));
+        assert!(calcifer.operations_with("local", &[]).is_empty());
     }
 
     #[test]

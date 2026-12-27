@@ -37,7 +37,7 @@ use strassen::author::{
 use strassen::engine::WarmCacheReclaimGuard;
 use strassen::exec::signs::LOOK_EVERY;
 use strassen::exec::{BakedWeightCache, compute_lora_set_digest};
-use strassen::prelude::TextDelta;
+use strassen::llm::prelude::TextDelta;
 use strassen::tokenizer::Tokenizer;
 
 use crate::entrypoint_pkg::{
@@ -1297,6 +1297,7 @@ mod tests {
 
     #[entrypoint(package = "_/test-clips")]
     async fn clips(req: &mut Request<'_>, args: ClipsInputs) -> AuthorResult<Value> {
+        use strassen::author::Artifact;
         let ClipsInputsFields { folder } = args.into_fields();
         let files = || std::fs::read_dir(&folder).unwrap().count();
         assert_eq!(files(), 0, "nothing is unpacked before it's asked for");
@@ -1305,9 +1306,19 @@ mod tests {
             req.release_staged_videos(&[id])?;
             let video = req.staged_video(id)?;
             assert_eq!(req.staged_video(id)?, video);
-            let mut frames = req.open_video(&video).await?;
             assert_eq!(files(), 1, "only this one's frames");
-            seen.push((video.width(), frames.frame(0)?.bytes().len()));
+            assert!(video.frame_count() > 0);
+            let frame_bytes = video.byte_len() / u64::from(video.frame_count());
+            let spool_len = std::fs::read_dir(&folder)
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len();
+            assert_eq!(spool_len, video.byte_len());
+            seen.push((video.width(), frame_bytes));
         }
         Ok(serde_json::json!(seen))
     }
@@ -1461,9 +1472,10 @@ mod tests {
 
     #[test]
     fn worker_llm_host_isolates_text_deltas_stream_items_and_authority_scoped_prefix_cache() {
-        use strassen::prelude::{
-            Attn, Cache, Causal, GenerateOptions, Kv, Lm, LmOut, Ops, Pos, Stream, Tokens, Toks,
+        use strassen::llm::prelude::{
+            Cache, GenerateOptions, Kv, Lm, LmOut, Pos, Stream, Toks,
         };
+        use strassen::prelude::{Attn, Causal, Ops, Tokens};
 
         fn tiny_stream_lm<'g>(
             o: &Ops<'g>,

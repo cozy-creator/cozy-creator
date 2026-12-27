@@ -134,6 +134,88 @@ pub fn order_edit_reference(prompt: &mut PromptInput, edit_first: bool) -> Resul
     Ok(edit)
 }
 
+/// Probe a staged video file's header metadata and exact resampled frame count at `target_fps`
+/// without decoding any video frames.
+pub fn probe_video_resampled_frame_count(
+    path: &Path,
+    target_fps: u32,
+) -> AuthorResult<(strassen_media::mux::Mp4Probe, usize)> {
+    let (probe, times) = strassen_media::mux::Mp4Reader::probe_frame_times(path).map_err(|e| {
+        AuthorError::Strassen(strassen::Error::Config(format!(
+            "failed to probe video {}: {e}",
+            path.display()
+        )))
+    })?;
+    if probe.width == 0
+        || probe.height == 0
+        || !probe.fps().is_finite()
+        || probe.fps() <= 0.0
+        || times.is_empty()
+    {
+        return Err(AuthorError::Strassen(strassen::Error::Config(format!(
+            "video {} has invalid dimensions/fps or 0 frames",
+            path.display()
+        ))));
+    }
+    let resampled = strassen_media::fit::resample_frame_count_at_fps(
+        times.len(),
+        probe.fps(),
+        target_fps,
+    )
+    .ok_or_else(|| {
+        AuthorError::Strassen(strassen::Error::Config(format!(
+            "video {} could not be resampled to {target_fps} fps",
+            path.display()
+        )))
+    })?;
+    Ok((probe, resampled))
+}
+
+/// Decode a bounded `[from_s ..)` range of up to `max_frames` frames from a video file resampled
+/// to `target_fps`, fitted to `resolve_dst_size(src_w, src_h)`, with optional stereo audio.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_video_range_resampled_rgb8(
+    path: &Path,
+    target_fps: u32,
+    from_s: f64,
+    max_frames: usize,
+    audio_sample_rate: Option<u32>,
+    fit: strassen_media::fit::FrameFit,
+    resolve_dst_size: impl FnOnce(u32, u32) -> AuthorResult<(u32, u32)>,
+) -> AuthorResult<strassen_media::video::DecodedResampledVideo> {
+    if max_frames == 0 {
+        return Err(AuthorError::InvalidOp {
+            op: "strassen_model::decode_video_range_resampled_rgb8".into(),
+            detail: format!("max_frames must be positive for {}", path.display()),
+        });
+    }
+    enum SizeErr {
+        Media(strassen_media::MediaError),
+        Author(AuthorError),
+    }
+    impl From<strassen_media::MediaError> for SizeErr {
+        fn from(e: strassen_media::MediaError) -> Self {
+            Self::Media(e)
+        }
+    }
+    strassen_media::video::decode_video_file_resampled_rgb8(
+        path,
+        target_fps,
+        from_s,
+        max_frames,
+        audio_sample_rate,
+        fit,
+        |w, h| resolve_dst_size(w, h).map_err(SizeErr::Author),
+    )
+    .map_err(|e| match e {
+        SizeErr::Author(err) => err,
+        SizeErr::Media(err) => AuthorError::Strassen(strassen::Error::Config(format!(
+            "failed to decode video {}: {err}",
+            path.display()
+        ))),
+    })
+}
+
 /// Decode all RGB8 frames and optional stereo audio from a resolved video [`StagedMedia`].
 ///
 /// When `audio_sample_rate` is `None`, selects an AAC-compatible rate matching the source stream
@@ -274,5 +356,46 @@ mod tests {
             staged_media_digest(&media),
             format!("sha256:{}", tensorfs::sha256::hex_digest(&png))
         );
+    }
+
+    #[test]
+    fn bounded_video_probe_and_range_decode_enforce_max_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        assert!(matches!(
+            decode_video_range_resampled_rgb8(
+                &clip,
+                24,
+                0.0,
+                0,
+                None,
+                strassen_media::fit::FrameFit::Cover,
+                |w, h| Ok((w, h)),
+            ),
+            Err(AuthorError::InvalidOp { .. })
+        ));
+        if !strassen_media::mux::ffmpeg_available() {
+            return;
+        }
+        let cfg = strassen_media::mux::Mp4StreamWriterConfig::new(&clip, 32, 32)
+            .with_fps(24)
+            .with_preset("ultrafast");
+        let frames = vec![96u8; 12 * 32 * 32 * 3];
+        let _ = strassen_media::mux::mux_rgb8_mp4_bytes(cfg, &frames, 12, None, true).unwrap();
+
+        let (probe, resampled) = probe_video_resampled_frame_count(&clip, 24).unwrap();
+        assert_eq!((probe.width, probe.height, resampled), (32, 32, 12));
+
+        let one = decode_video_range_resampled_rgb8(
+            &clip,
+            24,
+            0.0,
+            1,
+            None,
+            strassen_media::fit::FrameFit::Cover,
+            |_, _| Ok((16, 16)),
+        )
+        .unwrap();
+        assert_eq!((one.width, one.height, one.num_frames, one.rgb_frames.len()), (16, 16, 1, 16 * 16 * 3));
     }
 }

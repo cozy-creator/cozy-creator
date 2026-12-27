@@ -736,7 +736,7 @@ pub struct Callable {
 }
 
 /// What a function makes in one go, and how the next goes on from it (`cozy_plugin_spec::GoesOnSpec`).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoesOn {
     /// The field that says how long, in seconds; its bounds are what one go makes.
     pub length: String,
@@ -750,6 +750,9 @@ pub struct GoesOn {
     pub most: u32,
     /// The frames carried in from the go before.
     pub carries: u32,
+    /// How a go's words are put together from a divided description (`GoesOnSpec::words`).
+    #[serde(default)]
+    pub words: String,
 }
 
 /// `@app.tool`: what a box of it is, beyond its types.

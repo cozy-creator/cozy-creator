@@ -55,6 +55,7 @@ fn main() {
     v.visit::<calcifer::Target>();
     v.visit::<calcifer::Play>();
     v.visit::<calcifer::MachineList>();
+    v.visit::<calcifer::RemovedModel>();
     v.visit::<calcifer::GpuUse>();
     v.visit::<calcifer::MachineUpdate>();
     v.visit::<calcifer::Updating>();

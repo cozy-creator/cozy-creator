@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use serde_json::Value as Json;
 use strassen::Result;
 use strassen::author::CheckpointWeightStore;
-use strassen::prelude::{Lm, Reasoning};
+use strassen::llm::prelude::{Lm, Reasoning};
 use strassen::tokenizer::Tokenizer;
 use tensorfs::format::Component as CozyComponent;
 use tensorfs::store::Checkpoint;
@@ -451,7 +451,8 @@ pub fn extract_eos_token_ids(raw_cfg: &Json, tokenizer: &Tokenizer) -> Vec<u32> 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use strassen::prelude::{Kv, LmOut, Ops, Pos, Toks};
+    use strassen::llm::prelude::{Kv, LmOut, Pos, Toks};
+    use strassen::prelude::Ops;
 
     use super::*;
 

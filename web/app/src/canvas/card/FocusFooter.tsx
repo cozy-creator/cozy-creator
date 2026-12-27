@@ -8,6 +8,7 @@ import { autoWords, type CardViewModel, compactAutoWords, shapeFallback } from "
 import { carryOnMove } from "../carry"
 import { useCanvasStore } from "../context"
 import { fieldsOf } from "../controls"
+import { NoRoomNotice } from "../NoRoom"
 import { ratioWords } from "../ratios"
 import { CloseInPlace, RenderOnNew, useClosesInPlace } from "../RenderOnNew"
 import { SlowNotice } from "../RenderTime"
@@ -168,14 +169,8 @@ export function Status({ view, name }: { view: NodeRecord; name: string }) {
       </div>
     )
   }
-  // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and where to get a machine with room.
-  if (view.ui.noRoom) {
-    return (
-      <div className="status mak">
-        {view.ui.noRoom.line} <Act label="Machines" onClick={store.ports.askMachine} />
-      </div>
-    )
-  }
+  // Its models fit on none of its machines' disks (cl-1175): how much room it lacks, and the ways out.
+  if (view.ui.noRoom) return <NoRoomNotice name={name} held={view.ui.noRoom} />
   // Its machines lack a GPU or memory for it (cl-1279, cl-1585): why, and where to get one that can run it.
   if (view.ui.noMachine) {
     return (

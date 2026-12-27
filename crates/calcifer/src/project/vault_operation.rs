@@ -2,7 +2,7 @@
 //! The durable receipt holds only an opaque ID, a binding digest and state. Credentials,
 //! filenames, progress and recovery secrets never enter that receipt or the global stream.
 use std::{collections::HashMap, convert::Infallible, path::PathBuf, sync::{Arc, LazyLock, Mutex, PoisonError, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant, SystemTime}};
-use api::{calcifer::project::{VaultAsk, VaultChanged, VaultEvent}, error::{Error, Kind}};
+use api::{calcifer::{OperationKind, project::{VaultAsk, VaultChanged, VaultEvent}}, error::{Error, Kind}};
 use axum::{Extension, body::Bytes, extract::{Path, State, rejection::BytesRejection}, http::{HeaderValue, StatusCode, header}, response::{IntoResponse, Response, sse::{Event, KeepAlive, Sse}}};
 use futures_util::StreamExt as _;
 use rusqlite::OptionalExtension as _;
@@ -237,6 +237,13 @@ fn perform(api: &Arc<Api>, id: &str, operation: &Operation, mut ask: super::vaul
     let root = super::vault::location(api, &operation.named)?;
     *operation.root.lock().expect("vault operation root") = Some(root.clone());
     let mut progress = Progress::with_operation(operation.events.clone(), id.to_owned(), operation.binding.clone());
+    // Everybody's view reads this one: that a project is, and neither which nor how far.
+    let kind = match operation.action.as_str() {
+        "encrypt" | "rotate" => Some(OperationKind::Encrypt),
+        "decrypt" => Some(OperationKind::Decrypt),
+        _ => None,
+    };
+    let _listed = kind.map(|kind| api.calcifer.listed("local", None, kind, "", 0));
     let result = super::vault::operate(api, &root, &mut ask, &mut progress);
     let result = if ask.action == "lock" { result.and_then(|changed| super::vault::once_locked(&root, changed)) } else { result };
     *operation.readable.lock().expect("vault result authority") = progress.readable;

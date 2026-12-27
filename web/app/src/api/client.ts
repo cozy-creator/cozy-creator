@@ -70,6 +70,7 @@ import type {
   Quote,
   Renamed,
   RentalSku,
+  RemovedModel,
   RentalSkus,
   Rented,
   Run,
@@ -1174,6 +1175,11 @@ export class Client {
 
   rentalQuote(order: Rent): Promise<Quote> {
     return this.write("POST", "/v1/rental-quotes", { kind: "rent", ...order })
+  }
+
+  /** A model's downloaded copies leave a machine, never the Hub. One a run there reads is refused. */
+  removeModel(machine: string, model: string): Promise<RemovedModel> {
+    return this.write("POST", `/v1/machines/${encodeURIComponent(machine)}/models/remove`, { model })
   }
 
   rent(order: Rent, agreed: Agreed, key: string): Promise<Rented> {
