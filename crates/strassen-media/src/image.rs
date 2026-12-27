@@ -740,9 +740,9 @@ impl RgbaImage {
 
 /// Convert packed RGB8 (`[H, W, 3]`) into packed RGBA8 (`[H, W, 4]`) with `A = 255`.
 pub fn rgb8_to_rgba8(rgb: &[u8]) -> Vec<u8> {
-    let mut rgba = vec![255; rgb.len() / 3 * 4];
-    for (out, px) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
-        out[..3].copy_from_slice(px);
+    let mut rgba = vec![0; rgb.len() / 3 * 4];
+    for (out, &[r, g, b]) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(rgb.as_chunks::<3>().0) {
+        *out = [r, g, b, 255];
     }
     rgba
 }
