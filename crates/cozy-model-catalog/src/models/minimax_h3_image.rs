@@ -178,7 +178,18 @@ const RECIPES: &[RecipeSpec] = &[
     h3_image_pe_recipe("expander_q8_0", "q8_0", "EXPANDER_Q8_0", "sha256:7daf0f84e1e7797d3721e70b463ad720422574d862f2871fe4b134fdae307a72", &[]),
     h3_image_pe_recipe("expander_q4_k", "q4_k", "EXPANDER_Q4_K", "sha256:475275bbd89e7fd2dc5b06dfd06f858ca4d4d03384b9159824c2fe8881d8be97", &[("model.blk.*.ffn_*", "ggml.q4_k")]),
     h3_image_dit_recipe("int8", "int8", "INT8", "sha256:c7a5150efd168a3ea1878fe9babd4e1840e53842d860b9385f296eb635929e97", &[]),
-    h3_image_dit_recipe("nvfp4", "nvfp4", "NVFP4", "sha256:f7b433b0cb3fc9997563f13df6e7a0492a3fc125cf92055e116f13dc2a7cc645", &[("transformer.transformer_blocks.*", "nvfp4")]),
+    h3_image_dit_recipe(
+        "nvfp4",
+        "nvfp4",
+        "NVFP4",
+        "sha256:3e75ae4844df9030b0e28195e3648f81fe75dd04f8f2dfc2caf91f3cb1705120",
+        &[
+            ("transformer.transformer_blocks.0.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.1.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.2.ff.net.2.weight", "int8.convrot"),
+            ("transformer.transformer_blocks.*", "nvfp4"),
+        ],
+    ),
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[

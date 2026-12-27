@@ -14,7 +14,8 @@ use strassen::{Error, Result};
 use strassen_model::{
     EntrypointPrepareHints, HeldAdapters, INVOKE_UNBOUND_RESOURCE_KEY, ModelError, PeftParseOptions,
     ResolvedRequestAdapters, Result as ModelResult, VARIANT_NAME_RESOURCE_KEY, WeightSlots,
-    parse_checkpoint_peft_lora, prefetch_checkpoint_needs,
+    parse_checkpoint_peft_lora_with_transforms, prefetch_checkpoint_needs,
+    validate_lora_adapter_against_component,
 };
 use tensorfs::store::Checkpoint;
 
@@ -275,7 +276,7 @@ impl BoundH3Plate<'_> {
 
     pub(super) fn push(self, stack: &mut H3AdapterStack) -> Result<()> {
         let adapter_name = self.name();
-        let adapter = parse_checkpoint_peft_lora(
+        let adapter = parse_checkpoint_peft_lora_with_transforms(
             &adapter_name,
             self.checkpoint,
             self.mode.default_strength(),
@@ -284,7 +285,7 @@ impl BoundH3Plate<'_> {
                 label: "H3 edit LoRA",
                 ..Default::default()
             },
-            str::to_owned,
+            crate::plates::remap_h3_module_path,
         )?
         .ok_or_else(|| {
             Error::Weights(format!(
@@ -295,28 +296,7 @@ impl BoundH3Plate<'_> {
             .primary
             .component("transformer_ref")
             .map_err(|e| Error::Weights(format!("missing H3 reference trunk: {e}")))?;
-        for target in adapter.target_modules() {
-            let layer = adapter.get(target).ok_or_else(|| {
-                Error::Weights(format!("invalid H3 edit adapter target {target:?}"))
-            })?;
-            let base =
-                strassen::weights::resolve_component_tensor(trunk, &format!("{target}.weight"))
-                    .ok_or_else(|| {
-                        Error::Weights(format!(
-                            "H3 edit adapter {} target {target:?} missing from transformer_ref",
-                            self.mode.as_str()
-                        ))
-                    })?;
-            if base.shape != [layer.out_features as u64, layer.in_features as u64] {
-                return Err(Error::Weights(format!(
-                    "H3 edit adapter {} target {target:?} expects [{}, {}], got {:?}",
-                    self.mode.as_str(),
-                    layer.out_features,
-                    layer.in_features,
-                    base.shape
-                )));
-            }
-        }
+        validate_lora_adapter_against_component(&adapter, trunk)?;
         stack.push_lora_adapter(H3AdapterKind::Plate(self.mode), adapter);
         Ok(())
     }
