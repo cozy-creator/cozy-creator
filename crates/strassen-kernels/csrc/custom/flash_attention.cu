@@ -985,42 +985,4 @@ STRASSEN_EXPORT int flash_attention_d512_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-STRASSEN_EXPORT int flash_attention_d512_f16(
-    const void* q,
-    const void* k,
-    const void* v,
-    void* out,
-    int batch,
-    int heads,
-    int seq_q,
-    int seq_k,
-    int head_dim,
-    float scale,
-    cudaStream_t stream) {
-    if (batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0
-        || head_dim > kSdpa512MaxHeadDim) {
-        return static_cast<int>(cudaErrorInvalidValue);
-    }
-    const float eff_scale = scale > 0.0f ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
-    const dim3 grid(
-        static_cast<unsigned int>((seq_q + kSdpa512Warps - 1) / kSdpa512Warps),
-        static_cast<unsigned int>(heads),
-        static_cast<unsigned int>(batch));
-    const dim3 block(kSdpa512Warps * kWarpSize, 1, 1);
-    const size_t smem_bytes =
-        2 * static_cast<size_t>(kSdpa512Bc) * static_cast<size_t>(head_dim)
-        * sizeof(__half);
-    flash_attention_d512_kernel<__half><<<grid, block, smem_bytes, stream>>>(
-        static_cast<const __half*>(q),
-        static_cast<const __half*>(k),
-        static_cast<const __half*>(v),
-        static_cast<__half*>(out),
-        heads,
-        seq_q,
-        seq_k,
-        head_dim,
-        eff_scale);
-    return static_cast<int>(cudaGetLastError());
-}
-
 }  // extern "C"

@@ -23,6 +23,7 @@ pub mod report;
 pub mod runners;
 pub mod schema;
 pub mod serve;
+mod stages;
 
 pub use cache::{
     BenchCache, CacheCounts, CacheStatus, comfy_cache_key, cozy_cache_key,
@@ -54,3 +55,4 @@ pub use schema::{
     validate_prompt_suite_assets,
 };
 pub use serve::{DiscoveredReport, discover_reports, serve_reports};
+pub use stages::compare_stages;

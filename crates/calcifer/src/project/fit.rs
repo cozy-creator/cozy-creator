@@ -450,8 +450,13 @@ async fn offers(api: &Api, hub: &str) -> Vec<Offer> {
     if let Some((_, held)) = OFFERS.lock().expect("offers lock").get(hub).filter(|(at, _)| at.elapsed() < KEPT) {
         return held.clone();
     }
-    let Ok(Ok(listed)) = tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await else { return offers_now(hub) };
-    let offers: Vec<Offer> = (listed.rental_skus.iter())
+    let listed = match tokio::time::timeout(HUB_LATE, api.machines.rental_skus(hub)).await {
+        Ok(Ok(listed)) => listed.rental_skus,
+        // Rentals are paused: no card is for rent.
+        Ok(Err(refused)) if refused.code == "rental.paused" => vec![],
+        _ => return offers_now(hub),
+    };
+    let offers: Vec<Offer> = (listed.iter())
         .filter_map(|sku| {
             let one = sku.widths.iter().find(|width| width.accelerator_count == 1)?;
             Some(Offer { card: card(&sku.accelerator_model), usd_micros_per_hour: one.price_usd_micros_per_hour })
@@ -538,35 +543,44 @@ async fn checkpoint(api: &Api, hub: &str, written: &str, lane: Option<&str>) -> 
     found
 }
 
+/// The Hub's word on model `written` of `bytes`, for a test that asks no Hub.
+#[cfg(test)]
+pub(super) fn weighs(hub: &str, written: &str, bytes: u64) {
+    let lane = Lane { name: String::new(), checkpoint: format!("sha256:{written}"), bytes, header: None };
+    SIZED.lock().unwrap().insert(format!("{hub}\n{written}\n"), (Instant::now(), Some(lane)));
+}
+
 /// What `function` of `package` waits for before it starts, as its machine fetches it (cl-1071, cl-1103): what it wants of its models by
 /// its needs rules for `request` (`super::wants`, the walk its machine makes; none: no rule answers), each slot by its Hub card's lane
 /// checkpoint with `made`'s choices and, whole, each LoRA `made` puts on it (`loras_of`, cl-1281), resolved as its machine resolves
-/// them (`needs::resolved`: of the functions it may call that no rule answers, what they all read), and the bytes of the chunks its
-/// components read, each object once across checkpoints (a
+/// them (`needs::resolved`: of the functions it may call that no rule answers, what they all read), a built-in package's functions that
+/// it calls included (`super::called`), and the bytes of the chunks its components read, each object once across checkpoints (a
 /// fine-tune composed of a base's parts shares them). A header that can't be read counts its checkpoint whole. A machine's estimate
 /// counts the fetch of what it lacks of these (cl-816, cl-1047): exactly the call's needs less what it has. Its extras are no part of
 /// it, as no call waits for them; what the Hub doesn't say in time is left out.
 pub(super) async fn checkpoints(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, request: Option<&Value>) -> Vec<api::machine::ModelRef> {
+    let called = Arc::new(super::called(package, function));
     let wanted = match request {
         Some(req) => {
             let package_owned = package.clone();
             let function_owned = function.to_owned();
-            let req_owned = req.clone();
-            tokio::task::spawn_blocking(move || super::wants(&package_owned, &function_owned, Some(&req_owned)))
+            let (req_owned, called) = (req.clone(), called.clone());
+            tokio::task::spawn_blocking(move || super::wants(&package_owned, &called, &function_owned, Some(&req_owned)))
                 .await
                 .unwrap_or_default()
         }
-        None => super::wants(package, function, None),
+        None => super::wants(package, &called, function, None),
     };
-    held(api, hub, package, function, made, wanted).await
+    held(api, hub, package, &called, function, made, request, wanted).await
 }
 
 /// Reads ahead what a quote of any request of `function` reads of the Hub (its slots' cards and headers, whatever its rules say), so
 /// an edit's quote reads none (cl-1123: 44068453992's I2I edit read them on its way, 0.7 s).
 pub(super) async fn read_ahead(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>) {
-    let mut wanted = super::wants(package, function, None);
+    let called = super::called(package, function);
+    let mut wanted = super::wants(package, &called, function, None);
     wanted.needed.extend(wanted.either.drain(..).flatten().chain(wanted.extras.drain(..).flat_map(|(_, slots)| slots)));
-    held(api, hub, package, function, made, wanted).await;
+    held(api, hub, package, &called, function, made, None, wanted).await;
 }
 
 /// The LoRAs a box's `models` and `lora` (`made`) put on each slot of `function`, by the slot's path: bound as its render binds them
@@ -592,23 +606,31 @@ fn loras_of(interface: &Interface, function: &str, made: &Map<String, Value>) ->
         .collect()
 }
 
-async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, made: &Map<String, Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
+#[allow(clippy::too_many_arguments)]
+async fn held(api: &Api, hub: &str, package: &super::Package, called: &[(String, Arc<Value>)], function: &str, made: &Map<String, Value>, request: Option<&Value>, wanted: ::needs::Wants) -> Vec<api::machine::ModelRef> {
     let Ok(interface) = Interface::parse(package.document()) else { return vec![] };
+    let theirs: Vec<(&String, Interface)> = called.iter().filter_map(|(name, document)| Some((name, Interface::parse(document).ok()?))).collect();
     let on_box: BTreeMap<String, String> = (made.get("models").and_then(Value::as_object).into_iter().flatten())
         .filter_map(|(param, slot)| Some((param.clone(), slot["ref"].as_str()?.to_owned())))
         .collect();
-    // Every slot of the package, by its path: a function's own, and those of the functions it calls.
-    let slots: HashMap<&str, &Slot> = (interface.callables.iter())
+    // Every slot of the package, by its path: a function's own, and those of the functions it calls, another package's behind its name.
+    let mut slots: HashMap<String, &Slot> = (interface.callables.iter())
         .flat_map(|callable| callable.models.iter().chain(interface.call_slots(callable)))
-        .map(|slot| (slot.path.as_str(), slot))
+        .map(|slot| (slot.path.clone(), slot))
         .collect();
+    for (name, theirs) in &theirs {
+        slots.extend(theirs.callables.iter().flat_map(|callable| &callable.models).map(|slot| (format!("{name}/{}", slot.path), slot)));
+    }
+    // What a function that has no model of its own is told to have another package's function read (`prompt-enhancer`'s `checkpoint`).
+    let told = request.and_then(|request| request["checkpoint"].as_str()).map(str::trim).filter(|told| !told.is_empty() && interface.callables.iter().any(|callable| callable.name == function && callable.models.is_empty())).map(str::to_owned);
     // Each slot it may wait for, by its card's checkpoint, with the slot's choice and components: the cards read together, as are the
     // headers below (cl-1123: read one after another, a package's first guess in a fresh project took up to 2.75 s, 44199938129).
     let mut asked: Vec<(&str, &Slot, &String, Option<String>, bool)> = vec![];
     for path in wanted.needed.iter().chain(wanted.either.iter().flatten()) {
         let Some(slot) = slots.get(path.as_str()).filter(|_| !asked.iter().any(|(held, ..)| *held == path.as_str())) else { continue };
         let param = Weights::param(slot);
-        let Some(written) = on_box.get(param).or(slot.default.as_ref()) else { continue };
+        let told = told.as_ref().filter(|_| path.contains('/'));
+        let Some(written) = on_box.get(param).or(told).or(slot.default.as_ref()) else { continue };
         let picked = slot.default.as_deref().map(repository) != Some(repository(written));
         asked.push((path.as_str(), *slot, written, slot.lane.clone(), picked));
     }
@@ -618,12 +640,15 @@ async fn held(api: &Api, hub: &str, package: &super::Package, function: &str, ma
     stacked.sort_unstable();
     stacked.dedup();
     let (cards, lora_cards) = crate::stages::stage("cards", futures_util::future::join(
-        futures_util::future::join_all(asked.iter().map(|(_, _, written, lane, _)| checkpoint(api, hub, written, lane.as_deref()))),
+        futures_util::future::join_all(asked.iter().map(|(_, _, written, lane, _)| checkpoint(api, hub, api::model_ref::components(written).0, lane.as_deref()))),
         futures_util::future::join_all(stacked.iter().map(|written| checkpoint(api, hub, written, None))),
     ))
     .await;
     let held: HashMap<&str, (Lane, String, Vec<String>, bool)> = (asked.into_iter().zip(cards))
-        .filter_map(|((path, slot, written, _, picked), card)| Some((path, (card?, written.clone(), slot.fetched_components(), picked))))
+        .filter_map(|((path, slot, written, _, picked), card)| {
+            let (model, components) = api::model_ref::components(written);
+            Some((path, (card?, model.to_owned(), if components.is_empty() { slot.fetched_components() } else { components }, picked)))
+        })
         .collect();
     let stacked: HashMap<&String, Lane> = stacked.into_iter().zip(lora_cards).filter_map(|(written, card)| Some((written, card?))).collect();
     let resolved = ::needs::resolved(&wanted, |path| {

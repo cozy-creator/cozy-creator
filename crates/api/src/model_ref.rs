@@ -140,6 +140,16 @@ pub fn components(raw: &str) -> (&str, Vec<String>) {
     }
 }
 
+/// `raw` with the components its slot reads of it, where it names none itself and they aren't all of it.
+pub fn with_components<S: AsRef<str>>(raw: &str, of_slot: &[S]) -> String {
+    let read: Vec<&str> = of_slot.iter().map(|part| part.as_ref().trim()).filter(|part| !part.is_empty()).collect();
+    match read[..] {
+        [] | ["model"] => raw.to_owned(),
+        _ if !components(raw).1.is_empty() => raw.to_owned(),
+        _ => format!("{raw}:{}", read.join(",")),
+    }
+}
+
 /// A checkpoint id: `sha256:` and 64 lowercase hex digits.
 pub fn checkpoint(value: &str) -> Result<String, Error> {
     match value.strip_prefix("sha256:") {

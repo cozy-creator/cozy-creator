@@ -1307,7 +1307,6 @@ mod tests {
             total_steps: 8,
             global_seq_len: 16_384,
             protected_prefix: 64,
-            sink_k_tokens: 64,
             attn_policy: AttentionPolicy::from_sparse_schedule(
                 h3_turbo_sparse_schedule(InferenceProfile::Fast),
                 InferenceProfile::Fast,
@@ -1411,7 +1410,6 @@ mod tests {
                     total_steps: 8,
                     global_seq_len: rows,
                     protected_prefix: text + audio,
-                    sink_k_tokens: text + audio,
                     attn_policy: policy.clone(),
                     outlier_key_blocks: vec![false; cfg.num_layers],
                     sequence_parallel: false,
@@ -1491,6 +1489,17 @@ mod tests {
         });
         eprintln!("15 s: {calculated:?} MiB whole and in 2, 4 and 8 groups, on a card {on_a_card:?}");
         assert!(calculated.iter().flatten().zip(on_a_card.iter().flatten()).all(|(calculated, card): (&u64, &u64)| calculated.abs_diff(*card) <= 4));
+    }
+
+    /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912
+    /// MiB to spare with a clip of 15 s, by the log on an RTX 4090 (cr-664). From 512 MiB on, inputs are read in place.
+    #[test]
+    fn a_clips_rows_dont_stay_on_the_card_for_a_whole_step() {
+        for (step, ..) in steps(362, 362, 8) {
+            let bytes = |val: &strassen::exec::graph::ValId| step.value_desc(*val).unwrap().byte_len().unwrap();
+            assert!(step.inputs.iter().any(|input| bytes(input) > 1_200 << 20));
+            assert!(step.large_inputs_of_blocks().iter().map(bytes).sum::<u64>() < 512 << 20);
+        }
     }
 
     /// With the smallest budget that admission lets a run in with, and with larger ones, a step fits beside the run's own

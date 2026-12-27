@@ -28,28 +28,31 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::yield_gate::StepYieldGate;
 use crate::{Error, Memory, Shortage};
 use crate::exec::cost_profile::{CostProfileStore, GpuSkuKey, H2dTransferKind, RunCostTracker};
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan_with_ulysses;
 use crate::exec::dma_stage::PinnedDmaConfig;
 #[cfg(feature = "cuda")]
-use crate::exec::dma_stage::{DmaUploadOutcome, PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{DmaUploadOutcome, LockedCopies, PinnedDmaRing, UploadSource};
 #[cfg(test)]
 use crate::exec::executor::execute_plan;
-use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, Stays, execute_plan_inner, gelu_erf, map_strassen_err};
+use crate::exec::executor::{
+    ExecBackend, ExecError, ExecOutput, Stays, execute_plan_inner, gelu_erf, map_strassen_err, refuse_leaving_for_host,
+};
 use crate::exec::expert_slots::{ExpertLayer, ROOM};
 #[cfg(feature = "cuda")]
 use crate::exec::expert_slots::{ExpertSlots, RunMark, SlotTable};
 #[cfg(feature = "cuda")]
 use crate::exec::executor::{
-    export_bound_outputs, refuse_away_from_its_place, release_exported_device_outputs,
+    export_bound_outputs, outputs_leave, refuse_away_from_its_place, release_exported_device_outputs,
 };
 use crate::exec::graph::{
     AttentionMask, AttnBiasKind, AttnSegKind, DType, ElementwiseOp, FfnAct, GGML_WEIGHT_TAIL_BYTES,
     GateMode, GraphFingerprint, Layout, MoeExpertWeights, NodeId, NormKind, OpGraph, OpKind,
     OpNode, QUANT_PART_ALIGN, RouterScore, SlotId, TensorDesc, ValId, WeightEncoding, WeightRef,
-    staged_weights_bytes,
+    staged_bytes,
 };
 #[cfg(feature = "cuda")]
 use crate::exec::graphlets::{
@@ -79,9 +82,11 @@ use crate::exec::schedule_opt::{
 use crate::exec::signs::Signs;
 use crate::exec::signs::WORK_PER_SIGN;
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, StateSlot,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, RamForTensor, StateSlot,
     StateSlotId,
 };
+#[cfg(feature = "cuda")]
+use crate::exec::tensor_store::HostBytes;
 use crate::exec::ulysses::UlyssesRankConfig;
 #[cfg(feature = "cuda")]
 use crate::exec::ulysses::UlyssesShardPlan;
@@ -632,6 +637,8 @@ fn join_copy(
 
 #[cfg(test)]
 mod rebind_tests;
+#[cfg(test)]
+mod travel_tests;
 
 /// Runtime configuration for [`LiveExecBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1177,6 +1184,7 @@ pub(crate) fn compute_growth_arena_bytes(
 struct CudaExecState {
     // Declared first so pinned staging ring drains & frees before CUDA events/buffers (#5369).
     dma_ring: Option<PinnedDmaRing>,
+    locked_copies: LockedCopies,
     arena: Option<DeviceBuf>,
     prepared_outputs: BTreeMap<ValId, (DeviceBuf, u64)>,
     alloc_witness: Option<StreamAllocWitness>,
@@ -1325,6 +1333,7 @@ impl CudaExecState {
     fn new() -> Self {
         Self {
             dma_ring: None,
+            locked_copies: LockedCopies::default(),
             arena: None,
             prepared_outputs: BTreeMap::new(),
             alloc_witness: None,
@@ -1481,6 +1490,8 @@ pub struct LiveExecBackend {
     tap_sink: Option<TapSink>,
     cpu_arena: Vec<u8>,
     cpu_prepared_outputs: BTreeMap<ValId, Vec<u8>>,
+    /// This run's outputs that leave the arena, and whether each has.
+    leaving: BTreeMap<ValId, bool>,
     cpu_pinned: PinnedWeightCache<Vec<u8>>,
     cpu_staged: BTreeMap<SlotId, CpuStagedSlot>,
     cpu_ready_events: BTreeSet<EventId>,
@@ -1505,6 +1516,14 @@ pub struct LiveExecBackend {
     /// Handle IDs of active `ExecInput::DeviceDirect` inputs for the current graph step so
     /// `enforce_persistent_host_ram_tier` never evicts an in-place mutated state buffer mid-step.
     active_direct_input_ids: BTreeSet<u64>,
+    /// The inputs that this run, or the last one, reads in place, if its plans leave room for them.
+    in_place: BTreeMap<ValId, (DeviceTensorId, Lies)>,
+    /// Where the CPU's slots have those that lie in RAM.
+    cpu_slot_inputs: BTreeMap<ValId, (SlotRef, usize)>,
+    /// RAM for the outputs that travel with a block that is copied in for the run.
+    outputs_in_ram: BTreeMap<ValId, RamForTensor>,
+    /// Tells that somebody waits for the card.
+    pub(crate) yield_gate: Option<Arc<StepYieldGate>>,
     /// The ends of blocks of the graph that runs behind which there is a sign (`exec::signs`).
     signs_after: Vec<NodeId>,
     /// What was computed since the last one.
@@ -1520,6 +1539,8 @@ pub struct LiveExecBackend {
     /// Whether the session chose which experts stay, so that all steps of its model fit. What leaves of its weights is read
     /// again then.
     pub(crate) model_fits: bool,
+    /// Whether the step's plan leaves room for what is loaded that only other steps of its model read, as they come next.
+    pub(crate) others_stay: bool,
     /// The least bytes of tensors that the whole model had no room beside when it was tried.
     pub(crate) refused_beside: Option<u64>,
     /// Whether layers are streamed for now whose experts are to come back.
@@ -1575,7 +1596,17 @@ fn idle_to_host(
     total: &mut u64,
 ) -> Result<(), ExecError> {
     let idle = store.evict_lru_to_host_ram_candidates_excluding(bytes, protected_ids, in_use);
-    let done = idle.iter().try_for_each(|handle| {
+    all_to_host(engine, store, stats, idle.iter(), total)
+}
+
+fn all_to_host<'t>(
+    engine: &Engine,
+    store: &mut DeviceTensorStore,
+    stats: &mut LiveBackendStats,
+    mut tensors: impl Iterator<Item = &'t DeviceTensorId>,
+    total: &mut u64,
+) -> Result<(), ExecError> {
+    let done = tensors.try_for_each(|handle| {
         let moved = to_host(engine, store, handle)?;
         *total = total.saturating_add(moved);
         stats.host_ram_evictions_total += u64::from(moved > 0);
@@ -1612,6 +1643,11 @@ impl LiveExecBackend {
             tap_sink: None,
             cpu_arena: Vec::new(),
             cpu_prepared_outputs: BTreeMap::new(),
+            leaving: BTreeMap::new(),
+            in_place: BTreeMap::new(),
+            cpu_slot_inputs: BTreeMap::new(),
+            outputs_in_ram: BTreeMap::new(),
+            yield_gate: None,
             cpu_pinned: PinnedWeightCache::new(),
             cpu_staged: BTreeMap::new(),
             cpu_ready_events: BTreeSet::new(),
@@ -1635,6 +1671,7 @@ impl LiveExecBackend {
             running: BTreeSet::new(),
             left_behind: BTreeSet::new(),
             model_fits: false,
+            others_stay: false,
             refused_beside: None,
             #[cfg(feature = "cuda")]
             experts_streamed: false,
@@ -1674,56 +1711,51 @@ impl LiveExecBackend {
         self.retain_pinned_within_budget = retain;
     }
 
-    /// Settle a completed healthy request while keeping pinned weights, the high-water activation
-    /// arena, and captured CUDA Graphs warm across back-to-back requests whenever VRAM headroom
-    /// comfortably allows (`pinned + arena + CROSS_PLAN_HEADROOM_BYTES <= usable_budget_bytes`). Falls back to
-    /// [`ExecBackend::drain_ephemeral_keep_pinned`] on CPU, under tight VRAM caps
-    /// (`--gpu-memory-limit 6GiB`), or when streaming ring slots were active.
-    pub fn settle_request_keep_warm(&mut self) {
-        #[cfg(feature = "cuda")]
-        if self.retain_pinned_within_budget && self.engine.is_cuda() {
-            let usable_budget_bytes: u64 = self
-                .memory_limit()
-                .filter(|&b| b > 0)
-                .or_else(|| self.engine.mem_info().map(|(_, total)| total))
-                .unwrap_or(0);
-            let can_keep = self.cuda_state.as_ref().is_some_and(|state| {
-                let prepared_out_bytes = state
-                    .prepared_outputs
-                    .values()
-                    .fold(0usize, |acc, (b, _)| acc.saturating_add(b.bytes()));
-                let scratch_bytes = state
-                    .idle_scratch_bytes()
-                    .saturating_sub(prepared_out_bytes) as u64;
-                // The number of expert slots is chosen for all of a model's steps together.
-                let headroom = if experts::has_slots(&state.pinned) { 0 } else { CROSS_PLAN_HEADROOM_BYTES };
-                state.staged.is_empty()
-                    && usable_budget_bytes > 0
-                    && state
-                        .pinned
-                        .total_bytes()
-                        .saturating_add(scratch_bytes)
-                        .saturating_add(headroom)
-                        <= usable_budget_bytes
-            });
-            if can_keep {
-                let _ = self.engine.sync_compute();
-                let _ = self.engine.sync_copy();
-                if let Some(state) = self.cuda_state.as_mut() {
-                    state.prepared_outputs.clear();
-                    state.direct_device_input_ptrs.clear();
-                    state.import_staging_cursor = 0;
-                    state.cached_quant_act = None;
-                    state.alloc_witness = None;
-                }
-                self.cost_tracker.clear_in_flight();
-                self.inject_oom_once_at_node = None;
-                self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
-                self.sync_tensor_store_stats();
-                return;
-            }
+    /// Ends a healthy request. Its weights stay. Its working memory, the buffers that weights are streamed through and its
+    /// captured graphs do if the next request `starts_alike`, or if there is room to spare. Whoever lacks room gets them first.
+    pub fn settle_request_keep_warm(&mut self, starts_alike: bool) {
+        if !self.retain_pinned_within_budget || !(starts_alike || self.has_room_to_spare()) {
+            self.drain_ephemeral_internal(false, usize::MAX);
+            return;
         }
-        self.drain_ephemeral_internal(false, usize::MAX);
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let _ = self.engine.sync_compute();
+            let _ = self.engine.sync_copy();
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_mut() {
+            if state.dma_ring.as_mut().is_some_and(|ring| ring.drain().is_err()) {
+                state.dma_ring = None;
+            }
+            state.prepared_outputs.clear();
+            state.direct_device_input_ptrs.clear();
+            state.import_staging_cursor = 0;
+            state.cached_quant_act = None;
+            state.alloc_witness = None;
+        }
+        self.cpu_prepared_outputs.clear();
+        self.outputs_in_ram.clear();
+        self.cpu_slot_inputs.clear();
+        self.cost_tracker.clear_in_flight();
+        self.inject_oom_once_at_node = None;
+        self.stats.resident_pinned_bytes = self.resident_pinned_bytes();
+        self.sync_tensor_store_stats();
+    }
+
+    /// Whether nothing is streamed and [`CROSS_PLAN_HEADROOM_BYTES`] are free beside weights and working memory.
+    fn has_room_to_spare(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            let usable = self.memory_limit().filter(|&b| b > 0).or_else(|| self.engine.mem_info().map(|(_, total)| total));
+            let outputs = state.prepared_outputs.values().map(|(b, _)| b.bytes()).sum();
+            let scratch = state.idle_scratch_bytes().saturating_sub(outputs) as u64;
+            // The number of expert slots is chosen for all of a model's steps together.
+            let headroom = if experts::has_slots(&state.pinned) { 0 } else { CROSS_PLAN_HEADROOM_BYTES };
+            return state.staged.is_empty()
+                && usable.is_some_and(|usable| state.pinned.total_bytes().saturating_add(scratch).saturating_add(headroom) <= usable);
+        }
+        false
     }
 
     /// Toggle strict CUDA execution enforcement (`MF10`).
@@ -1889,6 +1921,17 @@ impl LiveExecBackend {
             return Ok(bytes.saturating_add(scratch));
         }
         Ok(bytes)
+    }
+
+    /// What is loaded of the models of `graph` that it doesn't read, but for `counted`.
+    pub(crate) fn loaded_beside(&self, graph: &OpGraph, counted: &[WeightKey]) -> u64 {
+        let mut reads = graph.weight_bytes(true);
+        reads.extend(counted.iter().map(|key| (key.clone(), 0)));
+        #[cfg(feature = "cuda")]
+        if let Some(state) = self.cuda_state.as_ref() {
+            return state.pinned.bytes_beside(&reads);
+        }
+        self.cpu_pinned.bytes_beside(&reads)
     }
 
     pub(crate) fn has_weights(&self, keys: &[WeightKey]) -> bool {
@@ -2097,6 +2140,107 @@ impl LiveExecBackend {
         done.map_err(|err| err.measured_by(self))
     }
 
+    /// What travels with blocks that are copied in goes to RAM before the run takes memory. Nothing does if there's no
+    /// room for all of it and for the `made` bytes of outputs that go there.
+    fn travelling_inputs_leave(&mut self, made: u64) -> Result<(), ExecError> {
+        let mut leave = BTreeMap::new();
+        for (tensor, lies) in self.in_place.values() {
+            if *lies == Lies::InRam && !self.tensor_store.is_in_host_ram_tier(tensor)? {
+                leave.insert(tensor.id(), tensor.clone());
+            }
+        }
+        let bytes = leave.values().map(DeviceTensorId::byte_len).sum::<u64>().saturating_add(made);
+        self.tensor_store.has_ram_for(bytes).map_err(|err| err.measured_by(self))?;
+        let done = all_to_host(&self.engine, &mut self.tensor_store, &mut self.stats, leave.values(), &mut 0);
+        done.map_err(|err| err.measured_by(self))
+    }
+
+    /// The bytes of the inputs read in place that lie as `lies` says, and are in RAM just now (`in_ram`) or not.
+    fn bytes_in_place(&self, lies: impl Fn(Lies) -> bool, in_ram: bool) -> u64 {
+        let there = self.in_place.values().filter(|(_, at)| lies(*at)).map(|(tensor, _)| tensor);
+        let there = there.filter(|tensor| self.tensor_store.is_in_host_ram_tier(tensor).is_ok_and(|away| away == in_ram));
+        there.map(|tensor| (tensor.id(), tensor.byte_len())).collect::<BTreeMap<_, _>>().into_values().sum()
+    }
+
+    /// Those that are on the card for the whole run come back once it has its other memory.
+    fn staying_inputs_return(&mut self) -> Result<(), ExecError> {
+        let stay = self.in_place.values().filter(|(_, lies)| *lies != Lies::InRam).map(|(tensor, _)| tensor.clone());
+        for tensor in stay.collect::<Vec<_>>() {
+            if !self.tensor_store.is_in_host_ram_tier(&tensor)? {
+                continue;
+            }
+            #[cfg(feature = "cuda")]
+            if self.engine.is_cuda() {
+                let left = self.bytes_in_place(|lies| lies != Lies::InRam, true);
+                let failed = |e| map_strassen_err("staying_inputs_return", left, e);
+                let cuda = self.engine.cuda_inner().map_err(failed)?;
+                let (bytes, stream) = (tensor.byte_len().max(256) as usize, cuda.compute_stream());
+                let buf = DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), bytes, stream).map_err(failed)?;
+                self.stats.host_to_device_input_bytes_last_run +=
+                    self.tensor_store.restore_from_host_ram_cuda(cuda, &tensor, buf)?;
+                continue;
+            }
+            self.tensor_store.restore_from_host_ram_cpu(&tensor)?;
+        }
+        self.sync_tensor_store_stats();
+        Ok(())
+    }
+
+    /// The last thing before a run starts: page-locked RAM takes long to get, and a run that finds no room on the card is
+    /// tried again.
+    fn get_ram_for_outputs(&mut self, plan: &CompiledPlan, to_ram: Vec<ValId>) -> Result<(), ExecError> {
+        let lens: Vec<usize> = to_ram.iter().map(|val| plan.arena.value_slices[val].len as usize).collect();
+        #[cfg(feature = "cuda")]
+        let card = self.engine.cuda_inner().ok().map(|cuda| (cuda.driver_arc(), cuda.context_handle()));
+        #[cfg(feature = "cuda")]
+        let lock = |len: usize| {
+            // Locking takes 0.1 s a GiB, so whoever waits for the card goes first.
+            let waits = |gate: &Arc<StepYieldGate>| gate.is_yield_requested() || gate.is_clean_yield_requested();
+            let (driver, context) = card.as_ref().filter(|_| !self.yield_gate.as_ref().is_some_and(waits))?;
+            HostBytes::lock(driver, *context, len)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let lock = |_: usize| None;
+        let ram = self.tensor_store.ram_for(&lens, &lock).map_err(|err| err.measured_by(self))?;
+        #[cfg(feature = "cuda")]
+        if !ram.is_empty() {
+            let locked: usize = ram.iter().filter_map(|ram| ram.bytes.locked()).map(|locked| locked.len()).sum();
+            tracing::info!(locked_mib = locked >> 20, of_mib = lens.iter().sum::<usize>() >> 20, "page-locked RAM for what travels with blocks");
+        }
+        self.outputs_in_ram = to_ram.into_iter().zip(ram).collect();
+        Ok(())
+    }
+
+    /// What tensors take on the card beside the plan of this run, or of the last one, whose own peak has what travels
+    /// with its blocks.
+    fn tensors_beside_plan(&self) -> u64 {
+        let on_card = self.tensor_store.resident_tensor_bytes();
+        let returning = self.bytes_in_place(|lies| lies == Lies::Beside, true);
+        on_card.saturating_add(returning).saturating_sub(self.bytes_in_place(|lies| lies == Lies::WithBlock, false))
+    }
+
+    /// The CPU's kernels read nothing but the arena. What a node reads elsewhere is copied behind it for that node.
+    fn copy_behind_cpu_arena(&mut self, slices: &[(ValId, ArenaSlice)]) -> Result<Vec<(ValId, ArenaSlice)>, ExecError> {
+        let mut read = slices.to_vec();
+        for (val, slice) in read.iter_mut().filter(|(_, slice)| slice.is_outside()) {
+            let val = &*val;
+            let away = |detail: &str| ExecError::Backend { context: format!("input {val}"), detail: detail.to_owned() };
+            let (tensor, _) = self.in_place.get(val).ok_or_else(|| away("only a GPU's kernels read it in place"))?;
+            let bytes = match self.cpu_slot_inputs.get(val) {
+                Some((slot, at)) => {
+                    let staged = self.cpu_staged.get(&slot.slot).filter(|staged| staged.generation == slot.generation);
+                    let staged = staged.ok_or_else(|| away("its slot has another block's by now"))?;
+                    staged.storage[*at..][..slice.len as usize].to_vec()
+                }
+                None if self.tensor_store.is_in_host_ram_tier(tensor)? => return Err(away("no slot has it")),
+                None => self.tensor_store.read_cpu_resident(tensor, tensor.desc())?.to_vec(),
+            };
+            slice.offset = self.cpu_arena.len() as u64;
+            self.cpu_arena.extend_from_slice(&bytes);
+        }
+        Ok(read)
+    }
+
     /// Keeps a new tensor in RAM, as the GPU has no room for it.
     fn keep_in_ram(&mut self, desc: TensorDesc, bytes: Vec<u8>) -> Result<DeviceTensorId, ExecError> {
         let len = bytes.len() as u64;
@@ -2163,7 +2307,7 @@ impl LiveExecBackend {
             // Beside tensors that pass the limit by themselves, no weight helps.
             let tensors = self.tensor_store.resident_tensor_bytes().saturating_add(len);
             if self.memory_limit().is_none_or(|limit| tensors <= limit) {
-                let freed = self.idle_weights_leave(lacking, |_| false);
+                let freed = self.idle_weights_leave(lacking, None, |_| false);
                 if freed > 0 {
                     tracing::info!("{freed} B of weights left the card, as {len} B of live state had no room");
                     continue;
@@ -2178,14 +2322,20 @@ impl LiveExecBackend {
     }
 
     /// Weights leave, those needed last first, until `bytes` of them have, but none that `stays`. Returns the bytes freed.
-    fn idle_weights_leave(&mut self, bytes: u64, stays: impl Fn(&WeightKey) -> bool) -> u64 {
+    /// `reads` is what the step for which they do reads, if its plan leaves room for what only others of its model read.
+    fn idle_weights_leave(
+        &mut self,
+        bytes: u64,
+        reads: Option<&BTreeMap<WeightKey, u64>>,
+        stays: impl Fn(&WeightKey) -> bool,
+    ) -> u64 {
         #[cfg(feature = "cuda")]
         if let Some(state) = self.cuda_state.as_ref() {
-            let victims = state.pinned.idle_victims(bytes, stays);
+            let victims = state.pinned.idle_victims_for(bytes, reads, stays);
             let (removed, freed) = self.evict_pinned(|pinned| pinned.evict_where(|key| victims.contains(key)));
             return self.count_evicted(removed, freed);
         }
-        let victims = self.cpu_pinned.idle_victims(bytes, stays);
+        let victims = self.cpu_pinned.idle_victims_for(bytes, reads, stays);
         let (removed, freed) = self.cpu_pinned.evict_where(|key| victims.contains(key));
         self.count_evicted(removed.len(), freed)
     }
@@ -2209,7 +2359,7 @@ impl LiveExecBackend {
         let tier_plan = plan_persistent_tensor_host_ram_tier(
             plan_vram,
             surviving_bytes,
-            self.tensor_store.resident_tensor_bytes(),
+            self.tensors_beside_plan(),
             limit,
         );
         if tier_plan.bytes_to_move_to_host_ram == 0 {
@@ -2992,6 +3142,7 @@ impl LiveExecBackend {
                 ExecInput::Host(_) | ExecInput::Device(_) => None,
             })
             .collect();
+        self.in_place = read_in_place(graph, plan, inputs);
         self.signs_after.clone_from(&plan.signs.after);
         let done = self.dispatch_bound_plan(
             graph,
@@ -3009,6 +3160,11 @@ impl LiveExecBackend {
             Ok(done)
         });
         self.active_direct_input_ids.clear();
+        self.outputs_in_ram.clear();
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            state.locked_copies.finish();
+        }
         self.work_since_sign = plan.signs.since(self.work_since_sign);
         if done.is_ok() && self.work_since_sign >= WORK_PER_SIGN {
             self.work_since_sign = 0;
@@ -3043,6 +3199,7 @@ impl LiveExecBackend {
         allow_graph_capture: bool,
     ) -> Result<BoundExecOutput, ExecError> {
         self.check_cuda_required("execute_plan_with_bindings")?;
+        refuse_leaving_for_host(graph, output_bindings)?;
         #[cfg(feature = "cuda")]
         let _exec_engine = Arc::clone(&self.engine);
         #[cfg(feature = "cuda")]
@@ -3059,6 +3216,8 @@ impl LiveExecBackend {
         } else {
             None
         };
+        let to_ram = output_bindings.iter().filter(|&(val, to)| *to == ExecOutputBinding::Device && plan.away(graph, *val));
+        self.travelling_inputs_leave(to_ram.map(|(val, _)| plan.arena.value_slices[val].len).sum())?;
         let resolved_rank = self.resolve_ulysses_topology(graph)?;
         let has_distributed_ulysses = resolved_rank.is_distributed()
             && (graph.has_sequence_parallel_attention() || graph.has_sequence_partition_ops());
@@ -3085,6 +3244,8 @@ impl LiveExecBackend {
                 .iter()
                 .any(|op| matches!(op, ScheduleOp::WeightH2D { .. }));
             let all_capture_safe = plan.arena.kernel_choices.iter().all(|c| c.capture_safe);
+            // An output that leaves goes to memory made for this run, which a graph captured now couldn't find next time.
+            let capturable = self.config.enable_cuda_graphs && graph.leaving.is_empty();
 
             // Distributed Ulysses SP (`world_size > 1`): route through per-segment CUDA graphlets
             // partitioned at NCCL collective boundaries (`graphlets::partition_schedule_into_segments`)
@@ -3093,7 +3254,7 @@ impl LiveExecBackend {
             // SwiGLU fusion), the plan's kept receipt, and CUDA Graphlet replay (`cr-469`), while
             // NCCL All-to-All executes cleanly between graphlets on `comm_stream`.
             if has_distributed_ulysses {
-                let capture_enabled = allow_graph_capture && self.config.enable_cuda_graphs;
+                let capture_enabled = allow_graph_capture && capturable;
                 return self.execute_cuda_streaming_graphlets_with_bindings(
                     graph,
                     plan,
@@ -3110,7 +3271,7 @@ impl LiveExecBackend {
             // execute under an identical precision/fusion policy (`cr-445`).
             if plan.residency_mode == ResidencyMode::FullResident && !has_weight_h2d {
                 let capture_enabled =
-                    allow_graph_capture && self.config.enable_cuda_graphs && all_capture_safe;
+                    allow_graph_capture && capturable && all_capture_safe;
                 return self.execute_cuda_graphed_with_bindings(
                     graph,
                     plan,
@@ -3137,7 +3298,7 @@ impl LiveExecBackend {
                     inputs,
                     output_bindings,
                     build_ordered,
-                    true,
+                    capturable,
                 );
             }
         }
@@ -3960,11 +4121,12 @@ impl LiveExecBackend {
                     ScheduleOp::WeightH2D {
                         slot,
                         weights,
+                        inputs,
                         bytes,
                         ..
                     } => {
                         let t0 = Instant::now();
-                        self.weight_h2d(*slot, weights, *bytes)?;
+                        self.weight_h2d(*slot, weights, inputs, *bytes)?;
                         h2d_ms += t0.elapsed().as_secs_f64() * 1000.0;
                     }
                     ScheduleOp::SignalCopyReady { event, slot, .. } => {
@@ -4540,6 +4702,9 @@ impl LiveExecBackend {
         let run_res: Result<(), ExecError> = (|| {
             for (rel_idx, op) in plan.schedule[start_op..end_op].iter().enumerate() {
                 let op_idx = start_op + rel_idx;
+                if rel_idx > 0 {
+                    outputs_leave(self, &graph.leaving, &plan.schedule[op_idx - 1])?;
+                }
                 if opt.skip_ops.contains(&op_idx) || decode_opt.skip_ops.contains(&op_idx) {
                     continue;
                 }
@@ -5155,6 +5320,9 @@ impl LiveExecBackend {
                         }
                     }
                 }
+            }
+            if end_op > start_op {
+                outputs_leave(self, &graph.leaving, &plan.schedule[end_op - 1])?;
             }
             Ok(())
         })();
@@ -8665,8 +8833,8 @@ impl<'a> ActiveDecodeFusions<'a> {
     }
 }
 
-/// Memory that must be left free for an arena to be larger than its step needs, and for the captured graphs to outlive a
-/// request.
+/// Memory that must be left free for an arena to be larger than its step needs, and for an image or video model's to outlive
+/// its request.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const CROSS_PLAN_HEADROOM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -8718,11 +8886,12 @@ fn ring_slot_reservations(plan: &CompiledPlan) -> Result<BTreeMap<SlotId, usize>
         if let ScheduleOp::WeightH2D {
             slot,
             weights,
+            inputs,
             bytes,
             ..
         } = op
         {
-            let needed = staged_weights_bytes(weights)
+            let needed = staged_bytes(weights, inputs)
                 .unwrap_or(u64::MAX)
                 .max(*bytes);
             if slots.get(&slot.slot).is_none_or(|&cap| needed > cap as u64) {
@@ -8878,6 +9047,42 @@ fn ggml_float_type(context: &str, dtype: DType) -> Result<i32, ExecError> {
             context: context.to_owned(),
             detail: format!("no ggml type for {dtype}"),
         })
+}
+
+/// The convolution of an [`OpKind::CausalConv3d`], from its definition: `x` is `[N, T, H, W, C]`, `weight` `[K, C, T, H, W]`.
+fn causal_conv3d_reference(
+    x: &[f32],
+    x_shape: &[usize],
+    weight: &[f32],
+    y_shape: &[usize],
+    [kt, kh, kw]: [usize; 3],
+    [st, sh, sw]: [usize; 3],
+    front: usize,
+    [left, _, top, _]: [usize; 4],
+) -> Vec<f32> {
+    let (&[_, t, h, w, c], &[n, t_out, h_out, w_out, k]) = (x_shape, y_shape) else { unreachable!("bound as [N, T, H, W, C]") };
+    // One pixel beyond an edge is the second one inside it.
+    let mirror = |at: usize, before: usize, size: usize| {
+        let at = at.abs_diff(before);
+        if at < size { at } else { 2 * (size - 1) - at }
+    };
+    let mut y = Vec::with_capacity(y_shape.iter().product());
+    for at in 0..n * t_out * h_out * w_out * k {
+        let (at, k) = (at / k, at % k);
+        let (at, wo) = (at / w_out, at % w_out);
+        let (at, ho) = (at / h_out, at % h_out);
+        let (n, to) = (at / t_out, at % t_out);
+        let mut sum = 0.0f64;
+        for (tk, hk, wk) in (0..kt).flat_map(|t| (0..kh).flat_map(move |h| (0..kw).map(move |w| (t, h, w)))) {
+            let Some(ti) = (to * st + tk).checked_sub(front) else { continue };
+            let pixel = (((n * t + ti) * h + mirror(ho * sh + hk, top, h)) * w + mirror(wo * sw + wk, left, w)) * c;
+            for ci in 0..c {
+                sum += f64::from(x[pixel + ci]) * f64::from(weight[(((k * c + ci) * kt + tk) * kh + hk) * kw + wk]);
+            }
+        }
+        y.push(sum as f32);
+    }
+    y
 }
 
 fn read_elem_f32(buf: &[u8], base: usize, idx: usize, dtype: DType) -> Result<f32, ExecError> {
@@ -9286,7 +9491,7 @@ impl ExecBackend for LiveExecBackend {
         // matching `weight_h2d`'s 256-byte per-weight staging alignment (`#5365` Must-Fix #1).
         let mut slot_max_bytes: BTreeMap<SlotId, usize> = BTreeMap::new();
         for op in &plan.schedule {
-            if let ScheduleOp::WeightH2D { slot, weights, .. } = op {
+            if let ScheduleOp::WeightH2D { slot, weights, inputs, .. } = op {
                 let mut staged_len: usize = 0;
                 for w in weights {
                     staged_len = staged_len
@@ -9307,6 +9512,9 @@ impl ExecBackend for LiveExecBackend {
                             context: format!("prepare({slot})"),
                             detail: "staging slot length overflows usize".to_owned(),
                         })?;
+                }
+                for &(_, bytes) in inputs {
+                    staged_len = staged_len.next_multiple_of(QUANT_PART_ALIGN as usize) + bytes as usize;
                 }
                 let entry = slot_max_bytes.entry(slot.slot).or_insert(0);
                 if staged_len > *entry {
@@ -9357,20 +9565,20 @@ impl ExecBackend for LiveExecBackend {
         // plan VRAM exceed the GPU cap (zero disk I/O, zero post-Ready allocations).
         self.enforce_persistent_host_ram_tier(plan.peak_total_vram_bytes, 0, &BTreeSet::new())?;
 
-        // Where the experts that stay were chosen, idle tensors make way for what the step lacks before the weights of the
-        // model's other steps do.
+        // Where the experts that stay were chosen, or the plan leaves them room, the weights of the model's other steps stay, and
+        // idle tensors make way for what the step lacks.
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let idle_first = self.cuda_state.as_ref().and_then(|state| {
                 let slots = experts::beside_slots(&state.pinned, &required_pinned);
-                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits))?;
+                let others = Some(state.pinned.bytes_beside(&required_pinned)).filter(|&others| others > 0 && (slots || self.model_fits || self.others_stay))?;
                 // Beside slots at least what the plan counts, which has the small buffers in it that are still to be made.
                 let counted = plan.peak_total_vram_bytes + others + self.tensor_store.resident_tensor_bytes();
                 Some(self.memory_limit().filter(|_| slots).map_or(0, |limit| counted.saturating_sub(limit)))
             });
             return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes, idle_first);
         }
-        let idle_first = self.model_fits && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
+        let idle_first = (self.model_fits || self.others_stay) && self.cpu_pinned.bytes_beside(&required_pinned) > 0;
 
         // CPU execution path mirrors CUDA: hold exactly this plan's arena and pinned weights.
         let arena_len =
@@ -9400,7 +9608,8 @@ impl ExecBackend for LiveExecBackend {
             }
             lacking = lacking.saturating_sub(moved);
         }
-        let victims = self.cpu_pinned.idle_victims(lacking, |key| required_pinned.contains_key(key));
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
+        let victims = self.cpu_pinned.idle_victims_for(lacking, reads.as_ref(), |key| required_pinned.contains_key(key));
         if !victims.is_empty() {
             let (evicted, freed_bytes) = self.cpu_pinned.evict_where(|key| victims.contains(key));
             self.stats.pinned_weights_evicted_total = self
@@ -9465,6 +9674,7 @@ impl ExecBackend for LiveExecBackend {
         self.cpu_ready_events.clear();
         self.cpu_free_events.clear();
         self.cpu_prepared_outputs.clear();
+        self.cpu_slot_inputs.clear();
         self.allocations_at_ready = self.stats.total_device_allocations;
         Ok(())
     }
@@ -9475,18 +9685,21 @@ impl ExecBackend for LiveExecBackend {
         plan: &CompiledPlan,
         output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
     ) -> Result<(), ExecError> {
-        let device_out_ids: Vec<ValId> = graph
+        self.staying_inputs_return()?;
+        self.leaving = graph.leaving.iter().map(|&val| (val, false)).collect();
+        let (to_ram, device_out_ids): (Vec<ValId>, Vec<ValId>) = graph
             .unique_outputs()
             .into_iter()
             .filter(|id| output_bindings.get(id).copied() == Some(ExecOutputBinding::Device))
-            .collect();
+            .partition(|&id| plan.away(graph, id));
+        self.outputs_in_ram.clear();
         if device_out_ids.is_empty() {
             #[cfg(feature = "cuda")]
             if let Some(state) = self.cuda_state.as_mut() {
                 state.prepared_outputs.clear();
             }
             self.cpu_prepared_outputs.clear();
-            return Ok(());
+            return self.get_ram_for_outputs(plan, to_ram);
         }
 
         let surviving_bytes =
@@ -9501,7 +9714,7 @@ impl ExecBackend for LiveExecBackend {
         if let Some(limit) = self.memory_limit() {
             let total = plan
                 .peak_total_vram_bytes
-                .saturating_add(self.tensor_store.resident_tensor_bytes())
+                .saturating_add(self.tensors_beside_plan())
                 .saturating_add(surviving_bytes);
             if total > limit {
                 let location = format!("prepare_device_outputs({:?})", plan.residency_mode);
@@ -9523,7 +9736,7 @@ impl ExecBackend for LiveExecBackend {
             })?;
             state.prepared_outputs.clear();
             // If one finds no room, room is made for all that are left.
-            let mut left = surviving_bytes;
+            let mut left = device_out_ids.iter().map(|val| plan.arena.value_slices[val].len.max(256)).sum::<u64>();
             for out_val in device_out_ids {
                 let slice =
                     plan.arena
@@ -9549,7 +9762,7 @@ impl ExecBackend for LiveExecBackend {
                 witness.at_ready = witness.count();
             }
             self.allocations_at_ready = self.stats.total_device_allocations;
-            return Ok(());
+            return self.get_ram_for_outputs(plan, to_ram);
         }
 
         self.cpu_prepared_outputs.clear();
@@ -9568,7 +9781,7 @@ impl ExecBackend for LiveExecBackend {
                 self.stats.total_device_allocations.saturating_add(1);
         }
         self.allocations_at_ready = self.stats.total_device_allocations;
-        Ok(())
+        self.get_ram_for_outputs(plan, to_ram)
     }
 
     fn allocations_since_ready(&self) -> u64 {
@@ -9706,8 +9919,12 @@ impl ExecBackend for LiveExecBackend {
         &mut self,
         slot: SlotRef,
         weights: &[WeightRef],
+        inputs: &[(ValId, u64)],
         _bytes: u64,
     ) -> Result<(), ExecError> {
+        let tensor_of = |in_place: &BTreeMap<ValId, (DeviceTensorId, Lies)>, val: &ValId| {
+            in_place.get(val).map(|(tensor, _)| tensor.clone()).ok_or(ExecError::MissingInput(*val))
+        };
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
             let cuda = self
@@ -9734,7 +9951,8 @@ impl ExecBackend for LiveExecBackend {
                     detail: "CUDA staging slot was not pre-allocated in prepare()".to_owned(),
                 })?;
             staged.offsets.clear();
-            let (mut cursor, mut total_bytes) = (0usize, 0u64);
+            let (mut cursor, mut total_bytes, mut by_itself) = (0usize, 0u64, 0u64);
+            let mut places = Vec::with_capacity(inputs.len());
             let h2d_t0 = Instant::now();
             let merge_work = &mut state.merge_work;
             let loaded = dma_ring.load(|dma_ring| {
@@ -9782,12 +10000,38 @@ impl ExecBackend for LiveExecBackend {
                     cursor = end;
                     total_bytes = total_bytes.saturating_add(len as u64);
                 }
+                for (val, bytes) in inputs {
+                    let tensor = tensor_of(&self.in_place, val)?;
+                    let len = *bytes as usize;
+                    let Some(held) = self.tensor_store.read_host_ram_tier(&tensor, tensor.desc())? else {
+                        // On the card for another block that stays.
+                        let ptr = self.tensor_store.cuda_device_ptr(&tensor, tensor.desc(), len)?;
+                        places.push((*val, ptr, tensor));
+                        continue;
+                    };
+                    cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
+                    if held.len() != len || cursor + len > staged.capacity_bytes {
+                        return Err(ExecError::UnplannedAllocation { count: 1 });
+                    }
+                    let ptr = staged.buf.ptr_at(cursor).map_err(|e| map_strassen_err("weight_h2d_input", *bytes, e))?;
+                    match state.locked_copies.start(cuda, &staged.buf, cursor, &held)? {
+                        // The card does it, so it takes no time here.
+                        true => by_itself += *bytes,
+                        false => dma_ring.queue(&staged.buf, cursor, &UploadSource::Bytes(held, 0), len)?,
+                    }
+                    places.push((*val, ptr, tensor));
+                    cursor += len;
+                    total_bytes = total_bytes.saturating_add(*bytes);
+                }
                 Ok(())
             });
             let h2d_kind = self.stats.record_dma_outcome(dma_ring.take_outcome());
             loaded?;
             let h2d_elapsed = h2d_t0.elapsed();
             staged.generation = slot.generation;
+            for (val, ptr, tensor) in places {
+                state.direct_device_input_ptrs.insert(val, ptr, tensor.desc().clone());
+            }
             self.stats.streamed_bytes_h2d_last_run = self
                 .stats
                 .streamed_bytes_h2d_last_run
@@ -9797,7 +10041,7 @@ impl ExecBackend for LiveExecBackend {
                 .streamed_bytes_h2d_total
                 .saturating_add(total_bytes);
             self.cost_tracker
-                .record_h2d(total_bytes, h2d_elapsed, h2d_kind);
+                .record_h2d(total_bytes - by_itself, h2d_elapsed, h2d_kind);
             return Ok(());
         }
 
@@ -9814,6 +10058,14 @@ impl ExecBackend for LiveExecBackend {
             }
             total_bytes = total_bytes.saturating_add(data.len() as u64);
             payloads.push((w.scoped_cache_key(), data));
+        }
+        let mut held_in_ram = Vec::with_capacity(inputs.len());
+        for (val, _) in inputs {
+            let tensor = tensor_of(&self.in_place, val)?;
+            if let Some(held) = self.tensor_store.read_host_ram_tier(&tensor, tensor.desc())? {
+                total_bytes = total_bytes.saturating_add(held.len() as u64);
+                held_in_ram.push((*val, held));
+            }
         }
 
         let staged = self
@@ -9835,6 +10087,13 @@ impl ExecBackend for LiveExecBackend {
             staged.storage[cursor..end].copy_from_slice(&data);
             staged.offsets.insert(key, (cursor, data.len()));
             cursor = end;
+        }
+        for (val, held) in held_in_ram {
+            cursor = cursor.next_multiple_of(QUANT_PART_ALIGN as usize);
+            let to = staged.storage.get_mut(cursor..cursor + held.len());
+            to.ok_or(ExecError::UnplannedAllocation { count: 1 })?.copy_from_slice(&held);
+            self.cpu_slot_inputs.insert(val, (slot, cursor));
+            cursor += held.len();
         }
         let h2d_elapsed = h2d_t0.elapsed();
         staged.generation = slot.generation;
@@ -9953,14 +10212,18 @@ impl ExecBackend for LiveExecBackend {
         }
 
         let _ = (kernel_id, workspace_slice);
-        self.execute_node_cpu(
+        let arena_len = self.cpu_arena.len();
+        let read = self.copy_behind_cpu_arena(input_slices)?;
+        let done = self.execute_node_cpu(
             node,
             input_descs,
-            input_slices,
+            &read,
             output_descs,
             output_slices,
             weight_slot,
-        )
+        );
+        self.cpu_arena.truncate(arena_len);
+        done
     }
 
     fn signal_copy_free(&mut self, event: EventId, _slot: SlotRef) -> Result<(), ExecError> {
@@ -10061,6 +10324,11 @@ impl ExecBackend for LiveExecBackend {
         self.room_for_model()
     }
 
+    /// Not [`Self::memory_limit`]: captured graphs and other programs lower that, and they can leave.
+    fn limit(&self) -> Option<u64> {
+        [self.config.oom_limit_bytes, self.engine.model_ceiling_bytes()].into_iter().flatten().min()
+    }
+
     fn may_fit(&self, bytes: u64, kept: u64, in_use: &BTreeSet<u64>) -> bool {
         let stays = |id: u64| in_use.contains(&id) || self.running.contains(&id);
         // A chat's state comes back before blocks do.
@@ -10083,8 +10351,9 @@ impl ExecBackend for LiveExecBackend {
         self.tensor_store.resident_tensor_bytes().saturating_add(self.tensor_store.host_ram_tier_bytes())
     }
 
-    fn kept_bytes(&self, in_use: &BTreeSet<u64>) -> u64 {
-        self.tensor_store.bytes_kept_with(&in_use.union(&self.running).copied().collect())
+    fn kept_bytes(&self, in_use: &BTreeSet<u64>, planned: &BTreeSet<u64>) -> u64 {
+        let kept = in_use.union(&self.running).filter(|id| !planned.contains(*id));
+        self.tensor_store.bytes_kept_with(&kept.copied().collect())
     }
 
     fn release_idle(
@@ -10128,7 +10397,7 @@ impl ExecBackend for LiveExecBackend {
             tracing::warn!("idle tensors stay on the GPU: {error}");
         }
         // The tensors that are left count against the limit, weights don't.
-        if moved >= lacking || past_limit(peak.saturating_add(self.tensor_store.resident_tensor_bytes())) {
+        if moved >= lacking || past_limit(peak.saturating_add(self.tensors_beside_plan())) {
             return moved;
         }
         let of_its_model = |key: &WeightKey| {
@@ -10136,7 +10405,8 @@ impl ExecBackend for LiveExecBackend {
             stays == Stays::RunningAndModel && of_its_slot.next().is_some_and(|((slot, _), _)| *slot == key.0)
         };
         let stays = |key: &WeightKey| read.contains_key(key) || of_its_model(key);
-        moved + self.idle_weights_leave(lacking - moved, stays)
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
+        moved + self.idle_weights_leave(lacking - moved, reads.as_ref(), stays)
     }
 
     fn measured(&self, short: Shortage) -> Shortage {
@@ -10328,8 +10598,13 @@ impl ExecBackend for LiveExecBackend {
         expected_desc: &TensorDesc,
         handle: &DeviceTensorId,
     ) -> Result<(), ExecError> {
-        #[cfg(not(feature = "cuda"))]
-        let _ = val_id;
+        if let Some((tensor, _)) = self.in_place.get(&val_id)
+            && (!self.engine.is_cuda() || self.tensor_store.is_in_host_ram_tier(tensor)?)
+        {
+            // Its block's slot will have it. On the CPU, each node that reads it looks for it.
+            self.tensor_store.touch_handle(handle);
+            return Ok(());
+        }
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda()
             && self
@@ -10359,72 +10634,117 @@ impl ExecBackend for LiveExecBackend {
         self.copy_device_input(slice, expected_desc, handle)
     }
 
+    fn output_leaves(&mut self, val_id: ValId, slice: &ArenaSlice) -> Result<(), ExecError> {
+        let (off, len) = slice_bounds(slice, "output_leaves")?;
+        let fits = |expected: usize| match expected == len {
+            true => Ok(()),
+            false => Err(ExecError::ByteLengthMismatch {
+                context: format!("output_leaves({val_id})"),
+                expected,
+                actual: len,
+            }),
+        };
+        if let Some(ram) = self.outputs_in_ram.get_mut(&val_id) {
+            fits(ram.bytes.len())?;
+            #[cfg(feature = "cuda")]
+            if self.engine.is_cuda() {
+                // Its room in the arena is another's next, so this waits for the copy.
+                let failed = |e| map_strassen_err("output_leaves", len as u64, e);
+                let cuda = self.engine.cuda_inner().map_err(failed)?;
+                let arena = self.cuda_state.as_ref().and_then(|state| state.arena.as_ref());
+                let arena = arena.ok_or(ExecError::UnplannedAllocation { count: 1 })?;
+                let stream = cuda.compute_stream();
+                let copied = match ram.bytes.locked_mut() {
+                    Some(locked) => arena.download_at_to_pinned_sync(off, locked, len, stream),
+                    None => arena.download_at_sync(off, &mut ram.bytes, stream),
+                };
+                copied.map_err(failed)?;
+                self.leaving.insert(val_id, true);
+                return Ok(());
+            }
+            ram.bytes.copy_from_slice(&self.cpu_arena[off..][..len]);
+            self.leaving.insert(val_id, true);
+            return Ok(());
+        }
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let state = self.cuda_state.as_ref();
+            let (buf, expected) = state
+                .and_then(|s| s.prepared_outputs.get(&val_id))
+                .ok_or(ExecError::UnplannedAllocation { count: 1 })?;
+            fits(usize::try_from(*expected).unwrap_or(usize::MAX))?;
+            if len > 0 {
+                let src_ptr = cuda_arena_ptr(state, off, "output_leaves")?;
+                // Asynchronous DtoD stays ordered on compute_stream (no per-output host sync!).
+                self.engine
+                    .cuda_inner()
+                    .and_then(|cuda| cuda.dtod_async(buf.ptr(), src_ptr, len))
+                    .map_err(|e| map_strassen_err("output_leaves", len as u64, e))?;
+            }
+            self.leaving.insert(val_id, true);
+            return Ok(());
+        }
+        let buf = self
+            .cpu_prepared_outputs
+            .get_mut(&val_id)
+            .ok_or(ExecError::UnplannedAllocation { count: 1 })?;
+        fits(buf.len())?;
+        let src = self
+            .cpu_arena
+            .get(off..off + len)
+            .ok_or_else(|| ExecError::Backend {
+                context: "output_leaves".to_owned(),
+                detail: "slice out of arena bounds".to_owned(),
+            })?;
+        buf.copy_from_slice(src);
+        self.leaving.insert(val_id, true);
+        Ok(())
+    }
+
     fn retain_device_output(
         &mut self,
         val_id: ValId,
         slice: &ArenaSlice,
         desc: &TensorDesc,
     ) -> Result<DeviceTensorId, ExecError> {
-        let (off, len) = slice_bounds(slice, "retain_device_output")?;
-        #[cfg(feature = "cuda")]
-        if self.engine.is_cuda() {
-            let cuda = self
-                .engine
-                .cuda_inner()
-                .map_err(|e| map_strassen_err("retain_device_output", len as u64, e))?;
-            let (buf, expected_len) = self
-                .cuda_state
-                .as_mut()
-                .and_then(|s| s.prepared_outputs.remove(&val_id))
-                .ok_or(ExecError::UnplannedAllocation { count: 1 })?;
-            if expected_len != len as u64 {
-                return Err(ExecError::ByteLengthMismatch {
+        match self.leaving.get(&val_id) {
+            Some(true) => {}
+            Some(false) => {
+                return Err(ExecError::Backend {
                     context: format!("retain_device_output({val_id})"),
-                    expected: usize::try_from(expected_len).unwrap_or(usize::MAX),
-                    actual: len,
+                    detail: "the output didn't leave the arena when it was made".to_owned(),
                 });
             }
-            if len > 0 {
-                let src_ptr =
-                    cuda_arena_ptr(self.cuda_state.as_ref(), off, "retain_device_output")?;
-                // Asynchronous DtoD stays ordered on compute_stream (no per-output host sync!).
-                cuda.dtod_async(buf.ptr(), src_ptr, len)
-                    .map_err(|e| map_strassen_err("retain_device_output_dtod", len as u64, e))?;
-            }
-            let handle = self
-                .tensor_store
-                .insert_cuda_device(desc.clone(), buf, len as u64)?;
-            self.stats.device_to_device_bytes_last_run = self
-                .stats
-                .device_to_device_bytes_last_run
-                .saturating_add(len as u64);
+            None => self.output_leaves(val_id, slice)?,
+        }
+        self.leaving.remove(&val_id);
+        if let Some(ram) = self.outputs_in_ram.remove(&val_id) {
+            self.stats.device_to_host_output_bytes_last_run += slice.len;
+            let handle = self.tensor_store.insert_in_ram(desc.clone(), ram)?;
             self.sync_tensor_store_stats();
             return Ok(handle);
         }
-        let mut buf = self
-            .cpu_prepared_outputs
-            .remove(&val_id)
-            .ok_or(ExecError::UnplannedAllocation { count: 1 })?;
-        if buf.len() != len {
-            return Err(ExecError::ByteLengthMismatch {
-                context: format!("retain_device_output({val_id})"),
-                expected: buf.len(),
-                actual: len,
-            });
-        }
-        let src = self
-            .cpu_arena
-            .get(off..off + len)
-            .ok_or_else(|| ExecError::Backend {
-                context: "retain_device_output".to_owned(),
-                detail: "slice out of arena bounds".to_owned(),
-            })?;
-        buf.copy_from_slice(src);
-        let handle = self.tensor_store.insert_cpu_resident(desc.clone(), buf)?;
-        self.stats.device_to_device_bytes_last_run = self
-            .stats
-            .device_to_device_bytes_last_run
-            .saturating_add(len as u64);
+        let missing = ExecError::UnplannedAllocation { count: 1 };
+        #[cfg(feature = "cuda")]
+        let on_card = match self.engine.is_cuda() {
+            true => {
+                let prepared = self.cuda_state.as_mut().and_then(|s| s.prepared_outputs.remove(&val_id));
+                let (buf, len) = prepared.ok_or_else(|| missing.clone())?;
+                Some(self.tensor_store.insert_cuda_device(desc.clone(), buf, len)?)
+            }
+            false => None,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let on_card = None;
+        let handle = match on_card {
+            Some(handle) => handle,
+            None => {
+                let buf = self.cpu_prepared_outputs.remove(&val_id).ok_or(missing)?;
+                self.tensor_store.insert_cpu_resident(desc.clone(), buf)?
+            }
+        };
+        self.stats.device_to_device_bytes_last_run =
+            self.stats.device_to_device_bytes_last_run.saturating_add(slice.len);
         self.sync_tensor_store_stats();
         Ok(handle)
     }
@@ -11004,6 +11324,8 @@ impl LiveExecBackend {
         }
         self.cpu_arena.clear();
         self.cpu_prepared_outputs.clear();
+        self.outputs_in_ram.clear();
+        self.cpu_slot_inputs.clear();
         self.cpu_staged.clear();
         if clear_pinned && target == usize::MAX {
             self.cpu_pinned.clear();
@@ -11032,6 +11354,43 @@ impl LiveExecBackend {
         self.stats.captured_graph_count = 0;
         self.stats.drain_count = self.stats.drain_count.saturating_add(1);
     }
+}
+
+/// Where a run finds a tensor that it reads in place. If it's several inputs, the last of these that one of them asks for.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lies {
+    /// Its block's slot gets it from there.
+    InRam,
+    /// On the card for the whole run, beside the plan.
+    Beside,
+    /// On the card for the whole run, with its block, in the peak of the plan.
+    WithBlock,
+}
+
+/// The inputs that a run of `graph` reads in place, if its plans leave room for them.
+fn read_in_place(
+    graph: &OpGraph,
+    plan: &CompiledPlan,
+    inputs: &BTreeMap<ValId, ExecInput<'_>>,
+) -> BTreeMap<ValId, (DeviceTensorId, Lies)> {
+    if graph.travels.is_empty() && graph.beside == 0 {
+        return BTreeMap::new();
+    }
+    let bound = graph.in_place.iter().filter_map(|val| match inputs.get(val) {
+        Some(ExecInput::DeviceDirect(tensor)) => Some((*val, tensor)),
+        _ => None,
+    });
+    let mut lies = BTreeMap::new();
+    for (val, tensor) in bound.clone() {
+        let asked = match graph.travels.get(&val) {
+            Some(&at) if plan.streams(at) => Lies::InRam,
+            Some(_) => Lies::WithBlock,
+            None => Lies::Beside,
+        };
+        let at = lies.entry(tensor.id()).or_insert(asked);
+        *at = asked.max(*at);
+    }
+    bound.map(|(val, tensor)| (val, (tensor.clone(), lies[&tensor.id()]))).collect()
 }
 
 fn slice_bounds(slice: &ArenaSlice, ctx: &str) -> Result<(usize, usize), ExecError> {
@@ -11112,6 +11471,67 @@ fn conv3d_cudnn_spans(
 ) -> Option<((usize, usize), (usize, usize))> {
     let at = scratch.checked_next_multiple_of(256)?;
     (at.checked_add(ws)? <= len).then_some(((0, at), (at, len - at)))
+}
+
+/// How an [`OpKind::CausalConv3d`] runs on the card, and the `(offset, bytes)` of each part of its workspace.
+#[cfg(feature = "cuda")]
+struct CausalConvPlan {
+    /// `[N, T, H, W, C]` as the convolution reads it, after norm and padding.
+    input: [usize; 5],
+    /// Its kernel in time: a lone frame meets only the last tap, as all others would meet zeros.
+    taps: usize,
+    front: usize,
+    /// Empty if the convolution reads the op's own input.
+    padded: (usize, usize),
+    /// The weight as `[K, T, H, W, C]`.
+    weight: (usize, usize),
+    /// For the norm's statistics, then for cuDNN.
+    scratch: (usize, usize),
+}
+
+#[cfg(feature = "cuda")]
+impl CausalConvPlan {
+    /// `None` if the loaded libraries can't run it.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        ops: &crate::cuda_ffi::StrassenKernelOps,
+        x: &TensorDesc,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        front: usize,
+        edges: [usize; 4],
+        groups: Option<usize>,
+    ) -> Option<Self> {
+        let &[n, t, h, w, c] = x.shape.as_slice() else { return None };
+        let [left, right, top, bottom] = edges;
+        let taps = if t == 1 && front + 1 == kernel[0] { 1 } else { kernel[0] };
+        let front = if taps == 1 { 0 } else { front };
+        let input = [n, t + front, h + top + bottom, w + left + right, c];
+        let reads_x = groups.is_none() && front == 0 && edges == [0; 4];
+        let stats = match groups {
+            Some(groups) => ops.group_norm_silu_pad3d_workspace_bytes([n, t, h, w, c], groups)?,
+            None => 0,
+        };
+        let conv = ops.conv3d_ndhwc_workspace_bytes(x.dtype, input, out_channels, [taps, kernel[1], kernel[2]], stride)?;
+        let elem = x.dtype.byte_size();
+        let sizes = [
+            if reads_x { 0 } else { input.iter().product::<usize>() * elem },
+            out_channels * taps * kernel[1] * kernel[2] * c * elem,
+            stats.max(conv),
+        ];
+        let mut at = 0;
+        let [padded, weight, scratch] = sizes.map(|bytes| {
+            let span = (at, bytes);
+            at += bytes.next_multiple_of(256);
+            span
+        });
+        Some(Self { input, taps, front, padded, weight, scratch })
+    }
+
+    fn bytes(&self) -> usize {
+        self.scratch.0 + self.scratch.1.next_multiple_of(256)
+    }
 }
 
 #[cfg(test)]
@@ -12183,7 +12603,7 @@ impl LiveExecBackend {
                     groups,
                     ..
                 },
-            ) if choice.kernel_id == "cudnn_conv2d_bf16" => {
+            ) if choice.kernel_id == "cudnn_conv2d_bf16_ex" => {
                 if *groups == *in_channels && *groups == *out_channels && *groups > 1 {
                     return Ok(0);
                 }
@@ -12288,6 +12708,15 @@ impl LiveExecBackend {
                     *padding,
                 );
                 Ok(conv3d_cudnn_workspace_bytes(cudnn) as u64)
+            }
+            (
+                "cudnn_conv3d_workspace_bytes",
+                OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, .. },
+            ) => {
+                let x = input(0, 5)?;
+                CausalConvPlan::new(cuda.ops(), x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                    .map(|plan| plan.bytes() as u64)
+                    .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
             }
             // The arm splits the slice into 256-aligned im2col and output halves; each holds at
             // least one output row strip.
@@ -12418,6 +12847,7 @@ impl LiveExecBackend {
 
         let usable_limit = self.memory_limit();
         let mut tensor_bytes = self.tensor_store.resident_tensor_bytes().saturating_add(self.uncounted_bytes());
+        tensor_bytes = tensor_bytes.saturating_add(self.bytes_in_place(|lies| lies != Lies::InRam, true));
         let state = self.cuda_state.get_or_insert_with(CudaExecState::new);
         state.prepared_outputs.clear();
         let mut exec_layout_changed = false;
@@ -12555,8 +12985,9 @@ impl LiveExecBackend {
 
         // 1. Weights that this plan doesn't read leave only as far as room for it is lacking, those needed last first;
         //    without cross-plan retention all of them do (#5331).
+        let reads = self.others_stay.then(|| graph.weight_bytes(true));
         let victims = match retains {
-            true => state.pinned.idle_victims(lacking, |key| required_pinned.contains_key(key)),
+            true => state.pinned.idle_victims_for(lacking, reads.as_ref(), |key| required_pinned.contains_key(key)),
             false => BTreeSet::new(),
         };
         let evicts = |k: &WeightKey| {
@@ -13559,6 +13990,14 @@ impl LiveExecBackend {
         let stream = cuda.compute_stream();
 
         let ptr_of = |slice: &ArenaSlice| -> Result<CuDevicePtr, ExecError> {
+            if slice.is_outside() {
+                let input = input_slices.iter().find(|(_, input)| input.offset == slice.offset);
+                let place = input.and_then(|(val, _)| state.direct_device_input_ptrs.get(val));
+                return place.copied().ok_or_else(|| ExecError::Backend {
+                    context: node.name.clone(),
+                    detail: "an input that isn't in the arena has no place".to_owned(),
+                });
+            }
             arena
                 .ptr_at(slice.offset as usize)
                 .map_err(|e| map_strassen_err(&node.name, 0, e))
@@ -16796,6 +17235,84 @@ impl LiveExecBackend {
                     ))),
                 };
                 res.map_err(|e| map_strassen_err(&node.name, 0, e))
+            }
+            OpKind::CausalConv3d { out_channels, kernel, stride, front, edges, norm, weight, bias, .. } => {
+                let (x, y) = (input_descs[0], output_descs[0]);
+                let ops = cuda.ops();
+                let run = |node: &OpNode| -> Result<(), ExecError> {
+                    let failed = |e| map_strassen_err(&node.name, 0, e);
+                    let plan = CausalConvPlan::new(ops, x, *out_channels, *kernel, *stride, *front, *edges, norm.as_ref().map(|norm| norm.groups))
+                        .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
+                    let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
+                        context: node.name.clone(),
+                        detail: format!("causal_conv3d needs {} B of workspace", plan.bytes()),
+                    })?;
+                    let base = ptr_of(space)?;
+                    let part = |(at, bytes): (usize, usize)| ArenaSliceMemView { ptr: base + at as u64, bytes };
+                    let (x_ptr, out) = (in_ptr(0)?, ptr_of(&output_slices[0].1)?);
+                    let &[n, t, h, w, c] = x.shape.as_slice() else { unreachable!("bound as [N, T, H, W, C]") };
+
+                    let read = if plan.padded.1 == 0 {
+                        x_ptr
+                    } else {
+                        let norm = match norm {
+                            Some(norm) => Some((
+                                norm.groups,
+                                norm.eps.to_f32(),
+                                resolve_cuda_weight_ptr(state, &norm.weight, weight_slot)?,
+                                resolve_cuda_weight_ptr(state, &norm.bias, weight_slot)?,
+                            )),
+                            None => None,
+                        };
+                        let padded = part(plan.padded).ptr;
+                        ops.group_norm_silu_pad3d(x.dtype, x_ptr, padded, [n, t, h, w, c], norm, plan.front, *edges, &part(plan.scratch), stream)
+                            .map_err(failed)?;
+                        padded
+                    };
+
+                    // `[K, C, T, H, W]` in the checkpoint, of which a lone frame needs the last tap only.
+                    let [kt, kh, kw] = *kernel;
+                    let elem = x.dtype.byte_size();
+                    let first = (kt - plan.taps) * kh * kw * elem;
+                    let turned = part(plan.weight).ptr;
+                    ops.copy_strided(
+                        resolve_cuda_weight_ptr(state, weight, weight_slot)? + first as u64,
+                        turned,
+                        &[*out_channels, plan.taps, kh, kw, c].map(|d| d as i64),
+                        &[c * kt * kh * kw, kh * kw, kw, 1, kt * kh * kw].map(|d| d as i64),
+                        elem as i32,
+                        stream,
+                    )
+                    .map_err(failed)?;
+                    let ran = ops
+                        .conv3d_ndhwc(x.dtype, read, turned, out, plan.input, *out_channels, [plan.taps, kh, kw], *stride, &part(plan.scratch), stream)
+                        .map_err(failed)?;
+                    if !ran {
+                        return Err(failed(Error::Unsupported("cuDNN declined a planned causal_conv3d".into())));
+                    }
+
+                    let cv = cuda.conv_vae_ops().ok_or_else(|| failed(Error::Unsupported("the kernel library has no conv_vae ops".into())))?;
+                    let numel: usize = y.shape.iter().product();
+                    if let Some(bias) = bias {
+                        let bias = resolve_cuda_weight_ptr(state, bias, weight_slot)?;
+                        let rows = numel / out_channels;
+                        match x.dtype {
+                            DType::Bf16 => cv.add_bias_bf16(out, bias, rows, *out_channels, stream),
+                            _ => cv.add_bias_f16(out, bias, rows, *out_channels, stream),
+                        }
+                        .map_err(failed)?;
+                    }
+                    if input_descs.len() == 2 {
+                        let sum = in_ptr(1)?;
+                        match x.dtype {
+                            DType::Bf16 => cv.add_residual_bf16(out, out, sum, numel, stream),
+                            _ => cv.add_residual_f16(out, out, sum, numel, stream),
+                        }
+                        .map_err(failed)?;
+                    }
+                    Ok(())
+                };
+                run(node)
             }
             OpKind::Elementwise(ew) => {
                 let out_desc = output_descs[0];
@@ -25175,6 +25692,49 @@ impl LiveExecBackend {
                 }
                 Ok(())
             }
+            OpKind::CausalConv3d { in_channels, out_channels, kernel, stride, front, edges, norm, weight, bias } => {
+                let (x, y) = (input_descs[0], output_descs[0]);
+                let weights = |w: &WeightRef| -> Result<Vec<f32>, ExecError> {
+                    let bytes = resolve_cpu_weight_slice(&self.cpu_pinned, &self.cpu_staged, w, weight_slot)?;
+                    let dtype = weight_dtype(w)?;
+                    (0..bytes.len() / dtype.byte_size()).map(|i| read_elem_f32(bytes, 0, i, dtype)).collect()
+                };
+                let values = |i: usize| -> Result<Vec<f32>, ExecError> {
+                    let (desc, at) = (input_descs[i], input_slices[i].1.offset as usize);
+                    (0..desc.shape.iter().product()).map(|i| read_elem_f32(&self.cpu_arena, at, i, desc.dtype)).collect()
+                };
+                let mut input = values(0)?;
+                if let Some(norm) = norm {
+                    let (gamma, beta) = (weights(&norm.weight)?, weights(&norm.bias)?);
+                    let (size, frame) = (in_channels / norm.groups, x.shape[2] * x.shape[3] * in_channels);
+                    for frame in input.chunks_exact_mut(frame) {
+                        for g in 0..norm.groups {
+                            let group = g * size..(g + 1) * size;
+                            let count = (frame.len() / norm.groups) as f64;
+                            let all = || frame.chunks_exact(*in_channels).flat_map(|pixel| &pixel[group.clone()]).map(|&v| f64::from(v));
+                            let mean = all().sum::<f64>() / count;
+                            let variance = all().map(|v| (v - mean).powi(2)).sum::<f64>() / count;
+                            let scale = (variance + f64::from(norm.eps.to_f32())).sqrt().recip();
+                            for pixel in frame.chunks_exact_mut(*in_channels) {
+                                for c in group.clone() {
+                                    let v = ((f64::from(pixel[c]) - mean) * scale) as f32 * gamma[c] + beta[c];
+                                    pixel[c] = v / (1.0 + (-v).exp());
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut out = causal_conv3d_reference(&input, &x.shape, &weights(weight)?, &y.shape, *kernel, *stride, *front, *edges);
+                if let Some(bias) = bias {
+                    let bias = weights(bias)?;
+                    out.chunks_exact_mut(*out_channels).for_each(|pixel| pixel.iter_mut().zip(&bias).for_each(|(v, b)| *v += b));
+                }
+                if input_descs.len() == 2 {
+                    out.iter_mut().zip(values(1)?).for_each(|(v, r)| *v += r);
+                }
+                let at = output_slices[0].1.offset as usize;
+                out.into_iter().enumerate().try_for_each(|(i, v)| write_elem_f32(&mut self.cpu_arena, at, i, y.dtype, v))
+            }
             OpKind::Elementwise(ew) => {
                 let numel = super::executor::cpu_elementwise_len(
                     node, *ew, input_descs, input_slices, output_descs, output_slices,
@@ -29474,6 +30034,7 @@ mod compound_ops_tests {
 #[cfg(test)]
 mod cr444_runtime_safety_tests {
     use super::*;
+    use crate::exec::{ScheduleOptPlan, SegmentOptEntry};
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::SmArch;
     use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
@@ -29595,17 +30156,21 @@ mod cr444_runtime_safety_tests {
         be.config_mut().oom_limit_bytes = Some(plan.peak_total_vram_bytes + 64);
         let idle = be.import_tensor(TensorDesc::contiguous([1, 16], DType::F32), &[0; 64]).unwrap();
         let result = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out);
-        let exhausted = result.expect_err("no plan fits");
-        assert!(matches!(exhausted, ExecError::LadderExhausted { .. }));
-        assert!(exhausted.to_string().contains("the smallest plan needs"), "{exhausted}");
-        be.inject_oom_above = Some((0, u32::MAX, Memory::Ram));
-        let lacked_ram = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out).expect_err("no RAM");
-        assert!(!lacked_ram.to_string().contains("the smallest plan needs"), "{lacked_ram}");
-        be.inject_oom_above = None;
+        let never = result.expect_err("no plan fits");
+        assert!(matches!(never, ExecError::OutOfMemory { .. }), "{never}");
+        assert!(never.to_string().contains("the smallest plan with its outputs"), "{never}");
         assert!(!be.tensor_store.is_in_host_ram_tier(&idle).unwrap());
         be.release_tensor(&idle).unwrap();
 
         be.config_mut().oom_limit_bytes = Some(plan.peak_vram_with_surviving_outputs(&g, [y]));
+        // It could fit, but something else has the room.
+        for (memory, says_what_it_needs) in [(Memory::Gpu, true), (Memory::Ram, false)] {
+            be.inject_oom_above = Some((0, u32::MAX, memory));
+            let exhausted = crate::exec::OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &ins, &dev_out).expect_err("no memory");
+            assert!(matches!(exhausted, ExecError::LadderExhausted { .. }), "{exhausted}");
+            assert_eq!(exhausted.to_string().contains("the smallest plan needs"), says_what_it_needs, "{exhausted}");
+        }
+        be.inject_oom_above = None;
         let ok = be
             .execute_plan_with_bindings(&g, &plan, &ins, &dev_out)
             .expect("within-budget surviving device output must succeed");
@@ -30145,6 +30710,83 @@ mod cr444_runtime_safety_tests {
             let ran = be.execute_bound_plan(&in_place, &plan, &ins, &BTreeMap::new(), true, false);
             assert!(matches!(ran, Err(ExecError::Backend { .. })));
         }
+    }
+
+    #[test]
+    fn an_output_that_leaves_the_arena_is_whole_and_its_room_goes_to_others() {
+        let desc = TensorDesc::contiguous([1, 64], DType::F32);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let mut add = |name: &str, a: ValId, b: ValId| {
+            let out = vec![(name.to_owned(), desc.clone())];
+            gb.push_op(name, OpKind::Elementwise(ElementwiseOp::Add), vec![a, b], out, PrecisionReq::exact_dense(), &[], &[])[0]
+        };
+        let (mut h, mut keys) = (x, Vec::new());
+        for i in 0..6 {
+            keys.push(add(&format!("key{i}"), h, x));
+            h = add(&format!("h{i}"), keys[i], h);
+        }
+        keys.iter().for_each(|&key| gb.mark_output(key));
+        gb.mark_output(h);
+        let kept = gb.finish().unwrap();
+        let leaving = kept.clone().with_leaving(keys.iter().copied().collect());
+        assert_ne!(kept.fingerprint, leaving.fingerprint);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = |g: &OpGraph| compile_plan_ladder(g, ExecTarget::CpuRef, &budget).unwrap();
+        let bytes = |g: &OpGraph| ladder(g).primary().unwrap().arena.total_arena_bytes;
+        // The input, two rows of `h` and a key, however many there are.
+        assert_eq!((bytes(&kept), bytes(&leaving)), (8 * 256, 4 * 256));
+
+        let mut be = LiveExecBackend::with_config(
+            Engine::cpu(SmArch::Sm120),
+            LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() },
+        );
+        let device: BTreeMap<_, _> = leaving.outputs.iter().map(|&out| (out, ExecOutputBinding::Device)).collect();
+        let mut run = |g: &OpGraph, first: f32, lacks: Option<NodeId>| {
+            be.inject_oom_once_at_node = lacks;
+            let row: Vec<u8> = (0..64).flat_map(|i| (first + i as f32).to_le_bytes()).collect();
+            let ins = BTreeMap::from([(x, ExecInput::Host(&row))]);
+            let before = be.tensor_store.live_tensor_count();
+            let (ran, receipt) =
+                crate::exec::OomStepDownRunner::new().run_bound(g, &ladder(g), &mut be, &ins, &device).unwrap();
+            assert_eq!(be.tensor_store.live_tensor_count(), before + 7);
+            let held: Vec<_> = leaving.outputs.iter().map(|out| ran.device_outputs[out].clone()).collect();
+            let read = held.iter().map(|out| be.readback_device_tensor(out).unwrap()).collect::<Vec<_>>();
+            (held, read, receipt.attempts.len())
+        };
+        let (_, want, _) = run(&kept, 1.0, None);
+        let (first, got, _) = run(&leaving, 1.0, None);
+        assert_eq!(got, want);
+        // Neither a later run nor one that has failed on its way touches what an earlier one made.
+        assert_ne!(run(&leaving, 5.0, None).1, want);
+        let last = leaving.nodes.last().unwrap().id;
+        assert_eq!(run(&leaving, 1.0, Some(last)).1, want);
+        let still = first.iter().map(|out| be.readback_device_tensor(out).unwrap()).collect::<Vec<_>>();
+        assert_eq!(still, want);
+
+        let plan = ladder(&leaving).primary().unwrap().clone();
+        let row = [0; 256];
+        let ins = BTreeMap::from([(x, ExecInput::Host(&row))]);
+        let to_host = be.execute_bound_plan(&leaving, &plan, &ins, &BTreeMap::new(), true, false);
+        assert!(matches!(to_host, Err(ExecError::Unsupported { .. })));
+        // A plan that gives away the room of outputs that stay is refused.
+        let mut stay = leaving.clone();
+        stay.leaving.clear();
+        assert!(matches!(verify_schedule(&stay, &plan), Err(CheckError::OverlappingArenaSlice { .. })));
+        // So is one that merges the step that makes such an output into the next.
+        let mut merged = plan;
+        let makes = |op: &ScheduleOp| matches!(op, ScheduleOp::ComputeNode { output_slices, .. } if output_slices.iter().any(|(v, _)| *v == keys[0]));
+        let at = merged.schedule.iter().position(makes).unwrap();
+        let skips = ScheduleOptPlan { skip_ops: BTreeSet::from([at]), ..ScheduleOptPlan::default() };
+        merged.segment_opts = vec![SegmentOptEntry { start_op: at, end_op: at + 1, plan: skips }];
+        let refused = verify_schedule(&leaving, &merged);
+        assert!(matches!(&refused, Err(CheckError::InvalidScheduleOpt { detail, .. }) if detail.contains("leaves the arena")), "{refused:?}");
     }
 
     /// Q1 Option-B: persistent request tensors exceeding `oom_limit_bytes` move automatically
@@ -32274,6 +32916,73 @@ mod cr444_runtime_safety_tests {
         eprintln!("[pass] HostRamTier <-> CudaDevice KV copy + transactional undo verified on live CUDA");
     }
 
+    /// Fails if a step is given up for memory that another program held while it was planned.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn a_step_runs_once_another_program_has_left_the_card() {
+        use std::io::BufRead;
+        let _cuda_guard = CUDA_LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
+            eprintln!("[skip] a_step_runs_once_another_program_has_left_the_card: no CUDA GPU");
+            return;
+        };
+        let mut be = LiveExecBackend::new(Arc::clone(&engine));
+        let name = "exec::cuda_backend::cr444_runtime_safety_tests::another_program_fills_the_card";
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", name])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = std::io::BufReader::new(other.stdout.take().unwrap()).lines();
+        assert!(said.any(|line| line.unwrap().contains("the card is full")));
+
+        const N: usize = 32 << 20;
+        let desc = TensorDesc::contiguous([1, N], DType::F32);
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", desc.clone());
+        let add = OpKind::Elementwise(ElementwiseOp::Add);
+        let y = gb.push_op("add", add, vec![x, x], vec![("y".to_owned(), desc)], PrecisionReq::exact_dense(), &[], &[])[0];
+        gb.mark_output(y);
+        let g = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let whole = PlanSearchPolicy { allow_activation_striped: false, ..Default::default() };
+        let ladder = compile_plan_ladder_prepared_with_policy(&g, be.target(), &budget, whole, |_, _| Ok(0)).unwrap();
+        let least = ladder.peak(ladder.last()) + CompiledPlan::surviving_output_bytes(&g, [y]);
+        varena::GpuMemoryManager::get(engine.device_ordinal()).unwrap().free_bytes();
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+
+        assert!(be.memory_limit().unwrap() < least, "nobody has looked at the card since");
+        let ones: Vec<u8> = 1f32.to_le_bytes().repeat(N);
+        let inputs = BTreeMap::from([(x, ExecInput::Host(&ones))]);
+        let on_card = BTreeMap::from([(y, ExecOutputBinding::Device)]);
+        let (out, _) = OomStepDownRunner::new().run_bound(&g, &ladder, &mut be, &inputs, &on_card).unwrap();
+        assert_eq!(be.readback_tensor(&out.device_outputs[&y]).unwrap(), 2f32.to_le_bytes().repeat(N));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "a_step_runs_once_another_program_has_left_the_card starts it"]
+    fn another_program_fills_the_card() {
+        let engine = Engine::cuda(crate::EngineConfig::default()).unwrap();
+        let cuda = engine.cuda_inner().unwrap();
+        let card = varena::GpuMemoryManager::get(engine.device_ordinal()).unwrap();
+        let mut held = Vec::new();
+        while card.free_bytes() > 128 << 20 {
+            let bytes = (card.free_bytes() - (64 << 20)).min(1 << 30);
+            held.push(DeviceBuf::alloc_on_stream(cuda.driver_arc(), cuda.device(), bytes, cuda.compute_stream()).unwrap());
+        }
+        println!("the card is full");
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+    }
+
     /// The card picks the pools the reference's plain sort picks, at any length, also where equal
     /// scores lie on both sides of the cut.
     #[cfg(feature = "cuda")]
@@ -34015,188 +34724,8 @@ mod qwen4_primitives_tests {
         //    (`q_local = 128..191`) maps to `q_key_offset + 128 = 512 + 128 = 640` (exact `TV` key start)!
         assert_eq!(sol_effective_sink_tokens(128, Some(128), 384, 896), (128, 128));
         assert_eq!(sol_effective_sink_tokens(128, Some(500), 384, 896), (384, 128));
-        // 5. Key-only Target Frame-0 sink (`sink_k > sink_q` with `seq_q == seq_k`, `cr-678`).
-        assert_eq!(sol_effective_sink_tokens(2_368, Some(1_334), 93_062, 93_062), (1_334, 2_368));
         assert_eq!(sol_diagonal_key_block_range(2, 384, 896, 64), (9, 11));
     }
-
-    #[test]
-    fn sol_block_sparse_select_cpu_frame0_key_sink_survives_neg_inf_visual_shift() {
-        // Real 15s 768p-scale geometry: protected_prefix = 1_334 (128 text + 1_206 audio),
-        // target_rows_per_frame = 1_008 (24x42), 91 latent frames (t = 0..=90).
-        const BLOCK: usize = 64;
-        let protected_prefix = 1_334usize;
-        let target_rows_per_frame = 1_008usize;
-        let num_frames = 91usize;
-        let seq_len = protected_prefix + num_frames * target_rows_per_frame;
-        let num_k_blk = seq_len.div_ceil(BLOCK);
-
-        // Key-only Frame-0 sink aligned up to 64-token block boundary, clamped to seq_len.
-        let sink_q_tokens = protected_prefix;
-        let sink_k_tokens = (protected_prefix + target_rows_per_frame)
-            .next_multiple_of(BLOCK)
-            .min(seq_len);
-        let sink_q_end_blk = sink_q_tokens.div_ceil(BLOCK);
-        let sink_k_end_blk = sink_k_tokens.div_ceil(BLOCK);
-        assert_eq!(sink_q_end_blk, 21);
-        assert_eq!(sink_k_end_blk, 37);
-        assert!(sink_k_end_blk * BLOCK >= protected_prefix + target_rows_per_frame);
-
-        // Mid-15 s visual shift at frame t = 50: pre-cut key blocks (t = 0..50, including all of
-        // protected_prefix and Target Frame 0!) drop to -inf, while post-cut blocks score +2.0.
-        let cut_tok = protected_prefix + 50 * target_rows_per_frame;
-        let cut_blk = cut_tok / BLOCK;
-        let mut scores_neg_inf = vec![2.0_f32; num_k_blk];
-        for s in &mut scores_neg_inf[..cut_blk] {
-            *s = f32::NEG_INFINITY;
-        }
-        // Also verify extreme finite score collapse (-1e6 pre-cut vs +2.0 post-cut).
-        let mut scores_finite_drop = vec![2.0_f32; num_k_blk];
-        for s in &mut scores_finite_drop[..cut_blk] {
-            *s = -1.0e6_f32;
-        }
-
-        // Every query block spanning frames t = 50..=90 MUST keep every key block < sink_k_end_blk
-        // (100% of protected_prefix + Target Frame 0!) active, while pruning non-sink pre-cut
-        // frames (t = 1..49) that lie outside the +-1 diagonal locality window.
-        let q_blk_t50 = cut_tok / BLOCK;
-        let q_blk_t90_end = seq_len.div_ceil(BLOCK);
-        for qi in q_blk_t50..q_blk_t90_end {
-            for scores in [&scores_neg_inf, &scores_finite_drop] {
-                let active = sol_block_sparse_select_row_cpu(
-                    qi,
-                    scores,
-                    seq_len,
-                    seq_len,
-                    sink_k_tokens,
-                    Some(sink_q_tokens),
-                    1.0,
-                    BLOCK,
-                );
-                for (j, &is_on) in active.iter().enumerate().take(sink_k_end_blk) {
-                    assert!(
-                        is_on,
-                        "late query block qi={qi} (t=50..=90) must always attend to sink_k block j={j} (< {sink_k_end_blk})"
-                    );
-                }
-                // Pick a mid pre-cut block (e.g. t = 20) strictly outside sink_k and diagonal:
-                // verify the visual shift actually prunes non-sink pre-cut keys.
-                let pre_cut_mid_blk = (protected_prefix + 20 * target_rows_per_frame) / BLOCK;
-                assert!(pre_cut_mid_blk >= sink_k_end_blk && pre_cut_mid_blk + 1 < qi);
-                assert!(
-                    !active[pre_cut_mid_blk],
-                    "non-sink pre-cut key block {pre_cut_mid_blk} should be pruned for qi={qi}"
-                );
-            }
-        }
-
-        // Target Frame 0 query blocks (`sink_q_end_blk <= qi < sink_k_end_blk`) are NOT query
-        // sinks: when far-away late frames have -inf / very low scores, they stay sparse!
-        let mut frame0_q_scores = vec![2.0_f32; num_k_blk];
-        for s in &mut frame0_q_scores[cut_blk..] {
-            *s = f32::NEG_INFINITY;
-        }
-        for qi in sink_q_end_blk..sink_k_end_blk {
-            let active = sol_block_sparse_select_row_cpu(
-                qi,
-                &frame0_q_scores,
-                seq_len,
-                seq_len,
-                sink_k_tokens,
-                Some(sink_q_tokens),
-                1.0,
-                BLOCK,
-            );
-            assert!(
-                !active[cut_blk + 10],
-                "Target Frame 0 query block qi={qi} must stay sparse against low-scoring late blocks"
-            );
-        }
-
-        // Protected-prefix query blocks (`qi < sink_q_end_blk`) remain dense across all keys.
-        let prefix_active = sol_block_sparse_select_row_cpu(
-            0,
-            &frame0_q_scores,
-            seq_len,
-            seq_len,
-            sink_k_tokens,
-            Some(sink_q_tokens),
-            1.0,
-            BLOCK,
-        );
-        assert!(
-            prefix_active.iter().all(|&b| b),
-            "protected_prefix query block 0 must attend densely to all key blocks"
-        );
-    }
-}
-
-/// Reference CPU implementation of Sol 64×64 block-sparse routing (`block_sparse_select.cu` /
-/// `comfy_kitchen.cu`) for query block `qi` attending over `num_k_blk = ceil(seq_k / block_size)`
-/// key blocks with coarse log2-scaled block dot products `coarse_scores`.
-///
-/// Mirrors `block_sparse_select_kernel` in `crates/strassen-kernels/csrc/custom/block_sparse_select.cu`:
-/// - `q_sink = qi < ceil(eff_sink_q / block_size)` (dense queries)
-/// - `k_sink = j < ceil(eff_sink_k / block_size)` (key-only sink blocks always active for all queries)
-/// - `near = j in [q_k_lo - 1, q_k_hi + 1]` (aligned diagonal locality band)
-/// - `q_sink || k_sink || near` short-circuits before `coarse_scores[j] > mu + tau * sigma`.
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn sol_block_sparse_select_row_cpu(
-    qi: usize,
-    coarse_scores: &[f32],
-    seq_q: usize,
-    seq_k: usize,
-    sink_tokens: usize,
-    explicit_sink_q: Option<usize>,
-    tau: f32,
-    block_size: usize,
-) -> Vec<bool> {
-    let bs = block_size.max(1);
-    let num_q_blk = seq_q.div_ceil(bs);
-    let num_k_blk = seq_k.div_ceil(bs);
-    assert_eq!(
-        coarse_scores.len(),
-        num_k_blk,
-        "coarse_scores len ({}) must equal num_k_blk ({num_k_blk})",
-        coarse_scores.len()
-    );
-    if qi >= num_q_blk || num_k_blk == 0 {
-        return vec![false; num_k_blk];
-    }
-
-    let (eff_sink_q, eff_sink_k) =
-        sol_effective_sink_tokens(sink_tokens, explicit_sink_q, seq_q, seq_k);
-    let sink_q_end_blk = eff_sink_q.div_ceil(bs).min(num_q_blk);
-    let sink_k_end_blk = eff_sink_k.div_ceil(bs).min(num_k_blk);
-
-    let inv_nk = 1.0_f32 / (num_k_blk as f32);
-    let sum: f32 = coarse_scores.iter().copied().sum();
-    let mu = sum * inv_nk;
-    let sq: f32 = coarse_scores
-        .iter()
-        .map(|&s| {
-            let d = s - mu;
-            d * d
-        })
-        .sum();
-    let var = (sq * inv_nk).max(0.0_f32);
-    let thresh = mu + tau * var.sqrt();
-
-    let q_sink = qi < sink_q_end_blk;
-    let q_key_offset = seq_k.saturating_sub(seq_q);
-    let q_k_lo = (q_key_offset + qi * bs) / bs;
-    let q_k_hi = (q_key_offset + (qi + 1) * bs - 1) / bs;
-    let near_lo = q_k_lo.saturating_sub(1);
-    let near_hi = (q_k_hi + 1).min(num_k_blk - 1);
-
-    (0..num_k_blk)
-        .map(|j| {
-            let k_sink = j < sink_k_end_blk;
-            let near = j >= near_lo && j <= near_hi;
-            q_sink || k_sink || near || (coarse_scores[j] > thresh)
-        })
-        .collect()
 }
 
 /// Resolve effective `(sink_q_tokens, sink_k_tokens)` for `AttentionMask::SolBlockSparse`,

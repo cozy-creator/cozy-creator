@@ -601,7 +601,14 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     // Once a box's function is guessed, what any edit of it reads of the Hub is read behind it.
     if READ_AHEAD.lock().expect("read-ahead lock").insert((hub.to_owned(), package.name.clone(), package.release.clone(), renderer.function.clone())) {
         let (api, hub, package, function, made) = (api.clone(), hub.to_owned(), package.clone(), renderer.function.clone(), made.clone());
-        tokio::spawn(async move { super::fit::read_ahead(&api, &hub, &package, &function, &made).await });
+        tokio::spawn(async move {
+            super::fit::read_ahead(&api, &hub, &package, &function, &made).await;
+            // And of its prompt's rewriter, whose quote reads another model than the box's.
+            let rewriter = Host::new(&api).foreseen(&hub, "prompt-enhancer/enhance", std::path::Path::new(""), &[]).await;
+            if let Ok(rewriter) = rewriter {
+                super::fit::read_ahead(&api, &hub, &rewriter, "enhance", &Map::new()).await;
+            }
+        });
     }
     let seed = project.draft_seed(name);
     // What it was made of, kept with it: a round in which that holds keeps it (`kept`).
@@ -628,8 +635,7 @@ async fn item(api: &Arc<Api>, host: &Host, project: &Project, hub: &str, (name, 
     let encrypted = crate::private_io::of_path(dir)?.is_some_and(|scope| !scope.storage.ordinary);
     let files = (staged.into_iter())
         .map(|input| crate::AheadFile {
-            project: project.id().to_owned(),
-            root: project.folder_root().to_owned(),
+            project: project.located(),
             folder: dir.to_string_lossy().into_owned(),
             boxes: vec![name.to_owned()],
             encrypted,

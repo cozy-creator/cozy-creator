@@ -1174,7 +1174,6 @@ pub fn h3_image_dit_weight_manifest(config: &MinimaxH3ImageConfig) -> Result<Wei
         total_steps: config.num_pdd_heads,
         global_seq_len: 4,
         protected_prefix: 2,
-        sink_k_tokens: 2,
         attn_policy: AttentionPolicy::default(),
         outlier_key_blocks: vec![false; config.dit.num_layers],
         sequence_parallel: false,

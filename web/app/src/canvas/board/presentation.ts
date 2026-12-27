@@ -17,6 +17,7 @@ import { lookupTool } from "../autoRoute"
 import { ratioWords } from "../ratios"
 import { faceOf as runFace, faceSettles, short, type Face } from "../RunFace"
 import { percentOf } from "../../panels/format"
+import type { Installing } from "../../panels/machines/activity"
 import { settled } from "../../panels/runs/words"
 import { type NodeState, viewState } from "../StateDot"
 import { aspectOf, displayAspect, HEAD, makes, orbitOf, ratioOf, sentPictures, shownOf, toolName, valueIn, valuesOf } from "../shown"
@@ -30,6 +31,8 @@ export interface RunContext {
   /** Its package installing before its run is sent, and on which machine (cl-1218). */
   installing?: Operation
   installingOn?: string
+  /** Its prompt's rewriter coming to a machine first. */
+  rewriter?: Installing
 }
 
 /** Logical geometry remains in CanvasStore/controller even when its display objects are culled. */

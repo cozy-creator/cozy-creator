@@ -516,6 +516,12 @@ fn node_weights<'a>(g: &OpGraph, n: &'a OpNode) -> AuthorResult<Vec<NodeWeight<'
             groups: gr,
             ..
         } => conv_w(n, refs, (*i, *o, *gr), k)?,
+        CausalConv3d { in_channels: i, out_channels: o, kernel: k, norm, weight, bias, .. } => {
+            let mut out: Vec<NodeWeight<'a>> =
+                norm.iter().flat_map(|norm| [&norm.weight, &norm.bias]).map(|w| (w, vec![*i], false, false)).collect();
+            out.extend(conv_w(n, std::iter::once(weight).chain(bias).collect(), (*i, *o, 1), k)?);
+            out
+        }
         ScaleSoftmaxRows { .. } => vec![(refs[0], vec![in_dim(g, n, Some(1))?, 1, 1], false, true)],
         WeightConst { .. } => {
             let d = n.outputs.first().and_then(|&id| g.value_desc(id));

@@ -9,11 +9,11 @@
 //! is no export's: `bring` fetches it when something needs it; a local run's lands as any output does (cl-1046). `serve` answers
 //! `GET /v1/runs/{id}/outputs/{name}` from the exported file.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -75,10 +75,13 @@ pub(crate) struct Exports {
     runs: Mutex<HashMap<RunId, Arc<Notify>>>,
     /// Where a revision extends the one before it, by run, item id and revision.
     appended: Mutex<HashMap<(RunId, String, u64), u64>>,
-    /// Orders replacing a file and recording it against `serve` reading both.
-    placing: Mutex<()>,
+    /// The outputs whose saved file a later version takes the place of now: `serve` waits for these, and for no other.
+    replacing: Mutex<HashSet<Key>>,
+    replaced: Condvar,
     /// The bytes in place of each export in flight, by run, output and index, and its length.
-    moving: Mutex<HashMap<(RunId, String, u32), (Arc<AtomicU64>, u64)>>,
+    moving: Mutex<HashMap<Key, (Arc<AtomicU64>, u64)>>,
+    /// Told as one of `moving` goes.
+    moved: Notify,
     /// Each run's result coming here, as its record says it: the bytes in place of its exports in flight over their last seconds.
     arriving: Mutex<HashMap<RunId, (String, std::collections::VecDeque<(Instant, u64)>)>>,
     /// Each machine's bytes a second into here, as its last exports of a MiB or more came (cl-921: a run's time left counts its results).
@@ -89,11 +92,76 @@ pub(crate) struct Exports {
     purged: Mutex<std::collections::HashSet<RunId>>,
 }
 
-#[cfg(test)]
+/// An output, by its run, name and index.
+type Key = (RunId, String, u32);
+
+/// As long as it lives, who reads this output's row and its file waits.
+struct Replacing<'a>(&'a Exports, Key);
+
+impl Drop for Replacing<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.replacing).remove(&self.1);
+        self.0.replaced.notify_all();
+    }
+}
+
+/// An output on its way here, listed in `Exports::moving` until this goes, also when what fetches it is dropped. There's one of it at a time:
+/// two would write into one `.part`.
+struct Coming<'a> {
+    exports: &'a Exports,
+    key: Key,
+    bytes: Arc<AtomicU64>,
+}
+
 impl Exports {
-    /// Whether who serves a file could now.
+    /// The turn of output `key` to come here, and whether another's was waited for, which may have brought it.
+    async fn coming(&self, key: Key, length: u64) -> (Coming<'_>, bool) {
+        let mut waited = false;
+        loop {
+            // Heard from before it's looked at.
+            let gone = self.moved.notified();
+            tokio::pin!(gone);
+            gone.as_mut().enable();
+            if let std::collections::hash_map::Entry::Vacant(free) = lock(&self.moving).entry(key.clone()) {
+                let bytes = Arc::new(AtomicU64::new(0));
+                free.insert((bytes.clone(), length));
+                return (Coming { exports: self, key, bytes }, waited);
+            }
+            waited = true;
+            gone.await;
+        }
+    }
+}
+
+impl Drop for Coming<'_> {
+    fn drop(&mut self) {
+        let last = {
+            let mut moving = lock(&self.exports.moving);
+            moving.remove(&self.key);
+            !moving.keys().any(|(id, ..)| *id == self.key.0)
+        };
+        if last { lock(&self.exports.arriving).remove(&self.key.0); }
+        self.exports.moved.notify_waiters();
+    }
+}
+
+impl Exports {
+    fn replace(&self, key: Key) -> Replacing<'_> {
+        lock(&self.replacing).insert(key.clone());
+        Replacing(self, key)
+    }
+
+    /// Whether whoever serves a file can do that now, whichever it is.
+    #[cfg(test)]
     pub(crate) fn serves(&self) -> bool {
-        self.placing.try_lock().is_ok()
+        self.replacing.try_lock().is_ok_and(|replacing| replacing.is_empty())
+    }
+
+    /// `read` of `key`'s row and its file, while neither is replaced.
+    fn settled<T>(&self, key: &Key, read: impl FnOnce() -> T) -> T {
+        let replacing = lock(&self.replacing);
+        let _none_begins = self.replaced.wait_while(replacing, |replacing| replacing.contains(key)).unwrap_or_else(|e| e.into_inner());
+        read()
     }
 }
 
@@ -139,7 +207,6 @@ fn export_warning(run: &RunRow, detail: impl std::fmt::Display) {
 impl Calcifer {
     pub(super) fn retire_exports(&self, ids:&std::collections::HashSet<String>) {
         lock(&self.exports.appended).retain(|(id,..),_|!ids.contains(id.as_str()));
-        lock(&self.exports.moving).retain(|(id,..),_|!ids.contains(id.as_str()));
         lock(&self.exports.arriving).retain(|id,_|!ids.contains(id.as_str()));
         lock(&self.exports.runs).retain(|id,wake| { if ids.contains(id.as_str()) { wake.notify_waiters(); false } else { true } });
         lock(&self.exports.tasks).retain(|id, task| { if ids.contains(id.as_str()) { task.abort(); false } else { true } });
@@ -523,13 +590,13 @@ impl Calcifer {
             .row_owner(&row)
             .ok()
             .flatten()
-            .map(|owner| (owner.project_id().to_owned(), owner.root().to_owned()));
+            .map(|owner| owner.located());
         let machine_owned = machine_name.to_owned();
         let req = v1::SavedOutputsRequest { outputs: marks };
         self.spawn_task(async move {
             let scoped_link = match owner {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, &machine_owned, &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, &machine_owned, &link).await {
                         Ok(scoped) => scoped,
                         Err(error) => {
                             export_warning(&row, format_args!("marking remote outputs saved skipped: {}", error.message));
@@ -548,7 +615,7 @@ impl Calcifer {
     /// Purges a settled local run's duplicate rows and scratch from the in-process engine's
     /// `executions.sqlite3` once all outputs have landed locally (`cl-1331`). Skips remote
     /// machines (which keep encrypted vault outputs per `cl-1357`).
-    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<(String, PathBuf)>) {
+    pub(crate) fn purge_local_settled_run(&self, row: &RunRow, project: Option<crate::project::Located>) {
         if row.state != RunState::Settled || row.machine.as_deref() != Some("local") {
             return;
         }
@@ -570,8 +637,8 @@ impl Calcifer {
         let sent_id = row.sent_id();
         self.spawn_task(async move {
             let scoped_link = match project {
-                Some((project_id, root)) => {
-                    match crate::private_io::existing_run_link(&project_id, &root, "local", &link).await {
+                Some(project) => {
+                    match crate::private_io::existing_run_link(&project, "local", &link).await {
                         Ok(l) => l,
                         Err(_) => return,
                     }
@@ -642,7 +709,7 @@ impl Calcifer {
             if run.owner!=owner.project_id() { return Err(Failure::Refused("it was copied from another project's history".into())); }
             // Not proven yet (a new view after an unlock, a machine restarting, its namespace sealed by a lock): asked again,
             // proven afresh, never a loss (cl-1060).
-            return crate::private_io::existing_run_link(owner.project_id(),owner.root(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
+            return crate::private_io::existing_run_link(&owner.located(),name,&link).await.map_err(|error|Failure::Again(error.into_code()));
         }
         Ok(link)
     }
@@ -656,6 +723,8 @@ impl Calcifer {
         link: &Link,
         mut changed: Option<watch::Receiver<()>>,
     ) -> Result<(), Failure> {
+        let (coming, waited) = self.exports.coming((run.id.clone(), item.name.clone(), item.index), item.length).await;
+        if waited && crate::project::of_landing(&run.out_dir).is_some_and(|project| crate::project::has_file(project, &item.digest)) { return Ok(()); }
         let mut events = self.subscribe();
         let superseded = || -> Result<bool, Failure> {
             let now = self.row_store(&run).and_then(|store|store.output(run.id.as_str(), &item.name, item.index))?;
@@ -680,9 +749,7 @@ impl Calcifer {
             index: item.index,
             member: String::new(),
         };
-        let moved = Arc::new(AtomicU64::new(0));
-        let key = (run.id.clone(), item.name.clone(), item.index);
-        lock(&self.exports.moving).insert(key.clone(), (moved.clone(), item.length));
+        let moved = coming.bytes.clone();
         let there = || self.still_there(run.id.as_str()).map_err(|_| Failure::Again("its project's folder was moved".into()));
         let work = async {
             there()?;
@@ -792,7 +859,7 @@ impl Calcifer {
                 _ => {}
             }
         };
-        lock(&self.exports.moving).remove(&key);
+        drop(coming);
         if done.is_ok()
             && let Some(machine) = &run.machine
         {
@@ -802,9 +869,6 @@ impl Calcifer {
                 let rate = rates.entry(machine.clone()).or_insert(bytes / seconds);
                 *rate = 0.5 * *rate + 0.5 * bytes / seconds;
             }
-        }
-        if !lock(&self.exports.moving).keys().any(|(id, ..)| *id == run.id) {
-            lock(&self.exports.arriving).remove(&run.id);
         }
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
             bytes = moved.load(Ordering::Relaxed), phase = "output_export", state = "end",
@@ -875,8 +939,8 @@ impl Calcifer {
         let unplaced =
             |e: std::io::Error| Failure::Again(format!("couldn't save {}: {e}", dest.display()));
         let timings = {
-            let placing = lock(&self.exports.placing);
-            let lock_ms = began.elapsed().as_secs_f64() * 1000.0;
+            // The first time no row names a file of it yet, so nobody can read the wrong one. One output lands once at a time (`Coming`).
+            let _replacing = item.exported_rev.map(|_| self.exports.replace((run.id.clone(), item.name.clone(), item.index)));
             let rename_began = Instant::now();
             if let Err(e) = std::fs::rename(staged, dest) {
                 // A directory is not replaced by a rename: the old one moves aside first.
@@ -909,11 +973,11 @@ impl Calcifer {
                         // The file stands where it landed if `files/` itself can't take it.
                         Err(why) => {
                             unlisted = Some(format!("{name} is in .runs/, but the project couldn't keep it: {why}"));
-                            dest.to_owned()
+                            Some(dest.to_owned())
                         }
                     }
                 }
-                None => dest.to_owned(),
+                None => Some(dest.to_owned()),
             };
             let project_ms = project_began.elapsed().as_secs_f64() * 1000.0;
             let store_began = Instant::now();
@@ -923,13 +987,20 @@ impl Calcifer {
                 duration_ms: facts.lasts_ms(),
             });
             // Whichever way it came, linked, fetched or copied, a power loss could still take the file or its name. The row says that it's
-            // saved: nothing fetches it again then, and its machine drops its own. On a busy disk this takes long, so who serves files waits
-            // for it only if this one replaced another, which the row still names.
-            let placing = item.exported_rev.is_some().then_some(placing);
-            // Refused, it's tried again, and the file stays: it may be an earlier take's of the same bytes.
-            platform::durable::for_good(&kept).map_err(|e| Failure::Unstored(e.to_string()))?;
-            let _placing = placing.unwrap_or_else(|| lock(&self.exports.placing));
-            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, &kept, measured))?;
+            // saved: nothing fetches it again then, and its machine drops its own.
+            #[cfg(test)]
+            listed_now(&run.id);
+            if let Some(kept) = &kept {
+                platform::durable::for_good(kept).map_err(|e| match e.kind() {
+                    // Its project let go of it since: tried again, it lands, or nobody claims it.
+                    std::io::ErrorKind::NotFound => Failure::Again("it went as it was saved".into()),
+                    // The file stays: it may be an earlier take's of the same bytes.
+                    _ => Failure::Unstored(e.to_string()),
+                })?;
+            }
+            // Claimed by nobody, it's gone, and this ends its export.
+            let kept = kept.as_deref().unwrap_or(dest);
+            let mut events = self.with_run_store(id, |store| store.exported(id, name, index, rev, kept, measured))?;
             if let Some(said) = unlisted {
                 export_warning(run, &said);
                 events.extend(self.with_run_store(id, |store| store.warned(id, &::api::calcifer::Warning { code: "output_unlisted".to_owned(), message: said }))?);
@@ -938,20 +1009,31 @@ impl Calcifer {
             let publish_began = Instant::now();
             self.publish(&run.id, events);
             (
-                lock_ms,
                 rename_ms,
                 project_ms,
                 store_ms,
                 publish_began.elapsed().as_secs_f64() * 1000.0,
             )
         };
-        let (lock_ms, rename_ms, project_ms, store_ms, publish_ms) = timings;
+        let (rename_ms, project_ms, store_ms, publish_ms) = timings;
         if !private_run(run) { info!(run = %run.id, output = %item.name, index = item.index, rev = item.rev,
-            phase = "output_land", lock_ms, rename_ms, project_ms, store_ms, publish_ms,
+            phase = "output_land", rename_ms, project_ms, store_ms, publish_ms,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0); }
         remove(&old);
         Ok(())
     }
+}
+
+/// What a test does once a run's file is in its project, before it's flushed.
+#[cfg(test)]
+type Then = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+pub(crate) static LISTED: Mutex<Vec<(RunId, Then)>> = Mutex::new(vec![]);
+
+#[cfg(test)]
+fn listed_now(id: &RunId) {
+    let then = lock(&LISTED).extract_if(.., |(run, _)| run == id).next();
+    if let Some((_, then)) = then { then() }
 }
 
 /// Which item of a list output; 0 (the default) for a single output. A folder's `member`: one of its files, by its tree path.
@@ -1007,10 +1089,9 @@ pub(crate) async fn serve(
     let readable = crate::project::vault::readable_token(&row.out_dir);
     let _open = api.calcifer.row_owner(&row)?;
     let number = api.calcifer.run_name(&row);
-    let (item, file, landed_folder) = {
-        // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
-        let store = api.calcifer.row_store(&row)?;
-        let _placing = lock(&api.calcifer.exports.placing);
+    // Its journal's read first, waited for in order: no lock is held across a wait on the gate (xs-215).
+    let store = api.calcifer.row_store(&row)?;
+    let (item, file, landed_folder) = api.calcifer.exports.settled(&(row.id.clone(), name.clone(), index), || {
         let item = store.output(row.id.as_str(), name, index)?;
         let item = item.ok_or_else(|| {
             let message = format!("Run {number} has no result {name} at index {index}.");
@@ -1024,8 +1105,9 @@ pub(crate) async fn serve(
             })?), None),
             _ => (None, None),
         };
-        (item, file, landed_folder)
-    };
+        Ok::<_, Refusal>((item, file, landed_folder))
+    })?;
+    drop(store);
     if let Some(dir) = landed_folder {
         return folder(&dir, member.as_deref(), &number, &name, &headers, pieces).await.map(|response| protect(response, readable));
     }
@@ -1371,7 +1453,7 @@ async fn resume_file_from_vault_objects(
             gate,
         )
         .await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(Some(part)),
             Err(Failure::Wrong(_)) if in_place > 0 => {
                 remove(&journal);
@@ -1426,7 +1508,7 @@ async fn resume_tree_from_vault_objects(
         gate,
     )
     .await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1468,7 +1550,7 @@ async fn resume_tree_from_vault_objects(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let Some(member_sources) = resolve_vault_object_sources(&area, &digest, length) else {
@@ -1484,7 +1566,7 @@ async fn resume_tree_from_vault_objects(
             gate,
         )
         .await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(Some(stage))
@@ -1546,9 +1628,8 @@ async fn fetch_file(
     let (part, journal) = (suffixed(dest, ".part"), suffixed(dest, HELD));
     let follows = item.exported_rev.is_some_and(|held| held + 1 == item.rev);
     let mut from = appended.filter(|_| follows).unwrap_or(0);
-    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`
-    // while hashing SHA-256 in memory, avoiding `set_len` zero-block pre-allocation, `.part.held`
-    // journaling, and a full FUSE re-read in `check()`.
+    // Fast single-shot path for fresh outputs <= SMALL_OUTPUT_BYTES: stream directly into `.part`,
+    // avoiding `set_len` zero-block pre-allocation and `.part.held` journaling.
     if from == 0 && item.length <= SMALL_OUTPUT_BYTES {
         match fetch_file_single_shot(link, target, item, &part, moved, gate).await {
             Ok(part) => return Ok(part),
@@ -1586,7 +1667,7 @@ async fn fetch_file(
             elapsed_ms = prepare_began.elapsed().as_secs_f64() * 1000.0); }
         moved.store(in_place, Ordering::Relaxed);
         fetch(link, target, item.rev, &held, item.length, &part, Some(&journal), moved, gate).await?;
-        match check(&part, item.length, &item.digest).await {
+        match check(&part, item.length, &item.digest, None).await {
             Ok(()) => return Ok(part),
             // What was in place before (an earlier attempt's, the revision this one extends) was
             // not this revision's: read whole once more.
@@ -1603,9 +1684,8 @@ async fn fetch_file(
 }
 
 /// Downloads an output of `<= SMALL_OUTPUT_BYTES` in a single HTTP/2 GET over the warm control
-/// connection, hashing SHA-256 incrementally in RAM and syncing durability once on the open file
-/// handle — eliminating `.part.held` writes, `set_len` zero-encryption on `securefs`, and a full
-/// post-download FUSE re-read.
+/// connection, without `.part.held` writes or `set_len` zero-encryption on `securefs`. What counts is
+/// what the file then holds (`check`), never what came: a file is finished only by its own bytes.
 async fn fetch_file_single_shot(
     link: &Link,
     target: &machine_client::OutputAt,
@@ -1640,16 +1720,11 @@ async fn fetch_file_single_shot(
         Failure::Again(format!("couldn't write {}: {e}", part.display()))
     };
     let open_batch = batch(gate).await.map_err(Failure::Again)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(part)
-        .await
-        .map_err(unwritable)?;
+    // Never the file an earlier attempt may still be writing into.
+    remove(part);
+    let mut file = tokio::fs::OpenOptions::new().create_new(true).write(true).open(part).await.map_err(unwritable)?;
     drop(open_batch);
 
-    let mut hasher = Sha256::new();
     let mut done = 0u64;
     let write_chunk = (WRITE_BUFFER_BYTES * 2).min(1 << 20);
     let mut buffered = Vec::with_capacity(usize::try_from(item.length).unwrap_or(write_chunk).min(write_chunk));
@@ -1665,7 +1740,6 @@ async fn fetch_file_single_shot(
         };
         let remaining = usize::try_from(item.length - done - buffered.len() as u64).unwrap_or(usize::MAX);
         let data = &data[..data.len().min(remaining)];
-        hasher.update(data);
         buffered.extend_from_slice(data);
         let reached_end = done + buffered.len() as u64 >= item.length;
         if buffered.is_empty()
@@ -1688,30 +1762,13 @@ async fn fetch_file_single_shot(
         moved.fetch_add(wrote, Ordering::Relaxed);
     }
 
-    let got = Digest::from_bytes(hasher.finalize().into()).to_string();
-    if done != item.length || got != item.digest {
-        drop(file);
+    drop(file);
+    let check_began = Instant::now();
+    let read = batch(gate).await.map_err(Failure::Again)?;
+    if let Err(failure) = check(part, item.length, &item.digest, read).await {
         remove(part);
-        return Err(Failure::Wrong(format!(
-            "got {done} bytes with digest {got}, not {} with {}",
-            item.length, item.digest
-        )));
+        return Err(failure);
     }
-
-    let sync_began = Instant::now();
-    let std_file = file.into_std().await;
-    let sync_batch = batch(gate).await.map_err(Failure::Again)?;
-    blocking({
-        let part = part.to_owned();
-        move || {
-            // Keep the vault read lease alive for the full duration of the blocking sync even if
-            // the caller cancels the outer future mid-sync.
-            let _sync_batch = sync_batch;
-            Ok(stored(&std_file, &part))
-        }
-    })
-    .await
-    .map_err(unwritable)??;
     if !private {
         info!(
             run = %target.run,
@@ -1722,7 +1779,7 @@ async fn fetch_file_single_shot(
             bytes = done,
             headers_ms,
             file_write_ms,
-            sync_ms = sync_began.elapsed().as_secs_f64() * 1000.0,
+            check_ms = check_began.elapsed().as_secs_f64() * 1000.0,
             elapsed_ms = began.elapsed().as_secs_f64() * 1000.0,
         );
     }
@@ -1756,7 +1813,7 @@ async fn fetch_tree(
     prepared.await.map_err(unwritable)?;
     drop(preparing);
     fetch(link, target, item.rev, &[], item.length, &manifest, None, moved, gate).await?;
-    check(&manifest, item.length, &item.digest).await?;
+    check(&manifest, item.length, &item.digest, None).await?;
     let reading = batch(gate).await.map_err(Failure::Again)?;
     let listed = blocking({
         let manifest = manifest.clone();
@@ -1796,7 +1853,7 @@ async fn fetch_tree(
         .map_err(unwritable)?;
         drop(preparing);
         if copied {
-            check(&file, length, &digest).await?;
+            check(&file, length, &digest, None).await?;
             continue;
         }
         let member = machine_client::OutputAt {
@@ -1804,7 +1861,7 @@ async fn fetch_tree(
             ..target.clone()
         };
         fetch(link, &member, item.rev, &[], length, &file, None, moved, gate).await?;
-        check(&file, length, &digest).await?;
+        check(&file, length, &digest, None).await?;
         read.insert(digest, file);
     }
     Ok(stage)
@@ -1883,13 +1940,15 @@ fn unstored(path: &Path, error: std::io::Error) -> Failure {
     Failure::Unstored(error.to_string())
 }
 
-/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is.
-async fn check(path: &Path, length: u64, digest: &str) -> Result<(), Failure> {
+/// Whether `path` holds exactly `length` bytes with `digest`; they are on the disk if so, before any name is. `read` is held until the file is
+/// closed, though whoever asked goes meanwhile.
+async fn check(path: &Path, length: u64, digest: &str, read: Option<crate::project::vault::Read>) -> Result<(), Failure> {
     let private = private_path(path);
     let (path, digest) = (path.to_owned(), digest.to_owned());
     let reported_path = path.clone();
     let queued = Instant::now();
     let checked = blocking(move || {
+        let _read = read;
         let blocking_queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
         let hash_began = Instant::now();
         let mut file = std::fs::OpenOptions::new()
@@ -2261,7 +2320,7 @@ mod security_tests {
         )
         .await
         .expect("resume from vault objects succeeds");
-        super::check(&part, payload.len() as u64, &digest)
+        super::check(&part, payload.len() as u64, &digest, None)
             .await
             .expect("resumed bytes match SHA-256");
         assert_eq!(std::fs::read(&part).unwrap(), payload);
@@ -2307,9 +2366,33 @@ mod security_tests {
         )
         .await
         .expect("multi-part resume succeeds");
-        super::check(&part2, combined.len() as u64, &whole_digest)
+        super::check(&part2, combined.len() as u64, &whole_digest, None)
             .await
             .expect("multi-part bytes match SHA-256");
         assert_eq!(std::fs::read(&part2).unwrap(), combined);
+    }
+}
+
+#[cfg(test)]
+mod replacing_tests {
+    use super::*;
+
+    /// cl-1764: who reads an output waits as long as that one is replaced, and for no other.
+    #[test]
+    fn a_reader_waits_only_for_its_own_output() {
+        let exports = Exports::default();
+        let key = |index| (RunId::mint([7; 12]), "image".to_owned(), index);
+        let replacing = exports.replace(key(1));
+        assert!(exports.settled(&key(2), || true));
+        let (reads, read) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| exports.settled(&key(1), || reads.send(()).unwrap()));
+            assert!(read.recv_timeout(Duration::from_millis(200)).is_err(), "it was read while it's replaced");
+            // Others go on while one waits.
+            assert!(exports.settled(&key(2), || true));
+            drop(replacing);
+            read.recv_timeout(Duration::from_secs(20)).expect("nobody woke who waits for it");
+        });
+        assert!(lock(&exports.replacing).is_empty());
     }
 }

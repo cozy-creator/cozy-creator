@@ -37,6 +37,8 @@ mod rewrite_tests;
 #[cfg(test)]
 mod files_room_tests;
 #[cfg(test)]
+mod called_models_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod web_seed_tests;
@@ -60,6 +62,8 @@ mod migrate;
 mod migrate_tests;
 #[cfg(test)]
 mod chat_tests;
+#[cfg(test)]
+mod brought_tests;
 #[cfg(test)]
 mod chat_fit_tests;
 #[cfg(test)]
@@ -726,6 +730,27 @@ struct Lingering {
     until: Instant,
 }
 
+/// A project where it was opened, or as who asks for it names it. A plain one that's open is known by its `project.db`: once its folder
+/// was moved, what's at its path may be a copy with the same id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Located {
+    pub(crate) id: String,
+    pub(crate) root: PathBuf,
+    file: Option<(u64, u64)>,
+}
+
+impl Located {
+    pub(crate) fn named(id: &str, root: &FsPath) -> Self { Self { id: id.to_owned(), root: root.to_owned(), file: None } }
+
+    /// Whether the plain project is the one in `view`. Of one that's open, nothing there is opened to tell.
+    pub(crate) fn is_in(&self, view: &FsPath) -> bool {
+        match self.file {
+            Some(_) => db_file(view) == self.file,
+            None => vault::plain_project_id(view).as_ref() == Some(&self.id),
+        }
+    }
+}
+
 /// Which file `dir`'s project.db is: its device and inode. Elsewhere none: Windows can't delete a database a process has open.
 fn db_file(dir: &FsPath) -> Option<(u64, u64)> {
     #[cfg(unix)]
@@ -1008,14 +1033,14 @@ impl Holding {
         match lock.matching(&hex).as_slice() {
             [] => Ok(None),
             [file] => {
-                let Some(at) = folder.path(&file.path) else {
-                    return Ok(None);
-                };
-                if file.stays() && !folder.file_exists(&file.path) {
+                let mut path = file.path.clone();
+                if file.stays() && !folder.file_exists(&path) {
                     let fetched = self.calcifer.bring(&file.sha256, &file.machine).await;
                     fetched.map_err(|why| Error::new(Kind::Unavailable, "file_on_a_machine", format!("{written} is on {}, and Cozy couldn't download it: {}.", file.machine, inner(&why.to_string()))))?;
+                    // What its name ends in is known as it lands.
+                    if let Some(landed) = folder.lock()?.files.get(&file.sha256) { path.clone_from(&landed.path); }
                 }
-                Ok(Some(at))
+                Ok(folder.path(&path))
             }
             several => Err(Error::new(Kind::Usage, "file_ambiguous", format!("{written} matches {} files in this project. Type more of its hash.", several.len()))),
         }
@@ -1162,8 +1187,9 @@ pub(crate) fn measured(tools: &FsPath, path: &FsPath, media_type: &str) -> Optio
 }
 
 /// A run's output, landed at `dest`, kept in its project's `files/` and listed there. An operation's run takes its files off the
-/// list when it lands them on its version. Answers the file's path, and what to say if its project couldn't list it.
-pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(PathBuf, Option<String>), String> {
+/// list when it lands them on its version. Answers the file's path, none if nobody claims it and it's gone, and what to say if its project
+/// couldn't list it.
+pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(Option<PathBuf>, Option<String>), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     let project = physical.as_path();
     let output = match made.index {
@@ -1174,7 +1200,7 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
     let folder = Folder::at(project);
     let take = folder.take_run(made.run_id);
     let (kept, unlisted) = folder.adopt(dest, made.digest, row, made.measured, take).map_err(|e| e.into_message())?;
-    // The file is in `files/` now. An output that grows reads its next revision whole, with nothing here to extend.
+    // The file is in `files/` now, or nobody claims it. An output that grows reads its next revision whole, with nothing here to extend.
     let _ = std::fs::remove_file(dest);
     let said = unlisted.map(|why| format!("{} is saved in files/, but Cozy couldn't add it to the project: {}.", made.output, inner(&why.message)));
     Ok((kept, said))
@@ -1184,6 +1210,13 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 pub(crate) fn stays(project: &FsPath, sha256: &str, machine: &str, length: u64) -> Result<(), String> {
     let physical = vault::resolve_path(project).map_err(|error| error.into_message())?;
     Folder::at(&physical).stays(sha256, machine, length).map_err(|e| e.into_message())
+}
+
+/// Whether the file `sha256` is here in `project`.
+pub(crate) fn has_file(project: &FsPath, sha256: &str) -> bool {
+    let Ok(physical) = vault::resolve_path(project) else { return false };
+    let folder = Folder::at(&physical);
+    folder.lock().is_ok_and(|lock| lock.files.get(sha256).is_some_and(|file| folder.file_exists(&file.path)))
 }
 
 /// The files the lock of the project at `root` says stay on `local` and its folder lacks (cl-1003): what the legacy cut holds in this
@@ -1440,7 +1473,6 @@ pub(crate) fn left(api: &Api, id: &str) {
     }
     crate::runs::files::leave(id, None);
     api.calcifer.folder_moved(id);
-    api.calcifer.retire_project(id);
 }
 
 /// `open` is somewhere else now. What goes on for it here stops where it stands, as when Calcifer stops: what drives and exports its runs,
@@ -1627,6 +1659,8 @@ fn owe_unsent(store: &journal::ProjectStore) -> Result<(), Error> {
 impl Project {
     /// Whether its folder is where it's open: not deleted, nor moved, with a copy of it on its way there or not.
     fn in_place(&self) -> bool { self.root.exists() && (self.place.is_none() || db_file(&self.folder.dir) == self.db_file) }
+
+    fn located(&self) -> Located { Located { id: self.id.clone(), root: self.root.clone(), file: self.place.as_ref().and(self.db_file) } }
 
     /// `task` goes on for the project until it ends or the project is stopped (`stop`).
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
@@ -5096,16 +5130,52 @@ pub(super) fn predicted_inputs(folder: &Folder, lock: &Lock, spec: &v1::RunSpec)
 }
 
 /// What a call of `function` of `package` wants of its models, by slot (cl-1103): its needs rules evaluated on `request` (none: no rule
-/// answers), walked over the functions it calls (`needs::wants`), the walk its machine makes of a request it is sent. A quote's alone
-/// (cl-1123): what a machine fetches is its own to plan.
-pub(super) fn wants(package: &Package, function: &str, request: Option<&Value>) -> ::needs::Wants {
-    let document = package.document();
+/// answers), walked over the functions it calls (`needs::wants`), its own package's and those of `called`. A quote's alone (cl-1123):
+/// what a machine fetches is its own to plan.
+pub(super) fn wants(package: &Package, called: &[(String, Arc<Value>)], function: &str, request: Option<&Value>) -> ::needs::Wants {
     let answers = match request {
         Some(request) => package.admitted().answers(function, request),
         None => ::needs::Answers::default(),
     };
-    // Another package's functions it calls are its machine's to walk, from the environment that holds them (cl-1123).
-    ::needs::wants(document, &[], function, &answers)
+    let others: Vec<::needs::Other<'_>> = called.iter().map(|(name, document)| (name.as_str(), &**document)).collect();
+    ::needs::wants(package.document(), &others, function, &answers)
+}
+
+/// The built-in packages that `function` of `package` calls functions of, itself or through them, each with its interface: a prompt's
+/// rewriter has no model of its own, and waits for Qwen4 all the same (cl-1763). Any other package's are its machine's to walk, from the
+/// environment that holds them (cl-1123).
+pub(super) fn called(package: &Package, function: &str) -> Vec<(String, Arc<Value>)> {
+    let mut found: Vec<(String, Arc<Value>)> = vec![];
+    let calls = |document: &Value, function: &str| -> Vec<(String, String)> {
+        let entry = api::interface::entrypoint(document, function);
+        let calls = entry.and_then(|entry| entry["calls"].as_array()).into_iter().flatten();
+        calls.filter_map(|call| Some((call["package"].as_str().unwrap_or_default().to_owned(), call["function"].as_str()?.to_owned()))).collect()
+    };
+    let builtin = |name: &str| api::builtins::find(name).map(|builtin| builtin.package);
+    let own = |to: &str| to == package.name || builtin(to).is_some_and(|to| Some(to) == builtin(&package.name));
+    // Each call still to walk, and the package it's made from: none, its own.
+    let mut pending: Vec<(Option<usize>, String, String)> = calls(package.document(), function).into_iter().map(|(to, function)| (None, to, function)).collect();
+    let mut walked = HashSet::new();
+    while let Some((from, to, function)) = pending.pop() {
+        let at = match api::builtins::find(&to) {
+            _ if to.is_empty() => from,
+            _ if own(&to) => None,
+            None => continue,
+            Some(builtin) => {
+                let name = builtin.package.strip_prefix("_/").unwrap_or(builtin.package);
+                Some(found.iter().position(|(held, _)| held == name).unwrap_or_else(|| {
+                    found.push((name.to_owned(), builtin.cached_descriptor().interface.clone()));
+                    found.len() - 1
+                }))
+            }
+        };
+        if walked.insert((at, function.clone())) {
+            let document = at.map_or(package.document(), |at| &*found[at].1);
+            let more = calls(document, &function);
+            pending.extend(more.into_iter().map(|(to, function)| (at, to, function)));
+        }
+    }
+    found
 }
 
 /// Why the plan placed no machine for ready job `key`, said when that changes: it goes to the first of its machines that takes it.
@@ -9088,9 +9158,10 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// Where `cozy run` of `read`'s `function` goes among `set` (Paul, 11-06): as a render's job does (`pick`), each machine asked once, for `count`
 /// copies of it as if sent at once, each quoted what its needs rules say `request` (its bound payload) needs (cl-1103), and in an
 /// encrypted project what its `files` and outputs take where they're kept in memory (`Job::files_bytes`). Also each copy's
-/// offers, and a line for each machine that didn't answer.
+/// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
+/// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
@@ -9110,7 +9181,7 @@ pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package
         .collect();
     let (offers, said) = placement::offers(api, &jobs, update).await;
     let chosen = pick(api, set, offers.first().map_or(&[][..], Vec::as_slice), None, jobs.first(), Some(read), function).await;
-    (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said)
+    (chosen.map(|(chosen, _, fell_back)| (chosen, fell_back)), offers, said, !models.is_empty())
 }
 
 /// The machines the project `named` pins its runs to (cl-873), excluding ended ones. It's opened as for any request if nothing has it

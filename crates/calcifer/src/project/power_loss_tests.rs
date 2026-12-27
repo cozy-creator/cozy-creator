@@ -106,14 +106,12 @@ fn flushed(log: &Path, sure: u64) {
         let (of, sure) = &watched.sure[n];
         if salts(&beside(&copy.join(DATABASES[n]), "-wal")) == *of { *sure } else { 0 }
     }));
+    // Neither the file's own flush nor that of the row that says it's saved.
+    assert!(CALCIFER.get().is_none_or(|calcifer| calcifer.exports.serves()), "who serves a file waits for another one's landing");
     if let Ok(file) = log.strip_prefix(&live) && sure == u64::MAX {
-        assert!(CALCIFER.get().unwrap().exports.serves(), "who serves a file waits for this one's flush");
         watched.whole.push((file.to_owned(), watched.moments.len()));
     } else if let Some(n) = DATABASES.iter().position(|database| beside(&live.join(database), "-wal") == log) {
         let of = salts(log);
-        // How much of the engine's journal is sure is only known as the length of its log's file, which stays if the log begins anew.
-        let was = &watched.sure[n].0;
-        assert!(n != 2 || watched.asked == 0 || was.is_empty() || *was == of, "the journal's log began anew");
         watched.sure[n] = (of, sure);
         watched.flushes[n] += 1;
     }

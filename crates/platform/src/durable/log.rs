@@ -8,6 +8,8 @@
 //! What isn't as it was written any more, or stands behind another program's saves, isn't written again: saves are refused until all have
 //! closed the database, and the next to open it for writing writes the whole log to a new file (`torn::anew`).
 //!
+//! One that `goes_on` takes saves meanwhile. They aren't on the disk, and those who wait for that are told so, until all of them are.
+//!
 //! What the disk refuses of the database costs nothing, as the log has it: all of it is copied again (`sealed`).
 use super::{FileAt as _, torn::sum};
 use std::{
@@ -17,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -57,6 +59,11 @@ pub(super) struct Log {
     pub(super) left: Mutex<bool>,
     /// How many opened it for writing so far.
     pub(super) writers: AtomicUsize,
+    /// Whether it takes saves while the disk refuses it (`sealed::goes_on`).
+    goes_on: AtomicBool,
+    /// For tests: the disk refuses it now.
+    #[cfg(feature = "refusing")]
+    pub(super) refusing: AtomicBool,
 }
 
 #[derive(Default)]
@@ -176,6 +183,9 @@ impl Log {
                 turn: Mutex::default(),
                 left: Mutex::new(left),
                 writers: AtomicUsize::new(0),
+                goes_on: AtomicBool::new(false),
+                #[cfg(feature = "refusing")]
+                refusing: AtomicBool::new(false),
             })
         });
         held(&log.state).open += 1;
@@ -208,6 +218,36 @@ impl Log {
     /// Up to where all is on the disk.
     pub(super) fn sure(&self) -> u64 {
         held(&self.state).sure
+    }
+
+    /// It takes saves from now on though the disk refuses it. If it couldn't be written anew just now, nothing of it is sure, and all that
+    /// counts by `index` is written once more to its place.
+    pub(super) fn goes_on(&self, index: Option<Index>) {
+        self.goes_on.store(true, Ordering::SeqCst);
+        let mut state = held(&self.state);
+        let Some(index) = index.filter(|_| state.refused.is_some()) else {
+            return;
+        };
+        let why = state.refused.take().map(|refused| refused.why);
+        state.begin(index.page, index.salts);
+        (state.end, state.before, state.doubt) = (index.end(), index.sum, true);
+        state.refused = why.map(|why| Refused { why, lasts: false });
+    }
+
+    /// Whether only those who wait for the disk ask it once more: a save goes on beside them, and has what others need.
+    pub(super) fn is_waited_for(&self) -> bool {
+        let state = held(&self.state);
+        state.refused.is_some() && self.stops(&state).is_ok()
+    }
+
+    /// Why no save is taken now.
+    fn stops(&self, state: &State) -> io::Result<()> {
+        match &state.refused {
+            Some(refused) if refused.lasts || !self.goes_on.load(Ordering::SeqCst) => {
+                Err(copy(&refused.why))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// How large its pages are.
@@ -267,9 +307,9 @@ impl Log {
         self.file(&mut state)?;
         let Some(index) = index.filter(|index| index.pages > 0 && at > 0) else {
             // It begins anew, and with it what is known of it (`wrote`).
-            return match &state.refused {
-                Some(refused) if at > 0 => Err(copy(&refused.why)),
-                _ => Ok(()),
+            return match at {
+                0 => Ok(()),
+                _ => self.stops(&state),
             };
         };
         if index.salts != state.salts {
@@ -280,15 +320,14 @@ impl Log {
                 state.others = at;
             }
             (state.before, state.began) = (index.sum, at);
-            if state.doubt || state.behind || state.refused.is_some() {
+            let waited_for = state.refused.is_some() && self.stops(&state).is_ok();
+            if (state.doubt || state.behind || state.refused.is_some()) && !waited_for {
                 drop(state);
-                return self.again(&index, true);
+                let done = self.again(&index, true);
+                return done.or_else(|_| self.stops(&held(&self.state)));
             }
         }
-        match &state.refused {
-            Some(refused) => Err(copy(&refused.why)),
-            None => Ok(()),
-        }
+        self.stops(&state)
     }
 
     /// SQLite wrote `bytes` at `at`, or a part of them, and the log takes room up to `room`.
@@ -340,7 +379,7 @@ impl Log {
             state.during = NOTHING;
             (self.file(&mut state)?, state.end, state.writes)
         };
-        let flushed = sync(&file);
+        let flushed = self.sync(&file);
         let mut state = held(&self.state);
         match &flushed {
             Ok(()) => {
@@ -353,7 +392,10 @@ impl Log {
             }
             Err(why) => {
                 (state.doubt, state.behind) = (true, true);
-                tracing::warn!("the disk refused a part of a {}: {why}", super::file_name(&self.path));
+                tracing::warn!(
+                    "the disk refused a part of a {}: {why}",
+                    super::file_name(&self.path)
+                );
             }
         }
         flushed
@@ -403,7 +445,7 @@ impl Log {
                 ));
             }
             write(&file, &bytes, from)?;
-            sync(&file)
+            self.sync(&file)
         })();
         let mut state = held(&self.state);
         match done {
@@ -423,7 +465,12 @@ impl Log {
             }
             Err(why) => {
                 let file = super::file_name(&self.path);
-                tracing::error!("the disk refused a part of a {file}, which can't be saved: {why}");
+                let said = |was: &Refused| was.why.to_string() == why.to_string();
+                if !state.refused.as_ref().is_some_and(said) {
+                    tracing::error!(
+                        "the disk refused a part of a {file}, which can't be saved: {why}"
+                    );
+                }
                 let lasts = why.kind() == io::ErrorKind::InvalidData;
                 state.refused = Some(Refused {
                     why: copy(&why),
@@ -432,6 +479,16 @@ impl Log {
                 Err(why)
             }
         }
+    }
+
+    fn sync(&self, file: &File) -> io::Result<()> {
+        #[cfg(feature = "refusing")]
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the disk refuses it, for a test"));
+        }
+        #[cfg(all(test, unix))]
+        tests::synced(file)?;
+        file.sync_data()
     }
 }
 
@@ -467,12 +524,6 @@ fn write(file: &File, bytes: &[u8], at: u64) -> io::Result<()> {
     #[cfg(all(test, unix))]
     tests::written(file, at..at + bytes.len() as u64)?;
     file.write_all_at(bytes, at)
-}
-
-fn sync(file: &File) -> io::Result<()> {
-    #[cfg(all(test, unix))]
-    tests::synced(file)?;
-    file.sync_data()
 }
 
 #[cfg(all(test, unix))]

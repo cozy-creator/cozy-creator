@@ -30,7 +30,8 @@ use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
 use crate::exec::executor::{
-    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, surviving_bytes, tensors_of,
+    ExecBackend, ExecError, ExecOutput, Fit, OomStepDownRunner, StepDownReceipt, planned_tensors, surviving_bytes,
+    tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
 use crate::exec::heads::{has_groups, in_groups};
@@ -602,6 +603,19 @@ impl Default for DraftHead {
     }
 }
 
+/// How a graph runs that reads or makes something large where it lies ([`OpGraph::beside`], [`OpGraph::travels`]), until the
+/// request ends.
+#[derive(Clone)]
+struct Ways {
+    /// The graph with all of that on the card for the whole run, and whether it runs so.
+    on_card: Arc<OpGraph>,
+    stays: bool,
+    /// As it runs otherwise.
+    with_less: Arc<OpGraph>,
+    /// The tensors beside its plan then, or 0 if some were in RAM and nobody counted.
+    kept: u64,
+}
+
 /// Worker/host-owned execution session backing [`ComputeHost`] and [`crate::author::Request`].
 ///
 /// Reconciles bounded plan caching, `#5332` weight rebind invalidation, bounded `.reusable()`
@@ -620,6 +634,8 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     /// How each graph's last run fitted.
     fits: HashMap<ExecutableKey, Fit>,
+    /// This request's graphs that have [`Ways`].
+    ways: HashMap<GraphFingerprint, Ways>,
     /// Whether the tensors of all running requests stay on the card beside the last step.
     running_fit: bool,
     draft_head: DraftHead,
@@ -651,6 +667,8 @@ pub struct AuthorSession {
     lacked_room_bytes: Option<u64>,
     /// Whether the target's last step was to keep room for a draft head, and no other chat had that room.
     keeps_room: bool,
+    /// Whether a prompt ends with a language model's step or with the one after it. Then the answer's steps come.
+    pub(super) ends_prompt: bool,
     /// Strict leaf lock: never acquire `AuthorSession`/`DeviceTensorStore` locks while held.
     reusable_cache: Arc<Mutex<BoundedReusableCache>>,
     reusable_cache_hits: u64,
@@ -957,6 +975,7 @@ impl AuthorSession {
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
             ),
             fits: HashMap::new(),
+            ways: HashMap::new(),
             running_fit: true,
             draft_head: DraftHead::default(),
             #[cfg(test)]
@@ -979,6 +998,7 @@ impl AuthorSession {
             refused_state_room: None,
             lacked_room_bytes: None,
             keeps_room: false,
+            ends_prompt: false,
             reusable_cache,
             reusable_cache_hits: 0,
             reusable_cache_misses: 0,
@@ -1916,12 +1936,11 @@ impl AuthorSession {
         self.backend.evict_pinned_to_free_bytes(target_bytes)
     }
 
-    /// Settle a healthy completed request while preserving pinned weights, the high-water CUDA
-    /// arena, and captured CUDA Graphs whenever VRAM headroom allows (otherwise drains ephemeral
-    /// buffers identically to [`Self::drain_ephemeral_keep_pinned`]).
-    pub fn settle_request_keep_warm(&mut self) {
+    /// Ends a healthy request. Its weights stay. What else it worked with does if the next request `starts_alike`, as with a
+    /// language model, or if there is room to spare.
+    pub fn settle_request_keep_warm(&mut self, starts_alike: bool) {
         self.forget_request();
-        self.backend.settle_request_keep_warm();
+        self.backend.settle_request_keep_warm(starts_alike);
     }
 
     fn require_store(&self, op: &str) -> AuthorResult<Arc<CheckpointWeightStore>> {
@@ -1953,10 +1972,12 @@ impl AuthorSession {
         )
     }
 
-    fn resolve_compiled(
-        &mut self,
-        graph: &OpGraph,
-    ) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
+    fn resolve_compiled(&mut self, graph: &OpGraph) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
+        self.resolve_beside(graph, 0)
+    }
+
+    /// `planned` bytes of the tensors on the card are in the plans of `graph` themselves.
+    fn resolve_beside(&mut self, graph: &OpGraph, planned: u64) -> AuthorResult<(Arc<CompiledForward>, bool, ExecutableKey)> {
         if self.spec.is_cancelled() {
             return Err(AuthorError::Cancelled);
         }
@@ -1964,12 +1985,12 @@ impl AuthorSession {
         let target = self.target();
         let key = self.executable_key(graph);
         if let Some(hit) = self.plan_cache.get(&key)
-            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph)))
+            && (hit.room == (0..u64::MAX) || hit.room.contains(&self.room_beside(graph, planned)))
         {
             self.plan_cache_hits = self.plan_cache_hits.saturating_add(1);
             Ok((hit, true, key))
         } else {
-            let (ladder, room) = self.plans_that_fit(graph)?;
+            let (ladder, room) = self.plans_that_fit(graph, planned)?;
             let c = Arc::new(CompiledForward {
                 used_slots: graph_used_slots(graph),
                 ladder,
@@ -1983,18 +2004,19 @@ impl AuthorSession {
         }
     }
 
-    /// What a step of `graph` may take: beside it the card holds the run's tensors, and what the step gives out.
-    fn room_beside(&self, graph: &OpGraph) -> u64 {
-        let kept = self.backend.tensor_store().resident_tensor_bytes() + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
+    /// What a step of `graph` may take: beside it the card holds the run's tensors, but for the `planned` bytes that its plans
+    /// have themselves, and what the step gives out.
+    fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
+        let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
         self.backend.memory_limit().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
     }
 
     /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
     /// which it does; and the room for which they are the right ones. They're given up for others only once there's a block's
     /// weights more room than those need, so that two steps don't make each other change plans.
-    fn plans_that_fit(&self, graph: &OpGraph) -> Result<(PlanLadder, Range<u64>), PlanError> {
+    fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
         let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
-        let (room, mut chosen_for) = (self.room_beside(graph), 0..u64::MAX);
+        let (room, mut chosen_for) = (self.room_beside(graph, planned), 0..u64::MAX);
         let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
         let least = |plans: &Result<PlanLadder, PlanError>| match plans {
             Ok(ladder) => ladder.least_bytes().ok(),
@@ -2042,6 +2064,9 @@ impl AuthorSession {
         self.backend.running.clear();
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
+        self.ways.clear();
+        self.backend.others_stay = false;
+        self.ends_prompt = false;
         let plans = &self.plan_cache.entries;
         self.fits.retain(|key, fit| {
             fit.ram_rung = 0;
@@ -2147,6 +2172,9 @@ impl AuthorSession {
         })
     }
 
+    /// Runs `graph`. What it reads or makes where it lies is on the card for the whole run only if the smallest plan has room
+    /// beside all of it. Otherwise what only one block of it reads or makes ([`OpGraph::travels`]) goes with its block, or if
+    /// there's no such thing, inputs are copied in like any other. Where memory lacks for the one way, the other is tried.
     fn plan_and_execute(
         &mut self,
         graph: &OpGraph,
@@ -2156,7 +2184,97 @@ impl AuthorSession {
         drafted: Drafted<'_>,
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
-        let (compiled, cache_hit, key) = self.resolve_compiled(graph)?;
+        if graph.travels.is_empty() && (graph.beside == 0 || graph.in_place.is_empty()) {
+            return self.execute_planned(graph, inputs, output_bindings, allow_graph_capture, drafted, parent);
+        }
+        let mut ways = match self.ways.get(&graph.fingerprint) {
+            Some(ways) => ways.clone(),
+            None => {
+                let began = std::time::Instant::now();
+                let on_card = Arc::new(graph.clone().with_all_beside());
+                let (stays, kept) = self.can_stay(graph, &on_card, inputs, output_bindings)?;
+                let asked_us = began.elapsed().as_micros() as u64;
+                tracing::info!(stays, asked_us, "whether all that a step reads or makes where it lies stays on the card");
+                Ways { on_card, stays, with_less: Arc::new(graph.clone().with_less_beside()), kept }
+            }
+        };
+        let (on_card, with_less) = (Arc::clone(&ways.on_card), Arc::clone(&ways.with_less));
+        let copied = inputs.iter().map(|(&val, input)| match input {
+            ExecInput::DeviceDirect(tensor) if !with_less.in_place.contains(&val) => (val, ExecInput::Device(tensor.clone())),
+            input => (val, input.clone()),
+        });
+        let copied: BTreeMap<_, _> = copied.collect();
+        let mut run = |session: &mut Self, stays: bool| {
+            let (way, inputs) = if stays { (&*on_card, inputs) } else { (&*with_less, &copied) };
+            let parent = parent.as_deref_mut();
+            session.execute_planned(way, inputs, output_bindings, allow_graph_capture, drafted, parent)
+        };
+        let mut done = run(self, ways.stays);
+        // On the card all of it takes more room there, and no RAM.
+        let other = done.as_ref().is_err_and(|err| if ways.stays { err.lacks_room_on_card() } else { err.lacks_ram() });
+        if other && let Err(err) = &done {
+            tracing::info!(ways.stays, "what a step reads or makes where it lies had no room: {err}");
+            if ways.stays && ways.kept > 0 {
+                self.backend.refuse(ways.kept);
+            }
+            ways.stays = !ways.stays;
+            let again = run(self, ways.stays);
+            // If neither has room, what the way with blocks lacked says more: it takes less of the card.
+            if !ways.stays || !again.as_ref().is_err_and(AuthorError::lacks_room_on_card) {
+                done = again;
+            }
+        }
+        if done.is_ok() {
+            self.ways.insert(graph.fingerprint, ways);
+        }
+        done
+    }
+
+    /// Whether all that `graph` reads or makes where it lies can be on the card for the whole run, as it is in `on_card`, and
+    /// the tensors beside its plan then: if nothing that travels is in RAM, as bringing it back costs a step more than it
+    /// gains, and all of it has room beside the smallest plan. Where less than a block lacks by the count, only a try tells
+    /// whether it does.
+    fn can_stay(
+        &mut self,
+        graph: &OpGraph,
+        on_card: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+    ) -> AuthorResult<(bool, u64)> {
+        for val in graph.travels.keys() {
+            if let Some(ExecInput::DeviceDirect(tensor)) = inputs.get(val)
+                && self.backend.tensor_store().is_in_host_ram_tier(tensor)?
+            {
+                return Ok((false, 0));
+            }
+        }
+        let compiled = match self.resolve_compiled(on_card) {
+            Err(err) if err.lacks_room_on_card() => return Ok((false, 0)),
+            compiled => compiled?.0,
+        };
+        // The room has left out already what whole pages take beyond the tensors that are there, but not beyond the new ones.
+        let made = surviving_bytes(on_card, output_bindings);
+        let made = if on_card.leaving.is_empty() { made } else { made.max(on_card.beside) };
+        let kept = self.backend.kept_bytes(&tensors_of(inputs), &BTreeSet::new()).saturating_add(made);
+        let ladder = &compiled.ladder;
+        let needs = ladder.taken(ladder.last()).saturating_add(kept);
+        let room = self.backend.room().unwrap_or(u64::MAX);
+        let nearly = needs < room.saturating_add(ladder.largest_block());
+        tracing::info!(needs_mib = needs >> 20, room_mib = room >> 20, nearly, "room for all of it beside the smallest plan");
+        Ok((needs <= room || nearly && self.backend.refused_beside.is_none_or(|refused| kept < refused), kept))
+    }
+
+    fn execute_planned(
+        &mut self,
+        graph: &OpGraph,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+        drafted: Drafted<'_>,
+        mut parent: Option<&mut AuthorSession>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
+        let planned = self.backend.tensor_store().bytes_on_device(&planned_tensors(graph, inputs));
+        let (compiled, cache_hit, key) = self.resolve_beside(graph, planned)?;
         let (ladder, graph) = (&compiled.ladder, &compiled.ladder.graph);
         let runner = self
             .runner(&key)
@@ -2239,6 +2357,7 @@ impl AuthorSession {
         drafted: Drafted<'_>,
     ) -> AuthorResult<OomStepDownRunner> {
         let in_use = tensors_of(inputs);
+        self.backend.others_stay = false;
         if matches!(drafted, Drafted::Head) {
             // As the target's step left them.
             let fit = self.running_fit;
@@ -2269,23 +2388,31 @@ impl AuthorSession {
         let room = self.step_room.unwrap_or(u64::MAX);
         let least = ladder.peak(ladder.last()).saturating_add(surviving);
         self.least_bytes = least;
+        let in_plans = planned_tensors(graph, inputs);
         let most = self.backend.tensor_bytes();
         let [all, alone] = if runner.all_fit(ladder, room, most.saturating_add(surviving).saturating_add(head)) {
             [most; 2]
         } else {
-            let all = self.backend.kept_bytes(&in_use);
+            let all = self.backend.kept_bytes(&in_use, &in_plans);
             let running = std::mem::take(&mut self.backend.running);
-            let alone = self.backend.kept_bytes(&in_use);
+            let alone = self.backend.kept_bytes(&in_use, &in_plans);
             self.backend.running = running;
             [all, alone]
         };
         let fit = least.saturating_add(all) <= room;
         let kept = if fit { all } else { alone };
+        // Blocks that a prompt's step loads for itself push out what the answer's steps read, and they load that again. A long
+        // prompt's earlier pieces would only copy more blocks for it, each of them.
+        let counted_with_head: &[_] = if for_head > 0 { &self.draft_head.weights } else { &[] };
+        let others = if self.ends_prompt { self.backend.loaded_beside(graph, counted_with_head) } else { 0 };
+        let others = Some(others).filter(|others| least.saturating_add(kept).saturating_add(*others) <= room).unwrap_or(0);
+        self.backend.others_stay = others > 0;
         let head_fits = |kept: u64| least.saturating_add(kept).saturating_add(head) <= room;
         // By the best plan for each, as the last one may have left the head its room already.
         let lacked = runner.start(ladder, room, 0).1;
-        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked), None);
-        let without = runner.first_or(counted(kept), ladder, &self.backend, room, kept + surviving, &in_use);
+        let counted = |kept: u64| ladder.start(room.saturating_sub(kept + surviving + lacked + others), None);
+        let beside = kept + surviving + others;
+        let without = runner.keeping_free(others).first_or(counted(kept), ladder, &self.backend, room, beside, &in_use);
         let mut with = counted(kept + head);
         let mut rounding = 0;
         if with > 0 && self.backend.has_weights(&self.draft_head.weights) {
@@ -2303,7 +2430,7 @@ impl AuthorSession {
             self.backend.running.retain(|id| in_use.contains(id));
         }
         self.running_fit = fit;
-        Ok(runner.keeping_free(keep_free).with_room(self.step_room))
+        Ok(runner.keeping_free(keep_free + others).with_room(self.step_room))
     }
 
     /// [`Self::count_draft_head`], once for the same two steps. `None` if the head's can't be planned.
@@ -2505,6 +2632,58 @@ mod tests {
         assert!((all..all + (8 << 20)).contains(&adapted), "adapted experts stay, and count once: {adapted} for {all}");
     }
 
+    #[test]
+    fn what_travels_with_blocks_leaves_a_steps_attention_whole() {
+        use crate::exec::graph::{AttentionMask, AttentionParams};
+        const ROWS: usize = 8192;
+        const HIDDEN: usize = 128;
+        let store = Arc::new(CheckpointWeightStore::new());
+        for name in ["to_q", "to_k", "to_v", "to_out"] {
+            for i in 0..2 {
+                let key = format!("blocks.{i}.{name}.weight");
+                store.insert_f32("model", key, [HIDDEN, HIDDEN], &vec![0.0; HIDDEN * HIDDEN]).unwrap();
+            }
+        }
+        let kept = TensorDesc::contiguous([1, ROWS, 4, HIDDEN / 4], crate::DType::F32);
+        let x = TensorDesc::contiguous([ROWS, HIDDEN], crate::DType::F32);
+        let inputs = [("x", x), ("k0", kept.clone()), ("v0", kept.clone()), ("k1", kept.clone()), ("v1", kept.clone())];
+        let graph = Net::record(&inputs, &store, |net, xs| {
+            (0..2).try_fold(xs[0], |x, i| {
+                net.block(i, "blocks", |net| {
+                    let split = |name: &str| net.reshape(net.linear(name, x, HIDDEN)?, [1, ROWS, 4, HIDDEN / 4]);
+                    let k = net.concat(&[xs[1 + 2 * i], split("to_k")?], 1)?;
+                    let v = net.concat(&[xs[2 + 2 * i], split("to_v")?], 1)?;
+                    let params =
+                        AttentionParams { heads: 4, kv_heads: 4, head_dim: HIDDEN / 4, mask: AttentionMask::Dense, scale: None };
+                    let attended = net.reshape(net.attention(split("to_q")?, k, v, params)?, [ROWS, HIDDEN])?;
+                    net.add(x, net.linear("to_out", attended, HIDDEN)?)
+                })
+            })
+        })
+        .unwrap();
+        let read = graph.inputs[1..].iter().copied().collect();
+        let graph = graph.with_in_place(read).with_room_beside();
+        assert_eq!(graph.travels.len(), 4);
+
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), make_spec(1, 25.0, 1));
+        session.rebind_weights(store);
+        let whole = session.plans_that_fit(&graph, 0).unwrap().0;
+        assert_eq!(whole.graph.nodes.len(), graph.nodes.len());
+        // Its output, and 2 MiB to spare.
+        session.spec.hw_budget.usable_vram_bytes = whole.least_bytes().unwrap() + (6 << 20);
+        let tensors = [(); 4].map(|()| session.backend_mut().import_tensor(kept.clone(), &vec![0; 4 << 20]).unwrap());
+        let (beside, _) = session.plans_that_fit(&graph, 0).unwrap();
+        assert!(beside.graph.nodes.len() > graph.nodes.len(), "beside as much of others' it doesn't");
+        // While they lie on the card, the next step takes the same plans.
+        assert_eq!([(); 2].map(|()| session.resolve_beside(&graph, 16 << 20).unwrap().1), [false, true]);
+        let bound = graph.inputs[1..].iter().copied().zip(tensors.map(ExecInput::DeviceDirect)).collect();
+        // Without its first input the step is planned, but doesn't run.
+        assert!(session.execute_planned(&graph, &bound, &BTreeMap::new(), false, Drafted::No, None).is_err());
+        let (planned, cached, _) = session.resolve_compiled(&graph).unwrap();
+        assert!(cached);
+        assert_eq!(planned.ladder.graph.nodes.len(), graph.nodes.len(), "it fits whole");
+    }
+
     const BLOCK: u64 = 4 << 20;
 
     /// A session whose model is eight blocks of [`BLOCK`] bytes, steps that read state as large as a block and run all
@@ -2579,7 +2758,7 @@ mod tests {
                 let receipt = ran.unwrap().1;
                 (receipt.step_downs, receipt.streamed_bytes_h2d_last_run / BLOCK)
             });
-            session.settle_request_keep_warm();
+            session.settle_request_keep_warm(true);
             words
         };
         assert_eq!(words(true), [(1, 3), (0, 3), (0, 3)]);

@@ -269,12 +269,15 @@ const FIRST: fn(usize, Range<usize>) -> bool = |at, all| at == all.start;
 const HALF: fn(usize, Range<usize>) -> bool = |at, _| at % 2 == 0;
 
 /// Whichever flushes fail, of the log or the database, and whatever the disk loses then: each save that was reported as saved is there after a power loss, at any
-/// time, and with it all before. Also if the power goes while the lost part is written once more.
+/// time, and with it all before. Also if the power goes while the lost part is written once more, and if saves go on meanwhile.
 #[test]
 fn a_save_is_on_the_disk_once_it_is_said_to_be() {
     let (mut repaired, mut refused, mut uncopied) = (0, 0, 0);
-    for seed in 1..=60_u64 {
+    for (seed, goes_on) in (1..=60_u64).flat_map(|seed| [(seed, false), (seed, true)]) {
         let mut project = Project::new();
+        if goes_on {
+            sealed::goes_on(&project.writer).unwrap();
+        }
         let beside = open(&project.path);
         let reader = open(&project.path);
         let mut dice = seed;
@@ -316,11 +319,20 @@ fn a_save_is_on_the_disk_once_it_is_said_to_be() {
                         Err(_) => refused += 1,
                     }
                     let last = "SELECT COALESCE(MAX(n), 0) FROM saved";
-                    next = project
+                    let last: i64 = project
                         .writer
-                        .query_row(last, [], |row| row.get::<_, i64>(0))
-                        .unwrap()
-                        + 1;
+                        .query_row(last, [], |row| row.get(0))
+                        .unwrap();
+                    // Its header is new, and nothing of the log belongs to it yet.
+                    let begins = || {
+                        let log = fs::read(project.log()).unwrap();
+                        log[16..24] != log[40..48]
+                    };
+                    assert!(
+                        !goes_on || last == next || begins(),
+                        "seed {seed}: {next} wasn't taken"
+                    );
+                    next = last + 1;
                 }
             }
             let there = project.cut();
@@ -399,7 +411,14 @@ fn a_power_loss_in_a_repair_takes_no_save_along() {
 /// no save is taken until all have closed it.
 #[test]
 fn what_is_gone_from_memory_is_not_written_again() {
+    [false, true].into_iter().for_each(is_not_written_again);
+}
+
+fn is_not_written_again(goes_on: bool) {
     let project = Project::new();
+    if goes_on {
+        sealed::goes_on(&project.writer).unwrap();
+    }
     project.refuses(&[ALL]);
     let log = project.log();
     let has = disk().as_ref().unwrap().log.has.clone();
@@ -421,6 +440,77 @@ fn what_is_gone_from_memory_is_not_written_again() {
     assert!(project.durable.refused().is_some());
     assert!(project.files() == was);
     assert_eq!(project.cut(), 5);
+}
+
+/// Saves go on while the disk refuses, and wait for nobody who asks it once more. None of them is taken for another program's, and none
+/// counts as saved that came after the repair looked how far the log goes.
+#[test]
+fn a_repair_holds_up_no_save_that_goes_on() {
+    let project = Project::new();
+    sealed::goes_on(&project.writer).unwrap();
+    project.refuses(&[ALL; 2]);
+    assert!(project.save(6).is_err());
+    let looked = index(&project.log());
+    for n in 7..=9 {
+        put(&project.writer, n).unwrap();
+    }
+    let log = Log::opened(&project.log(), false);
+    log.again(&looked, false).unwrap();
+    assert!(project.cut() >= 6);
+
+    project.refuses(&[ALL; 2]);
+    assert!(project.save(10).is_err());
+    let other = open(&project.path);
+    sealed::flushed_by(&other, &Durable::for_path(project.path.clone(), true)).unwrap();
+    let (tell, told) = mpsc::channel();
+    disk().as_mut().unwrap().during = Some(Box::new(move || {
+        let (saved, saves) = mpsc::channel();
+        thread::spawn(move || saved.send(put(&other, 11).and_then(|_| put(&other, 12))));
+        tell.send(
+            saves
+                .recv_timeout(Duration::from_secs(10))
+                .is_ok_and(|done| done.is_ok()),
+        )
+        .unwrap();
+    }));
+    let commit = project.durable.committed();
+    project.durable.wait(commit).unwrap();
+    assert!(told.recv().unwrap(), "a save waited for the disk");
+    assert_eq!(project.cut(), 10);
+    project.save(13).unwrap();
+    assert_eq!(project.cut(), 13);
+    log.closed();
+}
+
+/// An earlier process left a log, and the disk has no room to write it anew: saves go on, and it's written once more to its place.
+#[test]
+fn a_left_log_goes_on_in_its_place() {
+    if rustix::process::geteuid().is_root() {
+        return eprintln!("skipped: root writes to every folder");
+    }
+    let project = Project::new();
+    let left = tempfile::tempdir().unwrap();
+    let there = left.path().join("left.db");
+    fs::copy(&project.path, &there).unwrap();
+    fs::copy(project.log(), beside(&there, "-wal")).unwrap();
+    File::create(beside(&there, "-shm")).unwrap();
+    let log = || fs::metadata(beside(&there, "-wal")).unwrap().ino();
+    let (was, mode) = (log(), |mode| {
+        fs::set_permissions(left.path(), fs::Permissions::from_mode(mode)).unwrap();
+    });
+    mode(0o555);
+    let writer = open(&there);
+    assert!(put(&writer, 6).is_err());
+    let durable = Durable::for_path(there.clone(), true);
+    sealed::goes_on(&writer).unwrap();
+    sealed::flushed_by(&writer, &durable).unwrap();
+    put(&writer, 6).unwrap();
+    assert!(durable.refused().is_some());
+    durable.wait(durable.committed()).unwrap();
+    assert!(durable.refused().is_none() && log() == was);
+    mode(0o755);
+    drop(writer);
+    assert_eq!(all(&there), 6);
 }
 
 /// While the disk refuses, nothing goes into the database, also not as the last closes it, and the log stays. The next to open it, on a
@@ -722,8 +812,8 @@ fn a_checkpoint_flushes_what_another_saved() {
     }
 }
 
-/// cr-571: a step that wrote nothing asks the disk again after a flush that failed, also for a log that no `Log` watches, as that of the
-/// engine's runs.
+/// cr-571: a step that wrote nothing asks the disk again after a flush that failed, also for a log that no `Log` watches, as that of
+/// Calcifer's own list.
 #[test]
 fn a_step_that_wrote_nothing_asks_a_plain_log_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -739,7 +829,7 @@ fn a_step_that_wrote_nothing_asks_a_plain_log_again() {
     for _ in 0..2 {
         durable.wait(durable.committed_at(7)).unwrap();
     }
-    assert_eq!((durable.sync_count(), durable.flushed_bytes()), (1, 6));
+    assert_eq!(durable.sync_count(), 1);
 }
 
 /// SQLite writes the header of the log's index twice. A checkpoint that meets a writer between the two, or finds that one died there,

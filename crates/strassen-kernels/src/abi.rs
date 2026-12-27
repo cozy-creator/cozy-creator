@@ -235,9 +235,6 @@ impl From<SidecarError> for crate::Error {
     }
 }
 
-/// Legacy C-ABI version probe signature (`kernels_abi_version`).
-pub type FnCozyKernelsAbiVersion = unsafe extern "C" fn() -> u32;
-
 /// CUDA Driver result code (`0 == CUDA_SUCCESS`).
 pub type CuResult = c_int;
 /// Opaque CUDA stream handle (`CUstream`).
@@ -255,8 +252,8 @@ include!(concat!(env!("OUT_DIR"), "/abi_generated.rs"));
 const _: () = assert!(SIDECAR_ABI_VERSION == 4);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0);
 const _: () = assert!(SIDECAR_SCHEMA_HASH != 0x62b371fdd186e5fc);
-const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 254);
-const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 254);
+const _: () = assert!(KERNEL_TABLE_SLOT_COUNT == 229);
+const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT == 229);
 const _: () = assert!(EXPECTED_MANIFEST_KERNEL_COUNT as usize == KERNEL_TABLE_SLOT_COUNT);
 
 /// Safe owned capability record for one kernel entry parsed from a loaded sidecar's
@@ -1301,7 +1298,6 @@ impl KernelSidecarBundle {
                 && a.scale_f32_inplace.is_some()
                 && a.clamp_f32_inplace.is_some()
                 && a.silu_f32.is_some()
-                && a.pad_1d_replicate.is_some()
                 && a.kaiser_sinc_resample1d_f32.is_some()
         })
     }
@@ -1315,15 +1311,6 @@ impl KernelSidecarBundle {
                 .vae_3d
                 .as_ref()
                 .is_some_and(|v| v.zero_center_rms_norm_f32.is_some())
-    }
-
-    #[inline]
-    pub fn has_situ_ops(&self) -> bool {
-        self.elementwise.as_ref().is_some_and(|e| {
-            e.clamp_bf16_inplace.is_some()
-                && e.situ_bf16.is_some()
-                && e.sigmoid_mul_bf16.is_some()
-        })
     }
 
     #[inline]
@@ -1345,7 +1332,6 @@ impl KernelSidecarBundle {
         self.cudnn.as_ref().is_some_and(|c| {
             c.conv3d_workspace_bytes.is_some()
                 && c.conv3d_ndhwc_bf16.is_some()
-                && c.conv3d_ndhwc_f32.is_some()
                 && c.conv3d_bf16_ex.is_some()
                 && c.conv3d_f32_ex.is_some()
         })
@@ -1365,20 +1351,6 @@ impl KernelSidecarBundle {
         self.cudnn
             .as_ref()
             .is_some_and(|c| c.sdpa_causal_bf16.is_some())
-    }
-
-    #[inline]
-    pub fn has_row_softmax_bf16(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.row_softmax_bf16.is_some())
-    }
-
-    #[inline]
-    pub fn has_row_softmax_f16(&self) -> bool {
-        self.elementwise
-            .as_ref()
-            .is_some_and(|e| e.row_softmax_f16.is_some())
     }
 
     #[inline]
@@ -1660,7 +1632,7 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
     fn generated_kernel_table_and_abi_structs_match_v4_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 4);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 254);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 229);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + size_of::<*const StrassenKernelManifest>()
@@ -1766,7 +1738,6 @@ __attribute__((visibility(\"default\"))) const FakeKernelTable* kernel_table(voi
         assert!(missing_slots.contains(&"strassen_ggml_kv_scatter"));
         assert!(missing_slots.contains(&"strassen_ggml_rms_norm_q8_1"));
         assert!(missing_slots.contains(&"strassen_moe_weighted_sum_f32"));
-        assert!(missing_slots.contains(&"strassen_ple_gather_conv_f32"));
         assert!(missing_slots.contains(&"residual_rms_norm_adaln_quantize_int8"));
         assert!(missing_slots.contains(&"rms_norm_adaln_quantize_int8"));
         assert!(missing_slots.contains(&"ck_block_sparse_attention_int8_mma"));
@@ -3105,18 +3076,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         let ck_src = std::fs::read_to_string(manifest_dir.join("csrc/shims/comfy_kitchen.cu"))
             .expect("read comfy_kitchen.cu");
-        assert!(ck_src.contains("const int raw_sink_k = (sink_k_tokens > 0) ? ceil_div_i32(sink_k_tokens, 64) : 0;"));
-        assert!(ck_src.contains("const int sink_end = (raw_sink_k < num_k_blk) ? raw_sink_k : num_k_blk;"));
         assert!(ck_src.contains("const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;"));
         assert!(ck_src.contains("const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;"));
-
-        let sel_src = std::fs::read_to_string(
-            manifest_dir.join("csrc/custom/block_sparse_select.cu"),
-        )
-        .expect("read block_sparse_select.cu");
-        assert!(sel_src.contains("const bool q0_sink = qi0_active && (qi0 < sink_q_end_blk);"));
-        assert!(sel_src.contains("const bool q1_sink = qi1_active && (qi1 < sink_q_end_blk);"));
-        assert!(sel_src.contains("const bool k_sink = (j < sink_k_end_blk);"));
-        assert!(sel_src.contains("if (q0_sink || k_sink || near0) {"));
     }
 }
