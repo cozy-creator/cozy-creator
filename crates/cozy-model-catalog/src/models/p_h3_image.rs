@@ -3,7 +3,7 @@
 use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec};
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, KEEP_SIZE_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON,
     OPT_FLOAT_TYPE_JSON, quantize_entrypoint, weights_output,
 };
 
@@ -19,7 +19,7 @@ pub struct GenerateInput {
     pub seed: Option<u64>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    #[cozy(default = false, hidden, extra_json = crate::shared::keep_size_json!(16, 8192, 4))]
     pub keep_size: bool,
 }
 

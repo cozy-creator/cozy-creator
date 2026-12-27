@@ -794,9 +794,11 @@ fn image_request(i: &ImageInput) -> ImageDitRequestInput {
 
 /// The canvas of an edit and the size it's given back at. As in `pipeline_ideogram4_6.py`, the picture is made in the shape the
 /// reference is stretched to and stretched back to the source's own, so that it lies on its source: at the source's size, or
-/// at about `megapixels` if they're given. One that keeps its size is given back at its own even then, and made larger only for a tenth more.
+/// at about `megapixels` if they're given. One that keeps its size is given back at its own even then, and made larger only for a tenth
+/// more; not one that's larger than the model makes.
 fn edit_sizes(source: (u32, u32), megapixels: Option<f64>, keep_size: bool) -> strassen_model::Result<((u32, u32), (u32, u32))> {
     let reference = snap_reference_size(source.0, source.1);
+    let keep_size = keep_size && u64::from(source.0) * u64::from(source.1) <= IDEOGRAM46_MAX_IMAGE_PIXELS;
     let larger = |megapixels: &f64| megapixels * BINARY_MEGAPIXEL > f64::from(source.0) * f64::from(source.1) * 1.1;
     let (canvas, output) = match megapixels.filter(|megapixels| !keep_size || larger(megapixels)) {
         None => (reference, source),
@@ -1346,6 +1348,8 @@ mod tests {
             let hints = edit((1920, 1080), megapixels, true).unwrap();
             assert_eq!((canvas(&hints), (hints.output_meta.width, hints.output_meta.height)), (painted, (1920, 1080)), "{megapixels:?}");
         }
+        let hints = edit((6000, 4000), Some(16.0), true).unwrap();
+        assert_eq!((hints.output_meta.width, hints.output_meta.height), (4992, 3328), "at its largest");
         for source in [(1920, 1080), (1080, 1350), (1000, 750), (800, 600), (4000, 3000), (1170, 2532), (3000, 520)] {
             let seen = snap_reference_size(source.0, source.1);
             for megapixels in [None, Some(1.0), Some(2.0), Some(4.0), Some(16.0)] {
@@ -1397,6 +1401,17 @@ mod tests {
                 IDEOGRAM46_DEFAULT_MEGAPIXELS,
             )
         );
+    }
+
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        let largest = IDEOGRAM46_MAX_IMAGE_PIXELS as f64 / strassen_media::BINARY_MEGAPIXEL;
+        for field in IDEOGRAM46_SPEC.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+            let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+            let said = &said["keeps"];
+            assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(largest), Some(WEBP_VP8L_MAX_DIMENSION.into()), None));
+        }
     }
 
     #[test]

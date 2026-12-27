@@ -1050,7 +1050,7 @@ pub(crate) fn apply_read(payload: &mut Map<String, Value>, read: &BTreeMap<Strin
     let free = |name: &String, read: &Chosen| !read.value.is_null() && !explicit.contains(name) && !(framed && name == "aspect_ratio");
     let applied: BTreeMap<_, _> = read.iter().filter(|(name, read)| free(name, read)).map(|(name, read)| (name.clone(), read.clone())).collect();
     payload.extend(applied.iter().map(|(name, read)| (name.clone(), read.value.clone())));
-    if applied.values().any(|read| read.original.is_some()) {
+    if applied.values().any(Chosen::keeps_size) {
         payload.insert(KEEP_SIZE.into(), json!(true));
     }
     applied

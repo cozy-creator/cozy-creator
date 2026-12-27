@@ -1044,7 +1044,7 @@ mod tests {
         let mut staged = StagedInputs::new();
         staged.insert(ResolvedStagedMedia::from_path(digest.clone(), MediaKind::Image, path));
 
-        let sizes = json!([{"name": "aspect_ratio", "type": "aspect_ratio", "min_ratio": 0.25, "max_ratio": 4.0}, {"name": "megapixels", "type": "float", "min": 1.0, "max": 4.0, "keeps_size": true}]);
+        let sizes = json!([{"name": "aspect_ratio", "type": "aspect_ratio", "min_ratio": 0.25, "max_ratio": 4.0}, {"name": "megapixels", "type": "float", "min": 1.0, "max": 4.0, "keeps_size": {"megapixels": 4, "side": 4096}}]);
         let ask = |prompt: &str, unset: &Value, answer: Value| {
             let request = json!({"prompt": prompt, "target_model": "qwen-image-2/image", "images": [digest], "inferable_params": unset,
                 "media": [{"slot": 1, "role": "edit", "kind": "image", "label": "<image1>", "asset": digest}]});

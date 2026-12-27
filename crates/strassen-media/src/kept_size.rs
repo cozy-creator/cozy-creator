@@ -34,14 +34,12 @@ impl KeptSize {
         let asked = Some(megapixels.min(makes.max_megapixels)).filter(|asked| *asked > area(source) * 1.1).unwrap_or(0.0);
         let scale = (asked.max(makes.min_megapixels) / area(source)).sqrt().max(f64::from(makes.min_side) / f64::from(width.min(height))).max(1.0);
         let fits = |kept: &Self| area(kept.canvas) <= makes.max_megapixels && kept.canvas.0.max(kept.canvas.1) <= makes.max_side;
+        let steps = |scale: f64, round: fn(f64) -> f64| {
+            let step = |side: u32| (round(f64::from(side) * scale / f64::from(grid)) as u32).max(1) * grid;
+            Some(Self { source, given: source, canvas: (step(width), step(height)) }).filter(fits)
+        };
         match fit {
-            Fit::Stretch => {
-                let steps = |round: fn(f64) -> f64| {
-                    let step = |side: u32| (round(f64::from(side) * scale / f64::from(grid)) as u32).max(1) * grid;
-                    Some(Self { source, given: source, canvas: (step(width), step(height)) }).filter(fits)
-                };
-                steps(f64::round_ties_even).or_else(|| steps(f64::floor))
-            }
+            Fit::Stretch => steps(scale, f64::round_ties_even).or_else(|| steps(scale, f64::floor)),
             // The margin goes up to whole steps, and the canvas is that times a simple fraction. So both have the very same shape.
             Fit::Margin => {
                 let made = |parts: u32, times: u32| {
@@ -54,8 +52,14 @@ impl KeptSize {
                 let by_area = |a: &Self, b: &Self| area(a.canvas).total_cmp(&area(b.canvas));
                 (1..=4).map(|parts| made(parts, least(parts))).filter(fits).min_by(by_area)
                     .or_else(|| (1..=4).flat_map(|parts| (parts..least(parts)).map(move |times| made(parts, times))).filter(fits).max_by(by_area))
+                    // Just under the most, and over it with a margin: the whole picture goes down to the steps instead.
+                    .or_else(|| steps(1.0, f64::floor).map(|kept| Self { given: kept.canvas, ..kept }))
             }
         }
+    }
+
+    fn has_margin(&self) -> bool {
+        self.given.0 >= self.source.0 && self.given.1 >= self.source.1
     }
 
     fn margin(&self) -> (u32, u32) {
@@ -70,6 +74,10 @@ impl KeptSize {
         if self.given == self.source {
             return Ok(rgba);
         }
+        if !self.has_margin() {
+            let [from, to] = [self.source, self.given].map(|(width, height)| (width as usize, height as usize));
+            return resize_lanczos_rgba8_premultiplied(&rgba, from.0, from.1, to.0, to.1, RoundingMode::TiesToEven);
+        }
         let (left, top) = self.margin();
         let widest = (self.given.0 - self.source.0 - left).max(self.given.1 - self.source.1 - top);
         let mode = if size.0.min(size.1) > widest { PadMode::Reflect } else { PadMode::Symmetric };
@@ -78,7 +86,8 @@ impl KeptSize {
 
     /// What the model made on its canvas, of `CHANNELS` bytes a pixel, as large as the picture and lying on it.
     pub fn bring_back<const CHANNELS: usize>(&self, made: Vec<u8>) -> Result<Vec<u8>> {
-        let [from, to, (width, height)] = [self.canvas, self.given, self.source].map(|(width, height)| (width as usize, height as usize));
+        let given = if self.has_margin() { self.given } else { self.source };
+        let [from, to, (width, height)] = [self.canvas, given, self.source].map(|(width, height)| (width as usize, height as usize));
         if made.len() != from.0 * from.1 * CHANNELS {
             return Err(MediaError::Geometry(format!("{} bytes aren't {}x{} pixels of {CHANNELS}", made.len(), from.0, from.1)));
         }
@@ -139,11 +148,13 @@ mod tests {
         assert_eq!(plan((1920, 1080), &H3, 4.0, Fit::Stretch), Some(((1920, 1080), (2720, 1536))));
         assert_eq!(plan((1365, 911), &AspectGridSpec { min_megapixels: 0.0, ..H3 }, 0.0, Fit::Stretch), Some(((1365, 911), (1376, 896))));
 
+        // 3.997 megapixels, and over 4 with a margin.
+        assert_eq!(plan((2364, 1773), &KLEIN, 4.0, Fit::Margin), Some(((2352, 1760), (2352, 1760))));
         // The nearest steps would be over the most it makes.
         assert_eq!(plan((1500, 950), &H3, 20.0, Fit::Stretch), Some(((1500, 950), (5728, 3616))));
 
         // Resized there and back, each line is where it was.
-        for (source, makes, megapixels, fit) in [((1920, 1080), &H3, 4.0, Fit::Stretch), ((1365, 911), &H3, 4.0, Fit::Stretch), ((1365, 911), &KLEIN, 2.0, Fit::Margin)] {
+        for (source, makes, megapixels, fit) in [((1920, 1080), &H3, 4.0, Fit::Stretch), ((1365, 911), &H3, 4.0, Fit::Stretch), ((1365, 911), &KLEIN, 2.0, Fit::Margin), ((2364, 1773), &KLEIN, 4.0, Fit::Margin)] {
             let kept = KeptSize::plan(source, makes, megapixels, fit).unwrap();
             let [from, to] = [kept.given, kept.canvas].map(|(width, height)| (width as usize, height as usize));
             let given = kept.give(grid(source), source).unwrap();

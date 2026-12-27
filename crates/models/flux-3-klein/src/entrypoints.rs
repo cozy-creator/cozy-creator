@@ -1078,6 +1078,17 @@ mod tests {
         )
     }
 
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        let own = crate::layout::FLUX3_CANVAS.makes();
+        for field in FLUX3_KLEIN_SPEC.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+            let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+            let said = &said["keeps"];
+            assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(own.max_megapixels), Some(own.max_side.into()), Some(own.max_aspect)));
+        }
+    }
+
     #[test]
     fn entrypoints_register_with_real_wire_schema_hashes_and_executable_descriptors() {
         let pkg = package();

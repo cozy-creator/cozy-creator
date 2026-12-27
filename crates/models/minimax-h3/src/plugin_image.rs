@@ -941,6 +941,22 @@ mod tests {
         }
     }
 
+    /// The box promises "same size as the original" by what the field says.
+    #[test]
+    fn the_catalogue_says_whose_size_is_kept() {
+        for (spec, own) in [
+            (&MINIMAX_H3_IMAGE_SPEC, MinimaxH3ImageConfig::canonical().aspect_grid_spec()),
+            (&cozy_model_catalog::models::p_h3_image::SPEC, crate::p_h3_image::PH3ImageConfig::canonical().aspect_grid_spec()),
+        ] {
+            assert_eq!(own.min_aspect.recip(), own.max_aspect);
+            for field in spec.entrypoints.iter().flat_map(|function| function.fields).filter(|field| field.name == "keep_size") {
+                let said: serde_json::Value = serde_json::from_str(field.extra_json.unwrap()).unwrap();
+                let said = &said["keeps"];
+                assert_eq!((said["megapixels"].as_f64(), said["side"].as_f64(), said["ratio"].as_f64()), (Some(own.max_megapixels), Some(own.max_side.into()), Some(own.max_aspect)));
+            }
+        }
+    }
+
     #[test]
     fn resolve_h3_image_vae_components_prefers_companion_slots_and_separates_warm_keys() {
         let dir = tempfile::tempdir().unwrap();

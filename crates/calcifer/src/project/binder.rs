@@ -874,7 +874,7 @@ impl<'a> Binder<'a> {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
-        if self.bound.inferred_params.values().any(|read| read.original.is_some()) {
+        if self.bound.inferred_params.values().any(Chosen::keeps_size) {
             self.bound.payload.insert(api::param_inference::KEEP_SIZE.to_owned(), json!(true));
         }
         self.bind_inline()?;

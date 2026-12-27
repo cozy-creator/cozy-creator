@@ -11,7 +11,7 @@ use cozy_plugin_spec::{
 use serde_json::Value;
 
 use crate::shared::{
-    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, KEEP_SIZE_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
+    EDIT_FRAME_TYPE_JSON, EditFrame, IMAGE_RESULT_JSON, OPT_FLOAT_TYPE_JSON, OPT_INT_TYPE_JSON,
 };
 
 const KLEIN_PROMPT_TYPE_JSON: &str = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<ref_image_{i}>\",\"when\":\"size(request.boxes) > 0 || (request.regions != null && size(request.regions) > 0)\"},{\"as\":\"image {n}\"}],\"max\":10,\"promote_edit_to_front\":true}}";
@@ -39,7 +39,7 @@ pub struct GenerateInput {
     pub negative_prompt: Option<String>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    #[cozy(default = false, hidden, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
     pub keep_size: bool,
 }
 
@@ -61,7 +61,7 @@ pub struct GenerateTurboInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    #[cozy(default = false, hidden, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
     pub keep_size: bool,
 }
 
@@ -83,7 +83,7 @@ pub struct ImageInput {
     pub regions: Option<Vec<Value>>,
     #[cozy(advanced, hidden, type_json = EDIT_FRAME_TYPE_JSON)]
     pub edit_frame: Option<EditFrame>,
-    #[cozy(default = false, hidden, extra_json = KEEP_SIZE_JSON)]
+    #[cozy(default = false, hidden, extra_json = crate::shared::keep_size_json!(4, 4096, 16))]
     pub keep_size: bool,
 }
 
