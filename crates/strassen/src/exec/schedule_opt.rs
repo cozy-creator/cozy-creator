@@ -1609,7 +1609,7 @@ pub(super) fn plan_analyzed_range(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::exec::check::{CheckError, verify_schedule};
     use crate::exec::graph::{GraphBuilder, PrecisionReq, TensorDesc, WeightRef};
@@ -1646,7 +1646,7 @@ mod tests {
         compile_cuda_ladder(graph).primary().expect("primary plan").clone()
     }
 
-    fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
+    pub(in crate::exec) fn compile_cuda_ladder(graph: &OpGraph) -> crate::exec::planner::PlanLadder {
         compile_cuda_ladder_within(graph, &big_budget())
     }
 
