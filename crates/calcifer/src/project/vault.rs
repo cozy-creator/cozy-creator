@@ -3149,7 +3149,7 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         crate::events::project_closed(&project.id);
     }
     // Its index row and local's records of it go at once, as for any project whose folder is gone (cl-1031).
-    if let Err(e) = super::let_go(api, std::slice::from_ref(&id)) {
+    if let Err(e) = super::let_go(api, &[(id.clone(), root.to_owned())]) {
         tracing::warn!("a project whose folder is gone stays in the index until the next start: {e}");
     }
     LOCK_NEXT.lock().expect("lock next").remove(root);

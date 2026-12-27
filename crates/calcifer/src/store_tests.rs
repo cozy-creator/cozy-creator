@@ -544,7 +544,7 @@ fn a_deletion_cut_short_is_finished_at_the_next_start() {
     reader.query_row("SELECT count(*) FROM projects", [], |row| row.get::<_, i64>(0)).unwrap();
     let no_vacuum = |auth: AuthContext<'_>| if matches!(auth.action, AuthAction::Attach { .. }) { Authorization::Deny } else { Authorization::Allow };
     store.writer.lock().unwrap().authorizer(Some(no_vacuum)).unwrap();
-    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    store.projects_gone(&[("the-projects-id".into(), film.into())]).unwrap();
     assert_eq!((owed(&store), left("live")), (true, 4));
     killed("live", "deleted");
     // As one from before this was noted.
@@ -640,7 +640,7 @@ fn a_deletion_makes_no_other_file() {
         std::iter::from_fn(|| events.next().ok().map(|event| event.file_name().unwrap().to_string_lossy().into_owned()))
             .filter(|name| !["state.db", "state.db-wal", "state.db-shm"].contains(&name.as_str())).collect::<std::collections::BTreeSet<_>>()
     };
-    store.projects_gone(&["the-projects-id".into()]).unwrap();
+    store.projects_gone(&[("the-projects-id".into(), "/projects/film".into())]).unwrap();
     assert_eq!(others(), Default::default());
     // One that keeps its temporary data in files is seen here.
     Connection::open(&at).unwrap().execute_batch("PRAGMA temp_store = FILE; VACUUM").unwrap();

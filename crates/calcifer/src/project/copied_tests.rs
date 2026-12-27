@@ -1344,3 +1344,52 @@ async fn files_are_sent_to_a_moved_project_and_to_the_copy_in_its_place() {
         off(&api).await;
     }
 }
+
+/// A look at the known projects misses the folder of one that's moved, and ends only after it was opened where it is now. It stays known by its
+/// id. Once its folder is gone from there too, it isn't.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_project_stays_known_though_an_earlier_look_missed_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let (was, now) = (project(&temp.path().join("film"), "looked-at"), temp.path().join("moved"));
+    let api = computer(temp.path());
+    drop(api.projects.store(&api, was.to_str().unwrap()).await.unwrap());
+    let looked_at: Vec<_> = api.calcifer.store().known_projects().unwrap().into_iter().map(|entry| (entry.id, entry.path)).collect();
+    assert_eq!(looked_at, [("looked-at".to_owned(), was.clone())]);
+    std::fs::rename(&was, &now).unwrap();
+    drop(api.projects.store(&api, now.to_str().unwrap()).await.unwrap());
+    assert!(!let_go(&api, &looked_at).unwrap());
+    let found = async || api.projects.store(&api, "looked-at").await.map(|store| store.project_id().to_owned()).map_err(|why| why.code.to_string());
+    assert_eq!(found().await, Ok("looked-at".to_owned()));
+    std::fs::rename(&now, &was).unwrap();
+    assert_eq!(found().await, Err("project_unknown".to_owned()));
+    off(&api).await;
+}
+
+/// The same with looks that go on all the while, from another thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_moved_again_and_again_stays_known() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut at = project(&temp.path().join("film"), "moved-often");
+    let api = computer(temp.path());
+    drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looks: Vec<_> = (0..3).map(|_| {
+        let (api, over) = (api.clone(), over.clone());
+        std::thread::spawn(move || while !over.load(std::sync::atomic::Ordering::Relaxed) { indexed(&api).unwrap(); })
+    }).collect();
+    let mut lost = vec![];
+    for round in 0..40 {
+        let next = temp.path().join(format!("moved_{round}"));
+        std::fs::rename(&at, &next).unwrap();
+        at = next;
+        drop(api.projects.store(&api, at.to_str().unwrap()).await.unwrap());
+        for _ in 0..20 {
+            if api.projects.store(&api, "moved-often").await.is_err() { lost.push(round); break; }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
+    over.store(true, std::sync::atomic::Ordering::Relaxed);
+    looks.into_iter().for_each(|look| look.join().unwrap());
+    assert!(lost.is_empty(), "unknown after its moves {lost:?}");
+    off(&api).await;
+}

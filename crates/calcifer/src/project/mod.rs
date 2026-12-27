@@ -825,7 +825,10 @@ pub(crate) fn readable(api: &Api, id: &str) -> bool {
 /// Where project `id` was, if its folder is gone: it leaves the index as `indexed` lets it go. None while it's there, or can't be told.
 pub(crate) fn gone(api: &Api, id: &str) -> Option<PathBuf> {
     match api.calcifer.store().known_project(id) {
-        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => let_go(api, std::slice::from_ref(&entry.id)).ok().map(|()| entry.path),
+        Ok(Some(entry)) if !vault::keeps_index(&entry.path) => {
+            let gone = (entry.id, entry.path);
+            let_go(api, std::slice::from_ref(&gone)).is_ok_and(|left| left).then_some(gone.1)
+        }
         _ => None,
     }
 }
@@ -839,11 +842,12 @@ pub(crate) fn nowhere(store: &crate::store::Store, id: &str) -> bool {
 
 /// Projects whose folders are gone (deleted, moved, on a drive that isn't there) leave this computer (cl-1031): Calcifer keeps only
 /// where each was, its runs' routes go, and the local machine retires every record of it: now, as its last run there ends, or, when it isn't running, as it
-/// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db.
-fn let_go(api: &Api, ids: &[String]) -> Result<(), Error> {
-    api.calcifer.store().projects_gone(ids).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
-    went(api, ids);
-    Ok(())
+/// starts. Everything of value is in the folder: opened again from it, a project registers again from its own project.db. Each of `gone` is a
+/// project's id and the folder that isn't there; one opened somewhere else meanwhile stays. Whether all of them left.
+fn let_go(api: &Api, gone: &[(String, PathBuf)]) -> Result<bool, Error> {
+    let left = api.calcifer.store().projects_gone(gone).map_err(|e| Error::internal("calcifer_store", e.to_string()))?;
+    went(api, &left);
+    Ok(left.len() == gone.len())
 }
 
 /// Projects `ids` aren't where their folders were: what Calcifer follows of them there goes, and the local machine is told.
@@ -872,8 +876,9 @@ fn indexed(api: &Api) -> Result<Vec<crate::state::KnownProject>, Error> {
         }
     }).map(|entry| entry.id.clone()).collect();
     let (mut here, gone): (Vec<_>, Vec<_>) = known.into_iter().partition(|entry| stuck.contains(&entry.id) || vault::keeps_index(&entry.path));
-    if !gone.is_empty() {
-        let_go(api, &gone.into_iter().map(|entry| entry.id).collect::<Vec<_>>())?;
+    // One that was moved and opened there since this began is looked for again, where it is now.
+    if !gone.is_empty() && !let_go(api, &gone.into_iter().map(|entry| (entry.id, entry.path)).collect::<Vec<_>>())? {
+        return indexed(api);
     }
     // An earlier Calcifer may have opened one of its own folders: its row stays, unlisted and unopened.
     here.retain(|entry| !own_folder(&entry.path));

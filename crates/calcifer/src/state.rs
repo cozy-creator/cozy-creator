@@ -292,15 +292,19 @@ impl Store {
     }
 
     /// These left the index: their folders are gone (cl-1031). Only where each was stays, as a locked project's folder does: not its
-    /// id, code or KEY-N names (`erase`). Opened again from its folder, it registers again from its own project.db.
-    pub(crate) fn projects_gone(&self, ids: &[String]) -> Result<()> {
+    /// id, code or KEY-N names (`erase`). Opened again from its folder, it registers again from its own project.db. Each with the folder that
+    /// was looked for: one opened somewhere else since then stays. Answers the ids of those that left.
+    pub(crate) fn projects_gone(&self, gone: &[(String, PathBuf)]) -> Result<Vec<String>> {
+        let mut left = vec![];
         self.erase(|tx| {
             let mut paths = tx.prepare("SELECT path FROM projects WHERE id = ?1")?;
-            for id in ids {
+            for (id, was) in gone {
                 let path = match self.unlocked_by(|one| one.id == *id) {
                     Some(one) => Some(one.path),
                     None => paths.query_row([id], |row| row.get::<_, String>(0)).optional()?,
                 };
+                if path.as_ref().is_some_and(|path| folder(Path::new(path)) != folder(was)) { continue; }
+                left.push(id.clone());
                 let Some(path) = path else { continue };
                 tx.execute("DELETE FROM projects_gone WHERE path = ?1", [&path])?;
                 tx.execute("INSERT INTO projects_gone (id, code, path) VALUES (?1, '', ?2)", params![handle("gone"), path])?;
@@ -310,8 +314,8 @@ impl Store {
             }
             Ok(())
         })?;
-        self.unlocked().retain(|one| !ids.contains(&one.id));
-        Ok(())
+        self.unlocked().retain(|one| !left.contains(&one.id));
+        Ok(left)
     }
 
     /// `id`, called `name`, in `path`, opened at `used_at_ms` (none: when it was last, or now if it's new here); whether it was walking stands.
