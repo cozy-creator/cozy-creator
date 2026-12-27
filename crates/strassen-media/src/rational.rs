@@ -16,6 +16,13 @@ pub struct Rational {
     den: i64,
 }
 
+impl Default for Rational {
+    #[inline]
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
 impl Rational {
     pub const ZERO: Self = Self { num: 0, den: 1 };
     pub const ONE: Self = Self { num: 1, den: 1 };

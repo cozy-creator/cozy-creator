@@ -17,6 +17,20 @@ pub const DIVIDER: &str = "_/prompt-enhancer/divide";
 /// Every go after the first is told that it's none of its own.
 const GOES_ON: &str = "The same take goes on without a cut. ";
 
+/// Deterministically derive a distinct per-segment seed for `go_idx` from `base_seed` (`cr-710`):
+/// segment `0` keeps `base_seed` verbatim, while `go_idx > 0` mixes `(base_seed, go_idx)` via
+/// SplitMix64 masked to JS/i64-safe 53-bit positive integers so segments 2..N never reuse
+/// identical initial Gaussian noise tensors.
+pub fn segment_seed(base_seed: u64, go_idx: usize) -> u64 {
+    if go_idx == 0 {
+        return base_seed;
+    }
+    let mut z = base_seed.wrapping_add((go_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) & ((1u64 << 53) - 1)
+}
+
 /// What holds in the whole shot, as Qwen4 wrote it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -275,7 +289,13 @@ impl Goes {
     /// The go in hand as it's sent, and the files it reads. `latents`: its machine can have what the last go left.
     pub fn go(&self, latents: bool) -> (Map<String, Value>, Vec<v1::InputFile>, String) {
         let (mut payload, last) = (self.asked.clone(), self.made.last());
-        let end = self.ends[self.made.len().min(self.ends.len() - 1)];
+        let go_idx = self.made.len();
+        if go_idx > 0
+            && let Some(base_seed) = payload.get("seed").and_then(Value::as_u64)
+        {
+            payload.insert("seed".into(), json!(segment_seed(base_seed, go_idx)));
+        }
+        let end = self.ends[go_idx.min(self.ends.len() - 1)];
         let frames = match last {
             None => end,
             // What it adds is whole steps of the model's.
@@ -436,4 +456,30 @@ fn filled(template: &str, of: impl Fn(&str) -> String) -> String {
         if said { out.to_owned() } else { format!("{out} N/A") }
     };
     template.lines().map(line).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    #[test]
+    fn segment_seed_keeps_base_on_go_0_and_is_distinct_deterministic_and_js_safe() {
+        for base in [0u64, 7, 42, (1u64 << 53) - 1] {
+            assert_eq!(segment_seed(base, 0), base);
+            let mut seen = BTreeSet::new();
+            for go_idx in 0..16 {
+                let s = segment_seed(base, go_idx);
+                assert_eq!(s, segment_seed(base, go_idx), "must be deterministic");
+                if go_idx > 0 {
+                    assert!(s < (1u64 << 53), "derived seed {s} must stay in 53-bit JS/i64 range");
+                }
+                assert!(
+                    seen.insert(s),
+                    "duplicate derived seed {s} for base={base} at go_idx={go_idx}"
+                );
+            }
+        }
+    }
 }

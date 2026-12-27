@@ -438,6 +438,33 @@ pub fn fl2va_text(text: &str) -> String {
     fl2va_prompt(text, false, false, 0.0)
 }
 
+/// Format a reference-free Ref2VA continuation / retake prompt (`cr-710`):
+/// normalizes Cozy `[section]` / `integrated_multimodal_description:` headers into canonical
+/// Ref2VA sections, ensures `non_diegetic_music:\nN/A`, synthesizes
+/// `summary:\n[video continuation]` (or `[video continuation + keyframe completion]` when
+/// `keyframes` is `true`, preserving any author-supplied task tag), and wraps unheaded prose
+/// under `detailed_description:`.
+pub fn ref2va_continuation_prompt(text: &str, keyframes: bool) -> String {
+    let mut work = fill_sections(&normalize_prompt_headers(text), &[("non_diegetic_music", "N/A")]);
+    let tag = if keyframes {
+        "video continuation + keyframe completion"
+    } else {
+        "video continuation"
+    };
+    let summary = parse_sections(&work).get("summary").copied();
+    if let Some(sum) = summary {
+        let trimmed = work[sum.body_start..sum.body_end].trim_start();
+        if trimmed.is_empty() {
+            work.insert_str(sum.body_start, &format!("\n[{tag}]"));
+        } else if !has_summary_tasks(trimmed) {
+            work.insert_str(sum.body_end - trimmed.len(), &format!("[{tag}] "));
+        }
+        return work;
+    }
+    let summary_tag = format!("[{tag}]");
+    fill_sections(&work, &[("summary", summary_tag.as_str())])
+}
+
 /// Bind prompt references deterministically to H3 tensor slots (`<Picture N>` / `<Video N>` /
 /// `<Audio N>`) and synthesize the canonical 6-section Ref2VA prompt (or base prompt when no
 /// visual references remain).
@@ -1631,5 +1658,37 @@ detailed_description:
         assert!(guide.contains("20–30 words"));
         assert!(guide.contains("34–48 words"));
         assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
+    }
+
+    #[test]
+    fn ref2va_continuation_prompt_synthesizes_summary_and_wraps_prose() {
+        // 1. Plain unheaded prose -> summary:[video continuation] + detailed_description: + non_diegetic_music:N/A.
+        let plain = ref2va_continuation_prompt("The fox bounds across the snow.", false);
+        assert_eq!(
+            plain,
+            "summary:\n[video continuation]\n\ndetailed_description:\nThe fox bounds across the snow.\n\nnon_diegetic_music:\nN/A"
+        );
+
+        // 2. With keyframe completion (e.g. segment 5 with last_frame).
+        let with_kf = ref2va_continuation_prompt("She reaches the doorway.", true);
+        assert!(with_kf.starts_with("summary:\n[video continuation + keyframe completion]\n\ndetailed_description:\nShe reaches the doorway."));
+
+        // 3. 60s T2V segment 2..5 from `GoesOnSpec.words` (`integrated_multimodal_description: ...`).
+        let goes_words = "integrated_multimodal_description: [Shot 1] The same take goes on without a cut. She steps forward.\noverall_soundscape: Rain.\nnon_diegetic_music: N/A";
+        let goes_fmt = ref2va_continuation_prompt(goes_words, false);
+        assert!(goes_fmt.starts_with("summary:\n[video continuation]\n\ndetailed_description:\n[Shot 1] The same take goes on without a cut."));
+        assert!(goes_fmt.contains("overall_soundscape: Rain."));
+        assert!(goes_fmt.contains("non_diegetic_music: N/A"));
+        assert!(!goes_fmt.contains("integrated_multimodal_description"));
+
+        // 4. Author-supplied `summary:` without task tag gets `[video continuation] ` prepended.
+        let authored = "summary:\nA slow push-in on the watchmaker.\n\ndetailed_description:\n[Shot 1] He turns the gear.";
+        let authored_fmt = ref2va_continuation_prompt(authored, false);
+        assert!(authored_fmt.starts_with("summary:\n[video continuation] A slow push-in on the watchmaker."));
+
+        // 5. Author-supplied task tag is preserved verbatim.
+        let custom = "summary:\n[video continuation + video editing] Custom summary.\n\ndetailed_description:\n[Shot 1] Keeps going.";
+        let custom_fmt = ref2va_continuation_prompt(custom, true);
+        assert!(custom_fmt.starts_with("summary:\n[video continuation + video editing] Custom summary."));
     }
 }

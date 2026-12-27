@@ -19,7 +19,8 @@ use strassen_model::{ModelError, WeightSlots};
 
 use super::adapters::{BoundH3Plate, H3RequestAdapterBundle, resolve_h3_request_adapters};
 use super::audio::{
-    H3_AUDIO_DEFAULT_HOP, extract_h3_carried_audio_lead_in, sound_for_latents, with_source_sound,
+    H3_AUDIO_DEFAULT_HOP, decode_audio_source_range, extract_h3_carried_audio_lead_in,
+    locked_audio_clip_window, locked_audio_deliver_offset_s, sound_for_latents, with_source_sound,
 };
 use super::av_context::export_h3_av_context_sidecar;
 use super::composite::over_its_source;
@@ -29,7 +30,7 @@ use super::upscale::upscale_window_step_attention_policy;
 use super::{
     H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor, decode_all_reference_media,
     first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op, resolve_video_source_grid,
-    ticks_before,
+    should_build_white_margin_guide, slice_h3_delivered_audio, ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
 use crate::continuation::{
@@ -89,6 +90,17 @@ fn a_pickup_hears_its_sound_from_the_first_delivered_frame_on() {
     let input = cozy_model_catalog::models::minimax_h3::GenerateInput::from_wire_value(json!({"prompt": {"text": "She sings on."}})).unwrap();
     let Ok(MinimaxH3PreparedRequest::Standard(mut req)) = crate::plugin_video_req::prepare_generate_request(&input, (None, None)) else { panic!() };
     assert_eq!(first_delivered_frame(&req, Carry::NONE, false, None), 0);
+    // Regression (`cr-710`): `head == 0` on retake or joined pickup must never underflow.
+    assert_eq!(first_delivered_frame(&req, Carry::NONE, true, None), 0);
+    req.pickup = Some(crate::plugin_video_req::PickupRequest {
+        take_video: None,
+        start_s: 4.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    });
+    assert_eq!(first_delivered_frame(&req, Carry::NONE, false, None), 0);
+    req.pickup = None;
     for frames in CONTEXT_FRAMES {
         let carried = Carry::new(frames, true).unwrap();
         let pickup = |joined| crate::plugin_video_req::PickupRequest { take_video: None, start_s: 4.0, carry_frames: frames, carry_audio: true, joined };
@@ -182,7 +194,7 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     for (args, out) in [(&picture[..], &video), (&[&picture[..], &sound].concat(), &source)] {
         assert!(std::process::Command::new("ffmpeg").args(args).arg(out).status().unwrap().success());
     }
-    let (with_sound, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+    let (with_sound, warning) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
     assert_eq!(warning, None);
     assert!(Mp4Reader::probe(&with_sound).unwrap().has_audio);
 
@@ -194,7 +206,7 @@ fn a_source_sound_that_cant_be_added_costs_the_sound_and_not_the_video() {
     tracing::subscriber::with_default(to_log, || {
         for broken in [&unknown_codec[..], b"no video"] {
             fs::write(&source, broken).unwrap();
-            let (kept, warning) = with_source_sound(video.clone(), &source, 1.0, false, &BTreeMap::new());
+            let (kept, warning) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
             assert_eq!(kept, video);
             assert_eq!(Mp4Reader::probe(&kept).unwrap().frame_count, Some(24));
             assert_eq!(warning.as_deref(), Some("the source's sound couldn't be added, so it's missing here"));
@@ -893,6 +905,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: None,
             lends_voice: false,
             is_edit: true,
+            preserve_white_margin: false,
         },
         H3ReferenceInput {
             kind: RefKind::Image,
@@ -900,6 +913,7 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: None,
             lends_voice: false,
             is_edit: false,
+            preserve_white_margin: false,
         },
         H3ReferenceInput {
             kind: RefKind::Video,
@@ -907,13 +921,14 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
             has_audio: Some(false),
             lends_voice: false,
             is_edit: false,
+            preserve_white_margin: false,
         },
     ];
 
     // Missing plate_src must fail loudly.
-    assert!(decode_all_reference_media(&refs, None, pw, ph, 512).is_err());
+    assert!(decode_all_reference_media(&refs, None, pw, ph, 512, None).is_err());
 
-    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512).unwrap();
+    let decoded = decode_all_reference_media(&refs, Some(&plate_src), pw, ph, 512, None).unwrap();
     assert_eq!(decoded.len(), 3);
     assert_eq!((decoded[0].kind, decoded[0].num_frames, decoded[0].width, decoded[0].height), (RefKind::Image, 1, 128, 96));
     // Frame 0 is red (R >> B), proving PlateOpening decoded frame 0, not later blue frames.
@@ -925,4 +940,228 @@ fn metadata_first_decode_all_reference_media_bounds_plate_opening_to_frame0_and_
     );
     assert_eq!((decoded[1].kind, decoded[1].num_frames, decoded[1].width, decoded[1].height), (RefKind::Image, 1, 160, 96));
     assert_eq!((decoded[2].kind, decoded[2].num_frames, decoded[2].width, decoded[2].height), (RefKind::Video, 12, 96, 64));
+}
+
+#[test]
+fn locked_audio_offsets_by_pickup_window_without_restarting_at_zero() {
+    let sr = H3_AUDIO_SAMPLING_RATE as usize; // 32_000
+    // 30 s ramp where sample value == sample index so any 0:00 restart is immediately obvious.
+    let total = 30 * sr;
+    let left: Vec<f32> = (0..total).map(|i| i as f32).collect();
+    let right: Vec<f32> = (0..total).map(|i| -(i as f32)).collect();
+    let inline = MediaSource::InlineAudio {
+        left,
+        right,
+        sample_rate: H3_AUDIO_SAMPLING_RATE,
+    };
+
+    // Segment 2 pickup at frame 294 (`start_s = 12.25 s`), carrying 22 frames (`22/24 s`).
+    let pick_joined = PickupRequest {
+        take_video: None,
+        start_s: 294.0 / 24.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    };
+    let (clip_start_s, lead_pad) = locked_audio_clip_window(&pick_joined, 22);
+    assert_eq!(lead_pad, 0);
+    assert!((clip_start_s - (272.0 / 24.0)).abs() < 1e-9);
+    // Delivered mux offset backs up by 1 frame (splice overlap) from `start_s`: `(293/24) s`.
+    let deliver_off_joined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 21);
+    assert!((deliver_off_joined - (293.0 / 24.0)).abs() < 1e-9);
+    // Unjoined pickup delivers starting right at `start_s = 294/24 s`.
+    let deliver_off_unjoined = locked_audio_deliver_offset_s(Some(&pick_joined), 22, 22);
+    assert!((deliver_off_unjoined - (294.0 / 24.0)).abs() < 1e-9);
+    // Non-pickup starts at 0.0 s.
+    assert_eq!(locked_audio_deliver_offset_s(None, 0, 0), 0.0);
+    // Very early pickup (`start_s = 10/24 < 22/24`) decodes from 0.0 s and left-pads 12 frames.
+    let pick_early = PickupRequest {
+        take_video: None,
+        start_s: 10.0 / 24.0,
+        carry_frames: 22,
+        carry_audio: true,
+        joined: true,
+    };
+    let (early_start, early_pad) = locked_audio_clip_window(&pick_early, 22);
+    assert_eq!(early_start, 0.0);
+    assert_eq!(early_pad, 16_000); // 12/24 s * 32_000 = 16_000 samples
+
+    // `decode_audio_source_range` slices exact segment-2 window instead of restarting at 0:00.
+    let (seg2_l, seg2_r) = decode_audio_source_range(&inline, clip_start_s, 13.0).unwrap();
+    let expected_start_sample = (clip_start_s * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
+    assert_eq!(seg2_l[0], expected_start_sample as f32);
+    assert_eq!(seg2_r[0], -(expected_start_sample as f32));
+    assert_eq!(seg2_l.len(), 13 * sr);
+
+    // Seeking past EOF of a valid shorter track returns 1-hop silence instead of panicking.
+    let (past_l, past_r) = decode_audio_source_range(&inline, 45.0, 5.0).unwrap();
+    assert_eq!((past_l.len(), past_r.len()), (H3_AUDIO_DEFAULT_HOP, H3_AUDIO_DEFAULT_HOP));
+    assert!(past_l.iter().all(|&v| v == 0.0) && past_r.iter().all(|&v| v == 0.0));
+
+    // `decode_all_reference_media` offsets locked `<Audio 1>` while keeping `lends_voice` refs at 0.0 s!
+    let refs = vec![
+        H3ReferenceInput {
+            kind: RefKind::Audio,
+            source: inline.clone(),
+            has_audio: Some(true),
+            lends_voice: false,
+            is_edit: false,
+            preserve_white_margin: false,
+        },
+        H3ReferenceInput {
+            kind: RefKind::Audio,
+            source: inline,
+            has_audio: Some(true),
+            lends_voice: true,
+            is_edit: false,
+            preserve_white_margin: false,
+        },
+    ];
+    let decoded = decode_all_reference_media(&refs, None, 1344, 768, 512, Some((12.0, 5.0))).unwrap();
+    assert_eq!(decoded[0].audio_start_s, 12.0);
+    assert_eq!(decoded[0].audio_stereo.as_ref().unwrap().0[0], (12 * sr) as f32);
+    assert_eq!(decoded[1].audio_start_s, 0.0);
+    assert_eq!(decoded[1].audio_stereo.as_ref().unwrap().0[0], 0.0);
+}
+
+#[test]
+fn with_source_sound_respects_nonzero_start_s_on_later_segments() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("seg2.mp4");
+    let source = dir.path().join("track.wav");
+    // 1 s video, 3 s audio: first 1.5 s silent, second 1.5 s strong 440 Hz tone!
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x96:r=24:d=1"])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                "aevalsrc=0.4*sin(2*PI*440*t)*gte(t\\,1.5)|0.4*sin(2*PI*440*t)*gte(t\\,1.5):s=32000:d=3.0",
+                "-ac", "2", "-c:a", "pcm_s16le",
+            ])
+            .arg(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Segment 1 (`start_s = 0.0`, `1.0 s`) gets the silent first second.
+    let (seg1, warn1) = with_source_sound(video.clone(), &source, 0.0, 1.0, false, &BTreeMap::new());
+    assert_eq!(warn1, None);
+    let pcm1 = Mp4Reader::read_audio_stereo_f32(&seg1, 32_000, None, None).unwrap();
+    let rms1 = (pcm1.left.iter().map(|v| v * v).sum::<f32>() / pcm1.left.len().max(1) as f32).sqrt();
+    assert!(rms1 < 0.01, "segment 1 (0..1s) should be silent, got rms={rms1}");
+
+    // Segment 2 (`start_s = 1.75`, `1.0 s`) gets the 440 Hz tone instead of restarting at 0:00!
+    let (seg2, warn2) = with_source_sound(video, &source, 1.75, 1.0, false, &BTreeMap::new());
+    assert_eq!(warn2, None);
+    let pcm2 = Mp4Reader::read_audio_stereo_f32(&seg2, 32_000, None, None).unwrap();
+    let rms2 = (pcm2.left.iter().map(|v| v * v).sum::<f32>() / pcm2.left.len().max(1) as f32).sqrt();
+    assert!(rms2 > 0.20, "segment 2 (1.75..2.75s) must carry the 440 Hz tone, got rms={rms2}");
+}
+
+#[test]
+fn slice_h3_delivered_audio_honors_entry_offset_and_pads_sub_tick_tail_shortfalls() {
+    let make_pcm = |n: usize| -> (Vec<f32>, Vec<f32>) {
+        let l: Vec<f32> = (0..n).map(|i| (i + 1) as f32).collect();
+        let r: Vec<f32> = (0..n).map(|i| -((i + 1) as f32)).collect();
+        (l, r)
+    };
+
+    // 1. 362-frame Segment 1 (`audio_ticks(362) = 603 -> 482_400` samples, video = `482_667` -> 267-sample shortfall).
+    let (l362, r362) = make_pcm(603 * 800);
+    let meta362 = H3PostDenoiseMeta {
+        effective_num_frames: 362,
+        deliver_start_frame: 0,
+        deliver_end_frame: 362,
+        carried_frames: 0,
+        carried_audio: false,
+        entry_audio_offset: Rational::ZERO,
+        splice: None,
+        retake_warnings: Vec::new(),
+    };
+    let (out_l, out_r) = slice_h3_delivered_audio(&l362, &r362, &meta362, true, 22, true);
+    assert_eq!((out_l.len(), out_r.len()), (482_667, 482_667));
+    assert_eq!(out_l[0], 1.0);
+    assert_eq!(out_l[482_399], 482_400.0);
+    assert!(out_l[482_400..].iter().all(|&v| v == 0.0), "267-sample sub-tick tail must zero-pad cleanly");
+
+    // 2. 311-frame Segment 2 (`entry = 0`, joined `deliver = [21..311)` -> 290 frames = 386_667 samples).
+    //    `start = 28_000`, `avail = 518 * 800 = 414_400` -> 386_400 real + 267 zero-pad = 386_667!
+    let (l311, r311) = make_pcm(518 * 800);
+    let meta311_seg2 = H3PostDenoiseMeta {
+        effective_num_frames: 311,
+        deliver_start_frame: 21,
+        deliver_end_frame: 311,
+        carried_frames: 22,
+        carried_audio: true,
+        entry_audio_offset: Rational::ZERO,
+        splice: Some(strassen_media::splice::SpliceAt {
+            start_s: 294.0 / 24.0,
+            end_s: None,
+            overlap_s: 1.0 / 24.0,
+        }),
+        retake_warnings: Vec::new(),
+    };
+    let (s2_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_seg2, true, 22, true);
+    assert_eq!(s2_l.len(), 386_667);
+    assert_eq!(s2_l[0], 28_001.0);
+    assert_eq!(s2_l[386_399], 414_400.0);
+    assert!(s2_l[386_400..].iter().all(|&v| v == 0.0));
+
+    // 3. 311-frame Segment 3 (`entry = -1/3` tick = `-8.33 ms`, joined `deliver = [21..311)`):
+    //    Honors `entry = -1/3` -> starts at sample `27_733` (`35 - 1/3` ticks), ends at `414_400`
+    //    -> EXACT 386_667 samples with ZERO padding and ZERO 8.33 ms phase shift!
+    let meta311_seg3 = H3PostDenoiseMeta {
+        entry_audio_offset: Rational::from_ratio_const(-1, 3),
+        ..meta311_seg2.clone()
+    };
+    let (s3_l, s3_r) = slice_h3_delivered_audio(&l311, &r311, &meta311_seg3, true, 22, true);
+    assert_eq!((s3_l.len(), s3_r.len()), (386_667, 386_667));
+    assert_eq!(s3_l[0], 27_734.0, "must start at sample index 27_733 (entry = -1/3 tick)");
+    assert_eq!(*s3_l.last().unwrap(), 414_400.0, "no trailing pad needed when entry = -1/3");
+
+    // 4. Unjoined `ref2va_segment` (`deliver = [22..311)`, `entry = -1/3`):
+    //    Exact `ContinuationPlan::audio_samples(-1/3, 32_000)` = `(29_067, 414_400)` = 385_333 samples!
+    let meta311_unjoined = H3PostDenoiseMeta {
+        deliver_start_frame: 22,
+        splice: None,
+        ..meta311_seg3
+    };
+    let (u_l, _) = slice_h3_delivered_audio(&l311, &r311, &meta311_unjoined, true, 22, true);
+    assert_eq!(u_l.len(), 385_333);
+    assert_eq!(u_l[0], 29_068.0);
+    assert_eq!(*u_l.last().unwrap(), 414_400.0);
+}
+
+#[test]
+fn white_margin_guide_skips_preserve_white_margin_orbit_refs() {
+    let base_ref = H3ReferenceInput {
+        kind: RefKind::Image,
+        source: MediaSource::InlineRgb { width: 64, height: 64, rgb: vec![255; 64 * 64 * 3] },
+        has_audio: Some(false),
+        lends_voice: false,
+        is_edit: false,
+        preserve_white_margin: false,
+    };
+    assert!(should_build_white_margin_guide(true, &base_ref));
+    assert!(!should_build_white_margin_guide(false, &base_ref));
+
+    let orbit_white = H3ReferenceInput { preserve_white_margin: true, ..base_ref.clone() };
+    assert!(
+        !should_build_white_margin_guide(true, &orbit_white),
+        "Orbit white-backdrop <Picture 1> must skip white-margin pruning"
+    );
+
+    let edit_ref = H3ReferenceInput { is_edit: true, ..base_ref };
+    assert!(!should_build_white_margin_guide(true, &edit_ref));
 }

@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
-use strassen_media::mux::Mp4StreamWriterConfig;
+use strassen_media::mux::{Mp4Reader, Mp4StreamWriterConfig};
 use strassen_media::video_composite::{
     VideoCompositeConfig, VideoCompositeReport, VideoSourceAlignment, composite_video_files,
+    recommended_source_alignment,
 };
 
 /// Below this share of the edit, the result says how much of the picture is the source again.
@@ -28,7 +29,13 @@ pub(super) fn over_its_source(
         VideoCompositeMode::Auto => VideoCompositeConfig::auto(),
         VideoCompositeMode::On | VideoCompositeMode::Off => VideoCompositeConfig::forced(),
     };
-    let how = VideoCompositeConfig { source_alignment: VideoSourceAlignment::CoverCrop, ..how };
+    let source_alignment = Mp4Reader::probe(source)
+        .ok()
+        .zip(Mp4Reader::probe(&edit).ok())
+        .map_or(VideoSourceAlignment::CoverCrop, |(src, ed)| {
+            recommended_source_alignment((src.width, src.height), (ed.width, ed.height))
+        });
+    let how = VideoCompositeConfig { source_alignment, ..how };
     let out = edit.with_file_name("minimax-h3-composited.mp4");
     match composite_video_files(source, &edit, &out, &how, Some(writer), audio) {
         Ok(report) if report.bypassed => {
