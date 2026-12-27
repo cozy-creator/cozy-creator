@@ -514,13 +514,15 @@ pub(crate) mod tests {
         assert!(tried >= 4, "{tried}");
     }
     /// On a card: with results over their operands the same bits, which tries each kernel that writes so, and in parts as close
-    /// as cuDNN's convolutions come for fewer rows.
+    /// as cuDNN's convolutions come for fewer rows. A norm and the SiLU behind it are one launch where their places allow it, which
+    /// rounds once instead of twice. So the bits are compared with each step launched alone.
     #[cfg(feature = "cuda")]
     #[test]
     fn parts_of_the_rows_make_what_the_whole_makes_on_a_card() {
         use crate::author::pipeline::compile_plan_for_with_policy;
         use crate::engine::Engine;
         use crate::exec::cuda_backend::{LiveBackendConfig, LiveExecBackend, WeightByteSource};
+        use crate::exec::schedule_opt::ScheduleOptPlan;
         use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
         let Ok(engine) = Engine::cuda(crate::EngineConfig::default()) else {
             eprintln!("[skip] parts_of_the_rows_make_what_the_whole_makes_on_a_card: no CUDA GPU");
@@ -528,40 +530,50 @@ pub(crate) mod tests {
         };
         for size in [Size { channels: 64, frames: 9, rows: 40, wide: 24 }, Size { channels: 512, frames: 37, rows: 48, wide: 84 }] {
             let (graph, store) = graph(DType::Bf16, size);
-            let run = |graph: &OpGraph, over_operands: bool| {
+            let run = |graph: &OpGraph, over_operands: bool, alone: bool| -> Vec<f64> {
                 let mut backend = LiveExecBackend::with_config(Arc::clone(&engine), LiveBackendConfig { enable_cuda_graphs: false, ..LiveBackendConfig::default() });
                 backend.bind_weight_source(Arc::clone(&store) as Arc<dyn WeightByteSource>);
                 let budget = HardwareBudget { usable_vram_bytes: 16 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
                 let ladder = compile_plan_for_with_policy(graph, &backend, &budget, PlanSearchPolicy { over_operands, ..PlanSearchPolicy::default() }).unwrap();
-                let plan = ladder.primary().unwrap();
+                let mut plan = ladder.primary().unwrap().clone();
+                if alone {
+                    plan.segment_opts.iter_mut().for_each(|segment| segment.plan = ScheduleOptPlan::default());
+                }
                 let over = graph.nodes.iter().filter(|node| node.op.may_write_over().first().is_some_and(|&at| plan.arena.value_slices[&node.inputs[at]].offset == plan.arena.value_slices[&node.outputs[0]].offset)).count();
+                let merged = plan.segment_opts.iter().map(|segment| segment.plan.fused_gn_silu.len()).sum::<usize>();
                 let inputs: BTreeMap<_, Vec<u8>> = graph.inputs.iter().map(|&input| {
                     let count = graph.value_desc(input).unwrap().numel().unwrap();
                     (input, numbers(count, input.0).into_iter().flat_map(|number| f32_to_bf16_bits(number).to_le_bytes()).collect())
                 }).collect();
                 let begun = std::time::Instant::now();
-                let made = backend.execute_plan_with_graph_capture(graph, plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
-                eprintln!("{} channels: {} nodes, {over} over an operand, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
-                made
+                let made = backend.execute_plan_with_graph_capture(graph, &plan, &inputs).unwrap().outputs[&graph.outputs[0]].clone();
+                eprintln!("{} channels: {} nodes, {over} over an operand, {merged} norms with their SiLU, {} MiB, {:.0} ms", size.channels, graph.nodes.len(), plan.arena.total_arena_bytes >> 20, begun.elapsed().as_secs_f64() * 1e3);
+                made.as_chunks::<2>().0.iter().map(|two| f64::from(bf16_bits_to_f32(u16::from_le_bytes(*two)))).collect()
             };
-            let whole = run(&graph, false);
-            assert!(run(&graph, true) == whole, "results over their operands");
-            let numbers = |bytes: &[u8]| -> Vec<f64> { bytes.as_chunks::<2>().0.iter().map(|two| f64::from(bf16_bits_to_f32(u16::from_le_bytes(*two)))).collect() };
-            let of_whole = numbers(&whole);
-            for parts in [2, 4, 8] {
-                let made = numbers(&run(&in_parts(&graph, parts).unwrap(), true));
-                let (error, signal) = made.iter().zip(&of_whole).fold((0.0, 0.0), |(error, signal), (a, b)| (error + (a - b).powi(2), signal + b.powi(2)));
-                let others = made.iter().zip(&of_whole).filter(|(a, b)| a != b).count();
-                // A fault where two parts meet would sit in a few rows.
-                let mut by_row = vec![0.0; size.rows];
-                for (at, (a, b)) in made.iter().zip(&of_whole).enumerate() {
+            // How many numbers differ, and how far off the worst row is, in dB. A fault where two parts meet would sit in a few rows.
+            let compare = |what: &str, made: &[f64], with: &[f64]| {
+                let (mut others, mut signal, mut by_row) = (0, 0.0, vec![0.0; size.rows]);
+                for (at, (a, b)) in made.iter().zip(with).enumerate() {
+                    others += usize::from(a != b);
+                    signal += b * b;
                     by_row[at / size.wide % size.rows] += (a - b).powi(2);
                 }
                 let db = |error: f64| 10.0 * (signal / error).log10();
                 let worst = (0..size.rows).max_by(|&a, &b| by_row[a].total_cmp(&by_row[b])).unwrap();
-                let (all, of_worst) = (db(error), db(by_row[worst] * size.rows as f64));
-                eprintln!("{parts} parts: {others} of {} numbers differ, {all:.1} dB, in row {worst}, the worst, {of_worst:.1}", made.len());
-                assert!(others == 0 || of_worst > 40.0, "{parts} parts: {of_worst:.1} dB in row {worst}");
+                let of_worst = db(by_row[worst] * size.rows as f64);
+                eprintln!("{what}: {others} of {} numbers differ, {:.1} dB, in row {worst}, the worst, {of_worst:.1}", made.len(), db(by_row.iter().sum()));
+                (others, of_worst)
+            };
+            let alone = run(&graph, false, true);
+            assert_eq!(compare("once more", &run(&graph, false, true), &alone).0, 0);
+            assert_eq!(compare("results over their operands", &run(&graph, true, true), &alone).0, 0);
+            let whole = run(&graph, false, false);
+            compare("norms with their SiLU", &whole, &alone);
+            for parts in [2, 4, 8, 16] {
+                let made = run(&in_parts(&graph, parts).unwrap(), true, false);
+                compare(&format!("{parts} parts, each step alone in the whole"), &made, &alone);
+                let (others, of_worst) = compare(&format!("{parts} parts"), &made, &whole);
+                assert!(others == 0 || of_worst > 40.0, "{parts} parts: {of_worst:.1} dB in the worst row");
             }
         }
     }
