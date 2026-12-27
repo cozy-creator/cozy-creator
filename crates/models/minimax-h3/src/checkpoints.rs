@@ -540,10 +540,11 @@ pub fn mount_h3_dit_on_store(
     align_h3_dit_on_store(store, slot, &ck, comp_name)
 }
 
-/// Returns `true` for MiniMax-H3 ViT decoder boundary projection / output normalization tensors
-/// (`post_quant_conv`, `proj_in`, `register_tokens`, `norm_out`, `proj_out`) that always stay
-/// in `F32` on decoder slots (`cr-666`, `cr-709`).
-fn is_h3_vit_decoder_boundary_f32_tensor(key: &str) -> bool {
+/// Returns `true` for MiniMax-H3 ViT decoder residual-stream, LayerScale, normalization, and
+/// boundary projection tensors that MUST stay in `F32` (never downcast to `BF16`/`F16`) to
+/// prevent BF16 ULP crushing of tiny (`~0.003`) LayerScale updates and 7-bit RGB output banding
+/// (`cr-666`, matching HF Diffusers `AutoencoderKLMiniMaxH3Image` & SGLang).
+fn is_h3_vit_decoder_f32_tensor(key: &str) -> bool {
     if key.starts_with("post_quant_conv.") {
         return true;
     }
@@ -559,34 +560,18 @@ fn is_h3_vit_decoder_boundary_f32_tensor(key: &str) -> bool {
             | "norm_out.bias"
             | "proj_out.weight"
             | "proj_out.bias"
-    ) || rest.ends_with(".norm_out.weight")
-        || rest.ends_with(".norm_out.bias")
-        || rest.ends_with(".proj_in.weight")
-        || rest.ends_with(".proj_in.bias")
-        || rest.ends_with(".proj_out.weight")
-        || rest.ends_with(".proj_out.bias")
-}
-
-/// Returns `true` for MiniMax-H3 ViT decoder per-block residual-stream RMSNorm and LayerScale
-/// tensors (`norm1`/`norm2`/`scale1`/`scale2`). Kept in `F32` when blocks run in `BF16` (e.g.
-/// quantized `int8`/`fp8`/`nvfp4` decoders, preventing BF16 ULP crushing of tiny `~0.003`
-/// LayerScale updates, `cr-666`); unquantized image decoders run `full_fp16_blocks` (`cr-709`),
-/// where FP16's 10-bit mantissa preserves LayerScale while improving both PSNR (`+3.02 dB`) and
-/// speed (`-10.5%`).
-fn is_h3_vit_decoder_block_stream_f32_tensor(key: &str) -> bool {
-    let Some(rest) = key.strip_prefix("decoder.") else {
-        return false;
-    };
-    rest.ends_with(".scale1")
+    ) || rest.ends_with(".scale1")
         || rest.ends_with(".scale2")
         || rest.ends_with(".norm1.weight")
         || rest.ends_with(".norm1.bias")
         || rest.ends_with(".norm2.weight")
         || rest.ends_with(".norm2.bias")
-}
-
-fn is_h3_vit_decoder_f32_tensor(key: &str) -> bool {
-    is_h3_vit_decoder_boundary_f32_tensor(key) || is_h3_vit_decoder_block_stream_f32_tensor(key)
+        || rest.ends_with(".norm_out.weight")
+        || rest.ends_with(".norm_out.bias")
+        || rest.ends_with(".proj_in.weight")
+        || rest.ends_with(".proj_in.bias")
+        || rest.ends_with(".proj_out.weight")
+        || rest.ends_with(".proj_out.bias")
 }
 
 fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
@@ -597,21 +582,19 @@ fn is_h3_vit_decoder_qk_norm_tensor(key: &str) -> bool {
             || key.ends_with(".norm_k.bias"))
 }
 
-/// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component into
-/// [`strassen::author::CheckpointWeightStore`], returning the native activation [`strassen::DType`]:
+/// Mount a MiniMax-H3 VAE (`vae` / `video_vae` / `vae_encoder` / `vae_decoder`) component verbatim
+/// into [`strassen::author::CheckpointWeightStore`] without bulk host-side conversion on decoder
+/// blocks, returning the native activation [`strassen::DType`]:
 /// - On encoder slots (`slot.contains("encoder")`): the whole encoder and `quant_conv` in `F16`, whatever the checkpoint
 ///   holds. That's 54 to 64 dB from upstream's `F32`, where the VAE itself loses about 38, and `BF16` is 13 to 17 dB
 ///   further away (`cr-685`).
-/// - On unquantized image decoder slots (`!video && !has_encoded`, `cr-709`): upgrades dense
-///   `decoder.transformer_blocks.*` lazily to **`FP16`** (`full_fp16_blocks`, zero permanent host
-///   RAM overhead) while keeping boundary tensors (`post_quant_conv`, `proj_in`, `register_tokens`,
-///   `norm_out`, `proj_out`) in `F32` — delivering `72.41 dB` (`+3.02 dB`) and `10.5%` faster
-///   `1024²` decode than `f32_stream_bf16_blocks`!
-/// - On quantized image decoder slots (`!video && has_encoded`): stays in `BF16` for quantized
-///   GEMMs and preserves `F32` residual-stream LayerScale (`scale1`/`scale2`) & `norm1`/`norm2`
-///   plus `F32` boundary projections (`cr-666`).
-/// - On video decoder slots (`video == true`): unchanged (blocks stay in their own stored dtype,
-///   with boundary tensors in `F32`).
+/// - On decoder slots: preserves (and promotes when needed) ViT decoder residual-stream LayerScale
+///   (`scale1`/`scale2`), normalization (`norm1`/`norm2`/`norm_out`), and boundary projection
+///   (`post_quant_conv`, `proj_in`, `register_tokens`, `proj_out`) tensors in `F32` (never
+///   downcasting `F32` norms or LayerScales to `BF16`/`F16`, `cr-666`). A `video`'s blocks keep theirs in the blocks' own
+///   type: 36 blocks over all of its frames in `F32` make decoding nearly half as long again, without a visible gain.
+/// - Aligns only tiny (`<= 262_144` elements) mismatched decoder block biases via a single batched
+///   parallel `read_targets_host` call.
 pub fn mount_h3_vae_on_store(
     store: &strassen::author::CheckpointWeightStore,
     slot: &str,
@@ -639,7 +622,6 @@ pub fn mount_h3_vae_on_store(
                 && (t.key.starts_with("encoder.") || t.key.starts_with("quant_conv.")))
                 && matches!(t.body, tensorfs::format::Body::Encoded { .. })
         });
-    let mut image_full_fp16_blocks = false;
     let native = if is_encoder_slot {
         strassen::DType::Fp16
     } else if has_encoded {
@@ -664,20 +646,8 @@ pub fn mount_h3_vae_on_store(
             });
         match probe.map(|t| &t.dtype) {
             Some(tensorfs::format::Dtype::F32) => strassen::DType::F32,
-            Some(tensorfs::format::Dtype::F16) => {
-                if is_decoder_slot && !video {
-                    image_full_fp16_blocks = true;
-                }
-                strassen::DType::Fp16
-            }
-            _ => {
-                if is_decoder_slot && !video {
-                    image_full_fp16_blocks = true;
-                    strassen::DType::Fp16
-                } else {
-                    strassen::DType::Bf16
-                }
-            }
+            Some(tensorfs::format::Dtype::F16) => strassen::DType::Fp16,
+            _ => strassen::DType::Bf16,
         }
     };
 
@@ -686,41 +656,6 @@ pub fn mount_h3_vae_on_store(
         strassen::DType::Fp16 => tensorfs::format::Dtype::F16,
         _ => tensorfs::format::Dtype::BF16,
     };
-    if image_full_fp16_blocks {
-        // Keep boundary projections & final LayerNorm in F32; cast all ViT block tensors
-        // (`decoder.transformer_blocks.*`, including norm1/norm2/scale1/scale2) lazily to FP16
-        // (`full_fp16_blocks`: +3.02 dB PSNR and -10.5% 1024² latency vs f32_stream_bf16_blocks,
-        // with 0 B permanent host RAM for large dense weights).
-        align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
-            if meta.key.starts_with("encoder.")
-                || meta.key.starts_with("quant_conv.")
-                || meta.key.starts_with("decoder.transformer_blocks.")
-            {
-                return None;
-            }
-            if is_h3_vit_decoder_boundary_f32_tensor(&meta.key) {
-                return (meta.dtype != tensorfs::format::Dtype::F32)
-                    .then_some(tensorfs::format::Dtype::F32);
-            }
-            let numel: u64 = meta.shape.iter().copied().product();
-            if meta.shape.len() == 1 || numel <= 262_144 {
-                (meta.dtype != tensorfs::format::Dtype::F16)
-                    .then_some(tensorfs::format::Dtype::F16)
-            } else {
-                None
-            }
-        })?;
-        store
-            .mount_cast_slot(
-                slot,
-                slot,
-                strassen::exec::WeightEncoding::F16,
-                |k| k.starts_with("decoder.transformer_blocks."),
-            )
-            .map_err(|e| Error::Weights(format!("cast H3 image vae_decoder blocks to F16: {e}")))?;
-        return Ok(native);
-    }
-
     align_checkpoint_tensors_on_store(store, slot, &ck, comp_name, |meta| {
         if (is_decoder_slot
             && (meta.key.starts_with("encoder.") || meta.key.starts_with("quant_conv.")))
@@ -871,12 +806,14 @@ mod tests {
         let ck = Arc::new(tfs.checkpoint_by_digest(&href.sha256).unwrap());
 
         let ws = CheckpointWeightStore::new();
-        // Unquantized image decoder upgrades blocks lazily to `full_fp16_blocks` while keeping
-        // boundary projections and final LayerNorm in `F32` (`cr-709`).
         let dec_dt = mount_h3_vae_on_store(&ws, "vae_decoder", Arc::clone(&ck), "vae", false).unwrap();
-        assert_eq!(dec_dt, strassen::DType::Fp16);
+        assert_eq!(dec_dt, strassen::DType::Bf16);
 
         for f32_key in [
+            "decoder.transformer_blocks.0.scale1",
+            "decoder.transformer_blocks.0.scale2",
+            "decoder.transformer_blocks.0.norm1.weight",
+            "decoder.transformer_blocks.0.norm2.weight",
             "decoder.norm_out.weight",
             "decoder.norm_out.bias",
             "decoder.proj_in.weight",
@@ -891,39 +828,29 @@ mod tests {
             assert_eq!(
                 meta.encoding,
                 WeightEncoding::F32,
-                "{f32_key} must stay F32 on image decoder boundary, got {:?}",
+                "{f32_key} must stay F32 on decoder slot, got {:?}",
                 meta.encoding
             );
         }
-        // All transformer block tensors run in FP16 (`full_fp16_blocks`), preserving tiny LayerScale
-        // values within FP16's 10-bit mantissa (~1.95e-3 ULP at 2.0, ~2.4e-6 ULP at 0.003).
-        for f16_key in [
-            "decoder.transformer_blocks.0.scale1",
-            "decoder.transformer_blocks.0.scale2",
-            "decoder.transformer_blocks.0.norm1.weight",
-            "decoder.transformer_blocks.0.norm2.weight",
-            "decoder.transformer_blocks.0.attn.to_q.weight",
-            "decoder.transformer_blocks.0.attn.to_q.bias",
-        ] {
-            assert_eq!(
-                ws.resolve("vae_decoder", f16_key).unwrap().encoding,
-                WeightEncoding::F16,
-                "{f16_key} must be F16 on unquantized image decoder"
-            );
-        }
+        // LayerScale values must survive bit-for-bit in F32 (never BF16-rounded).
         let read_s1 = ws.read_f32("vae_decoder", "decoder.transformer_blocks.0.scale1").unwrap();
-        for (&got, &want) in read_s1.iter().zip(&scale_exact) {
-            assert!((got - want).abs() < 1e-5, "FP16 LayerScale drifted: {got} vs {want}");
-        }
+        assert_eq!(read_s1, scale_exact);
+        // Attention block weights and biases stay BF16 for Tensor Core GEMMs.
+        assert_eq!(
+            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.weight").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
+        assert_eq!(
+            ws.resolve("vae_decoder", "decoder.transformer_blocks.0.attn.to_q.bias").unwrap().encoding,
+            WeightEncoding::Bf16
+        );
 
-        // Video decoder (`video = true`) is untouched: blocks keep their stored BF16 dtype and
-        // boundary projections stay F32.
-        let vid_dt = mount_h3_vae_on_store(&ws, "video_decoder", Arc::clone(&ck), "vae", true).unwrap();
-        assert_eq!(vid_dt, strassen::DType::Bf16);
+        // Encoder slot must keep GroupNorm weights aligned to native BF16 (CUDA GroupNorm is half-only).
+        // A video's blocks work in their own type, and only what surrounds them in F32.
+        mount_h3_vae_on_store(&ws, "video_decoder", Arc::clone(&ck), "vae", true).unwrap();
         for (key, encoding) in [
             ("decoder.transformer_blocks.0.norm1.weight", WeightEncoding::Bf16),
             ("decoder.transformer_blocks.0.scale2", WeightEncoding::Bf16),
-            ("decoder.transformer_blocks.0.attn.to_q.weight", WeightEncoding::Bf16),
             ("decoder.norm_out.weight", WeightEncoding::F32),
             ("decoder.proj_out.weight", WeightEncoding::F32),
         ] {

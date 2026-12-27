@@ -127,6 +127,11 @@ impl AuthorError {
         self.is_oom() || matches!(self, Self::Plan(PlanError::InfeasibleFloor { .. } | PlanError::SearchExhausted { .. }))
     }
 
+    /// Whether the card has no kernel for a shape in the type asked for. Another type may have one.
+    pub fn is_declined(&self) -> bool {
+        matches!(self, Self::Plan(PlanError::KernelDeclined { .. }) | Self::Exec(ExecError::Plan(PlanError::KernelDeclined { .. })))
+    }
+
     /// Whether a computation was too large for the memory there is here, not for what others left of it: that can come back.
     pub(crate) fn outgrew_memory(&self) -> bool {
         match self.out_of_memory() {

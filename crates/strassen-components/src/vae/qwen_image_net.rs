@@ -11,7 +11,7 @@ use strassen::exec::{ExecError, PlanError, WeightEncoding};
 use strassen::prelude::*;
 use tensorfs::format::Component;
 
-use crate::vae::vae_bf16_fallback_slot;
+use crate::vae::{in_fp16_or_bf16, vae_bf16_fallback_slot};
 use crate::{Error, Result};
 
 /// Spatial latent downsample factor of `AutoencoderKLQwenImage21` (`16×`).
@@ -535,10 +535,10 @@ pub fn postprocess_decoded_nchw_f32(
 /// Canonical configuration for stateless [`Ops`] Qwen-Image VAE encode / decode graphs.
 pub type QwenImageVaeConfig = QwenImage21VaeConfig;
 
-/// Mount a Qwen-Image VAE component into `store` in **`FP16`** (`cr-709`), paired with a zero-RAM
-/// lazy **`BF16`** fallback slot under [`vae_bf16_fallback_slot`]:
-/// - Primary `slot`: native `F16` weights stay zero-copy; `F32`/`BF16` weights cast lazily to `F16`
-///   (`+13.1 to +18.5 dB` PSNR over BF16 on `madebyollin/texture-fix-vae@0.3.0`).
+/// Mount a Qwen-Image VAE component into `store` in **`FP16`** (`cr-709`), paired with a **`BF16`** slot
+/// for [`in_fp16_or_bf16`] under [`vae_bf16_fallback_slot`]:
+/// - Primary `slot`: native `F16` weights stay zero-copy; `F32`/`BF16` weights are converted once to
+///   `F16` (`+13.1 to +18.5 dB` PSNR over BF16 on `madebyollin/texture-fix-vae@0.3.0`).
 /// - Fallback [`vae_bf16_fallback_slot`]: native `BF16` weights stay zero-copy and `F32` weights
 ///   cast directly `F32 -> BF16` on demand (zero double rounding, `0 B` RAM/VRAM unless triggered),
 ///   so original `qwen/qwen-image-2.1@0.1.0` or pathological latents never emit NaNs.
@@ -561,73 +561,7 @@ pub fn mount_qwen_image_vae_fp16(
         WeightEncoding::Bf16,
         |_| true,
     )?;
-    store.mount_cast_slot(slot, slot, WeightEncoding::F16, |_| true)?;
-    Ok(())
-}
-
-/// Mount a Qwen-Image VAE component into `store`, converting dense F32 tensors (such as
-/// `madebyollin/texture-fix-vae`) to BF16 once at session load so CUDA runs native cuDNN BF16
-/// Conv2d at half VRAM while leaving already-BF16 VAE checkpoints zero-copy.
-pub fn mount_qwen_image_vae_bf16(
-    store: &strassen::author::CheckpointWeightStore,
-    slot: &str,
-    ck: std::sync::Arc<tensorfs::store::Checkpoint>,
-    component: &str,
-) -> AuthorResult<()> {
-    if !ck.header().is_v2() {
-        return Err(AuthorError::InvalidOp {
-            op: "mount_qwen_image_vae_bf16".into(),
-            detail: tensorfs::format::V2_REQUIRED_ERROR.to_owned(),
-        });
-    }
-    store.mount_checkpoint(slot, std::sync::Arc::clone(&ck), component)?;
-    let comp = ck
-        .component(component)
-        .map_err(|e| AuthorError::InvalidOp {
-            op: "mount_qwen_image_vae_bf16".into(),
-            detail: e.to_string(),
-        })?;
-    let comp_prefix = format!("{component}.");
-    for t in &comp.tensors {
-        if matches!(t.body, tensorfs::format::Body::Data(_))
-            && t.dtype == tensorfs::format::Dtype::F32
-        {
-            let raw = ck
-                .read(component, &t.key)
-                .map_err(|e| AuthorError::InvalidOp {
-                    op: format!("mount_qwen_image_vae_bf16({})", t.key),
-                    detail: e.to_string(),
-                })?;
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let mut bf16 = Vec::with_capacity(raw.len() / 2);
-            for chunk in raw.chunks_exact(4) {
-                let bits = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let b16 = if (bits & 0x7fff_ffff) > 0x7f80_0000 {
-                    ((bits >> 16) as u16) | 0x0040
-                } else {
-                    let lsb = (bits >> 16) & 1;
-                    ((bits.wrapping_add(0x7fff).wrapping_add(lsb)) >> 16) as u16
-                };
-                bf16.extend_from_slice(&b16.to_le_bytes());
-            }
-            if let Some(stripped) = t.key.strip_prefix(&comp_prefix) {
-                store.insert_bytes(
-                    slot,
-                    stripped,
-                    shape.clone(),
-                    strassen::exec::WeightEncoding::Bf16,
-                    bf16.clone(),
-                )?;
-            }
-            store.insert_bytes(
-                slot,
-                &t.key,
-                shape,
-                strassen::exec::WeightEncoding::Bf16,
-                bf16,
-            )?;
-        }
-    }
+    store.convert_slot(slot, WeightEncoding::F16, |_| true)?;
     Ok(())
 }
 
@@ -946,18 +880,6 @@ fn apply_channel_affine_2op<'g>(
     }
 }
 
-fn qwen_bf16_fallback_slot_if_fp16(
-    req: &Request<'_>,
-    vae_slot: &str,
-    probe_key: &str,
-) -> Option<String> {
-    if req.weight_encoding(Some(vae_slot), probe_key) != Some(WeightEncoding::F16) {
-        return None;
-    }
-    let fb = vae_bf16_fallback_slot(vae_slot);
-    (req.weight_encoding(Some(&fb), probe_key) == Some(WeightEncoding::Bf16)).then_some(fb)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn qwen_encode_packed_on_slot<'r>(
     req: &mut Request<'r>,
@@ -1078,29 +1000,12 @@ pub async fn qwen_image_vae_encode_packed_on_request<'r>(
         .await?;
     let full_dev = req.import(pixels_nchw.clone()).await?;
 
-    let packed =
-        qwen_encode_packed_on_slot(req, vae_slot, &full_dev, &scale_t, &bias_t, h, w, cfg).await?;
-    if let Some(fb_slot) = qwen_bf16_fallback_slot_if_fp16(req, vae_slot, "encoder.conv_in.weight")
-        && !req.readback(&packed).await?.is_finite()
-    {
-        drop(packed);
-        tracing::warn!(
-            slot = vae_slot,
-            fallback_slot = %fb_slot,
-            "AutoencoderKLQwenImage21 FP16 encode produced non-finite latents; retrying in BF16"
-        );
-        let retry =
-            qwen_encode_packed_on_slot(req, &fb_slot, &full_dev, &scale_t, &bias_t, h, w, cfg)
-                .await?;
-        if !req.readback(&retry).await?.is_finite() {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_vae_encode_packed_on_request".into(),
-                detail: "AutoencoderKLQwenImage21 encode produced non-finite latents in both FP16 and BF16".into(),
-            });
-        }
-        return Ok(retry);
-    }
-    Ok(packed)
+    in_fp16_or_bf16(req, vae_slot, "encoder.conv_in.weight", "AutoencoderKLQwenImage21's encoder", async |req, slot| {
+        let packed = qwen_encode_packed_on_slot(req, slot, &full_dev, &scale_t, &bias_t, h, w, cfg).await?;
+        let finite = req.readback(&packed).await?.is_finite();
+        Ok((packed, finite))
+    })
+    .await
 }
 
 async fn qwen_decode_raw_on_slot<'r>(
@@ -1212,32 +1117,12 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
         })
         .await?;
 
-    let decoded =
-        qwen_decode_raw_on_slot(req, vae_slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
-    if decoded.is_finite() {
-        return Ok(decoded);
-    }
-    if let Some(fb_slot) = qwen_bf16_fallback_slot_if_fp16(req, vae_slot, "decoder.conv_in.weight")
-    {
-        tracing::warn!(
-            slot = vae_slot,
-            fallback_slot = %fb_slot,
-            "AutoencoderKLQwenImage21 FP16 decode produced non-finite pixels; retrying in BF16"
-        );
-        let retry =
-            qwen_decode_raw_on_slot(req, &fb_slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
-        if !retry.is_finite() {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen_image_vae_decode_packed_on_request".into(),
-                detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels in both FP16 and BF16".into(),
-            });
-        }
-        return Ok(retry);
-    }
-    Err(AuthorError::InvalidOp {
-        op: "qwen_image_vae_decode_packed_on_request".into(),
-        detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels".into(),
+    in_fp16_or_bf16(req, vae_slot, "decoder.conv_in.weight", "AutoencoderKLQwenImage21's decoder", async |req, slot| {
+        let decoded = qwen_decode_raw_on_slot(req, slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
+        let finite = decoded.is_finite();
+        Ok((decoded, finite))
     })
+    .await
 }
 
 fn validate_cfg<'g>(
