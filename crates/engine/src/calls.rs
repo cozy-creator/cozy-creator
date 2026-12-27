@@ -3618,7 +3618,7 @@ mod cl1495_fast_package_calls_tests {
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 if let Ok(rec) = self.service.engine.get(child_id) {
-                    if rec.state == State::Queued && rec.waiting.is_none() {
+                    if rec.state == State::Queued && rec.waiting_reason.as_deref() != Some(crate::journal::PREPARING) {
                         return rec;
                     }
                     if rec.state.terminal() {
@@ -3645,8 +3645,9 @@ mod cl1495_fast_package_calls_tests {
         let prompt = json!({"text": "<edit:falls> at night, with the boat of <Red_Boat>.", "references": [{"key": "red-boat"}, {"name": "falls"}]});
         call.payload = json!({"payload": {"text": "", "prompt": prompt}, "models": {}}).to_string();
         let (child, _) = fx.calls.admit_child_call(&fx.parent, &call).unwrap();
-        let heard = &fx.wait_child_ready(&child).invocation.input["prompt"];
-        assert_eq!(heard["text"], "image 1 at night, with the boat of image 2.");
+        let called = fx.wait_child_ready(&child);
+        let heard = &called.invocation.input["prompt"];
+        assert_eq!(heard["text"], "image 1 at night, with the boat of image 2.", "{:?} {:?}", called.state, called.failure);
         assert_eq!(heard["references"], json!([{"key": "falls", "role": "edit"}, {"key": "red-boat"}]));
         fx.stop();
     }
