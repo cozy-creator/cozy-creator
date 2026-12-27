@@ -438,13 +438,19 @@ mod tests {
                 HostTensor::from_f32_as(&[0.0, f32::NEG_INFINITY, 1.0, 2.0], [4], dt).unwrap();
             assert!(!with_ninf.is_finite(), "-Inf must fail for {dt}");
         }
-        let fp8_ok =
-            HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0x7e])
-                .unwrap();
+        let fp8_ok = HostTensor::from_raw(
+            TensorDesc::contiguous([3], DType::Fp8E4m3),
+            vec![0x00, 0x7e, 0xfe],
+        )
+        .unwrap();
         assert!(fp8_ok.is_finite());
         let fp8_nan =
             HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0x7f])
                 .unwrap();
         assert!(!fp8_nan.is_finite());
+        let fp8_neg_nan =
+            HostTensor::from_raw(TensorDesc::contiguous([2], DType::Fp8E4m3), vec![0x00, 0xff])
+                .unwrap();
+        assert!(!fp8_neg_nan.is_finite());
     }
 }

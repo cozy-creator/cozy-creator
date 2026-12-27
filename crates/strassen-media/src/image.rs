@@ -1259,9 +1259,9 @@ pub(crate) fn bf16_neg1_1_to_u8_lut() -> &'static [u8; 65_536] {
 }
 
 /// Convert RGB8 (`src_channels == 3`) or straight RGBA8 (`src_channels == 4`) directly to planar
-/// `[dst_channels, H, W]` BF16 little-endian bytes in `[-1, 1]`, compositing straight alpha over
-/// white when narrowing `4 -> 3` channels and preserving FP32 normalization before RNE BF16
-/// rounding with zero intermediate full-image allocations.
+/// `[dst_channels, H, W]` 16-bit half-float little-endian bytes in `[-1, 1]`, compositing straight
+/// alpha over white when narrowing `4 -> 3` channels and preserving FP32 normalization before RNE
+/// half-float rounding with zero intermediate full-image allocations.
 fn rgb_or_rgba_bytes_to_planar_half_neg1_pos1(
     pixels: &[u8],
     src_channels: usize,

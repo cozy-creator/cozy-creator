@@ -916,7 +916,7 @@ pub async fn compress_staged_ref_latents<'r>(
     Ok((ref_tensors, any.then_some(coords_per_ref), stats))
 }
 
-/// Convert a decoded `[1, out_channels, H, W]` BF16/F32 [`strassen::prelude::HostTensor`] in
+/// Convert a decoded `[1, out_channels, H, W]` FP16/BF16/F32 [`strassen::prelude::HostTensor`] in
 /// `[-1, 1]` into packed RGBA8 bytes.
 pub fn decoded_host_tensor_to_rgba8(
     host: &strassen::prelude::HostTensor,
@@ -1258,7 +1258,7 @@ where
     })
 }
 
-/// Open, edit-frame/prep, and pack all staged image references in `layout` into BF16 NCHW VAE
+/// Open, edit-frame/prep, and pack all staged image references in `layout` into FP16 NCHW VAE
 /// host tensors (plus optional white-composited RGB8 `Media::Image` handles for VLM encoders).
 pub async fn prepare_staged_image_references<FE, FS>(
     req: &mut strassen::prelude::Request<'_>, layout: &ImageDitResolvedLayout,

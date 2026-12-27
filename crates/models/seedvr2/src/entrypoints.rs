@@ -400,7 +400,7 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                     preferred_components: vec![VAE_COMPONENT_NAME.into()],
                     expected_arch: Some(COZY_ARCH_SEEDVR2_VAE),
                     allow_fallback_component: false,
-                    align_dense_float_to: Some(|_| DType::Fp16),
+                    align_dense_float_to: None,
                     key_filter: None,
                     validate_config_json: None,
                     extract_slot_config: Some(slot_config_extractor(SeedVr2VaeConfig::from_config)),
@@ -413,6 +413,9 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                 required: false,
                 kind: SlotMountKind::Custom {
                     mount: Arc::new(|_engine, store, _weights, _slot_configs, _resources| {
+                        // Register lazy BF16 fallback BEFORE aligning primary `vae` to F16 so
+                        // F32/BF16 checkpoints cast directly on demand without double rounding
+                        // (native F16 checkpoints stay zero-copy in `vae`).
                         store
                             .mount_cast_slot(
                                 VAE_BF16_FALLBACK_SLOT,
@@ -423,6 +426,18 @@ fn seedvr2_mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
                             .map_err(|e| {
                                 ModelError::Weights(format!(
                                     "mount SeedVR2 BF16 fallback VAE slot: {e}"
+                                ))
+                            })?;
+                        store
+                            .mount_cast_slot(
+                                VAE_COMPONENT_NAME,
+                                VAE_COMPONENT_NAME,
+                                strassen::exec::WeightEncoding::F16,
+                                |_| true,
+                            )
+                            .map_err(|e| {
+                                ModelError::Weights(format!(
+                                    "align SeedVR2 primary VAE slot to F16: {e}"
                                 ))
                             })?;
                         Ok(())

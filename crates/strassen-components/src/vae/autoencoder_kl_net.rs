@@ -529,14 +529,16 @@ impl TryFrom<&VaeConfig> for AutoencoderKlConfig {
 
 /// Mount a `cozytensors/2` `AutoencoderKL` / `AutoencoderKLFlux2` checkpoint component into
 /// `store` under `slot`:
-/// - For `AutoencoderKLFlux2` (`cfg.has_batch_norm`, `cr-709`): aligns non-BN weights lazily to
+/// - For `AutoencoderKLFlux2` (`vae_cfg.variant == VaeVariant::Flux2`, including BN-stripped
+///   variants such as Ideogram 4.6, `cr-709`): aligns non-BN weights lazily to
 ///   `WeightEncoding::F16` (zero-copy for native F16 checkpoints; `+17.30 dB` PSNR over BF16 with
 ///   `>202×` headroom below `65,504`) AND registers a zero-RAM lazy `BF16` fallback slot under
 ///   [`vae_bf16_fallback_slot`] so any extreme non-finite FP16 encode/decode retries cleanly in BF16.
 /// - For non-Flux2 `AutoencoderKL` checkpoints (e.g. SDXL): preserves native BF16/F16 weights
 ///   verbatim and lazily casts F32 non-BN weights to BF16 so CUDA `group_norm` binds cleanly.
 /// - Mounts exact F32 forward (`bn.*`) and inverse (`bn.inv.*`) BatchNorm parameters on both the
-///   primary and BF16 fallback slots when `bn.running_mean` & `bn.running_var` are present.
+///   primary and BF16 fallback slots when `cfg.has_batch_norm` and `bn.running_mean`/`bn.running_var`
+///   are present.
 pub fn mount_autoencoder_kl_slot(
     store: &CheckpointWeightStore,
     slot: &str,
@@ -565,10 +567,14 @@ pub fn mount_autoencoder_kl_slot(
             detail: format!("checkpoint missing '{component}' VAE component"),
         })?;
     let comp_name = comp.name.clone();
-    let cfg = AutoencoderKlConfig::from_config(comp)?;
+    let vae_cfg = VaeConfig::from_config(comp).map_err(|e| AuthorError::InvalidOp {
+        op: "mount_autoencoder_kl_slot".into(),
+        detail: e.to_string(),
+    })?;
+    let cfg = AutoencoderKlConfig::try_from(&vae_cfg)?;
     store.mount(CheckpointMount::new(slot, Arc::clone(&checkpoint), &comp_name))?;
 
-    let fallback_slot = cfg.has_batch_norm.then(|| vae_bf16_fallback_slot(slot));
+    let fallback_slot = (vae_cfg.variant == VaeVariant::Flux2).then(|| vae_bf16_fallback_slot(slot));
     if let Some(ref fb_slot) = fallback_slot {
         // Register lazy BF16 fallback BEFORE casting primary to F16 so F32 checkpoints cast
         // directly F32 -> BF16 on demand without double rounding and with 0 B RAM at mount.

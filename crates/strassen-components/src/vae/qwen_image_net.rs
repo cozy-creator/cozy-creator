@@ -479,7 +479,7 @@ pub fn postprocess_decoded_nchw_f32(
 
     strassen_media::image::check_finite_rgb(pixels_chw).map_err(|e| {
         Error::Kernel(format!(
-            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify BF16/F32 execution lane)"
+            "output_integrity: Qwen-Image 2.1 VAE decoder {e}; refusing corrupt output (verify FP16/BF16/F32 execution lane)"
         ))
     })?;
 
@@ -1224,10 +1224,20 @@ pub async fn qwen_image_vae_decode_packed_on_request<'r>(
             fallback_slot = %fb_slot,
             "AutoencoderKLQwenImage21 FP16 decode produced non-finite pixels; retrying in BF16"
         );
-        return qwen_decode_raw_on_slot(req, &fb_slot, &denorm_nchw, h_lat, w_lat, scale, cfg)
-            .await;
+        let retry =
+            qwen_decode_raw_on_slot(req, &fb_slot, &denorm_nchw, h_lat, w_lat, scale, cfg).await?;
+        if !retry.is_finite() {
+            return Err(AuthorError::InvalidOp {
+                op: "qwen_image_vae_decode_packed_on_request".into(),
+                detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels in both FP16 and BF16".into(),
+            });
+        }
+        return Ok(retry);
     }
-    Ok(decoded)
+    Err(AuthorError::InvalidOp {
+        op: "qwen_image_vae_decode_packed_on_request".into(),
+        detail: "AutoencoderKLQwenImage21 decode produced non-finite pixels".into(),
+    })
 }
 
 fn validate_cfg<'g>(

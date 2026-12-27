@@ -5573,58 +5573,6 @@ fn launch_cudnn_with_ws(
     }
 }
 
-fn launch_cudnn_with_scratch_and_ws(
-    cudnn: &StrassenCudnnBundle,
-    init_scratch: Option<(u64, usize)>,
-    init_ws: &DeviceBuf,
-    stream: StreamHandle,
-    query: impl FnOnce() -> Option<(usize, usize)>,
-    mut launch: impl FnMut(*mut c_void, usize, *mut c_void, usize) -> CuResult,
-) -> CudnnLaunchResult {
-    let _cudnn_tel = CudnnCompileScope::enter(cudnn);
-    let (init_s_ptr, init_s_bytes) =
-        init_scratch.map_or((std::ptr::null_mut(), 0usize), |(p, b)| (p as *mut c_void, b));
-    let (init_w_ptr, init_w_bytes) = (init_ws.ptr() as *mut c_void, init_ws.bytes());
-    let rc = launch(init_s_ptr, init_s_bytes, init_w_ptr, init_w_bytes);
-    if rc != CUDA_ERROR_MEMORY_ALLOCATION {
-        return CudnnLaunchResult::Status(rc);
-    }
-    let Some((ws_needed, scratch_needed)) = query() else {
-        return CudnnLaunchResult::Status(rc);
-    };
-    let need_scratch = scratch_needed > init_s_bytes;
-    let need_ws = ws_needed > init_w_bytes;
-    if !need_scratch && !need_ws {
-        return CudnnLaunchResult::Status(rc);
-    }
-    let stream_u64 = stream.raw() as u64;
-    let transient_scratch = if need_scratch {
-        match TransientCudnnScratch::alloc_if_eager(stream_u64, scratch_needed) {
-            Ok(Some(buf)) => Some(buf),
-            Ok(None) => return CudnnLaunchResult::InsufficientWorkspace(None),
-            Err(err) => return CudnnLaunchResult::InsufficientWorkspace(Some(err)),
-        }
-    } else {
-        None
-    };
-    let transient_ws = if need_ws {
-        match TransientCudnnScratch::alloc_if_eager(stream_u64, ws_needed) {
-            Ok(Some(buf)) => Some(buf),
-            Ok(None) => return CudnnLaunchResult::InsufficientWorkspace(None),
-            Err(err) => return CudnnLaunchResult::InsufficientWorkspace(Some(err)),
-        }
-    } else {
-        None
-    };
-    let (s_ptr, s_bytes) = transient_scratch
-        .as_ref()
-        .map_or((init_s_ptr, init_s_bytes), |b| (b.ptr as *mut c_void, b.bytes));
-    let (w_ptr, w_bytes) = transient_ws
-        .as_ref()
-        .map_or((init_w_ptr, init_w_bytes), |b| (b.ptr as *mut c_void, b.bytes));
-    CudnnLaunchResult::Status(launch(s_ptr, s_bytes, w_ptr, w_bytes))
-}
-
 /// Classify a cuDNN launch/prepare outcome for callers with an explicitly qualified fallback
 /// (`#5156`):
 /// - `Status(0)` -> `Ok(true)` (cuDNN executed).
@@ -6881,59 +6829,6 @@ impl StrassenKernelOps {
             )
         };
         check_cudnn_launch("cudnn_conv2d_f16_ex", CudnnLaunchResult::Status(rc))
-    }
-
-    /// Run cuDNN 9 Tensor Core FP16 NCHW Conv2d (NHWC Graph fast path + tiled transpose).
-    #[allow(clippy::too_many_arguments)]
-    pub fn cudnn_conv2d_f16(
-        &self,
-        x: CuDevicePtr,
-        w: CuDevicePtr,
-        y: CuDevicePtr,
-        n: i32,
-        c_in: i32,
-        h_in: i32,
-        w_in: i32,
-        c_out: i32,
-        kh: i32,
-        kw: i32,
-        stride_h: i32,
-        stride_w: i32,
-        pad_h: i32,
-        pad_w: i32,
-        dilation_h: i32,
-        dilation_w: i32,
-        workspace: &DeviceBuf,
-        stream: StreamHandle,
-    ) -> Result<()> {
-        let cudnn = self.sidecar.cudnn().ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16".into())
-        })?;
-        let func_ex = cudnn.conv2d_f16_ex.ok_or_else(|| {
-            Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16_ex".into())
-        })?;
-        let outcome = launch_cudnn_with_scratch_and_ws(
-            cudnn,
-            None,
-            workspace,
-            stream,
-            || {
-                query_cudnn_conv2d_ws_bytes(
-                    cudnn, true, n, c_in, h_in, w_in, c_out, kh, kw,
-                    stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, false,
-                )
-            },
-            |s_ptr, s_bytes, w_ptr, w_bytes| unsafe {
-                // SAFETY: Caller supplies valid NCHW FP16 buffers and live scratch/workspace on `stream`.
-                func_ex(
-                    x as *const c_void, w as *const c_void, y as *mut c_void,
-                    n, c_in, h_in, w_in, c_out, kh, kw,
-                    stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w,
-                    s_ptr, s_bytes, w_ptr, w_bytes, stream.raw(),
-                )
-            },
-        );
-        check_cudnn_launch("cudnn_conv2d_f16", outcome)
     }
 
     /// In-place row-broadcast FP16 bias add: `y[r, c] += bias[c]`.
