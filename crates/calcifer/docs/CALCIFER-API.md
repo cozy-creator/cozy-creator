@@ -908,7 +908,8 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `cozy model install` | a file `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/runs` of `cozy/model_download` (`POST /v1/run-quotes` first for `new:<card>`); `GET /v1/runs/{id}/events` |
 | `cozy model upload` | a file or folder `HEAD`/`PUT /v1/files/sha256:<hex>`, `POST /v1/runs` of `cozy/model_upload` (`POST /v1/run-quotes` first for `new:<card>`); `GET /v1/runs/{id}/events` |
 | `cozy model quantize` | `--package ./dir`, its tree `PUT`; `POST /v1/runs` of `cozy/model_quantize` (`POST /v1/run-quotes` first for `new:<card>`), again while `preparing`; `GET /v1/runs/{id}/events` |
-| `cozy package ls [query]` | `GET /v1/packages` |
+| `cozy package ls [query]` | The built-in packages, from the binary; `GET /v1/packages` |
+| `cozy package show` | A built-in package, from the binary; else `GET /v1/packages/{org}/{name}` |
 | `cozy package ls --on` | `GET /v1/machines/{name}`, `GET /v1/machines/{name}/packages?fresh=true`; `--on all`: `GET /v1/machines` |
 | `cozy package install` | local code's tree `PUT`, `POST /v1/runs` of `cozy/package_install` (`POST /v1/run-quotes` first for `new:<card>`); `GET /v1/runs/{id}/events` |
 | `cozy package uninstall` | `POST /v1/runs` of `cozy/package_remove`; `GET /v1/runs/{id}/events` |
