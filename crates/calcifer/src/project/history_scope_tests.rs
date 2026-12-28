@@ -187,10 +187,10 @@ async fn canvas_and_node_scopes_classify_persist_and_survive_rename() {
 
     // Create two nodes on canvas -> canvas scope, AssetMade carries stable id.
     let made_a: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
         .await;
     let made_b: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 450.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "fields": { "text": "" }, "at": { "x": 450.0, "y": 50.0, "w": 240.0 } }))
         .await;
     assert!(!made_a.id.is_empty());
     assert!(!made_b.id.is_empty());
@@ -244,10 +244,10 @@ async fn canvas_and_node_undo_redo_are_strictly_isolated_with_independent_redos(
     let page = Page::of(&api, &project.id).await;
 
     let made_a: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 100.0, "y": 100.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 100.0, "w": 240.0 } }))
         .await;
     let made_b: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 500.0, "y": 100.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "fields": { "text": "" }, "at": { "x": 500.0, "y": 100.0, "w": 240.0 } }))
         .await;
     let scope_a = format!("node:{}", made_a.id);
     let scope_b = format!("node:{}", made_b.id);
@@ -419,10 +419,10 @@ async fn pre_rename_node_edits_undo_redo_across_renames_and_never_hit_reused_nam
     let page = Page::of(&api, &project.id).await;
 
     let made_a: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
         .await;
     let _: AssetMade = page
-        .post_json("assets", json!({ "name": "Other", "tool": "", "at": { "x": 450.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "Other", "tool": "", "fields": { "text": "" }, "at": { "x": 450.0, "y": 50.0, "w": 240.0 } }))
         .await;
     let scope_a = format!("node:{}", made_a.id);
 
@@ -447,7 +447,7 @@ async fn pre_rename_node_edits_undo_redo_across_renames_and_never_hit_reused_nam
 
     // Create a brand-new box reusing the old name "NodeA" with matching text to prove ID isolation!
     let made_new_a: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 700.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "fields": { "text": "" }, "at": { "x": 700.0, "y": 50.0, "w": 240.0 } }))
         .await;
     assert_ne!(made_new_a.id, made_a.id);
     page.patch_json("assets/NodeA", json!({ "fields": { "text": "new box untouched" } })).await;
@@ -533,13 +533,13 @@ async fn canvas_undo_refuses_created_box_with_node_edits_without_skipping_older_
 
     // Earlier canvas history: create NodeB and move it to x=320.
     let _: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
         .await;
     page.patch_json("canvas", json!({ "cards": { "NodeB": { "x": 320.0, "y": 50.0, "w": 240.0 } } })).await;
 
     // Step 1: Create NodeA on canvas (paired Asset + Card), then edit NodeA in Focus.
     let made_a: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "fields": { "text": "" }, "at": { "x": 500.0, "y": 80.0, "w": 240.0 } }))
         .await;
     let create_a_id = page.history(Some(SCOPE_CANVAS)).await.undo.unwrap();
     let scope_a = format!("node:{}", made_a.id);
@@ -591,7 +591,7 @@ async fn canvas_undo_refuses_created_box_with_node_edits_without_skipping_older_
 
     // Converse: undoing all node-local edits inside a created box restores clean canvas creation undo.
     let made_c: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeC", "tool": "", "at": { "x": 700.0, "y": 80.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeC", "tool": "", "fields": { "text": "" }, "at": { "x": 700.0, "y": 80.0, "w": 240.0 } }))
         .await;
     let scope_c = format!("node:{}", made_c.id);
     page.patch_json("assets/NodeC", json!({ "fields": { "text": "temp draft" } })).await;
@@ -623,7 +623,7 @@ async fn canvas_undo_refuses_created_box_with_rendered_or_pending_take_and_no_fi
 
     // Earlier canvas move on NodeB.
     let _: AssetMade = page
-        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
         .await;
     page.patch_json("canvas", json!({ "cards": { "NodeB": { "x": 260.0, "y": 50.0, "w": 240.0 } } })).await;
 
