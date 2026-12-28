@@ -921,14 +921,13 @@ impl HostAuthorSession {
     /// session's single shared [`CheckpointWeightStore`].
     ///
     /// On a session that's in use already it mounts only the slots that `weights` have from another checkpoint, or that were
-    /// missing so far, and leaves the others on the GPU. After an error the session may be half mounted and has to go.
+    /// missing so far, and leaves the others on the GPU.
     pub fn mount_plan(&mut self, weights: &WeightSlots, plan: &EntrypointMountPlan) -> Result<()> {
         let mut missing = Vec::new();
         for slot in &plan.slots {
             let from = slot.source(weights)?;
-            match self.mounted.get(&slot.slot_name) {
-                Some(held) if from.is_none() || *held == from => {}
-                held => missing.push((slot, held.is_some(), from)),
+            if !self.mounted.get(&slot.slot_name).is_some_and(|held| from.is_none() || *held == from) {
+                missing.push((slot, from));
             }
         }
         if missing.is_empty() {
@@ -937,11 +936,12 @@ impl HostAuthorSession {
         if !plan.default_slot.is_empty() {
             self.core.default_slot = plan.default_slot.clone();
         }
-        for (slot, again, from) in missing {
-            if again {
+        for (slot, from) in &missing {
+            // It counts as mounted once all of them are: what an error leaves half done is made anew.
+            self.mounted.remove(&slot.slot_name);
+            if from.is_some() {
                 self.core.store.unmount(&slot.slot_name);
             }
-            self.mounted.insert(slot.slot_name.clone(), from);
             match &slot.kind {
                 SlotMountKind::CheckpointComponent {
                     align_dense_float_to,
@@ -1141,6 +1141,7 @@ impl HostAuthorSession {
             self.core.declared_roles.insert(role.clone());
         }
         self.core.rebind_weights();
+        self.mounted.extend(missing.into_iter().map(|(slot, from)| (slot.slot_name.clone(), from)));
         Ok(())
     }
 
@@ -3371,6 +3372,13 @@ mod tests {
         // Another upscaler leaves nothing of the first one.
         host.mount_plan(&with(Some(&second)), &plan).unwrap();
         assert!(store.resolve("upscaler", "a").is_err() && store.resolve("upscaler", "b").is_ok());
+        // One that can't be mounted isn't taken for mounted.
+        let broken = small_checkpoint(&tfs, true, "another", "cozy.test/1", &[("a", Dtype::F32, &[4.0])]);
+        for _ in 0..2 {
+            assert!(host.mount_plan(&with(Some(&broken)), &plan).is_err());
+        }
+        host.mount_plan(&with(Some(&second)), &plan).unwrap();
+        assert!(store.resolve("upscaler", "b").is_ok());
         assert_eq!(store.slot_revisions()["model"], loaded, "the model stays as it was loaded");
     }
 
