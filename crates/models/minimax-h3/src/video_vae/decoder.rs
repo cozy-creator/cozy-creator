@@ -789,7 +789,9 @@ pub async fn decode_h3_vit_image_rgb8(
             .map_err(|e| e.into_author_error(WHAT))
     })
     .await?;
-    let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
+    // MiniMax's pipeline for pictures cuts off to 8 bits. Its video's and P-H3-Image's round (cr-754).
+    let whole: fn(f32) -> f32 = if cfg.mode == H3DecoderMode::Image2d { f32::trunc } else { f32::round };
+    let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w, whole)?;
     Ok(Rgb8FrameChunk {
         num_frames: 1,
         height: h,
@@ -1176,7 +1178,7 @@ mod tests {
                 store.insert_f32(slot, &format!("decoder.transformer_blocks.{i}.attn.to_out.0.bias"), [dim], &vec![1e5; dim]).unwrap();
             }
         };
-        let too_large = |slot: String, value: f32| {
+        let every_pixel = |slot: String, value: f32| {
             store.insert_f32(slot, "decoder.proj_out.bias", [proj_out_dim], &vec![value; proj_out_dim]).unwrap();
         };
         let fails = |why: &str| {
@@ -1185,13 +1187,18 @@ mod tests {
                 assert!(said.contains("H3's picture decoder") && said.ends_with(why), "{said}");
             }
         };
+        // 164.6, 156.3 and 143.7 of 255: cut off, as MiniMax's pipeline does.
+        every_pixel(slot.to_owned(), 0.7);
+        assert_eq!([true, false].map(|tiled| picture(tiled).unwrap().split_off(45)), [[164, 156, 143]; 2]);
+        every_pixel(slot.to_owned(), 0.0);
+
         large();
         store.convert_slot(slot, WeightEncoding::Bf16, in_blocks).unwrap();
         let want = [true, false].map(|tiled| picture(tiled).unwrap());
         assert!(want[0] == want[1] && want[0].iter().any(|&v| v > 0));
-        too_large(slot.to_owned(), 1e6);
+        every_pixel(slot.to_owned(), 1e6);
         fails("it produced values that aren't finite");
-        too_large(slot.to_owned(), 0.0);
+        every_pixel(slot.to_owned(), 0.0);
         large();
         store.convert_slot(slot, WeightEncoding::F16, in_blocks).unwrap();
         fails("it produced values that aren't finite");
@@ -1199,8 +1206,8 @@ mod tests {
         store.mount_cast_slot(vae_bf16_fallback_slot(slot), slot, WeightEncoding::Bf16, in_blocks).unwrap();
         store.convert_slot(slot, WeightEncoding::F16, in_blocks).unwrap();
         assert_eq!([true, false].map(|tiled| picture(tiled).unwrap()), want);
-        too_large(slot.to_owned(), 1e6);
-        too_large(vae_bf16_fallback_slot(slot), 1e6);
+        every_pixel(slot.to_owned(), 1e6);
+        every_pixel(vae_bf16_fallback_slot(slot), 1e6);
         fails("it produced values that aren't finite, in FP16 and again in BF16");
 
         // 3. A video's decoder: ViT blocks and residual stream in F16, Conv3d, LayerNorm and proj_out in F32. It also binds
