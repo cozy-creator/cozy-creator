@@ -827,6 +827,10 @@ pub struct OutputItem {
     /// Where Calcifer serves those bytes once they landed, an API path; a folder's is its tree document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+    /// files are readable only while it's open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
     /// A picture's or video's size, measured as this revision landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,

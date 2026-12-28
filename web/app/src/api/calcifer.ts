@@ -2599,6 +2599,11 @@ sha256?: Digest | null,
  */
 url?: string | null,
 /**
+ * The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+ * files are readable only while it's open.
+ */
+file?: string | null,
+/**
  * A picture's or video's size, measured as this revision landed.
  */
 width?: number | null, height?: number | null,

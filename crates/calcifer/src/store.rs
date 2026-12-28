@@ -4040,6 +4040,12 @@ fn run_name(conn: &Connection, row: &RunRow) -> String {
     key.map_or_else(|| row.number.to_string(), |key| api::calcifer::project::run_label(&key, row.number))
 }
 
+/// `path` by its names below `folder`, as every system writes them on the wire.
+fn file_in(folder: Option<&Path>, path: Option<&Path>) -> Option<String> {
+    let names: Vec<&str> = path?.strip_prefix(folder?).ok()?.iter().map(|name| name.to_str()).collect::<Option<_>>()?;
+    Some(names.join("/"))
+}
+
 fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     let mut statement = conn.prepare(&format!(
         "SELECT name, idx, rev, length, digest, media_type, label, done,
@@ -4048,6 +4054,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
          FROM outputs WHERE run = ?1 ORDER BY created_seq"
     ))?;
     let settled_ok = row.status == Some(Status::Completed);
+    let folder = row.project_root.as_deref().filter(|root| !crate::project::vault::encrypted(root));
     // Its outputs that stay on its machine, read once: STAYS read the run's row again for each output, through its outcome (cl-1010).
     let stays: Vec<String> = conn.query_row("SELECT stays FROM runs WHERE id = ?1", [row.id.as_str()], |r| r.get::<_, String>(0)).optional()?
         .and_then(|stays| serde_json::from_str(&stays).ok()).unwrap_or_default();
@@ -4089,6 +4096,7 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
             name,
             index,
             url,
+            file: file_in(folder, path.as_deref().filter(|_| checkpoint.is_none())),
             width: measured(12)?,
             height: measured(13)?,
             duration_ms: Some(if measured_ms > 0 { measured_ms } else { grown_us / 1000 }).filter(|ms| *ms > 0),
