@@ -102,7 +102,7 @@ pub(super) fn wake_clock() {
 }
 
 /// What waits on a project's holders looks again (`STIRS`); the clock isn't woken.
-fn nudge() {
+pub(super) fn nudge() {
     STIRS.send_modify(|told| *told = told.wrapping_add(1));
 }
 
@@ -114,7 +114,7 @@ pub(crate) fn work_ended(root: &FsPath) {
 }
 
 /// Until `done`, looked at again on each stir, or until `until`: whether it's done.
-fn stirred_until(until: Instant, mut done: impl FnMut() -> bool) -> bool {
+pub(super) fn stirred_until(until: Instant, mut done: impl FnMut() -> bool) -> bool {
     let mut stirs = STIRS.subscribe();
     loop {
         stirs.borrow_and_update();
