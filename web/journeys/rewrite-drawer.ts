@@ -243,7 +243,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     runCozy(["apply", "-f", "-"], scratch.projectDir, `${clip}shot:\n  kind: video\n  ${VIDEO_TOOL}:\n    prompt: ""\n`)
     const { state, patch, focus, drawer, prompt, words, skip, badge } = await open(page, scratch)
     const names = focus.locator(".edit-parameters .ctl-name")
-    await expect(names).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
     await expect(focus.getByText("Continue a video from its end")).toHaveCount(0)
     await shots.snap(page, "empty")
 
@@ -260,7 +260,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
 
     // No Steps with Turbo off.
     await focus.getByRole("switch", { name: "Turbo" }).click()
-    await expect(names).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await expect(names).toHaveText(["Turbo", "Quality"], { useInnerText: true })
     await shots.snap(page, "turbo-off")
 
     // Sent as it's written, nobody reads the twelve seconds: what it's made with stands there, by the box where it has a value of its own.
@@ -278,7 +278,7 @@ test("H3 has only Quality and Turbo to set, and what the rewriter chose is read"
     // Its edit of a video, too.
     runCozy(["apply", "-f", "-"], scratch.projectDir, `cut:\n  kind: video\n  ${VIDEO_EDIT_TOOL}:\n    prompt: "Snow falls."\n    plate: <Turn>\n`)
     await page.goto(`${scratch.url}/nodes/cut`)
-    await expect(page.locator('section.focus-viewport[data-focused-asset="cut"] .edit-parameters .ctl-name')).toHaveText(["Quality", "Turbo"], { useInnerText: true })
+    await expect(page.locator('section.focus-viewport[data-focused-asset="cut"] .edit-parameters .ctl-name')).toHaveText(["Turbo", "Quality"], { useInnerText: true })
     await shots.snap(page, "edit")
     health.assertClean("at the end")
   } finally {
