@@ -12851,10 +12851,11 @@ mod option_b_pool_tests {
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
 
-        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880).
+        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880), on none of the cards that hold it.
         run_on("r-k1", "model-a", &ba.sha256, 2 * GIB, &g0);
         run_on("r-k2", "model-b", &bb.sha256, 3 * GIB, &g0);
         run_on("r-k3", "model-gpu1", &bg1.sha256, 3 * GIB, &g1);
+        run_on("r-k4", "model-a", &ba.sha256, 2 * GIB, &g1);
         let keep = |level: Option<Level>| {
             let held = catalog.resolve("88888888888888888888888888888888").unwrap();
             let mut plan = Plan { id: "p-kept".into(), construction: "model-a".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
@@ -12871,7 +12872,9 @@ mod option_b_pool_tests {
         keep(Some(Level::Gpu));
         assert_eq!(goes(), BTreeSet::from(["model-b".to_owned(), "model-gpu1".to_owned()]));
         assert_eq!((level("model-a"), level("model-b"), level("model-gpu1")), (Some(Level::Gpu), None, None));
-        assert_eq!(pool.tracked_resident_bytes_on(0, None), 2 * GIB);
+        for (at, gpu) in [&g0, &g1].into_iter().enumerate() {
+            assert_eq!((pool.tracked_resident_bytes_on(at, None), &pool.scheduler().gpu_status_overlays()[gpu].warm_models), (2 * GIB, &vec!["model-a".to_owned()]));
+        }
         keep(None);
         assert_eq!(goes(), BTreeSet::from(["model-a".to_owned()]));
         assert_eq!((level("model-a"), lease_counts(&writer)), (None, (0, 0)));
