@@ -40,13 +40,14 @@ pub use cli::{
 };
 pub use plugin_host::{PluginHost, PluginHostError, PluginRegistry};
 
-/// Idempotently register all built-in native LLM [`strassen_model::LlmArchSpec`]s (`qwen-lm`)
+/// Idempotently register all built-in native LLM [`strassen_model::LlmArchSpec`]s (`qwen-lm`, `gemma-lm`)
 /// and checkpoint prompt asset loaders (`minimax-h3`) into `strassen-model`'s process-wide
 /// [`strassen_model::LlmArchRegistry`] (`cr-470`).
 pub fn ensure_builtin_llm_architectures_registered() {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         qwen_lm::register_global_architectures();
+        gemma_lm::register_global_architectures();
         minimax_h3::register_global_llm_prompt_loaders();
     });
 }

@@ -19,6 +19,8 @@ use crate::types::{CallSpec, MediaInput, MediaOr, ModelRequest, PromptInput};
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -80,6 +82,8 @@ pub mod targets {
     pub mod character {
         pub const PACKAGE: &str = "character";
         pub const CROP: &str = "character/crop";
+        pub const FIND_IN_VIDEO: &str = "character/find_in_video";
+        pub const FRAMES: &str = "character/frames";
         pub const LOOK: &str = "character/look";
         pub const PREPARE: &str = "character/prepare";
     }
@@ -205,10 +209,45 @@ pub struct CharacterCropRequest {
     pub y: i64,
     pub width: i64,
     pub height: i64,
+    /// Its longer side, scaled to this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<i64>,
 }
 
 impl ModelRequest for CharacterCropRequest {
     const TARGET: &'static str = "character/crop";
+}
+
+/// Structured field payload for `CharacterFindInVideoLookForItem`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFindInVideoLookForItem {
+    pub looks: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<bool>,
+    pub from_s: f64,
+    pub until_s: f64,
+}
+
+/// Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFindInVideoRequest {
+    pub video: MediaInput,
+    pub look_for: Vec<CharacterFindInVideoLookForItem>,
+}
+
+impl ModelRequest for CharacterFindInVideoRequest {
+    const TARGET: &'static str = "character/find_in_video";
+}
+
+/// Request payload for `character/frames`: The pictures that a video shows at some of its seconds, in order.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CharacterFramesRequest {
+    pub video: MediaInput,
+    pub at_s: Vec<f64>,
+}
+
+impl ModelRequest for CharacterFramesRequest {
+    const TARGET: &'static str = "character/frames";
 }
 
 /// Request payload for `character/look`: Edit an approved character sheet to give the same person a new outfit.
@@ -1989,6 +2028,24 @@ impl<'a> CharacterModels<'a> {
 
     /// Build a [`CallSpec`] for `character/crop` (for `CozyCtx::join_all` or memoized calls).
     pub fn crop_spec(&self, req: &CharacterCropRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/find_in_video`.
+    pub async fn find_in_video(&self, req: CharacterFindInVideoRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/find_in_video` (for `CozyCtx::join_all` or memoized calls).
+    pub fn find_in_video_spec(&self, req: &CharacterFindInVideoRequest) -> Result<CallSpec, CozyError> {
+        req.to_call_spec()
+    }
+    /// Invoke `character/frames`.
+    pub async fn frames(&self, req: CharacterFramesRequest) -> Result<CallOutput, CozyError> {
+        self.ctx.call_model(&req).await
+    }
+
+    /// Build a [`CallSpec`] for `character/frames` (for `CozyCtx::join_all` or memoized calls).
+    pub fn frames_spec(&self, req: &CharacterFramesRequest) -> Result<CallSpec, CozyError> {
         req.to_call_spec()
     }
     /// Invoke `character/look`.

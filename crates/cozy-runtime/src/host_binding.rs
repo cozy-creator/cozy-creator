@@ -580,7 +580,7 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
-    /// A typed output record with top-level image fields and ordinary JSON metadata.
+    /// A typed output record with top-level image fields, lists of them too (`frames[2]`), and ordinary JSON metadata.
     NamedImages {
         images: Vec<(String, strassen_model::EmittedImage)>,
         document: Value,

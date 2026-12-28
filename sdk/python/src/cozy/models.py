@@ -57,6 +57,8 @@ class ModelSpecMeta(TypedDict):
 ModelTarget: TypeAlias = Literal[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -109,6 +111,8 @@ ModelTarget: TypeAlias = Literal[
 
 BIREFNET_REMOVE_BACKGROUND: Final[Literal["birefnet/remove_background"]] = "birefnet/remove_background"
 CHARACTER_CROP: Final[Literal["character/crop"]] = "character/crop"
+CHARACTER_FIND_IN_VIDEO: Final[Literal["character/find_in_video"]] = "character/find_in_video"
+CHARACTER_FRAMES: Final[Literal["character/frames"]] = "character/frames"
 CHARACTER_LOOK: Final[Literal["character/look"]] = "character/look"
 CHARACTER_PREPARE: Final[Literal["character/prepare"]] = "character/prepare"
 FLUX_3_KLEIN_GENERATE: Final[Literal["flux.3-klein/generate"]] = "flux.3-klein/generate"
@@ -161,6 +165,8 @@ SEEDVR2_UPSCALE_IMAGE: Final[Literal["seedvr2/upscale_image"]] = "seedvr2/upscal
 ALL_TARGETS: Final[tuple[ModelTarget, ...]] = (
     BIREFNET_REMOVE_BACKGROUND,
     CHARACTER_CROP,
+    CHARACTER_FIND_IN_VIDEO,
+    CHARACTER_FRAMES,
     CHARACTER_LOOK,
     CHARACTER_PREPARE,
     FLUX_3_KLEIN_GENERATE,
@@ -232,6 +238,28 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "runtime": "strassen",
         "output": "image",
         "internal": True,
+        "aliases": (),
+    },
+    CHARACTER_FIND_IN_VIDEO: {
+        "target": CHARACTER_FIND_IN_VIDEO,
+        "package": "character",
+        "function": "find_in_video",
+        "title": "Character",
+        "summary": "Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
+        "aliases": (),
+    },
+    CHARACTER_FRAMES: {
+        "target": CHARACTER_FRAMES,
+        "package": "character",
+        "function": "frames",
+        "title": "Character",
+        "summary": "The pictures that a video shows at some of its seconds, in order.",
+        "runtime": "strassen",
+        "output": "multi",
+        "internal": False,
         "aliases": (),
     },
     CHARACTER_LOOK: {
@@ -780,6 +808,28 @@ class CharacterCropRequest(TypedDict, total=False):
     y: int
     width: int
     height: int
+    side: int | None
+
+
+class CharacterFindInVideoLookForItem(TypedDict, total=False):
+    looks: str
+    place: bool
+    from_s: float
+    until_s: float
+
+
+class CharacterFindInVideoRequest(TypedDict, total=False):
+    """Request payload for `character/find_in_video`: Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it."""
+
+    video: MediaInput
+    look_for: Sequence[CharacterFindInVideoLookForItem]
+
+
+class CharacterFramesRequest(TypedDict, total=False):
+    """Request payload for `character/frames`: The pictures that a video shows at some of its seconds, in order."""
+
+    video: MediaInput
+    at_s: Sequence[float]
 
 
 class CharacterLookRequest(TypedDict, total=False):
@@ -1773,6 +1823,72 @@ class CharacterModels:
         """Invoke `character/crop`."""
         return self._client.run(
             CHARACTER_CROP,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def find_in_video(
+        self,
+        request: CharacterFindInVideoRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/find_in_video`."""
+        return self._client.run(
+            CHARACTER_FIND_IN_VIDEO,
+            request,
+            project=project,
+            on=on,
+            hub=hub,
+            schema=schema,
+            loras=loras,
+            gpus=gpus,
+            lane=lane,
+            idempotency_key=idempotency_key,
+            wait=wait,
+            on_event=on_event,
+            timeout=timeout,
+        )
+
+    def frames(
+        self,
+        request: CharacterFramesRequest,
+        *,
+        project: str | None = None,
+        on: str | Sequence[str] | None = None,
+        hub: str | None = None,
+        schema: JsonObject | None = None,
+        loras: Sequence[str] | None = None,
+        gpus: int | None = None,
+        lane: str | None = None,
+        idempotency_key: str | None = None,
+        wait: bool = True,
+        on_event: EventCallback | None = None,
+        timeout: float | None = None,
+    ) -> RunResult:
+        """Invoke `character/frames`."""
+        return self._client.run(
+            CHARACTER_FRAMES,
             request,
             project=project,
             on=on,
@@ -3495,9 +3611,14 @@ __all__: list[str] = [
     "BirefnetModels",
     "BirefnetRemoveBackgroundRequest",
     "CHARACTER_CROP",
+    "CHARACTER_FIND_IN_VIDEO",
+    "CHARACTER_FRAMES",
     "CHARACTER_LOOK",
     "CHARACTER_PREPARE",
     "CharacterCropRequest",
+    "CharacterFindInVideoLookForItem",
+    "CharacterFindInVideoRequest",
+    "CharacterFramesRequest",
     "CharacterLookRequest",
     "CharacterModels",
     "CharacterPrepareRequest",

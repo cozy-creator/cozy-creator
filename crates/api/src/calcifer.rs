@@ -1896,6 +1896,8 @@ pub enum OperationKind {
     Install,
     /// A model went by itself to make room for another: over at once, so it's in `MachineStatus::finished`, and its `bytes_done` were freed.
     Remove,
+    /// A machine cleared old results and caches by itself: over at once, as `Remove`, and only the last one is said.
+    Clear,
     /// A run's result comes here from its machine, once the run has ended.
     Result,
     /// Files go to a machine ahead of the run that will read them.
@@ -1929,6 +1931,7 @@ impl OperationKind {
             "download" => Self::Download,
             "install" => Self::Install,
             "remove" => Self::Remove,
+            "clear" => Self::Clear,
             _ => Self::Other,
         }
     }
@@ -1940,6 +1943,7 @@ impl std::fmt::Display for OperationKind {
             Self::Download => "download",
             Self::Install => "install",
             Self::Remove => "removal",
+            Self::Clear => "clearing",
             Self::Result => "result",
             Self::Send => "upload",
             Self::Encrypt => "encryption",

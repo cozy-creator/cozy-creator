@@ -25,7 +25,8 @@ use strassen_model::diffusion::{build_rgb8_spatial_guides, log_spatial_prune_sta
 use strassen_model::entrypoint_pkg::{
     EntrypointPrepareHints, TypedEntrypointPackage, WarmSessionKeySpec,
 };
-use strassen_model::geometry::{catalog_edit_frame, validated_edit_frame};
+use strassen_model::geometry::{EXTENSION_TRIES, catalog_edit_frame, validated_edit_frame};
+use strassen_model::step_checkpoint::resumed_try;
 use strassen_model::{
     BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, resolve_prepared_or,
@@ -278,7 +279,17 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         norm.references.clear();
         Ok(ResolvedH3ImageLayout { req: norm, references: staged.resolved })
     })?;
+    let (mut attempt, mut resume) = resumed_try(req)?;
+    loop {
+        if let Some(image) = paint(req, &layout, attempt, resume.take()).await? {
+            return Ok(image);
+        }
+        attempt += 1;
+    }
+}
 
+/// The picture, or `None` if it's to be made once more, as an extension's added sides weren't painted (cr-637). Each try has a seed of its own.
+async fn paint(req: &mut Request<'_>, layout: &ResolvedH3ImageLayout, attempt: u64, resume: Option<Vec<u8>>) -> AuthorResult<Option<Image>> {
     let meta = req
         .host_resource::<H3ImageSessionMeta>(H3_IMAGE_META_RESOURCE_KEY)
         .ok_or_else(|| invalid_op("minimax_h3_image::generate", "missing mounted H3ImageSessionMeta"))?;
@@ -287,7 +298,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
     let vae_grid = ratio * 2;
     let norm = &layout.req;
     let (attn_policy, effective_seed) = resolve_image_attn_and_seed(
-        req, meta.dit_lane, norm.seed, MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
+        req, meta.dit_lane, norm.seed.wrapping_add(attempt), MINIMAX_H3_IMAGE_I2I_NOISE_DOMAIN, &layout.references,
     )?;
 
     let has_dynamic_heads = meta.pdd_heads.len() == H3_IMAGE_STEPS;
@@ -315,7 +326,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         edit_source: raw_edit_source,
         outpaint_paste: prepared_outpaint_paste,
         sample_input,
-    } = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
+    } = if let Some(resume_bytes) = resume {
         let can_inherit_canvas = vae_grid == H3_IMAGE_GRID
             && !layout.references.is_empty()
             && !(norm.explicit_dimensions || norm.aspect_ratio.is_some())
@@ -625,6 +636,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
         H3ImageSampleOutcome::Paused(paused) => match finish_h3_image_paused(
             req,
             H3ImageCheckpointKind::MinimaxH3Image,
+            attempt,
             paused,
             H3ImageResumeMeta {
                 first_step: 0,
@@ -666,6 +678,7 @@ async fn generate(req: &mut Request<'_>, input: MinimaxH3ImageInputs) -> AuthorR
             output_tap_name: TAP_H3_IMAGE_OUTPUT,
             output_format: norm.output_format,
             outpaint_paste,
+            last_try: attempt + 1 >= EXTENSION_TRIES,
             snapback: InPlaceEditSnapback {
                 has_edit_target: norm.has_edit_target,
                 upscale: false,

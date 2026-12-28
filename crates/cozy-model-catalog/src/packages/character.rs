@@ -1,8 +1,9 @@
-//! One foreground character, supplied as still images. No model slots on the parent.
+//! Characters from still images, and stills of characters from a video. No model slots on the parent.
 use cozy_plugin_spec::{
     CallSpec, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptingSpec, RuntimeKind,
     StagedMedia, entrypoint_spec,
 };
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -42,6 +43,32 @@ pub struct CropInput {
     pub y: u32,
     pub width: u32,
     pub height: u32,
+    /// Its longer side, scaled to this.
+    pub side: Option<u32>,
+}
+
+/// Whom to look for, or which place, as somebody would describe them, and from which second of the video until which.
+const LOOK_FOR: &str = r#"{"list":{"fields":[{"name":"looks","type":"str"},{"default":false,"name":"place","type":"bool","wire":"optional"},{"name":"from_s","type":"float"},{"name":"until_s","type":"float"}]}}"#;
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(
+    entrypoint = "find_in_video",
+    summary = "Find people, animals and places in a video by their descriptions, and cut a still of each out of it: head and shoulders on white, or a part of the place with nobody in it."
+)]
+pub struct FindInVideoInput {
+    #[cozy(staged_media(video))]
+    pub video: StagedMedia,
+    #[cozy(min_length = 1, max_length = 8, type_json = LOOK_FOR)]
+    pub look_for: Vec<Value>,
+}
+
+#[derive(Debug, PartialEq, ModelInputs)]
+#[cozy(entrypoint = "frames", summary = "The pictures that a video shows at some of its seconds, in order.")]
+pub struct FramesInput {
+    #[cozy(staged_media(video))]
+    pub video: StagedMedia,
+    #[cozy(min_length = 1, max_length = 64)]
+    pub at_s: Vec<f64>,
 }
 
 /// Each is made for every request.
@@ -58,6 +85,10 @@ const fn call(package: &'static str, function: &'static str, gpu: bool) -> CallS
 const ASK: CallSpec = call("qwen4", "ask", true);
 const IMAGE: CallSpec = call("qwen-image-2", "image", true);
 const CROP: CallSpec = call("character", "crop", false);
+const FRAMES: CallSpec = call("character", "frames", false);
+const CUT_OUT: CallSpec = call("birefnet", "remove_background", true);
+const FOUND: &str = r#"{"fields":[{"name":"pictures","type":{"list":{"asset":"image"}}},{"name":"of","type":{"list":"int"}}]}"#;
+const PICTURES: &str = r#"{"fields":[{"name":"frames","type":{"list":{"asset":"image"}}}]}"#;
 const SHEETS: &str = r#"{"fields":[{"name":"body","type":{"asset":"image"}},{"name":"face","type":{"asset":"image"}},{"name":"description","type":"str"}]}"#;
 const PICTURE: &str = r#"{"fields":[{"name":"image","type":{"asset":"image"}}]}"#;
 const ENTRIES: &[EntrypointSpec] = &[
@@ -66,6 +97,15 @@ const ENTRIES: &[EntrypointSpec] = &[
         .with_accelerator(false)
         .with_calls(&[ASK, IMAGE, CROP])
         .with_result_json(SHEETS),
+    entrypoint_spec::<FindInVideoInput>(OutputKind::Multi)
+        .with_module("character")
+        .with_accelerator(false)
+        .with_calls(&[ASK, FRAMES, CROP, CUT_OUT])
+        .with_result_json(FOUND),
+    entrypoint_spec::<FramesInput>(OutputKind::Multi)
+        .with_module("character")
+        .with_accelerator(false)
+        .with_result_json(PICTURES),
     entrypoint_spec::<LookInput>(OutputKind::Image)
         .with_module("character")
         .with_accelerator(false)
@@ -82,7 +122,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     id: "_/character",
     aliases: &[],
     title: "Character",
-    summary: "Prepare character sheets and alternative Looks from still images.",
+    summary: "Prepare character sheets and alternative Looks from still images, and find stills of somebody in a video.",
     runtime: RuntimeKind::Strassen,
     family: "character",
     application: "character:app",

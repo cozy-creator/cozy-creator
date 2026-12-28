@@ -36,6 +36,10 @@ struct Divided {
 struct Words {
     happens: String,
     ends: String,
+    #[serde(default)]
+    in_picture: Option<Vec<String>>,
+    #[serde(default)]
+    place_in_picture: Option<bool>,
 }
 
 /// A shot as it's divided: where its segments begin and end, in frames of it, and what `divide` is asked.
@@ -117,7 +121,8 @@ pub(super) async fn divide_shot(
     if segments.len() != ends.len() {
         return Err(answer(format!("The shot was divided into {} segments, not {}.", segments.len(), ends.len())));
     }
-    let segments: Vec<Value> = std::iter::once(&0).chain(&ends).zip(&ends).zip(segments)
-        .map(|((start, end), said)| json!({"start": from + start, "end": from + end, "prompt": said.happens, "ends": said.ends})).collect();
+    let segments: Vec<_> = std::iter::once(&0).chain(&ends).zip(&ends).zip(segments).map(|((start, end), Words { happens, ends, in_picture, place_in_picture })| {
+        strassen_media::timeline::Segment { start: from + start, end: from + end, prompt: happens, ends, in_picture, place_in_picture }
+    }).collect();
     Ok(Json(json!({"same": same, "segments": segments, "warnings": warnings})))
 }

@@ -15,6 +15,8 @@ pub struct TargetSpec {
 pub const ALL_TARGETS: &[&str] = &[
     "birefnet/remove_background",
     "character/crop",
+    "character/find_in_video",
+    "character/frames",
     "character/look",
     "character/prepare",
     "flux.3-klein/generate",
@@ -78,6 +80,18 @@ pub const ALL_TARGET_SPECS: &[TargetSpec] = &[
         package: "character",
         function: "crop",
         internal: true,
+    },
+    TargetSpec {
+        target: "character/find_in_video",
+        package: "character",
+        function: "find_in_video",
+        internal: false,
+    },
+    TargetSpec {
+        target: "character/frames",
+        package: "character",
+        function: "frames",
+        internal: false,
     },
     TargetSpec {
         target: "character/look",
@@ -392,6 +406,8 @@ pub mod birefnet {
 pub mod character {
     pub const PACKAGE: &str = "character";
     pub const CROP: &str = "character/crop";
+    pub const FIND_IN_VIDEO: &str = "character/find_in_video";
+    pub const FRAMES: &str = "character/frames";
     pub const LOOK: &str = "character/look";
     pub const PREPARE: &str = "character/prepare";
 }

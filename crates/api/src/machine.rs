@@ -2226,7 +2226,8 @@ pub struct GpuHeat {
 pub struct Operation {
     /// The same for as long as it lasts: its kind and subject.
     pub id: String,
-    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove`, whose `bytes_done` were freed.
+    /// `download` or `install`; of what's over (`StatusFrame::finished`), `remove` (a model) or `clear` (caches and old results), whose
+    /// `bytes_done` were freed.
     pub kind: String,
     /// The model's repository (or provider source), or the package.
     pub subject: String,
