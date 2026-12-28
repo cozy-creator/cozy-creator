@@ -57,7 +57,7 @@ use crate::edit_preserve::{
 use crate::mux::{
     Mp4FrameStreamReader, Mp4Probe, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
     TempDirGuard, VideoColorRange, comparable_path_key, create_new_rw_file_no_follow,
-    mux_video_with_source_audio, reject_if_symlink, validate_local_path_no_nul,
+    mp4_writer_bytes, mux_video_with_source_audio, reject_if_symlink, validate_local_path_no_nul,
 };
 use crate::resize::{
     CropRegion, Lanczos3Plan, RoundingMode, cover_crop_region, crop_rgb_u8,
@@ -2090,7 +2090,7 @@ fn check_pre_guards_with_probe(
         return None;
     }
     if orig_probe.is_hdr() {
-        return Some("the source video is HDR".into());
+        return Some("the source video uses HDR colorimetry".into());
     }
     check_pre_guards(geom, cfg)
 }
@@ -2720,6 +2720,15 @@ impl Drop for UnfinishedPath {
     }
 }
 
+/// Owned sequential raw RGB8 scratch file + private `0o700` temp directory.
+/// Declares `writer` BEFORE `_dir` so the open file handle is ALWAYS closed before
+/// `TempDirGuard::drop` runs `remove_dir_all` (required on Windows).
+#[cfg(feature = "ffmpeg")]
+struct RawScratch {
+    writer: BufWriter<File>,
+    _dir: TempDirGuard,
+}
+
 #[cfg(feature = "ffmpeg")]
 enum WorkerOutcome {
     Empty {
@@ -2730,8 +2739,9 @@ enum WorkerOutcome {
         frames_written: usize,
     },
     NeedsBypassEncode {
-        _scratch_dir: TempDirGuard,
+        /// Declared BEFORE `_scratch_dir` so the open file handle closes before `remove_dir_all`.
         scratch_file: File,
+        _scratch_dir: TempDirGuard,
         total_frames: usize,
         report: VideoCompositeReport,
         source_error: Option<String>,
@@ -2788,6 +2798,7 @@ enum StreamingCompositorMode {
 #[cfg(feature = "ffmpeg")]
 pub struct StreamingVideoCompositor {
     gen_frame_bytes: usize,
+    estimated_host_ram_bytes: u64,
     mode: Option<StreamingCompositorMode>,
 }
 
@@ -2896,9 +2907,12 @@ impl StreamingVideoCompositor {
             check_pre_guards_with_probe(&geom, &orig_probe, &composite_cfg)
         };
         if let Some(reason) = pre_bypass_reason {
+            let estimated_host_ram_bytes =
+                mp4_writer_bytes(gen_w as usize, gen_h as usize, 16) as u64;
             let writer = Mp4StreamWriter::start(bypass_writer_cfg, audio)?;
             return Ok(Self {
                 gen_frame_bytes,
+                estimated_host_ram_bytes,
                 mode: Some(StreamingCompositorMode::PreBypassed {
                     writer: Some(writer),
                     unfinished_bypass: UnfinishedPath::new(cfg.bypass_out_path.clone()),
@@ -2972,11 +2986,31 @@ impl StreamingVideoCompositor {
             }
             let dir = TempDirGuard::create_private(parent, "vcomp_raw")?;
             let file = create_new_rw_file_no_follow(&dir.path().join("gen-raw.rgb"))?;
-            Some((dir, BufWriter::with_capacity(4 * 1024 * 1024, file)))
+            Some(RawScratch {
+                writer: BufWriter::with_capacity(4 * 1024 * 1024, file),
+                _dir: dir,
+            })
         } else {
             None
         };
 
+        let chunk_frames =
+            choose_composite_chunk_frames(out_frame_bytes, composite_cfg.max_chunk_bytes);
+        let ingest_step = chunk_frames.clamp(1, 8);
+        let win_radius = composite_cfg
+            .temporal_mask_radius
+            .max(composite_cfg.color_ema_radius);
+        let ring_frames = win_radius
+            .saturating_add(composite_cfg.color_ema_radius)
+            .saturating_add(ingest_step);
+        let estimated_host_ram_bytes = (mp4_writer_bytes(out_w as usize, out_h as usize, chunk_frames)
+            .saturating_add(ring_frames.saturating_mul(orig_frame_bytes.saturating_add(gen_frame_bytes)))
+            .saturating_add(chunk_frames.saturating_mul(out_frame_bytes))
+            .saturating_add(32usize.saturating_mul(gen_frame_bytes))) as u64;
+
+        // Guard `composited_out_path` BEFORE starting ffmpeg so a failed thread spawn drops
+        // `composited_writer` first and then cleans up the partial composited MP4 cleanly.
+        let unfinished_composited = UnfinishedPath::new(cfg.composited_out_path.clone());
         let composited_writer = Mp4StreamWriter::start(composited_writer_cfg, audio)?;
         let bypass_audio = if composite_cfg.auto_bypass {
             audio.map(|(l, r)| (l.to_vec(), r.to_vec()))
@@ -3019,11 +3053,12 @@ impl StreamingVideoCompositor {
 
         Ok(Self {
             gen_frame_bytes,
+            estimated_host_ram_bytes,
             mode: Some(StreamingCompositorMode::Overlapped {
                 chunk_tx: Some(chunk_tx),
                 cancelled,
                 worker: Some(worker),
-                unfinished_composited: UnfinishedPath::new(cfg.composited_out_path.clone()),
+                unfinished_composited,
                 composited_out_path: cfg.composited_out_path,
                 bypass_out_path: cfg.bypass_out_path,
                 bypass_writer_cfg,
@@ -3034,6 +3069,13 @@ impl StreamingVideoCompositor {
                 started,
             }),
         })
+    }
+
+    /// Estimated peak host RAM in bytes for the active native `Mp4StreamWriter`, sliding-window
+    /// frame ring buffer, and bounded channel (for `MemoryPhase::NeedsRam` budgeting).
+    #[inline]
+    pub fn estimated_host_ram_bytes(&self) -> u64 {
+        self.estimated_host_ram_bytes
     }
 
     /// Push a slice of `frame_count` packed RGB8 generated frames into the streaming compositor.
@@ -3244,8 +3286,8 @@ impl StreamingVideoCompositor {
                         })
                     }
                     WorkerOutcome::NeedsBypassEncode {
-                        _scratch_dir,
                         mut scratch_file,
+                        _scratch_dir,
                         total_frames,
                         mut report,
                         source_error,
@@ -3269,6 +3311,8 @@ impl StreamingVideoCompositor {
                             audio_ref,
                         )?;
                         unfinished_bypass.disarm();
+                        // Close file handle BEFORE removing temp directory (required on Windows).
+                        drop(scratch_file);
                         drop(_scratch_dir);
                         report.elapsed_ms = started.elapsed().as_millis() as u64;
                         Ok(StreamingCompositeOutput {
@@ -3337,7 +3381,7 @@ fn run_streaming_composite_worker(
     orig_stream: ResampledSourceStream,
     composited_writer: Mp4StreamWriter,
     composited_out_path: PathBuf,
-    mut raw_scratch: Option<(TempDirGuard, BufWriter<File>)>,
+    mut raw_scratch: Option<RawScratch>,
     geom: CompositeGeometry,
     orig_dims: (u32, u32),
     gen_dims: (u32, u32),
@@ -3448,8 +3492,8 @@ fn run_streaming_composite_worker(
 
         // Always append raw RGB8 frames to the sequential scratch file first in `Auto` mode so
         // both EOF bypass and mid-stream source-error recovery have every frame 0..total_frames.
-        if let Some((_, ref mut scratch_w)) = raw_scratch {
-            scratch_w.write_all(&gen_chunk_rgb)?;
+        if let Some(ref mut scratch) = raw_scratch {
+            scratch.writer.write_all(&gen_chunk_rgb)?;
         }
         if midstream_source_error.is_some() {
             continue;
@@ -3587,7 +3631,10 @@ fn run_streaming_composite_worker(
     }
 
     if let Some(err_str) = midstream_source_error {
-        let (scratch_dir, mut scratch_w) = raw_scratch.take().ok_or_else(|| {
+        let RawScratch {
+            writer: mut scratch_w,
+            _dir: scratch_dir,
+        } = raw_scratch.take().ok_or_else(|| {
             MediaError::Runtime("missing raw RGB8 scratch file for mid-stream fallback".into())
         })?;
         scratch_w.flush()?;
@@ -3606,8 +3653,8 @@ fn run_streaming_composite_worker(
             ..Default::default()
         };
         return Ok(WorkerOutcome::NeedsBypassEncode {
-            _scratch_dir: scratch_dir,
             scratch_file,
+            _scratch_dir: scratch_dir,
             total_frames,
             report,
             source_error: Some(err_str),
@@ -3628,7 +3675,10 @@ fn run_streaming_composite_worker(
         // slow faststart finalization, then hand the raw RGB8 scratch file to `finish()` to encode
         // `bypass_out_path` once at `for_keeping()`.
         drop(writer);
-        let (scratch_dir, mut scratch_w) = raw_scratch.take().ok_or_else(|| {
+        let RawScratch {
+            writer: mut scratch_w,
+            _dir: scratch_dir,
+        } = raw_scratch.take().ok_or_else(|| {
             MediaError::Runtime("missing raw RGB8 scratch file for Auto bypass".into())
         })?;
         scratch_w.flush()?;
@@ -3656,8 +3706,8 @@ fn run_streaming_composite_worker(
             elapsed_ms: 0,
         };
         return Ok(WorkerOutcome::NeedsBypassEncode {
-            _scratch_dir: scratch_dir,
             scratch_file,
+            _scratch_dir: scratch_dir,
             total_frames,
             report,
             source_error: None,
@@ -4976,12 +5026,17 @@ mod tests {
             ("cover_crop_bottom_border", (640, 360), (640, 352), VideoSourceAlignment::CoverCrop, (210, 290, 170, 211)),
             ("cover_crop_right_border", (640, 360), (448, 256), VideoSourceAlignment::CoverCrop, (340, 383, 80, 160)),
             ("cover_crop_top_left_corner", (640, 360), (448, 256), VideoSourceAlignment::CoverCrop, (0, 42, 0, 40)),
+            ("odd_dims_stretch_641x361", (641, 361), (448, 256), VideoSourceAlignment::Stretch, (160, 240, 80, 140)),
+            ("single_px_roi", (640, 360), (448, 256), VideoSourceAlignment::Stretch, (192, 192, 108, 108)),
         ];
 
         for (label, src_dims, gen_dims, alignment, (ax0, ax1, ay0, ay1)) in cases {
             let mut cfg = VideoCompositeConfig::auto();
             cfg.source_alignment = alignment;
             let geom = resolve_geometry(src_dims, gen_dims, &cfg).unwrap();
+            let out_w = (geom.src_w & !1).max(2);
+            let out_h = (geom.src_h & !1).max(2);
+            let out_bytes = out_w * out_h * 3;
             let luts = CompositeLuts::new(&geom);
             let plan = Lanczos3Plan::new(
                 geom.gen_w,
@@ -5029,9 +5084,9 @@ mod tests {
             };
             let lab_shift = Some([2.5, -1.2, 0.8]);
 
-            let mut full_out = vec![0u8; orig.len()];
-            let mut roi_serial = vec![0u8; orig.len()];
-            let mut roi_par = vec![0u8; orig.len()];
+            let mut full_out = vec![0u8; out_bytes];
+            let mut roi_serial = vec![0u8; out_bytes];
+            let mut roi_par = vec![0u8; out_bytes];
             let mut scratch = RoiCompositeScratch::default();
 
             composite_single_frame_native_roi(
@@ -5043,8 +5098,8 @@ mod tests {
                 &geom,
                 &luts,
                 None,
-                geom.src_w,
-                geom.src_h,
+                out_w,
+                out_h,
                 &mut full_out,
                 &mut scratch,
                 false,
@@ -5059,8 +5114,8 @@ mod tests {
                 &geom,
                 &luts,
                 Some(&plan),
-                geom.src_w,
-                geom.src_h,
+                out_w,
+                out_h,
                 &mut roi_serial,
                 &mut scratch,
                 false,
@@ -5075,8 +5130,8 @@ mod tests {
                 &geom,
                 &luts,
                 Some(&plan),
-                geom.src_w,
-                geom.src_h,
+                out_w,
+                out_h,
                 &mut roi_par,
                 &mut scratch,
                 true,
@@ -5094,7 +5149,9 @@ mod tests {
 
             // All-zero alpha frame fast path must return 100% bit-exact untouched native source.
             let zero_alpha = vec![0u8; geom.mw * geom.mh];
-            let mut zero_out = vec![0u8; orig.len()];
+            let mut zero_out = vec![0u8; out_bytes];
+            let mut expected_zero = vec![0u8; out_bytes];
+            copy_orig_to_out(&orig, geom.src_w, out_w, out_h, &mut expected_zero);
             composite_single_frame_native_roi(
                 &orig,
                 &gen_native,
@@ -5104,15 +5161,15 @@ mod tests {
                 &geom,
                 &luts,
                 Some(&plan),
-                geom.src_w,
-                geom.src_h,
+                out_w,
+                out_h,
                 &mut zero_out,
                 &mut scratch,
                 false,
             )
             .unwrap();
             assert_eq!(
-                zero_out, orig,
+                zero_out, expected_zero,
                 "case {label}: all-zero alpha fast path must copy native source bit-exact"
             );
         }
@@ -5457,7 +5514,10 @@ mod tests {
             .unwrap();
         let hdr_out = hdr_stream.finish_verified(12).unwrap();
         assert!(hdr_out.report.bypassed, "HDR source must pre-bypass in Auto mode");
-        assert_eq!(hdr_out.report.bypass_reason.as_deref(), Some("the source video is HDR"));
+        assert_eq!(
+            hdr_out.report.bypass_reason.as_deref(),
+            Some("the source video uses HDR colorimetry")
+        );
         assert_eq!(hdr_out.output_path, hdr_byp_path);
         assert!(!hdr_comp_path.exists(), "HDR pre-bypass must never create composited MP4");
 
@@ -5472,7 +5532,145 @@ mod tests {
         )
         .unwrap();
         assert!(rep_hdr_two.bypassed);
-        assert_eq!(rep_hdr_two.bypass_reason.as_deref(), Some("the source video is HDR"));
+        assert_eq!(
+            rep_hdr_two.bypass_reason.as_deref(),
+            Some("the source video uses HDR colorimetry")
+        );
         assert!(!two_pass_out.exists());
+
+        // Verify `Mp4Probe::is_hdr()` parity across transfer/primaries/space tags (case-insensitive).
+        let sdr_probe = Mp4Reader::probe(&orig_path).unwrap();
+        assert!(!sdr_probe.is_hdr(), "BT.709 SDR clip must not be flagged HDR");
+        let mut p_bt2020_prim = sdr_probe.clone();
+        p_bt2020_prim.color_primaries = Some(" BT2020 ".into());
+        assert!(p_bt2020_prim.is_hdr());
+        let mut p_bt2020_nc = sdr_probe.clone();
+        p_bt2020_nc.color_space = Some("bt2020nc".into());
+        assert!(p_bt2020_nc.is_hdr());
+        let mut p_bt2020_c = sdr_probe.clone();
+        p_bt2020_c.color_space = Some("BT2020C".into());
+        assert!(p_bt2020_c.is_hdr());
+        let mut p_hlg = sdr_probe.clone();
+        p_hlg.color_transfer = Some(" ARIB-STD-B67 ".into());
+        assert!(p_hlg.is_hdr());
+
+        // 4. Short-clip sliding-window boundaries (`n = 1, 8, 9` around `win_radius + color_ema_radius = 8`).
+        for short_n in [1usize, 8, 9] {
+            let short_comp = dir.path().join(format!("short_{short_n}_comp.mp4"));
+            let short_byp = dir.path().join(format!("short_{short_n}_byp.mp4"));
+            let short_tpl = Mp4StreamWriterConfig::new(&short_byp, gen_w, gen_h)
+                .with_fps(24)
+                .with_color_range(VideoColorRange::Limited)
+                .for_keeping();
+            let mut sc = StreamingVideoCompositor::start(
+                StreamingCompositeConfig {
+                    orig_video_path: orig_path.clone(),
+                    gen_dims: (gen_w, gen_h),
+                    gen_fps: 24.0,
+                    composited_out_path: short_comp.clone(),
+                    bypass_out_path: short_byp.clone(),
+                    scratch_dir: Some(dir.path().to_path_buf()),
+                    composite: VideoCompositeConfig::auto(),
+                    auto_source_alignment: false,
+                    writer_template: short_tpl,
+                },
+                None,
+            )
+            .unwrap();
+            // Start from `t = 1` (localized edit frames) so n=1 still has an active localized edit.
+            for chunk in gen_frames[1..1 + short_n].chunks(3) {
+                let mut packed =
+                    Vec::with_capacity(chunk.len() * gen_w as usize * gen_h as usize * 3);
+                for f in chunk {
+                    packed.extend_from_slice(f);
+                }
+                sc.push_gen_rgb8_chunk_owned(packed, chunk.len()).unwrap();
+            }
+            let out = sc.finish_verified(short_n).unwrap();
+            assert!(!out.report.bypassed, "short_n={short_n} should composite: {:?}", out.report);
+            assert_eq!(out.output_path, short_comp);
+            assert_eq!(out.frames_written, short_n);
+            assert_eq!(
+                Mp4Reader::probe(&short_comp).unwrap().frame_count,
+                Some(short_n as u64)
+            );
+        }
+
+        // 5. Mismatched FPS (`30 fps` orig vs `24 fps` gen): `StreamingSourceClock` aligns cleanly.
+        let orig_30fps = dir.path().join("orig_30fps.mp4");
+        let fps30_n = 15usize; // 0.5 s @ 30 fps
+        let fps24_n = 12usize; // 0.5 s @ 24 fps
+        let orig_30_frames: Vec<Vec<u8>> = (0..fps30_n)
+            .map(|t| make_textured_scene_frame(src_w as usize, src_h as usize, t))
+            .collect();
+        let mut ow30 = Mp4StreamWriter::start(
+            Mp4StreamWriterConfig::new(&orig_30fps, src_w, src_h)
+                .with_fps(30)
+                .with_crf(6)
+                .with_preset("ultrafast")
+                .with_color_range(VideoColorRange::Limited),
+            None,
+        )
+        .unwrap();
+        for f in &orig_30_frames {
+            ow30.push_rgb8_chunk(f, 1).unwrap();
+        }
+        ow30.finish().unwrap();
+
+        let orig_30_times = Mp4Reader::video_frame_times(&orig_30fps).unwrap();
+        let shown_24 = frames_shown(&orig_30_times, 30.0, 24.0, 0.0, fps24_n);
+        let gen_24_frames: Vec<Vec<u8>> = shown_24
+            .iter()
+            .enumerate()
+            .map(|(t, &src_idx)| {
+                apply_h3_dark_contrast_and_local_edit(
+                    &orig_30_frames[src_idx],
+                    src_w as usize,
+                    src_h as usize,
+                    gen_w as usize,
+                    gen_h as usize,
+                    0.60 + (t as f64) * 0.006,
+                    0.50,
+                    0.09,
+                    0.20,
+                    -4.0,
+                )
+            })
+            .collect();
+        let fps_comp = dir.path().join("fps_mismatch_comp.mp4");
+        let fps_byp = dir.path().join("fps_mismatch_byp.mp4");
+        let fps_tpl = Mp4StreamWriterConfig::new(&fps_byp, gen_w, gen_h)
+            .with_fps(24)
+            .with_color_range(VideoColorRange::Limited)
+            .for_keeping();
+        let mut fc = StreamingVideoCompositor::start(
+            StreamingCompositeConfig {
+                orig_video_path: orig_30fps,
+                gen_dims: (gen_w, gen_h),
+                gen_fps: 24.0,
+                composited_out_path: fps_comp.clone(),
+                bypass_out_path: fps_byp,
+                scratch_dir: Some(dir.path().to_path_buf()),
+                composite: VideoCompositeConfig::auto(),
+                auto_source_alignment: false,
+                writer_template: fps_tpl,
+            },
+            None,
+        )
+        .unwrap();
+        for chunk in gen_24_frames.chunks(4) {
+            let mut packed = Vec::with_capacity(chunk.len() * gen_w as usize * gen_h as usize * 3);
+            for f in chunk {
+                packed.extend_from_slice(f);
+            }
+            fc.push_gen_rgb8_chunk_owned(packed, chunk.len()).unwrap();
+        }
+        let fps_out = fc.finish_verified(fps24_n).unwrap();
+        assert!(!fps_out.report.bypassed, "30fps->24fps localized edit must composite: {:?}", fps_out.report);
+        assert_eq!(fps_out.output_path, fps_comp);
+        assert_eq!(
+            Mp4Reader::probe(&fps_comp).unwrap().frame_count,
+            Some(fps24_n as u64)
+        );
     }
 }

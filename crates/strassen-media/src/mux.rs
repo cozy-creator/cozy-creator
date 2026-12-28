@@ -2174,10 +2174,23 @@ impl Mp4Probe {
         }
     }
 
-    /// `true` when the probed video stream carries an HDR transfer characteristic (PQ / HLG).
+    /// `true` when the probed video stream carries HDR transfer/colorimetry metadata (PQ
+    /// `smpte2084`, HLG `arib-std-b67`, BT.2020 primaries, or BT.2020 matrix coefficients).
     #[inline]
     pub fn is_hdr(&self) -> bool {
-        matches!(self.color_transfer.as_deref(), Some("smpte2084" | "arib-std-b67"))
+        let has_hdr_trc = self.color_transfer.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("smpte2084") || t.eq_ignore_ascii_case("arib-std-b67")
+        });
+        let has_bt2020_primaries = self
+            .color_primaries
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("bt2020"));
+        let has_bt2020_space = self.color_space.as_deref().is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("bt2020nc") || t.eq_ignore_ascii_case("bt2020c")
+        });
+        has_hdr_trc || has_bt2020_primaries || has_bt2020_space
     }
 
     /// What an untagged clip's colours are read as: BT.709 from 720 lines up and BT.601 below, as browsers do.

@@ -7,12 +7,12 @@
 use std::path::{Path, PathBuf};
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
-use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
+use strassen::prelude::AuthorResult;
+use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig, mp4_writer_bytes};
 use strassen_media::tiling::Rgb8FrameChunk;
 use strassen_media::video_composite::{
     StreamingCompositeConfig, StreamingVideoCompositor, VideoCompositeConfig, VideoCompositeReport,
 };
-use strassen_model::AuthorResult;
 
 use super::{H3_FPS, invalid_op};
 
@@ -93,8 +93,9 @@ enum H3CompositeSinkState {
 ///   VAE chunks.
 /// - Pre-bypassed runs (HDR source, aspect/scale mismatch) stream directly to `for_keeping()`
 ///   MP4 with zero compositor overhead.
-/// - Unreadable/corrupt source videos degrade cleanly to a direct `for_keeping()` H3 MP4 with
-///   the exact user-facing warning and path-sanitized `VideoCompositeReport`.
+/// - Startup probe/open failures on unreadable/corrupt source videos degrade cleanly to a direct
+///   `for_keeping()` H3 MP4 in both `Auto` and `On` modes; mid-stream source decode errors recover
+///   cleanly from the raw RGB8 scratch file in `Auto` mode (`StreamingCompositeOutput::source_error`).
 pub(super) struct H3CompositeSink<'a> {
     source: PathBuf,
     composited_out_path: PathBuf,
@@ -192,6 +193,15 @@ impl<'a> H3CompositeSink<'a> {
             self.audio,
         )?;
         Ok(())
+    }
+
+    pub(super) fn estimated_host_ram_bytes(&self) -> u64 {
+        match &self.state {
+            H3CompositeSinkState::Streaming(compositor) => compositor.estimated_host_ram_bytes(),
+            H3CompositeSinkState::FallbackDirect { .. } | H3CompositeSinkState::Empty => {
+                mp4_writer_bytes(self.gen_dims.0 as usize, self.gen_dims.1 as usize, 16) as u64
+            }
+        }
     }
 
     pub(super) fn push_chunk(&mut self, chunk: Rgb8FrameChunk) -> AuthorResult<()> {

@@ -2318,6 +2318,16 @@ async fn decode_and_mux_h3_video_audio(
                     return Err(err);
                 }
             };
+            // Account for the active native `Mp4StreamWriter` + compositor sliding-window host RAM
+            // alongside tiled VAE decode (matching `decode_tiled_distributed_to_mp4` on 4K/low-RAM hosts).
+            let vae_window_ram = (eff_req.width as u64)
+                .saturating_mul(eff_req.height as u64)
+                .saturating_mul(3 * 36);
+            let _ = req.memory_phase(MemoryPhase::NeedsRam {
+                bytes: comp_sink
+                    .estimated_host_ram_bytes()
+                    .saturating_add(vae_window_ram),
+            });
             struct CompositeDecodeAcc<'a> {
                 sink: H3CompositeSink<'a>,
                 seen_frames: usize,
