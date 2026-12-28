@@ -412,6 +412,26 @@ fn parse_ref_limits(raw: Option<&Value>) -> Option<RefLimits> {
         .and_then(|v| serde_json::from_value::<RefLimits>(v.clone()).ok())
 }
 
+/// Refuses a prompt that holds what was chosen of `settings` before, or an object of prompt and settings: they're no words for the model
+/// (cl-1844).
+fn words_alone(prompt: &str, settings: &[InferableParamSpec]) -> std::result::Result<(), Unused> {
+    if settings.is_empty() {
+        return Ok(());
+    }
+    if official::holds_json_envelope(prompt, &["prompt", "params"]) {
+        return Err("it's an object, where only the prompt's own text was asked for".into());
+    }
+    let named = |line: &str| {
+        let (name, _) = line.split_once([':', '='])?;
+        let name = name.trim_matches(|c: char| c.is_whitespace() || "`*\"'-".contains(c));
+        settings.iter().find(|spec| spec.name == name || (spec.name == "edit" && name == "edit_mode"))
+    };
+    match prompt.lines().find_map(named) {
+        Some(spec) => Err(format!("it has a line with the setting {}, which isn't part of the prompt", spec.name).as_str().into()),
+        None => Ok(()),
+    }
+}
+
 /// The question for the settings alone, asked before the plan. In one JSON object with the prompt, Qwen4 wrote them into its text and left
 /// out the parts after them in half of the edits (cl-1844).
 fn ask_for_settings(system: &str, specs: &[InferableParamSpec]) -> String {
@@ -645,6 +665,7 @@ fn read_qwen4_plan(
     form: PromptForm,
     answer: &ChildCallResponse,
     legacy_media_labels: Option<&HashMap<String, String>>,
+    settings: &[InferableParamSpec],
 ) -> std::result::Result<(InvocationPlan, Vec<SelectedRef>), Unused> {
     let raw = whole(answer)?;
     let stripped = api::think::strip_think_blocks(raw);
@@ -680,6 +701,10 @@ fn read_qwen4_plan(
     //     closed the string mid-sentence with `finish_reason: "stop"` (must retry/refuse!).
     if let Some(trunc_reason) = schema::hit_max_length(&prompt_body) {
         return Err(Unused::from(trunc_reason));
+    }
+
+    if let PromptBody::Text(words) = &prompt_body {
+        words_alone(words, settings)?;
     }
 
     // 2. Parse `references` (optional in legacy fallback; array of bare string IDs or `{id, role}` objects).
@@ -1246,6 +1271,7 @@ pub mod ops {
                     params.remove("edit");
                 }
             }
+            let settings = bundle.inferable_params.clone();
             let bundle = with_settings(bundle, &params);
             payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
             payload.insert("schema".into(), build_invocation_plan_schema(&bundle, form));
@@ -1270,7 +1296,7 @@ pub mod ops {
                     }
                     Err(err) => return Err(err),
                 };
-                match read_qwen4_plan(&bundle, form, &reply, legacy_media_labels.as_ref()) {
+                match read_qwen4_plan(&bundle, form, &reply, legacy_media_labels.as_ref(), &settings) {
                     Ok((plan, selected_refs)) => {
                         return Ok(EnhanceOutput {
                             prompt: plan.prompt.into_rendered_string(),
@@ -2384,6 +2410,31 @@ mod tests {
         let (made, calls) = run_enhance_with_mock(nobody, StagedInputs::new(), dir.path().to_path_buf(), answers(swap));
         assert_eq!(calls.len(), 2);
         assert_eq!(made.expect("goes as its tool does")["params"].get("edit"), None);
+    }
+
+    /// H3 reads what it's sent as words, LTX any text: a prompt with the settings in it is asked for again, and then not sent (cl-1844).
+    #[test]
+    fn a_prompt_with_the_settings_in_it_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |target: &str, prompt: &str| {
+            let request = json!({"prompt": "Waves roll onto a beach.", "target_model": target, "inferable_params": [{"name": "duration_s", "type": "float", "min": 1.0, "max": 20.0, "default": 5.0}, {"name": "generate_audio", "type": "bool", "default": true}]});
+            let said = |text: String| json!({"texts": [text], "finish_reason": "stop"});
+            let mut answers = said("{}".to_owned());
+            answers["again"] = said(json!({"references": [], "params": {}, "prompt": prompt}).to_string());
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| made["prompt"].as_str().unwrap().to_owned()).map_err(|error| error.to_string()), calls.len())
+        };
+        let shot = "integrated_multimodal_description: [Shot 1] Long waves roll onto a wide beach at dusk.\noverall_soundscape: Surf.\nnon_diegetic_music: N/A";
+        let words = "Long waves roll onto a wide beach at dusk, foam hissing over the sand.";
+        for (target, prompt) in [("minimax-h3/generate", shot), ("ltx-2.5/generate", words)] {
+            assert_eq!(ask(target, prompt), (Ok(prompt.to_owned()), 2), "{target}");
+            for line in ["generate_audio: false", "`duration_s`: 15", "duration_s = 8"] {
+                let (made, calls) = ask(target, &format!("{prompt}\n\n{line}"));
+                assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("a line with the setting")), "{target} {line}: {made:?}");
+            }
+        }
+        let (made, calls) = ask("ltx-2.5/generate", &json!({"prompt": words, "params": {"duration_s": 8}}).to_string());
+        assert!(calls == 3 && made.as_ref().is_err_and(|why| why.contains("it's an object")), "{made:?}");
     }
 
     /// The settings are asked for by themselves; the plan is then asked for with them given (cl-1844).
