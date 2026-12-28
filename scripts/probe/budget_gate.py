@@ -45,10 +45,10 @@ check("a model from Hugging Face is asked for", re.search(r"Download (8|7\.\d|\d
 if b:
     ran_before = len(s.runs()); b.click(); over(ran_before + 1, 600); time.sleep(3); say("after the word", s.says(), s.runs()[:4], f"{gone():.1f} GB")
     again, _ = asks("far-again", 15); check("one word is enough", not again, again)
-# A full budget, its normal state: a model from elsewhere makes room like any other.
-s.h.cozy("config", "set", "machine.models_budget", "22GB"); time.sleep(4); had = held(h); o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({"other": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {**PROMPT, "model": "hf://stabilityai/sdxl-turbo/sd_xl_turbo_1.0_fp16.safetensors"}}}), text=True, capture_output=True); say("other", o.returncode, (o.stdout + o.stderr)[-200:]); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in had.items()}, f"{gone():.1f} GB of 22")
-s.box("other"); s.render(); words, b = asks("other", 120); n = len(s.runs()); b and b.click(); over(n + 1, 400); time.sleep(3); now = held(h); say("after", {k: round(v["total_bytes"] / 1e9, 1) for k, v in now.items()}, f"{gone():.1f} GB", s.runs()[:2], s.says())
-check("room was made for it", b is not None and "machine_disk_full" not in str(s.runs()[0]) and "more room" not in s.runs()[0][2] and set(had) - set(now) and gone() < 22.5, (s.runs()[0], sorted(now)))
+# A full budget, its normal state: a model from elsewhere makes room like any other, and what the same run reads doesn't go for it.
+s.h.cozy("config", "set", "machine.models_budget", "22GB"); time.sleep(4); had = held(h); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in had.items()}, f"{gone():.1f} GB of 22")
+o = s.p.cozy("run", "flux.3-klein/image", "prompt=a wooden boat", "--no-enhance", "--model", "model=hf://stabilityai/sdxl-turbo/sd_xl_turbo_1.0_fp16.safetensors", timeout=500); now = held(h); say("cozy run into a full budget ::", o.code, said(o)); say("after", {k: round(v["total_bytes"] / 1e9, 1) for k, v in now.items()}, f"{gone():.1f} GB")
+check("room was made for it", "machine_disk_full" not in said(o) and "may use" not in said(o) and set(had) - set(now) and gone() < 22.5, (said(o), sorted(now))); check("its own text encoder stayed", any("qwen3-vl-4b" in name for name in now), sorted(now))
 s.h.cozy("config", "set", "machine.models_budget", "60GB"); time.sleep(4)
 before = gone(); s.box("any"); s.render(); words, b = asks("auto", 180); check("Auto asks for Qwen4 first", "Qwen4" in words, words); check("nothing of it came before the word", gone() < before + 0.3, f"{gone():.1f} GB after {before:.1f}")
 if b:
