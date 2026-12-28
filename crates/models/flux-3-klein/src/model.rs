@@ -728,10 +728,11 @@ mod tests {
         for [one, same, other] in needs {
             assert!(same.max(other) <= one + 2 * waits, "{same} and {other} for both, {one} for one");
         }
-        // Together they need more than twice the attention, and groups of heads don't help a batch. The model asks before.
-        let together = least(&step(&[512, 512], true), false);
-        eprintln!("together {} MiB", together >> 20);
-        assert!(together > needs[0][1] + 2 * waits);
+        // Together they need more, in groups of heads too. The model asks before.
+        let batch = step(&[512, 512], true);
+        let together = [least(&batch, false), least(&strassen::exec::heads::in_groups(&batch, 8).unwrap(), true)];
+        eprintln!("together {} MiB, {} in 8 groups", together[0] >> 20, together[1] >> 20);
+        assert!(together[0] > together[1] && together[1] > needs[3][1] + 2 * waits);
     }
 
     #[test]

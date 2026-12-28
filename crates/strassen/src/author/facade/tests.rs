@@ -49,7 +49,7 @@ mod step_sync_tests {
 
     /// Two blocks of 4 MiB of weights: they come one by one where both have no room, and the values and one block have to have it.
     #[test]
-    fn a_run_fits_whole_if_its_smallest_plan_does() {
+    fn a_run_fits_if_its_smallest_plan_does() {
         let store = crate::author::CheckpointWeightStore::new();
         for block in 0..2 {
             store.insert_f32("model", &format!("blocks.{block}.up.weight"), [1024, 1024], &[1.0; 1 << 20]).unwrap();
@@ -62,7 +62,7 @@ mod step_sync_tests {
             spec.hw_budget.usable_vram_bytes = card;
             host.session_mut().set_request_spec(spec);
             with_request(&mut host, |req| {
-                req.fits_whole(&[("x", TensorDesc::contiguous([rows, 1024], DType::F32))], |ops, v| {
+                req.fits(&[("x", TensorDesc::contiguous([rows, 1024], DType::F32))], |ops, v| {
                     Ok(vec![(0..2).try_fold(v[0], |x, block| ops.block(block, "blocks", |blk| blk.linear("up", x, 1024)))?])
                 })
                 .unwrap()

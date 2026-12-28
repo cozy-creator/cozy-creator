@@ -750,7 +750,7 @@ async fn run_klein_entrypoint<'r>(
                 (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached),
                 latent_blend.clone(),
             );
-            // As one batch where that fits. One pass after the other needs about half the memory and gives the same bits (cr-733).
+            // As one batch where that fits, if need be in groups of heads. One pass after the other needs about half the memory (cr-733).
             let together = *neg_seq == pos_seq && {
                 let bf16 = |shape: [usize; 2]| TensorDesc::contiguous(shape, DType::Bf16);
                 let mut inputs = vec![("latent", bf16([img_tokens, cfg.in_channels])), ("t_sin", bf16([1, cfg.timestep_channels]))];
@@ -759,7 +759,7 @@ async fn run_klein_entrypoint<'r>(
                 if let Some((refs, mod_refs)) = &pos.4 {
                     inputs.extend([("refs", refs.desc().clone()), ("mod_refs", mod_refs.desc().clone())]);
                 }
-                req.fits_whole(&inputs, |ops, v| {
+                req.fits(&inputs, |ops, v| {
                     let refs = (v.len() > 8).then(|| (v[8], v[9]));
                     let branches = Branches { cond: (v[2], v[3], v[4], v[5], refs), uncond: (v[6], v[7], v[4], v[5], refs) };
                     let preds = flux3_klein_cached_step_pair(ops, &cfg, v[0], v[1], branches, true, &attention)?;
