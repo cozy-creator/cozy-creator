@@ -1428,6 +1428,19 @@ pub fn denormalize_ncthw_to_rgb8_frames(
     pixel_mean: [f32; 3],
     pixel_std: [f32; 3],
 ) -> Result<Vec<u8>> {
+    denormalize_ncthw_to_rgb8_frames_by(ncthw, frames, height, width, pixel_mean, pixel_std, f32::round)
+}
+
+/// [`denormalize_ncthw_to_rgb8_frames`] for a model that brings its pixels to whole numbers in a way of its own, such as `f32::trunc`.
+pub fn denormalize_ncthw_to_rgb8_frames_by(
+    ncthw: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+    whole: impl Fn(f32) -> f32 + Sync,
+) -> Result<Vec<u8>> {
     validate_pixel_stats("denormalize_ncthw_to_rgb8_frames", pixel_mean, pixel_std)?;
     let thw = frames
         .checked_mul(height)
@@ -1460,9 +1473,9 @@ pub fn denormalize_ncthw_to_rgb8_frames(
             let r = (r_p[idx] * pixel_std[0] + pixel_mean[0]).clamp(0.0, 1.0);
             let g = (g_p[idx] * pixel_std[1] + pixel_mean[1]).clamp(0.0, 1.0);
             let b = (b_p[idx] * pixel_std[2] + pixel_mean[2]).clamp(0.0, 1.0);
-            frame_out[dst] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame_out[dst + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-            frame_out[dst + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            frame_out[dst] = whole(r * 255.0).clamp(0.0, 255.0) as u8;
+            frame_out[dst + 1] = whole(g * 255.0).clamp(0.0, 255.0) as u8;
+            frame_out[dst + 2] = whole(b * 255.0).clamp(0.0, 255.0) as u8;
         }
     });
     Ok(out)
