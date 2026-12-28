@@ -1079,6 +1079,8 @@ pub struct GoesOnSpec {
     pub length: &'static str,
     /// The field that takes the take a go goes on from.
     pub pickup: &'static str,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    pub alone: &'static [&'static str],
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,
@@ -1616,7 +1618,7 @@ impl ModelSpec {
 
         if let Some(goes) = ep.goes_on {
             func.insert("goes_on".into(), json!({
-                "length": goes.length, "pickup": goes.pickup, "fps": goes.fps, "every": goes.every,
+                "length": goes.length, "pickup": goes.pickup, "alone": goes.alone, "fps": goes.fps, "every": goes.every,
                 "offset": goes.offset, "least": goes.least, "most": goes.most, "carries": goes.carries, "words": goes.words,
             }));
         }

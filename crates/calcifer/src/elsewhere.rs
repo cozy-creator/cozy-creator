@@ -185,6 +185,8 @@ impl Machines {
                     () = owner.closes() => Next::Never,
                 };
                 if next == Next::Now { continue; }
+                // A lock that found a file it was fetching open tries again.
+                vault::work_ended(owner.root());
                 drop(owner);
                 if next == Next::Later { pause.wait(&never, None).await; }
                 let mut forgetting = crate::lock(&me.forgetting);

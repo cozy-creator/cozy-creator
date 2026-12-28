@@ -177,12 +177,13 @@ impl Graph {
         names
     }
 
-    /// A job that was on its way before this graph: a run a walker before this one sent. It goes on as it was.
-    pub(crate) fn adopt(&mut self, ask: &str, key: &str, asset: &str, node: &Node, approve: bool) -> usize {
+    /// A job that was on its way before this graph: a run a walker before this one sent. It goes on as it was, and has its turn as any other if
+    /// it comes back (`put_back`). `at`: its place among its render's nodes; none if its text has no such box.
+    pub(crate) fn adopt(&mut self, ask: &str, key: &str, asset: &str, at: Option<usize>, node: &Node, approve: bool) -> usize {
         let id = self.make(Job {
             key: key.to_owned(),
             ask: ask.to_owned(),
-            node: usize::MAX,
+            node: at.unwrap_or(usize::MAX),
             asset: asset.to_owned(),
             spec: node.spec.clone(),
             kind: Kind::Take,
@@ -282,10 +283,10 @@ impl Graph {
         }
     }
 
-    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, it's
-    /// over.
+    /// Back to waiting for its turn: a machine isn't free for it yet, or sending it found out what it is. False: canceled meanwhile, or its
+    /// text has no box for it (`adopt`), it's over.
     pub(crate) fn put_back(&mut self, id: usize) -> bool {
-        if self.jobs[id].canceled || matches!(self.jobs[id].state, State::Ended(_)) {
+        if self.jobs[id].canceled || self.jobs[id].node == usize::MAX || matches!(self.jobs[id].state, State::Ended(_)) {
             self.end(id, End::Dropped);
             return false;
         }

@@ -249,15 +249,11 @@ pub use crate::exec::graph::{
     TensorDesc, WeightEncoding,
 };
 pub use crate::tokenizer::Tokenizer;
-pub use crate::toolkit::diffusion::pcrg::{
-    PcrgPruneConfig, PcrgRgbVideoGuide, prune_static_video_tokens_2d_with_rgb_guide,
-};
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
-    WhiteMarginPruneConfig, WhiteMarginPruneResult, compress_spatial_ref_tokens_with_rgb_guide,
-    prune_white_margin_tokens_guide, prune_white_margin_tokens_rgb,
-    validate_compressed_ref_coords,
+    compress_spatial_ref_tokens_with_rgb_guide, validate_compressed_ref_coords,
 };
+pub use crate::toolkit::diffusion::{ClipGrid, KeptTokens, cut_white_margins, thin_clip, thin_clip_range};
 
 /// Author-facing result alias matching [`Ops`] and [`Request`] (`cr-434`).
 pub type Result<T> = AuthorResult<T>;

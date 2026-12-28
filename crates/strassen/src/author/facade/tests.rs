@@ -4,9 +4,10 @@ use super::*;
 mod step_sync_tests {
     use super::*;
     use crate::author::multi_stream::{MultiStreamSampler, StreamUpdateSchedule};
-    use crate::author::pipeline::{OperationId, RequestSpec};
+    use crate::author::pipeline::{ComputeHost, OperationId, RequestSpec};
     use crate::author::sampler::{Grid, PredictionKind, SamplerKind};
     use crate::exec::HardwareBudget;
+    use crate::exec::kv_cache::{KvCacheConfig, KvStorageDType, KvTier};
 
     fn test_session() -> AuthorSession {
         let engine = crate::Engine::cpu(crate::SmArch::Sm120);
@@ -25,31 +26,67 @@ mod step_sync_tests {
     }
 
     #[test]
-    fn slot_weight_bytes_sums_mounted_weights_and_rejects_unmounted_slot() {
+    fn what_a_run_leaves_goes_by_its_weights_and_by_the_tensors_there() {
         let store = crate::author::CheckpointWeightStore::new();
-        store.insert_f32("model", "a.weight", [64, 64], &[1.0; 4096]).unwrap();
-        store.insert_bf16("model", "b.weight", [32, 64], &[1.0; 2048]).unwrap();
-        store.insert_f32("vae", "dec.weight", [16, 16], &[1.0; 256]).unwrap();
-        // Overriding `a.weight` replaces its byte footprint without double counting.
-        store.insert_bf16("model", "a.weight", [64, 64], &[1.0; 4096]).unwrap();
+        for key in ["first.weight", "second.weight"] {
+            store.insert_f32("model", key, [1024, 1024], &[1.0; 1 << 20]).unwrap();
+        }
         let mut session = test_session();
         session.rebind_weights(Arc::new(store));
         let mut host = SessionRequestHost::new(&mut session);
         with_request(&mut host, |req| {
-            assert_eq!(req.slot_weight_bytes("model").unwrap(), 4096 * 2 + 2048 * 2);
-            assert_eq!(req.slot_weight_bytes("vae").unwrap(), 256 * 4);
-            assert!(req.slot_weight_bytes("missing").is_err());
+            let beside = |req: &mut Request<'_>, layers: &[&str]| {
+                let x = TensorDesc::contiguous([1, 1024], DType::F32);
+                req.most_beside(&[("x", x)], |ops, v| Ok(vec![layers.iter().try_fold(v[0], |x, key| ops.linear(key, x, 1024))?])).unwrap()
+            };
+            let (one, both) = (beside(req, &["first"]), beside(req, &["first", "second"]));
+            assert!(one < 8 << 30 && one - both >= 4 << 20, "{one}, {both}");
+            let there = block_on(req.import(HostTensor::from_f32(&[1.0; 1 << 20], [1024, 1024]).unwrap())).unwrap();
+            assert_eq!(one - beside(req, &["first"]), 4 << 20);
+            drop(there);
         });
+    }
 
-        let mut mem = MemoryWeightResolver::new();
-        mem.insert_f32("model", "w0", [8, 8]).unwrap();
-        mem.insert_bf16("model", "w1", [8, 8]).unwrap();
-        let mut session2 = test_session();
-        let mut host2 = SessionRequestHost::new(&mut session2).with_resolver(&mem);
-        with_request(&mut host2, |req| {
-            assert_eq!(req.slot_weight_bytes("model").unwrap(), 64 * 4 + 64 * 2);
-            assert!(req.slot_weight_bytes("other").is_err());
+    #[test]
+    fn weights_make_way_for_a_cache_after_idle_scratch_did() {
+        let store = crate::author::CheckpointWeightStore::new();
+        let layers = ["first", "second"];
+        for key in layers {
+            store.insert_f32("model", &format!("{key}.weight"), [64, 64], &[1.0; 4096]).unwrap();
+        }
+        let mut session = test_session();
+        session.backend_mut().set_retain_pinned_within_budget(true);
+        session.rebind_weights(Arc::new(store));
+        let mut host = SessionRequestHost::new(&mut session);
+        with_request(&mut host, |req| {
+            for key in layers {
+                let x = block_on(req.import(HostTensor::from_f32(&[1.0; 1024], [16, 64]).unwrap())).unwrap();
+                block_on(req.compute(&x, |ops, v| ops.linear(key, v, 64))).unwrap();
+            }
         });
+        let backend = host.session().backend();
+        let weights = backend.resident_pinned_bytes();
+        // More scratch than the cache needs, and next to nothing is free.
+        assert!(weights == 2 * 4 * 4096 && backend.idle_scratch_bytes() > 2048);
+        let mut spec = host.session().request_spec().clone();
+        spec.hw_budget.vram_cap_bytes = Some(weights + 64);
+        host.session_mut().set_request_spec(spec);
+        let tier = with_request(&mut host, |req| {
+            let [k, v] = [1.0, 2.0].map(|x| {
+                block_on(req.import(HostTensor::from_f32_as(&[x; 256], [1, 16, 2, 8], DType::Bf16).unwrap())).unwrap()
+            });
+            let config = KvCacheConfig::new(1)
+                .with_storage_dtype(KvStorageDType::Fp8E4m3)
+                .with_vram_budget(0)
+                .with_host_budget(0)
+                .with_vram_budget_without_ram(1 << 20);
+            let mut cache = req.create_kv_cache(config).unwrap();
+            let tier = cache.write_layer(0, &k, &v).unwrap();
+            cache.read_layer(0).unwrap();
+            tier
+        });
+        assert_eq!(tier, KvTier::Vram);
+        assert_eq!(host.session().backend().resident_pinned_bytes(), weights / 2, "only as many as it takes");
     }
 
     #[test]

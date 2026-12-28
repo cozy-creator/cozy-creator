@@ -162,6 +162,6 @@ mod tests {
 
         let rgb = vec![12u8, 128, 240, 255, 0, 64];
         let ncthw = normalize_rgb8_frames_to_ncthw(&rgb, 1, 1, 2).unwrap();
-        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2).unwrap(), rgb);
+        assert_eq!(denormalize_ncthw_to_rgb8_frames(&ncthw, 1, 1, 2, f32::round).unwrap(), rgb);
     }
 }

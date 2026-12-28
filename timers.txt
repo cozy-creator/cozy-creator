@@ -26,8 +26,6 @@ crates/calcifer/src/local.rs | stuck_now | recv_timeout | LOOK | a | bounded fil
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::builder | http2_keep_alive_timeout | dyn | c | HTTP/2 PING keepalive timeout (PROBE * PROBES)
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::ensure_rental_audience | timeout | STATUS_WAIT | a | single-call machine status/audience HTTP bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::pair_leave | timeout | 5s | e | best-effort unpair notification on leave
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::presented_leaf | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
-crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::presented_leaf#2 | tokio::timeout | LEAF_WAIT | a | single-call TLS leaf certificate probe bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::probe_pinned_connect | tokio::timeout | timeout | a | single-call TCP/TLS connect probe bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status | timeout | STATUS_WAIT | a | single-call machine status probe bound
 crates/calcifer/src/machine_client.rs | Machine::active_scope_needs_spki::status#2 | timeout | STATUS_WAIT | a | single-call machine status probe bound

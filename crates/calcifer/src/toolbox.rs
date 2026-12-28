@@ -509,16 +509,18 @@ pub(crate) async fn install_package(
 ) -> Result<Json<InstalledPackage>, Refusal> {
     let asked: InstallPackageRequest = parse(&body?)?;
     let row = crate::doing::Listed::of(api.calcifer.clone(), "local", None, ::api::calcifer::OperationKind::Install, &shown(&asked.package), 0);
-    let install_input = resolve_install_input(&api, asked).await.map_err(Refusal)?;
+    let mut note = None;
+    let install_input = resolve_install_input(&api, asked, &mut note).await.map_err(Refusal)?;
     let packages = api.packages.clone();
     // It finishes when its caller leaves, so it's what tells the pages.
-    let installed = tokio::task::spawn_blocking(move || {
+    let mut installed = tokio::task::spawn_blocking(move || {
         let _row = row;
         packages.install(install_input).inspect(|_| crate::events::tools_changed())
     })
         .await
         .map_err(|e| Refusal(Error::internal("package_install_task", e.to_string())))?
         .map_err(Refusal)?;
+    installed.note = note;
     Ok(Json(installed))
 }
 
@@ -539,6 +541,7 @@ pub(crate) async fn uninstall_package(
 async fn resolve_install_input(
     api: &Arc<Api>,
     asked: InstallPackageRequest,
+    note: &mut Option<String>,
 ) -> Result<InstallInput, Error> {
     let has_path = asked.path.as_deref().is_some_and(|p| !p.trim().is_empty());
     let has_b64 = asked
@@ -654,9 +657,14 @@ async fn resolve_install_input(
         .filter(|v| !v.is_empty())
     {
         Some(v) => v.to_owned(),
-        None => cards::releases(&reader, &canonical_pkg)
-            .await?
-            .newest(&canonical_pkg)?,
+        None => {
+            let read = cards::releases(&reader, &canonical_pkg).await?;
+            read.newest(&canonical_pkg)?;
+            let candidates: Vec<String> = api::release::candidates(read.open()).into_iter().map(str::to_owned).collect();
+            let (card, why) = runs::target::fitting(api, &hub, &canonical_pkg, &candidates, &[]).await?;
+            *note = why;
+            card.release
+        }
     };
     let root = api.machines.hubs.home().root();
     let card = cards::card(
@@ -668,6 +676,7 @@ async fn resolve_install_input(
     )
     .await?;
 
+    crate::packages_store::fits_this_cozy(&canonical_pkg, &card.release, card.interface_document())?;
     let wasm_meta = card
         .wasm_artifact()
         .ok_or_else(|| wasm_artifact_required_error(&canonical_pkg, &card.release))?;

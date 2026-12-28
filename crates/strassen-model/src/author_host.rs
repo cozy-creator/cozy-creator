@@ -1932,12 +1932,7 @@ impl HostAuthorSession {
                     }
                 });
             if let Some(dir) = work_dir {
-                host = host
-                    .with_host_resource_any(
-                        crate::weights::WORK_DIR_RESOURCE_KEY,
-                        Arc::new(dir.clone()),
-                    )
-                    .with_work_dir(dir);
+                host = host.with_host_resource_any(crate::weights::WORK_DIR_RESOURCE_KEY, Arc::new(dir));
             }
             {
                 let eng_ephem = Arc::clone(&engine);

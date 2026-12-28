@@ -230,7 +230,7 @@ const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 /// Distilled `flow_map` with continuous 4D RoPE, `cr-612`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KleinPrefixOptPolicy {
-    /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to reference image latents.
+    /// Optional thinning and 2×2 centroid pooling before the DiT, applied to reference image latents.
     pub spatial_prune: Option<SpatialRefPruneConfig>,
 }
 

@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::author::BiasMode;
+use strassen::diffusion::in_fp16_or_bf16;
 use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
 use tensorfs::format::Component;
@@ -761,7 +762,7 @@ pub fn prepare_h3_video_tiled_plan(
 }
 
 /// End-to-end image decode from **normalized** `[1, 24, H, W]` (`Image2d`) or `[1, 24, 1, H, W]`
-/// (`PH3Image3d`) latents to interleaved `RGB8`.
+/// (`PH3Image3d`) latents to interleaved `RGB8`. A decoder in FP16 whose values outgrow it decodes the picture again in BF16.
 #[allow(clippy::too_many_arguments)]
 pub async fn decode_h3_vit_image_rgb8(
     req: &mut Request<'_>,
@@ -781,20 +782,42 @@ pub async fn decode_h3_vit_image_rgb8(
     }
     let mut z_denorm = z_normalized.to_vec();
     cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
+    const WHAT: &str = "H3's picture decoder";
+    let (pix, h, w) = in_fp16_or_bf16(req, slot, "decoder.transformer_blocks.0.attn.to_q.weight", WHAT, async |req, slot| {
+        decode_picture(req, slot, cfg, &z_denorm, shape, act_dtype, use_tiling, free_vram_bytes, min_free_vram_bytes)
+            .await
+            .map_err(|e| e.into_author_error(WHAT))
+    })
+    .await?;
+    // MiniMax's pipeline for pictures cuts off to 8 bits. Its video's and P-H3-Image's round (cr-754).
+    let whole: fn(f32) -> f32 = if cfg.mode == H3DecoderMode::Image2d { f32::trunc } else { f32::round };
+    let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w, whole)?;
+    Ok(Rgb8FrameChunk {
+        num_frames: 1,
+        height: h,
+        width: w,
+        data: rgb8,
+    })
+}
+
+/// A picture's values with their height and width, and whether all of them are finite.
+#[allow(clippy::too_many_arguments)]
+async fn decode_picture(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_denorm: &[f32],
+    shape: &[usize],
+    act_dtype: DType,
+    use_tiling: bool,
+    free_vram_bytes: u64,
+    min_free_vram_bytes: u64,
+) -> Result<((Vec<f32>, usize, usize), bool)> {
     let mut tile_ctx = H3VaeTileContext::new();
     if !use_tiling {
-        let host = tile_ctx
-            .decode_tile_chunk(req, slot, cfg, &z_denorm, shape, act_dtype)
-            .await?;
+        let host = tile_ctx.decode_tile_chunk(req, slot, cfg, z_denorm, shape, act_dtype).await?;
         let sh = host.shape();
-        let (h, w) = (sh[sh.len() - 2], sh[sh.len() - 1]);
-        let rgb8 = denormalize_ncthw_to_rgb8_frames(&host.to_f32()?, 1, h, w)?;
-        return Ok(Rgb8FrameChunk {
-            num_frames: 1,
-            height: h,
-            width: w,
-            data: rgb8,
-        });
+        return Ok(((host.to_f32()?, sh[sh.len() - 2], sh[sh.len() - 1]), host.is_finite()));
     }
     let ratio = cfg.patch_size_s.max(1);
     let h_lat = shape[shape.len() - 2];
@@ -838,11 +861,12 @@ pub async fn decode_h3_vit_image_rgb8(
         vram_already_prepared: true,
         ..Default::default()
     };
+    let mut finite = true;
     let (pix, pix_sh) = decode_spatial_tiled_with_oom_retry(
         req,
         &plan,
         &oom,
-        &z_denorm,
+        z_denorm,
         shape,
         &mut tile_ctx,
         |ctx, _| {
@@ -850,19 +874,13 @@ pub async fn decode_h3_vit_image_rgb8(
             Ok(())
         },
         async |req, ctx, tiles, sh| {
-            ctx.decode_tile_chunk(req, slot, cfg, tiles, sh, act_dtype)
-                .await
+            let decoded = ctx.decode_tile_chunk(req, slot, cfg, tiles, sh, act_dtype).await?;
+            finite &= decoded.is_finite();
+            Ok(decoded)
         },
     )
     .await?;
-    let (h, w) = (pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]);
-    let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
-    Ok(Rgb8FrameChunk {
-        num_frames: 1,
-        height: h,
-        width: w,
-        data: rgb8,
-    })
+    Ok(((pix, pix_sh[pix_sh.len() - 2], pix_sh[pix_sh.len() - 1]), finite))
 }
 
 #[cfg(test)]
@@ -956,6 +974,7 @@ mod tests {
         use strassen::author::CheckpointWeightStore;
         use strassen::engine::Engine;
         use strassen::exec::bind_cuda_plan;
+        use strassen::diffusion::vae_bf16_fallback_slot;
         use strassen::exec::kernels::ExecTarget;
         use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
         use strassen_model::{HostAuthorSession, LocalRunHarness};
@@ -1109,7 +1128,7 @@ mod tests {
 
         // 2. Execute end-to-end on CPU backend and verify the +0.003 LayerScale accumulation
         //    survives, up to the pixel's FP16 (vs snapping to 0.0 in BF16!).
-        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), store).unwrap();
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), Arc::clone(&store)).unwrap();
         let mut harness = LocalRunHarness::new();
         let tiles_in = vec![0.0_f32; tiles * latent_ch * h_lat * w_lat];
         let tile_shape = [tiles, latent_ch, h_lat, w_lat];
@@ -1138,6 +1157,58 @@ mod tests {
             vals[0],
             expected_pixel0
         );
+
+        // A picture whose values outgrow FP16 is decoded again in BF16, in tiles and whole. Without that way, or if it fails too, the run ends,
+        // and so it does at once for a decoder that is in BF16 itself.
+        let picture = |tiled: bool| {
+            let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm120), Arc::clone(&store)).unwrap();
+            let mut harness = LocalRunHarness::new();
+            let mut env = harness.env();
+            host.run_request_with(&mut env, 1, &(&cfg, tiled), |req, (c, tiled)| {
+                Box::pin(async move {
+                    let (z, shape) = (vec![0.0; latent_ch * h_lat * w_lat], [1, latent_ch, h_lat, w_lat]);
+                    let made = decode_h3_vit_image_rgb8(req, slot, c, &z, &shape, DType::Bf16, *tiled, 1 << 30, 0).await;
+                    made.map(|made| made.data).map_err(|e| e.into_author_error("picture"))
+                })
+            })
+        };
+        let in_blocks = |key: &str| key.contains(".attn.") || key.contains(".ff.");
+        let large = || {
+            for i in 0..cfg.num_layers {
+                store.insert_f32(slot, &format!("decoder.transformer_blocks.{i}.attn.to_out.0.bias"), [dim], &vec![1e5; dim]).unwrap();
+            }
+        };
+        let every_pixel = |slot: String, value: f32| {
+            store.insert_f32(slot, "decoder.proj_out.bias", [proj_out_dim], &vec![value; proj_out_dim]).unwrap();
+        };
+        let fails = |why: &str| {
+            for tiled in [true, false] {
+                let said = picture(tiled).unwrap_err().to_string();
+                assert!(said.contains("H3's picture decoder") && said.ends_with(why), "{said}");
+            }
+        };
+        // 164.6, 156.3 and 143.7 of 255: cut off, as MiniMax's pipeline does.
+        every_pixel(slot.to_owned(), 0.7);
+        assert_eq!([true, false].map(|tiled| picture(tiled).unwrap().split_off(45)), [[164, 156, 143]; 2]);
+        every_pixel(slot.to_owned(), 0.0);
+
+        large();
+        store.convert_slot(slot, WeightEncoding::Bf16, in_blocks).unwrap();
+        let want = [true, false].map(|tiled| picture(tiled).unwrap());
+        assert!(want[0] == want[1] && want[0].iter().any(|&v| v > 0));
+        every_pixel(slot.to_owned(), 1e6);
+        fails("it produced values that aren't finite");
+        every_pixel(slot.to_owned(), 0.0);
+        large();
+        store.convert_slot(slot, WeightEncoding::F16, in_blocks).unwrap();
+        fails("it produced values that aren't finite");
+        large();
+        store.mount_cast_slot(vae_bf16_fallback_slot(slot), slot, WeightEncoding::Bf16, in_blocks).unwrap();
+        store.convert_slot(slot, WeightEncoding::F16, in_blocks).unwrap();
+        assert_eq!([true, false].map(|tiled| picture(tiled).unwrap()), want);
+        every_pixel(slot.to_owned(), 1e6);
+        every_pixel(vae_bf16_fallback_slot(slot), 1e6);
+        fails("it produced values that aren't finite, in FP16 and again in BF16");
 
         // 3. A video's decoder: ViT blocks and residual stream in F16, Conv3d, LayerNorm and proj_out in F32. It also binds
         //    cleanly on CUDA (`cudnn_conv3d_f32_ex`, `rms_norm_f16`, `cudnn_sdpa_f16`, `layer_norm_f32`).

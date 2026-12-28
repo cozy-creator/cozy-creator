@@ -1635,6 +1635,14 @@ impl AuthorSession {
         }
     }
 
+    /// What tells apart the weights that this session's saved chats were read with ([`CheckpointWeightStore::content`]). `None` if they have
+    /// others by now, as between a LoRA's change and its binding: then nothing says whose the chats are.
+    fn bound_content(&self) -> Option<[u8; 32]> {
+        let store = self.weights.as_ref()?;
+        let content = store.content()?;
+        ((store.revision(), store.adapter_digest()) == self.weights_revision_pair()).then_some(content)
+    }
+
     /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
     /// that RAM has no room for is dropped, as it can be read again.
     fn leave_saved_chats(&mut self, bytes: u64) {
@@ -1650,7 +1658,7 @@ impl AuthorSession {
         if entries.is_empty() {
             return;
         }
-        let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else {
+        let Some(weights) = self.bound_content() else {
             // Nobody could tell later whose they are.
             let lost: Vec<_> = entries.iter().flat_map(|entry| entry.state.values()).cloned().collect();
             self.release_saved(&lost);
@@ -1721,7 +1729,7 @@ impl AuthorSession {
         if saved_chats::is_empty() || self.backend.process_group().is_some() {
             return;
         }
-        let Some(weights) = self.weights.as_ref().and_then(|store| store.content()) else { return };
+        let Some(weights) = self.bound_content() else { return };
         let (weights_revision, adapter_digest) = self.weights_revision_pair();
         for Left { mut chats, mut tensors, .. } in saved_chats::take(&weights) {
             for chat in &mut chats {
@@ -2134,6 +2142,15 @@ impl AuthorSession {
     pub fn drain_ephemeral_keep_pinned(&mut self) {
         self.forget_request();
         self.backend.drain_ephemeral_keep_pinned();
+    }
+
+    /// What `graph` takes on the card with all its weights, inputs and outputs there.
+    pub(crate) fn whole_bytes(&self, graph: &OpGraph) -> AuthorResult<u64> {
+        let all = HardwareBudget { usable_vram_bytes: 1 << 50, vram_cap_bytes: None, ..self.spec.hw_budget };
+        let whole = compile_plan_for_with_policy(graph, &self.backend, &all, PlanSearchPolicy::default())?;
+        let ends = graph.inputs.iter().copied().chain(graph.unique_outputs());
+        let ends = ends.filter_map(|value| graph.value_desc(value)?.byte_len().ok()).sum::<u64>();
+        Ok(whole.primary()?.peak_total_vram_bytes.saturating_add(ends))
     }
 
     /// Evict just enough pinned weight slabs to free at least `target_bytes` (evicting auxiliary

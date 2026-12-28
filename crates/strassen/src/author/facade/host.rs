@@ -1,7 +1,6 @@
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::author::child::{CancelToken, ChildDispatcher, ChildWaitPermit};
@@ -182,6 +181,8 @@ pub(crate) trait RequestHost {
     fn default_weight_slot(&self) -> &str;
     fn ulysses_rank(&self) -> UlyssesRankConfig;
     fn weight_resolver(&self) -> &dyn WeightResolver;
+    /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
+    fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,
@@ -461,7 +462,6 @@ pub(crate) trait RequestHost {
         query: AttentionPolicyRequest,
     ) -> AuthorResult<crate::adapter::AttentionPolicy>;
     fn memory_phase(&mut self, phase: MemoryPhase) -> MemorySnapshot;
-    fn work_dir(&self) -> Option<PathBuf>;
     fn host_resource_any(&self, key: &str) -> Option<Arc<dyn Any + Send + Sync>>;
     fn ulysses_broadcast_bytes(&mut self, rank0_payload: Option<&[u8]>) -> AuthorResult<Vec<u8>>;
     fn ulysses_gather_bytes_ragged(

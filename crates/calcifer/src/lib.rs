@@ -1276,8 +1276,6 @@ impl Calcifer {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
         owner.map(|owner| owner.project_id().to_owned())
     }
-    fn active_run_ids(&self) -> Vec<String> { lock(&self.run_owners).keys().cloned().collect() }
-
     pub(crate) fn each_store<T>(&self, mut read: impl FnMut(&store::RunStore<'_>) -> store::Result<T>) -> store::Result<Vec<T>> {
         let mut values = vec![read(&store::RunStore::Maintenance(self.maintenance_store()))?];
         for owner in self.owners() {
@@ -1924,6 +1922,28 @@ impl Calcifer {
             None => link,
         };
         let _ = link.cancel(&row.sent_id()).await;
+    }
+
+    /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): where its module can't be used here
+    /// at all, or crashed. Nothing where the machine or the request is why, nor of an error that the package gives itself: it may only hand
+    /// on another's.
+    fn says_what_cozy_it_lacks(&self, row: &store::RunRow, outcome: &mut v1::Outcome) {
+        let Some(reason) = outcome.reason.as_mut().filter(|_| outcome.status == "failed") else { return };
+        if !matches!(reason.code.as_str(), "wasm_module_invalid" | "wasm_compile_failed" | "wasm_instantiate_failed" | "package_family_unknown" | "package_prepare_interface_invalid" | "custom_kernel_manifest_invalid" | "wasm_trap") { return; }
+        let (target, release) = row.target.split_once('@').unwrap_or((&row.target, ""));
+        let package = target.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
+        let here = || self.packages()?.cached_package(&package)?.2.cozy.clone();
+        // One that its machine installed from a Hub.
+        let kept = || ::api::hub::cards::kept(self.machines()?.hubs.home().root(), row.hub.as_ref()?.as_str(), &package, release)?.interface.cozy;
+        let Some(cozy) = here().or_else(kept).and_then(|req| ::api::package_manifest::lacked_cozy(&req, ::api::RELEASE)) else { return };
+        let lacks = format!("{package} says it needs {cozy}, and this is Cozy {}", ::api::RELEASE);
+        let why = std::mem::take(&mut reason.message);
+        // The host's own words are for the package's author, and a page shows nothing of a message they are in: they go to the details.
+        reason.message = match reason.code.as_str() {
+            "wasm_trap" => format!("It crashed. {lacks}, which may be why."),
+            _ => format!("{lacks}."),
+        };
+        reason.detail = [why.as_str(), &reason.detail].into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n");
     }
 
     /// Access the locally installed `.wasm` package store when the HTTP API layer is attached.
@@ -2596,7 +2616,7 @@ impl Calcifer {
         self.progress_waiting(id, progress, None)
     }
 
-    /// `progress`, its run waiting on downloads with `waited` ms left (cl-1205): its time left is at least theirs.
+    /// `progress`, its run waiting on downloads with `waited` ms left (cl-1205), which come before its own.
     fn progress_waiting(&self, id: &RunId, mut progress: Progress, waited: Option<f64>) -> bool {
         let entered = {
             let mut live = lock(&self.live);
@@ -2611,8 +2631,8 @@ impl Calcifer {
                 let at = if progress.at_ms > 0 { progress.at_ms as f64 } else { received };
                 clock.moving(&progress, at);
                 clock.observe(&progress, at, received);
-                if let Some(ms) = waited {
-                    clock.waits(at, ms);
+                if !progress.waiting_on.is_empty() {
+                    clock.waits(received, waited);
                 }
                 time_left(clock, &mut progress);
             }
@@ -2624,7 +2644,8 @@ impl Calcifer {
     }
 
     /// Its time left as it counts down between reports: said again when its second moves.
-    fn tick(&self, id: &RunId) {
+    /// `machine` says anew what the downloads it waits on have left, as the run itself says nothing meanwhile (cl-1832).
+    fn tick(&self, id: &RunId, machine: &str) {
         let ask = {
             let mut live = lock(&self.live);
             live.get_mut(id).is_some_and(|live| {
@@ -2638,9 +2659,14 @@ impl Calcifer {
         if ask {
             self.slow_so_far(id);
         }
+        let waits_on = lock(&self.live).get(id).and_then(|live| Some(live.progress.as_ref()?.waiting_on.clone())).unwrap_or_default();
+        let waited = self.machines().and_then(|machines| machines.downloads_left_ms(machine, &waits_on));
         let progress = {
             let mut live = lock(&self.live);
             let Some(Live { progress: Some(progress), clock: Some(clock), .. }) = live.get_mut(id) else { return };
+            if !waits_on.is_empty() && progress.waiting_on == waits_on {
+                clock.waits(store::now_ms() as f64, waited);
+            }
             let was = progress.eta_s;
             time_left(clock, progress);
             if progress.eta_s == was {
@@ -2801,10 +2827,14 @@ impl Calcifer {
             .collect()
     }
 
-    /// Those of them that time a run asked `asked` (`eta::Asked::scales`).
+    /// Those of them that time a run asked `asked` (`eta::Asked::scales`). One without phases has nothing that scales with its steps or
+    /// pixels, so it must have been asked as much.
     fn history_like(&self, target: &str, memory_limit_bytes: u64, asked: &eta::Asked) -> Vec<eta::Took> {
         let mut history = self.history_for(target, memory_limit_bytes);
-        history.retain(|took| asked.scales(&took.asked, took.megapixels.is_some()));
+        history.retain(|took| match took.stages.is_empty() {
+            true => asked.as_much(&took.asked),
+            false => asked.scales(&took.asked, took.megapixels.is_some()),
+        });
         history
     }
 
@@ -4130,7 +4160,7 @@ impl Calcifer {
                 tokio::select! {
                     next = stream.next() => next,
                     _ = ticks.tick() => {
-                        self.tick(id);
+                        self.tick(id, machine);
                         continue;
                     }
                     _ = wake.notified() => {
@@ -4336,7 +4366,7 @@ impl Calcifer {
                     // still says where it got to and when (run 14868, `encoding prompt`).
                     let stage = p.stage.clone();
                     let progress = progress_of(p, frame.at_ms);
-                    // Waiting on downloads, its time left is at least theirs, as its machine says (cl-1205).
+                    // Waiting on downloads, theirs comes first, as its machine says (cl-1205).
                     let waited = self.machines().and_then(|machines| machines.downloads_left_ms(machine, &progress.waiting_on));
                     let entered = self.progress_waiting(id, progress, waited);
                     if entered {
@@ -4465,10 +4495,12 @@ impl Calcifer {
                         machine_at_ms = frame.at_ms);
                     self.record_batch(id, &mut batch)?;
                     // An update succeeds only when its machine runs what it asked for.
-                    let outcome = match (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?) {
-                        (Some(machines), Some(row)) => machines.verified(&row, outcome).await,
+                    let run = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))?;
+                    let mut outcome = match (self.machines(), &run) {
+                        (Some(machines), Some(row)) => machines.verified(row, outcome).await,
                         _ => outcome,
                     };
+                    if let Some(row) = &run { self.says_what_cozy_it_lacks(row, &mut outcome); }
                     if outcome.status != "succeeded" {
                         self.keep_all(id)?;
                     }
@@ -5203,10 +5235,10 @@ fn time_left(clock: &mut eta::Clock, progress: &mut Progress) {
     let shown = clock.shown(store::now_ms() as f64);
     progress.eta_s = shown.map(|(left, ..)| left);
     progress.eta_confidence = shown.map(|(_, confidence, _)| confidence);
-    // Not known while it waits for GPUs its machine can't time (cl-1247), which is no first run.
+    // Not known while it waits for GPUs its machine can't time (cl-1247) or for a download nobody has timed: that is no first run.
     progress.eta_basis = match shown {
         Some((.., basis)) => Some(basis),
-        None if clock.gpus_unknown() => None,
+        None if clock.wait_unknown() => None,
         None => Some(::api::calcifer::EtaBasis::FirstRun),
     };
 }

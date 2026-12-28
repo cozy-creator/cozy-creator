@@ -2978,6 +2978,77 @@ fn a_saved_chat_outlives_its_model() {
     }
 }
 
+/// With and without a LoRA a model has one session. What it read of a chat with the LoRA is for the LoRA alone, on the card and in RAM.
+#[test]
+fn a_saved_chat_is_for_the_lora_it_was_read_with() {
+    use crate::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use crate::author::weights::AdapterOverlay;
+
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let mut prompt = Tokens::from_ids(&[2, 9, 4, 11, 6, 13, 8, 15, 10]);
+    prompt.turn_boundaries = vec![7];
+    // Every token's row in the table, so what is kept of a chat is another too.
+    let up: Vec<f32> = (0..VOCAB).map(|i| (i * 31 % 17) as f32 - 8.0).collect();
+    let layer = LoraLayerDelta::new("token_embd", D, VOCAB, 1, 1.0, vec![0.5; D], up, None, LoraFormat::StandardLora).unwrap();
+    let lora = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("lora", LoraFormat::StandardLora, 1.0, vec![layer])));
+    let binds = |session: &mut AuthorSession, with: bool| {
+        let stack = with.then(|| ("lora".to_owned(), AdapterOverlay::from_lora_set(Arc::clone(&lora))));
+        session.set_adapter_stack(stack.into_iter().collect()).unwrap();
+    };
+    let asks = |session: &mut AuthorSession, store: &CheckpointWeightStore, project: &str| {
+        let mut host = host_of(session, store, &names).with_authority_scope(Some(format!("project:{project}:chat")));
+        let said = with_request(&mut host, |req| {
+            let mut chat = req.session("m").reusable();
+            say(&AVERAGE, req, &mut chat, Prompt(prompt.clone()), 6, DraftPolicy::Off).unwrap()
+        });
+        (said.tokens, said.usage.cached)
+    };
+    for engine in engines() {
+        let fresh = [false, true].map(|with| {
+            let store = loaded(dir.path(), 1.0);
+            let mut session = session_with(Arc::clone(&engine), &store);
+            binds(&mut session, with);
+            asks(&mut session, &store, "fresh").0
+        });
+        forget_saved_chats("fresh");
+        assert_ne!(fresh[0], fresh[1], "the LoRA changes nothing here");
+
+        // Its chats stay on the card, or leave it at every change.
+        for leaves in [false, true] {
+            let store = loaded(dir.path(), 1.0);
+            let mut session = session_with(Arc::clone(&engine), &store);
+            for (turn, with) in [true, false, true, false].into_iter().enumerate() {
+                binds(&mut session, with);
+                let (said, read) = asks(&mut session, &store, "turns");
+                assert_eq!(said, fresh[usize::from(with)], "turn {turn}, chats leave: {leaves}");
+                // Those in RAM are there again once their LoRA is.
+                assert_eq!(read >= 7, leaves && turn >= 2, "turn {turn}, chats leave: {leaves}: {read}");
+                assert!(asks(&mut session, &store, "turns").1 >= 7);
+                if leaves {
+                    session.reclaim_idle_storage(usize::MAX);
+                }
+            }
+            drop(session);
+            forget_saved_chats("turns");
+        }
+
+        // The LoRA goes, and before the session hears of it, its model has to leave the card.
+        let store = loaded(dir.path(), 1.0);
+        let mut session = session_with(Arc::clone(&engine), &store);
+        binds(&mut session, true);
+        asks(&mut session, &store, "between");
+        store.clear_adapters();
+        session.reclaim_idle_storage(usize::MAX);
+        assert_eq!(saved_chats_bytes(), 0, "nothing says whose they are");
+        binds(&mut session, false);
+        assert_eq!(asks(&mut session, &store, "between"), (fresh[0].clone(), 0));
+        drop(session);
+        forget_saved_chats("between");
+    }
+}
+
 #[test]
 fn upfront_unsupported_grammar_midflight_streaming_and_unconstrained_capacity_stop() {
     let (store, names) = weights();

@@ -421,7 +421,11 @@ covered?: ProjectEventCursor | null, };
  * ambiguous while its create is answered, booting, or replanning between attempts. Times are
  * the Hub's clock (unix ms).
  */
-export type Attempt = { number: number, state: string, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
+export type Attempt = { number: number, state: string,
+/**
+ * The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+ */
+phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
 /**
  * The attempt this one replaced: its number, why it failed, and when.
  */
@@ -1344,7 +1348,11 @@ tools: Array<string>,
 /**
  * Whether `DELETE /v1/packages/installed/{org}/{name}` may remove it (`false` for built-ins).
  */
-removable: boolean, };
+removable: boolean,
+/**
+ * Why an install took this release and not the newest.
+ */
+note?: string | null, };
 
 /**
  * `GET /v1/packages/installed`: every built-in Strassen/LLM package and locally installed `.wasm` package.
@@ -1598,7 +1606,7 @@ status?: MachineStatus | null,
  */
 unreachable?: string | null, unreachable_since_ms?: number | null,
 /**
- * A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+ * How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
  */
 boot?: string | null,
 /**
@@ -2988,7 +2996,11 @@ no_machine?: NoMachine | null,
 /**
  * It waits for rewrites: its own prompt's, or those of others it goes with.
  */
-rewriting: boolean, };
+rewriting: boolean,
+/**
+ * What it downloads before it begins, and from where: `Source from desk`.
+ */
+fetching?: string | null, };
 
 /**
  * One thing an ask queued, and the names ahead of it.
@@ -4069,6 +4081,10 @@ installs?: string | null,
  * From a dev home's packages checkout (xs-195): its branch and commit, `rc/0.26.0 @ 1a2b3c4d`.
  */
 source?: string | null,
+/**
+ * What its package says it needs of cozy that this one isn't: `Cozy 0.31.0 or newer`. It runs all the same.
+ */
+lacks_cozy?: string | null,
 /**
  * What its box asks for, in its struct's order.
  */

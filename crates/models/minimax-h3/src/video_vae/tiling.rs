@@ -122,7 +122,13 @@ pub fn normalize_rgb8_frames_to_ncthw(rgb8: &[u8], frames: usize, height: usize,
         .map_err(Into::into)
 }
 
-pub fn denormalize_ncthw_to_rgb8_frames(ncthw: &[f32], frames: usize, height: usize, width: usize) -> Result<Vec<u8>> {
-    media_tiling::denormalize_ncthw_to_rgb8_frames(ncthw, frames, height, width, PIXEL_MEAN, PIXEL_STD)
+pub fn denormalize_ncthw_to_rgb8_frames(
+    ncthw: &[f32],
+    frames: usize,
+    height: usize,
+    width: usize,
+    whole: impl Fn(f32) -> f32 + Sync,
+) -> Result<Vec<u8>> {
+    media_tiling::denormalize_ncthw_to_rgb8_frames_by(ncthw, frames, height, width, PIXEL_MEAN, PIXEL_STD, whole)
         .map_err(Into::into)
 }

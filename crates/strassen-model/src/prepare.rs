@@ -150,6 +150,11 @@ pub struct ImageDitResolvedLayout {
 }
 
 impl ImageDitResolvedLayout {
+    /// The layout of the `attempt`th try at an extension: from another seed.
+    pub fn tried(&self, attempt: u64) -> Self {
+        Self { seed: self.seed.wrapping_add(attempt), ..self.clone() }
+    }
+
     pub fn edit_frame_parsed(&self, op: &str) -> strassen::prelude::Result<Option<EditFrame>> {
         author_edit_frame(self.edit_frame, op)
     }

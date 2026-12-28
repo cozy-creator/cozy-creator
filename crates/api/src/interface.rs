@@ -46,6 +46,16 @@ pub fn cozy_req(document: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// What `document`'s package says it needs of cozy that this one isn't, in words (`package_manifest::lacked_cozy`).
+pub fn lacked_cozy(document: &Value) -> Option<String> {
+    crate::package_manifest::lacked_cozy(cozy_req(document)?, crate::RELEASE)
+}
+
+/// Why `package`'s `release`, which lacks `cozy` in words, isn't installed here.
+pub fn uninstallable(package: &str, release: &str, cozy: &str) -> String {
+    format!("{} {release} needs {cozy}, and this is Cozy {}, so it isn't installed", package.trim_start_matches("_/"), crate::RELEASE)
+}
+
 /// The application label for an already selected executor. A package can use another
 /// name for an existing native implementation without becoming a built-in package.
 pub fn application(document: &Value) -> Option<&str> {
@@ -83,9 +93,6 @@ fn renamed_native_application(document: &Value) -> Option<&'static str> {
         return None;
     }
     PackageManifest::validate_for_publish(document).ok()?;
-    if let Some(req) = cozy_req(document) {
-        crate::package_manifest::check_cozy_compat(req, env!("CARGO_PKG_VERSION")).ok()?;
-    }
     let parsed = Interface::parse(document).ok()?;
     if parsed.callables.is_empty() || !parsed.unavailable.is_empty() {
         return None;
@@ -742,6 +749,9 @@ pub struct GoesOn {
     pub length: String,
     /// The field that takes the take it goes on from.
     pub pickup: String,
+    /// Fields that mean one go's own time: a call with one of them filled in isn't made in several.
+    #[serde(default)]
+    pub alone: Vec<String>,
     pub fps: u32,
     /// A go makes `every * n + offset` frames, `least` to `most` of them, those carried into it included.
     pub every: u32,

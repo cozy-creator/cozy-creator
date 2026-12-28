@@ -9,16 +9,13 @@
 
 use serde::{Deserialize, Serialize};
 use strassen::adapter::InferenceProfile;
-use strassen::prelude::{
-    PcrgPruneConfig, PcrgRgbVideoGuide, SpatialRgbGuide, WhiteMarginPruneConfig,
-    prune_static_video_tokens_2d_with_rgb_guide, prune_white_margin_tokens_guide,
-};
+use strassen::prelude::KeptTokens;
 use strassen_media::fit::{cap_reference_video_size, clamp_aspect_dims};
 
 use crate::{
     CanvasSize, H3_AUDIO_CHANNELS, H3_AUDIO_TAG, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT,
     H3_DEFAULT_WIDTH, H3_KEYFRAME_NOISE_AUG, H3_ROPE_FRAME_RESCALE, H3_ROPE_FRAMES_PER_LATENT,
-    H3_TEXT_TAG, H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor,
+    H3_VAE_SPATIAL_COMPRESSION, H3_VIDEO_TAG, H3DualSchedule, KeyframeAnchor,
     MinimaxH3Error, MinimaxH3Scheduler, Result, audio_latent_num_frames, patchify_video_latents,
     spatial_position_grid, temporal_position_grid, video_latent_num_frames,
 };
@@ -30,116 +27,16 @@ pub const H3_REFERENCE_IMAGE_SHORT_EDGE: u32 = 2048;
 pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
-/// What an [`InferenceProfile`] leaves out of a clip (`cr-623`): only `Aggressive` leaves out still 8×8 tiles, of clips to guide a video
-/// and to refer to alike. A tile is 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people.
-pub fn clip_pruning(profile: InferenceProfile) -> Option<PcrgPruneConfig> {
-    (profile == InferenceProfile::Aggressive).then(|| PcrgPruneConfig {
-        anchor_every_frames: 8,
-        l2_rel_threshold: 0.08,
-        min_keep_ratio: 0.20,
-        max_keep_ratio: 0.65,
-        preserve_first_frame: true,
-        preserve_last_frame: false,
-        spatial_detail_sensitivity: 1.5,
-        spatial_flat_floor: 0.10,
-        auto_noise_floor_multiplier: 1.90,
-        max_auto_threshold: 0.65,
-        tile_size: 8,
-        rgb_delta_threshold: 0.060,
-        rgb_spatial_detail_sensitivity: 1.2,
-        rgb_spatial_flat_floor: 0.05,
-        rgb_detail_weight_cap: 2.0,
-        tile_score_quantile: 0.75,
-        require_rgb_guide: false,
-    })
+
+/// Whether the still parts of a clip are left out, of clips to guide a video and to refer to alike: only in the mode `fast`. A tile is
+/// 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people (`cr-623`).
+pub(crate) fn thins_clips(profile: InferenceProfile) -> bool {
+    profile == InferenceProfile::Aggressive
 }
 
-/// Summary of PCRG static-patch pruning applied to conditioning video latents in [`Ref2VaPackedPlan`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct H3PcrgSummary {
-    pub videos_pruned: usize,
-    pub total_video_tokens: usize,
-    pub kept_video_tokens: usize,
-    pub pruned_video_tokens: usize,
-    /// Whether RGB pixel-guided scoring was active (`cr-623`).
-    #[serde(default)]
-    pub rgb_guided: bool,
-    /// Token-weighted mean spatial detail energy across pruned videos (`cr-623`).
-    #[serde(default)]
-    pub mean_spatial_energy: f32,
-    /// Token-weighted clip-adaptive 30th-percentile spatial gradient baseline (`p30(g)`).
-    #[serde(default)]
-    pub spatial_floor_p30: f32,
-    /// Token-weighted 15th-percentile frame-to-frame temporal noise floor (`p15`).
-    #[serde(default)]
-    pub temporal_noise_p15: f32,
-    /// Token-weighted effective base temporal threshold used after auto-calibration.
-    #[serde(default)]
-    pub effective_threshold: f32,
-    /// Token-weighted median (`p50`) frame-to-frame temporal relative-L2 delta.
-    #[serde(default)]
-    pub delta_p50: f32,
-    /// Token-weighted 75th-percentile (`p75`) frame-to-frame temporal relative-L2 delta.
-    #[serde(default)]
-    pub delta_p75: f32,
-}
-
-impl H3PcrgSummary {
-    #[inline]
-    pub fn kept_ratio(self) -> f32 {
-        if self.total_video_tokens == 0 {
-            1.0
-        } else {
-            (self.kept_video_tokens as f64 / self.total_video_tokens as f64) as f32
-        }
-    }
-}
-
-/// Packed-sequence span of one `RefKind::Image` conditioning reference inside
-/// [`Ref2VaPackedPlan`]'s `protected_prefix` prior to PCRG / white-margin pruning (`cr-677`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageRefPackedSpan {
-    /// 0-based index in the `references` slice (`ref #i`).
-    pub ref_idx: usize,
-    /// 0-based index in the `visual_conditions` / `image_rgb_guides` slice.
-    pub vis_idx: usize,
-    /// Starting packed row index inside `[0..protected_prefix)`.
-    pub packed_start: usize,
-    /// DiT latent patch grid height (`latent_h / patch_h`).
-    pub grid_h: usize,
-    /// DiT latent patch grid width (`latent_w / patch_w`).
-    pub grid_w: usize,
-}
-
-/// Per-reference white-margin pruning outcome recorded by
-/// [`Ref2VaPackedPlan::apply_white_margin_pruning_spans`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct H3WhiteMarginRefPrune {
-    pub ref_idx: usize,
-    pub kept_tokens: usize,
-    pub total_tokens: usize,
-    pub dropped_tokens: usize,
-}
-
-impl H3WhiteMarginRefPrune {
-    #[inline]
-    pub fn dropped_pct(self) -> f64 {
-        if self.total_tokens == 0 {
-            0.0
-        } else {
-            (self.dropped_tokens as f64 / self.total_tokens as f64) * 100.0
-        }
-    }
-}
-
-/// Summary of border-connected white-margin pruning applied to non-edit `RefKind::Image`
-/// references inside [`Ref2VaPackedPlan`] (`cr-677`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct H3WhiteMarginPruneSummary {
-    pub pruned_refs: Vec<H3WhiteMarginRefPrune>,
-    pub total_tokens_before: usize,
-    pub total_tokens_after: usize,
-    pub dropped_tokens: usize,
+/// Whether the white around a character sheet is left out (`cr-677`).
+pub(crate) fn cuts_white_margins(profile: InferenceProfile) -> bool {
+    profile != InferenceProfile::Exact
 }
 
 /// Declarative per-modality and total reference limits for MiniMax-H3 multimodal requests.
@@ -349,16 +246,28 @@ fn fill_audio_positions(
 }
 
 /// Reference descriptor for layout packing (`Ref2VaPackedPlan::build`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefLayoutEntry {
     pub kind: RefKind,
     pub has_audio: bool,
     pub is_public: bool,
     pub visual_shape: Option<[u32; 3]>,
     pub audio_rows: usize,
+    /// The tokens of the picture or clip that are read, all where it's `None`.
+    pub kept: Option<KeptTokens>,
 }
 
 impl RefLayoutEntry {
+    pub fn keeping(self, kept: Option<KeptTokens>) -> Self {
+        Self { kept, ..self }
+    }
+
+    /// The rows of its picture or clip in the sequence.
+    fn video_rows(&self, [_, patch_h, patch_w]: [u32; 3]) -> usize {
+        let whole = self.visual_shape.map_or(0, |[frames, h, w]| (frames * (h / patch_h) * (w / patch_w)) as usize);
+        self.kept.as_ref().map_or(whole, KeptTokens::len)
+    }
+
     pub fn image(latent_height: u32, latent_width: u32) -> Self {
         Self {
             kind: RefKind::Image,
@@ -366,6 +275,7 @@ impl RefLayoutEntry {
             is_public: true,
             visual_shape: Some([1, latent_height, latent_width]),
             audio_rows: 0,
+            kept: None,
         }
     }
 
@@ -381,6 +291,7 @@ impl RefLayoutEntry {
             is_public: true,
             visual_shape: Some([latent_frames, latent_height, latent_width]),
             audio_rows,
+            kept: None,
         }
     }
 
@@ -391,6 +302,7 @@ impl RefLayoutEntry {
             is_public: true,
             visual_shape: None,
             audio_rows,
+            kept: None,
         }
     }
 
@@ -406,6 +318,7 @@ impl RefLayoutEntry {
             is_public: false,
             visual_shape,
             audio_rows,
+            kept: None,
         }
     }
 
@@ -499,15 +412,12 @@ pub fn build_row_timesteps(
     })
 }
 
-fn filter_packed_rows(data: &[f32], kept: &[bool], row_width: usize, kept_count: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(kept_count * row_width);
-    for (row_idx, &k) in kept.iter().enumerate() {
-        if k {
-            let start = row_idx * row_width;
-            out.extend_from_slice(&data[start..start + row_width]);
-        }
-    }
-    out
+/// The rows of a reference that are read, `width` values each.
+fn kept_rows<T: Copy>(kept: Option<&KeptTokens>, rows: Vec<T>, width: usize) -> Result<Vec<T>> {
+    Ok(match kept {
+        Some(kept) => kept.rows(&rows, width)?,
+        None => rows,
+    })
 }
 
 /// Complete generalized packed sequence plan for `Ref2VA`, video-edit plates (`guide_rows`),
@@ -688,8 +598,14 @@ impl Ref2VaPackedPlan {
                         "reference latent spatial dims ({lh}, {lw}) must be positive multiples of patch ({patch_h}, {patch_w})"
                     )));
                 }
-                num_ref_video_rows +=
-                    (tf as usize) * ((lh / patch_h) as usize) * ((lw / patch_w) as usize);
+                let whole = (tf * (lh / patch_h) * (lw / patch_w)) as usize;
+                if let Some(kept) = r.kept.as_ref().filter(|kept| kept.of() != whole) {
+                    return Err(MinimaxH3Error::Geometry(format!(
+                        "kept tokens of {} for a reference of {whole}",
+                        kept.of()
+                    )));
+                }
+                num_ref_video_rows += r.video_rows(patch_size);
             } else {
                 return Err(MinimaxH3Error::Geometry(format!(
                     "reference of kind {:?} missing visual_shape",
@@ -729,11 +645,10 @@ impl Ref2VaPackedPlan {
                 RefKind::Image => {
                     let [tf, rh, rw] = r.visual_shape.expect("validated above");
                     let (frame_grid, _) = frame_position_grid(rh, rw, patch_h, patch_w);
-                    let n_rows = (tf as usize) * frame_grid.len();
-                    for row_offset in 0..n_rows {
-                        let (hv, wv) = frame_grid[row_offset % frame_grid.len()];
-                        position_ids[cursor + row_offset] = [rotary_time, hv, wv];
-                    }
+                    let whole: Vec<[f64; 3]> =
+                        (0..tf).flat_map(|_| frame_grid.iter().map(|&(hv, wv)| [rotary_time, hv, wv])).collect();
+                    let n_rows = r.video_rows(patch_size);
+                    position_ids[cursor..cursor + n_rows].copy_from_slice(&kept_rows(r.kept.as_ref(), whole, 1)?);
                     video_indices.extend(cursor..cursor + n_rows);
                     cursor += n_rows;
                     rotary_time += 1.0;
@@ -757,8 +672,7 @@ impl Ref2VaPackedPlan {
                     let ref_aud_latents = n_aud_rows / audio_channels;
                     let [tf, rh, rw] = r.visual_shape.expect("validated above");
                     let (frame_grid, width_grid) = frame_position_grid(rh, rw, patch_h, patch_w);
-                    let per_frame = frame_grid.len();
-                    let n_vid_rows = (tf as usize) * per_frame;
+                    let n_vid_rows = r.video_rows(patch_size);
 
                     if n_aud_rows > 0 {
                         fill_audio_positions(
@@ -772,12 +686,11 @@ impl Ref2VaPackedPlan {
                         audio_indices.extend(cursor..cursor + n_aud_rows);
                         cursor += n_aud_rows;
                     }
-                    for (f_idx, ft) in temporal_position_grid(tf, rotary_time).into_iter().enumerate() {
-                        let base = cursor + f_idx * per_frame;
-                        for (p_idx, &(hv, wv)) in frame_grid.iter().enumerate() {
-                            position_ids[base + p_idx] = [ft, hv, wv];
-                        }
-                    }
+                    let whole: Vec<[f64; 3]> = temporal_position_grid(tf, rotary_time)
+                        .into_iter()
+                        .flat_map(|ft| frame_grid.iter().map(move |&(hv, wv)| [ft, hv, wv]))
+                        .collect();
+                    position_ids[cursor..cursor + n_vid_rows].copy_from_slice(&kept_rows(r.kept.as_ref(), whole, 1)?);
                     video_indices.extend(cursor..cursor + n_vid_rows);
                     cursor += n_vid_rows;
 
@@ -1066,10 +979,11 @@ impl Ref2VaPackedPlan {
     }
 
     /// Pack a video-edit plate (`guide_rows.py::guide_rows`) immediately after text at target
-    /// `(t, h, w)` rotary coordinates.
+    /// `(t, h, w)` rotary coordinates. `guide_video_rows` holds the tokens in `kept`, or all.
     pub fn apply_guide_rows(
         &mut self,
         guide_video_rows: &[f32],
+        kept: Option<&KeptTokens>,
         guide_audio_rows: Option<&[f32]>,
     ) -> Result<usize> {
         if !self.row_timestep_plan.is_empty() {
@@ -1084,21 +998,23 @@ impl Ref2VaPackedPlan {
         }
         let count_video = guide_video_rows.len() / self.video_patch_dim;
         let target_video = &self.video_indices[self.num_condition_video_rows..];
-        if count_video > target_video.len() {
+        let whole = kept.map_or(count_video, KeptTokens::of);
+        if whole > target_video.len() {
             return Err(MinimaxH3Error::InvalidRequest(
                 "a guide video has more frames than the render".into(),
             ));
         }
+        let beside = kept_rows(kept, target_video[..whole].to_vec(), 1)?;
+        if beside.len() != count_video {
+            return Err(MinimaxH3Error::Geometry(format!(
+                "{count_video} guide rows for {} kept tokens",
+                beside.len()
+            )));
+        }
 
         let audio_channels = H3_AUDIO_CHANNELS as usize;
-        let mut new_pos: Vec<[f64; 3]> = target_video[..count_video]
-            .iter()
-            .map(|&row| self.position_ids[row])
-            .collect();
-        let mut new_tags: Vec<u8> = target_video[..count_video]
-            .iter()
-            .map(|&row| self.token_tags[row])
-            .collect();
+        let mut new_pos: Vec<[f64; 3]> = beside.iter().map(|&row| self.position_ids[row]).collect();
+        let mut new_tags: Vec<u8> = beside.iter().map(|&row| self.token_tags[row]).collect();
 
         let mut count_audio = 0usize;
         if let Some(ga) = guide_audio_rows {
@@ -1128,8 +1044,7 @@ impl Ref2VaPackedPlan {
         Ok(count_video)
     }
 
-    /// Pack one keyframe anchor (`guide_rows.py::anchor_rows`) immediately after text at exact
-    /// FL2VA first or last rotary coordinates.
+    /// Pack one pinned picture (`guide_rows.py::anchor_rows`) immediately after text, at its frame's rotary time.
     pub fn apply_anchor_rows(
         &mut self,
         anchor_video_rows: &[f32],
@@ -1160,15 +1075,19 @@ impl Ref2VaPackedPlan {
             .iter()
             .map(|&row| self.token_tags[row])
             .collect();
-        if anchor == KeyframeAnchor::Last {
-            let num_frames_lat = target.len() / count;
-            let spans: Vec<f64> = (0..num_frames_lat)
-                .map(|i| H3_ROPE_FRAME_RESCALE * H3_ROPE_FRAMES_PER_LATENT[i % 5])
-                .collect();
-            let delta = pairwise_sum_f64(&spans) - H3_ROPE_FRAME_RESCALE;
-            for p in &mut grid {
-                p[0] += delta;
+        let after_the_first = match anchor {
+            KeyframeAnchor::First => 0.0,
+            KeyframeAnchor::At(frame) => H3_ROPE_FRAME_RESCALE * f64::from(frame),
+            KeyframeAnchor::Last => {
+                let num_frames_lat = target.len() / count;
+                let spans: Vec<f64> = (0..num_frames_lat)
+                    .map(|i| H3_ROPE_FRAME_RESCALE * H3_ROPE_FRAMES_PER_LATENT[i % 5])
+                    .collect();
+                pairwise_sum_f64(&spans) - H3_ROPE_FRAME_RESCALE
             }
+        };
+        for p in &mut grid {
+            p[0] += after_the_first;
         }
         self.prepend_condition_rows(grid, tags, anchor_video_rows, count, None, 0);
         Ok(count)
@@ -1193,139 +1112,6 @@ impl Ref2VaPackedPlan {
             )?);
         }
         self.row_timestep_plan = plan;
-        Ok(())
-    }
-
-    /// Drop the packed rows `keep` doesn't mark, the others in their order, preserving 1-to-1
-    /// correspondence across `video_indices`, `video_latents`, `audio_indices`, `audio_latents`,
-    /// `text_indices`, `position_ids`, `token_tags`, `row_timestep_plan`, `protected_prefix`, and
-    /// `num_condition_video_rows`.
-    ///
-    /// The slots of kept unprotected conditioning video rows are sorted by their packed row, so
-    /// `runner.rs` coalesces them into a single contiguous `H3StaticRun::CondVideo` slice (`cr-623`).
-    pub fn select_rows(&mut self, keep: &[bool]) -> Result<()> {
-        let old_total = self.token_tags.len();
-        if keep.len() != old_total {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "select_rows mask len ({}) != total_tokens ({old_total})",
-                keep.len(),
-            )));
-        }
-        let kept: Vec<usize> = (0..old_total).filter(|&row| keep[row]).collect();
-        let mut new_pos: Vec<Option<usize>> = vec![None; old_total];
-        for (new_idx, &old_idx) in kept.iter().enumerate() {
-            new_pos[old_idx] = Some(new_idx);
-        }
-
-        let old_prefix = self.protected_prefix();
-        let old_cond_v = self.num_condition_video_rows;
-        let dropped_unprotected_cond_v = self.video_indices[..old_cond_v]
-            .iter()
-            .filter(|&&idx| idx >= old_prefix && new_pos[idx].is_none())
-            .count();
-
-        // Partition kept condition video slots into protected (kept in original logical order) and
-        // unprotected (sorted by ascending `new_packed_idx` so `U` coalesces into one
-        // contiguous `CondVideo` run while keeping `video_indices` and `video_latents` 1-to-1).
-        let mut kept_unprot_cond_v: Vec<(usize, usize)> = Vec::new();
-        for (old_slot, &old_p) in self.video_indices[..old_cond_v].iter().enumerate() {
-            if let Some(np) = new_pos[old_p]
-                && old_p >= old_prefix
-            {
-                kept_unprot_cond_v.push((np, old_slot));
-            }
-        }
-        kept_unprot_cond_v.sort_unstable_by_key(|&(np, _)| np);
-        let mut unprot_iter = kept_unprot_cond_v.into_iter();
-
-        let mut new_video_indices = Vec::with_capacity(self.video_indices.len());
-        let mut new_video_old_slots = Vec::with_capacity(self.video_indices.len());
-        for (old_slot, &old_p) in self.video_indices[..old_cond_v].iter().enumerate() {
-            if let Some(np) = new_pos[old_p] {
-                if old_p < old_prefix {
-                    new_video_indices.push(np);
-                    new_video_old_slots.push(old_slot);
-                } else {
-                    let (sorted_np, sorted_old_slot) =
-                        unprot_iter.next().expect("unprotected slot count matches");
-                    new_video_indices.push(sorted_np);
-                    new_video_old_slots.push(sorted_old_slot);
-                }
-            }
-        }
-        let new_cond_v = new_video_indices.len();
-        for (offset, &old_p) in self.video_indices[old_cond_v..].iter().enumerate() {
-            if let Some(np) = new_pos[old_p] {
-                new_video_indices.push(np);
-                new_video_old_slots.push(old_cond_v + offset);
-            }
-        }
-
-        let audio_kept: Vec<bool> = self.audio_indices.iter().map(|&i| new_pos[i].is_some()).collect();
-        let text_kept: Vec<bool> = self.text_indices.iter().map(|&i| new_pos[i].is_some()).collect();
-
-        self.num_condition_video_rows = new_cond_v;
-        self.num_condition_audio_rows = audio_kept[..self.num_condition_audio_rows]
-            .iter()
-            .filter(|&&k| k)
-            .count();
-
-        if dropped_unprotected_cond_v > 0 {
-            let mut rem = dropped_unprotected_cond_v;
-            for counter in [
-                &mut self.ref_video_rows,
-                &mut self.guide_video_rows,
-                &mut self.carried_video_rows,
-            ] {
-                let take = rem.min(*counter);
-                *counter -= take;
-                rem -= take;
-            }
-        }
-
-        if !self.video_latents.is_empty() {
-            let mut gathered = Vec::with_capacity(new_video_old_slots.len() * self.video_patch_dim);
-            for &old_slot in &new_video_old_slots {
-                let start = old_slot * self.video_patch_dim;
-                gathered.extend_from_slice(&self.video_latents[start..start + self.video_patch_dim]);
-            }
-            self.video_latents = gathered;
-        }
-        self.video_indices = new_video_indices;
-
-        let remap = |indices: &[usize], kept: &[bool]| -> Vec<usize> {
-            indices
-                .iter()
-                .zip(kept.iter())
-                .filter_map(|(&old, &k)| k.then(|| new_pos[old].expect("kept row has new_pos")))
-                .collect()
-        };
-        self.audio_indices = remap(&self.audio_indices, &audio_kept);
-        self.text_indices = remap(&self.text_indices, &text_kept);
-
-        if !self.audio_latents.is_empty() {
-            self.audio_latents = filter_packed_rows(
-                &self.audio_latents,
-                &audio_kept,
-                self.audio_in_channels,
-                self.audio_indices.len(),
-            );
-        }
-
-        self.position_ids = kept
-            .iter()
-            .map(|&old| self.position_ids[old])
-            .collect();
-        self.token_tags = kept
-            .iter()
-            .map(|&old| self.token_tags[old])
-            .collect();
-        for step in &mut self.row_timestep_plan {
-            step.timestep_indices = kept
-                .iter()
-                .map(|&old| step.timestep_indices[old])
-                .collect();
-        }
         Ok(())
     }
 
@@ -1409,20 +1195,15 @@ impl Ref2VaPackedPlan {
         references: &[RefLayoutEntry],
         start: usize,
     ) -> Result<usize> {
-        let [_, patch_h, patch_w] = self.patch_size;
         let mut offset = start;
         let mut runs = Vec::new();
-        // Pre-validate every reference shape and total row count before mutating `self` so an
+        // Pre-validate the total row count before mutating `self` so an
         // error never leaves the packed sequence partially permuted.
         for r in references {
             if !matches!(r.kind, RefKind::Image | RefKind::Video) {
                 continue;
             }
-            let [tf, lh, lw] = r.visual_shape.ok_or_else(|| {
-                MinimaxH3Error::Geometry("visual reference missing visual_shape".into())
-            })?;
-            let per_frame = ((lh / patch_h) as usize) * ((lw / patch_w) as usize);
-            let total_rows = (tf as usize) * per_frame;
+            let total_rows = r.video_rows(self.patch_size);
             if offset + total_rows > self.num_condition_video_rows {
                 return Err(MinimaxH3Error::Geometry(
                     "video reference rows disagree with the packed layout".into(),
@@ -1447,416 +1228,6 @@ impl Ref2VaPackedPlan {
             total_moved += moved;
         }
         Ok(total_moved)
-    }
-
-    /// Apply modular PCRG static-patch pruning (`strassen::diffusion::pcrg`) orthogonally to clean
-    /// conditioning video latents for BOTH Alissonerdx (`guide_video`) AND Akatz
-    /// (`RefKind::Video` with `is_public == true`, i.e. `<Video 1>`..`<Video k>`), compacting the
-    /// packed sequence via [`Self::select_rows`] while preserving exact 3D RoPE `position_ids`,
-    /// `token_tags`, `video_indices`, `audio_indices`, and `protected_prefix()` (`cr-577` / `cr-578`).
-    ///
-    /// Never prunes target latents, text, keyframe anchors, reference images, carried continuation
-    /// contexts, audio, or clips with `< 2` latent frames. Must be called BEFORE
-    /// [`Self::build_timestep_plan`] (and AFTER `unprotect_guide` / `unprotect_carried` /
-    /// `unprotect_reference_videos`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_pcrg_pruning(
-        &mut self,
-        guide_clean: Option<&VisualConditionLatent<'_>>,
-        references: &[RefLayoutEntry],
-        visual_conditions: &[VisualConditionLatent<'_>],
-        anchor_rows: usize,
-        guide_rows: usize,
-        cfg: &PcrgPruneConfig,
-    ) -> Result<H3PcrgSummary> {
-        self.apply_pcrg_pruning_with_rgb_guides(
-            guide_clean,
-            None,
-            references,
-            visual_conditions,
-            &[],
-            anchor_rows,
-            guide_rows,
-            cfg,
-        )
-    }
-
-    /// Apply modular PCRG static-patch pruning (`strassen::diffusion::pcrg`) with optional RGB
-    /// pixel-space guides (`PcrgRgbVideoGuide`, `cr-623`) orthogonally to BOTH Alissonerdx
-    /// (`guide_video`) AND Akatz (`RefKind::Video` with `is_public == true`, i.e. `<Video 1>`..`<Video k>`).
-    ///
-    /// When `vis_rgb_guides` is non-empty, its length MUST match `visual_conditions.len()`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn apply_pcrg_pruning_with_rgb_guides(
-        &mut self,
-        guide_clean: Option<&VisualConditionLatent<'_>>,
-        guide_rgb: Option<&PcrgRgbVideoGuide>,
-        references: &[RefLayoutEntry],
-        visual_conditions: &[VisualConditionLatent<'_>],
-        vis_rgb_guides: &[Option<&PcrgRgbVideoGuide>],
-        anchor_rows: usize,
-        guide_rows: usize,
-        cfg: &PcrgPruneConfig,
-    ) -> Result<H3PcrgSummary> {
-        if !self.row_timestep_plan.is_empty() {
-            return Err(MinimaxH3Error::Schedule(
-                "apply_pcrg_pruning must be called before build_timestep_plan".into(),
-            ));
-        }
-        if !vis_rgb_guides.is_empty() && vis_rgb_guides.len() != visual_conditions.len() {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "vis_rgb_guides len ({}) != visual_conditions len ({})",
-                vis_rgb_guides.len(),
-                visual_conditions.len()
-            )));
-        }
-        let [_, patch_h, patch_w] = self.patch_size;
-        let patch_area = (patch_h as usize) * (patch_w as usize);
-        if anchor_rows.saturating_add(guide_rows) > self.num_condition_video_rows {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "anchor_rows ({anchor_rows}) + guide_rows ({guide_rows}) exceed num_condition_video_rows ({})",
-                self.num_condition_video_rows
-            )));
-        }
-
-        // Pre-validate every guide and reference video shape before mutating `self`.
-        struct PruneTarget<'a> {
-            logical_offset: usize,
-            frames: usize,
-            frame_height: usize,
-            frame_width: usize,
-            channels: usize,
-            height: usize,
-            width: usize,
-            clean_data: &'a [f32],
-            rgb_guide: Option<&'a PcrgRgbVideoGuide>,
-        }
-        let mut targets: Vec<PruneTarget<'_>> = Vec::new();
-
-        if guide_rows > 0
-            && let Some(g) = guide_clean
-        {
-            let [b, c, f, lh, lw] = g.shape;
-            if b != 1
-                || c * patch_area != self.video_patch_dim
-                || !lh.is_multiple_of(patch_h as usize)
-                || !lw.is_multiple_of(patch_w as usize)
-            {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "guide clean latent shape {:?} incompatible with patch {:?} / patch_dim {}",
-                    g.shape, self.patch_size, self.video_patch_dim
-                )));
-            }
-            let frame_height = lh / patch_h as usize;
-            let frame_width = lw / patch_w as usize;
-            let per_frame = frame_height * frame_width;
-            if f * per_frame != guide_rows {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "guide clean latent rows ({}) != guide_rows ({guide_rows})",
-                    f * per_frame
-                )));
-            }
-            if f >= 2 {
-                targets.push(PruneTarget {
-                    logical_offset: anchor_rows,
-                    frames: f,
-                    frame_height,
-                    frame_width,
-                    channels: c,
-                    height: lh,
-                    width: lw,
-                    clean_data: g.data,
-                    rgb_guide: guide_rgb,
-                });
-            }
-        }
-
-        let mut offset = anchor_rows + guide_rows;
-        let mut vis_idx = 0usize;
-        for r in references {
-            if !matches!(r.kind, RefKind::Image | RefKind::Video) {
-                continue;
-            }
-            let [tf, lh, lw] = r.visual_shape.ok_or_else(|| {
-                MinimaxH3Error::Geometry("visual reference missing visual_shape".into())
-            })?;
-            let vis = visual_conditions.get(vis_idx).ok_or_else(|| {
-                MinimaxH3Error::Geometry(format!(
-                    "missing visual condition latent at index {vis_idx}"
-                ))
-            })?;
-            let vis_rgb = vis_rgb_guides.get(vis_idx).copied().flatten();
-            vis_idx += 1;
-
-            let frame_height = (lh / patch_h) as usize;
-            let frame_width = (lw / patch_w) as usize;
-            let per_frame = frame_height * frame_width;
-            let total_rows = (tf as usize) * per_frame;
-            if offset + total_rows > self.num_condition_video_rows {
-                return Err(MinimaxH3Error::Geometry(
-                    "video reference rows disagree with the packed layout".into(),
-                ));
-            }
-            if r.is_public_video() && tf >= 2 {
-                let [b, c, f, vh, vw] = vis.shape;
-                if b != 1
-                    || c * patch_area != self.video_patch_dim
-                    || f != tf as usize
-                    || vh != lh as usize
-                    || vw != lw as usize
-                    || !vh.is_multiple_of(patch_h as usize)
-                    || !vw.is_multiple_of(patch_w as usize)
-                {
-                    return Err(MinimaxH3Error::Geometry(format!(
-                        "reference video clean latent shape {:?} disagrees with layout [{tf}, {lh}, {lw}]",
-                        vis.shape
-                    )));
-                }
-                targets.push(PruneTarget {
-                    logical_offset: offset,
-                    frames: f,
-                    frame_height: vh / patch_h as usize,
-                    frame_width: vw / patch_w as usize,
-                    channels: c,
-                    height: vh,
-                    width: vw,
-                    clean_data: vis.data,
-                    rgb_guide: vis_rgb,
-                });
-            }
-            offset += total_rows;
-        }
-        if offset != self.num_condition_video_rows || vis_idx != visual_conditions.len() {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "PCRG reference layout mismatch: offset={offset} (want {}), vis_idx={vis_idx} (want {})",
-                self.num_condition_video_rows,
-                visual_conditions.len()
-            )));
-        }
-
-        if targets.is_empty() {
-            return Ok(H3PcrgSummary::default());
-        }
-
-        let old_total = self.total_tokens();
-        let mut summary = H3PcrgSummary::default();
-        let mut rgb_guided_videos = 0usize;
-        let mut weighted_spatial_energy_sum = 0.0_f64;
-        let mut weighted_spatial_p30_sum = 0.0_f64;
-        let mut weighted_temporal_p15_sum = 0.0_f64;
-        let mut weighted_eff_thresh_sum = 0.0_f64;
-        let mut weighted_delta_p50_sum = 0.0_f64;
-        let mut weighted_delta_p75_sum = 0.0_f64;
-
-        // The rows that stay keep their order: the sparse attention computes with blocks of 64
-        // consecutive rows, and H3's makers leave the clip's rows as they are.
-        let mut keep = vec![true; old_total];
-        for t in targets {
-            if cfg.require_rgb_guide && t.rgb_guide.is_none() {
-                continue;
-            }
-            let clean_packed =
-                patchify_video_latents(t.clean_data, t.channels, t.frames, t.height, t.width)?;
-            let res = prune_static_video_tokens_2d_with_rgb_guide(
-                &clean_packed,
-                t.frames,
-                t.frame_height,
-                t.frame_width,
-                self.video_patch_dim,
-                None,
-                t.rgb_guide,
-                cfg,
-            )?;
-            let w_tok = res.total_tokens as f64;
-            summary.videos_pruned += 1;
-            summary.total_video_tokens += res.total_tokens;
-            summary.kept_video_tokens += res.kept_tokens;
-            summary.pruned_video_tokens += res.pruned_tokens;
-            if res.rgb_guided {
-                rgb_guided_videos += 1;
-            }
-            weighted_spatial_energy_sum += f64::from(res.mean_spatial_energy) * w_tok;
-            weighted_spatial_p30_sum += f64::from(res.spatial_floor_p30) * w_tok;
-            weighted_temporal_p15_sum += f64::from(res.temporal_noise_p15) * w_tok;
-            weighted_eff_thresh_sum += f64::from(res.effective_threshold) * w_tok;
-            weighted_delta_p50_sum += f64::from(res.delta_p50) * w_tok;
-            weighted_delta_p75_sum += f64::from(res.delta_p75) * w_tok;
-
-            for (&row, &stays) in self.video_indices[t.logical_offset..].iter().zip(&res.keep_mask) {
-                keep[row] = stays;
-            }
-        }
-        let homogeneous_units =
-            rgb_guided_videos == 0 || rgb_guided_videos == summary.videos_pruned;
-        summary.rgb_guided = summary.videos_pruned > 0 && rgb_guided_videos == summary.videos_pruned;
-        if summary.total_video_tokens > 0 && homogeneous_units {
-            let denom = summary.total_video_tokens as f64;
-            summary.mean_spatial_energy = (weighted_spatial_energy_sum / denom) as f32;
-            summary.spatial_floor_p30 = (weighted_spatial_p30_sum / denom) as f32;
-            summary.temporal_noise_p15 = (weighted_temporal_p15_sum / denom) as f32;
-            summary.effective_threshold = (weighted_eff_thresh_sum / denom) as f32;
-            summary.delta_p50 = (weighted_delta_p50_sum / denom) as f32;
-            summary.delta_p75 = (weighted_delta_p75_sum / denom) as f32;
-        }
-
-        if summary.pruned_video_tokens > 0 {
-            self.select_rows(&keep)?;
-        }
-        Ok(summary)
-    }
-
-    /// Locate every single-frame `RefKind::Image` conditioning reference's contiguous packed span
-    /// inside `[0..self.protected_prefix())` prior to PCRG / white-margin pruning (`cr-677`).
-    ///
-    /// Because PCRG only ever touches unprotected conditioning video rows `>= protected_prefix()`,
-    /// spans captured here remain invariant across `apply_pcrg_pruning_with_rgb_guides` so both
-    /// pruners compose cleanly in the same run.
-    pub fn collect_image_ref_packed_spans(
-        &self,
-        references: &[RefLayoutEntry],
-        start_logical_offset: usize,
-    ) -> Result<Vec<ImageRefPackedSpan>> {
-        let [_, patch_h, patch_w] = self.patch_size;
-        let prefix = self.protected_prefix();
-        let mut offset = start_logical_offset;
-        let mut vis_idx = 0usize;
-        let mut spans = Vec::new();
-
-        for (ref_idx, r) in references.iter().enumerate() {
-            if !matches!(r.kind, RefKind::Image | RefKind::Video) {
-                continue;
-            }
-            let [tf, lh, lw] = r.visual_shape.ok_or_else(|| {
-                MinimaxH3Error::Geometry("visual reference missing visual_shape".into())
-            })?;
-            let grid_h = (lh / patch_h) as usize;
-            let grid_w = (lw / patch_w) as usize;
-            let total_rows = (tf as usize) * grid_h * grid_w;
-            if offset + total_rows > self.num_condition_video_rows {
-                return Err(MinimaxH3Error::Geometry(
-                    "reference visual rows disagree with num_condition_video_rows".into(),
-                ));
-            }
-            if r.kind == RefKind::Image && tf == 1 && total_rows > 0 {
-                let slice = &self.video_indices[offset..offset + total_rows];
-                let packed_start = slice[0];
-                if !slice
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &p)| p == packed_start + i)
-                {
-                    return Err(MinimaxH3Error::Geometry(format!(
-                        "image reference {ref_idx} rows are not contiguous in packed order"
-                    )));
-                }
-                if packed_start + total_rows > prefix {
-                    return Err(MinimaxH3Error::Geometry(format!(
-                        "image reference {ref_idx} span [{packed_start}..{}) exceeds protected_prefix ({prefix})",
-                        packed_start + total_rows
-                    )));
-                }
-                spans.push(ImageRefPackedSpan {
-                    ref_idx,
-                    vis_idx,
-                    packed_start,
-                    grid_h,
-                    grid_w,
-                });
-            }
-            offset += total_rows;
-            vis_idx += 1;
-        }
-        if offset != self.num_condition_video_rows {
-            return Err(MinimaxH3Error::Geometry(format!(
-                "image span scan offset ({offset}) disagrees with num_condition_video_rows ({})",
-                self.num_condition_video_rows
-            )));
-        }
-        Ok(spans)
-    }
-
-    /// Apply targeted border-connected white-margin pruning (`cr-677`) to eligible non-edit
-    /// `RefKind::Image` spans captured via [`Self::collect_image_ref_packed_spans`].
-    ///
-    /// Preserves exact original 3D RoPE `position_ids` on every kept patch, keeps `first_frame` /
-    /// `last_frame` anchors, text, audio, edit images (`guide == None`), and target video 100%
-    /// untouched, and shortens `protected_prefix()` cleanly by the exact dropped token count.
-    /// Must be called BEFORE [`Self::build_timestep_plan`].
-    pub fn apply_white_margin_pruning_spans(
-        &mut self,
-        spans: &[ImageRefPackedSpan],
-        image_rgb_guides: &[Option<&SpatialRgbGuide>],
-        cfg: &WhiteMarginPruneConfig,
-    ) -> Result<H3WhiteMarginPruneSummary> {
-        if !self.row_timestep_plan.is_empty() {
-            return Err(MinimaxH3Error::Schedule(
-                "apply_white_margin_pruning_spans must be called before build_timestep_plan".into(),
-            ));
-        }
-        if spans.is_empty() {
-            return Ok(H3WhiteMarginPruneSummary::default());
-        }
-        let prefix = self.protected_prefix();
-        let total_tokens = self.total_tokens();
-        let mut keep = vec![true; total_tokens];
-        let mut summary = H3WhiteMarginPruneSummary::default();
-
-        for &span in spans {
-            let Some(guide) = image_rgb_guides.get(span.vis_idx).copied().flatten() else {
-                continue;
-            };
-            let span_len = span.grid_h * span.grid_w;
-            if span.packed_start + span_len > prefix {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "image reference {} span [{}..{}) exceeds protected_prefix ({prefix})",
-                    span.ref_idx,
-                    span.packed_start,
-                    span.packed_start + span_len
-                )));
-            }
-            if guide.height != span.grid_h || guide.width != span.grid_w {
-                return Err(MinimaxH3Error::Geometry(format!(
-                    "image reference {} RGB guide dims ({}x{}) != patch grid ({}x{})",
-                    span.ref_idx, guide.height, guide.width, span.grid_h, span.grid_w
-                )));
-            }
-            let res = prune_white_margin_tokens_guide(guide, cfg)?;
-            summary.total_tokens_before += res.total_tokens;
-            summary.total_tokens_after += res.kept_tokens;
-            if res.activated {
-                for (local_idx, &k) in res.kept_mask.iter().enumerate() {
-                    if !k {
-                        keep[span.packed_start + local_idx] = false;
-                    }
-                }
-                summary.dropped_tokens += res.dropped_tokens;
-                summary.pruned_refs.push(H3WhiteMarginRefPrune {
-                    ref_idx: span.ref_idx,
-                    kept_tokens: res.kept_tokens,
-                    total_tokens: res.total_tokens,
-                    dropped_tokens: res.dropped_tokens,
-                });
-            }
-        }
-
-        if summary.dropped_tokens > 0 {
-            self.select_rows(&keep)?;
-        }
-        Ok(summary)
-    }
-
-    /// Convenience wrapper collecting `RefKind::Image` spans and applying border-connected
-    /// white-margin pruning in one call when PCRG has not mutated conditioning video rows.
-    pub fn apply_white_margin_pruning(
-        &mut self,
-        references: &[RefLayoutEntry],
-        image_rgb_guides: &[Option<&SpatialRgbGuide>],
-        anchor_rows: usize,
-        guide_rows: usize,
-        cfg: &WhiteMarginPruneConfig,
-    ) -> Result<H3WhiteMarginPruneSummary> {
-        let spans = self.collect_image_ref_packed_spans(references, anchor_rows + guide_rows)?;
-        self.apply_white_margin_pruning_spans(&spans, image_rgb_guides, cfg)
     }
 }
 
@@ -1894,6 +1265,8 @@ impl GaussianRng for DeterministicNormalRng {
 pub struct VisualConditionLatent<'a> {
     pub shape: [usize; 5],
     pub data: &'a [f32],
+    /// The tokens that are read, all where it's `None`.
+    pub kept: Option<&'a KeptTokens>,
 }
 
 #[derive(Debug, Clone)]
@@ -1925,7 +1298,8 @@ fn noise_and_patchify_condition<R: GaussianRng>(
     }
     let noise = rng.draw_normal(label, &cond.shape);
     let noised = MinimaxH3Scheduler::scale_noise(cond.data, &noise, H3_KEYFRAME_NOISE_AUG)?;
-    patchify_video_latents(&noised, c, f, h, w)
+    let rows = patchify_video_latents(&noised, c, f, h, w)?;
+    kept_rows(cond.kept, rows, c * 4)
 }
 
 /// Populate a [`Ref2VaPackedPlan`] using the exact 5-stage Python RNG draw order:
@@ -2010,7 +1384,7 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
     let guide_count = if let Some(g) = guide {
         let packed =
             noise_and_patchify_condition(rng, "guide_video", &g.video, video_latent_channels, false)?;
-        plan.apply_guide_rows(&packed, g.audio_rows)?
+        plan.apply_guide_rows(&packed, g.video.kept, g.audio_rows)?
     } else {
         0
     };
@@ -2033,7 +1407,7 @@ pub fn pack_ref2va_noised_latents<R: GaussianRng>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MinimaxH3Config;
+    use crate::{H3_TEXT_TAG, MinimaxH3Config};
 
     #[test]
     fn clip_canvas_size_uses_downscale_only_768p_cap_with_aspect_clamp() {
@@ -2088,8 +1462,18 @@ mod tests {
         )
         .unwrap();
 
+        // A picture pinned to the last frame by its number is where the last one is, and one between them at its own time.
+        let time = |at: KeyframeAnchor| {
+            let mut held = plan.clone();
+            held.apply_anchor_rows(&vec![0.5_f32; 4 * v_dim], at).unwrap();
+            held.position_ids[held.video_indices[0]][0] - held.position_ids[held.video_indices[held.num_condition_video_rows]][0]
+        };
+        assert_eq!(time(KeyframeAnchor::First), 0.0);
+        assert!((time(KeyframeAnchor::At(21)) - time(KeyframeAnchor::Last)).abs() < 1e-9);
+        assert!((time(KeyframeAnchor::At(12)) - 20.0).abs() < 1e-9);
+
         // Prepend a guide video (4 rows) and a first-frame anchor (4 rows) to test full stacking.
-        let guide_rows = plan.apply_guide_rows(&vec![0.25_f32; 4 * v_dim], None).unwrap();
+        let guide_rows = plan.apply_guide_rows(&vec![0.25_f32; 4 * v_dim], None, None).unwrap();
         let anchor_rows = plan
             .apply_anchor_rows(&vec![0.5_f32; 4 * v_dim], KeyframeAnchor::First)
             .unwrap();
@@ -2194,150 +1578,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             orig_aud_ts0
         );
-
-        // Pruning unprotected ref video rows via `select_rows` (PCRG path) keeps `protected_prefix` exact!
-        let mut keep = vec![true; plan.total_tokens()];
-        for &packed_idx in &plan.video_indices[12..18] {
-            keep[packed_idx] = false;
-        }
-        plan.select_rows(&keep).unwrap();
-        assert_eq!(plan.protected_prefix(), prefix);
-        assert!(plan.audio_indices.iter().all(|&i| i < plan.protected_prefix()));
-        assert!(plan.video_indices[plan.num_condition_video_rows..].iter().all(|&i| i >= plan.protected_prefix()));
-    }
-
-    #[test]
-    fn pcrg_pruning_works_orthogonally_on_guide_and_reference_videos_preserving_rope_and_prefix() {
-        let cfg = MinimaxH3Config::ref2va();
-        let patch = [1u32, 2, 2];
-        let v_ch = cfg.in_channels as usize;
-        let v_dim = cfg.video_patch_dim() as usize;
-        let a_dim = cfg.audio_in_channels as usize;
-        let pcrg_cfg = PcrgPruneConfig {
-            anchor_every_frames: 0,
-            l2_rel_threshold: 0.08,
-            min_keep_ratio: 0.0,
-            ..Default::default()
-        };
-
-        // Helper: 4 latent frames of [1, 24, 4, 4, 4] (= 4 patches/frame, 16 tokens total).
-        // Patch (0,0), (0,1), (1,0) stay completely static across frames 0..3; patch (1,1) moves
-        // on frames 1..3 -> expect frame 0 (4 patches) + patch (1,1) on frames 1..3 (3 patches) = 7 kept, 9 pruned!
-        let make_clip = || -> Vec<f32> {
-            let (f, h, w) = (4usize, 4usize, 4usize);
-            let mut lat = vec![0.0_f32; v_ch * f * h * w];
-            for ch in 0..v_ch {
-                for t in 0..f {
-                    for r in 0..h {
-                        for c in 0..w {
-                            let idx = ((ch * f + t) * h + r) * w + c;
-                            let moving = r >= 2 && c >= 2;
-                            lat[idx] = if moving {
-                                1.0 + 0.5 * (t as f32)
-                            } else {
-                                1.0 + 0.01 * (ch as f32)
-                            };
-                        }
-                    }
-                }
-            }
-            lat
-        };
-        let clip_data = make_clip();
-        let img_data = vec![0.5_f32; v_ch * 4 * 4];
-        let text_tags = vec![H3_TEXT_TAG; 6];
-        let sched = H3DualSchedule::pdd8_turbo().unwrap();
-
-        // --- Arm A: Alissonerdx (`VideoFor::Guide` + `<Picture 1>`) ---
-        let guide_refs = vec![RefLayoutEntry::image(4, 4)];
-        let mut guide_plan = Ref2VaPackedPlan::build(
-            &text_tags, &guide_refs, 64, 64, 22, patch, v_dim, a_dim,
-        )
-        .unwrap();
-        let mut rng_g = DeterministicNormalRng::new(42);
-        let vis_g = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
-        let guide_in = GuideLatentInput {
-            video: VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &clip_data },
-            audio_rows: None,
-        };
-        let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
-            &mut guide_plan, &mut rng_g, &vis_g, &[], Some(guide_in), &[], v_ch,
-        )
-        .unwrap();
-        guide_plan.unprotect_guide(anchor_rows, guide_rows).unwrap();
-        let prefix_g_before = guide_plan.protected_prefix();
-        // Record RoPE coords of the 7 tokens that MUST survive (frame 0: 0..4, moving patch 3 on frames 1..3: 7, 11, 15).
-        let expected_guide_rope: Vec<_> = [0usize, 1, 2, 3, 7, 11, 15]
-            .into_iter()
-            .map(|li| guide_plan.position_ids[guide_plan.video_indices[anchor_rows + li]])
-            .collect();
-        let guide_clean = VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &clip_data };
-        let sum_g = guide_plan
-            .apply_pcrg_pruning(Some(&guide_clean), &guide_refs, &vis_g, anchor_rows, guide_rows, &pcrg_cfg)
-            .unwrap();
-        assert_eq!((sum_g.videos_pruned, sum_g.total_video_tokens, sum_g.kept_video_tokens, sum_g.pruned_video_tokens), (1, 16, 7, 9));
-        assert_eq!(guide_plan.protected_prefix(), prefix_g_before);
-        let actual_guide_rope: Vec<_> = (0..7)
-            .map(|i| guide_plan.position_ids[guide_plan.video_indices[anchor_rows + i]])
-            .collect();
-        assert_eq!(actual_guide_rope, expected_guide_rope, "guide 3D RoPE coords must stay exact after PCRG");
-        guide_plan.build_timestep_plan(&sched).unwrap();
-        assert_eq!(guide_plan.row_timestep_plan[0].timestep_indices.len(), guide_plan.total_tokens());
-
-        // --- Arm B: Akatz (`<Picture 1>` + `<Video 1>` with audio) ---
-        let akatz_refs = vec![
-            RefLayoutEntry::image(4, 4),
-            RefLayoutEntry::video(4, 4, 4, 6),
-        ];
-        let mut akatz_plan = Ref2VaPackedPlan::build(
-            &text_tags, &akatz_refs, 64, 64, 22, patch, v_dim, a_dim,
-        )
-        .unwrap();
-        let mut rng_a = DeterministicNormalRng::new(42);
-        let vis_a = [
-            VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data },
-            VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &clip_data },
-        ];
-        let aud_a = vec![0.1_f32; 6 * a_dim];
-        pack_ref2va_noised_latents(
-            &mut akatz_plan, &mut rng_a, &vis_a, &[aud_a.as_slice()], None, &[], v_ch,
-        )
-        .unwrap();
-        akatz_plan.unprotect_reference_videos(&akatz_refs, 0).unwrap();
-        let prefix_a_before = akatz_plan.protected_prefix();
-        let expected_akatz_rope: Vec<_> = [0usize, 1, 2, 3, 7, 11, 15]
-            .into_iter()
-            .map(|li| akatz_plan.position_ids[akatz_plan.video_indices[4 + li]])
-            .collect();
-        let sum_a = akatz_plan
-            .apply_pcrg_pruning(None, &akatz_refs, &vis_a, 0, 0, &pcrg_cfg)
-            .unwrap();
-        assert_eq!(sum_a, sum_g, "Akatz and Alissonerdx must prune identically on identical 768p latents");
-        assert_eq!(akatz_plan.protected_prefix(), prefix_a_before);
-        let actual_akatz_rope: Vec<_> = (0..7)
-            .map(|i| akatz_plan.position_ids[akatz_plan.video_indices[4 + i]])
-            .collect();
-        assert_eq!(actual_akatz_rope, expected_akatz_rope, "Akatz <Video 1> 3D RoPE coords must stay exact after PCRG");
-        // Ref image (0..4) + text + all audio remain strictly protected; kept <Video 1> (4..11) + target remain unprotected.
-        assert!(akatz_plan.text_indices.iter().all(|&i| i < prefix_a_before));
-        assert!(akatz_plan.audio_indices.iter().all(|&i| i < prefix_a_before));
-        assert!(akatz_plan.video_indices[0..4].iter().all(|&i| i < prefix_a_before));
-        assert!(akatz_plan.video_indices[4..11].iter().all(|&i| i >= prefix_a_before));
-        assert!(akatz_plan.video_indices[11..].iter().all(|&i| i >= prefix_a_before));
-        akatz_plan.build_timestep_plan(&sched).unwrap();
-        assert_eq!(akatz_plan.row_timestep_plan[0].timestep_indices.len(), akatz_plan.total_tokens());
-
-        // --- Arm C: No-op when only 1-frame image refs (T2V / I2V) ---
-        let mut i2v_plan = Ref2VaPackedPlan::build(
-            &text_tags, &guide_refs, 64, 64, 22, patch, v_dim, a_dim,
-        )
-        .unwrap();
-        let tokens_before = i2v_plan.total_tokens();
-        let sum_i2v = i2v_plan
-            .apply_pcrg_pruning(None, &guide_refs, &vis_g, 0, 0, &pcrg_cfg)
-            .unwrap();
-        assert_eq!(sum_i2v, H3PcrgSummary::default());
-        assert_eq!(i2v_plan.total_tokens(), tokens_before);
     }
 
     #[test]
@@ -2367,9 +1607,9 @@ mod tests {
         )
         .unwrap();
 
-        let vis = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
+        let vis = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data, kept: None }];
         let make_guide = || GuideLatentInput {
-            video: VisualConditionLatent { shape: [1, v_ch, 2, 4, 4], data: &guide_vid_data },
+            video: VisualConditionLatent { shape: [1, v_ch, 2, 4, 4], data: &guide_vid_data, kept: None },
             audio_rows: Some(guide_aud_rows.as_slice()),
         };
         let mut rng1 = DeterministicNormalRng::new(7);
@@ -2461,7 +1701,7 @@ mod tests {
         )
         .unwrap();
         let mut rng_a = DeterministicNormalRng::new(11);
-        let vis_a = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data }];
+        let vis_a = [VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data, kept: None }];
         pack_ref2va_noised_latents(&mut plan_a, &mut rng_a, &vis_a, &[], None, &[], v_ch).unwrap();
         let locked_count = plan_a.apply_locked_target_audio(0, &trimmed_5s).unwrap();
         assert_eq!(locked_count, 2 * ticks_5s);
@@ -2520,8 +1760,8 @@ mod tests {
         .unwrap();
         let mut rng_b = DeterministicNormalRng::new(19);
         let vis_b = [
-            VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data },
-            VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &vid_data },
+            VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &img_data, kept: None },
+            VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &vid_data, kept: None },
         ];
         pack_ref2va_noised_latents(
             &mut plan_b,
@@ -2555,361 +1795,6 @@ mod tests {
     }
 
     #[test]
-    fn only_aggressive_leaves_out_tiles_of_a_clip() {
-        for whole in [InferenceProfile::Exact, InferenceProfile::Quality, InferenceProfile::Fast] {
-            assert!(clip_pruning(whole).is_none(), "{whole:?}");
-        }
-
-        let a_pcrg = clip_pruning(InferenceProfile::Aggressive).unwrap();
-        assert_eq!(a_pcrg.anchor_every_frames, 8);
-        assert!((a_pcrg.rgb_delta_threshold - 0.060).abs() < 1e-6);
-        assert!((a_pcrg.rgb_spatial_detail_sensitivity - 1.2).abs() < 1e-6);
-        assert!((a_pcrg.rgb_spatial_flat_floor - 0.05).abs() < 1e-6);
-        assert!((a_pcrg.rgb_detail_weight_cap - 2.0).abs() < 1e-6);
-        assert!((a_pcrg.tile_score_quantile - 0.75).abs() < 1e-6);
-        assert!((a_pcrg.min_keep_ratio - 0.20).abs() < 1e-6);
-        assert!((a_pcrg.max_keep_ratio - 0.65).abs() < 1e-6);
-        assert_eq!(a_pcrg.tile_size, 8);
-        assert!(!a_pcrg.require_rgb_guide);
-        assert!(a_pcrg.preserve_first_frame && !a_pcrg.preserve_last_frame);
-    }
-
-    #[test]
-    fn apply_pcrg_pruning_plumbs_2d_grid_to_keep_textured_regions_and_prune_flat_bg() {
-        let cfg = MinimaxH3Config::ref2va();
-        let patch = [1u32, 2, 2];
-        let v_ch = cfg.in_channels as usize;
-        let v_dim = cfg.video_patch_dim() as usize;
-        let a_dim = cfg.audio_in_channels as usize;
-
-        // 16 latent frames on a NON-SQUARE 16x32 latent grid (= 8x16 patched 2D grid, TWO full 8x8
-        // tiles side-by-side, 128 patches/frame, 2048 tokens) so any transposed
-        // `(height, width)` regression is caught immediately!
-        // Left 8x8 tile (`px < 8`): flat studio wall; right 8x8 tile (`px >= 8`): checkerboard subject.
-        // Identical subtle alternating motion (`delta = 0.025 < base 0.06`) across both halves.
-        let (frames, lh, lw) = (16usize, 16usize, 32usize);
-        let (ph, pw) = (lh / 2, lw / 2);
-        let mut clip_data = vec![0.0_f32; v_ch * frames * lh * lw];
-        let base_norm_detail = (132.0_f32).sqrt();
-        for ch in 0..v_ch {
-            for t in 0..frames {
-                let odd_frame = t % 2 == 1;
-                for r in 0..lh {
-                    let py = r / 2;
-                    for c in 0..lw {
-                        let px = c / 2;
-                        let idx = ((ch * frames + t) * lh + r) * lw + c;
-                        clip_data[idx] = if px < 8 {
-                            match ch {
-                                0 => 10.0,
-                                3 => if odd_frame { 0.25 } else { 0.0 },
-                                _ => 0.0,
-                            }
-                        } else {
-                            let sign = if (py + px).is_multiple_of(2) { 1.0 } else { -1.0 };
-                            match ch {
-                                0 => 10.0,
-                                1 => 4.0 * sign,
-                                2 => -4.0 * sign,
-                                3 => if odd_frame { 0.025 * base_norm_detail } else { 0.0 },
-                                _ => 0.0,
-                            }
-                        };
-                    }
-                }
-            }
-        }
-
-        let refs = vec![RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0)];
-        let mut plan = Ref2VaPackedPlan::build(
-            &vec![H3_TEXT_TAG; 4],
-            &refs,
-            64,
-            64,
-            5,
-            patch,
-            v_dim,
-            a_dim,
-        )
-        .unwrap();
-        let vis = [VisualConditionLatent {
-            shape: [1, v_ch, frames, lh, lw],
-            data: &clip_data,
-        }];
-        let mut rng = DeterministicNormalRng::new(7);
-        pack_ref2va_noised_latents(&mut plan, &mut rng, &vis, &[], None, &[], v_ch).unwrap();
-        plan.unprotect_reference_videos(&refs, 0).unwrap();
-        let prefix_before = plan.protected_prefix();
-        let orig_pos_before = plan.position_ids.clone();
-        let orig_v_latents_before = plan.video_latents.clone();
-        let orig_target_pos: Vec<_> = plan.video_indices[plan.num_condition_video_rows..]
-            .iter()
-            .map(|&p| plan.position_ids[p])
-            .collect();
-        let orig_prefix_pos = plan.position_ids[..prefix_before].to_vec();
-
-        let summary = plan
-            .apply_pcrg_pruning(None, &refs, &vis, 0, 0, &PcrgPruneConfig::adaptive())
-            .unwrap();
-        assert_eq!(summary.videos_pruned, 1);
-        assert_eq!(summary.total_video_tokens, frames * ph * pw);
-        assert!(summary.mean_spatial_energy > 0.40);
-        // Left 8x8 flat tile keeps only anchors {0, 8, 15} (3 * 64 = 192 tokens);
-        // Right 8x8 high-detail tile survives 100% across all 16 frames (16 * 64 = 1024 tokens)
-        // -> total kept = 19 whole 8x8 tiles = 1216 / 2048!
-        // (If `(height, width)` were transposed to 16x8, every 8x8 tile would be 50% textured and
-        // all 2048 tokens would be kept instead.)
-        assert_eq!(summary.kept_video_tokens, 1216);
-        assert_eq!(summary.pruned_video_tokens, 2048 - 1216);
-        assert_eq!(plan.protected_prefix(), prefix_before);
-        assert_eq!(plan.position_ids[..prefix_before], orig_prefix_pos);
-        let new_target_pos: Vec<_> = plan.video_indices[plan.num_condition_video_rows..]
-            .iter()
-            .map(|&p| plan.position_ids[p])
-            .collect();
-        assert_eq!(new_target_pos, orig_target_pos);
-
-        // Verify `U` packs all 19 retained 8x8 tiles contiguously, in the clip's own row order, with
-        // strictly sequential `video_indices` (so `runner.rs` coalesces `U` into 1 CondVideo slice)
-        // and exact 1-to-1 `(position_id, video_latent)` preservation!
-        let u_packed_slice = &plan.video_indices[..plan.num_condition_video_rows];
-        assert_eq!(u_packed_slice.len(), 1216);
-        for (i, &packed_idx) in u_packed_slice.iter().enumerate() {
-            assert_eq!(packed_idx, prefix_before + i, "U must stay contiguous right after protected_prefix");
-        }
-        // Frames {0, 8, 15} keep whole rows; all others keep only the right half of each row.
-        let mut expected_local = Vec::with_capacity(1216);
-        for t in 0..frames {
-            let first = if matches!(t, 0 | 8 | 15) { 0 } else { 8 };
-            for y in 0..ph {
-                expected_local.extend((first..pw).map(|x| t * (ph * pw) + y * pw + x));
-            }
-        }
-        assert_eq!(expected_local.len(), 1216);
-        for (new_slot, &orig_local) in expected_local.iter().enumerate() {
-            let new_packed = plan.video_indices[new_slot];
-            let orig_packed = prefix_before + orig_local;
-            assert_eq!(
-                plan.position_ids[new_packed], orig_pos_before[orig_packed],
-                "3D RoPE must match the token at slot {new_slot}"
-            );
-            assert_eq!(
-                &plan.video_latents[new_slot * v_dim..(new_slot + 1) * v_dim],
-                &orig_v_latents_before[orig_local * v_dim..(orig_local + 1) * v_dim],
-                "packed video_latents must move 1-to-1 with video_indices at slot {new_slot}"
-            );
-        }
-    }
-
-    #[test]
-    fn apply_pcrg_pruning_with_rgb_guides_plumbs_guide_and_ref_videos_orthogonally() {
-        let cfg = MinimaxH3Config::ref2va();
-        let patch = [1u32, 2, 2];
-        let v_ch = cfg.in_channels as usize;
-        let v_dim = cfg.video_patch_dim() as usize;
-        let a_dim = cfg.audio_in_channels as usize;
-        let rgb_only = PcrgPruneConfig { require_rgb_guide: true, ..PcrgPruneConfig::adaptive() };
-
-        // 16 latent frames on `16×32` latent grid (= `8×16` patches = two `8×8` tiles).
-        // Inject heavy 3D-VAE jitter into latents so latent-space PCRG would keep ~100%, while
-        // the RGB guide marks left `8×8` tile static and right `8×8` tile moving!
-        let (frames, lh, lw) = (16usize, 16usize, 32usize);
-        let (ph, pw) = (lh / 2, lw / 2);
-        let mut noisy_clip = vec![0.0_f32; v_ch * frames * lh * lw];
-        for (i, val) in noisy_clip.iter_mut().enumerate() {
-            let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            *val = if (hash >> 32) & 1 == 0 { 1.0 } else { -1.0 };
-        }
-        let total = frames * ph * pw;
-        let mut sub_rgb = vec![[[0.5_f32; 3]; 4]; total];
-        for t in 0..frames {
-            let odd = t % 2 == 1;
-            for y in 0..ph {
-                for x in 0..pw {
-                    let idx = t * (ph * pw) + y * pw + x;
-                    if x >= 8 && odd {
-                        sub_rgb[idx] = [[0.9, 0.2, 0.2]; 4];
-                    }
-                }
-            }
-        }
-        let rgb_guide = PcrgRgbVideoGuide {
-            num_frames: frames,
-            frame_height: ph,
-            frame_width: pw,
-            sub_rgb,
-            intra_temporal_motion: vec![0.0; total],
-            spatial_detail: vec![0.0; total],
-        };
-        let img_data = vec![0.5_f32; v_ch * 4 * 4];
-        let text_tags = vec![H3_TEXT_TAG; 4];
-
-        // --- Arm A: `guide_video` + `<Picture 1>` (target canvas >= guide latent dims: 512×256, 56f -> 17 lat) ---
-        let guide_refs = vec![RefLayoutEntry::image(4, 4)];
-        let mut guide_plan =
-            Ref2VaPackedPlan::build(&text_tags, &guide_refs, 512, 256, 56, patch, v_dim, a_dim)
-                .unwrap();
-        let vis_g = [VisualConditionLatent {
-            shape: [1, v_ch, 1, 4, 4],
-            data: &img_data,
-        }];
-        let guide_in = GuideLatentInput {
-            video: VisualConditionLatent {
-                shape: [1, v_ch, frames, lh, lw],
-                data: &noisy_clip,
-            },
-            audio_rows: None,
-        };
-        let mut rng_g = DeterministicNormalRng::new(9);
-        let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
-            &mut guide_plan,
-            &mut rng_g,
-            &vis_g,
-            &[],
-            Some(guide_in),
-            &[],
-            v_ch,
-        )
-        .unwrap();
-        guide_plan.unprotect_guide(anchor_rows, guide_rows).unwrap();
-        let guide_clean = VisualConditionLatent {
-            shape: [1, v_ch, frames, lh, lw],
-            data: &noisy_clip,
-        };
-        let sum_g = guide_plan
-            .apply_pcrg_pruning_with_rgb_guides(
-                Some(&guide_clean),
-                Some(&rgb_guide),
-                &guide_refs,
-                &vis_g,
-                &[None],
-                anchor_rows,
-                guide_rows,
-                &rgb_only,
-            )
-            .unwrap();
-        assert!(sum_g.rgb_guided);
-        assert_eq!(sum_g.videos_pruned, 1);
-        assert_eq!(sum_g.kept_video_tokens, 1216); // anchors {0, 8, 15} left tile + all 16 frames right tile
-        assert_eq!(sum_g.pruned_video_tokens, 2048 - 1216);
-
-        // --- Arm B: `<Picture 1>` + `<Video 1>` ---
-        let vid_refs = vec![
-            RefLayoutEntry::image(4, 4),
-            RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0),
-        ];
-        let mut vid_plan =
-            Ref2VaPackedPlan::build(&text_tags, &vid_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
-        let vis_v = [
-            VisualConditionLatent {
-                shape: [1, v_ch, 1, 4, 4],
-                data: &img_data,
-            },
-            VisualConditionLatent {
-                shape: [1, v_ch, frames, lh, lw],
-                data: &noisy_clip,
-            },
-        ];
-        let mut rng_v = DeterministicNormalRng::new(9);
-        pack_ref2va_noised_latents(&mut vid_plan, &mut rng_v, &vis_v, &[], None, &[], v_ch)
-            .unwrap();
-        vid_plan.unprotect_reference_videos(&vid_refs, 0).unwrap();
-
-        // Mismatched `vis_rgb_guides` length must fail loudly before mutating the plan.
-        assert!(
-            vid_plan
-                .apply_pcrg_pruning_with_rgb_guides(
-                    None,
-                    None,
-                    &vid_refs,
-                    &vis_v,
-                    &[None],
-                    0,
-                    0,
-                    &rgb_only,
-                )
-                .is_err()
-        );
-
-        let sum_v = vid_plan
-            .apply_pcrg_pruning_with_rgb_guides(
-                None,
-                None,
-                &vid_refs,
-                &vis_v,
-                &[None, Some(&rgb_guide)],
-                0,
-                0,
-                &rgb_only,
-            )
-            .unwrap();
-        assert_eq!(sum_v, sum_g);
-
-        // --- Arm C: `require_rgb_guide = true` skips pruning & reordering when RGB guide is absent ---
-        let mut unguided_plan =
-            Ref2VaPackedPlan::build(&text_tags, &vid_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
-        let static_clip = vec![1.0_f32; v_ch * frames * lh * lw];
-        let vis_static = [
-            VisualConditionLatent {
-                shape: [1, v_ch, 1, 4, 4],
-                data: &img_data,
-            },
-            VisualConditionLatent {
-                shape: [1, v_ch, frames, lh, lw],
-                data: &static_clip,
-            },
-        ];
-        let mut rng_u = DeterministicNormalRng::new(9);
-        pack_ref2va_noised_latents(&mut unguided_plan, &mut rng_u, &vis_static, &[], None, &[], v_ch)
-            .unwrap();
-        unguided_plan.unprotect_reference_videos(&vid_refs, 0).unwrap();
-        let snapshot = unguided_plan.clone();
-        let sum_noop = unguided_plan
-            .apply_pcrg_pruning(None, &vid_refs, &vis_static, 0, 0, &rgb_only)
-            .unwrap();
-        assert_eq!(sum_noop, H3PcrgSummary::default());
-        assert_eq!(unguided_plan, snapshot, "require_rgb_guide=true must leave plan completely untouched without RGB guide");
-
-        // --- Arm D: Mixed RGB + latent videos never falsely claim `rgb_guided == true` or blend incompatible units ---
-        let mixed_refs = vec![
-            RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0),
-            RefLayoutEntry::video(frames as u32, lh as u32, lw as u32, 0),
-        ];
-        let mut mixed_plan =
-            Ref2VaPackedPlan::build(&text_tags, &mixed_refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
-        let vis_mixed = [
-            VisualConditionLatent {
-                shape: [1, v_ch, frames, lh, lw],
-                data: &noisy_clip,
-            },
-            VisualConditionLatent {
-                shape: [1, v_ch, frames, lh, lw],
-                data: &static_clip,
-            },
-        ];
-        let mut rng_m = DeterministicNormalRng::new(9);
-        pack_ref2va_noised_latents(&mut mixed_plan, &mut rng_m, &vis_mixed, &[], None, &[], v_ch)
-            .unwrap();
-        mixed_plan.unprotect_reference_videos(&mixed_refs, 0).unwrap();
-        let sum_mixed = mixed_plan
-            .apply_pcrg_pruning_with_rgb_guides(
-                None,
-                None,
-                &mixed_refs,
-                &vis_mixed,
-                &[Some(&rgb_guide), None],
-                0,
-                0,
-                &PcrgPruneConfig::adaptive(),
-            )
-            .unwrap();
-        assert_eq!(sum_mixed.videos_pruned, 2);
-        assert!(!sum_mixed.rgb_guided, "mixed RGB+latent run must not falsely report rgb_guided=true");
-        assert_eq!(sum_mixed.effective_threshold, 0.0);
-        assert_eq!(sum_mixed.delta_p50, 0.0);
-    }
-
-    #[test]
     fn multimodal_ref_limits_enforces_modality_caps_and_visual_pairing() {
         assert!(H3_REF_LIMITS.validate("H3", 1, 0, 1).is_ok());
         assert!(H3_REF_LIMITS.validate("H3", 0, 0, 1).is_err());
@@ -2917,128 +1802,99 @@ mod tests {
         assert!(H3_REF_LIMITS.validate("H3", 10, 0, 0).is_err());
     }
 
-    #[test]
-    fn ref2va_white_margin_pruning_preserves_rope_shortens_protected_prefix_and_protects_anchors() {
-        // Video H3 Ref2VA with:
-        // - `first_frame` anchor (MUST stay 100% untouched!)
-        // - Ref 0 (`RefKind::Image`): 80%-white dual-figure character sheet (12×16 patch grid = 192 tok)
-        // - Ref 1 (`RefKind::Image`): sage-green wall scene (8×8 patch grid = 64 tok -> MUST stay 100% untouched!)
-        // - Ref 2 (`RefKind::Image`): edit image (`guide == None` -> MUST stay 100% untouched!)
-        // - Ref 3 (`RefKind::Audio`): voice ref (MUST stay inside `protected_prefix`!)
-        let text_tags = vec![H3_TEXT_TAG; 6];
-        let refs = vec![
-            RefLayoutEntry::image(24, 32), // 12×16 = 192 patches
-            RefLayoutEntry::image(16, 16), // 8×8 = 64 patches
-            RefLayoutEntry::image(8, 8),   // 4×4 = 16 patches (simulated role="edit" -> guide=None)
-            RefLayoutEntry::audio(10),
+    /// A sequence with everything in it: text, a first frame, a guide clip, a sheet, two clips with and without sound, and a carried part.
+    /// Of the guide, the sheet and the clips, only what `kept` says is read.
+    fn everything(kept: [Option<&KeptTokens>; 4]) -> (Ref2VaPackedPlan, usize) {
+        let (v_ch, a_dim) = (2, 4);
+        let noise = |frames: usize, h: usize, w: usize, seed: u64| {
+            DeterministicNormalRng::new(seed).draw_normal("latents", &[1, v_ch, frames, h, w])
+        };
+        let [guide_kept, sheet_kept, clip_kept, silent_kept] = kept;
+        let shapes = [[1, 6, 8], [3, 4, 6], [2, 4, 4], [1, 4, 4]];
+        let latents: Vec<Vec<f32>> = (shapes.iter().zip(1..)).map(|(&[f, h, w], seed)| noise(f, h, w, seed)).collect();
+        let references = [
+            RefLayoutEntry::image(6, 8).keeping(sheet_kept.cloned()),
+            RefLayoutEntry::video(3, 4, 6, 6).keeping(clip_kept.cloned()),
+            RefLayoutEntry::video(2, 4, 4, 0).keeping(silent_kept.cloned()),
+            RefLayoutEntry::context(Some([1, 4, 4]), 4),
         ];
-        let patch = [1, 2, 2];
-        let (v_ch, a_dim) = (2usize, 4usize);
-        let v_dim = v_ch * 4;
-        let mut plan =
-            Ref2VaPackedPlan::build(&text_tags, &refs, 64, 64, 5, patch, v_dim, a_dim).unwrap();
-        let ref0_data = vec![0.3_f32; v_ch * 24 * 32];
-        let ref1_data = vec![0.5_f32; v_ch * 16 * 16];
-        let ref2_data = vec![0.7_f32; v_ch * 8 * 8];
-        let aud_data = vec![0.2_f32; 10 * a_dim];
-        let anchor_data = vec![0.9_f32; v_ch * 4 * 4]; // 64×64 target -> 4×4 latent = 2×2 = 4 anchor rows
-        let vis = [
-            VisualConditionLatent { shape: [1, v_ch, 1, 24, 32], data: &ref0_data },
-            VisualConditionLatent { shape: [1, v_ch, 1, 16, 16], data: &ref1_data },
-            VisualConditionLatent { shape: [1, v_ch, 1, 8, 8], data: &ref2_data },
-        ];
-        let anchors = [AnchorLatentInput {
-            video: VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &anchor_data },
-            anchor: KeyframeAnchor::First,
-        }];
-        let mut rng = DeterministicNormalRng::new(77);
+        let conditions: Vec<VisualConditionLatent<'_>> = (shapes.iter().zip(&latents).zip([sheet_kept, clip_kept, silent_kept, None]))
+            .map(|((&[f, h, w], data), kept)| VisualConditionLatent { shape: [1, v_ch, f, h, w], data, kept })
+            .collect();
+        let sounds: Vec<Vec<f32>> = [6, 4].iter().map(|rows| (0..rows * a_dim).map(|i| i as f32).collect()).collect();
+        let (guide, first) = (noise(4, 4, 4, 9), noise(1, 4, 4, 10));
+
+        let mut plan = Ref2VaPackedPlan::build(&[H3_TEXT_TAG; 5], &references, 64, 64, 22, [1, 2, 2], v_ch * 4, a_dim).unwrap();
         let (guide_rows, anchor_rows) = pack_ref2va_noised_latents(
             &mut plan,
-            &mut rng,
-            &vis,
-            &[aud_data.as_slice()],
-            None,
-            &anchors,
+            &mut DeterministicNormalRng::new(42),
+            &conditions,
+            &[&sounds[0], &sounds[1]],
+            Some(GuideLatentInput {
+                video: VisualConditionLatent { shape: [1, v_ch, 4, 4, 4], data: &guide, kept: guide_kept },
+                audio_rows: None,
+            }),
+            &[AnchorLatentInput {
+                video: VisualConditionLatent { shape: [1, v_ch, 1, 4, 4], data: &first, kept: None },
+                anchor: KeyframeAnchor::First,
+            }],
             v_ch,
         )
         .unwrap();
-        assert_eq!(guide_rows, 0);
-        assert_eq!(anchor_rows, 4);
+        plan.unprotect_guide(anchor_rows, guide_rows).unwrap();
+        plan.carried_video_rows += plan.unprotect_video_run(plan.num_condition_video_rows - 4, 4).unwrap();
+        plan.unprotect_reference_videos(&references, anchor_rows + guide_rows).unwrap();
+        plan.build_timestep_plan(&H3DualSchedule::pdd8_turbo().unwrap()).unwrap();
+        (plan, anchor_rows)
+    }
 
-        // Build Ref 0 white-margin sheet RGB (`12×16` grid × 8px = `96×128`) with central 4×4 subject.
-        let (g0h, g0w, p) = (12usize, 16usize, 8usize);
-        let mut sheet_rgb = vec![252u8; g0w * p * g0h * p * 3];
-        for py in (4 * p)..(8 * p) {
-            for px in (6 * p)..(10 * p) {
-                let off = (py * g0w * p + px) * 3;
-                sheet_rgb[off..off + 3].copy_from_slice(&[35, 70, 50]);
-            }
+    /// Each row of the sequence in its order: its position, tag and time steps, and its latents.
+    fn in_order(plan: &Ref2VaPackedPlan) -> Vec<([f64; 3], u8, Vec<f32>, Vec<f32>)> {
+        let mut latents = vec![Vec::new(); plan.total_tokens()];
+        let video = plan.video_indices.iter().zip(plan.video_latents.chunks_exact(plan.video_patch_dim));
+        let audio = plan.audio_indices.iter().zip(plan.audio_latents.chunks_exact(plan.audio_in_channels));
+        for (&row, values) in video.chain(audio) {
+            latents[row] = values.to_vec();
         }
-        let guide0 = SpatialRgbGuide::from_rgb8(&sheet_rgb, g0w * p, g0h * p, g0h, g0w).unwrap();
+        (latents.into_iter().enumerate())
+            .map(|(row, latents)| {
+                let steps = plan.row_timestep_plan.iter().map(|step| step.unique_timesteps[step.timestep_indices[row]]).collect();
+                (plan.position_ids[row], plan.token_tags[row], steps, latents)
+            })
+            .collect()
+    }
 
-        // Build Ref 1 sage-green wall RGB (`8×8` grid × 8px = `64×64`).
-        let mut sage_rgb = vec![0u8; 64 * 64 * 3];
-        for px in sage_rgb.chunks_exact_mut(3) {
-            px.copy_from_slice(&[184, 200, 180]);
-        }
-        let guide1 = SpatialRgbGuide::from_rgb8(&sage_rgb, 64, 64, 8, 8).unwrap();
+    /// The fault of #6226: what was left had been put into another order, and even a clip kept whole made another video.
+    #[test]
+    fn what_stays_of_the_references_is_as_in_the_whole_sequence() {
+        let (whole, anchor_rows) = everything([None; 4]);
+        let sizes = [16, 12, 18, 8];
+        let all = sizes.map(KeptTokens::all);
+        assert_eq!(everything(all.each_ref().map(Some)).0, whole, "nothing left out changes nothing");
 
-        let before = plan.clone();
-        let prefix_before = before.protected_prefix();
-        let total_before = before.total_tokens();
-        let spans = plan
-            .collect_image_ref_packed_spans(&refs, anchor_rows + guide_rows)
-            .unwrap();
-        assert_eq!(spans.len(), 3);
-        let ref0_packed_start = spans[0].packed_start;
+        let masks = sizes.map(|size| (0..size).map(|token| token % 5 != 1 && token % 7 != 3).collect::<Vec<_>>());
+        let kept = masks.each_ref().map(|mask| KeptTokens::from_mask(mask));
+        let (thinned, _) = everything(kept.each_ref().map(Some));
+        // The guide, the sheet and the two clips lie one after the other behind the first frame's rows.
+        let left_out: Vec<usize> = (masks.concat().iter().zip(&whole.video_indices[anchor_rows..]))
+            .filter_map(|(&stays, &row)| (!stays).then_some(row))
+            .collect();
+        let expected: Vec<_> = (in_order(&whole).into_iter().enumerate())
+            .filter_map(|(row, values)| (!left_out.contains(&row)).then_some(values))
+            .collect();
+        assert_eq!(in_order(&thinned), expected);
+        // Only the sheet lies among the protected rows.
+        assert_eq!(thinned.protected_prefix(), whole.protected_prefix() - (12 - kept[1].len()));
+        assert_eq!(thinned.target_video_slice(), whole.target_video_slice());
+    }
 
-        let summary = plan
-            .apply_white_margin_pruning_spans(
-                &spans,
-                &[Some(&guide0), Some(&guide1), None],
-                &WhiteMarginPruneConfig::default(),
-            )
-            .unwrap();
-        // Only Ref 0 (4×4 fg + 1-token halo = 6×6 = 36 kept / 192 total -> 156 dropped) prunes!
-        assert_eq!(summary.pruned_refs.len(), 1);
-        assert_eq!(summary.pruned_refs[0].ref_idx, 0);
-        assert_eq!(summary.pruned_refs[0].kept_tokens, 36);
-        assert_eq!(summary.pruned_refs[0].dropped_tokens, 156);
-        assert_eq!(plan.protected_prefix(), prefix_before - 156);
-        assert_eq!(plan.total_tokens(), total_before - 156);
-
-        // Verify exact 3D RoPE `[t, h, w]` preserved for every kept patch of Ref 0!
-        let mut out_idx = 0usize;
-        for gy in 3..9 {
-            for gx in 5..11 {
-                let old_packed = ref0_packed_start + gy * g0w + gx;
-                let new_packed = ref0_packed_start + out_idx;
-                assert_eq!(
-                    plan.position_ids[new_packed], before.position_ids[old_packed],
-                    "kept Ref 0 patch ({gy},{gx}) must keep bit-identical 3D RoPE"
-                );
-                out_idx += 1;
-            }
-        }
-        // Verify anchor rows (`first_frame`) stayed at `[6..10)` untouched.
-        for i in 0..anchor_rows {
-            assert_eq!(plan.position_ids[6 + i], before.position_ids[6 + i]);
-        }
-        // Verify all audio rows remain strictly `< protected_prefix()` and target video rows
-        // keep exact bit-identical 3D RoPE at `[protected_prefix()..total_tokens())`.
-        assert!(plan.audio_indices.iter().all(|&i| i < plan.protected_prefix()));
-        let tv_before = &before.video_indices[before.num_condition_video_rows..];
-        let tv_after = &plan.video_indices[plan.num_condition_video_rows..];
-        assert_eq!(tv_after.len(), tv_before.len());
-        for (&ob, &oa) in tv_before.iter().zip(tv_after.iter()) {
-            assert!(oa >= plan.protected_prefix());
-            assert_eq!(plan.position_ids[oa], before.position_ids[ob]);
-        }
-
-        // Building timestep plan after white-margin pruning succeeds with exact lengths.
-        let sched = H3DualSchedule::build(8, true).unwrap();
-        plan.build_timestep_plan(&sched).unwrap();
-        assert_eq!(plan.row_timestep_plan.len(), 8);
-        assert_eq!(plan.row_timestep_plan[0].timestep_indices.len(), plan.total_tokens());
+    #[test]
+    fn kept_tokens_of_another_size_are_refused() {
+        let build = |kept| {
+            let clip = RefLayoutEntry::video(3, 4, 6, 0).keeping(Some(kept));
+            Ref2VaPackedPlan::build(&[H3_TEXT_TAG; 5], &[clip], 64, 64, 22, [1, 2, 2], 8, 4)
+        };
+        assert!(build(KeptTokens::all(18)).is_ok());
+        assert!(build(KeptTokens::all(12)).is_err());
     }
 }
