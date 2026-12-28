@@ -239,7 +239,7 @@ fn an_edit_laid_over_its_source_leaves_no_latents_to_go_on_from() {
     let left_as_it_is = VideoCompositeReport { bypassed: true, ..laid_over.clone() };
     let mut decoded = H3DecodedMuxResult {
         mp4_bytes: vec![], video, num_frames: 124, seams: vec![], sound_warning: None, composite_warning: None, composite_report: None,
-        video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
+        latent_snapback: None, video_ncthw_f32: vec![0.5; 24 * 37 * 8 * 8], f_lat: 37, h_lat: 8, w_lat: 8,
     };
     let sample = H3DenoiseOutput { target_video_f32: vec![], target_audio_f32: vec![], target_audio_rows: 0, target_audio_cols: 32 };
     let meta = H3PostDenoiseMeta { effective_num_frames: 124, deliver_end_frame: 124, ..Default::default() };
@@ -1959,6 +1959,7 @@ fn export_h3_av_context_sidecar_exports_on_audio_only_carried_context() {
         sound_warning: None,
         composite_warning: None,
         composite_report: None,
+        latent_snapback: None,
         video_ncthw_f32: vec![0.25; 24 * 37 * 8 * 8],
         f_lat: 37,
         h_lat: 8,
