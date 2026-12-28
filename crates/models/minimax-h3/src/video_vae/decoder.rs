@@ -427,6 +427,7 @@ pub fn build_h3_vit_decoder_rope_tables(
 ///   back and join.
 /// - Attention projections/SDPA and SwiGLU FFN execute in native `act_dtype` (`Bf16`/`Fp16`) for
 ///   full Tensor Core & cuDNN SDPA throughput.
+/// - A video's attention is in INT8 where its weights are (`cr-686`).
 ///
 /// - `Video3d` / `PH3Image3d`: `[tiles, C, T, H, W]` -> `[tiles, out_c, T*pt, H*ps, W*ps]`
 /// - `Image2d`: `[tiles, C, H, W]` -> `[tiles, out_c, H*ps, W*ps]`
@@ -461,6 +462,12 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
     let num_patches = frames * height * width;
     let seq_len = num_patches + cfg.num_suffix_tokens();
     let rope_theta = cfg.rope_theta as f32;
+    let mut attention = Attn::new(heads, heads, head_dim);
+    if cfg.mode == H3DecoderMode::Video3d
+        && matches!(ops.weight_encoding("decoder.transformer_blocks.0.attn.to_q.weight"), Ok(WeightEncoding::Int8))
+    {
+        attention.approx = Approx::Int8Dense;
+    }
 
     let pq_dt = match ops.weight_encoding("post_quant_conv.weight") {
         Ok(WeightEncoding::F32) => DType::F32,
@@ -532,7 +539,7 @@ pub fn forward_h3_vit_decoder_tiles<'g>(
                 )
             };
             let sdpa = blk.reshape(
-                attn.attention(q, &[(k, v)], &Attn::new(heads, heads, head_dim))?,
+                attn.attention(q, &[(k, v)], &attention)?,
                 [tiles, seq_len, dim],
             )?;
             let attn_out = attn.sub("to_out").linear_bias("0", sdpa, dim)?;
@@ -978,6 +985,69 @@ mod tests {
                 w * cfg.patch_size_s,
             ]
         );
+    }
+
+    /// Pictures and weights in 16 bits keep the exact attention.
+    #[test]
+    fn a_videos_attention_is_in_int8_where_its_weights_are() {
+        use strassen::author::MemoryWeightResolver;
+        use strassen::exec::bind_cuda_plan;
+        use strassen::exec::kernels::ExecTarget;
+        use strassen::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
+
+        let budget = HardwareBudget { usable_vram_bytes: 24 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 1.0 };
+        for (mut cfg, encoding, int8) in [
+            (H3ViTDecoderConfig::video_3d(), WeightEncoding::Int8, true),
+            (H3ViTDecoderConfig::video_3d(), WeightEncoding::Bf16, false),
+            (H3ViTDecoderConfig::ph3_image_3d(), WeightEncoding::Int8, false),
+        ] {
+            cfg.num_layers = 1;
+            let (dim, ffn, channels) = (cfg.dim(), cfg.ffn_dim(), cfg.latent_channels);
+            let (tiles, frames, side) = (28, cfg.temporal_window_latents(), 16);
+            let block = "decoder.transformer_blocks.0";
+            let mut r = MemoryWeightResolver::new();
+            let mut weight = |key: &str, shape: Vec<usize>, encoding| {
+                r.insert_shaped("model", key, shape, encoding).unwrap();
+            };
+            weight("post_quant_conv.weight", vec![channels, channels, 1, 1, 1], WeightEncoding::F32);
+            weight("post_quant_conv.bias", vec![channels], WeightEncoding::F32);
+            for (key, rows, columns) in [("proj_in", dim, channels), ("proj_out", cfg.proj_out_dim(), dim)] {
+                weight(&format!("decoder.{key}.weight"), vec![rows, columns], WeightEncoding::F32);
+                weight(&format!("decoder.{key}.bias"), vec![rows], WeightEncoding::F32);
+            }
+            weight("decoder.register_tokens", vec![1, cfg.num_register_tokens, dim], WeightEncoding::F32);
+            for key in ["norm_out.weight", "norm_out.bias"] {
+                weight(&format!("decoder.{key}"), vec![dim], WeightEncoding::F32);
+            }
+            for key in ["norm1.weight", "norm2.weight", "scale1", "scale2"] {
+                weight(&format!("{block}.{key}"), vec![dim], WeightEncoding::Bf16);
+            }
+            for key in ["norm_q.weight", "norm_k.weight"] {
+                weight(&format!("{block}.attn.{key}"), vec![cfg.attention_head_dim], WeightEncoding::Bf16);
+            }
+            for (key, rows, columns) in [("attn.to_q", dim, dim), ("attn.to_k", dim, dim), ("attn.to_v", dim, dim), ("attn.to_out.0", dim, dim), ("ff.net.0.proj", 2 * ffn, dim), ("ff.net.2", dim, ffn)] {
+                weight(&format!("{block}.{key}.weight"), vec![rows, columns], encoding);
+                weight(&format!("{block}.{key}.bias"), vec![rows], WeightEncoding::Bf16);
+            }
+            let rope = vec![frames * side * side + cfg.num_suffix_tokens(), cfg.rotary_dim() / 2];
+            let graph = Ops::record(
+                &[
+                    ("z", TensorDesc::contiguous(vec![tiles, channels, frames, side, side], DType::F32)),
+                    ("cos", TensorDesc::contiguous(rope.clone(), DType::F32)),
+                    ("sin", TensorDesc::contiguous(rope, DType::F32)),
+                    ("cls", TensorDesc::contiguous(vec![1, 1, dim], DType::F32)),
+                ],
+                &r,
+                |ops, xs| forward_h3_vit_decoder_tiles(ops, &cfg, xs[0], xs[1], xs[2], xs[3]),
+            )
+            .unwrap();
+            for target in [ExecTarget::Sm86, ExecTarget::Sm89, ExecTarget::Sm120] {
+                let ladder = compile_plan_ladder_prepared(&graph, target, &budget, |_, _| Ok(1 << 20)).unwrap_or_else(|e| panic!("plan on {target}: {e}"));
+                let plan = ladder.primary().expect("tier 0");
+                bind_cuda_plan(&graph, plan).unwrap_or_else(|e| panic!("bind_cuda_plan on {target}: {e}"));
+                assert_eq!(plan.arena.kernel_choices.iter().any(|k| k.kernel_id == "attention_int8_mma"), int8, "{:?} {encoding:?} on {target}", cfg.mode);
+            }
+        }
     }
 
     #[test]
