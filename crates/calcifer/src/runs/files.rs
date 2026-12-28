@@ -160,6 +160,13 @@ fn open_active_writer(path: PathBuf) -> Result<StoreHandle, tensorfs::store::Err
     Ok(StoreHandle { handle, writer: Arc::new(Mutex::new(writer)), _standalone: None })
 }
 
+/// `work` on the store at `root` while no machine runs, taken as a machine's start takes it: whoever else asks for it waits.
+pub(crate) fn without_machine<T>(root: PathBuf, work: impl FnOnce(&Store) -> Result<T, tensorfs::store::Error>) -> Result<T, Error> {
+    let _taking = Handover::begin(None);
+    let held = open_active_writer(root).map_err(unusable)?;
+    work(held.store()).map_err(unusable)
+}
+
 #[derive(serde::Deserialize)]
 pub(crate) struct UploadScope { project: Option<String> }
 
