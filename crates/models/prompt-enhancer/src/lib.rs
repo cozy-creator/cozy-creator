@@ -272,6 +272,26 @@ fn holds_envelope(text: &str) -> bool {
     official::holds_json_envelope(text, &["prompt", "params"])
 }
 
+/// `prompt` without the lines that only say a setting again, as `generate_audio: false`: those belong in `params` alone, and the video model
+/// would read them as words (cl-1844).
+fn without_settings(prompt: &str, specs: &[InferableParamSpec]) -> String {
+    let marks = |c: char| c.is_whitespace() || "`*\"'-,".contains(c);
+    let says = |line: &str| {
+        line.split_once([':', '=']).is_some_and(|(name, value)| {
+            let (name, value) = (name.trim_matches(marks), value.trim_matches(marks).to_lowercase());
+            let read = serde_json::from_str(value.trim_end_matches(" seconds").trim_end_matches(" s")).unwrap_or(Value::String(value));
+            specs.iter().any(|spec| spec.name == name && sanitize_param_value(&read, spec).is_some())
+        })
+    };
+    let mut kept: Vec<&str> = vec![];
+    for line in prompt.lines().filter(|line| !says(line)) {
+        if !(line.trim().is_empty() && kept.last().is_none_or(|last| last.trim().is_empty())) {
+            kept.push(line);
+        }
+    }
+    kept.join("\n").trim().to_owned()
+}
+
 fn extract_structured_reply_fields(
     reply: &Map<String, Value>,
     specs: &[InferableParamSpec],
@@ -281,8 +301,11 @@ fn extract_structured_reply_fields(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or("it has no \"prompt\", or an empty one")?
-        .to_owned();
+        .ok_or("it has no \"prompt\", or an empty one")?;
+    let prompt = without_settings(prompt, specs);
+    if prompt.is_empty() {
+        return Err("it has settings alone for its \"prompt\"");
+    }
     let params = (reply
         .get("params")
         .and_then(Value::as_object)
@@ -861,6 +884,25 @@ mod tests {
         };
         let captured = std::mem::take(&mut *dispatcher.captured.lock().unwrap());
         (res, captured)
+    }
+
+    /// Seen on a card: an edit's rewrite with `edit: vfx_edit` and its sound's settings among the sections that H3 reads (cl-1844).
+    #[test]
+    fn a_setting_is_no_line_of_the_prompt() {
+        let specs = super::parse_inferable_params(&[
+            json!({"name": "edit", "type": "choice", "choices": ["vfx_edit", "head_swap"]}),
+            json!({"name": "generate_audio", "type": "bool"}),
+            json!({"name": "duration_s", "type": "float", "min": 5.0, "max": 15.0}),
+        ]);
+        assert_eq!(specs.len(), 3);
+        let read = |prompt: &str| super::parse_qwen4_structured_reply(&json!({"prompt": prompt, "params": {"edit": "vfx_edit"}}).to_string(), &specs);
+        let (prompt, params) = read("summary:\nSnow falls.\n\nedit: vfx_edit\n\n- `generate_audio`: False\nduration_s = 12 s\n\ndetailed_description:\n[Shot 1] He sings.").unwrap();
+        assert_eq!(prompt, "summary:\nSnow falls.\n\ndetailed_description:\n[Shot 1] He sings.");
+        assert_eq!(params, BTreeMap::from([("edit".to_owned(), json!("vfx_edit"))]));
+        // Words that only look like it stay, and a prompt of nothing else is no prompt.
+        let words = "vfx_edit:\nedit: he cuts the film by hand\nturbo: true\nA sign says generate_audio: loud.";
+        assert_eq!(read(words).unwrap().0, words);
+        assert!(read("edit: vfx_edit").is_err());
     }
 
     #[test]
