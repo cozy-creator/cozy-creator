@@ -117,6 +117,9 @@ pub(crate) struct Calcifer {
     /// The runs whose asker waits for their answer here, as a prompt's rewrite, each with the machine it was placed on last (empty: none yet).
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
+    /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
+    #[cfg(test)]
+    pub(crate) unnoted: tokio::sync::Mutex<()>,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -659,6 +662,8 @@ impl Calcifer {
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
             awaited: Mutex::default(),
+            #[cfg(test)]
+            unnoted: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
             live: Mutex::default(),
@@ -2337,6 +2342,12 @@ impl Calcifer {
             Ok(events) => self.publish(&run.id, events),
             Err(e) => warn!(run = %run.id, "{e}"),
         }
+    }
+
+    /// Whoever asked for a run has noted that it's theirs. One whose machine ended before that was left to wait in the queue, as nobody's
+    /// (`project::taken_back`), so the queue is looked at again (cl-1799).
+    pub(crate) fn noted(&self) {
+        if let Some(machines) = self.machines() { machines.placing.notify_one(); }
     }
 
     /// Places an unplaced run on `machine`.

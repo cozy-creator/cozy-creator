@@ -2850,7 +2850,7 @@ impl Machines {
 
     /// Places each job of Calcifer's queue, now, whenever one is created or returns to it, and whenever a machine appears, is
     /// ready, or answers again.
-    async fn place_runs(self: Arc<Self>) {
+    pub(crate) async fn place_runs(self: Arc<Self>) {
         let mut events = self.calcifer.subscribe();
         loop {
             {

@@ -278,16 +278,8 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
             let typed = typed();
             tokio::spawn(async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) })
         };
-        // The first one's request goes before its run is quite recorded, though its machine works on it by then: its last step waits here.
-        let (hold, held) = std::sync::mpsc::channel::<()>();
-        let (is_held, holds) = tokio::sync::oneshot::channel();
-        let calcifer = api.calcifer.clone();
-        let holder = std::thread::spawn(move || {
-            let _awaited = calcifer.awaited.lock().unwrap();
-            is_held.send(()).unwrap();
-            let _ = held.recv();
-        });
-        holds.await.unwrap();
+        // The first one's request goes before it's noted whose its run is, though its machine works on it by then.
+        let unnoted = api.calcifer.unnoted.lock().await;
         let first = ask();
         let (target, _) = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await.expect("no run was recorded");
         assert!(target.contains("prompt-enhancer/enhance"), "{target}");
@@ -306,8 +298,7 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
             said = &mut second => panic!("put off: {said:?}"),
             () = tokio::time::sleep(Duration::from_millis(500)) => assert!(newest() == run, "both at once"),
         }
-        drop(hold);
-        holder.join().unwrap();
+        drop(unnoted);
         let went = async { while newest() == run { tokio::time::sleep(Duration::from_millis(20)).await } };
         tokio::select! {
             () = went => {}

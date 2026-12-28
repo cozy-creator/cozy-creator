@@ -8455,6 +8455,12 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
+        #[cfg(test)]
+        drop(self.host.api().calcifer.unnoted.lock().await);
+        // Kept before it's noted: from then on it can come back, and its box says what became of its machine (`Machines::never_came`).
+        if let Some(offer) = &offer {
+            self.host.placed(&self.project.id, &run.id, &offer.placed());
+        }
         // Lost with this computer's power, it is noted again at the next start (`owe_unsent`).
         self.folder().note_walk(|walk| match walk.pending.contains_key(key) {
             true => walk.sent_as(key, run.number),
@@ -8466,10 +8472,10 @@ impl Walk {
             return Ok(());
         }
         if let Some(offer) = offer {
-            self.host.placed(&self.project.id, &run.id, &offer.placed());
             self.host.quoted(&run.id, offer.quoted());
             self.project.walker.lock().expect("walker lock").sent.insert(job, offer);
         }
+        self.host.api().calcifer.noted();
         self.sync();
         crate::events::project_settled(&self.folder().dir);
         Ok(())
