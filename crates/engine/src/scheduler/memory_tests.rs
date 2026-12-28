@@ -226,7 +226,6 @@ fn a_gpu_is_not_set_aside_for_a_job_the_busy_one_has_no_memory_for() {
     assert!(sent(&m.submit(job(3, 1)), 3));
 }
 
-/// What a card can have free is what the driver tells, not its size.
 /// cr-740: under a limit on what Cozy may hold, a job never waits for another program to give back what the limit wouldn't let it
 /// have. What its worker holds itself counts toward the limit.
 #[test]
@@ -247,6 +246,7 @@ fn a_job_does_not_wait_for_what_the_limit_keeps_from_it() {
     }
 }
 
+/// What a card can have free is what the driver tells, not its size.
 #[test]
 fn a_job_that_needs_more_than_a_card_can_have_free_is_refused() {
     let most = 12 * GIB - RESERVED - CONTEXT;
