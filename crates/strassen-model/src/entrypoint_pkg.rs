@@ -228,7 +228,8 @@ pub enum SlotMountKind {
     /// Model-specific declarative mount executed once when opening a warm session.
     /// Mounts checkpoint weights into the single unified [`CheckpointWeightStore`], records
     /// immutable slot configs for `req.config(slot)`, and optionally populates typed host
-    /// resources accessible via `req.host_resource::<T>(key)`.
+    /// resources accessible via `req.host_resource::<T>(key)`. It's done again only when the slot's own checkpoint changes, so
+    /// whatever else it reads belongs into the plan's `warm_key`.
     Custom { mount: CustomSlotMountFn },
     /// Mount a full generative native LLM / VLM checkpoint (resolved through
     /// [`crate::LlmArchRegistry`]) with LM head, vision tower, tokenizer, optional checkpoint
