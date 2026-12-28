@@ -546,7 +546,7 @@ fn birefnet_typed_entrypoint_registration_wire_validation_and_graph_fingerprint(
     let resolved = hints
         .prepared_state::<BiRefNetResolvedRequest>()
         .expect("typed BiRefNetResolvedRequest attached");
-    assert_eq!(resolved.output_mode.as_str(), "rgba");
+    assert_eq!(resolved.output_mode.as_wire_str(), "rgba");
     assert_eq!(resolved.output_format, ImageFormat::Png);
 
     // Missing image, unknown fields, and invalid choices fail loudly.

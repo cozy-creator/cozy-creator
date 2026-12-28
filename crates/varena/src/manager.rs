@@ -704,11 +704,11 @@ fn global_managers() -> &'static Mutex<BTreeMap<i32, Arc<GpuMemoryManager>>> {
     MANAGERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Idle models let go of their page-locked RAM, on each GPU the one used longest ago first, until that is `enough`.
-pub(crate) fn idle_models_give_ram(enough: &mut dyn FnMut() -> bool) {
+/// Idle models let go of their RAM for `bytes`, on each GPU the one used longest ago first, until that is `enough`.
+pub(crate) fn idle_models_give_ram(bytes: usize, enough: &mut dyn FnMut() -> bool) {
     let managers: Vec<_> = global_managers().lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
     let mut idle = managers.iter().flat_map(|gpu| gpu.hooks.snapshot(HookPriority::WarmCache));
-    idle.any(|hook| hook.reclaim_ram() && enough());
+    idle.any(|hook| hook.reclaim_ram(&|| crate::live_host_shortage(bytes as u64)) && enough());
 }
 
 /// Single authoritative GPU memory manager for one physical GPU.

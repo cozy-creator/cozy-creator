@@ -5292,10 +5292,12 @@ impl Pool {
         self.record_gpu_grant(engine, id, &grant);
 
         // On one GPU its worker has idle models give the run what it lacks and no more (`varena`'s `reclaim`, cr-745). They leave whole
-        // only once that wasn't enough for it, or on several GPUs, whose workers don't agree on what gives.
+        // only once that wasn't enough for it, on several GPUs, whose workers don't agree on what gives, or if the computer has no RAM
+        // left for the run's weights: what idle models keep there would slow down each of its steps.
+        let incoming = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
         let target = if engine.get(id)?.needs_vram.is_some() {
             EvictTarget::All
-        } else if width > 1 {
+        } else if width > 1 || varena::live_host_shortage(incoming) > 0 {
             EvictTarget::FitIncoming(plan_incoming_vram_bytes(held, plan))
         } else {
             EvictTarget::Shortfall(0)
@@ -12618,7 +12620,7 @@ mod option_b_pool_tests {
         let writer = open_active_writer(&dir.path().join("store"));
         let h = writer.lock().unwrap().handle();
         let (ba, bb, bc, bg1) = (h.put_bytes(&[0x11u8; 4096]).unwrap(), h.put_bytes(&[0x22u8; 8192]).unwrap(), h.put_bytes(&[0x33u8; 2048]).unwrap(), h.put_bytes(&[0x44u8; 1024]).unwrap());
-        let bd = h.put_bytes(&[0x55u8; 512]).unwrap();
+        let (bd, be) = (h.put_bytes(&[0x55u8; 512]).unwrap(), h.put_bytes(&[0x66u8; 256]).unwrap());
         let store = Arc::new(writer.lock().unwrap().store().clone());
         let (g0, g1) = (PhysicalGpuId::new("GPU-surg-0"), PhysicalGpuId::new("GPU-surg-1"));
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
@@ -12681,14 +12683,14 @@ mod option_b_pool_tests {
         let full = |models: &[&str]| {
             let resident = |model: &&str| executor_api::ResidentModel { construction: (*model).into(), gpu: 0, tier: executor_api::ResidencyTier::Gpu, ..Default::default() };
             pool.scheduler().residency_report(g0.clone(), inc0, executor_api::GpuResidency {
-                gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: 2 * GIB, varena_reclaimable_bytes: 5 * GIB,
+                gpu: g0.clone(), local_ordinal: 0, worker_incarnation: inc0, nvml_free_bytes: GIB / 2, varena_reclaimable_bytes: 5 * GIB,
                 resident_models: models.iter().map(resident).collect(), ..Default::default()
             });
-            wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == 2 * GIB));
+            wait_pred(|| pool.scheduler().gpu_status_overlays().get(&g0).is_some_and(|ov| ov.nvml_free_bytes == GIB / 2));
         };
         full(&["model-a", "model-b"]);
         sp.nvml_free.lock().unwrap().insert(g0.clone(), 8 * GIB);
-        run_on("r-c1", "model-c", &bc.sha256, 4 * GIB, &g0);
+        run_on("r-c1", "model-c", &bc.sha256, GIB, &g0);
         assert!(sp.released.lock().unwrap().is_empty(), "nobody leaves beforehand");
         full(&["model-a", "model-b", "model-c"]);
         lacked.set(Some(4 * GIB));
@@ -12697,9 +12699,20 @@ mod option_b_pool_tests {
         for model in ["model-a", "model-b", "model-c"] {
             assert!(rels.iter().any(|(g, v)| *g == g0 && v.iter().any(|c| c == model)), "{model}");
         }
-        assert!(!rels.iter().any(|(_, v)| v.iter().any(|c| c == "model-d")));
+        let gone = |model: &str| sp.released.lock().unwrap().iter().any(|(_, v)| v.iter().any(|c| c == model));
+        assert!(!gone("model-d"));
+        // No computer has RAM for these weights, so the idle one leaves whole beforehand, but not for one that's there already.
+        full(&["model-d"]);
+        run_on("r-e1", "model-e", &be.sha256, 1 << 50, &g0);
+        assert!(gone("model-d"));
+        run_on("r-d2", "model-d", &bd.sha256, GIB, &g0);
+        full(&["model-d", "model-e"]);
+        sp.released.lock().unwrap().clear();
+        run_on("r-e2", "model-e", &be.sha256, 1 << 50, &g0);
+        assert!(!gone("model-d"));
+        let rels = sp.released.lock().unwrap().clone();
         assert!(!rels.iter().any(|(g, _)| *g == g1) && pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (2, 1024 + 512));
+        assert_eq!(lease_counts(&writer), (3, 1024 + 512 + 256));
 
         // (c) Failed/ignored release_constructions keeps resident accounting & bytes charged intact.
         let occ1 = pool.scheduler().gpu_occupancy()[1].clone();
@@ -12710,7 +12723,7 @@ mod option_b_pool_tests {
         assert_eq!(pool.tracked_resident_bytes_on(1, Some(pid1)), 3 * GIB);
         assert!(pool.models.lock().unwrap()[&pid1].constructions.contains_key("model-gpu1") && pool.levels.lock().unwrap().contains_key(&ConstructionLaneKey::new("model-gpu1", 1)));
         assert!(pool.scheduler().gpu_status_overlays()[&g1].warm_models.iter().any(|m| m == "model-gpu1"));
-        assert_eq!(lease_counts(&writer), (2, 1024 + 512));
+        assert_eq!(lease_counts(&writer), (3, 1024 + 512 + 256));
         sp.ignore_release.lock().unwrap().remove(&g1);
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));

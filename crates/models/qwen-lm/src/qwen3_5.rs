@@ -12,13 +12,12 @@
 //!     per-head split `attn_q` -> `(q, gate)`, per-head RMSNorm on `q`/`k`, partial interleaved
 //!     3-axis M-RoPE, `kv.attend(..., Cache::Full, ...)`, multiply by `sigmoid(gate)` BEFORE
 //!     `attn_output`.
-//!   - Returns `LmOut { logits: requested_projection, hidden: Some(carry_rows(p, h)) }`, preserving
+//!   - Returns `LmOut { logits, hidden: Some(carry_rows(p, h)) }`, preserving
 //!     ALL valid target carries when `p.all_hidden()` is true (feeding a shifted draft!).
 //! - **`ShiftedOwnKv` NextN MTP draft head** (`draft_forward`, `qwen35.cpp:521-696`):
 //!   `concat_last(rms("nextn.enorm", embed), rms("nextn.hnorm", h_prev))` -> `nextn.eh_proj` ->
 //!   `gated_full` on **private draft KV layer 0** (physical weights in block `trunk_layers`) ->
-//!   SwiGLU -> shared head norm -> optional logits (omitted on headless draft catch-up!) + `d2t`
-//!   reduced-vocabulary scatter.
+//!   SwiGLU -> shared head norm -> optional logits (omitted on headless draft catch-up!).
 //!
 //! Strictly `#![forbid(unsafe_code)]` and depends only on `strassen::prelude::*` + `serde`.
 
@@ -666,94 +665,6 @@ fn carry_rows<'g>(
     }
 }
 
-/// Project output logits ONLY when `p.needs_logits()` is true.
-fn requested_projection<'g>(
-    o: &Ops<'g>,
-    p: &Pos<'g>,
-    h: Value<'g>,
-    seq_axis: usize,
-    head_name: &str,
-    tie_word_embeddings: bool,
-    out_vocab: usize,
-) -> AuthorResult<Option<Value<'g>>> {
-    if !p.needs_logits() {
-        return Ok(None);
-    }
-    let selected = o.gather_rows(h, p.outputs(), seq_axis)?;
-    let head_key = resolve_lm_head_key(o, head_name, tie_word_embeddings);
-    Ok(Some(o.linear(head_key, selected, out_vocab)?))
-}
-
-/// Scatter reduced-vocabulary draft logits to target vocabulary IDs via `d2t`, or pass through
-/// unchanged when the draft head already covers the full target vocabulary.
-fn scatter_d2t_or_identity<'g>(
-    o: &Ops<'g>,
-    draft_logits: Value<'g>,
-    c: &Qwen35Config,
-) -> AuthorResult<Value<'g>> {
-    if !c.uses_d2t_scatter() {
-        return Ok(draft_logits);
-    }
-    let _ = o.desc(draft_logits)?;
-    Err(AuthorError::Unsupported {
-        op: "qwen3_5::scatter_d2t".into(),
-        detail: format!(
-            "reduced-vocabulary NextN d2t scatter (draft_vocab={} -> vocab={}) requires on-device scatter_rows with -inf mask; host reference available via scatter_d2t_logits_f32",
-            c.draft_vocab_size(),
-            c.vocab_size
-        ),
-    })
-}
-
-/// Pure host reference implementation of `d2t` draft-to-target logit scatter (`qwen35.cpp` /
-/// `LLM-API-REVIEW-CODEX.md` [F]): initializes target logits to `-inf` and scatters each draft
-/// logit `i` to `target_id = i + d2t[i]` (when `is_delta == true`) or `d2t[i]` (when `false`).
-pub fn scatter_d2t_logits_f32(
-    draft_logits: &[f32],
-    d2t: &[i32],
-    rows: usize,
-    target_vocab_size: usize,
-    is_delta: bool,
-) -> AuthorResult<Vec<f32>> {
-    let draft_vocab = d2t.len();
-    if draft_vocab == 0 || target_vocab_size == 0 || draft_logits.len() != rows * draft_vocab {
-        return Err(AuthorError::InvalidShape {
-            op: "qwen3_5::scatter_d2t_logits_f32".into(),
-            detail: format!(
-                "invalid dims draft_logits={} rows={rows} draft_vocab={draft_vocab} target_vocab={target_vocab_size}",
-                draft_logits.len()
-            ),
-        });
-    }
-    let mut target_ids = Vec::with_capacity(draft_vocab);
-    for (i, &entry) in d2t.iter().enumerate() {
-        let tid = if is_delta {
-            (i as i64) + i64::from(entry)
-        } else {
-            i64::from(entry)
-        };
-        if tid < 0 || (tid as usize) >= target_vocab_size {
-            return Err(AuthorError::InvalidOp {
-                op: "qwen3_5::scatter_d2t_logits_f32".into(),
-                detail: format!(
-                    "d2t[{i}]={entry} maps to out-of-range target_id={tid} (target_vocab={target_vocab_size})"
-                ),
-            });
-        }
-        target_ids.push(tid as usize);
-    }
-
-    let mut out = vec![f32::NEG_INFINITY; rows * target_vocab_size];
-    for r in 0..rows {
-        let src = &draft_logits[r * draft_vocab..(r + 1) * draft_vocab];
-        let dst = &mut out[r * target_vocab_size..(r + 1) * target_vocab_size];
-        for (i, &val) in src.iter().enumerate() {
-            dst[target_ids[i]] = val;
-        }
-    }
-    Ok(out)
-}
-
 // ============================================================================
 // Trunk Forward & NextN `ShiftedOwnKv` Draft Forward (`src/models/qwen35.cpp`)
 // ============================================================================
@@ -900,17 +811,19 @@ pub fn draft_forward<'g>(
     };
 
     let logits = if p.needs_logits() {
-        let z = requested_projection(
-            o,
-            p,
-            h,
-            seq_axis,
-            c.shared_head_or_target(),
-            c.tie_word_embeddings,
-            c.draft_vocab_size(),
-        )?
-        .expect("needs_logits() is true");
-        Some(scatter_d2t_or_identity(o, z, &c)?)
+        if c.uses_d2t_scatter() {
+            return Err(AuthorError::Unsupported {
+                op: "qwen3_5::draft_forward".into(),
+                detail: format!(
+                    "reduced-vocabulary NextN d2t scatter (draft_vocab={} -> vocab={}) requires on-device scatter_rows with -inf mask",
+                    c.draft_vocab_size(),
+                    c.vocab_size
+                ),
+            });
+        }
+        let selected = o.gather_rows(h, p.outputs(), seq_axis)?;
+        let head_key = resolve_lm_head_key(o, c.shared_head_or_target(), c.tie_word_embeddings);
+        Some(o.linear(head_key, selected, c.draft_vocab_size())?)
     } else {
         None
     };
@@ -1015,28 +928,6 @@ mod tests {
         let mut bad = cfg.clone();
         bad.delta_net_v_heads = 30;
         assert!(bad.validate().is_err());
-    }
-
-    #[test]
-    fn d2t_scatter_maps_reduced_draft_vocab_and_masks_excluded_ids_with_neg_inf() {
-        // Delta encoding (`target = i + d2t[i]`):
-        // draft 0 -> 0 + 1 = 1, draft 1 -> 1 + 2 = 3, draft 2 -> 2 + 4 = 6 (target_vocab = 8).
-        let draft_logits = [1.25_f32, -0.5, 3.75];
-        let d2t = [1i32, 2, 4];
-        let full = scatter_d2t_logits_f32(&draft_logits, &d2t, 1, 8, true).unwrap();
-        assert_eq!(full.len(), 8);
-        for &masked_idx in &[0usize, 2, 4, 5, 7] {
-            assert!(
-                full[masked_idx].is_infinite() && full[masked_idx].is_sign_negative(),
-                "excluded target vocab id {masked_idx} must be -inf"
-            );
-        }
-        assert_eq!(full[1], 1.25);
-        assert_eq!(full[3], -0.5);
-        assert_eq!(full[6], 3.75);
-
-        // Out-of-range d2t target id is refused loudly.
-        assert!(scatter_d2t_logits_f32(&draft_logits, &[1, 2, 10], 1, 8, true).is_err());
     }
 
     #[test]

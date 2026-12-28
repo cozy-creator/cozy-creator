@@ -67,7 +67,7 @@ pub(crate) struct Machines {
     /// This user's home: what `~` in a request's path means.
     pub(crate) user_home: PathBuf,
     pub(crate) hubs: Hubs,
-    /// Model-source tokens every run carries (`ProviderAccess`), from the config.
+    /// Model-source tokens, from the config: a run carries those of the sites it names a model at (`access`).
     pub(crate) providers: Option<v1::ProviderAccess>,
     pub(crate) seen: Mutex<HashMap<String, Seen>>,
     watching: Mutex<HashMap<String, (Endpoint, Option<u64>, AbortHandle)>>,
@@ -246,7 +246,7 @@ impl Machines {
     /// Watches every machine Calcifer holds, follows booting rentals, asks again what it asked
     /// a Hub and was not answered, and places unplaced runs. The config names the Hub listed (a
     /// rental's own Hub is always read), this computer's machine root and the model-source
-    /// tokens runs carry. Does not publish into process-global `runs::files::store`;
+    /// tokens that runs with a model from there carry. Does not publish into process-global `runs::files::store`;
     /// use [`Self::start_serving`] for the primary Calcifer daemon.
     pub(crate) fn start(
         calcifer: Arc<Calcifer>,
@@ -1846,6 +1846,7 @@ impl Machines {
             machine.addresses = self.local.reach_addresses();
             machine.peers = self.local.admitted_peers();
             machine.pairing_open_until_ms = self.local.pairing_open_until_ms();
+            machine.disk_full = if self.local.running() { None } else { self.local.disk_full(false) };
         }
         if self.peer_needs_pairing(row) {
             machine.needs_pairing = true;
@@ -3201,7 +3202,15 @@ pub(crate) async fn remove_model(
     body: Result<Bytes, axum::extract::rejection::BytesRejection>,
 ) -> Result<Json<wire::RemovedModel>, Refusal> {
     let asked: wire::RemoveModel = crate::api::parse(&body?)?;
-    let row = api.machines.named_now(&name).await.map_err(Refusal)?;
+    let row = match api.machines.named_now(&name).await {
+        // On a full disk it can't: a person makes room by removing one all the same (cl-1857).
+        Err(why) if why.code == crate::local::START_FAILED => {
+            let removed = api.machines.local.remove_unstarted(&asked.model).await.map_err(Refusal)?.ok_or(Refusal(why))?;
+            api.calcifer.machine_changed();
+            return Ok(Json(removed));
+        }
+        row => row.map_err(Refusal)?,
+    };
     let (row, link) = api.machines.linked(&row.name).map_err(Refusal)?;
     match link.remove_model(&asked).await {
         Ok(removed) => {
