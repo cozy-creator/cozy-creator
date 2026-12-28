@@ -2499,6 +2499,13 @@ pub(crate) mod tests {
                 let rewrite = run_that(&api, &id, "rewrites its prompt", rewrites).await;
                 assert_eq!((rewrite.machine.as_deref(), rewrite.pinned), (Some("rental"), true));
                 assert_eq!(waits(&run, "waiting for its prompt to be rewritten").await["status"], "queued");
+                // What its rewriter downloads is said there, and no longer once it's here; another run's download isn't.
+                let download = |runs: &str, done: u64| ::api::machine::Operation { id: format!("download {runs}"), kind: "download".into(), subject: "openuncensored/qwen4".into(),
+                    bytes_done: done, bytes_total: 40_000_000_000, runs: vec![runs.to_owned()], ..Default::default() };
+                api.calcifer.observe_downloads("rental", &[download(rewrite.id.as_str(), 12_100_000_000), download("another", 0)]);
+                waits(&run, "waiting for its prompt to be rewritten, downloading qwen4: 12GB of 40GB").await;
+                api.calcifer.observe_downloads("rental", &[download("another", 0)]);
+                waits(&run, "waiting for its prompt to be rewritten").await;
                 let again = ask().await;
                 assert_eq!((again["run"]["id"].as_str(), &again["replay"]), (Some(run.as_str()), &true.into()));
 
@@ -2519,6 +2526,61 @@ pub(crate) mod tests {
                 assert!(log.contains(if fails { "It wrote nothing." } else { "Prompt enhanced by" }), "{log}");
                 api.down().await.unwrap();
             }
+        });
+    }
+
+    /// Two projects' renders wait on one machine for the same rewriter: each names the download of its own rewrite alone (cl-1849), and what the
+    /// machine says is taken in while one of the projects is being locked.
+    #[test]
+    fn a_render_names_the_download_of_its_own_rewrite() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, base, film) = film_of(offline(dir.path()), dir.path()).await;
+            let client = reqwest::Client::new();
+            let made = serde_json::json!({"path": dir.path().join("other"), "unencrypted": true});
+            let made: serde_json::Value = client.post(format!("{base}/v1/projects")).json(&made).send().await.unwrap().json().await.unwrap();
+            let projects = [film, made["id"].as_str().unwrap().to_owned()];
+            api.calcifer.maintenance_store().put_machine(&rented(dir.path(), "rental", ::api::calcifer::MachineState::Booting)).unwrap();
+            let mut renders = vec![];
+            for project in &projects {
+                let body = serde_json::json!({"target": "flux.3-klein/image", "on": ["rental"], "input": {"prompt": "a cat"}});
+                let asked = client.post(format!("{base}/v1/projects/{project}/runs/submit")).header("idempotency-key", "cat").json(&body).send().await.unwrap();
+                let said = asked.json::<serde_json::Value>().await.unwrap();
+                renders.push(crate::RunId::try_from(said["run"]["id"].as_str().unwrap_or_else(|| panic!("{said}")).to_owned()).unwrap());
+            }
+            up(&api, dir.path(), "rental");
+            let mut downloads = vec![];
+            let mut root = None;
+            for (project, (model, total)) in projects.iter().zip([("acme/one", 10_000_000_000), ("acme/two", 20_000_000_000)]) {
+                let rewrite = run_that(&api, project, "rewrites its prompt", rewrites).await;
+                downloads.push(::api::machine::Operation { id: format!("download {model}"), kind: "download".into(), subject: model.into(),
+                    bytes_done: total / 5, bytes_total: total, runs: vec![rewrite.id.to_string()], ..Default::default() });
+                root = rewrite.project_root;
+            }
+            let says = || renders.iter().map(|id| crate::lock(&api.calcifer.live)[id].waiting.clone().unwrap_or_default()).collect::<Vec<_>>();
+            let own = ["one: 2GB of 10GB", "two: 4GB of 20GB"].map(|which| format!("waiting for its prompt to be rewritten, downloading {which}"));
+            for _ in 0..500 {
+                api.calcifer.observe_downloads("rental", &downloads);
+                if says() == own { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(says(), own);
+
+            let (root, held) = (root.unwrap(), api.clone());
+            let taken_in = tokio::task::spawn_blocking(move || {
+                let gate = (0..).find_map(|_| { std::thread::yield_now(); crate::project::vault::try_transition(&root) }).unwrap();
+                let hears = std::thread::spawn(move || held.calcifer.observe_downloads("rental", &downloads));
+                for _ in 0..300 {
+                    if hears.is_finished() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let taken_in = hears.is_finished();
+                drop(gate);
+                hears.join().unwrap();
+                taken_in
+            });
+            assert!(taken_in.await.unwrap(), "it waited for a project that's being locked");
+            api.down().await.unwrap();
         });
     }
 

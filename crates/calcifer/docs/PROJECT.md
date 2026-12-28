@@ -190,7 +190,7 @@ The package `cozy` is reserved: Calcifer runs it itself, free, with no machine, 
 
 `cozy run` uses the existing project for the current directory. Create a project with `cozy new <directory>` before running it. `cozy open` prints that project's authenticated local URL for asset editing in the browser.
 
-- **Outputs** land in `files/` by hash, listed as the run's, and the run prints one line per file: `image: 65b436d4f9a3`. There's no memo.
+- **Outputs** land in `files/` by hash, listed as the run's, and `cozy run` ends with one line per file, by its path from where it was called: `Saved: files/65b436….webp`. Of an encrypted project it names only the project: the files there are readable only while it's open. There's no memo.
 - **Use one:** `--file image=65b436d4f9a3` names a file by its hash, and approving that file for `kyogre` in the browser makes it what `kyogre` holds.
 - **`reclaim`** lists a run's files once nothing names them.
 

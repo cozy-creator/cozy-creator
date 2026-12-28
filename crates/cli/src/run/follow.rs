@@ -919,7 +919,7 @@ impl View {
                 bar.set_length(0);
                 bar.set_message(shown(text));
             }
-            None if self.shown.0 != text => {
+            None if begins(&self.shown.0) != begins(text) => {
                 self.shown = (text.to_owned(), -1, 0);
                 anstream::eprintln!("  {}", shown(text));
             }
@@ -1003,7 +1003,8 @@ impl View {
                 }
             }
             None => {
-                let tenth = fraction.map_or(-1, |f| (f * 10.0) as i64);
+                let waited = (progress.to_fetch > 0).then(|| progress.fetched as f64 / progress.to_fetch as f64);
+                let tenth = fraction.or(waited).map_or(-1, |f| (f * 10.0) as i64);
                 let minutes = still(&progress).map_or(0, |still| still / 60);
                 if self.shown.0 != progress.stage || tenth > self.shown.1 || minutes > self.shown.2 {
                     self.shown = (progress.stage.clone(), tenth, minutes);
@@ -1088,6 +1089,12 @@ impl View {
     }
 }
 
+/// `text` less how far its download is: off a terminal that's said as it begins, not at each step.
+fn begins(text: &str) -> &str {
+    let counted = text.find(", downloading ").and_then(|at| text[at..].find(": ").map(|end| at + end));
+    counted.map_or(text, |end| &text[..end])
+}
+
 /// Where a run is: its stage, its steps of their total and their times, and its bytes of theirs;
 /// a stage that counts neither, the fraction it says. A stage's first step carries its setup: its
 /// time is said as the first's, never as the pace.
@@ -1109,6 +1116,9 @@ pub(crate) fn said(progress: &Progress) -> String {
         } else {
             let _ = write!(text, " {}", output::bytes(done));
         }
+    }
+    if !progress.waiting_on.is_empty() && progress.to_fetch > 0 {
+        let _ = write!(text, " {}", output::byte_progress(progress.fetched, progress.to_fetch, "/"));
     }
     let (last, steady) = (progress.step_ms, progress.step_steady_ms);
     let _ = match (last > 0.0, progress.completed, steady > 0.0) {
@@ -1172,6 +1182,14 @@ fn took(ms: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_the_same_while_its_download_goes_on() {
+        let at = |bytes: &str| format!("waiting for its prompt to be rewritten, downloading qwen4: {bytes} of 40GB");
+        assert_eq!(super::begins(&at("1GB")), super::begins(&at("12GB")));
+        assert_ne!(super::begins("waiting for its prompt to be rewritten"), super::begins(&at("1GB")));
+        assert_eq!(super::begins("queued: 2nd in line"), "queued: 2nd in line");
+    }
 
     fn run_with_status(status: &str) -> Run {
         serde_json::from_value(serde_json::json!({

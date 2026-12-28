@@ -2614,6 +2614,11 @@ sha256?: Digest | null,
  */
 url?: string | null,
 /**
+ * The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+ * files are readable only while it's open.
+ */
+file?: string | null,
+/**
  * A picture's or video's size, measured as this revision landed.
  */
 width?: number | null, height?: number | null,
@@ -2815,7 +2820,12 @@ preview?: number | null,
  * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
  * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
-waiting_on?: Array<string>, };
+waiting_on?: Array<string>,
+/**
+ * The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+ * terminal. The page's rows say each download's own.
+ */
+fetched?: number, to_fetch?: number, };
 
 /**
  * `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.
