@@ -20,6 +20,8 @@ def over(n, secs=900):
 far = FAR["flux.3-klein/image"]["model"]
 o = s.p.cozy("run", "flux.3-klein/image", "prompt=a wooden boat", "--no-enhance", "--model", f"model={far}"); words = said(o); say("cozy run ::", words)
 check("a script stops and names the command", o.code != 0 and "cozy config set machine.models_budget" in words, words); check("nothing came for it", gone() < 0.3, f"{gone():.2f} GB")
+# A terminal's render of a box that Auto chooses for, with nothing set: nobody is there to press anything.
+o = s.p.cozy("render", "any", timeout=150); say("cozy render ::", o.code, said(o)); check("a terminal's render ends too and names the command", o.code not in (0, "timeout") and "cozy config set machine.models_budget 100GB" in said(o), o.code); check("and nothing came for it", gone() < 0.3, f"{gone():.2f} GB")
 say(said(h.cozy("config", "set", "machine.models_budget", "60GB"))); s.box("boat"); s.render(); words, b = asks("boat", 90); b and b.click(); n = len(s.runs())
 over(n + 1); before = gone(); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in held(h).items()}, f"{before:.1f} GB", s.runs()[:3])
 # The Hub is gone, silently: its packets are dropped. What's here renders all the same, and asks nothing.
@@ -43,6 +45,11 @@ check("a model from Hugging Face is asked for", re.search(r"Download (8|7\.\d|\d
 if b:
     ran_before = len(s.runs()); b.click(); over(ran_before + 1, 600); time.sleep(3); say("after the word", s.says(), s.runs()[:4], f"{gone():.1f} GB")
     again, _ = asks("far-again", 15); check("one word is enough", not again, again)
+# A full budget, its normal state: a model from elsewhere makes room like any other.
+s.h.cozy("config", "set", "machine.models_budget", "22GB"); time.sleep(4); had = held(h); o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({"other": {"kind": "image", "rewriter": "off", "flux.3-klein/image": {**PROMPT, "model": "hf://stabilityai/sdxl-turbo/sd_xl_turbo_1.0_fp16.safetensors"}}}), text=True, capture_output=True); say("other", o.returncode, (o.stdout + o.stderr)[-200:]); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in had.items()}, f"{gone():.1f} GB of 22")
+s.box("other"); s.render(); words, b = asks("other", 120); n = len(s.runs()); b and b.click(); over(n + 1, 400); time.sleep(3); now = held(h); say("after", {k: round(v["total_bytes"] / 1e9, 1) for k, v in now.items()}, f"{gone():.1f} GB", s.runs()[:2], s.says())
+check("room was made for it", b is not None and "machine_disk_full" not in str(s.runs()[0]) and "more room" not in s.runs()[0][2] and set(had) - set(now) and gone() < 22.5, (s.runs()[0], sorted(now)))
+s.h.cozy("config", "set", "machine.models_budget", "60GB"); time.sleep(4)
 before = gone(); s.box("any"); s.render(); words, b = asks("auto", 180); check("Auto asks for Qwen4 first", "Qwen4" in words, words); check("nothing of it came before the word", gone() < before + 0.3, f"{gone():.1f} GB after {before:.1f}")
 if b:
     b.click(); t = time.time()
