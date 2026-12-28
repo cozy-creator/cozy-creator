@@ -4542,6 +4542,9 @@ mod tests {
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         cancel_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        /// The GPUs of a run answer once each has its call, as real ones meet in their exchange. Without it one that ends the run at once
+        /// has the call to the others never sent (cl-1599), and what they were to answer stays for the next run.
+        answer_together: Arc<Mutex<Option<Arc<std::sync::Barrier>>>>,
         /// How its next invoke ends for want of memory.
         short_on_next_invoke: Arc<Mutex<BTreeMap<PhysicalGpuId, Frame>>>,
         before_first_reading: AtomicBool,
@@ -4584,6 +4587,7 @@ mod tests {
                 refuse_next_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 fail_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
                 cancel_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
+                answer_together: Arc::default(),
                 short_on_next_invoke: Arc::default(),
                 before_first_reading: AtomicBool::new(false),
                 fail_next_invoke_poisoned: Arc::new(Mutex::new(BTreeSet::new())),
@@ -4715,7 +4719,7 @@ mod tests {
                 Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
                 Arc::clone(&request_gates),
             );
-            let short_inv_cmd = Arc::clone(&self.short_on_next_invoke);
+            let (short_inv_cmd, together_cmd) = (Arc::clone(&self.short_on_next_invoke), Arc::clone(&self.answer_together));
             let (starts_cmd, loads_cmd, inv_leases_cmd, drop_load_cmd, hang_inv_cmd, hang_hello_cmd, req_inv_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, cancel_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
                 Arc::clone(&self.starts_seen), Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.drop_eof_next_load), Arc::clone(&self.hang_next_invoke), Arc::clone(&self.hang_next_hello), Arc::clone(&self.request_on_next_invoke), Arc::clone(&self.refuse_next_load),
                 Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
@@ -4838,6 +4842,10 @@ mod tests {
                                     Ok(ans) if ans.seq == 1 && ans.ok => {}
                                     _ => break,
                                 }
+                            }
+                            let together = together_cmd.lock().unwrap().clone();
+                            if let Some(together) = together {
+                                together.wait();
                             }
                             let short = short_inv_cmd.lock().unwrap().remove(&g_cmd);
                             if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
@@ -6594,6 +6602,7 @@ mod tests {
         let sched = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
         let gang = vec![gpu_id(0), gpu_id(1)];
+        *sp.answer_together.lock().unwrap() = Some(Arc::new(std::sync::Barrier::new(2)));
 
         sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
         sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
