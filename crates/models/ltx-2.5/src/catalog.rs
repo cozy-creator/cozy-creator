@@ -2,13 +2,13 @@
 
 use cozy_plugin_spec::{
     AspectRatio, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind,
-    SlotKind, SlotSpec, entrypoint_spec,
+    SlotKind, SlotSpec, StagedMedia, entrypoint_spec,
 };
 
 use crate::shared::RATIO_4_EXTRA_JSON;
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "LTX 2.5: a video of up to 20 seconds with its sound, from text. At 1080p up to 12 seconds.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "LTX 2.5: a video of up to 20 seconds with its sound, from text, and along a guide clip if one is given. At 1080p up to 12 seconds.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
     #[cozy(default)]
     pub prompt: PromptInput,
@@ -19,6 +19,11 @@ pub struct GenerateInput {
     #[cozy(choices("540p", "720p", "1080p"), default = "720p")]
     pub resolution: String,
     pub seed: Option<u64>,
+    /// Read through an adapter that was trained for it, and that says how much smaller the clip has to be.
+    #[cozy(staged_media(video), extra_json = "{\"label\":\"Guide clip\",\"description\":\"The video follows its movement: a clip of edges, depth or poses for Union Control\"}")]
+    pub guide: Option<StagedMedia>,
+    #[cozy(default = false, advanced, extra_json = "{\"label\":\"Leave out still parts\",\"description\":\"Doesn't read the parts of the guide clip in which nothing changes. Faster, and the video may follow less closely\",\"visible_when\":\"guide\"}")]
+    pub thin_guide: bool,
 }
 
 const COMPONENT_USE: &[(&str, &[&str])] = &[
@@ -39,6 +44,17 @@ const SLOTS: &[SlotSpec] = &[SlotSpec {
     loras: Some(&["transformer"]),
     encoded_leaves: Some("accept"),
     primary: Some(true),
+    ..SlotSpec::EMPTY
+}, SlotSpec {
+    name: "guide_lora",
+    kind: SlotKind::Lora,
+    required: false,
+    needs: Some("request.guide != null"),
+    default_ref: Some("lightricks/union-control@0.1.0"),
+    class: Some("LTX2GuideLoRA"),
+    loras: Some(&[]),
+    encoded_leaves: Some("accept"),
+    label: Some("Guide adapter"),
     ..SlotSpec::EMPTY
 }];
 
