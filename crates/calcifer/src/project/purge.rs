@@ -293,7 +293,15 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
         let doc = Doc::load(folder)?;
         let kept = kept(&doc, &lock, &gone, &stray);
         let strays = lock.runs.iter().filter(|row| stray.contains(&row_key(row))).map(|row| row.sha256.clone());
-        let freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        let mut freed: BTreeSet<String> = gone.iter().flat_map(|key| lock.assets[key].files().cloned()).chain(strays).filter(|sha256| !kept.contains(sha256)).collect();
+        // What a box had only named itself, now or earlier, another's edit or draft can name too: its Undo puts it back.
+        let made: BTreeSet<&String> = gone.iter().flat_map(|key| lock.assets[key].on_record()).flat_map(super::folder::Version::kept).collect();
+        if gone.iter().any(|key| !lock.assets[key].held_media.is_empty()) {
+            let over = lock.assets.iter().filter(|(key, held)| set_aside(key) && held.lapsed(now));
+            let boxes: Vec<(String, String)> = over.map(|(_, held)| (held.id.clone(), held.name.clone())).collect();
+            let named = history::named_beside(folder, &boxes)?;
+            freed.retain(|sha256| made.contains(sha256) || !gone.iter().any(|key| lock.assets[key].held_media.contains(sha256)) || named.as_ref().is_some_and(|named| !named.has(sha256)));
+        }
         let paths: Vec<PathBuf> = freed
             .iter()
             .filter_map(|sha256| lock.files.get(sha256))

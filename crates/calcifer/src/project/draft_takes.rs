@@ -19,7 +19,7 @@ use axum::{
 };
 use rusqlite::{Connection, Transaction, params};
 
-use super::{Folder, Project, purge, unseen::id_of, written::Boxed};
+use super::{Folder, Project, purge, unseen::{id_of, key_of}, written::Boxed};
 use crate::{
     api::{Api, Refusal, parse},
     store,
@@ -63,11 +63,13 @@ pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
 }
 
-/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for box `ended`'s.
-pub(super) fn stored(folder: &Folder, ended: Option<&Boxed>) -> Result<Vec<String>, Error> {
-    let ended = ended.map(id_of);
-    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts WHERE ?1 IS NULL OR box <> ?1")?.query_map([&ended], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
-    folder.journal_read(records).map_err(|_| unavailable())
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back; but for those of the boxes
+/// `gone`, each by its id and name.
+pub(super) fn stored(folder: &Folder, gone: &[(String, String)]) -> Result<Vec<String>, Error> {
+    let gone: Vec<String> = gone.iter().map(|(id, name)| key_of(id, name)).collect();
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT box, record FROM project_drafts")?.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<(String, String)>>>()?);
+    let kept = folder.journal_read(records).map_err(|_| unavailable())?;
+    Ok(kept.into_iter().filter(|(held, _)| !gone.contains(held)).map(|(_, record)| record).collect())
 }
 
 fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {

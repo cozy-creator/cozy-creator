@@ -1362,17 +1362,11 @@ impl Lock {
         self.bury(&key);
     }
 
-    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next, and `files`, which only it
-    /// had had.
-    pub(crate) fn end(&mut self, name: &str, id: &str, files: BTreeSet<String>, ended: i64) {
-        let at = self.buried(name, id, |held| held.id == id).cloned();
-        if at.is_none() && files.is_empty() {
-            return;
+    /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
+    pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
+            row.deleted_ms = Some(ended);
         }
-        let at = at.unwrap_or_else(|| self.free_row(&name_key(name)));
-        let row = self.assets.entry(at).or_insert_with(|| Asset { id: id.to_owned(), name: name.to_owned(), ..Asset::default() });
-        row.held_media.extend(files);
-        row.deleted_ms = Some(ended);
     }
 
     /// Take `number` of `name`, set aside, is past bringing back: on a row of its own that no box finds, for the purge.

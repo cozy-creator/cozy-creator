@@ -878,7 +878,9 @@ pub(super) fn deleted(api: &Arc<Api>, project: &Arc<Project>, id: &str, name: &s
     let gone = folder.act(|| {
         // Its name and what it holds approved, from its box alone: a Doc of the whole project took a delete of one of 5,000 boxes 287 ms.
         let held = folder.reading_boxes(|written| written.get(name).map(|held| (held.name.clone(), held.id.clone(), held.get("approved").cloned(), super::media_refs::of_box(held))))?;
-        let (name, box_id, approved, media) = held.ok_or_else(unknown)?;
+        let (name, box_id, approved, mut media) = held.ok_or_else(unknown)?;
+        // A photo taken out of it earlier goes with it too.
+        media.extend(super::history::past_files(folder, &box_id, &name));
         let pin = folder.reading_lock(|lock| format::approved_file(approved.as_ref(), lock))?;
         let at = canvas::row(folder, &name)?;
         folder.edit(|written| written.removed(&name).map(drop))?;
