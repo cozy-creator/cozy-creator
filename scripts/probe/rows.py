@@ -39,6 +39,9 @@ def edits(what, target, text, files, seed, size="megapixels:=1"):
     refs = [dict(key="abcd"[i], type="image", **({"role": "edit"} if i == 0 else {})) for i in range(len(files))]
     return draws(what, target, "prompt:=" + json.dumps(dict(text=text, references=refs)), seed, size, "--no-enhance", *[x for i, f in enumerate(files) for x in ("--file", f"prompt.references.{i}.file={f}")])
 def video(what, clip, seed): return draws(what, "_/minimax-h3/generate", CLIPS[clip], seed, "duration_s:=5", "aspect_ratio=16:9", "turbo:=true", "--lane", "int8", "--no-enhance")
+def pic(n): # the picture of a row; a plain one if that row failed, so that the rest is still asked for
+    if got := made(OUT / f"pic-{n}"): return got[0]
+    from PIL import Image; at = OUT / "plain.png"; Image.linear_gradient("L").resize((1024, 1024)).convert("RGB").save(at); return at
 def hold(keep): # another program holds all but `keep` GiB of what the rental may use
     most = next(f.read_text().strip() for f in map(Path, ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")) if f.exists()); total = os.sysconf("SC_PHYS_PAGES") * 4096; most = min(int(most) if most.isdigit() else total, total); part = max(most - (keep << 30), 0) // 8
     code = f"import time; b=bytearray({part}); b[::4096]=bytes([1])*len(range(0,{part},4096)); print(1,flush=True); time.sleep(7200)"; got = [subprocess.Popen(["python3", "-I", "-c", code], stdout=subprocess.PIPE) for _ in range(8)]
@@ -57,10 +60,10 @@ for PART in PARTS:
     # Each of these four in a start of its own, so nothing else was ever on the card. A new prompt each time, so the text encoder is needed again.
     if what == "klein":
         for i in range(4): left(20) and klein(f"klein {i}", NEW[i] + ", watercolour", 40 + i, "--no-enhance")
-        for i in range(3): left(20) and edits(f"klein with a picture {i}", "_/flux.3-klein/image", CHANGES[i], [made(OUT / f"pic-{i + 1}")[0]], 45 + i)
+        for i in range(3): left(20) and edits(f"klein with a picture {i}", "_/flux.3-klein/image", CHANGES[i], [pic(i + 1)], 45 + i)
     if what == "qwenimage":
         for i in range(3): left(30) and draws(f"qwen-image {i}", "_/qwen-image-2/image", SCENES[i], 55 + i, "megapixels:=1", "aspect_ratio=1:1", "--no-enhance")
-        for i in range(2): left(30) and edits(f"qwen-image with a picture {i}", "_/qwen-image-2/image", CHANGES[i], [made(OUT / f"pic-{i + 1}")[0]], 58 + i)
+        for i in range(2): left(30) and edits(f"qwen-image with a picture {i}", "_/qwen-image-2/image", CHANGES[i], [pic(i + 1)], 58 + i)
     if what == "q30":
         chat = []; asks("a chat of 30,000 is read", chat, diary(33000, 7))
         for i in range(4): left(20) and asks(f"question {i}", chat, NEXT[i], 200)
@@ -71,7 +74,7 @@ for PART in PARTS:
             a = time.time(); asks(f"round {i} chat", chat, diary(8000, 5) if not chat else NEXT[i - 1]); klein(f"round {i} klein", NEW[4 + i], 70 + i); video(f"round {i} h3 video", 1 + i, 80 + i); row(f"round {i} all", wall=round(time.time() - a, 2))
         asks("the chat after all", chat, NEXT[2])
     if what == "tight":
-        chat = []; asks("tight chat", chat, diary(8000, 9)); klein("tight klein", NEW[6], 110, "--no-enhance"); one_pic = made(OUT / f"pic-{N}")
+        chat = []; asks("tight chat", chat, diary(8000, 9)); klein("tight klein", NEW[6], 110, "--no-enhance"); one_pic = [pic(N)]
         if one_pic: edits("tight klein with a picture", "_/flux.3-klein/image", CHANGES[0], one_pic[:1], 111)
         draws("tight h3-image", "_/minimax-h3-image/generate", SCENES[3], 112, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance")
         if one_pic: edits("tight qwen-image with two pictures", "_/qwen-image-2/image", "The scene of <a> in the light and colours of <b>.", [one_pic[0], one_pic[0]], 113)
@@ -83,7 +86,7 @@ for PART in PARTS:
     if what in ("ideogram", "more"):
         draws("the source", "_/qwen-image-2/image", SCENES[0], 90, "megapixels:=4", "aspect_ratio=1:1", "--no-enhance"); from PIL import Image
         for i, size in enumerate([(2524, 1683)] if what == "more" else [(2524, 1683), (1700, 2392)]):
-            p = Image.open(made(OUT / f"pic-{N - i}")[0]).convert("RGB"); w, h = p.size; k = min(w / size[0], h / size[1]); at = OUT / f"source-{i}.png"; p.crop((0, 0, round(size[0] * k), round(size[1] * k))).resize(size, Image.LANCZOS).save(at)
+            p = Image.open(pic(N - i)).convert("RGB"); w, h = p.size; k = min(w / size[0], h / size[1]); at = OUT / f"source-{i}.png"; p.crop((0, 0, round(size[0] * k), round(size[1] * k))).resize(size, Image.LANCZOS).save(at)
             edits(f"ideogram edit {i}", "_/ideogram-4-6/image", "The scene of <a> at dusk, the lamps are lit.", [at], 91 + i, "megapixels:=4")
     if what == "qwen4":
         for i in range(5): left(20) and asks(f"qwen4 {i}", [], f"Describe {NEW[i]} for a painter, in some 200 words.", 260)
