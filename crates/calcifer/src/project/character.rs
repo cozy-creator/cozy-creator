@@ -287,11 +287,11 @@ fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
         let mut prior_names = std::collections::HashSet::new();
         if let Some(prev) = was {
             if let Some(n) = prev["name"].as_str() {
-                prior_names.insert(format::name_key(n));
+                prior_names.insert(graph::name_key(n));
             }
             if let Some(aliases) = prev["aliases"].as_array() {
                 for alias in aliases.iter().filter_map(Value::as_str) {
-                    prior_names.insert(format::name_key(alias));
+                    prior_names.insert(graph::name_key(alias));
                 }
             }
         }
@@ -306,7 +306,7 @@ fn preserve_takes(old: Option<&Value>, value: &mut Value) -> Result<(), Error> {
                     .filter_map(Value::as_str),
             );
         for name in next_names {
-            let key = format::name_key(name);
+            let key = graph::name_key(name);
             if matches!(key.as_str(), "body" | "face") && !prior_names.contains(&key) {
                 return Err(invalid(
                     "Look names \"Face\" and \"Body\" are reserved. Choose another Look name.",
