@@ -5,21 +5,21 @@
 
 #![forbid(unsafe_code)]
 
-pub mod pcrg;
+mod reference_tokens;
 mod schedules;
 mod solvers;
 pub mod spatial_prune;
+mod thin_clip;
+mod white_margins;
 
-pub use pcrg::{
-    PcrgPruneConfig, PcrgPruneResult, PcrgRgbVideoGuide, prune_static_video_tokens,
-    prune_static_video_tokens_2d, prune_static_video_tokens_2d_with_rgb_guide,
-};
+pub use reference_tokens::KeptTokens;
 pub use spatial_prune::{
     CompressedRefCoords, SpatialRefCompressResult, SpatialRefPruneConfig, SpatialRefPruneStats,
-    SpatialRgbGuide, WhiteMarginPruneConfig, WhiteMarginPruneResult, compress_spatial_ref_tokens,
-    compress_spatial_ref_tokens_with_rgb_guide, prune_white_margin_tokens_guide,
-    prune_white_margin_tokens_rgb, validate_compressed_ref_coords,
+    SpatialRgbGuide, compress_spatial_ref_tokens, compress_spatial_ref_tokens_with_rgb_guide,
+    validate_compressed_ref_coords,
 };
+pub use thin_clip::{ClipGrid, thin_clip, thin_clip_range};
+pub use white_margins::cut_white_margins;
 pub use schedules::{
     DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
     SigmaScheduleSpec, alphas_cumprod_to_sigmas, beta_ppf_f64, build_sdxl_discrete_schedule,

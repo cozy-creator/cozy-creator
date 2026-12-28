@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,8 +32,8 @@ use super::step_rows::{reference_image_vision_tokens, reference_video_vision_tok
 use super::upscale::upscale_window_step_attention_policy;
 use super::{
     DecodedRefMedia, H3_ADAPTER_BUNDLE_RESOURCE_KEY, H3DecodedMuxResult, VideoFor,
-    decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, invalid_op,
-    locked_sound, resolve_pickup_locked_audio_pcm, resolve_video_source_grid, should_build_white_margin_guide,
+    decode_all_reference_media, first_delivered_frame, h3_vae_latent_pixel_ranges, has_margins_to_cut,
+    invalid_op, locked_sound, resolve_pickup_locked_audio_pcm, resolve_video_source_grid,
     slice_h3_delivered_audio, ticks_before,
 };
 use crate::checkpoints::{H3ReferenceMemo, H3ReferenceMemoKey};
@@ -1027,7 +1028,7 @@ fn h3_vae_latent_pixel_ranges_aligns_to_17_frame_clips_and_stays_in_bounds() {
     ] {
         let ranges = h3_vae_latent_pixel_ranges(pix_n, lat_n);
         assert_eq!(ranges.len(), lat_n);
-        for (t, &(f0, f1)) in ranges.iter().enumerate() {
+        for (t, &Range { start: f0, end: f1 }) in ranges.iter().enumerate() {
             assert!(
                 f0 < f1 && f1 <= pix_n,
                 "out-of-bounds range [{f0}, {f1}) at t={t} for {pix_n}->{lat_n}"
@@ -1045,25 +1046,25 @@ fn h3_vae_latent_pixel_ranges_aligns_to_17_frame_clips_and_stays_in_bounds() {
             }
         }
         // Spot-check clip-1 anchor reset at `t = 5` -> exact pixel frame `[17, 18)`.
-        assert_eq!(ranges[0], (0, 1));
-        assert_eq!(ranges[4], (13, 17));
-        assert_eq!(ranges[5], (17, 18));
-        assert_eq!(ranges[6], (18, 22));
+        assert_eq!(ranges[0], 0..1);
+        assert_eq!(ranges[4], 13..17);
+        assert_eq!(ranges[5], 17..18);
+        assert_eq!(ranges[6], 18..22);
         if exact_full_cover {
-            assert_eq!(ranges[lat_n - 1].1, pix_n);
+            assert_eq!(ranges[lat_n - 1].end, pix_n);
         }
     }
     // Specific final-clip clamping check for padded `120 -> 37` (clip 7 starts at 119; t=36 padded with frame 119):
     let r120 = h3_vae_latent_pixel_ranges(120, 37);
-    assert_eq!(r120[35], (119, 120));
-    assert_eq!(r120[36], (119, 120));
+    assert_eq!(r120[35], 119..120);
+    assert_eq!(r120[36], 119..120);
     // Exact `17n + 5` partition checks for `124 -> 37` and `362 -> 107`:
     let r124 = h3_vae_latent_pixel_ranges(124, 37);
-    assert_eq!(r124[35], (119, 120));
-    assert_eq!(r124[36], (120, 124));
+    assert_eq!(r124[35], 119..120);
+    assert_eq!(r124[36], 120..124);
     let r362 = h3_vae_latent_pixel_ranges(362, 107);
-    assert_eq!(r362[105], (357, 358));
-    assert_eq!(r362[106], (358, 362));
+    assert_eq!(r362[105], 357..358);
+    assert_eq!(r362[106], 358..362);
 }
 
 #[test]
@@ -1684,7 +1685,7 @@ fn bypassed_composite_transcodes_splicing_crf8_to_keeping_and_stays_splice_compa
 }
 
 #[test]
-fn white_margin_guide_skips_preserve_white_margin_orbit_refs() {
+fn white_margins_stay_where_they_are_meant() {
     let base_ref = H3ReferenceInput {
         kind: RefKind::Image,
         source: MediaSource::InlineRgb { width: 64, height: 64, rgb: vec![255; 64 * 64 * 3] },
@@ -1694,15 +1695,17 @@ fn white_margin_guide_skips_preserve_white_margin_orbit_refs() {
         preserve_white_margin: false,
         began_s: None,
     };
-    assert!(should_build_white_margin_guide(true, &base_ref));
-    assert!(!should_build_white_margin_guide(false, &base_ref));
+    for cuts in [InferenceProfile::Quality, InferenceProfile::Fast, InferenceProfile::Aggressive] {
+        assert!(has_margins_to_cut(cuts, &base_ref), "{cuts:?}");
+    }
+    assert!(!has_margins_to_cut(InferenceProfile::Exact, &base_ref));
 
     let orbit_white = H3ReferenceInput { preserve_white_margin: true, ..base_ref.clone() };
     assert!(
-        !should_build_white_margin_guide(true, &orbit_white),
+        !has_margins_to_cut(InferenceProfile::Fast, &orbit_white),
         "Orbit white-backdrop <Picture 1> must skip white-margin pruning"
     );
 
     let edit_ref = H3ReferenceInput { is_edit: true, ..base_ref };
-    assert!(!should_build_white_margin_guide(true, &edit_ref));
+    assert!(!has_margins_to_cut(InferenceProfile::Fast, &edit_ref));
 }

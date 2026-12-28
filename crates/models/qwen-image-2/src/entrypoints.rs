@@ -422,7 +422,7 @@ pub struct Qwen2PrefixOptPolicy {
     pub kv_policy: KvResidencyPolicy,
     /// Encrypt Tier 2 ephemeral disk spills with AES-256-GCM (`aws-lc-rs`).
     pub kv_encrypt_disk: bool,
-    /// Optional pre-DiT Spatial-PCRG + 2×2 centroid pooling applied to multi-reference runs.
+    /// Optional thinning and 2×2 centroid pooling before the DiT, applied to multi-reference runs.
     pub spatial_prune: Option<SpatialRefPruneConfig>,
     /// Minimum number of reference images required before engaging `spatial_prune` (default `2`).
     pub spatial_prune_min_refs: usize,
