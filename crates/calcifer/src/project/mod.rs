@@ -40,7 +40,7 @@ mod plain_tests;
 #[cfg(test)]
 mod rewrite_tests;
 #[cfg(test)]
-mod files_room_tests;
+pub(crate) mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
