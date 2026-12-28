@@ -2532,6 +2532,13 @@ impl LiveExecBackend {
         Ok(remaining)
     }
 
+    /// See [`DeviceTensorStore::release_replaced`].
+    pub(crate) fn release_replaced(&mut self, handle: &DeviceTensorId) -> Result<(), ExecError> {
+        self.tensor_store.release_replaced(handle)?;
+        self.sync_tensor_store_stats();
+        Ok(())
+    }
+
     /// The most RAM that experts can have now: what they have, what is free, and what saved chats would leave them. Never more
     /// than on a computer on which nothing else runs.
     pub(crate) fn most_ram_for_experts(&self) -> u64 {

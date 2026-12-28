@@ -200,6 +200,11 @@ impl PinnedHostBudget {
         let _ = self.frees_spare.set(frees);
     }
 
+    /// Whether anything frees what is spare when a reservation lacks room.
+    pub fn can_give_way(&self) -> bool {
+        self.frees_spare.get().is_some()
+    }
+
     pub fn spare_bytes(&self) -> usize {
         self.spare_bytes.load(Ordering::Acquire)
     }
