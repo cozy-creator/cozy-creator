@@ -2362,39 +2362,37 @@ impl Engine {
         } else {
             self.get_public(actor, id)?
         };
-        let root_key = RunKey::new(scope.clone(), &root.id);
-        let mut promoted_keys = Vec::new();
-        let mut queue = std::collections::VecDeque::from([root_key.clone()]);
-        let mut seen = std::collections::HashSet::from([root_key.clone()]);
-        let mut root_updated: Option<Execution> = None;
+        let root_key = RunKey::new(scope, &root.id);
+        let project_id = root
+            .invocation
+            .local_private
+            .as_ref()
+            .map(|p| p.project_id.clone());
         let mut any_changed = false;
+        let mut root_updated: Option<Execution> = None;
 
-        while let Some(key) = queue.pop_front() {
-            promoted_keys.push(key.clone());
-            for child_id in self.run_table.all_child_ids(&key) {
-                let child_key = RunKey::new(scope.clone(), &child_id);
-                if seen.insert(child_key.clone()) {
-                    queue.push_back(child_key);
-                }
-            }
-            if let Some(((rec, changed), waiters)) = self.run_table.mutate(&key, |live| {
-                let changed = !live.record.state.terminal() && priority > live.record.invocation.priority;
-                if changed {
-                    live.record.invocation.priority = priority;
-                }
-                Ok((live.record.clone(), changed))
-            })? {
-                waiters.fire();
-                any_changed |= changed;
-                if key == root_key {
-                    root_updated = Some(rec);
-                }
-            } else if key == root_key && !root.state.terminal() {
-                let before = root.invocation.priority;
-                let rec = self.with_journal_coalesced(|j| j.promote_priority(&root.id, priority))?;
-                any_changed |= rec.invocation.priority > before;
-                root_updated = Some(rec);
-            }
+        // Top-level roots stay authoritative in SQLite rather than `run_table.runs`; update the
+        // journal first so we know whether the root is still active before recording its floor.
+        let record_root_floor = if !self.run_table.contains(&root_key) && !root.state.terminal() {
+            let before = root.invocation.priority;
+            let rec = self.with_journal_coalesced(|j| j.promote_priority(&root.id, priority))?;
+            any_changed |= rec.invocation.priority > before;
+            let non_terminal = !rec.state.terminal();
+            root_updated = Some(rec);
+            non_terminal
+        } else {
+            false
+        };
+
+        let (promoted_keys, table_root, table_changed) = self.run_table.promote_subtree(
+            &root_key,
+            project_id,
+            priority,
+            record_root_floor,
+        );
+        any_changed |= table_changed;
+        if let Some(rec) = table_root {
+            root_updated = Some(rec);
         }
         if any_changed {
             self.notify_activity();

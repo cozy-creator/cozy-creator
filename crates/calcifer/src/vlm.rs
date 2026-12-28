@@ -365,12 +365,22 @@ impl Asked {
                     | Event::Canceled { run, .. },
                 )) if id == self.guard.id => self.run = run,
                 Ok((id, Event::Queued { run, .. })) if id == self.guard.id => {
-                    report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, run.machine.as_deref());
+                    if self.started_busy
+                        || run.machine.is_none()
+                        || run.waiting.as_deref().is_some_and(|w| !w.is_empty())
+                    {
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Queued,
+                            run.machine.as_deref(),
+                        );
+                    }
                     self.run = run;
                 }
                 Ok((id, Event::Waiting { reason, gpus, .. })) if id == self.guard.id => {
                     if reason.is_empty() {
                         had_gpu_wait = false;
+                        self.started_busy = false;
                         report_phase(
                             &self.phase,
                             crate::enhance::SpeculativePhase::Enhancing,
@@ -386,6 +396,8 @@ impl Asked {
                     }
                 }
                 Ok((id, Event::Progress { .. } | Event::OutputDelta { .. })) if id == self.guard.id => {
+                    had_gpu_wait = false;
+                    self.started_busy = false;
                     report_phase(
                         &self.phase,
                         crate::enhance::SpeculativePhase::Enhancing,
@@ -843,6 +855,19 @@ async fn ask_calcifer_run(
 /// What the key of each run begins with that Calcifer asks for by itself.
 pub(crate) const OWN_KEY: &str = "vlm-";
 
+/// Computes effective `allow_rent` for an internal VLM/enhancer run: only lifts `allow_rent`
+/// when a `Priority::Batch` speculative request was live-promoted above `Batch` before submission,
+/// never overriding an explicit `allow_rent: false` on normal/interactive callers (`cl-1855`).
+fn resolve_internal_allow_rent(
+    initial_priority: ::api::machine::Priority,
+    effective_priority: ::api::machine::Priority,
+    allow_rent: bool,
+) -> bool {
+    let promoted_from_batch = initial_priority == ::api::machine::Priority::Batch
+        && effective_priority > ::api::machine::Priority::Batch;
+    allow_rent || promoted_from_batch
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
     api: &Arc<Api>,
@@ -867,7 +892,7 @@ async fn submit_internal_run(
     let effective_priority = priority_handle
         .as_ref()
         .map_or(priority, |handle| handle.current().max(priority));
-    let allow_rent = allow_rent || effective_priority > ::api::machine::Priority::Batch;
+    let allow_rent = resolve_internal_allow_rent(priority, effective_priority, allow_rent);
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
     } else {
@@ -931,6 +956,9 @@ async fn submit_internal_run(
         }
 
         let mut tail = api.calcifer.subscribe();
+        // Sample machine busyness BEFORE `request_vlm` submits `submitted.run` so a fast local
+        // driver accepting this run cannot make it count itself as busy (`cl-1855`).
+        let load_before = api.calcifer.machine_load(true).unwrap_or_default();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("{OWN_KEY}{}", hex::encode(nonce));
@@ -968,12 +996,20 @@ async fn submit_internal_run(
                     handle.attach_run(api.clone(), submitted.run.id.clone(), effective_priority);
                 }
                 let machine = submitted.run.machine.as_deref();
-                let busy_now = machine.is_some_and(|m| !api.machines.idle(m));
+                let busy_now = machine.is_some_and(|m| {
+                    let canonical = api.calcifer.machine_name_now(m);
+                    load_before
+                        .get(&canonical)
+                        .is_some_and(|&(running, _)| running > 0)
+                        || !api.machines.ready(m)
+                });
+                let waiting = submitted
+                    .run
+                    .waiting
+                    .as_deref()
+                    .is_some_and(|w| !w.is_empty());
                 if let Some(cb) = &phase {
-                    let initial = if busy_now
-                        || submitted.run.status == Status::Queued
-                        || submitted.run.waiting.as_deref().is_some_and(|w| !w.is_empty())
-                    {
+                    let initial = if busy_now || waiting || machine.is_none() {
                         crate::enhance::SpeculativePhase::Queued
                     } else {
                         crate::enhance::SpeculativePhase::Enhancing
@@ -1491,5 +1527,26 @@ mod tests {
         );
         let absent = json!({"texts": ["Done."]});
         assert_eq!(extract_qwen_finish_reason(Some(&absent)), None);
+    }
+
+    #[test]
+    fn resolve_internal_allow_rent_preserves_false_for_non_batch_callers() {
+        use ::api::machine::Priority;
+
+        // Explicit `allow_rent: false` on Interactive/Normal callers (e.g. ChatRequest) MUST remain false.
+        assert!(!resolve_internal_allow_rent(Priority::Interactive, Priority::Interactive, false));
+        assert!(!resolve_internal_allow_rent(Priority::Normal, Priority::Normal, false));
+        assert!(!resolve_internal_allow_rent(Priority::Normal, Priority::Interactive, false));
+
+        // Unpromoted Batch stays no-rent.
+        assert!(!resolve_internal_allow_rent(Priority::Batch, Priority::Batch, false));
+
+        // Batch live-promoted to Normal (Render) or Interactive (Refresh) lifts allow_rent.
+        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Normal, false));
+        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Interactive, false));
+
+        // Explicit `allow_rent: true` is always honored.
+        assert!(resolve_internal_allow_rent(Priority::Interactive, Priority::Interactive, true));
+        assert!(resolve_internal_allow_rent(Priority::Batch, Priority::Batch, true));
     }
 }

@@ -2680,12 +2680,14 @@ impl Calcifer {
     }
 
     /// The run waits no longer: its record says so, and its followers hear an empty reason.
-    fn not_waiting(&self, id: &RunId) {
+    fn not_waiting(&self, id: &RunId) -> bool {
         let cleared = lock(&self.live).get_mut(id).filter(|live| !self.waits_for_its_project(id, live)).and_then(Live::waits_no_more);
         if cleared.is_some() {
             let reason = String::new();
             let _ = self.events.send((id.clone(), Event::Waiting { reason, gpus: None }));
+            return true;
         }
+        false
     }
 
     pub(crate) fn waiting(&self, id: &RunId, reason: String) {
@@ -4015,7 +4017,7 @@ impl Calcifer {
         // Its machine knows it by the id of this attempt (cl-935).
         let sent = run.sent_id();
         let mut canceled = false;
-        let (state, stream) = match run.state {
+        let (state, stream, sent_priority) = match run.state {
             State::Settled => return Ok(()),
             State::Queued => {
                 // Race input uploads against cancellation / settlement for every run kind so large uploads cancel promptly.
@@ -4114,12 +4116,12 @@ impl Calcifer {
                         }
                         let _turn = sending.lock().await;
                         let token = ensure_placed()?;
-                        let Some((state, _)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
-                        (state, Some(events))
+                        let Some((state, _, sent_priority)) = self.deliver(run, machine, link, &token, vec![]).await? else { return Ok(()) };
+                        (state, Some(events), sent_priority)
                     }
                     attached => {
                         let (state, events) = attached?;
-                        (state, Some(events))
+                        (state, Some(events), run.spec.priority)
                     }
                 }
             }
@@ -4152,13 +4154,13 @@ impl Calcifer {
         self.clock(run, machine, started);
         self.time_results(run, machine);
         self.set_bar(run, machine);
-        self.follow(run, machine, stream, link, wake, canceled, state_now).await
+        self.follow(run, machine, stream, link, wake, canceled, state_now, sent_priority).await
     }
 
     /// Sends `run`, and every other run of its batch its machine hasn't accepted (`Store::batched`), under the machine's send lock
     /// the caller holds: in one admission (`POST /v1/runs/batch`), so it packs them together as its estimate quoted them (cl-816). A
     /// run alone is a batch of one; an update goes alone, by `POST /v1/runs`. Another run whose inputs or spec fail is left to its own
-    /// driver. Its own state; none when another driver sent it meanwhile, or a cancel won.
+    /// driver. Its own state, event stream, and the priority actually sent on the wire; none when another driver sent it meanwhile, or a cancel won.
     async fn deliver(
         &self,
         run: &RunRow,
@@ -4166,7 +4168,7 @@ impl Calcifer {
         link: &Link,
         placed: &crate::placement::Placed,
         mut carried: Vec<v1::CarriedObject>,
-    ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>)>, Stop> {
+    ) -> Result<Option<(v1::RunState, Option<link::Live<v1::RunEvent>>, v1::Priority)>, Stop> {
         let mut sent = vec![];
         if machine == "local" && let store::RunStore::Project(store) = self.run_store(run.id.as_str())? {
             private_io::scope_for_project(&store.located()).map_err(|error| Stop::unopened(error, "private_storage"))?;
@@ -4208,6 +4210,7 @@ impl Calcifer {
         }
         let at = sent.iter().position(|(own, _)| *own).expect("its own run is sent");
         let mut runs: Vec<(store::Sent, v1::RunSpec)> = sent.into_iter().map(|(_, request)| request).collect();
+        let sent_priority = runs[at].1.priority;
         // A render that is a request its machine was told it may get (cl-1123): that item stays listed until the machine answers.
         let predicted: Vec<String> = runs.iter().filter_map(|(_, spec)| spec.predicted.clone()).collect();
         let unpin = |machines: Option<Arc<machines::Machines>>| {
@@ -4217,7 +4220,9 @@ impl Calcifer {
         };
         if run.kind == ::api::calcifer::Kind::Update {
             let (id, spec) = runs.remove(at);
-            return self.sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await).map(|state| Some((state, None)));
+            return self
+                .sent(machine, self.answered(&run.id, machine, link.update(id, spec)).await)
+                .map(|state| Some((state, None, sent_priority)));
         }
         // Its events come on the admission's answer (cl-1172): one round trip sends it and follows it.
         let count = runs.len();
@@ -4230,9 +4235,9 @@ impl Calcifer {
                 let answer = answers.into_iter().nth(at).ok_or_else(|| {
                     Stop::Unanswered(format!("{machine} answered {got} runs of {count} sent"))
                 })?;
-                self.sent(machine, answer).map(|state| Some((state, events)))
+                self.sent(machine, answer).map(|state| Some((state, events, sent_priority)))
             }
-            Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None))),
+            Err(error) => self.sent(machine, Err(error)).map(|state| Some((state, None, sent_priority))),
         }
     }
 
@@ -4253,6 +4258,7 @@ impl Calcifer {
     /// Records the run's frames until its outcome. Log lines, calls and products are durable,
     /// committed in one transaction per run of frames already received; progress, state and GPU
     /// frames are live and never move the cursor past what is recorded.
+    #[allow(clippy::too_many_arguments)]
     async fn follow(
         &self,
         run: &RunRow,
@@ -4262,14 +4268,33 @@ impl Calcifer {
         wake: &Notify,
         mut canceled: bool,
         mut state_now: String,
+        mut sent_priority: v1::Priority,
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
         let (id, sent, attempt) = (&run.id, run.sent_id(), run.attempt.max(1));
-        let mut sent_priority = run.spec.priority;
         const BATCH_MAX_FRAMES: usize = 256;
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
         const HEARD_MAX_BYTES: usize = 4 * 1024 * 1024;
+        // Reconcile immediately once after admission/attach in case `promote_priority` or `cancel`
+        // raced while `deliver()`'s `link.admit` was in flight (`State::Sent` -> `404 run_not_found`, `cl-1855`).
+        if let Some(latest) = self.with_run_store(id.as_str(), |store| store.run(id.as_str()))? {
+            if latest.state == State::Settled
+                || latest.machine.as_deref() != Some(machine)
+                || latest.sent_id() != sent
+            {
+                return Ok(());
+            }
+            if (latest.cancel_requested || lock(&self.canceling).contains(id.as_str())) && !canceled {
+                link.cancel(&latest.sent_id()).await?;
+                canceled = true;
+            }
+            if latest.spec.priority > sent_priority
+                && link.promote_priority(&latest.sent_id(), latest.spec.priority).await.is_ok()
+            {
+                sent_priority = latest.spec.priority;
+            }
+        }
         // Each stream says anew that its words are over.
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.words_ended = false;
@@ -4309,8 +4334,9 @@ impl Calcifer {
                             link.cancel(&run.sent_id()).await?;
                             canceled = true;
                         }
-                        if run.spec.priority > sent_priority {
-                            let _ = link.promote_priority(&run.sent_id(), run.spec.priority).await;
+                        if run.spec.priority > sent_priority
+                            && link.promote_priority(&run.sent_id(), run.spec.priority).await.is_ok()
+                        {
                             sent_priority = run.spec.priority;
                         }
                         continue;
@@ -4448,27 +4474,34 @@ impl Calcifer {
                     }
                 }
                 Frame::Gpu(gpu) => {
-                    let gpus_changed = {
+                    let (gpus_changed, granted) = {
                         let mut live = lock(&self.live);
                         let live = live.entry(id.clone()).or_default();
                         let mut changed = false;
+                        let mut granted = false;
                         if gpu.state == "grant" {
                             let width = if gpu.width > 0 { gpu.width } else { u32::try_from(gpu.gpus.len()).unwrap_or(0) };
-                            if width > 0 { live.width = width; }
+                            if width > 0 {
+                                granted = live.width == 0;
+                                live.width = width;
+                            }
                             if !gpu.gpus.is_empty() && live.gpu_indices != gpu.gpus {
                                 live.gpu_indices = gpu.gpus.clone();
                                 changed = true;
+                                granted = true;
                             }
                         }
                         if let Some(clock) = live.clock.as_mut() {
                             clock.has_gpus();
                         }
-                        changed
+                        (changed, granted)
                     };
                     if gpus_changed {
                         self.machine_changed();
                     }
-                    self.not_waiting(id)
+                    if !self.not_waiting(id) && granted {
+                        let _ = self.events.send((id.clone(), Event::Waiting { reason: String::new(), gpus: None }));
+                    }
                 }
                 Frame::OutputTextDelta(delta) | Frame::ReasoningTextDelta(delta) => {
                     let thinking = delta.kind == ::api::machine::REASONING_TEXT_DELTA;

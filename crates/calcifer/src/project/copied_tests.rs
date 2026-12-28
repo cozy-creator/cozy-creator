@@ -619,7 +619,7 @@ async fn a_run_whose_folder_was_moved_is_sent_again() {
         let started = v1::RunState { id: id.to_string(), number: 1, state: "running".into(), starting_at_ms: at.unwrap_or(now), started_at_ms: now, ..Default::default() };
         let said = [v1::Event::State(started), v1::Event::Outcome(failed)].map(|event| Ok(v1::RunEvent { sequence: 1, at_ms: 1, event }));
         let said = futures_util::stream::iter(said);
-        api.calcifer.follow(&run, "local", said, &link, &Notify::new(), false, "running".into()).await.unwrap();
+        api.calcifer.follow(&run, "local", said, &link, &Notify::new(), false, "running".into(), run.spec.priority).await.unwrap();
         std::fs::rename(&moved, &root).ok();
         let run = store.run(id.as_str()).unwrap().unwrap();
         (run.state, run.attempt, store.record(&run).unwrap())

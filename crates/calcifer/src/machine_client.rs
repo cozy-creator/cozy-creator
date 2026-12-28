@@ -1057,7 +1057,8 @@ impl Machine {
     }
 
     /// Monotonically raises the priority of a queued/active run (`POST /v1/runs/{id}/priority`).
-    /// Tolerates `404` for older engines that do not yet expose this endpoint (`cl-1855`).
+    /// Tolerates `404` for older engines that do not yet expose this endpoint, while surfacing
+    /// `404 run_not_found` so callers do not treat a pre-admission race as delivered (`cl-1855`).
     pub(crate) async fn promote_priority(
         &self,
         id: &str,
@@ -1069,7 +1070,7 @@ impl Machine {
             .await
         {
             Ok(resp) => json(resp).await.map(Some),
-            Err(Error::Refused { status: 404, .. }) => Ok(None),
+            Err(Error::Refused { status: 404, error }) if error.code != "run_not_found" => Ok(None),
             Err(error) => Err(error),
         }
     }

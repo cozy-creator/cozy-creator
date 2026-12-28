@@ -793,9 +793,18 @@ pub(super) async fn enhance_asset(
     let cache_key = rewriting.cache_key().to_owned();
 
     let (outcome, _speculative_guard) = if asked.speculative {
+        let mut speculative_on: Vec<::api::calcifer::On> = asked
+            .on
+            .iter()
+            .filter(|on| !matches!(on, ::api::calcifer::On::New(_)))
+            .cloned()
+            .collect();
+        if speculative_on.contains(&::api::calcifer::On::Any) {
+            speculative_on.clear();
+        }
         let candidates = crate::placement::candidates(
             &api,
-            &crate::placement::Work::named(Some(&project.id), &asked.on),
+            &crate::placement::Work::named(Some(&project.id), &speculative_on),
         )
         .map_err(Refusal)?;
         let ready_machines: Vec<&str> = candidates
@@ -831,21 +840,20 @@ pub(super) async fn enhance_asset(
             model_key.clone(),
             Some(on_change),
         );
-        let turn = if claim.coalesced {
-            None
-        } else {
-            let acquired = tokio::select! {
-                biased;
-                _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
-                    return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
-                }
-                guard = claim.turn.clone().lock_owned() => guard,
-            };
-            if *claim.cancel_rx.borrow() {
+        // Wait until either an already-running waiter for this exact slot enters `in_flight`
+        // (so we coalesce without blocking on its held turn) OR we acquire the box turn after
+        // any superseded run finishes canceling — closing the coalesced turn-skip race (`cl-1855`).
+        let turn = tokio::select! {
+            biased;
+            _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
                 return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
             }
-            Some(Arc::new(acquired))
+            Ok(_) = claim.entered_rx.wait_for(|entered| *entered) => None,
+            guard = claim.turn.clone().lock_owned() => Some(Arc::new(guard)),
         };
+        if *claim.cancel_rx.borrow() {
+            return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+        }
         let phase_enhancer = api.enhancer.clone();
         let phase_project = project.id.clone();
         let phase_box = box_id.clone();

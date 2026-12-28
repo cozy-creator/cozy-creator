@@ -491,6 +491,7 @@ struct SpeculativeSlot {
     cache_key: String,
     waiters: usize,
     cancel_tx: watch::Sender<bool>,
+    entered_tx: watch::Sender<bool>,
     status: ::api::calcifer::project::EnhancingNow,
     on_change: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -500,7 +501,9 @@ struct SpeculativeSlot {
 pub(crate) struct SpeculativeClaim {
     pub(crate) generation: u64,
     pub(crate) cancel_rx: watch::Receiver<bool>,
+    pub(crate) entered_rx: watch::Receiver<bool>,
     pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
+    #[allow(dead_code)]
     pub(crate) coalesced: bool,
     pub(crate) guard: SpeculativeGuard,
 }
@@ -518,9 +521,13 @@ impl Drop for SpeculativeGuard {
         let on_change = {
             let mut slots = self.service.slots.lock().expect("enhancer slots lock");
             let Some(slot) = slots.get_mut(&self.key) else {
+                drop(slots);
+                self.service.prune_unused_turn(&self.key);
                 return;
             };
             if slot.generation != self.generation {
+                drop(slots);
+                self.service.prune_unused_turn(&self.key);
                 return;
             }
             slot.waiters = slot.waiters.saturating_sub(1);
@@ -530,6 +537,7 @@ impl Drop for SpeculativeGuard {
                 None
             }
         };
+        self.service.prune_unused_turn(&self.key);
         if let Some(cb) = on_change {
             cb();
         }
@@ -640,6 +648,7 @@ impl EnhancerService {
                 }
                 let generation = existing.generation;
                 let cancel_rx = existing.cancel_tx.subscribe();
+                let entered_rx = existing.entered_tx.subscribe();
                 let guard = SpeculativeGuard {
                     service: self.clone(),
                     key: key.clone(),
@@ -649,6 +658,7 @@ impl EnhancerService {
                     SpeculativeClaim {
                         generation,
                         cancel_rx,
+                        entered_rx,
                         turn,
                         coalesced: true,
                         guard,
@@ -659,6 +669,7 @@ impl EnhancerService {
             } else {
                 let generation = self.numbers.fetch_add(1, Ordering::Relaxed) + 1;
                 let (cancel_tx, cancel_rx) = watch::channel(false);
+                let (entered_tx, entered_rx) = watch::channel(false);
                 let notify = on_change.clone();
                 let old = slots.insert(
                     key.clone(),
@@ -667,6 +678,7 @@ impl EnhancerService {
                         cache_key,
                         waiters: 1,
                         cancel_tx,
+                        entered_tx,
                         status: ::api::calcifer::project::EnhancingNow {
                             phase: initial_phase.as_str().to_owned(),
                             rewriter_label,
@@ -685,6 +697,7 @@ impl EnhancerService {
                     SpeculativeClaim {
                         generation,
                         cancel_rx,
+                        entered_rx,
                         turn,
                         coalesced: false,
                         guard,
@@ -742,13 +755,36 @@ impl EnhancerService {
         }
     }
 
+    /// Prunes `(project_id, box_id)`'s per-box turn entry when no claim, waiter, or guard still
+    /// holds a reference to it so deleted boxes never accumulate entries in open projects (`cl-1855`).
+    fn prune_unused_turn(&self, key: &(String, String)) {
+        let mut turns = self.turns.lock().expect("enhancer turns lock");
+        if turns.get(key).is_some_and(|turn| Arc::strong_count(turn) == 1) {
+            turns.remove(key);
+        }
+    }
+
+    /// Signals coalesced waiters on any active speculative slot for `(project_id, raw_cache_key)`
+    /// that the slot's request has registered in `in_flight` (or hit cache) so they may join
+    /// immediately without waiting on the box turn (`cl-1855`).
+    fn mark_speculative_entered(&self, project_id: &str, raw_cache_key: &str) {
+        let slots = self.slots.lock().expect("enhancer slots lock");
+        for ((proj, _), slot) in slots.iter() {
+            if proj == project_id && slot.cache_key == raw_cache_key {
+                let _ = slot.entered_tx.send(true);
+            }
+        }
+    }
+
     /// Cancels and removes any active speculative enhancement slot for `(project_id, box_id)`
     /// (on prompt/tool/model edit, draft switch, box deletion, or explicit Cancel, `cl-1855`).
     pub(crate) fn cancel_box(&self, project_id: &str, box_id: &str) -> bool {
+        let key = (project_id.to_owned(), box_id.to_owned());
         let removed = {
             let mut slots = self.slots.lock().expect("enhancer slots lock");
-            slots.remove(&(project_id.to_owned(), box_id.to_owned()))
+            slots.remove(&key)
         };
+        self.prune_unused_turn(&key);
         let Some(slot) = removed else {
             return false;
         };
@@ -767,15 +803,16 @@ impl EnhancerService {
         box_id: &str,
         cache_key: &str,
     ) -> bool {
+        let key = (project_id.to_owned(), box_id.to_owned());
         let removed = {
             let mut slots = self.slots.lock().expect("enhancer slots lock");
-            let key = (project_id.to_owned(), box_id.to_owned());
             if slots.get(&key).is_some_and(|slot| slot.cache_key != cache_key) {
                 slots.remove(&key)
             } else {
                 None
             }
         };
+        self.prune_unused_turn(&key);
         let Some(slot) = removed else {
             return false;
         };
@@ -925,7 +962,8 @@ impl EnhancerService {
             return Ok(EnhanceOutcome::Off);
         }
 
-        let cache_key = owned(project, &cache_key);
+        let raw_cache_key = cache_key;
+        let cache_key = owned(project, &raw_cache_key);
         let reused = |hit: EnhancedResult| {
             EnhanceOutcome::Enhanced(EnhancedResult {
                 reused: true,
@@ -935,6 +973,7 @@ impl EnhancerService {
         };
         let hit = self.cache.lock().expect("enhancer cache lock").get(&cache_key).cloned();
         if let Some(hit) = hit.filter(|_| !force) {
+            self.mark_speculative_entered(project, &raw_cache_key);
             return Ok(reused(hit));
         }
 
@@ -985,6 +1024,7 @@ impl EnhancerService {
                     }
                 }
             };
+            self.mark_speculative_entered(project, &raw_cache_key);
             if let Some(handle) = promote {
                 handle.promote(priority);
             }
@@ -2721,12 +2761,28 @@ mod tests {
         );
         assert_eq!(svc.enhancing_for_project("proj-1").len(), 2);
 
-        // cancel_box cancels only the targeted box.
+        // cancel_box cancels only the targeted box, and dropping its claims prunes its unused turn entry.
         assert!(svc.cancel_box("proj-1", "box-immutable-id"));
         assert!(*claims[0].cancel_rx.borrow());
         assert!(*dup.cancel_rx.borrow());
         assert!(!*other_box.cancel_rx.borrow());
         assert_eq!(svc.enhancing_for_project("proj-1").len(), 1);
+        drop(claims);
+        drop(dup);
+        assert!(
+            !svc.turns
+                .lock()
+                .unwrap()
+                .contains_key(&("proj-1".into(), "box-immutable-id".into())),
+            "unused box turn entry must be pruned when all claims drop"
+        );
+        assert!(
+            svc.turns
+                .lock()
+                .unwrap()
+                .contains_key(&("proj-1".into(), "box-other-id".into())),
+            "active box turn entry must stay while its claim is alive"
+        );
 
         // Project lock (`forget`) cancels all remaining slots for that project.
         svc.forget("proj-1");
