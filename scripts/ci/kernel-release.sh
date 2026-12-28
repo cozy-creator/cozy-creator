@@ -115,6 +115,7 @@ plan() {
     done
     if [ -n "$units" ]; then
       for dir in "$units"/*/; do
+        [ -d "$dir" ] || continue # nothing had to be built
         [ -f "$dir/pin.meta" ] || fail "$dir has no pin.meta"
         meta=$(< "$dir/pin.meta")
         [ "$(sha "$dir$(cut -d'|' -f6 <<< "$meta")")" = "$(cut -d'|' -f7 <<< "$meta")" ] || fail "$dir isn't what was built"
