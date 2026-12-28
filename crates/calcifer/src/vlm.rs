@@ -707,7 +707,7 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line } = place;
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -731,6 +731,7 @@ pub(crate) async fn run_json_call(
             priority > ::api::machine::Priority::Batch,
             cancel,
             in_line,
+            turn,
         )
         .await?;
         asked.result_value().await
@@ -795,6 +796,7 @@ async fn ask_calcifer_run(
         req.allow_rent,
         req.cancel,
         None,
+        None,
     )
     .await
 }
@@ -816,6 +818,7 @@ async fn submit_internal_run(
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
+    turn: Option<crate::enhance::Turn>,
 ) -> Result<Asked, Error> {
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
@@ -896,15 +899,16 @@ async fn submit_internal_run(
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("vlm-{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
-        let (owner, ask) = (api.clone(), ask.clone());
+        let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default()); }
             let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
-            Ok::<_, Error>((submitted, guard))
+            // Dropped in this order: canceled first, then the turn goes on.
+            Ok::<_, Error>((submitted, guard, turn))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
-        let (submitted, guard) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
+        let (submitted, guard, _) = submitting.await.map_err(|e| Error::internal("vlm_submit", e.to_string()))??;
         // It's in line, or can't be before its machine is ready.
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {

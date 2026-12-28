@@ -302,6 +302,44 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     });
 }
 
+/// Let go in the very moment its run is recorded, a rewrite made ahead is canceled before it's the box's next one's turn: that one would
+/// find a busy machine, be put off, and nobody asks again.
+#[test]
+fn a_rewrite_let_go_as_its_run_is_recorded_is_canceled_before_the_next_ones_turn() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        qwen4_weighs(&api);
+        has_qwen4(&api);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let mut before = vec![];
+        for _ in 0..10 {
+            let mut told = api.calcifer.subscribe();
+            let typed = super::vlm_routes::enhance_asset(
+                State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            );
+            let typed = tokio::spawn(async move { typed.await.map_or_else(|refusal| format!("{:?}", refusal.0), |said| said.0.to_string()) });
+            let recorded = async {
+                loop {
+                    let (id, _) = told.recv().await.unwrap();
+                    if !before.contains(&id) && store.run(id.as_str()).unwrap().is_some_and(|run| run.target.contains("prompt-enhancer/enhance")) {
+                        return id;
+                    }
+                }
+            };
+            let run = tokio::time::timeout(Duration::from_secs(60), recorded).await.expect("no run was recorded");
+            typed.abort();
+            let turn = project.ahead.lock().unwrap()["Shot"].clone();
+            let _turn = tokio::time::timeout(Duration::from_secs(60), turn.lock()).await.expect("its turn never ends");
+            assert!(store.run(run.as_str()).unwrap().unwrap().cancel_requested, "not canceled, after {} that were", before.len());
+            before.push(run);
+        }
+    });
+}
+
 /// `cozy route` sends the user's own words, so the router reads what a text box they mention says.
 #[test]
 fn cozy_route_still_reads_the_text_boxes_its_prompt_mentions() {

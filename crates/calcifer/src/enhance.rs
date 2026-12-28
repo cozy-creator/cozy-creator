@@ -205,6 +205,9 @@ impl Rewriting {
     }
 }
 
+/// A box's turn to have its prompt rewritten ahead (`Project::ahead`).
+pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 /// Where a rewrite's run goes, and who waits for it.
 #[derive(Default)]
 pub(crate) struct Place {
@@ -218,6 +221,8 @@ pub(crate) struct Place {
     pub cancel: Option<watch::Receiver<bool>>,
     /// Dropped once a run for it is in line, this one's or an earlier one's, or can't be yet as its machine is made ready: who waits for that hears it.
     pub in_line: Option<oneshot::Sender<()>>,
+    /// Kept until its run can be canceled, also when who asked is gone as the run is recorded: the box's next one counts it as stopping then.
+    pub turn: Option<Turn>,
 }
 
 #[derive(Default)]
