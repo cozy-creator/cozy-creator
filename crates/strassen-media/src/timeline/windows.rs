@@ -476,9 +476,14 @@ impl Timeline {
         }
 
         // 2. Audio Bed Bus + V2 Mix Overlay Bus sweep with double-audio suppression.
+        // Mirrors `prepare_shot_inputs` (auto-enabling `hear_source_audio = true` under an
+        // overlapping `feed_to_model` audio track unless explicitly `Some(false)`) and MiniMax-H3's
+        // wire defaults (`GenerateInput.generate_audio = true`, `EditInput.generate_audio = false`).
         let is_suppressed = |shot: &Shot, a: u32, b: u32| -> bool {
-            shot.hear_source_audio == Some(true)
-                && shot.generate_audio == Some(false)
+            shot.hear_source_audio != Some(false)
+                && !shot
+                    .generate_audio
+                    .unwrap_or(!edit_plates.contains_key(&shot.id))
                 && unmuted_fed_audio
                     .iter()
                     .any(|&(as_, ae)| as_ <= a && b <= ae)
