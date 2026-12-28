@@ -49,6 +49,8 @@ mod owed_tests;
 #[cfg(test)]
 mod picture_size_tests;
 #[cfg(test)]
+mod timeline_kept_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod web_seed_tests;
