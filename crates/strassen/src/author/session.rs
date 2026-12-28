@@ -25,7 +25,9 @@ use crate::author::net::{AuthorError, AuthorResult};
 use crate::author::pipeline::{
     ComputeHost, ComputeOutcome, RequestSpec, compile_plan_for_with_policy,
 };
+use crate::author::saved_chats::{self, Chat, Left};
 use crate::author::weights::{AdapterOverlay, CheckpointWeightStore};
+use crate::exec::copies_ahead;
 use crate::exec::cuda_backend::attention::{build_plans, cached_attentions};
 use crate::exec::cuda_backend::{CudaExecBackend, LiveBackendConfig, LiveBackendStats, step_bytes};
 use crate::exec::expert_slots::{ExpertFit, ExpertFitted, ExpertLayer, ExpertLimits, SlotLayers};
@@ -42,7 +44,7 @@ use crate::exec::planner::{
     resident_step_bytes,
 };
 use crate::exec::tensor_store::{
-    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding,
+    BoundExecOutput, DeviceTensorId, DeviceTensorStore, ExecInput, ExecOutputBinding, InRam,
     SliceUndoRegion, StateSlot, StateSlotId,
 };
 use crate::engine::Engine;
@@ -1170,10 +1172,7 @@ impl AuthorSession {
             if bytes > limit {
                 return None;
             }
-            let deficit = budget
-                .used_bytes()
-                .saturating_add(bytes)
-                .saturating_sub(limit);
+            let deficit = bytes.saturating_sub(budget.remaining_bytes());
             if deficit == 0 {
                 return self.tensor_store().reserve_snapshot(bytes);
             }
@@ -1472,19 +1471,17 @@ impl AuthorSession {
         Ok(changed)
     }
 
-    /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): experts that wait
-    /// to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
+    /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): chats of models that aren't
+    /// on the card, experts that wait to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
     pub(super) fn give_back_idle(&mut self) {
-        // Whether they were saved, failed or were stopped.
-        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
-            self.note_earlier_points();
-        }
+        self.forget_ended_messages();
         let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
         let owed = || ram.owed_bytes().0;
         let asked = owed();
         if asked == 0 {
             return;
         }
+        ram.gave_back(saved_chats::drop_saved_chats(owed()));
         let before = self.backend.expert_bytes_in_ram();
         self.backend.drop_waiting_experts();
         ram.gave_back((before - self.backend.expert_bytes_in_ram()) as usize);
@@ -1622,6 +1619,7 @@ impl AuthorSession {
         query: &LlmPrefixQuery,
     ) -> Option<(usize, ModelState<DeviceTensorId>)> {
         self.release_forgotten();
+        self.take_saved_chats();
         let found = self.llm_prefix_cache.lookup_best(query)?;
         self.backend.left_behind.extend(found.1.values().map(DeviceTensorId::id));
         Some(found)
@@ -1637,11 +1635,133 @@ impl AuthorSession {
         }
     }
 
+    /// What tells apart the weights that this session's saved chats were read with ([`CheckpointWeightStore::content`]). `None` if they have
+    /// others by now, as between a LoRA's change and its binding: then nothing says whose the chats are.
+    fn bound_content(&self) -> Option<[u8; 32]> {
+        let store = self.weights.as_ref()?;
+        let content = store.content()?;
+        ((store.revision(), store.adapter_digest()) == self.weights_revision_pair()).then_some(content)
+    }
+
+    /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
+    /// that RAM has no room for is dropped, as it can be read again.
+    fn leave_saved_chats(&mut self, bytes: u64) {
+        self.forget_ended_messages();
+        // The ranks of a gang have to keep a chat together, or lose it together.
+        let whole = self.backend.process_group().is_none();
+        let Some(weights) = (whole && !self.llm_prefix_cache.is_empty()).then(|| self.bound_content()).flatten() else {
+            // Nobody could tell later whose they are.
+            return self.clear_llm_prefix_cache();
+        };
+        let began = std::time::Instant::now();
+        let earlier = self.llm_prefix_cache.only_in_earlier_points(&self.saved_later);
+        let store = self.backend.tensor_store();
+        let entries = self.llm_prefix_cache.take_until(bytes, |tensor| store.idle_bytes_on_device(tensor));
+        let copied = entries.iter().flat_map(|entry| entry.state.values()).filter(|tensor| store.has_copy(tensor));
+        let copied: BTreeSet<u64> = copied.map(DeviceTensorId::id).collect();
+        let mut tensors: BTreeMap<u64, InRam> = BTreeMap::new();
+        // With room for only some, those used last are the likeliest to be asked on, and earlier points the least.
+        let (points, latest): (Vec<_>, Vec<_>) = entries.iter().rev().partition(|entry| entry.state.values().any(|tensor| earlier.contains(&tensor.id())));
+        for tensor in latest.into_iter().chain(points).flat_map(|entry| entry.state.values()) {
+            if !tensors.contains_key(&tensor.id())
+                && let Some(in_ram) = self.backend.take_to_ram(tensor)
+            {
+                tensors.insert(tensor.id(), in_ram);
+            }
+        }
+        let mut chats = Vec::new();
+        for (mut entry, tokens) in entries.into_iter().zip((0..=u64::MAX).rev()) {
+            let state = std::mem::take(&mut entry.state);
+            let stuck: Vec<_> = state.values().filter(|tensor| !tensors.contains_key(&tensor.id())).cloned().collect();
+            self.release_saved(&stuck);
+            let budget = self.backend.tensor_store().host_ram_budget();
+            let earlier = state.values().any(|tensor| earlier.contains(&tensor.id()));
+            if stuck.is_empty() && let Some(kept) = InRam::tokens(self.backend.engine(), &entry.tokens, budget, !earlier) {
+                // They're in the locked RAM only from here on.
+                std::hint::black_box(&mut entry.tokens).fill(0);
+                std::hint::black_box(&entry.tokens);
+                entry.tokens = Vec::new();
+                tensors.insert(tokens, kept);
+                let Ok(state) = state.map(|tensor| Ok::<_, std::convert::Infallible>(tensor.id()));
+                chats.push(Chat { entry, tokens, state, earlier });
+            }
+        }
+        self.note_earlier_points();
+        let mib = tensors.values().map(InRam::len).sum::<usize>() >> 20;
+        tracing::info!(chats = chats.len(), mib, tensors = tensors.len(), copied_before = copied.len(), took_ms = began.elapsed().as_millis(), "saved chats left the card for RAM");
+        saved_chats::leave(Left { weights, chats, tensors });
+    }
+
+    /// Copies one more tensor of its saved chats into RAM, while nothing waits: the model needn't stay for that when another one needs the
+    /// card. The chat used last comes first. Says whether there was one.
+    pub fn copy_chats_ahead(&mut self) -> bool {
+        let store = self.backend.tensor_store();
+        if self.backend.process_group().is_some() || store.host_ram_budget().owed_bytes().0 > 0 {
+            return false;
+        }
+        self.forget_ended_messages();
+        let store = self.backend.tensor_store();
+        let entries = self.llm_prefix_cache.latest_first().into_iter().filter(|entry| !saved_chats::is_gone(entry));
+        let next = entries.flat_map(|entry| entry.state.values().map(move |tensor| (entry, tensor))).find(|(_, tensor)| store.wants_copy(tensor));
+        let Some((entry, tensor)) = next.map(|(entry, tensor)| (entry, tensor.clone())) else {
+            return self.backend.tensor_store_mut().drop_an_old_copy();
+        };
+        saved_chats::make_way();
+        // Those of a chat that has gone on since aren't worth their room any more, and the new ones may need it.
+        let copied = self.backend.copy_ahead(&tensor) || self.backend.tensor_store_mut().drop_an_old_copy();
+        if copied && saved_chats::is_gone(entry) {
+            // Its project was locked meanwhile.
+            copies_ahead::free(usize::MAX);
+        }
+        copied
+    }
+
+    /// Those that this session left, or an earlier one with the same weights.
+    fn take_saved_chats(&mut self) {
+        // Nor can one rank have a chat that the others don't.
+        if saved_chats::is_empty() || self.backend.process_group().is_some() {
+            return;
+        }
+        let Some(weights) = self.bound_content() else { return };
+        let (weights_revision, adapter_digest) = self.weights_revision_pair();
+        for Left { mut chats, mut tensors, .. } in saved_chats::take(&weights) {
+            for chat in &mut chats {
+                chat.entry.tokens = tensors.remove(&chat.tokens).map_or_else(Vec::new, |kept| kept.as_tokens());
+            }
+            let store = self.backend.tensor_store_mut();
+            let tensors: BTreeMap<u64, DeviceTensorId> = tensors.into_iter().filter_map(|(id, tensor)| Some((id, store.put_in_ram(tensor).ok()?))).collect();
+            tracing::info!("{} saved chats are back with their model", chats.len());
+            for Chat { mut entry, state, .. } in chats {
+                let tokens = entry.saves();
+                let mut held = Vec::new();
+                let state = state.map(|id| {
+                    let tensor = tensors.get(id).ok_or(())?;
+                    self.retain_saved(tensor, tokens).map_err(drop)?;
+                    held.push(tensor.clone());
+                    Ok::<_, ()>(tensor.clone())
+                });
+                let Ok(state) = state else {
+                    self.release_saved(&held);
+                    continue;
+                };
+                (entry.state, entry.weights_revision, entry.adapter_digest) = (state, weights_revision, adapter_digest);
+                self.store_llm_prefix(entry);
+            }
+            tensors.values().for_each(|tensor| drop(self.backend.release_tensor(tensor)));
+        }
+    }
+
     pub(crate) fn store_llm_prefix(&mut self, entry: CachedPrefixEntry) {
         let budget = self.backend.engine().vram_budget_bytes();
         let max_bytes = if budget > 0 { budget / 2 } else { u64::MAX };
         let evicted = self.llm_prefix_cache.insert(entry, max_bytes);
-        self.release_saved(&evicted);
+        if self.backend.process_group().is_some() {
+            self.release_saved(&evicted);
+        } else {
+            for replaced in &evicted {
+                let _ = self.backend.release_replaced(replaced);
+            }
+        }
         self.note_earlier_points();
     }
 
@@ -1651,6 +1771,13 @@ impl AuthorSession {
         self.saved_later.push(SavedLater { message, end, alive: Arc::downgrade(&alive) });
         self.note_earlier_points();
         alive
+    }
+
+    /// Whether they were saved, failed or were stopped: the points they went on from are earlier ones only if a later one was saved.
+    fn forget_ended_messages(&mut self) {
+        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
+            self.note_earlier_points();
+        }
     }
 
     /// Of a chat that has been saved again since, the earlier point leaves RAM before another chat's only one.
@@ -1671,15 +1798,9 @@ impl AuthorSession {
         }
     }
 
-    fn clear_llm_prefix_cache_reporting(&mut self) -> bool {
-        let had_entries = !self.llm_prefix_cache.is_empty();
+    pub fn clear_llm_prefix_cache(&mut self) {
         let evicted = self.llm_prefix_cache.drain_all();
         self.release_saved(&evicted);
-        had_entries
-    }
-
-    pub fn clear_llm_prefix_cache(&mut self) {
-        let _ = self.clear_llm_prefix_cache_reporting();
     }
 
     /// Evict every cached LLM prefix entry belonging to `project` (exact scope match or
@@ -1694,6 +1815,7 @@ impl AuthorSession {
         drop(evicted_reusable);
         let (removed, evicted) = self.llm_prefix_cache.forget_scope(project);
         self.release_saved(&evicted);
+        while self.backend.tensor_store_mut().drop_an_old_copy() {}
         removed
     }
 
@@ -1959,7 +2081,7 @@ impl AuthorSession {
 
     /// Drain in-flight work and release ephemeral arena and staging buffers (also evicts pinned weights).
     pub fn drain_ephemeral(&mut self) {
-        self.clear_llm_prefix_cache();
+        self.leave_saved_chats(u64::MAX);
         self.clear_reusable_cache();
         self.forget_fits();
         self.backend.drain_and_release_ephemeral();
@@ -1967,9 +2089,9 @@ impl AuthorSession {
 
     /// Retire idle execution storage up to `target` bytes:
     /// - For `target == usize::MAX`, performs a full [`Self::drain_ephemeral`].
-    /// - For finite `target > 0`, trims backend scratch first, clears `llm_prefix_cache` if
-    ///   `target` remains unsatisfied, evicts cold pinned weights only for the remaining
-    ///   shortfall, and clears `fits` whenever prefixes or pinned weights evict.
+    /// - For finite `target > 0`, trims backend scratch first, then has saved chats leave for RAM,
+    ///   evicts cold pinned weights only for the remaining shortfall, and clears `fits` whenever
+    ///   prefixes or pinned weights leave.
     ///
     /// Only the GPU memory manager (`varena`) can credit physical slabs once retirement fences
     /// have completed.
@@ -1989,10 +2111,10 @@ impl AuthorSession {
         let mut prefixes_evicted = false;
         if remaining > 0 {
             let tensors_before = self.tensor_store().resident_tensor_bytes() as usize;
-            let had_prefixes = self.clear_llm_prefix_cache_reporting();
+            self.leave_saved_chats(remaining as u64);
             let tensors_retired = tensors_before
                 .saturating_sub(self.tensor_store().resident_tensor_bytes() as usize);
-            prefixes_evicted = had_prefixes || tensors_retired > 0;
+            prefixes_evicted = tensors_retired > 0;
             remaining = remaining.saturating_sub(tensors_retired);
         }
 
@@ -2159,6 +2281,9 @@ impl AuthorSession {
     /// What a request held can leave the card now, a plan that lacked RAM may be tried again, and the fits of graphs
     /// whose plans are gone go.
     fn forget_request(&mut self) {
+        // Their project was locked while this session ran.
+        let gone = self.llm_prefix_cache.drop_those(saved_chats::is_gone);
+        self.release_saved(&gone);
         self.backend.running.clear();
         self.backend.left_behind.clear();
         self.backend.model_fits = false;
@@ -2657,8 +2782,10 @@ impl AuthorSession {
 
 impl Drop for AuthorSession {
     fn drop(&mut self) {
+        self.leave_saved_chats(u64::MAX);
         self.clear_llm_prefix_cache();
         self.clear_reusable_cache();
+        copies_ahead::drop_all_of(self.tensor_store().store_id());
     }
 }
 
@@ -3043,6 +3170,21 @@ mod tests {
             assert_eq!(session.stats().host_ram_tier_bytes, BLOCK);
             assert_eq!([&earlier, &latest, &other].map(|saved| session.tensor_store().has(saved)), kept, "{leaving} leave");
             assert!(session.tensor_store().has(&running));
+        }
+    }
+
+    /// Nor that of a chat whose model isn't on the card. A later point takes it, whether it leaves alone or with its model.
+    #[test]
+    fn an_earlier_point_takes_no_place_of_another_models_chat() {
+        static KEPT: std::sync::Mutex<Option<varena::PinnedHostReservation>> = std::sync::Mutex::new(None);
+        for (is_earlier, its_model_leaves) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut session, _, [saved, ..], ram) = two_saved_chats(1);
+            *KEPT.lock().unwrap() = ram.try_reserve_spare(BLOCK as usize, false);
+            ram.gives_way(|_| KEPT.lock().unwrap().take().map_or(0, |kept| kept.bytes()));
+            let store = session.backend_mut().tensor_store_and_engine_mut().0;
+            store.set_earlier_points(is_earlier.then_some(saved.id()).into_iter().collect());
+            let stays = if its_model_leaves { session.backend_mut().take_to_ram(&saved).is_none() } else { store.evict_to_host_ram_cpu(&saved).is_err() };
+            assert_eq!((stays, KEPT.lock().unwrap().is_some()), (is_earlier, is_earlier), "{its_model_leaves}");
         }
     }
 

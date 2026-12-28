@@ -344,6 +344,11 @@ impl<T> Default for ModelState<T> {
 }
 
 impl<T> ModelState<T> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn of_one(value: T) -> Self {
+        Self { target: State { cap: 0, kept: BTreeMap::from([((0, KEYS), (Keep::Latest, value))]) }, head: None }
+    }
+
     pub(crate) fn values(&self) -> impl Iterator<Item = &T> {
         let head = self.head.iter().flat_map(|h| h.state.values().chain([&h.carry]));
         self.target.values().chain(head)

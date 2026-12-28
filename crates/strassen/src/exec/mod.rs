@@ -8,6 +8,7 @@
 
 pub mod adapter_cache;
 mod cancel;
+pub(crate) mod copies_ahead;
 pub mod check;
 pub mod cost_profile;
 pub mod cuda_backend;
