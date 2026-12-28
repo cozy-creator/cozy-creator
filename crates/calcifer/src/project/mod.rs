@@ -5362,6 +5362,8 @@ const HELD_UP: std::time::Duration = std::time::Duration::from_secs(1);
 /// What a send refused for a machine that went meanwhile says (`Machines::reach`): the job is placed again (cl-920), this many times.
 pub(crate) const GONE: [&str; 3] = ["machine_ended", "machine_name_ended", "machine_ending"];
 const PLACED_AGAIN: u32 = 3;
+/// A shot of a video's timeline that no film came of, and no error of its own.
+const UNMADE: &str = "shot_unmade";
 
 /// Job `key` as its machines `on` quote it: the function its tool `with` names, with `made`'s choices, its package read with nothing
 /// done on any machine for it (`Host::foreseen`, cl-1115: a quote never acts); else why not. The walk's quote, `fit`'s estimate and a
@@ -7889,6 +7891,13 @@ impl Walk {
                     let _ = self.folder().update_walk(|walk| walk.leaves(&key, Left::Canceled));
                     Ok(())
                 }
+                // No machine took a shot of it: it's still owed, and has its turn again. Else its box is gone, or says already why it isn't made.
+                Err(error) if error.code == UNMADE => {
+                    if self.folder().walk_now()?.walk.asks.iter().any(|ask| ask.takes.iter().any(|take| take.key == key)) {
+                        self.project.walker.lock().expect("walker lock").again.insert(key.clone());
+                    }
+                    Ok(())
+                }
                 other => other,
             };
         }
@@ -9117,6 +9126,9 @@ impl Walk {
                     // As every take lands: its film is listed in the write that takes it off the walk.
                     match self.land_owed(&shot_key, &ended).await {
                         Ok(Some(coming)) => self.arrived_owed(&run.id, Some(coming)).await?,
+                        Ok(None) if self.folder().reading_lock(|lock| lock.asset(&name_clone).is_none_or(|held| held.films.iter().all(|film| film.id != shot_key)))? => {
+                            return Err(Error::new(Kind::Unavailable, UNMADE, "A shot of it wasn't made."));
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             self.folder().update_walk(|walk| walk.over(&shot_key))?;
@@ -9738,7 +9750,12 @@ impl Walk {
         let mut again = false;
         self.folder().update_walk(|walk| {
             let owed: BTreeSet<&String> = walk.walk.asks.iter().map(|ask| &ask.id).collect();
-            let Some(take) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && owed.contains(&pending.ask)).and_then(|pending| pending.take.as_mut()) else { return };
+            let Some(pending) = walk.pending.get_mut(key).filter(|pending| !pending.stopped && owed.contains(&pending.ask)) else { return };
+            let take = match pending.version.of_shot {
+                Some(_) => walk.walk.asks.iter_mut().flat_map(|ask| &mut ask.takes).find(|take| take.key == pending.job),
+                None => pending.take.as_deref_mut(),
+            };
+            let Some(take) = take else { return };
             take.roomless += 1;
             again = walk.owe_again(key);
         })?;

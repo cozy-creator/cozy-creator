@@ -546,7 +546,7 @@ pub(super) fn shots_now(timeline: &Timeline, order: &[String], doc: &Doc, lock: 
         let turbo = shot.turbo.map_or_else(|| node("turbo"), Value::Bool);
         let steps = if turbo == true { Value::Null } else { node("steps") };
         let inputs = format::digest(&json!({
-            "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "plate": edit_plate(timeline, shot), "edit": shot.edit_mode,
+            "made": doc.assets[i].made, "words": blind, "reads": reads, "refs": refs, "goes_on": goes_on, "plate": edit_plate(timeline, shot), "edit": shot.edit_mode,
             "quality": shot.quality.clone().map_or_else(|| node("quality"), Value::String), "turbo": turbo, "steps": steps, "aspect_ratio": node("aspect_ratio"), "seed": shot.seed,
             "hears": shot.hear_source_audio.map_or_else(|| node("hear_source_audio"), Value::Bool), "sounds": shot.generate_audio.map_or_else(|| node("generate_audio"), Value::Bool),
         }));

@@ -318,3 +318,52 @@ fn a_film_is_no_take_of_a_box_that_has_none() {
         api.down().await.unwrap();
     });
 }
+
+/// What a box is made with counts for its shots: with a LoRA all of them are to be made, and without it the films of before play again.
+#[test]
+fn a_lora_or_another_model_asks_for_new_films() {
+    if without_ffmpeg() { return }
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let film = Film::of(root.path()).await;
+        film.renders().await;
+        film.makes(1).await;
+        film.makes(2).await;
+        film.lands(1).await;
+        for (lora, suits) in [(json!([{"ref": "fog", "strength": 0.5}]), false), (Value::Null, true)] {
+            film.asks(Method::PATCH, "assets/Movie", json!({"fields": {"lora": lora}})).await;
+            assert_eq!(film.shown().await.iter().map(|(_, _, suits)| *suits).collect::<Vec<_>>(), [suits, suits], "{lora}");
+        }
+        film.api.down().await.unwrap();
+    });
+}
+
+/// The rental that a shot was to go to never comes: nothing was made, the shots after it aren't sent, and the video is still owed.
+#[test]
+fn a_shot_no_machine_took_leaves_its_video_owed() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        // Still booting, so what's sent there waits.
+        let (api, project, _) = plain_tests::stage(root.path()).await;
+        let made = json!({"name": "Movie", "exact": true, "kind": "video", "fields": {}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+        let at = served(&api, &project).await;
+        let film = Film { api: api.clone(), project: project.clone(), told: Default::default(), clip: PathBuf::new(), at };
+        let mut plan = two_shots();
+        plan["shots"][1]["prompt"] = json!("Gulls in the light of <s1:last>.");
+        film.saves(plan).await;
+        film.renders().await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = async { while store.run_by_number(1).unwrap().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("the first shot is sent");
+        api.calcifer.machine_ended("rental", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+        let back = async { while !project.folder.walk_now().unwrap().pending.is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), back).await.expect("its run is over");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let walk = project.folder.walk_now().unwrap();
+        assert_eq!(walk.walk.asks.iter().map(|ask| ask.takes.len()).collect::<Vec<_>>(), [1], "the video is owed: {:?}", project.jobs.board().ended);
+        assert_eq!(film.runs().await, 1, "the second shot was sent though the first isn't there");
+        assert!(project.folder.lock().unwrap().asset("Movie").is_none_or(|held| held.failed.is_none()));
+        api.down().await.unwrap();
+    });
+}
