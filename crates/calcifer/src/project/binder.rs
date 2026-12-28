@@ -1712,11 +1712,10 @@ impl<'a> Binder<'a> {
                     .collect::<Vec<_>>()
             });
 
-            // Strip any missing/deleted mentions recorded from Original cleanly without touching
-            // valid semantic `<id>` or native `<Picture N>` / `<imageN>` tags.
-            let cleaned_text = if state.missing_keys.is_empty() {
-                text.to_owned()
-            } else {
+            // Strip any missing/deleted mentions recorded from Original AND normalize versioned
+            // aliases (e.g. `<hero.v1>` -> `<hero.1>`) so Stage 3 tag expansion matches canonical
+            // reference keys cleanly without touching native `<Picture N>` / `<imageN>` tags.
+            let cleaned_text = {
                 let missing_keys = &state.missing_keys;
                 let toks = tokenize_prompt_mentions(text, &mut |inner| {
                     if native_image_label(inner) || self.tag(inner) {
@@ -1735,6 +1734,16 @@ impl<'a> Binder<'a> {
                         )
                     {
                         return PromptAction::Strip;
+                    }
+                    if mention.version.is_some() {
+                        let canonical = format!(
+                            "<{}{}>",
+                            mention.written_prefix(),
+                            mention.spelled(resolved_name)
+                        );
+                        if canonical != format!("<{inner}>") {
+                            return PromptAction::Words(canonical);
+                        }
                     }
                     PromptAction::Keep
                 });
@@ -6496,14 +6505,14 @@ mod tests {
 
         let h3_raw = bind_raw(&h3_call).expect("bind_raw must succeed on project box");
         let h3_raw_text = h3_raw.payload["prompt"]["text"].as_str().unwrap();
-        assert_eq!(h3_raw_text, "Continue from <Shot.1> walking past at dusk.");
+        assert_eq!(h3_raw_text, "Continue from <self> walking past at dusk.");
         assert!(!h3_raw_text.contains("subject_definitions:"));
         assert!(h3_raw.warnings.iter().any(|w| w.contains("leftover_field")));
 
         let h3_direct = bind(&h3_call).expect("direct bind must still apply Stage 2B wrapping");
         let h3_direct_text = h3_direct.payload["prompt"]["text"].as_str().unwrap();
         assert!(
-            h3_direct_text.starts_with("subject_definitions:\n- <Shot.1>: edit\n\ndetailed_description:\n[Shot 1] "),
+            h3_direct_text.starts_with("subject_definitions:\n- <self>: edit\n\ndetailed_description:\n[Shot 1] "),
             "unexpected direct H3 text: {h3_direct_text}"
         );
 
@@ -6515,7 +6524,7 @@ mod tests {
         let asked_typed = crate::enhance::typed_words(&h3_raw.payload, &h3_sent.payload);
         assert_eq!(
             asked_typed.get("prompt").map(String::as_str),
-            Some("Continue from <Shot.1> walking past at dusk."),
+            Some("Continue from <self> walking past at dusk."),
             "AskedPrompt.typed must stay unwrapped, not Stage 2B H3Sections"
         );
 
