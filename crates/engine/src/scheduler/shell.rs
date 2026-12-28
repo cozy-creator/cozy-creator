@@ -1058,6 +1058,7 @@ enum InboxMsg {
     },
     EvictIdle {
         why: &'static str,
+        keep: BTreeSet<String>,
         reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
     ReleaseHostRam {
@@ -1684,7 +1685,7 @@ impl NodeScheduler {
     #[cfg(all(test, target_os = "linux"))]
     fn evict_idle_workers_with_liveness(&self, sample_interval: Duration, liveness_floor: Duration) -> u32 {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { why: "test", reply }).is_err() { return 0; }
+        if self.inbox.send(InboxMsg::EvictIdle { why: "test", keep: BTreeSet::new(), reply }).is_err() { return 0; }
         let liveness = RpcLivenessCtx {
             on_liveness: None,
             parent_paused: None,
@@ -1719,15 +1720,16 @@ impl NodeScheduler {
         matches!(self.release_constructions_outcome(pid, constructions, "test"), SchedulerReleaseOutcome::Confirmed)
     }
 
-    pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str) -> BTreeMap<PhysicalGpuId, Vec<String>> {
+    /// Has each idle worker let go of its models but those in `keep`, and waits for its answer.
+    pub(crate) fn evict_idle_workers_confirmed(&self, why: &'static str, keep: &BTreeSet<String>) -> BTreeMap<PhysicalGpuId, Vec<String>> {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { why, reply }).is_err() { return BTreeMap::new(); }
+        if self.inbox.send(InboxMsg::EvictIdle { why, keep: keep.clone(), reply }).is_err() { return BTreeMap::new(); }
         rx.recv().map_or_else(|_| BTreeMap::new(), |pending| self.confirm_unloads(pending))
     }
 
     #[cfg(test)]
     pub(crate) fn evict_idle_workers(&self) -> u32 {
-        self.evict_idle_workers_confirmed("test").len() as u32
+        self.evict_idle_workers_confirmed("test", &BTreeSet::new()).len() as u32
     }
 
     /// Has the worker idle the longest let go of the models that hold the computer's RAM, and waits for its answer. None
@@ -2708,7 +2710,7 @@ impl Reactor {
                     let waiting = self.core.kept_off_idle_gpus().into_iter().map(|job| (job, waits(&job))).collect();
                     let _ = reply.send(ShortOfRam { waiting, running });
                 }
-                InboxMsg::EvictIdle { why, reply } => {
+                InboxMsg::EvictIdle { why, keep, reply } => {
                     let mut pending = Vec::new();
                     for (_, g) in self.idle_gpus() {
                         let Some(w) = self.workers.get(&g) else { continue };
@@ -2719,7 +2721,7 @@ impl Reactor {
                         set.extend(self.leases.resident_constructions(&owner));
                         set.extend(self.leases.unloading_constructions(&owner));
                         set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
-                        let loaded: Vec<String> = set.into_iter().collect();
+                        let loaded: Vec<String> = set.into_iter().filter(|name| !keep.contains(name)).collect();
                         if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true, why) {
                             pending.push(confirm);
                         }

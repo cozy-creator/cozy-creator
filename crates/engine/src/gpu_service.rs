@@ -3197,10 +3197,7 @@ impl Pool {
             .filter(|member| member.level >= Level::Host)
             .filter_map(|member| member.plan.as_ref().map(|plan| plan.construction.clone()))
             .collect();
-        self.end_idle_executors(|worker| {
-            !worker.loaded.keys().any(|construction| members.contains(construction))
-        });
-        let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
+        self.let_go_of_idle("the machine is idle", &members);
     }
 
     /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
@@ -7141,13 +7138,20 @@ impl Pool {
     /// Refresh live NVML free-VRAM telemetry and wake `NodeScheduler` for every idle GPU after
     /// `evict_idle()` completes (updating ONLY `nvml_free` and clearing stale reclaimable/warm
     /// residency on confirmed evictions without overwriting newer worker residency reports).
-    fn refresh_idle_gpus_after_evict(&self, confirmed_gpus: &BTreeMap<PhysicalGpuId, Vec<String>>) {
+    fn refresh_idle_gpus_after_evict(&self, confirmed_gpus: &BTreeMap<PhysicalGpuId, Vec<String>>, keep: &BTreeSet<String>) {
+        let on = self.scheduler.gpu_status_overlays();
         for o in self.scheduler.gpu_occupancy() {
             if o.out_of_service || o.busy || o.worker_incarnation == 0 {
                 continue;
             }
             let ord = o.ordinal as usize;
-            let was_confirmed = confirmed_gpus.contains_key(&o.gpu);
+            let released = confirmed_gpus.get(&o.gpu);
+            let kept = released.and_then(|_| on.get(&o.gpu)).is_some_and(|on| on.warm_models.iter().any(|name| keep.contains(name)));
+            if let (Some(released), true) = (released, kept) {
+                let stay = on[&o.gpu].warm_models.iter().filter(|name| !released.contains(name)).cloned().collect();
+                self.scheduler.update_warm_models(o.gpu.clone(), o.worker_incarnation, stay);
+            }
+            let was_confirmed = released.is_some() && !kept;
             let fresh_free = self
                 .devices
                 .get(ord)
@@ -7168,7 +7172,24 @@ impl Pool {
     /// terminates idle deviceless workers without disturbing active foreground runs.
     pub(crate) fn evict_idle(&self) -> io::Result<api::machine::Evicted> {
         self.halt_all_ahead();
-        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed("asked to evict what is idle");
+        let evicted_executors = self.let_go_of_idle("asked to evict what is idle", &BTreeSet::new());
+        let active_runs: BTreeSet<RunKey> = self
+            .scheduler
+            .gpu_occupancy()
+            .into_iter()
+            .filter_map(|o| o.busy.then_some(o.run_key).flatten())
+            .collect();
+        Ok(api::machine::Evicted {
+            evicted_executors,
+            evicted_daemons: 0,
+            active_runs: active_runs.len() as u32,
+        })
+    }
+
+    /// The idle workers let go of their models but those in `keep`, and the idle processes without a GPU that hold none of
+    /// those end. How many did.
+    fn let_go_of_idle(&self, why: &'static str, keep: &BTreeSet<String>) -> u32 {
+        let confirmed_gpus = self.scheduler.evict_idle_workers_confirmed(why, keep);
         let mut evicted_executors = confirmed_gpus.len() as u32;
         for o in self.scheduler.gpu_occupancy().into_iter().filter(|o| !o.out_of_service) {
             let Some(released) = confirmed_gpus.get(&o.gpu) else {
@@ -7177,11 +7198,12 @@ impl Pool {
             if !o.busy {
                 if let Some(pid) = o.worker_pid {
                     if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
-                        entry.constructions.clear();
+                        entry.constructions.retain(|name, _| keep.contains(name));
                     }
                 }
-                self.levels.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
-                self.resident_accounting.lock().unwrap().retain(|key, _| key.start != o.ordinal as usize);
+                let stays = |key: &ConstructionLaneKey| key.start != o.ordinal as usize || keep.contains(&key.construction);
+                self.levels.lock().unwrap().retain(|key, _| stays(key));
+                self.resident_accounting.lock().unwrap().retain(|key, _| stays(key));
             } else {
                 // `Command::Release`'s `ResidencyReport` may have already woken `NodeScheduler`
                 // and dispatched a queued run onto this GPU before `evict_idle_workers_confirmed`
@@ -7215,24 +7237,11 @@ impl Pool {
                 });
             }
         }
-        let victims: Vec<StandaloneWorker> =
-            self.deviceless.lock().unwrap().drain(..).collect();
-        for worker in victims {
-            self.terminate_standalone(worker);
+        while self.end_idle_deviceless(|worker| !worker.loaded.keys().any(|name| keep.contains(name))) {
             evicted_executors = evicted_executors.saturating_add(1);
         }
-        self.refresh_idle_gpus_after_evict(&confirmed_gpus);
-        let active_runs: BTreeSet<RunKey> = self
-            .scheduler
-            .gpu_occupancy()
-            .into_iter()
-            .filter_map(|o| o.busy.then_some(o.run_key).flatten())
-            .collect();
-        Ok(api::machine::Evicted {
-            evicted_executors,
-            evicted_daemons: 0,
-            active_runs: active_runs.len() as u32,
-        })
+        self.refresh_idle_gpus_after_evict(&confirmed_gpus, keep);
+        evicted_executors
     }
 
     /// Retires idle permanent native workers (respawning them cleanly at incremented incarnations
@@ -12841,6 +12850,31 @@ mod option_b_pool_tests {
         sp.ignore_release.lock().unwrap().remove(&g1);
         pool.evict_idle().expect("final evict");
         assert_eq!(lease_counts(&writer), (0, 0));
+
+        // An idle machine lets go of its models, but not of one that is kept warm (cl-1880).
+        run_on("r-k1", "model-a", &ba.sha256, 2 * GIB, &g0);
+        run_on("r-k2", "model-b", &bb.sha256, 3 * GIB, &g0);
+        run_on("r-k3", "model-gpu1", &bg1.sha256, 3 * GIB, &g1);
+        let keep = |level: Option<Level>| {
+            let held = catalog.resolve("88888888888888888888888888888888").unwrap();
+            let mut plan = Plan { id: "p-kept".into(), construction: "model-a".into(), executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(), entrypoint: "generate".into(), slots: vec![], sources: vec![], unbound: BTreeMap::new(), degree: 1 };
+            plan.bind_native_executor(held.record.native_executor.as_ref()).unwrap();
+            pool.set_members("u", level.map(|level| Member::new(held, Some(plan), level, None, None)).into_iter().collect());
+        };
+        let goes = || {
+            let before = sp.released.lock().unwrap().len();
+            pool.release_idle();
+            pool.scheduler().caught_up();
+            sp.released.lock().unwrap()[before..].iter().flat_map(|(_, names)| names.clone()).collect::<BTreeSet<_>>()
+        };
+        let level = |name: &str| pool.level(name);
+        keep(Some(Level::Gpu));
+        assert_eq!(goes(), BTreeSet::from(["model-b".to_owned(), "model-gpu1".to_owned()]));
+        assert_eq!((level("model-a"), level("model-b"), level("model-gpu1")), (Some(Level::Gpu), None, None));
+        assert_eq!(pool.tracked_resident_bytes_on(0, None), 2 * GIB);
+        keep(None);
+        assert_eq!(goes(), BTreeSet::from(["model-a".to_owned()]));
+        assert_eq!((level("model-a"), lease_counts(&writer)), (None, (0, 0)));
 
         // (d) An idle model goes for the little that's missing only while the other card runs something: what others miss, and on a
         // rented machine, where nothing is kept for others, what the run grew by.
