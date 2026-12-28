@@ -31,7 +31,9 @@ export function RecentlyDeleted() {
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<DeletedItem[]>()
   const [failed, setFailed] = useState(false)
-  const [busy, setBusy] = useState<string>()
+  const [busy, setBusy] = useState(false)
+  /** What's asked about before it goes for good. */
+  const [asked, setAsked] = useState<DeletedItem[]>()
   const held = useRef<HTMLDivElement>(null)
   const button = useRef<HTMLButtonElement>(null)
   // Every edit moves the history, whoever made it, so an open list is read again after it.
@@ -49,6 +51,7 @@ export function RecentlyDeleted() {
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: an edit since is why it reads again
   useEffect(() => {
+    setAsked(undefined)
     if (open) void read()
   }, [open, read, entries])
 
@@ -61,21 +64,31 @@ export function RecentlyDeleted() {
     return () => window.removeEventListener("pointerdown", away)
   }, [open])
 
-  const act = async (id: string, what: string, go: () => Promise<unknown>) => {
-    setBusy(id)
+  const act = async (what: string, go: () => Promise<unknown>) => {
+    setBusy(true)
     try {
       await go()
     } catch (error) {
       say(what, error, { project: project ?? undefined })
     }
-    setBusy(undefined)
-    await read()
   }
-  const restore = (item: DeletedItem) =>
-    act(item.id, `Couldn't bring back ${called(item)}`, async () => {
+  const settle = async () => {
+    setAsked(undefined)
+    await read()
+    setBusy(false)
+  }
+  const restore = async (item: DeletedItem) => {
+    await act(`Couldn't bring back ${called(item)}`, async () => {
       const back = await client.restoreDeleted(project!, item.id, { edit: crypto.randomUUID(), action: crypto.randomUUID() })
       if (back.was) say(`${back.was} is back as ${back.name}, as there's another ${back.was} now.`, undefined, { project: project ?? undefined })
     })
+    await settle()
+  }
+  /** Each by its own id, so only what was listed goes. */
+  const forget = async (items: DeletedItem[]) => {
+    for (const item of items) await act(`Couldn't delete ${called(item)} for good`, () => client.forgetDeleted(project!, item.id))
+    await settle()
+  }
 
   if (!project) return null
   return (
@@ -86,6 +99,7 @@ export function RecentlyDeleted() {
         if (event.key === "Enter" || event.key === " ") return event.stopPropagation()
         if (!open || event.key !== "Escape") return
         event.stopPropagation()
+        if (asked) return setAsked(undefined)
         setOpen(false)
         button.current?.focus()
       }}
@@ -99,11 +113,22 @@ export function RecentlyDeleted() {
             <header>
               <b>Recently deleted</b>
               {!!items?.length && (
-                <button type="button" disabled={busy !== undefined} onClick={() => act("all", "Couldn't delete them for good", () => client.forgetDeleted(project))}>
+                <button type="button" disabled={busy} onClick={() => setAsked(items)}>
                   Delete all now
                 </button>
               )}
             </header>
+            {asked && (
+              <div className="gone-ask" role="alertdialog" aria-label="Delete for good">
+                <p>Delete {asked.length === 1 ? called(asked[0]) : `all ${asked.length}`} for good? {asked.length === 1 ? "It" : "They"} can't be brought back after that.</p>
+                <button type="button" autoFocus disabled={busy} onClick={() => setAsked(undefined)}>
+                  Keep
+                </button>
+                <button type="button" className="gone-now" disabled={busy} onClick={() => forget(asked)}>
+                  Delete for good
+                </button>
+              </div>
+            )}
             {failed && <p>Couldn't read what was deleted.</p>}
             {!failed && items && !items.length && <p>Nothing. What you delete waits here before it's gone for good.</p>}
             {items?.map((item) => (
@@ -117,11 +142,11 @@ export function RecentlyDeleted() {
                     {[item.take === undefined || item.take === null ? item.takes > 1 && `${item.takes} takes` : false, since(Date.now() - item.at_ms), item.gone_ms ? leftWords((item.gone_ms - Date.now()) / 1000) : false].filter(Boolean).join(" · ")}
                   </span>
                 </div>
-                <button type="button" className="gone-back" disabled={busy !== undefined} aria-label={`Bring back ${called(item)}`} onClick={() => restore(item)}>
+                <button type="button" className="gone-back" disabled={busy} aria-label={`Bring back ${called(item)}`} onClick={() => restore(item)}>
                   Bring back
                 </button>
-                <button type="button" className="gone-now" disabled={busy !== undefined} aria-label={`Delete ${called(item)} now`} title="Delete now, for good" onClick={() => act(item.id, `Couldn't delete ${called(item)} for good`, () => client.forgetDeleted(project, item.id))}>
-                  <Icon name="close" />
+                <button type="button" className="gone-now" disabled={busy} aria-label={`Delete ${called(item)} now`} onClick={() => setAsked([item])}>
+                  Delete now
                 </button>
               </div>
             ))}

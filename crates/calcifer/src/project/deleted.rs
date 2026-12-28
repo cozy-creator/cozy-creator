@@ -53,6 +53,11 @@ fn words(back: &Boxed) -> Option<String> {
     (!said.is_empty()).then(|| said.chars().take(SHOWN).collect())
 }
 
+/// Names a deletion with the takes it holds, so that what's deleted for good is what was shown.
+fn shown_id(of: &Deletion, takes: usize) -> String {
+    format!("{}.{takes}", of.id)
+}
+
 /// Everything deleted that's still there, newest first.
 fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
     let now = now_ms();
@@ -77,7 +82,7 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                     let approved = format::approved_file(back.get("approved"), lock);
                     let file = approved.or_else(|| held.and_then(|held| held.versions.iter().rev().find_map(Version::main).cloned().or_else(|| held.held.clone())));
                     let takes = held.map_or(0, |held| held.versions.len() as u32);
-                    DeletedItem { id: of.id.clone(), name: back.name.clone(), take: None, noun: None, at_ms, gone_ms: Some(at_ms + purge::window_ms()), file, takes, words: words(back) }
+                    DeletedItem { id: shown_id(&of, held.map_or(0, |held| held.on_record().count())), name: back.name.clone(), take: None, noun: None, at_ms, gone_ms: Some(at_ms + purge::window_ms()), file, takes, words: words(back) }
                 }
                 Gone::Take { name, id, number, noun } => {
                     let (held, take) = set_aside(lock, name, id, *number)?;
@@ -85,7 +90,7 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
                         return None;
                     }
                     let name = written.get(&held.name).map(|held| held.name.clone())?;
-                    DeletedItem { id: of.id.clone(), name, take: Some(take.number), noun: Some(noun.clone()), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
+                    DeletedItem { id: shown_id(&of, 1), name, take: Some(take.number), noun: Some(noun.clone()), at_ms: of.at_ms, gone_ms: None, file: take.main().cloned(), takes: 1, words: None }
                 }
             };
             Some(There { of, item })
@@ -95,9 +100,11 @@ fn there(folder: &Folder, written: &Written, lock: &Lock) -> Vec<There> {
     found
 }
 
+/// The deletion that `id` named when it was listed, with what it holds now.
 fn one(folder: &Folder, id: &str) -> Result<There, Error> {
     let (written, lock) = (folder.written()?, folder.lock()?);
-    there(folder, &written, &lock).into_iter().find(|there| there.item.id == id).ok_or_else(|| Error::new(Kind::NotFound, "deleted_unknown", "That isn't among what was deleted any more: it's back, or gone for good."))
+    let named = |there: &There| id.rsplit_once('.').is_some_and(|(of, _)| of == there.of.id);
+    there(folder, &written, &lock).into_iter().find(named).ok_or_else(|| Error::new(Kind::NotFound, "deleted_unknown", "That isn't among what was deleted any more: it's back, or gone for good."))
 }
 
 /// `GET /v1/projects/{id}/deleted`.
@@ -114,7 +121,8 @@ pub(super) async fn restore(State(api): State<Arc<Api>>, Path((id, item)): Path<
     let restored = folder.act(|| {
         let There { of, item } = one(folder, &item)?;
         let restored = match of.gone {
-            Gone::Box { mut back, card } => {
+            Gone::Box { back, card } => {
+                let mut back = history::documented(folder, back)?;
                 let was = back.name.clone();
                 let written = folder.written()?;
                 back.name = folder.reading_lock(|lock| format::free_of(|name| written.find(name).is_some(), lock, &was))?;
@@ -125,7 +133,7 @@ pub(super) async fn restore(State(api): State<Arc<Api>>, Path((id, item)): Path<
                 Restored { was: (name != was).then_some(was), name, take: None }
             }
             Gone::Take { .. } => {
-                history::bring_take_back(&api, &project, &item.id)?;
+                history::bring_take_back(&api, &project, &of.id)?;
                 Restored { name: item.name, was: None, take: item.take }
             }
         };
@@ -140,32 +148,27 @@ pub(super) async fn restore(State(api): State<Arc<Api>>, Path((id, item)): Path<
     Ok(Json(restored))
 }
 
-/// `DELETE /v1/projects/{id}/deleted/{item}`: gone for good now, not when its time ends.
+/// `DELETE /v1/projects/{id}/deleted/{item}`: gone for good now, not when its time ends. Only as it was listed: out of the history, and the purge takes
+/// its files next, but for those something else still holds.
 pub(super) async fn delete(State(api): State<Arc<Api>>, Path((id, item)): Path<(String, String)>) -> Result<StatusCode, Refusal> {
-    forget(&api, &id, |folder| one(folder, &item).map(|there| vec![there]))
-}
-
-/// `DELETE /v1/projects/{id}/deleted`: all of it.
-pub(super) async fn clear(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<StatusCode, Refusal> {
-    forget(&api, &id, |folder| Ok(there(folder, &folder.written()?, &folder.lock()?)))
-}
-
-/// As if the time of each had ended: out of the history, and the purge takes their files next, but for those something else still holds.
-fn forget(api: &Arc<Api>, id: &str, which: impl FnOnce(&Folder) -> Result<Vec<There>, Error>) -> Result<StatusCode, Refusal> {
-    let project = api.projects.get(api, id)?;
+    let project = api.projects.get(&api, &id)?;
     let folder = &project.folder;
     let ended = now_ms() - purge::window_ms() - 1;
     let entries = folder.act(|| {
-        let items = which(folder)?;
-        folder.update_lock(|lock| {
-            for There { of, item } in &items {
-                match &of.gone {
-                    Gone::Box { back, .. } => lock.end(&back.name, &back.id, ended),
-                    Gone::Take { .. } => lock.end_take(&item.name, item.take.unwrap_or_default(), ended),
-                }
-            }
+        let There { of, item: is } = one(folder, &item)?;
+        if is.id != item {
+            return Err(Error::new(Kind::Conflict, "deleted_changed", format!("{} has another take since you looked, so nothing was deleted.", is.name)));
+        }
+        let lock = folder.lock()?;
+        // A box's row waits for such a render by itself (`purge`); a take's has no box any more to be known by.
+        if is.take.is_some() && lock.asset(&is.name).is_some_and(|held| purge::Used::of(folder, &lock).uses(held)) {
+            return Err(Error::new(Kind::Conflict, "deleted_in_use", format!("A render that waits or runs may still read {}. Delete it once that's over.", is.name)));
+        }
+        folder.update_lock(|lock| match &of.gone {
+            Gone::Box { back, .. } => lock.end(&back.name, &back.id, ended),
+            Gone::Take { .. } => lock.end_take(&is.name, is.take.unwrap_or_default(), ended),
         })?;
-        history::without(folder, &items.iter().map(|there| there.of.id.as_str()).collect::<Vec<_>>())
+        history::without(folder, &of.gone)
     });
     history::committed(folder, Some(entries.map_err(Refusal)?));
     purge::deleted(&project.id, now_ms());

@@ -4,7 +4,11 @@ use std::sync::Arc;
 use api::calcifer::project::{Deleted, Restored};
 use serde_json::{Value, json};
 
-use super::{Project, folder::TOMBSTONE, now_ms, plain_tests, purge};
+use super::{
+    Project,
+    folder::{Ask, Files, TOMBSTONE, Take, Version},
+    now_ms, plain_tests, purge,
+};
 
 struct Page {
     http: reqwest::Client,
@@ -35,6 +39,25 @@ impl Page {
         let (status, text) = (said.status(), said.text().await.unwrap());
         assert!(status.is_success(), "{method} {path}: {status} {text}");
         text
+    }
+
+    /// The status of an ask that may be refused, and what it says.
+    async fn tried(&self, method: &str, path: &str) -> (u16, String) {
+        let said = self.http.request(method.parse().unwrap(), format!("{}/{path}", self.at)).json(&json!({})).send().await.unwrap();
+        (said.status().as_u16(), said.text().await.unwrap())
+    }
+
+    /// Whether the files of what's gone for good are off the disk now, by `file`'s; purged twice, as the second forgets the rows the first emptied.
+    fn purged(&self, file: &std::path::Path) -> bool {
+        for _ in 0..2 {
+            purge::purge(&self.project.folder, now_ms(), &[]).unwrap();
+        }
+        !file.exists()
+    }
+
+    fn file(&self, sha256: &str) -> std::path::PathBuf {
+        let folder = &self.project.folder;
+        folder.path(&folder.lock().unwrap().files[sha256].path).unwrap()
     }
 
     async fn deleted(&self) -> Deleted {
@@ -115,7 +138,9 @@ async fn a_take_comes_back_and_goes_for_good_when_told() {
         page.ask("DELETE", &format!("assets/{name}"), Value::Null).await;
     }
     assert_eq!(page.deleted().await.items.len(), 3);
-    page.ask("DELETE", "deleted", Value::Null).await;
+    for item in page.deleted().await.items {
+        page.ask("DELETE", &format!("deleted/{}", item.id), Value::Null).await;
+    }
     assert!(page.deleted().await.items.is_empty());
     purged();
     assert!(!file.exists());
@@ -125,4 +150,98 @@ async fn a_take_comes_back_and_goes_for_good_when_told() {
     assert!(!page.ask("GET", "history", Value::Null).await.contains("Deleted"), "Undo has nothing to bring back");
     let left: Vec<_> = folder.lock().unwrap().assets.iter().filter(|(key, held)| key.contains(TOMBSTONE) && held.holds()).map(|(key, _)| key.clone()).collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// "Delete now" takes what was shown and nothing else: not an older box that had the same name, not a neighbour from the same edit, and nothing at all
+/// once a take has come to it since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_now_takes_only_what_was_shown() {
+    let root = tempfile::tempdir().unwrap();
+    let (page, face) = Page::open(root.path()).await;
+    let file = page.file(&face);
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    page.ask("POST", "assets", json!({"name": "Performer", "exact": true, "kind": "text", "fields": {"text": "Another one"}})).await;
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    let listed = page.deleted().await.items;
+    assert_eq!(listed.iter().map(|item| (item.takes, item.file.is_some())).collect::<Vec<_>>(), [(0, false), (1, true)], "the empty one shows nothing of the other's");
+    page.ask("DELETE", &format!("deleted/{}", listed[0].id), Value::Null).await;
+    assert!(!page.purged(&file));
+    page.restore(&listed[1].id).await;
+    assert_eq!(page.sees("Performer").unwrap().1, 1);
+
+    // Three in one edit, and a page that still has the list from before the first went.
+    for name in ["Ann", "Bea", "Cleo"] {
+        page.ask("POST", "assets", json!({"name": name, "exact": true, "kind": "text", "fields": {"text": name}})).await;
+    }
+    for name in ["Ann", "Bea", "Cleo"] {
+        let said = page.http.delete(format!("{}/assets/{name}", page.at)).header("cozy-edit", "all three").send().await.unwrap();
+        assert!(said.status().is_success());
+    }
+    let listed = page.deleted().await.items;
+    let of = |name: &str| listed.iter().find(|item| item.name == name).unwrap().id.clone();
+    page.ask("DELETE", &format!("deleted/{}", of("Ann")), Value::Null).await;
+    page.ask("DELETE", &format!("deleted/{}", of("Bea")), Value::Null).await;
+    assert_eq!(page.deleted().await.items.iter().map(|item| (item.name.as_str(), item.id.clone())).collect::<Vec<_>>(), [("Cleo", of("Cleo"))]);
+    assert_eq!(page.tried("DELETE", &format!("deleted/{}", of("Bea"))).await.0, 404);
+
+    // A render of it was still going, and lands on it.
+    page.ask("DELETE", "assets/Performer", Value::Null).await;
+    let was = page.deleted().await.items.into_iter().find(|item| item.name == "Performer").unwrap();
+    let id = page.project.folder.lock().unwrap().deleted_box("Performer", "").unwrap().id.clone();
+    let late = Version { id: super::new_key(), number: 2, files: Files::from([("image".into(), face.clone())]), ..Default::default() };
+    page.project.folder.update_lock(|lock| lock.list_deleted("Performer", &id, "image", late)).unwrap();
+    let (status, said) = page.tried("DELETE", &format!("deleted/{}", was.id)).await;
+    assert!(status == 409 && said.contains("deleted_changed"), "{status} {said}");
+    let is = page.deleted().await.items.into_iter().find(|item| item.name == "Performer").unwrap();
+    assert_eq!(is.takes, 2);
+    assert!(!page.purged(&file));
+    page.ask("DELETE", &format!("deleted/{}", is.id), Value::Null).await;
+    assert!(page.purged(&file));
+}
+
+/// What was deleted for good never comes back: not by Redo of a restore that was undone, nor by an older deletion of it, by Undo or in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleted_for_good_never_comes_back() {
+    for undone in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (page, face) = Page::open(root.path()).await;
+        let file = page.file(&face);
+        page.ask("DELETE", "assets/Performer", Value::Null).await;
+        page.restore(&page.deleted().await.items[0].id).await;
+        match undone {
+            true => page.ask("POST", "history/undo", json!({})).await,
+            false => page.ask("DELETE", "assets/Performer", Value::Null).await,
+        };
+        page.ask("DELETE", &format!("deleted/{}", page.deleted().await.items[0].id), Value::Null).await;
+        assert!(page.purged(&file));
+        for step in ["redo", "undo", "undo", "undo", "redo", "redo", "redo"] {
+            page.tried("POST", &format!("history/{step}")).await;
+            assert_eq!(page.sees("Performer"), None, "{step}, undone: {undone}");
+            assert!(page.deleted().await.items.iter().all(|item| item.name != "Performer"), "{step}, undone: {undone}");
+        }
+    }
+}
+
+/// A render that waits still reads the take: it's not deleted under it, and that's said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_take_that_a_waiting_render_reads_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let (page, face) = Page::open(root.path()).await;
+    let (folder, file) = (&page.project.folder, page.file(&face));
+    page.ask("POST", "assets", json!({"name": "Boat", "exact": true, "tool": "p-h3-image/generate", "fields": {"prompt": "A boat beside <Performer.1>."}})).await;
+    let (digest, snapshot) = folder.written().unwrap().snapshot();
+    let take = Take { key: super::new_key(), asset: "Boat".into(), number: 1, ..Default::default() };
+    folder.act(|| {
+        folder.keep_snapshot(&digest, &snapshot)?;
+        folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "waits".into(), digest: digest.clone(), takes: vec![take.clone()], ..Default::default() }))
+    }).unwrap();
+    page.ask("DELETE", "assets/Performer/versions/1", Value::Null).await;
+    let item = page.deleted().await.items.remove(0);
+    let (status, said) = page.tried("DELETE", &format!("deleted/{}", item.id)).await;
+    assert!(status == 409 && said.contains("deleted_in_use"), "{status} {said}");
+    assert!(!page.purged(&file));
+    assert_eq!(page.deleted().await.items, [item.clone()]);
+    folder.update_walk(|walk| walk.walk.asks.clear()).unwrap();
+    page.ask("DELETE", &format!("deleted/{}", item.id), Value::Null).await;
+    assert!(page.purged(&file));
 }

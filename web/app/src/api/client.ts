@@ -870,9 +870,9 @@ export class Client {
     return this.write("POST", `${project(id)}/deleted/${encodeURIComponent(item)}`, {}, undefined, write)
   }
 
-  /** One of them gone for good now, or all. */
-  async forgetDeleted(id: string, item?: string): Promise<void> {
-    await this.send(`${project(id)}/deleted${item ? `/${encodeURIComponent(item)}` : ""}`, { method: "DELETE" })
+  /** One of them gone for good now, if it's still as it was listed. */
+  async forgetDeleted(id: string, item: string): Promise<void> {
+    await this.send(`${project(id)}/deleted/${encodeURIComponent(item)}`, { method: "DELETE" })
   }
 
   /** What can be dropped on a canvas: installed tools only (`cozy/edit`, local code, built-in Strassen/LLM packages, and installed `.wasm` packages). */

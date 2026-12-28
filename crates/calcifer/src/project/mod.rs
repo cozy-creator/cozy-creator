@@ -440,7 +440,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/history", get(history::list))
         .route("/v1/projects/{id}/history/undo", post(history::undo))
         .route("/v1/projects/{id}/history/redo", post(history::redo))
-        .route("/v1/projects/{id}/deleted", get(deleted::list).delete(deleted::clear))
+        .route("/v1/projects/{id}/deleted", get(deleted::list))
         .route("/v1/projects/{id}/deleted/{item}", post(deleted::restore).delete(deleted::delete))
         .route_layer(axum::middleware::from_fn(history::record))
         // Outside the history's: a write answered again is no edit of its own.

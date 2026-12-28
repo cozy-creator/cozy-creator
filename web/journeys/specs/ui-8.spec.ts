@@ -67,10 +67,27 @@ test("UI-8: a deleted box is found under Recently deleted and brought back, what
     await page.getByRole("button", { name: "Recently deleted" }).click()
     await expect(list(page).getByText("lamp", { exact: true })).toBeVisible()
 
-    // 4. Deleted now, it's gone from the list and its file from the project.
-    await list(page).getByRole("button", { name: "Delete lamp now" }).click()
+    // 4. "Delete now" asks first, and "Keep" leaves it.
+    const now = list(page).getByRole("button", { name: "Delete lamp now" })
+    const question = page.getByRole("alertdialog", { name: "Delete for good" })
+    await now.click()
+    await expect(question).toContainText("Delete lamp for good?")
+    await shots.snap(page, "asked")
+    await question.getByRole("button", { name: "Keep" }).click()
+    await expect(question).toBeHidden()
+    await expect(list(page).getByText("lamp", { exact: true })).toBeVisible()
+
+    // 5. Told so, it's gone from the list, and nothing brings it back: Redo would have, as step 3 undid bringing it back.
+    await now.click()
+    await question.getByRole("button", { name: "Delete for good" }).click()
     await expect(list(page)).toContainText("Nothing.")
     await shots.snap(page, "gone")
+    await page.keyboard.press("Escape")
+    await expect(list(page)).toBeHidden()
+    await page.keyboard.press("Control+Shift+Z")
+    await page.getByRole("button", { name: "Recently deleted" }).click()
+    await expect(list(page)).toContainText("Nothing.")
+    expect(there("lamp")).toBe(false)
     health.assertClean("ui-8")
   } finally {
     proj.cleanup()

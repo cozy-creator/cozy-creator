@@ -382,7 +382,7 @@ fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
 
 /// What the renders on record of a project still use: each reads the project as it was asked.
 #[derive(Default)]
-struct Used {
+pub(super) struct Used {
     /// Something of them can't be told, so it may be any box.
     any: bool,
     /// The boxes they read, by id, and by name key for one that has none.
@@ -394,7 +394,7 @@ struct Used {
 }
 
 impl Used {
-    fn of(folder: &Folder, lock: &Lock) -> Self {
+    pub(super) fn of(folder: &Folder, lock: &Lock) -> Self {
         let mut used = Self { runs: lock.walk.runs.keys().copied().collect(), ..Self::default() };
         // What a run on its way makes is its box's, and what it reads is its render's.
         used.boxes.extend(lock.pending.values().map(|pending| pending.box_id.clone()).filter(|id| !id.is_empty()));
@@ -439,7 +439,7 @@ impl Used {
         true
     }
 
-    fn uses(&self, held: &super::folder::Asset) -> bool {
+    pub(super) fn uses(&self, held: &super::folder::Asset) -> bool {
         let key = if held.id.is_empty() { graph::name_key(&held.name) } else { held.id.clone() };
         self.any || self.boxes.contains(&key) || held.files().any(|file| self.files.contains(file)) || held.on_record().any(|version| version.run.is_some_and(|run| self.runs.contains(&run)))
     }

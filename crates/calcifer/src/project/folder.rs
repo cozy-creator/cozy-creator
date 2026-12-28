@@ -1358,7 +1358,7 @@ impl Lock {
 
     /// Deleted box `id`, `name` until then, is past bringing back, as if deleted at `ended`: the purge takes its files next.
     pub(crate) fn end(&mut self, name: &str, id: &str, ended: i64) {
-        if let Some(row) = self.buried(name, id, |_| true).cloned().and_then(|at| self.assets.get_mut(&at)) {
+        if let Some(row) = self.buried(name, id, |held| held.id == id).cloned().and_then(|at| self.assets.get_mut(&at)) {
             row.deleted_ms = Some(ended);
         }
     }
@@ -1390,7 +1390,8 @@ impl Lock {
             rows.filter(|((was, _), _, held)| its(was, held) && wanted(held)).max_by_key(|((_, count), ..)| count.parse::<u32>().unwrap_or(0)).map(|(_, at, _)| at)
         };
         let its = if id.is_empty() { None } else { latest(&|_, held| held.id == id) };
-        its.or_else(|| latest(&|was, _| was == key))
+        // A deleted name is free again, so another box's row can have it: it counts only where one of the two has no id.
+        its.or_else(|| latest(&|was, held| was == key && (id.is_empty() || held.id.is_empty())))
     }
 
     /// The row a delete of box `id` set aside under `name`, the latest; none for a box with no id (nothing says it's the same box).
