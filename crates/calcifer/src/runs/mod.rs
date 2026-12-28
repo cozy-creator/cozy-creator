@@ -3444,6 +3444,75 @@ pub(crate) mod tests {
         });
     }
 
+    /// The Hub isn't asked about what a person named themselves: a model or LoRA of their own, a file, another place's address, a package of
+    /// their own. Not as a box opens, its render is estimated or sent, and not beside a public LoRA, which it's still asked about.
+    #[test]
+    fn the_hub_is_asked_only_about_its_own() {
+        const MARK: &str = "annaschmidt";
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let heard = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let hears = heard.clone();
+            let hub = axum::Router::new().fallback(move |request: axum::extract::Request| async move {
+                let (parts, body) = request.into_parts();
+                let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                hears.lock().unwrap().push(format!("{} {} {:?} {}", parts.method, parts.uri, parts.headers, String::from_utf8_lossy(&body)));
+                (axum::http::StatusCode::NOT_FOUND, axum::Json(serde_json::json!({"error": {"code": "not_found", "message": "nothing"}})))
+            });
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
+            tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
+
+            let api = calcifer_in(dir.path(), cfg.hub_url.clone());
+            let (api, base, film) = film_of(api, dir.path()).await;
+            let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let hubs = format!("http://{}/v1", listen.local_addr().unwrap());
+            let routes = crate::hub::routes().with_state(api.clone());
+            tokio::spawn(async move { axum::serve(listen, routes).await.unwrap() });
+            let wasm = dir.path().join("module.wasm");
+            std::fs::write(&wasm, crate::toolbox::tests::sample_wasm()).unwrap();
+            std::fs::write(dir.path().join("interface.json"), crate::toolbox::tests::sample_interface().to_string()).unwrap();
+            let own = format!("{MARK}/filter");
+            let installs = serde_json::json!({"package": own, "version": "0.3.0", "summary": "hers", "path": wasm});
+            crate::toolbox::install_package(axum::extract::State(api.clone()), Ok(axum::body::Bytes::from(installs.to_string()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
+            up(&api, dir.path(), "rental");
+
+            let client = reqwest::Client::new();
+            let names = [
+                format!("local/{MARK}-lora"), format!("LOCAL/{MARK}"), format!("hf://{MARK}/lora/model.safetensors"), format!("civitai://models/{MARK}"),
+                format!("/home/{MARK}/lora.safetensors"), format!("C:\\{MARK}\\lora.safetensors"), format!("object://sha256:{MARK}"), format!("https://{MARK}.example/lora.safetensors"),
+            ];
+            let looks = |what: &str, name: &str| client.get(format!("{hubs}/{what}/{}", name.bytes().map(|b| format!("%{b:02X}")).collect::<String>())).send();
+            for name in &names {
+                let answer = looks("models", name).await.unwrap();
+                assert!(answer.status().is_client_error(), "{name}: {}", answer.status());
+            }
+            let shown: serde_json::Value = client.get(format!("{hubs}/packages/{own}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(shown["latest_release"], "0.3.0", "{shown}");
+            let other = super::target::published(&api, &super::hub(&api, ""), &format!("{own}/apply@0.2.0"), None, false).await.map(drop).unwrap_err();
+            assert_eq!(other.message, format!("{own} is here in version 0.3.0, which you installed from a file, not in 0.2.0."));
+            for typed in names.iter().map(String::as_str).chain([&*format!("hf://{MARK}"), &*format!("~/{MARK}")]) {
+                let query = reqwest::Url::parse_with_params(&format!("{hubs}/models"), [("q", typed)]).unwrap();
+                let found: serde_json::Value = client.get(query).send().await.unwrap().json().await.unwrap();
+                assert_eq!(found["models"], serde_json::json!([]), "{typed}: {found}");
+            }
+            for lora in &names[..3] {
+                let ask = RunRequest {
+                    target: "flux.3-klein/image".into(), on: vec![super::On::Machine("rental".into())], project: Some(film.clone()), no_enhance: true,
+                    input: serde_json::json!({"prompt": MARK}).as_object().cloned(), loras: vec![lora.clone(), "acme/public@1.0".into()], ..Default::default()
+                };
+                let _ = super::estimate_asked(&api, lora, &ask, Default::default()).await;
+                let _ = client.post(format!("{base}/v1/projects/{film}/runs/submit")).header("idempotency-key", lora.as_str()).json(&ask).send().await.unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let heard = heard.lock().unwrap().clone();
+            assert!(heard.iter().any(|asked| asked.contains("acme/public")), "{heard:?}");
+            let marked: Vec<_> = heard.iter().filter(|asked| asked.to_ascii_lowercase().contains(MARK)).collect();
+            assert!(marked.is_empty(), "{marked:#?}");
+            api.down().await.unwrap();
+        });
+    }
+
     /// A rental that ends while a segment's film is still coming here over a slow line takes that segment with it and no other: the run ends
     /// with the film that's here, the last segment's too, or makes that segment again on another machine.
     #[test]

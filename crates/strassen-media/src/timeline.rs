@@ -1,6 +1,5 @@
 //! Canonical `video_timeline` v2 schema, v1 -> v2 upgrade, structural validation,
-//! topological DAG scheduling, 5-tier cycle elimination, H3 frame-grid planning,
-//! and multi-track FFmpeg assembly (`cl-1845`).
+//! topological DAG scheduling, H3 frame-grid planning, and multi-track FFmpeg assembly (`cl-1845`).
 //!
 //! All frame intervals are 0-based and half-open `[start, end)` on `timeline.fps`.
 //! Drafts may contain unplaced shots or gaps; rendering/assembly compiles full `[0, frames)` coverage.
@@ -240,7 +239,7 @@ pub struct ShotTake {
 }
 
 /// One concrete `<= 15 s` MiniMax-H3 invocation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Shot {
     /// Unique identifier matching `[A-Za-z0-9_-]+`, case-insensitively unique, not `"self"`,
@@ -806,25 +805,190 @@ impl TimelineV1 {
         let mut prev_gen: Option<(String, u32, u32)> = None; // (shot_id, end_on_timeline, shot_frames)
 
         for span in sorted {
-            let overlaps_source = source_bounds.is_some_and(|(s_start, s_end)| {
-                span.start < s_end && span.end > s_start
-            });
-            let inside_source = source_bounds.is_some_and(|(s_start, s_end)| {
-                span.start >= s_start && span.end <= s_end
-            });
-
             if let Some(parts) = &span.segments
                 && !parts.is_empty()
             {
-                let mut prev_part_id: Option<(String, u32)> = None;
+                let mut prev_part_id: Option<(String, u32, u32)> = None;
+                let mut part_num = 1usize;
                 for (idx, part) in parts.iter().enumerate() {
-                    let len = part.end - part.start;
-                    let shot_id = alloc_shot_id(&format!("{}__p{}", span.id, idx + 1));
-                    let continue_from = if !overlaps_source && idx > 0 {
-                        prev_part_id
+                    let seg_prompt = if part.prompt.trim().is_empty() {
+                        &span.prompt
+                    } else {
+                        &part.prompt
+                    };
+                    let formatted = format_v1_prompt(span.same.as_ref(), parts, Some(idx), seg_prompt);
+                    for (p_start, p_end, in_source) in
+                        split_at_source_edges(part.start, part.end, source_bounds)
+                    {
+                        let p_len = p_end - p_start;
+                        if in_source {
+                            let mut offset = 0u32;
+                            while offset < p_len {
+                                let len = (p_len - offset).min(MAX_SHOT_FRAMES_H3);
+                                let shot_id = alloc_shot_id(&format!("{}__p{part_num}", span.id));
+                                part_num += 1;
+                                shots.push(Shot {
+                                    id: shot_id.clone(),
+                                    label: None,
+                                    color: None,
+                                    frames: len,
+                                    prompt: formatted.clone(),
+                                    continue_from: None,
+                                    refs: Vec::new(),
+                                    keyframes: Vec::new(),
+                                    edit_mode: None,
+                                    hear_source_audio: None,
+                                    generate_audio: None,
+                                    seed: None,
+                                    quality: None,
+                                    turbo: None,
+                                    take: None,
+                                });
+                                clips.push(Clip {
+                                    id: format!("clip-{shot_id}"),
+                                    shot_id,
+                                    track: VideoTrack::V1,
+                                    at: p_start + offset,
+                                    start: 0,
+                                    end: len,
+                                    audio_mode: None,
+                                    audio_gain_db: None,
+                                });
+                                offset += len;
+                            }
+                            prev_part_id = None;
+                            prev_gen = None;
+                        } else {
+                            let shot_id = alloc_shot_id(&format!("{}__p{part_num}", span.id));
+                            part_num += 1;
+                            let continue_from = prev_part_id
+                                .as_ref()
+                                .filter(|(_, p_prev_end, pf)| {
+                                    *p_prev_end == p_start
+                                        && *pf >= 22
+                                        && p_len <= MAX_SHOT_FRAMES_H3 - 22
+                                })
+                                .map(|(pid, _, _)| ContinueFrom {
+                                    shot_id: pid.clone(),
+                                    carried_frames: 22,
+                                    out_frame: None,
+                                });
+                            shots.push(Shot {
+                                id: shot_id.clone(),
+                                label: None,
+                                color: None,
+                                frames: p_len,
+                                prompt: formatted.clone(),
+                                continue_from,
+                                refs: Vec::new(),
+                                keyframes: Vec::new(),
+                                edit_mode: None,
+                                hear_source_audio: None,
+                                generate_audio: None,
+                                seed: None,
+                                quality: None,
+                                turbo: None,
+                                take: None,
+                            });
+                            clips.push(Clip {
+                                id: format!("clip-{shot_id}"),
+                                shot_id: shot_id.clone(),
+                                track: VideoTrack::V1,
+                                at: p_start,
+                                start: 0,
+                                end: p_len,
+                                audio_mode: None,
+                                audio_gain_db: None,
+                            });
+                            let chain = (p_len <= MAX_SHOT_FRAMES_H3).then_some((shot_id, p_end, p_len));
+                            prev_part_id = chain.clone();
+                            prev_gen = chain;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let formatted = format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt);
+            let pieces = split_at_source_edges(span.start, span.end, source_bounds);
+            let total_emitted: usize = pieces
+                .iter()
+                .map(|&(a, b, in_source)| {
+                    if in_source {
+                        (b - a).div_ceil(MAX_SHOT_FRAMES_H3) as usize
+                    } else {
+                        1
+                    }
+                })
+                .sum();
+            let mut part_num = 1usize;
+
+            for (piece_idx, (p_start, p_end, in_source)) in pieces.into_iter().enumerate() {
+                let p_len = p_end - p_start;
+                if in_source {
+                    // Edit shots over `source` must stay <= 362 frames per H3 edit plate;
+                    // leave `edit_mode: None` so the box's own `edit` field stands.
+                    let mut offset = 0u32;
+                    while offset < p_len {
+                        let len = (p_len - offset).min(MAX_SHOT_FRAMES_H3);
+                        let raw_id = if total_emitted == 1 {
+                            span.id.clone()
+                        } else {
+                            let id = format!("{}__p{part_num}", span.id);
+                            part_num += 1;
+                            id
+                        };
+                        let shot_id = alloc_shot_id(&raw_id);
+                        shots.push(Shot {
+                            id: shot_id.clone(),
+                            label: None,
+                            color: None,
+                            frames: len,
+                            prompt: formatted.clone(),
+                            continue_from: None,
+                            refs: Vec::new(),
+                            keyframes: Vec::new(),
+                            edit_mode: None,
+                            hear_source_audio: None,
+                            generate_audio: None,
+                            seed: None,
+                            quality: None,
+                            turbo: None,
+                            take: None,
+                        });
+                        clips.push(Clip {
+                            id: format!("clip-{shot_id}"),
+                            shot_id,
+                            track: VideoTrack::V1,
+                            at: p_start + offset,
+                            start: 0,
+                            end: len,
+                            audio_mode: None,
+                            audio_gain_db: None,
+                        });
+                        offset += len;
+                    }
+                    prev_gen = None;
+                } else {
+                    // Keep undivided standalone spans (including > 362-frame legacy drafts) as a
+                    // single shot without duplicating the full prompt across slices.
+                    let raw_id = if total_emitted == 1 {
+                        span.id.clone()
+                    } else {
+                        let id = format!("{}__p{part_num}", span.id);
+                        part_num += 1;
+                        id
+                    };
+                    let shot_id = alloc_shot_id(&raw_id);
+                    let continue_from = if !(piece_idx == 0 && span.cut) {
+                        prev_gen
                             .as_ref()
-                            .filter(|(_, pf)| *pf >= 22 && len <= MAX_SHOT_FRAMES_H3 - 22)
-                            .map(|(pid, _)| ContinueFrom {
+                            .filter(|(_, p_prev_end, p_frames)| {
+                                *p_prev_end == p_start
+                                    && *p_frames >= 22
+                                    && p_len <= MAX_SHOT_FRAMES_H3 - 22
+                            })
+                            .map(|(pid, _, _)| ContinueFrom {
                                 shot_id: pid.clone(),
                                 carried_frames: 22,
                                 out_frame: None,
@@ -832,157 +996,12 @@ impl TimelineV1 {
                     } else {
                         None
                     };
-                    let seg_prompt = if part.prompt.trim().is_empty() {
-                        &span.prompt
-                    } else {
-                        &part.prompt
-                    };
                     shots.push(Shot {
                         id: shot_id.clone(),
                         label: None,
                         color: None,
-                        frames: len,
-                        prompt: format_v1_prompt(span.same.as_ref(), parts, Some(idx), seg_prompt),
-                        continue_from,
-                        refs: Vec::new(),
-                        keyframes: Vec::new(),
-                        edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
-                        hear_source_audio: None,
-                        generate_audio: None,
-                        seed: None,
-                        quality: None,
-                        turbo: None,
-                        take: None,
-                    });
-                    clips.push(Clip {
-                        id: format!("clip-{shot_id}"),
-                        shot_id: shot_id.clone(),
-                        track: VideoTrack::V1,
-                        at: part.start,
-                        start: 0,
-                        end: len,
-                        audio_mode: None,
-                        audio_gain_db: None,
-                    });
-                    prev_part_id = Some((shot_id.clone(), len));
-                    prev_gen = (!overlaps_source).then_some((shot_id, part.end, len));
-                }
-                continue;
-            }
-
-            let span_len = span.end - span.start;
-            if span_len <= MAX_SHOT_FRAMES_H3 {
-                let shot_id = alloc_shot_id(&span.id);
-                let continue_from = if !span.cut && !overlaps_source {
-                    prev_gen
-                        .as_ref()
-                        .filter(|(_, p_end, p_frames)| {
-                            *p_end == span.start
-                                && *p_frames >= 22
-                                && span_len <= MAX_SHOT_FRAMES_H3 - 22
-                        })
-                        .map(|(pid, _, _)| ContinueFrom {
-                            shot_id: pid.clone(),
-                            carried_frames: 22,
-                            out_frame: None,
-                        })
-                } else {
-                    None
-                };
-                shots.push(Shot {
-                    id: shot_id.clone(),
-                    label: None,
-                    color: None,
-                    frames: span_len,
-                    prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
-                    continue_from,
-                    refs: Vec::new(),
-                    keyframes: Vec::new(),
-                    edit_mode: inside_source.then_some(ShotEditMode::VfxEdit),
-                    hear_source_audio: None,
-                    generate_audio: None,
-                    seed: None,
-                    quality: None,
-                    turbo: None,
-                    take: None,
-                });
-                clips.push(Clip {
-                    id: format!("clip-{shot_id}"),
-                    shot_id: shot_id.clone(),
-                    track: VideoTrack::V1,
-                    at: span.start,
-                    start: 0,
-                    end: span_len,
-                    audio_mode: None,
-                    audio_gain_db: None,
-                });
-                prev_gen = (!overlaps_source).then_some((shot_id, span.end, span_len));
-            } else if overlaps_source {
-                // Legacy `> 362`-frame v1 span over `source`: chunk into `<= 362`-frame edit shots
-                // (matching `examples/shot-planner/src/plan.rs::build_edit_shot_chunks`).
-                let mut offset = 0u32;
-                let mut part = 1usize;
-                while offset < span_len {
-                    let len = (span_len - offset).min(MAX_SHOT_FRAMES_H3);
-                    let chunk_start = span.start + offset;
-                    let chunk_end = chunk_start + len;
-                    let chunk_inside = source_bounds
-                        .is_some_and(|(s_start, s_end)| chunk_start >= s_start && chunk_end <= s_end);
-                    let shot_id = alloc_shot_id(&format!("{}__p{part}", span.id));
-                    shots.push(Shot {
-                        id: shot_id.clone(),
-                        label: None,
-                        color: None,
-                        frames: len,
-                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
-                        continue_from: None,
-                        refs: Vec::new(),
-                        keyframes: Vec::new(),
-                        edit_mode: chunk_inside.then_some(ShotEditMode::VfxEdit),
-                        hear_source_audio: None,
-                        generate_audio: None,
-                        seed: None,
-                        quality: None,
-                        turbo: None,
-                        take: None,
-                    });
-                    clips.push(Clip {
-                        id: format!("clip-{shot_id}"),
-                        shot_id: shot_id.clone(),
-                        track: VideoTrack::V1,
-                        at: chunk_start,
-                        start: 0,
-                        end: len,
-                        audio_mode: None,
-                        audio_gain_db: None,
-                    });
-                    offset += len;
-                    part += 1;
-                }
-                prev_gen = None;
-            } else {
-                // Legacy un-divided `> 362`-frame v1 draft span: split along H3 cadence into chained `<= 362` shots.
-                let continues_first = !span.cut
-                    && prev_gen
-                        .as_ref()
-                        .is_some_and(|(_, p_end, p_frames)| *p_end == span.start && *p_frames >= 22);
-                let ends = H3_DEFAULT_GOES.ends(span_len, continues_first);
-                let mut from = 0u32;
-                let mut chain_prev = continues_first.then(|| prev_gen.as_ref().map(|(id, _, _)| id.clone())).flatten();
-                for (idx, to) in ends.into_iter().enumerate() {
-                    let len = to - from;
-                    let shot_id = alloc_shot_id(&format!("{}__p{}", span.id, idx + 1));
-                    let continue_from = chain_prev.take().map(|pid| ContinueFrom {
-                        shot_id: pid,
-                        carried_frames: H3_DEFAULT_GOES.carries,
-                        out_frame: None,
-                    });
-                    shots.push(Shot {
-                        id: shot_id.clone(),
-                        label: None,
-                        color: None,
-                        frames: len,
-                        prompt: format_v1_prompt(span.same.as_ref(), &[], None, &span.prompt),
+                        frames: p_len,
+                        prompt: formatted.clone(),
                         continue_from,
                         refs: Vec::new(),
                         keyframes: Vec::new(),
@@ -998,15 +1017,13 @@ impl TimelineV1 {
                         id: format!("clip-{shot_id}"),
                         shot_id: shot_id.clone(),
                         track: VideoTrack::V1,
-                        at: span.start + from,
+                        at: p_start,
                         start: 0,
-                        end: len,
+                        end: p_len,
                         audio_mode: None,
                         audio_gain_db: None,
                     });
-                    chain_prev = Some(shot_id.clone());
-                    prev_gen = Some((shot_id, span.start + to, len));
-                    from = to;
+                    prev_gen = (p_len <= MAX_SHOT_FRAMES_H3).then_some((shot_id, p_end, p_len));
                 }
             }
         }
@@ -1021,6 +1038,30 @@ impl TimelineV1 {
             audio_tracks: Vec::new(),
         })
     }
+}
+
+/// Split `[start, end)` at `source_bounds` edges so no upgraded clip crosses an `EditSourceClip`.
+fn split_at_source_edges(
+    start: u32,
+    end: u32,
+    source_bounds: Option<(u32, u32)>,
+) -> Vec<(u32, u32, bool)> {
+    let Some((s_start, s_end)) = source_bounds else {
+        return vec![(start, end, false)];
+    };
+    let mut cuts = vec![start, end];
+    if start < s_start && s_start < end {
+        cuts.push(s_start);
+    }
+    if start < s_end && s_end < end {
+        cuts.push(s_end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| (w[0], w[1], w[0] >= s_start && w[1] <= s_end))
+        .collect()
 }
 
 /// Case- and separator-insensitive canonical name key matching `needs::labels::name_key`.
@@ -1239,6 +1280,14 @@ impl Timeline {
         }
     }
 
+    /// Its one shot, if that's longer than one go: made in several, which Qwen4 divides as it's rendered.
+    pub fn one_long_shot(&self) -> Option<&Shot> {
+        match self.shots.as_slice() {
+            [shot] if shot.frames > MAX_SHOT_FRAMES_H3 && self.edit_sources.is_empty() && self.audio_tracks.is_empty() && self.clips.len() == 1 && shot.continue_from.is_none() && shot.keyframes.is_empty() => Some(shot),
+            _ => None,
+        }
+    }
+
     /// Look up a shot by ID (case- and separator-insensitive via `name_key`).
     pub fn shot(&self, id: &str) -> Option<&Shot> {
         let key = name_key(id);
@@ -1310,7 +1359,7 @@ impl Timeline {
                     ));
                 }
             }
-            if shot.frames == 0 || shot.frames > MAX_SHOT_FRAMES_H3 {
+            if shot.frames == 0 {
                 issues.push(TimelineIssue::new(
                     format!("shots[{si}].frames"),
                     "shot_frames_out_of_range",
@@ -1404,6 +1453,7 @@ impl Timeline {
         let mut shot_has_v2_clip: BTreeSet<String> = BTreeSet::new();
         let mut shot_inside_edit_source: BTreeSet<String> = BTreeSet::new();
         let mut shot_outside_edit_source: BTreeSet<String> = BTreeSet::new();
+        let mut shot_crosses_edit_source: BTreeSet<String> = BTreeSet::new();
 
         for (ci, clip) in self.clips.iter().enumerate() {
             if clip.id.trim().is_empty() || !clip_ids.insert(clip.id.as_str()) {
@@ -1497,6 +1547,8 @@ impl Timeline {
                         } else {
                             shot_outside_edit_source.insert(shot_key);
                         }
+                    } else {
+                        shot_crosses_edit_source.insert(shot_key);
                     }
                 }
                 VideoTrack::V2 => {
@@ -1526,10 +1578,56 @@ impl Timeline {
         }
 
         // Check Edit Shot vs Generate Shot invariants + continue_from + keyframes + refs + prompt mentions
+        let referenced_shot_keys: BTreeSet<String> = self
+            .dependency_edges()
+            .into_iter()
+            .map(|e| name_key(&e.from_shot))
+            .collect();
         let fps_valid = self.fps.num > 0 && self.fps.den > 0;
         for (si, shot) in self.shots.iter().enumerate() {
             let skey = name_key(&shot.id);
             let is_edit_shot = shot_inside_edit_source.contains(&skey);
+            if shot.frames > MAX_SHOT_FRAMES_H3 {
+                // Allow a plain undivided standalone V1 shot (> 15 s) so legacy undivided drafts
+                // stay intact until Qwen-4 divides them, without weakening concrete v2 caps.
+                let v1_clips_for_shot: Vec<&Clip> = v1_intervals
+                    .iter()
+                    .filter(|(_, _, _, c)| name_key(&c.shot_id) == skey)
+                    .map(|(_, _, _, c)| *c)
+                    .collect();
+                let is_plain_undivided = !is_edit_shot
+                    && !shot_crosses_edit_source.contains(&skey)
+                    && !shot_has_v2_clip.contains(&skey)
+                    && shot.frames <= self.frames
+                    && shot.continue_from.is_none()
+                    && shot.refs.is_empty()
+                    && shot.keyframes.is_empty()
+                    && shot.edit_mode.is_none()
+                    && shot.hear_source_audio.is_none()
+                    && shot.generate_audio.is_none()
+                    && shot.seed.is_none()
+                    && shot.quality.is_none()
+                    && shot.turbo.is_none()
+                    && v1_clips_for_shot.len() == 1
+                    && v1_clips_for_shot[0].start == 0
+                    && v1_clips_for_shot[0].end == shot.frames
+                    && v1_clips_for_shot[0].audio_mode.is_none()
+                    && v1_clips_for_shot[0].audio_gain_db.is_none()
+                    && !referenced_shot_keys.contains(&skey);
+                if !is_plain_undivided {
+                    issues.push(TimelineIssue::new(
+                        format!("shots[{si}].frames"),
+                        "shot_frames_out_of_range",
+                        format!(
+                            "Shot `{}` has {} frames, outside 1..={MAX_SHOT_FRAMES_H3} (<= 15 s at 24 fps).",
+                            shot.id, shot.frames
+                        ),
+                        Some(format!(
+                            "Split the shot into <= {MAX_SHOT_FRAMES_H3}-frame shots chained with `continue_from`."
+                        )),
+                    ));
+                }
+            }
             if is_edit_shot {
                 if let Some(v1_list) = edit_shot_v1_clips.get(&skey) {
                     if v1_list.len() > 1 {
@@ -2033,85 +2131,10 @@ impl Timeline {
         }
         Ok(())
     }
-
-    /// Rename a local shot ID across the entire timeline document (`shots`, `clips`,
-    /// `continue_from`, `refs`, `keyframes`, and `<old_id:...>` prompt mentions).
-    pub fn rename_shot(&mut self, old_id: &str, new_id: &str) -> Result<()> {
-        if !is_valid_shot_id(new_id) {
-            return Err(MediaError::Config(format!(
-                "Invalid shot ID `{new_id}`: use [A-Za-z0-9_-]+ with at least one non-digit and not `self`."
-            )));
-        }
-        let old_key = name_key(old_id);
-        let new_key = name_key(new_id);
-        let Some(idx) = self.shots.iter().position(|s| name_key(&s.id) == old_key) else {
-            return Err(MediaError::Config(format!("No shot called `{old_id}`.")));
-        };
-        if old_key != new_key && self.shots.iter().any(|s| name_key(&s.id) == new_key) {
-            return Err(MediaError::Config(format!("Shot `{new_id}` already exists.")));
-        }
-        self.shots[idx].id = new_id.to_owned();
-        for clip in &mut self.clips {
-            if name_key(&clip.shot_id) == old_key {
-                clip.shot_id = new_id.to_owned();
-            }
-        }
-        for shot in &mut self.shots {
-            if let Some(cf) = &mut shot.continue_from
-                && name_key(&cf.shot_id) == old_key
-            {
-                cf.shot_id = new_id.to_owned();
-            }
-            for r in &mut shot.refs {
-                match r {
-                    ShotRef::ShotFrame { shot_id, .. } if name_key(shot_id) == old_key => {
-                        *shot_id = new_id.to_owned();
-                    }
-                    ShotRef::Mention { mention, .. } => {
-                        *mention = rewrite_shot_mentions(mention, &old_key, new_id);
-                    }
-                    _ => {}
-                }
-            }
-            for kf in &mut shot.keyframes {
-                kf.image = rewrite_shot_mentions(&kf.image, &old_key, new_id);
-            }
-            shot.prompt = rewrite_shot_mentions(&shot.prompt, &old_key, new_id);
-        }
-        Ok(())
-    }
-}
-
-fn rewrite_shot_mentions(text: &str, old_key: &str, new_id: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..=open]);
-        let after = &rest[open + 1..];
-        let inner = after
-            .find(['<', '>', '\n'])
-            .filter(|&end| end > 0 && after.as_bytes()[end] == b'>')
-            .map(|end| &after[..end]);
-        if let Some(inner) = inner
-            && let Some(parsed) = parse_inline_frame_mention(inner)
-            && name_key(parsed.name) == old_key
-        {
-            // Find exact byte offset of `parsed.name` inside `inner` so prefixes & selectors stay verbatim.
-            let name_offset = parsed.name.as_ptr() as usize - inner.as_ptr() as usize;
-            out.push_str(&inner[..name_offset]);
-            out.push_str(new_id);
-            out.push_str(&inner[name_offset + parsed.name.len()..]);
-            rest = &after[inner.len()..];
-        } else {
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 mod dag;
-pub use dag::{BrokenConstraint, CycleError, DepEdge, DepKind, Schedule};
+pub use dag::{CycleError, DepEdge, DepKind, Schedule};
 
 mod windows;
 pub use windows::{

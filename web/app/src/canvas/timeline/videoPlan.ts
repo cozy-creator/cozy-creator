@@ -174,7 +174,6 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       !validShotId(shot.id) ||
       !frame(shot.frames) ||
       shot.frames < 1 ||
-      shot.frames > MAX_SHOT_FRAMES ||
       typeof shot.prompt !== "string"
     ) {
       return false
@@ -263,6 +262,40 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       esIds.add(es.id)
       cursor = es.at + (es.out - es.in)
     }
+  }
+  for (const shot of p.shots) {
+    if (shot.frames <= 362) continue
+    const key = shotNameKey(shot.id)
+    const v1Clips = v1.filter((c) => shotNameKey(c.shot_id) === key)
+    const hasV2 = v2.some((c) => shotNameKey(c.shot_id) === key)
+    const overlapsSource =
+      p.edit_sources != null &&
+      v1Clips.some((c) =>
+        p.edit_sources!.some((es) => {
+          const esEnd = es.at + (es.out - es.in)
+          const cEnd = c.at + (c.out - c.in)
+          return c.at < esEnd && cEnd > es.at
+        }),
+      )
+    const isPlainUndivided =
+      !overlapsSource &&
+      !hasV2 &&
+      shot.frames <= p.frames &&
+      shot.continue_from == null &&
+      !shot.refs?.length &&
+      !shot.keyframes?.length &&
+      shot.edit_mode == null &&
+      shot.hear_source_audio == null &&
+      shot.generate_audio == null &&
+      shot.seed == null &&
+      shot.quality == null &&
+      shot.turbo == null &&
+      v1Clips.length === 1 &&
+      v1Clips[0].in === 0 &&
+      v1Clips[0].out === shot.frames &&
+      v1Clips[0].audio_mode == null &&
+      v1Clips[0].audio_gain_db == null
+    if (!isPlainUndivided) return false
   }
   if (p.audio_tracks != null) {
     if (!Array.isArray(p.audio_tracks)) return false

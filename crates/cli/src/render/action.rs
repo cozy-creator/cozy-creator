@@ -384,7 +384,7 @@ mod tests {
             pickup: None,
             question: None,
             pasted: vec![],
-            character_look: None, video_shot: None, video_span: None,
+            character_look: None, video_shot: None, video_span: None, video_makes: None,
             returned: vec![],
             seeds: vec![],
             takes: vec![],

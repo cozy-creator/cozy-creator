@@ -1179,7 +1179,7 @@ pub(crate) struct Take {
     /// The destination of a generated Character take, independent of later edits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render/regenerate one shot in a v2 `video_timeline` (plus transitive dependents).
+    /// One shot of its box's timeline alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,
     /// Legacy v1 alias for `video_shot`.
@@ -4462,7 +4462,13 @@ pub(super) fn hash_unless(path: &Path, stop: impl Fn() -> bool) -> Result<Option
     hash_reader(&mut file, path, stop)
 }
 
+/// Each file `hash` read, for tests that count them.
+#[cfg(test)]
+pub(crate) static HASHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
+
 pub(crate) fn hash(path: &Path) -> Result<String, Error> {
+    #[cfg(test)]
+    HASHED.lock().unwrap().push(path.to_owned());
     let mut file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
     Ok(hash_reader(&mut file, path, || false)?.expect("nothing stops it"))
 }

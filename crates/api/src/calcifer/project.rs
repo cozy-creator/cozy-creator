@@ -1143,6 +1143,26 @@ pub enum Standing {
     Missing,
 }
 
+/// What a render of a video's timeline makes, and pays for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct WillMake {
+    /// Of the whole video.
+    pub video: ToMake,
+    /// Of one shot alone, by its id.
+    pub shots: BTreeMap<String, ToMake>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ToMake {
+    /// The shots it makes, by id, in the order they're made. None: the films are there.
+    pub shots: Vec<String>,
+    /// Why it can't be asked now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 /// The film of one shot of a video's timeline. It's no take of the box, and the plan doesn't name it: it's found by what the shot says.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -1210,6 +1230,9 @@ pub struct Asset {
     /// The films of its timeline's shots: each shot's together, the one that plays first. Those of shots the plan no longer has come last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub films: Vec<ShotFilm>,
+    /// What a render of it makes. Only of a video whose timeline is made shot by shot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub will_make: Option<WillMake>,
     /// The version that is its state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
@@ -1689,9 +1712,13 @@ pub struct Runs {
     /// Prepare one Character Look in the project walker using this stable Look id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub character_look: Option<String>,
-    /// Render/regenerate one shot in a v2 `video_timeline` (plus its transitive dependents and composite assembly).
+    /// One shot of the box's timeline alone, and before it only those whose picture it needs and that have no film. The video is put together again
+    /// if nothing of it is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_shot: Option<String>,
+    /// The shots its asker was told it makes (`WillMake`). If it would make another one, it's refused and nothing is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_makes: Option<Vec<String>>,
     /// Legacy v1 alias for `video_shot`: render one saved span by stable ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_span: Option<String>,

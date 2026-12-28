@@ -228,6 +228,16 @@ describe("videoPlan: canonical v2 parsing, sourceFrames & server-owned v1->v2 au
     assert.deepEqual(reparsed.plan.clips, calciferUpgradedV2.clips)
     assert.deepEqual(reparsed.plan.continuity, { style_bible: "35mm anamorphic neon" })
 
+    // Accepts an undivided >362-frame standalone V1 shot served by Calcifer from a legacy v1 draft.
+    const undividedLong = {
+      version: 2,
+      fps: { num: 24, den: 1 },
+      frames: 720,
+      shots: [{ id: "long_walk", frames: 720, prompt: "A 30-second walk across town." }],
+      clips: [{ id: "clip-long_walk", shot_id: "long_walk", track: "V1", at: 0, in: 0, out: 720 }],
+    }
+    assert.equal(validPlanV2(undividedLong), true)
+
     // Rejects >362 frames and overlapping V2 clips
     assert.equal(
       validPlanV2({

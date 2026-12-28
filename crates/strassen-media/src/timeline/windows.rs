@@ -334,6 +334,15 @@ impl Timeline {
     /// Compile the v2 timeline into a validated multi-track `AssemblyPlan` via an `O(C log C)`
     /// boundary sweep (`cl-1845` §4.2).
     pub fn compile_assembly(&self, goes: &Goes) -> Result<AssemblyPlan> {
+        self.compile(goes, None)
+    }
+
+    /// What `only` these shots need to be made, whatever is missing elsewhere: no film can be put together of it.
+    pub fn compile_shots(&self, goes: &Goes, only: &BTreeSet<String>) -> Result<AssemblyPlan> {
+        self.compile(goes, Some(only))
+    }
+
+    fn compile(&self, goes: &Goes, only: Option<&BTreeSet<String>>) -> Result<AssemblyPlan> {
         self.validate()?;
 
         let shot_map: BTreeMap<String, &Shot> = self
@@ -452,6 +461,8 @@ impl Timeline {
                     start: es.start + (a - es.at),
                     end: es.start + (b - es.at),
                 }
+            } else if only.is_some() {
+                continue;
             } else {
                 return Err(MediaError::Config(format!(
                     "Frames [{a}, {b}) have no video clip or edit source."
@@ -646,9 +657,9 @@ impl Timeline {
 
         // 4. Validate required shots have non-empty prompts & compute H3 frame plans.
         // Include any upstream shots needed to produce required shots.
-        let mut all_needed = required_set.clone();
+        let mut all_needed = only.cloned().unwrap_or(required_set);
         let deps = self.dependency_edges();
-        let mut changed = true;
+        let mut changed = only.is_none();
         while changed {
             changed = false;
             for edge in &deps {
