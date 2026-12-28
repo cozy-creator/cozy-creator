@@ -1034,9 +1034,9 @@ pub struct Progress {
     pub waiting_on: Vec<String>,
     /// The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
     /// terminal. The page's rows say each download's own.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub fetched: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub to_fetch: u64,
 }
 
@@ -2153,6 +2153,10 @@ pub struct Gpu {
 }
 
 fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
+}
+
+fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 

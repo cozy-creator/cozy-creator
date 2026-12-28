@@ -1326,7 +1326,7 @@ pub(super) enum Closing { Closes, Stays }
 
 /// A project's gate held alone: what changes its storage. Not `Send`: taken and dropped on one blocking thread (`block_in_place`,
 /// `spawn_blocking`), never held across an `.await`. Internal final journal writes borrow it (`Projects::transition_store`).
-pub(super) struct ProjectTransition {
+pub(crate) struct ProjectTransition {
     root: PathBuf,
     /// The bound it was asked with, for what it waits on once it has the project.
     until: Instant,
@@ -1505,7 +1505,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
 }
 
 /// [`transition`] now or not at all: a recovery in `view`, asked under its caller's own read of the project, would wait on itself.
-pub(super) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
+pub(crate) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
     let (root, who) = (&*guarded(root), holder());
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();

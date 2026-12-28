@@ -2810,7 +2810,7 @@ waiting_on?: Array<string>,
  * The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
  * terminal. The page's rows say each download's own.
  */
-fetched: number, to_fetch: number, };
+fetched?: number, to_fetch?: number, };
 
 /**
  * `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.

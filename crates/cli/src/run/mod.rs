@@ -508,7 +508,7 @@ pub(crate) fn say_saved(ctx: &Context, run: &Run) {
         }
     }
     if landed.iter().any(|output| output.file.is_none()) {
-        println!("Saved in project {project}: see it with `cozy open`");
+        println!("Saved in this project: see it with `cozy open`");
     }
 }
 
