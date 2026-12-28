@@ -2822,7 +2822,7 @@ mod tests {
             assert_eq!(shot.default_profile(), profile);
             let schedules = [h3_turbo_sparse_schedule(profile), h3_regular_sparse_schedule(profile), h3_upscale_sparse_schedule(profile)];
             assert_eq!((schedules.map(|schedule| schedule.dense_first_steps), schedules[2].tau_x100), (dense_steps, upscale_tau), "{quality}");
-            assert_eq!(crate::ref2va::clip_pruning(profile).is_some(), thins_clips, "{quality}");
+            assert_eq!(crate::ref2va::thins_clips(profile), thins_clips, "{quality}");
         }
         let draft = GenerateInput::from_wire_value(json!({ "prompt": { "text": "A fox runs." }, "quality": "draft" })).unwrap_err();
         assert!(draft.to_string().contains(r#"["fast", "standard", "full"]"#), "{draft}");
