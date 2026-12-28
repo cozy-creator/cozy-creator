@@ -685,7 +685,16 @@ pub(crate) fn gated_full_attn_with_select<'g>(
 /// A layer's SwiGLU, or its experts.
 fn ffn<'g>(b: &Ops<'g>, x: Value<'g>, c: &Qwen35Config) -> AuthorResult<Value<'g>> {
     match &c.moe {
-        Some(moe) => moe_ffn(b, x, c.hidden_size, moe),
+        Some(moe) => {
+            let shared = ["ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight"];
+            if let Some(lacks) = shared.iter().find(|key| moe.shared_hidden > 0 && !b.has_weight(key)) {
+                return Err(AuthorError::InvalidOp {
+                    op: "qwen3_5::ffn".into(),
+                    detail: format!("the config has a shared expert, but a layer lacks {lacks}"),
+                });
+            }
+            moe_ffn(b, x, c.hidden_size, moe)
+        }
         None => swiglu(b, x, c.intermediate_size, c.hidden_size),
     }
 }

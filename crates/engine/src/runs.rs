@@ -4877,17 +4877,22 @@ mod model_need_tests {
         let hub = writer.store().clone();
         let mut model = Model::new("acme/chat");
         let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
-        let releases: [(&str, &[(&str, &str, bool)]); 8] = [
+        // Two whose experts Cozy stored otherwise before 0.1.0.
+        let (apart, from_a_gguf) = ("cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1");
+        let releases: [(&str, &[(&str, &str, bool)]); 10] = [
             ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
             ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
             ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
-            ("8.0", &[("model", "cozy.qwen3_5.lm/1", true)]),
+            ("8.0", &[("model", apart, true)]), ("9.0", &[("model", apart, true), ("text_encoder", runs_here, true)]), ("10.0", &[("model", from_a_gguf, true)]),
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
-            // Qwen3.6 35B-A3B as the Hub had it before 0.1.0.
-            let key = if release == "8.0" { "layers.0.mlp.experts.0.gate_and_up_proj.weight" } else { "w.weight" };
             let parts = (0..).zip(parts).map(|(chunk, (name, arch, filled))| {
+                let key = match *arch {
+                    arch if arch == apart => "layers.0.mlp.experts.0.gate_and_up_proj.weight",
+                    arch if arch == from_a_gguf => "blk.0.ffn_gate_exps",
+                    _ => "w.weight",
+                };
                 let tensor = Tensor { key: key.into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
                 let component = Component { name: (*name).into(), class: ClassRef::new("test", "1", "Weights"), tensors: filled.then_some(tensor).into_iter().collect(), ..Default::default() };
                 let groups = filled.then_some((0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })).into_iter().collect();
@@ -4923,9 +4928,13 @@ mod model_need_tests {
         assert!(ask("6.0", &[]).unwrap_err().message.contains("can't run: none of its parts is of a kind that this version of Cozy can run here."));
         assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
-        let refused = ask("8.0", &[]).unwrap_err();
-        let says = "acme/chat@8.0 in bf16 can't run: its model's experts are stored in a way that this version of Cozy doesn't read.";
-        assert!(refused.code == "model_arch_unsupported" && refused.message.starts_with(says), "{}", refused.message);
+        let experts = "can't run: its model's experts are stored in a way that this version of Cozy doesn't read. Install it again from its original files.";
+        for refused in [ask("8.0", &[]), ask("10.0", &[]), ask("9.0", &[]), ask("9.0", &["model"]), ask_of(&names_a_part, "9.0", &[])] {
+            let refused = refused.unwrap_err();
+            assert!(refused.code == "model_arch_unsupported" && refused.message.contains(experts), "{}", refused.message);
+        }
+        // Its other part runs, if a person names it: the loader takes the first one it knows.
+        ask("9.0", &["text_encoder"]).unwrap();
         ask_of(&names_a_part, "2.0", &[]).unwrap();
     }
 
