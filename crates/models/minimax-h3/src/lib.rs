@@ -1362,6 +1362,10 @@ mod tests {
     /// text encoder sees two of its frames for each second, and each pair is a stretch of words and one of picture. The clip's
     /// own rows lie behind the sound's.
     fn steps(frames: u32, clip: u32, parts: usize) -> [(strassen::exec::graph::OpGraph, usize, &'static str); 2] {
+        steps_in(WeightEncoding::Int8, frames, clip, parts)
+    }
+
+    fn steps_in(encoding: WeightEncoding, frames: u32, clip: u32, parts: usize) -> [(strassen::exec::graph::OpGraph, usize, &'static str); 2] {
         let mut cfg = MinimaxH3Config::fl2va();
         // Every block needs the same, and checking each plan of all 50 takes an unoptimized build minutes.
         let blocks = std::mem::replace(&mut cfg.num_layers, 4);
@@ -1398,13 +1402,14 @@ mod tests {
                 ("ff.net.0.proj", [2 * ff, h]),
                 ("ff.net.2", [h, ff]),
             ] {
-                weight(format!("{p}.{key}"), shape.to_vec(), WeightEncoding::Int8);
+                weight(format!("{p}.{key}"), shape.to_vec(), encoding);
             }
         }
         for key in ["proj_in", "audio_proj_in"] {
             r.insert_shaped("model", format!("{key}.bias"), vec![h], WeightEncoding::F32).unwrap();
         }
-        let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, SmArch::Sm89);
+        let card = if encoding == WeightEncoding::NvFp4 { SmArch::Sm120 } else { SmArch::Sm89 };
+        let policy = AttentionPolicy::from_sparse_schedule(h3_turbo_sparse_schedule(InferenceProfile::Fast), InferenceProfile::Fast, card);
         [(0, "attention_int8_mma"), (6, "block_sparse_attention_int8_mma")].map(|(step_idx, kernel)| {
             let spec = crate::runner::H3Ref2VaStepSpec {
                 blocks: crate::runner::H3DitBlockSpec {
@@ -1468,9 +1473,12 @@ mod tests {
     fn ladder(graph: &strassen::exec::graph::OpGraph, kernel: &str, tight: bool, over_operands: bool, usable: u64) -> strassen::exec::planner::PlanLadder {
         let budget = HardwareBudget { usable_vram_bytes: usable, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
         let policy = PlanSearchPolicy { tight, over_operands, ..PlanSearchPolicy::default() };
-        let ladder = compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
+        // Only an RTX 50 multiplies in 4 bits.
+        let is_in = |format| graph.nodes.iter().any(|node| matches!(&node.op, strassen::exec::graph::OpKind::Linear { weight, .. } if weight.encoding == format));
+        let target = if is_in(WeightEncoding::NvFp4) { ExecTarget::Sm120 } else { ExecTarget::Sm89 };
+        let ladder = compile_plan_ladder_prepared_with_policy(graph, target, &budget, policy, |node, _| Ok(room_of_its_own(graph, node))).unwrap();
         for plan in ladder.plans().unwrap() {
-            assert!(!tight || plan.quant_act_scratch_bytes > 0);
+            assert!(!tight || is_in(WeightEncoding::Fp8) || plan.quant_act_scratch_bytes > 0);
             strassen::exec::check::verify_schedule(graph, plan).unwrap();
             bind_cuda_plan(graph, plan).unwrap();
             assert!(plan.arena.kernel_choices.iter().any(|choice| choice.kernel_id == kernel));
@@ -1645,6 +1653,31 @@ mod tests {
                     eprintln!("{frames} frames by {clip}, {rows} tokens, {} MiB, {parts} parts, {kernel}: {} MiB, tables {}, kept {}, inputs {}{}", budget / MIB, needs / MIB, tables / MIB, kept / MIB, inputs / MIB, if on_the_card { "" } else { " in RAM" });
                     if needs + kept > budget {
                         short.push(format!("{rows} tokens in {parts} parts need {} and {} of {} MiB", needs / MIB, kept / MIB, budget / MIB));
+                    }
+                }
+            }
+        }
+        assert!(short.is_empty(), "{short:#?}");
+    }
+
+    /// In 4 bits and in `fp8` the attention doesn't go by groups of heads, and admission has to know that.
+    #[test]
+    fn a_step_whose_attention_stays_whole_fits_where_admission_lets_it_in() {
+        const MIB: u64 = 1 << 20;
+        let cfg = MinimaxH3Config::fl2va();
+        let mut short = Vec::new();
+        for encoding in [WeightEncoding::NvFp4, WeightEncoding::Fp8] {
+            for (frames, clip, kept) in [(124, 0, 244), (124, 124, 244), (124, 362, 244), (362, 0, 298), (362, 362, 298)] {
+                for (step, rows, kernel) in steps_in(encoding, frames, clip, 8) {
+                    assert!(!strassen::exec::heads::has_groups(&step));
+                    let stretches = if clip == 0 { 3 } else { 5 + 2 * clip.div_ceil(12).div_ceil(2) as usize };
+                    let made = steps(frames, 0, 8)[0].1;
+                    let counted = strassen::models::whole_step_bytes(made as u64, (rows - made) as u64, cfg.hidden_size as u64, crate::runner::modulation_bytes(&cfg, stretches));
+                    let inputs = step.inputs.iter().map(|val| step.value_desc(*val).unwrap().byte_len().unwrap()).sum::<u64>();
+                    let needs = least(&step, kernel, true, 60 << 30) + inputs + kept * MIB;
+                    eprintln!("{encoding:?}, {frames} frames by {clip}, {rows} tokens, {kernel}: {} MiB, {} counted, inputs {}", needs / MIB, counted / MIB, inputs / MIB);
+                    if needs > counted || counted > needs + needs / 5 {
+                        short.push(format!("{encoding:?} {rows} {kernel}: {} of {} MiB", needs / MIB, counted / MIB));
                     }
                 }
             }

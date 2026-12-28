@@ -47,6 +47,16 @@ pub const fn least_step_bytes(made: u64, read: u64, width: u64, tables: u64) -> 
     (rows.saturating_mul(width) / 6).saturating_add((230 << 20) + 2 * tables)
 }
 
+/// The same with the attention whole, which it stays in a format that [`crate::exec::heads`] doesn't take apart, by the planner:
+/// 54 bytes for each token and third of the width, the clip's rows, and two bytes and a bit for each pair of Sol's blocks of 64
+/// and each head. H3's `a_step_whose_attention_stays_whole_fits_where_admission_lets_it_in` compares it.
+pub const fn whole_step_bytes(made: u64, read: u64, width: u64, tables: u64) -> u64 {
+    let rows = made.saturating_add(read);
+    let thirds = rows.saturating_mul(54).saturating_add(read.saturating_mul(6));
+    let pairs = rows.saturating_mul(rows) / 4096 * 119;
+    (thirds.saturating_mul(width) / 3).saturating_add(pairs).saturating_add((520 << 20) + 2 * tables)
+}
+
 impl DenoiseGeometry {
     /// Construct an explicit denoising geometry.
     pub const fn new(

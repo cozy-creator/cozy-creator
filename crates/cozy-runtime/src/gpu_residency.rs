@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use strassen::SmArch;
 use strassen::adapter::{ArchClass, AttentionBackend, AttentionTable, InferenceProfile};
 use strassen::engine::Engine;
+use strassen::internal::kernels::QuantLane;
 
 /// Lazily query the physical GPU UUID (`"GPU-..."` / `"MIG-..."`) for CUDA ordinal `gpu_id` via
 /// `cuDeviceGetUuid` without retaining any primary context (matching `varena/src/backend.rs`).
@@ -151,6 +152,11 @@ impl AttentionCopies {
     }
 }
 
+/// Whether [`strassen::exec::heads`] takes attention apart whose projections are in this format.
+const fn attention_goes_by_heads(lane: QuantLane) -> bool {
+    matches!(lane, QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Int8ConvRot)
+}
+
 /// Estimate non-zero per-rank `(peak_activation_bytes, min_activation_bytes)` working-set floors
 /// from concrete request geometry (`DenoiseGeometry`) and model hidden dimension (zero `DryRun`,
 /// zero hardcoded model names; always `>= VMM_PAGE_GRANULARITY_BYTES`).
@@ -160,6 +166,7 @@ pub fn estimate_invoke_activation_working_set(
     total_weight_bytes: u64,
     ranks: usize,
     copies: AttentionCopies,
+    lane: QuantLane,
 ) -> (u64, u64) {
     let min_page = strassen::exec::VMM_PAGE_GRANULARITY_BYTES;
     if let Some(g) = geometry {
@@ -203,6 +210,10 @@ pub fn estimate_invoke_activation_working_set(
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
         let least = match cut {
+            // LTX 2.5 and SeedVR2 state no tables, and what they state beside them holds for every format.
+            0 if g.tables_bytes > 0 && !attention_goes_by_heads(lane) => {
+                vmm_align_saturating(strassen::models::whole_step_bytes(fewest.saturating_sub(read), read, h, g.tables_bytes)).max(min_page)
+            }
             0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest.saturating_sub(read), read, h, g.tables_bytes)).max(min_page),
             cut => bytes(fewest, cut, pairs),
         };
@@ -1632,9 +1643,9 @@ mod tests {
         // MiniMax H3 in int8.
         use super::AttentionCopies::{EightBit, Sol};
         // A limit of so many GiB leaves 701 MiB less on an RTX 4090 (cr-619).
-        let admit_in = |copies, limit: u64, geometry| {
+        let admit_as = |lane, copies, limit: u64, geometry| {
             let (peak_activation_bytes, min_activation_bytes) =
-                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies);
+                estimate_invoke_activation_working_set(Some(geometry), 5376, 0, 1, copies, lane);
             let card = limit * GIB - 701 * MIB + DEFAULT_DRIVER_OVERHEAD_BYTES;
             Arc::new(GpuDeviceResidency::new(-1, card)).evaluate_live_admission(
                 &LiveAdmissionSpec {
@@ -1648,6 +1659,7 @@ mod tests {
                 &BTreeSet::new(),
             )
         };
+        let admit_in = |copies, limit, geometry| admit_as(QuantLane::Int8ConvRot, copies, limit, geometry);
         let admit = |limit, geometry| admit_in(EightBit, limit, geometry);
         let refused = |decision| matches!(decision, Err(LiveAdmissionRefusal::InfeasibleFloor { .. }));
         // 15 s with much to go by don't fit in 10 GiB, though they would by the video's size.
@@ -1664,7 +1676,7 @@ mod tests {
         let with_latents = by_windows.with_beside_steps_bytes(8_256 * MIB);
         assert!(admit(6, by_windows).is_ok() && refused(admit(8, with_latents)) && admit(10, with_latents).is_ok());
         // One of two cards in cr-590: 19,902 tokens took 2,356 MiB to work in and 1,634 to exchange them.
-        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit);
+        let (taken, _) = estimate_invoke_activation_working_set(Some(video(39_804)), 5376, 0, 2, EightBit, QuantLane::Int8ConvRot);
         assert!(taken.abs_diff(3990 * MIB) < 20 * MIB, "{} MiB", taken / MIB);
         // On every number of cards H3 offers, the least holds whole attention, 90 KB a token, and what the exchange allocates,
         // and at most 2 % of that more.
@@ -1673,7 +1685,7 @@ mod tests {
             let packed: usize = (1..cards).map(|other| plan.transfer_elems(0, other)).sum();
             let exchanged = (4 * 2 * (plan.head_shard_elems(0) + packed)) as u64;
             let geometry = video(20_000 * cards as u32);
-            let held = estimate_invoke_activation_working_set(Some(geometry), 5376, 0, cards, EightBit).1 - 20_000 * 50 * 5376 / 3;
+            let held = estimate_invoke_activation_working_set(Some(geometry), 5376, 0, cards, EightBit, QuantLane::Int8ConvRot).1 - 20_000 * 50 * 5376 / 3;
             let page = 2 * MIB;
             assert!(held + page >= exchanged, "{cards} cards: {held} for {exchanged}");
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
@@ -1681,7 +1693,7 @@ mod tests {
         // On one card the attention goes by groups of heads where a step doesn't fit whole. The planner's least for 15 s from
         // text is 3,560 MiB beside the weights, dense and with Sol, and the run's own tensors take 300 (minimax-h3's
         // `a_step_fits_wherever_admission_lets_it_in`).
-        let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
+        let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol, QuantLane::Int8ConvRot).1 / MIB;
         assert!((3560 + 300..3560 + 500).contains(&least(109_190)), "{} MiB", least(109_190));
         for copies in [AttentionCopies::None, EightBit, Sol] {
             // Each stretch of tokens has 6 rows of modulation in each of 50 blocks.
@@ -1696,8 +1708,13 @@ mod tests {
             assert!(refused(admit(6, 109_098, 124_160, 37)));
             assert!(admit(8, 109_098, 124_160, 37).is_ok(), "15 s with a clip as long");
         }
+        // In 4 bits and in `fp8` the attention stays whole, and 5 s by a clip that groups let in on 6 GB would end in the first step.
+        for lane in [QuantLane::Nvfp4, QuantLane::Fp8Rowwise] {
+            let by_a_clip = video(81_156).with_reference_tokens(43_410).with_sol_steps(true).with_tables_bytes(17 * 50 * 6 * 5376 * 2);
+            assert!(refused(admit_as(lane, Sol, 6, by_a_clip)) && admit_as(lane, Sol, 12, by_a_clip).is_ok());
+        }
         // On several it stays whole, and in 16 bits needs less, whoever chose it.
-        let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies).1;
+        let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies, QuantLane::Int8ConvRot).1;
         assert!(on_two(AttentionCopies::None) < on_two(EightBit) && on_two(EightBit) < on_two(Sol));
         for (profile, pinned, arch, copies) in [
             (InferenceProfile::Fast, None, SmArch::Sm89, Sol),
