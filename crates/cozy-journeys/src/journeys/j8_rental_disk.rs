@@ -4,7 +4,7 @@
 //! plain project use it, with a marker in all they send it. The log is searched, so what was deleted or written over at once is found
 //! too: while runs go and wait and the rental is ready for the box a page has selected, after the engine is killed, after its next
 //! start, and after a lock. Of a plain project only its own packages are there, and while a run goes its files in and out (cl-1688),
-//! which have a marker of their own.
+//! which have a marker of their own. Pictures that a function of Cozy's takes out of a video have none: a piece of each is looked for.
 //!
 //! Not seen: a digest of what a project sent, and what the engine writes for a card. Needs FUSE, `mkfs.ext4`, `fuse2fs`, and
 //! `qemu-storage-daemon`, which keeps the log, and a computer that doesn't swap to a disk: its rental would refuse the encrypted runs.
@@ -74,7 +74,7 @@ impl Disk {
     }
 
     /// Where `markers` were written since [`Self::clean`], each in any form it could be stored in.
-    fn find(&self, markers: &[&str]) -> Result<Vec<(&'static str, String)>, JourneyError> {
+    fn find(&self, markers: &[&str], pictures: &[Vec<u8>]) -> Result<Vec<(&'static str, String)>, JourneyError> {
         use std::io::{Read as _, Seek as _};
         std::fs::File::create(self.at.join("flushed"))?.sync_all()?;
         let mut log = std::fs::File::open(&self.log)?;
@@ -87,7 +87,7 @@ impl Disk {
                 _ => {}
             }
         }
-        let forms: Vec<_> = markers.iter().flat_map(|marker| spelled(marker)).collect();
+        let forms: Vec<_> = markers.iter().flat_map(|marker| spelled(marker)).chain(pictures.iter().map(|piece| ("picture", piece.clone()))).collect();
         let mut found = looked(&forms, &raw);
         for (at, packed) in raw.windows(3).enumerate() {
             let packed = match packed {
@@ -242,7 +242,7 @@ impl User<'_> {
     }
 
     /// Its own packages, and runs that end, with files in and out.
-    fn begin(&self) -> Result<(), JourneyError> {
+    fn begin(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
         let (marker, files, package) = (&self.marker, &self.files, &self.package);
         for (module, functions) in [
             (include_str!("echo.wat"), [("echo", "input", "str"), ("spin", "input", "str"), ("wrong", "input", "{ asset = \"image\" }")].as_slice()),
@@ -270,8 +270,24 @@ impl User<'_> {
             self.run(&format!("./echo-{package}/wrong"), &given, &[])?,
         ];
         match ends {
-            [true, true, false] => Ok(()),
+            [true, true, false] => self.taken_out(),
             _ => Err(failed(format!("the first two runs should end well and the third fail: {ends:?}"))),
+        }
+    }
+
+    /// A piece of each picture that `character/frames` takes out of a video of its own.
+    fn taken_out(&self) -> Result<Vec<Vec<u8>>, JourneyError> {
+        let (video, out) = (self.folder.join(format!("{}.mp4", self.marker)), self.folder.join("frames"));
+        let noise = format!("testsrc2=s=320x180:r=24:d=2,noise=alls=40:allf=t:all_seed={}", self.marker.bytes().map(u32::from).sum::<u32>());
+        let comment = format!("comment={} video", self.files);
+        tool("ffmpeg", &["-v", "error", "-f", "lavfi", "-i", &noise, "-metadata", &comment, "-pix_fmt", "yuv420p", "-c:v", "libx264"].map(std::ffi::OsStr::new).into_iter().chain([video.as_os_str()]).collect::<Vec<_>>())?;
+        if !self.run("_/character/frames", "at_s:=[0.5,1.5]", &["--file", &format!("video={}", video.display()), "-o", &out.to_string_lossy()])? {
+            return Err(failed("no pictures were taken out of a video"));
+        }
+        let pictures = std::fs::read_dir(&out)?.map(|file| std::fs::read(file?.path())).collect::<Result<Vec<_>, _>>()?;
+        match pictures.len() {
+            2 => Ok(pictures.iter().map(|picture| picture[picture.len() / 2..][..32].to_vec()).collect()),
+            n => Err(failed(format!("{n} pictures instead of two"))),
         }
     }
 
@@ -339,7 +355,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         std::fs::write(&gone, written)?;
         std::fs::remove_file(&gone)?;
     }
-    let found = disk.find(&[&control])?;
+    let found = disk.find(&[&control], &[])?;
     if let Some(missed) = kept.iter().map(|(form, _)| *form).chain(["compressed"]).find(|form| !found.iter().any(|(is, _)| is == form)) {
         return Err(failed(format!("the search doesn't find a deleted file's {missed}: {found:?}")));
     }
@@ -381,7 +397,8 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let encrypted = User { runner: &runner, id: id(&made), folder: view.into(), files: of_encrypted.clone(), package: of_encrypted.clone(), marker: of_encrypted };
     let other = User { runner: &runner, id: id(&bare), folder: plain.path.clone(), files: marked("f"), package: marked("q"), marker: marked("p") };
     let mut searched = vec![];
-    let mut clean = |when: &str| match disk.find(&[&encrypted.marker, &other.marker])? {
+    let pictures = std::cell::RefCell::new(vec![]);
+    let mut clean = |when: &str| match disk.find(&[&encrypted.marker, &other.marker], &pictures.borrow())? {
         found if found.is_empty() => {
             disk.is_clean();
             Ok(searched.push(when.to_owned()))
@@ -389,9 +406,10 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
         found => Err(failed(format!("{when}: what a project sent was written {} times to the rental's disk: {:#?}", found.len(), &found[..found.len().min(8)]))),
     };
 
-    other.begin()?;
-    for (what, marker) in [("packages", &other.package), ("files", &other.files)] {
-        if disk.find(&[marker])?.is_empty() {
+    let plain_pictures = other.begin()?;
+    let none: &[Vec<u8>] = &[];
+    for (what, markers, pictures) in [("packages", vec![other.package.as_str()], none), ("files", vec![other.files.as_str()], none), ("pictures", vec![], &plain_pictures[..])] {
+        if disk.find(&markers, pictures)?.is_empty() {
             return Err(failed(format!("the plain project's {what} aren't found: the search proves nothing")));
         }
     }
@@ -400,7 +418,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
     let left = || scan_dir_for_plaintext(&disk.at, other.files.as_bytes())
         .map(|files| files.into_iter().filter(|file| !file.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".fuse_hidden"))).collect::<Vec<_>>());
     until("the end of the ended runs' files", || Ok(left()?.is_empty())).map_err(|late| failed(format!("{late}: {:?}", left())))?;
-    encrypted.begin()?;
+    *pictures.borrow_mut() = encrypted.begin()?;
     install(&home, &runner).await?;
     let status = || runner.run_json("machine show", &["machine", "show", RENTAL, "--json"], home.path()).map(|shown| shown["status"].clone());
     // What the rental is ready for though no run asks for it.

@@ -79,7 +79,7 @@ impl MountHandle for FakeMount {
 }
 
 pub(crate) struct TestVault {
-    pub(in crate::project) id: String,
+    pub(crate) id: String,
     pub(crate) root: PathBuf,
     passphrase: String,
     mount: FakeMount,

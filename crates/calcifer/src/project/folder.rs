@@ -3418,6 +3418,24 @@ impl Folder {
         self.drop_unused(&gone)
     }
 
+    /// See `project::drop_run`.
+    pub(super) fn drop_run(&self, run: &api::ids::RunId) -> Result<(), Error> {
+        let its = |row: &RunFile| row.run_id.as_ref() == Some(run);
+        let mut gone = self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?;
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.act(|| {
+            self.update_walk(|walk| walk.walk.landing.retain(|row| !its(row)))?;
+            self.update_lock(|lock| lock.runs.retain(|row| !its(row)))
+        })?;
+        self.drop_unused(&gone)?;
+        let here = self.lock()?.files;
+        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect(), &[]);
+        Ok(())
+    }
+
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
     pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
         self.update_lock(|lock| lock.away(sha256, machine, length, name, false))

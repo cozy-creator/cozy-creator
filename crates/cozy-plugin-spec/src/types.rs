@@ -977,6 +977,7 @@ fn is_false(v: &bool) -> bool {
 pub struct PromptReference {
     pub name: String,
     pub media: StagedMedia,
+    /// `reference`; `edit`: the picture or video to change; `returns`: of the take that's going on, whoever it shows comes back into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

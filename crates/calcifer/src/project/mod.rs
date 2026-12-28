@@ -1324,6 +1324,11 @@ pub(crate) fn only_film(project: &FsPath, run: &RunId, film: Option<&str>, earli
     Folder::at(&vault::resolve_path(project)?).only_film(run, film, earlier)
 }
 
+/// All that run `run` made in `project` goes, but what something else names, and what was drawn of it.
+pub(crate) fn drop_run(project: &FsPath, run: &RunId) -> Result<(), Error> {
+    Folder::at(&vault::resolve_path(project)?).drop_run(run)
+}
+
 /// The files a landed one took the place of go, if nothing else names them, once their run's record names the new one.
 pub(crate) fn drop_replaced(project: &FsPath, replaced: &[String]) -> Result<(), Error> {
     if replaced.is_empty() { return Ok(()) }
