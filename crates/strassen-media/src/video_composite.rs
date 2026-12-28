@@ -95,10 +95,11 @@ pub const VIDEO_COMPOSITE_BLUR_SIGMA: f32 = 1.5;
 /// Default per-stream chunk buffer cap (`64 MiB`) for Pass 2 native-res streaming.
 pub const VIDEO_COMPOSITE_MAX_CHUNK_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum relative aspect-ratio difference (`<= 2%`) where a 32 px-snapped video canvas
-/// (such as `1344×768` for 16:9 `1920×1080` / `3840×2160`, `1.59%` delta) uses full-frame
+/// Maximum relative aspect-ratio difference (`<= 3.5%`) where a 32 px-snapped video canvas
+/// (such as `1344×768` for 16:9 `1920×1080` / `3840×2160` [1.59%], `1280×704` for 720p
+/// `1280×720` [2.22%], or `832×480` for 480p `854×480` [2.64%]) uses full-frame
 /// [`VideoSourceAlignment::Stretch`] so zero pixels are cropped or smeared at frame borders.
-pub const VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE: f64 = 0.02;
+pub const VIDEO_COMPOSITE_NEAR_MATCH_STRETCH_TOLERANCE: f64 = 0.035;
 
 /// Bounded incoming chunk queue capacity for [`StreamingVideoCompositor`]: deep enough to
 /// absorb momentary CPU jitter on large edits without stalling GPU VAE frame decode.
@@ -114,9 +115,9 @@ const MIN_COMPONENT_AREA: usize = 4;
 const SOURCE_STABLE_RGB_L1_SUM: u16 = 36;
 const LINEAR_TO_SRGB_LUT_LEN: usize = 4096;
 
-/// Select [`VideoSourceAlignment::Stretch`] when `|src_ar / gen_ar - 1.0| <= 0.02` (preventing
-/// 15–30 px border crop/smearing on 16:9 / 9:16 32 px-snapped canvases) and
-/// [`VideoSourceAlignment::CoverCrop`] for larger aspect-ratio differences (`cr-710`).
+/// Select [`VideoSourceAlignment::Stretch`] when `|src_ar / gen_ar - 1.0| <= 0.035` (preventing
+/// border crop/smearing on 16:9 / 9:16 32 px-snapped 4K/1440p/1080p/720p/480p canvases) and
+/// [`VideoSourceAlignment::CoverCrop`] for larger aspect-ratio differences (`cr-710`, `cr-731`).
 #[inline]
 pub fn recommended_source_alignment(
     src_dims: (u32, u32),
@@ -4465,16 +4466,21 @@ mod tests {
     }
 
     #[test]
-    fn recommended_source_alignment_uses_stretch_for_16_9_and_9_16_within_2_pct() {
-        // 16:9 1080p / 1440p / 4K vs H3 1344x768 (`1.59% <= 2%`) -> Stretch (zero border crop/smear!).
+    fn recommended_source_alignment_uses_stretch_for_16_9_and_9_16_within_3_5_pct() {
+        // 16:9 1080p / 1440p / 4K vs H3 1344x768 (`1.59% <= 3.5%`) -> Stretch (zero border crop/smear!).
         assert_eq!(recommended_source_alignment((1920, 1080), (1344, 768)), VideoSourceAlignment::Stretch);
         assert_eq!(recommended_source_alignment((2560, 1440), (1344, 768)), VideoSourceAlignment::Stretch);
         assert_eq!(recommended_source_alignment((3840, 2160), (1344, 768)), VideoSourceAlignment::Stretch);
-        // 9:16 portrait 1080x1920 / 2160x3840 vs H3 768x1344 (`1.56% <= 2%`) -> Stretch.
+        // 32-px-snapped 720p (`1280x720 -> 1280x704`, 2.22%) and 480p (`854x480 -> 832x480`, 2.64%) -> Stretch.
+        assert_eq!(recommended_source_alignment((1280, 720), (1280, 704)), VideoSourceAlignment::Stretch);
+        assert_eq!(recommended_source_alignment((854, 480), (832, 480)), VideoSourceAlignment::Stretch);
+        // 9:16 portrait 1080x1920 / 2160x3840 / 720x1280 vs H3 canvases -> Stretch.
         assert_eq!(recommended_source_alignment((1080, 1920), (768, 1344)), VideoSourceAlignment::Stretch);
         assert_eq!(recommended_source_alignment((2160, 3840), (768, 1344)), VideoSourceAlignment::Stretch);
-        // Larger mismatches (`> 2%`, e.g. 640x360 vs 640x352 = 2.27%, or 4:3 vs 16:9) -> CoverCrop.
-        assert_eq!(recommended_source_alignment((640, 360), (640, 352)), VideoSourceAlignment::CoverCrop);
+        assert_eq!(recommended_source_alignment((720, 1280), (704, 1280)), VideoSourceAlignment::Stretch);
+        // Larger mismatches (`> 3.5%`, e.g. 4% square mismatch, 16:10, or 4:3 vs 16:9) -> CoverCrop.
+        assert_eq!(recommended_source_alignment((1040, 1000), (1000, 1000)), VideoSourceAlignment::CoverCrop);
+        assert_eq!(recommended_source_alignment((1920, 1200), (1344, 768)), VideoSourceAlignment::CoverCrop);
         assert_eq!(recommended_source_alignment((1600, 1200), (1344, 768)), VideoSourceAlignment::CoverCrop);
     }
 
