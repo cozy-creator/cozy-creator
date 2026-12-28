@@ -150,7 +150,8 @@ pub fn validate_enhanced_output(
     }
     let stripped = strip_think_blocks(raw);
     let unwrapped = unwrap_single_fence(stripped.trim()).trim();
-    let untitled = before_negative_prompt(strip_leading_markdown_title(unwrapped).trim());
+    // The prompt in a fence of its own, with a title before it or that section after it.
+    let untitled = unwrap_single_fence(before_negative_prompt(strip_leading_markdown_title(unwrapped).trim())).trim();
     if untitled.is_empty() {
         return Err(ValidationError::Empty);
     }

@@ -1292,6 +1292,13 @@ mod tests {
             };
             let (at_once, calls) = ask(prompt, right, wrong);
             assert_eq!((at_once.is_ok(), calls.len()), (true, 1), "{target}: {at_once:?}");
+            // What's left out of an answer (cl-1836) is no fault of its form.
+            for around in [format!("{right}\n\n**Negative prompt:** text, logo"), format!("```\n{right}\n```\n\n**Negative prompt:** text, logo"), format!("**Prompt**\n\n```\n{right}\n```")] {
+                if mode == "qwen4" {
+                    let (cut, calls) = ask(prompt, &around, wrong);
+                    assert_eq!((&cut, calls.len()), (&at_once, 1), "{target}: {around}");
+                }
+            }
             let (second, calls) = ask(prompt, wrong, right);
             assert_eq!((&second, calls.len()), (&at_once, 2), "{target}");
             // Only Qwen4 is told: a model's own rewriter is asked the same with another seed.
