@@ -239,7 +239,7 @@ fn a_lock_during_a_fetch_fails_no_box() {
             let rendered = tokio::spawn(crate::private_io::context(away.scope(), async move {
                 let walk = Walk::new(&api, &project);
                 let ended = match kind {
-                    "image" => walk.fetching("", "made", "image", &digest, "away").await,
+                    "image" => walk.fetching("", "made", "image", &digest, "away", None).await,
                     _ => {
                         let (lock, doc) = (project.folder.lock().unwrap(), Doc::load(&project.folder).unwrap());
                         walk.tool(&Ask::default(), &doc, &doc.stand(&lock), &lock, doc.find("made").unwrap()).await
@@ -442,6 +442,24 @@ fn auto_sees_a_picture_from_another_machine() {
                 assert!(serde_json::to_string(&asks.spec).unwrap().contains(&away.digest), "it chooses without the picture");
                 away.whole();
             }
+            off(&away.api).await;
+        }
+    });
+}
+
+/// A box that waits for a picture from another machine holds up no other box for the same machine, whether Auto chooses its tool or not.
+#[test]
+fn a_box_that_waits_for_a_picture_holds_up_no_others() {
+    plain_tests::deep(async {
+        for tool in ["minimax-h3/generate", "cozy/auto"] {
+            let away = read_by(&tool.replace('/', "-"), ("image", "image/png", vec![7; FOUR]), tool, serde_json::json!({"prompt": "<Source> turns to the camera."})).await;
+            away.told.slow.send_modify(|slow| drop(slow.insert((away.sent.clone(), "kept".to_owned()))));
+            chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "other", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street."}})).await;
+            let ask = serde_json::json!({"names": ["made", "other"], "on": ["rental"], "no_enhance": true});
+            render(&away.api, &away.open.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{}", refused.0.message));
+            until(|| away.part().is_some()).await;
+            until(|| away.open.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "other" && pending.run > 0)).await;
+            assert!(away.open.jobs.board().jobs.iter().any(|job| job.why.as_deref() == Some("downloading Source from away")), "{tool}");
             off(&away.api).await;
         }
     });
