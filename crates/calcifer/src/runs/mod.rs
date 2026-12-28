@@ -3957,7 +3957,7 @@ pub(crate) mod tests {
         }
 
         // Deleted unmigrated legacy models are absent from the embedded catalog.
-        for dead in ["ltx-2.5", "sdxl", "flux-2", "qwen3.6"] {
+        for dead in ["kandinsky-6", "sdxl", "flux-2", "qwen3.6"] {
             assert!(
                 api::builtins::find(dead).is_none(),
                 "deleted legacy catalog entry {dead} must not be embedded"
@@ -3978,7 +3978,7 @@ pub(crate) mod tests {
                     let pkg = format!("{org}/{name}");
                     let known = matches!(
                         pkg.as_str(),
-                        "_/ltx-2.5" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
+                        "_/kandinsky-6" | "_/sdxl" | "_/flux-2" | "_/qwen3.6" | "acme/audio-tts" | "sdxl/image" | "acme/klein-preview"
                     );
                     if !known {
                         return (
@@ -4005,14 +4005,14 @@ pub(crate) mod tests {
                 get(|AxumPath((org, name, release)): AxumPath<(String, String, String)>| async move {
                     let pkg = format!("{org}/{name}");
                     let card = match pkg.as_str() {
-                        "_/ltx-2.5" => serde_json::json!({
+                        "_/kandinsky-6" => serde_json::json!({
                             "release": { "release": release, "digest": "sha256:aa", "created_at": "2026-12-24T00:00:00Z" },
-                            "summary": "LTX-2.5",
+                            "summary": "Kandinsky 6",
                             "manifest": {
                                 "format": "cozy.package/1",
                                 "package": pkg,
                                 "release": release,
-                                "family": "ltx25",
+                                "family": "kandinsky6",
                                 "functions": [{
                                     "name": "generate",
                                     "request": { "fields": [{ "name": "prompt", "type": "str" }] },
@@ -4160,7 +4160,7 @@ pub(crate) mod tests {
         // Retired/unmigrated non-`.wasm` `_/*` Hub cards refuse upfront during BOTH quoting
         // (`POST /v1/run-quotes`) and submission (`POST /v1/runs`) on a new rental BEFORE renting
         // a GPU or downloading weights (cr-446 / cl-1498).
-        for target in ["ltx-2.5/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
+        for target in ["kandinsky-6/generate", "sdxl/image", "flux-2/image", "qwen3.6/ask"] {
             let ask = RunRequest {
                 target: target.into(),
                 hub: hub_origin.clone(),
