@@ -204,12 +204,15 @@ pub(super) struct FramesOfBands {
     plan: CausalTemporalDecodePlan,
     slice: TemporalWindowSlice,
     height: usize,
+    width: usize,
     pixel_mean: [f32; 3],
     pixel_std: [f32; 3],
     window: usize,
     /// How many frames a window adds before it blends into the next.
     adds: usize,
     blends: bool,
+    /// Whether the most recently advanced window was skipped (`cr-768` temporal chunk skip).
+    last_skipped: bool,
     /// The frames of the window before that this one blends with, and of this one for the next.
     before: VecDeque<Band>,
     after: VecDeque<Band>,
@@ -226,9 +229,65 @@ pub(super) struct LastFrames {
 }
 
 impl FramesOfBands {
-    pub(super) fn new(plan: CausalTemporalDecodePlan, slice: TemporalWindowSlice, height: usize, pixel_mean: [f32; 3], pixel_std: [f32; 3]) -> Self {
+    pub(super) fn new(
+        plan: CausalTemporalDecodePlan,
+        slice: TemporalWindowSlice,
+        height: usize,
+        width: usize,
+        pixel_mean: [f32; 3],
+        pixel_std: [f32; 3],
+    ) -> Self {
         let (adds, _, blends) = window_frame_geometry(&plan);
-        Self { window: slice.window_start, plan, slice, height, pixel_mean, pixel_std, adds, blends, before: VecDeque::new(), after: VecDeque::new(), head: Whole::default(), frames: Vec::new() }
+        Self {
+            window: slice.window_start,
+            plan,
+            slice,
+            height,
+            width,
+            pixel_mean,
+            pixel_std,
+            adds,
+            blends,
+            last_skipped: false,
+            before: VecDeque::new(),
+            after: VecDeque::new(),
+            head: Whole::default(),
+            frames: Vec::new(),
+        }
+    }
+
+    /// Skip an untouched temporal window cleanly without invoking the GPU VAE decoder (`cr-768`),
+    /// emitting exact-length zero placeholder frames and clearing stale overlap state so adjacent
+    /// active windows never blend against placeholder zeros.
+    pub(super) fn skip_window(&mut self) -> AuthorResult<Option<Rgb8FrameChunk>> {
+        if self.window >= self.slice.window_end {
+            return Err(tiled_err(
+                "frames",
+                format!("rank {} got more than its windows up to {}", self.slice.rank, self.slice.window_end),
+            ));
+        }
+        self.before.clear();
+        self.after.clear();
+        self.last_skipped = true;
+        let count = self
+            .adds
+            .min(self.plan.output_frames.saturating_sub(self.window * self.adds));
+        self.window += 1;
+        if count == 0 {
+            return Ok(None);
+        }
+        let frame_bytes = self
+            .height
+            .checked_mul(self.width)
+            .and_then(|px| px.checked_mul(3))
+            .and_then(|fb| fb.checked_mul(count))
+            .ok_or_else(|| tiled_err("frames", "skipped window RGB8 byte size overflow"))?;
+        Ok(Some(Rgb8FrameChunk {
+            num_frames: count,
+            height: self.height,
+            width: self.width,
+            data: vec![0u8; frame_bytes],
+        }))
     }
 
     /// The window's frames, once its last band is there.
@@ -274,6 +333,7 @@ impl FramesOfBands {
         if !last {
             return Ok(None);
         }
+        self.last_skipped = false;
         self.window += 1;
         self.before = std::mem::take(&mut self.after);
         Ok(self.shown(band.shape[4]))
@@ -296,6 +356,19 @@ impl FramesOfBands {
             } else if self.blends && self.plan.frame_overlap > 0 {
                 before.into_iter().for_each(|band| tail.place(band, self.height));
             }
+        } else if self.last_skipped && self.slice.window_end == windows && left > 0 {
+            let frame_bytes = self
+                .height
+                .checked_mul(self.width)
+                .and_then(|px| px.checked_mul(3))
+                .and_then(|fb| fb.checked_mul(left))
+                .ok_or_else(|| tiled_err("frames", "skipped trailing RGB8 byte size overflow"))?;
+            frames = Some(Rgb8FrameChunk {
+                num_frames: left,
+                height: self.height,
+                width: self.width,
+                data: vec![0u8; frame_bytes],
+            });
         }
         Ok(LastFrames { head: self.head.done(), frames, tail: tail.done() })
     }
