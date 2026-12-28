@@ -62,9 +62,13 @@ function OperationRow({ operation, boxes }: { operation: Operation; boxes: Map<n
   }, [hash, anchor, operation.id])
   return (
     <li className="qrow" data-queue={operation.kind} data-operation={operation.id} id={anchor} ref={row}>
-      <span className={`mark ${mark}`}>
-        <Icon name={mark === "install" ? "package" : mark} />
-      </span>
+      {mark === "work" ? (
+        <span className="dot work" />
+      ) : (
+        <span className={`mark ${mark}`}>
+          <Icon name={mark === "install" ? "package" : mark} />
+        </span>
+      )}
       <b title={fetchesWords(operation)}>{operationName(operation, boxes)}</b>
       <span className="row-end">
         <span className="kind">{word}</span>

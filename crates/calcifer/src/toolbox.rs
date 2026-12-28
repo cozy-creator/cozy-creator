@@ -508,10 +508,14 @@ pub(crate) async fn install_package(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<InstalledPackage>, Refusal> {
     let asked: InstallPackageRequest = parse(&body?)?;
+    let row = crate::doing::Listed::of(api.calcifer.clone(), "local", None, ::api::calcifer::OperationKind::Install, &shown(&asked.package), 0);
     let install_input = resolve_install_input(&api, asked).await.map_err(Refusal)?;
     let packages = api.packages.clone();
     // It finishes when its caller leaves, so it's what tells the pages.
-    let installed = tokio::task::spawn_blocking(move || packages.install(install_input).inspect(|_| crate::events::tools_changed()))
+    let installed = tokio::task::spawn_blocking(move || {
+        let _row = row;
+        packages.install(install_input).inspect(|_| crate::events::tools_changed())
+    })
         .await
         .map_err(|e| Refusal(Error::internal("package_install_task", e.to_string())))?
         .map_err(Refusal)?;

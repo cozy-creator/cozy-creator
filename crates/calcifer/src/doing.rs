@@ -113,9 +113,19 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
 
     /// `done` of its bytes have moved.
     pub(crate) fn moved(&self, done: u64) {
+        self.goes(|_| done);
+    }
+
+    /// `more` of its bytes have moved, of what several bring at once.
+    pub(crate) fn moved_by(&self, more: u64) {
+        self.goes(|done| done + more);
+    }
+
+    fn goes(&self, done: impl FnOnce(u64) -> u64) {
         let mut going = lock(&self.calcifer.doings.going);
         let Some(one) = going.get_mut(&self.id) else { return };
-        one.operation.bytes_done = done;
+        one.operation.bytes_done = done(one.operation.bytes_done);
+        let done = one.operation.bytes_done;
         let now = Instant::now();
         // The first of them are told at once: more may be long in coming.
         if !one.seen.1.is_empty() && now - one.told < TOLD {
@@ -126,6 +136,34 @@ impl<C: Deref<Target = Calcifer>> Listed<C> {
         one.operation.bytes_per_s = rate;
         one.operation.eta_s = rate.filter(|_| one.operation.bytes_total > 0).map(|rate| (one.operation.bytes_total.saturating_sub(done) as f64 / rate).ceil() as i64);
         drop(going);
+        self.calcifer.machine_changed();
+    }
+
+    /// Its own work begins only now, as it waited for another's: its time left counts from here.
+    pub(crate) fn begins(&self) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            one.operation.started_at_ms = crate::store::now_ms();
+            one.operation.stage.clear();
+        }
+        self.calcifer.machine_changed();
+    }
+
+    /// `done` of it is done, 0 to 1, where no bytes move.
+    pub(crate) fn share(&self, done: f64) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            let took = (crate::store::now_ms() - one.operation.started_at_ms) as f64 / 1000.0;
+            one.operation.share = Some(done.clamp(0.0, 1.0));
+            // Its first moments say nothing of the rest.
+            one.operation.eta_s = (took >= 2.0 && done > 0.0).then(|| (took * (1.0 - done).max(0.0) / done).ceil() as i64);
+        }
+        self.calcifer.machine_changed();
+    }
+
+    /// So many bytes more have to move, or fewer, as some were there already.
+    pub(crate) fn due(&self, change: i64) {
+        if let Some(one) = lock(&self.calcifer.doings.going).get_mut(&self.id) {
+            one.operation.bytes_total = one.operation.bytes_total.saturating_add_signed(change);
+        }
         self.calcifer.machine_changed();
     }
 
@@ -223,5 +261,24 @@ mod tests {
         assert_eq!((now().stops, calcifer.stop_operation(&now().id)), (false, Some(false)), "nobody waits to be told any more");
         drop(listed);
         assert!(calcifer.operations_with("pod", &["alpha".into()]).is_empty());
+        let data = calcifer.listed("local", None, OperationKind::DatasetPush, "acme/pins", 0);
+        data.due(100);
+        data.moved_by(20);
+        data.moved_by(10);
+        data.due(-40);
+        let now = calcifer.operations_with("local", &[]).remove(0);
+        assert_eq!((now.bytes_done, now.bytes_total), (30, 60));
+        drop(data);
+        let film = calcifer.listed("local", Some(&Located::named("alpha", dir.path())), OperationKind::Edit, "harbour", 0);
+        film.stage("waiting for another video");
+        let earlier = |ms: i64| lock(&calcifer.doings.going).values_mut().for_each(|one| one.operation.started_at_ms -= ms);
+        earlier(40_000);
+        film.begins();
+        earlier(4_000);
+        film.share(0.1);
+        let now = calcifer.operations_with("local", &["alpha".into()]).remove(0);
+        assert!(now.stage.is_empty() && (36..=40).contains(&now.eta_s.unwrap()), "what it waited isn't counted: {now:?}");
+        film.share(0.4);
+        assert_eq!((calcifer.operations_with("local", &["alpha".into()])[0].share, calcifer.operations_with("local", &[])[0].share), (Some(0.4), None));
     }
 }

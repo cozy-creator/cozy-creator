@@ -2450,7 +2450,11 @@ bytes_per_s?: number | null,
 /**
  * The seconds its bytes still take at that rate, as its machine says.
  */
-eta_s?: number | null, started_at_ms: number,
+eta_s?: number | null,
+/**
+ * How much of it is done, 0 to 1, where that's not said in bytes.
+ */
+share?: number | null, started_at_ms: number,
 /**
  * When it was over (`MachineStatus::finished`).
  */
@@ -2497,7 +2501,7 @@ display_label?: string, };
 /**
  * What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
  */
-export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "import" | "other";
+export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "import" | "edit" | "dataset_pull" | "dataset_push" | "other";
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows

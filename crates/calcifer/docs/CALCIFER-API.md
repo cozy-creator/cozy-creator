@@ -423,8 +423,8 @@ A machine is this computer's (`local`, started when used), a rental, or another 
   bytes_here, bytes_per_s?, eta_s?, started_at_ms, runs}` once, however many runs wait on it. `subject` is the model's
   repository (or provider source), or the package; a download's bytes are what it fetches, and
   `bytes_here` what of it was here already; `runs` are the run numbers waiting on it.
-  A machine's `operations` are what Calcifer itself does with it, in the same shape (`OperationKind` names each): a result coming home, files sent ahead, what this computer downloads for its graphics card, a link's file on its way into a project, and so on. `project` is whose it is; to a view of another project it's its `kind` and `unnamed: 1` alone.
-- `DELETE /v1/operations/{id}`: stops one of `Machine.operations` that has `stops`. `204`, also when it's over already. `409 operation_goes_on`: it can't be stopped, or no longer, as a file is once all of it is here.
+  A machine's `operations` are what Calcifer itself does with it, in the same shape (`OperationKind` names each): a result coming home, files sent ahead, what this computer downloads for its graphics card, a link's file on its way into a project, and so on. `share`, 0 to 1, is how much of one is done where no bytes move, as of a film put together here. `project` is whose it is; to a view of another project it's its `kind` and `unnamed: 1` alone.
+- `DELETE /v1/operations/{id}`: stops one of `Machine.operations` that has `stops`. `204`, also when it's over already. `409 operation_goes_on`: it can't be stopped, or no longer, as a file is once all of it is here. Whoever asked for the work gets a `409` that says so: `import_stopped`, or `dataset_stopped` of a dataset's push or pull, which goes on from there when it's asked again.
 - `GET /v1/machines/{name}[?fresh=true]`: `Machine`. A rental rented with an SSH key has `ssh {args, line}`: the command that logs in, with a known-hosts file of its own, as an argument list and as a line to paste. `fresh` reads its Status now, or refuses
   `machine_unavailable`.
 - `POST /v1/machines` (`NewMachine`):
