@@ -178,7 +178,7 @@ pub fn estimate_invoke_activation_working_set(
             },
             |(fewest, most)| (fewest.into(), most.into()),
         );
-        let h = (hidden_dim as u64).max(256);
+        let (h, read) = ((hidden_dim as u64).max(256), u64::from(g.reference_tokens).min(fewest));
         // Bytes for each token and third of its width, with the MLP whole and cut. For models that state their tokens these are
         // MiniMax H3's, whose attention is 4/3 as wide as the rest; LTX 2.5 and SeedVR2 state their need beside them
         // (`beside_steps_bytes`). Whole, H3 takes 124 KB a token at 5,376 (measured, cr-590).
@@ -203,7 +203,7 @@ pub fn estimate_invoke_activation_working_set(
             vmm_align_saturating(tokens.saturating_mul(h).saturating_mul(each).div_ceil(3).saturating_add(beside)).max(min_page)
         };
         let least = match cut {
-            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest, h, g.tables_bytes)).max(min_page),
+            0 => vmm_align_saturating(strassen::models::least_step_bytes(fewest.saturating_sub(read), read, h, g.tables_bytes)).max(min_page),
             cut => bytes(fewest, cut, pairs),
         };
         let beside_steps = vmm_align_saturating(g.beside_steps_bytes);
@@ -1679,20 +1679,22 @@ mod tests {
             assert!(held <= exchanged + exchanged / 50 + page, "{cards} cards: {held} for {exchanged}");
         }
         // On one card the attention goes by groups of heads where a step doesn't fit whole. The planner's least for 15 s from
-        // text is 3,800 MiB beside the weights, dense and with Sol, and 210 for the run's own tensors are counted (minimax-h3's
-        // `a_step_of_15_s_fits_in_6_gib_by_groups_of_heads`).
+        // text is 3,560 MiB beside the weights, dense and with Sol, and the run's own tensors take 300 (minimax-h3's
+        // `a_step_fits_wherever_admission_lets_it_in`).
         let least = |tokens| estimate_invoke_activation_working_set(Some(video(tokens)), 5376, 0, 1, Sol).1 / MIB;
-        assert!((3800 + 210..3800 + 310).contains(&least(109_190)), "{} MiB", least(109_190));
+        assert!((3560 + 300..3560 + 500).contains(&least(109_190)), "{} MiB", least(109_190));
         for copies in [AttentionCopies::None, EightBit, Sol] {
             // Each stretch of tokens has 6 rows of modulation in each of 50 blocks.
-            let admit = |limit, tokens, stretches: u64| {
-                admit_in(copies, limit, video(tokens).with_sol_steps(true).with_tables_bytes(stretches * 50 * 6 * 5376 * 2))
+            let admit = |limit, made, read, stretches: u64| {
+                let video = video(made + read).with_reference_tokens(read).with_sol_steps(true);
+                admit_in(copies, limit, video.with_tables_bytes(stretches * 50 * 6 * 5376 * 2))
             };
-            assert!(admit(6, 81_162, 17).is_ok(), "5 s with a clip as long");
-            assert!(admit(6, 109_190, 3).is_ok(), "15 s from text");
-            assert!(refused(admit(6, 150_000, 3)));
-            assert!(refused(admit(8, 233_174, 37)));
-            assert!(admit(10, 233_174, 37).is_ok(), "15 s with a clip as long");
+            assert!(admit(6, 37_746, 43_410, 17).is_ok(), "5 s with a clip as long");
+            assert!(admit(6, 109_190, 0, 3).is_ok(), "15 s from text");
+            assert!(admit(6, 37_746, 124_160, 37).is_ok(), "5 s with a clip of 15");
+            assert!(refused(admit(6, 150_000, 0, 3)));
+            assert!(refused(admit(6, 109_098, 124_160, 37)));
+            assert!(admit(8, 109_098, 124_160, 37).is_ok(), "15 s with a clip as long");
         }
         // On several it stays whole, and in 16 bits needs less, whoever chose it.
         let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies).1;

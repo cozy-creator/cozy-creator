@@ -1600,7 +1600,8 @@ mod tests {
             // The words, the sound and the video; and the clip's rows and sound, and a pair of stretches for each second of it.
             let stretches = if clip == 0 { 3 } else { 5 + 2 * clip.div_ceil(12).div_ceil(2) as usize };
             let tables = crate::runner::modulation_bytes(&cfg, stretches);
-            let counted = strassen::models::least_step_bytes(rows as u64, h, tables) + a_block;
+            let made = steps(frames, 0, 8)[0].1;
+            let counted = strassen::models::least_step_bytes(made as u64, (rows - made) as u64, h, tables) + a_block;
             for budget in [counted, 9_600 * MIB].into_iter().filter(|&budget| budget >= counted) {
                 let given = HardwareBudget { usable_vram_bytes: budget, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
                 let parts = strassen::exec::recommend_ffn_row_stripes(&given, rows, ff);
