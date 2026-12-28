@@ -9187,7 +9187,8 @@ impl Walk {
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
-            let _held = cutting.try_lock().unwrap_or_else(|_| {
+            // `ok` first: a poisoned lock's error holds the lock itself.
+            let _held = cutting.try_lock().ok().unwrap_or_else(|| {
                 row.stage("waiting for another video");
                 cutting.lock().expect("cutting lock")
             });
