@@ -2309,6 +2309,7 @@ fn known_version(
 ) -> Value {
     let created_at_ms = existing
         .and_then(|old| old.get("created_at_ms").and_then(Value::as_i64))
+        .or(version.created_at_ms)
         .unwrap_or_else(super::now_ms);
     let mut file_exts = existing
         .and_then(|old| old.get("file_exts").and_then(Value::as_object))

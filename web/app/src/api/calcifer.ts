@@ -3988,7 +3988,11 @@ export type TakeNow = { id: string,
 /**
  * The number it lands with. None: this computer makes it, and numbers it as it lands.
  */
-number?: number | null, queued?: boolean, run?: number | null,
+number?: number | null,
+/**
+ * When this take was asked, in epoch milliseconds.
+ */
+created_at_ms?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -4553,6 +4557,10 @@ kept?: Array<string>, };
  */
 export type Version = { number: number,
 /**
+ * When this version was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null,
+/**
  * By output name.
  */
 files: { [key in string]: ProjectFile }, made_by?: string | null,
@@ -4629,7 +4637,11 @@ export type VersionPrefix = { number: number,
 /**
  * Its id: the take's that made it, from the render that asked for it on.
  */
-id?: string, prefix: string,
+id?: string,
+/**
+ * When this take was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null, prefix: string,
 /**
  * The take it picked up from.
  */

@@ -40,7 +40,7 @@ fn unavailable() -> Error {
 
 /// The drafts of box `held`, or of every box, newest first. One whose record can't be read is left out, and stays kept.
 fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String, Vec<Draft>>> {
-    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY number DESC, at_ms DESC")?;
+    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY at_ms DESC, number DESC")?;
     let mut found: BTreeMap<String, Vec<Draft>> = BTreeMap::new();
     let mut read = statement.query([held])?;
     while let Some(row) = read.next()? {

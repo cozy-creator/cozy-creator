@@ -67,6 +67,7 @@ export interface OptimisticTake {
   readonly id: string
   readonly ackSeq: MutationSeq | null
   readonly characterLook?: string
+  readonly createdAt?: number
 }
 
 /** In-flight/draft write payload carried inside `writing` (and preserved across concurrent `creating`/`renaming`). */
@@ -230,8 +231,6 @@ export interface NodeUiState {
   readonly attachedHostId?: NodeId
   readonly attachedTo?: string
   readonly collapsed?: boolean
-  /** The number a draft had, by the take it was sent as, until Calcifer says that one's own. */
-  readonly takeSlots?: Readonly<Record<string, number>>
 }
 
 /** Single canonical per-node state record stored in `CanvasStore`'s `Map<NodeId, NodeRecord>`. */
