@@ -837,9 +837,13 @@ fn continuity_ledger_defaults_to_v1_rejects_unknown_origin_fields_and_prunes_del
     assert_eq!(from_empty.version, CONTINUITY_LEDGER_VERSION);
 
     let bad_origin = serde_json::from_str::<EntityOrigin>(
-        r#"{"kind":"planned","unexpected":"boom"}"#,
+        r#"{"kind":"user_referenced","mention":"<Paul>","unexpected":"boom"}"#,
     );
-    assert!(bad_origin.is_err(), "EntityOrigin must enforce deny_unknown_fields");
+    assert!(bad_origin.is_err(), "EntityOrigin struct variants must enforce deny_unknown_fields");
+    let bad_invented = serde_json::from_str::<EntityOrigin>(
+        r#"{"kind":"invented_in_shot","shot_id":"s1","take_id":"t1","unexpected":"boom"}"#,
+    );
+    assert!(bad_invented.is_err(), "EntityOrigin::InventedInShot must enforce deny_unknown_fields");
 
     let mut ledger = ContinuityLedger {
         version: CONTINUITY_LEDGER_VERSION,
