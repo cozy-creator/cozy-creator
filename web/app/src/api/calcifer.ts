@@ -4204,6 +4204,10 @@ prose?: boolean,
  */
 hidden?: boolean,
 /**
+ * Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+ */
+inferable?: boolean,
+/**
  * A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
  */
 presets?: boolean,

@@ -209,12 +209,14 @@ pub fn still_fits<'a>(callable: &Callable, names: impl IntoIterator<Item = &'a S
 }
 
 /// Collect all declared `extra.inferable` parameters on `callable` that are NOT present in
-/// `explicit_fields`.
+/// `explicit_fields` and whose applicability guards hold.
 ///
 /// - A field is included only if neither its canonical name nor any declared alias is in
 ///   `explicit_fields`.
-/// - `aspect_ratio` is never offered when an explicit `edit_frame` is present (so inferred aspect
-///   ratios cannot override explicit `edit_frame` crop/outpaint geometry).
+/// - A field with a declared `When` predicate (`extra.when`) is included only when that predicate
+///   holds against `raw_inputs` (falling back to the referenced peer field's declared default).
+/// - `aspect_ratio` is never offered when an explicit `edit_frame` or `first_frame` is present
+///   (so inferred aspect ratios cannot override explicit frame/crop/outpaint geometry).
 /// - A member of a struct never is: a saved box leaves out what its person unticked, such as
 ///   `edit_frame.preserve_interior`.
 pub fn collect_inferable_params(
@@ -224,13 +226,32 @@ pub fn collect_inferable_params(
 ) -> Vec<InferableParamSpec> {
     let has_edit_frame = explicit_fields.contains("edit_frame")
         || raw_inputs.get("edit_frame").is_some_and(|v| !v.is_null());
+    let has_first_frame = explicit_fields.contains("first_frame")
+        || raw_inputs.get("first_frame").is_some_and(|v| !v.is_null());
     let mut out = Vec::new();
     for field in &callable.request.fields {
         if !field.is_inferable()
-            || (field.name == "aspect_ratio" && has_edit_frame)
+            || (field.name == "aspect_ratio" && (has_edit_frame || has_first_frame))
             || is_param_locked(callable, &field.name, explicit_fields)
         {
             continue;
+        }
+        if let Some(when) = field.when() {
+            let peer = callable.field(&when.field);
+            let peer_val = raw_inputs
+                .get(&when.field)
+                .filter(|v| !v.is_null())
+                .or_else(|| {
+                    peer.and_then(|p| {
+                        p.aliases()
+                            .find_map(|alias| raw_inputs.get(alias).filter(|v| !v.is_null()))
+                    })
+                })
+                .or_else(|| peer.and_then(|p| p.default.as_ref()))
+                .unwrap_or(&Value::Null);
+            if !when.holds(peer_val) {
+                continue;
+            }
         }
         out.extend(InferableParamSpec::from_interface_field(&field.name, field));
     }
@@ -696,10 +717,47 @@ mod tests {
         // An `edit_frame` says the shape itself.
         assert!(offered(&image, json!({"prompt": "zoom in", "edit_frame": {"x": 0.1, "y": 0.1, "w": 0.5, "h": 0.5}})).is_empty());
 
-        let generate = marked("minimax-h3", "generate", &["duration_s", "generate_audio"]);
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset"})), ["duration_s", "generate_audio"]);
+        // Built-in MiniMax-H3 `generate` marks hidden inferable params, gating `carried_frames` on `pickup`.
+        let generate = marked("minimax-h3", "generate", &["aspect_ratio"]);
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset"})),
+            ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio"]
+        );
+        // `first_frame` locks out inferred `aspect_ratio`.
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset", "first_frame": "sha256:aa"})),
+            ["duration_s", "hear_source_audio", "generate_audio"]
+        );
         // `duration` is another name of `duration_s`.
-        assert_eq!(offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})), ["generate_audio"]);
+        assert_eq!(
+            offered(&generate, json!({"prompt": "a sunset", "duration": 5.0})),
+            ["aspect_ratio", "hear_source_audio", "generate_audio"]
+        );
+        // `carried_frames` is offered only when `pickup` is present (`When("pickup")`).
+        assert_eq!(
+            offered(
+                &generate,
+                json!({"prompt": "continue", "pickup": {"take": "sha256:aa", "out_frame": 22}})
+            ),
+            ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio", "carried_frames"]
+        );
+
+        // Built-in MiniMax-H3 `edit` offers hidden inferable params (`edit`, audio flags, `duration_s`).
+        let edit = crate::builtins::find("minimax-h3")
+            .unwrap()
+            .interface()
+            .callables
+            .into_iter()
+            .find(|c| c.name == "edit")
+            .unwrap();
+        assert_eq!(
+            offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person"})),
+            ["edit", "hear_source_audio", "generate_audio", "duration_s"]
+        );
+        assert_eq!(
+            offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person", "edit": "character_swap"})),
+            ["hear_source_audio", "generate_audio", "duration_s"]
+        );
 
         // A rewrite is sent while all it chose may still be chosen.
         let fits = |callable: &Callable, names: &[&str], set: Value| {
@@ -710,7 +768,8 @@ mod tests {
         assert!(!fits(&generate, &["turbo"], json!({})), "not a rewriter's to choose");
     }
 
-    /// What the page shows is what's sent: it draws an unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    /// What the page shows is what's sent: it draws a visible unset field's default, and a shape's ratio beside "Auto" (xs-291).
+    /// Hidden fields (`field.is_hidden()`) are not drawn in the Focus UI and may safely be inferred when unset (`cl-1844`).
     #[test]
     fn no_built_in_field_that_the_page_shows_a_value_for_is_inferred() {
         for package in crate::builtins::all() {
@@ -722,7 +781,7 @@ mod tests {
                 for raw in [json!({}), unset] {
                     for name in offered(callable, raw) {
                         let field = callable.field(&name).unwrap_or_else(|| panic!("{}/{}: {name} is no field of its own", package.package, callable.name));
-                        let shown = field.default.is_some() || matches!(field.ty.plain(), Type::Shape);
+                        let shown = !field.is_hidden() && (field.default.is_some() || matches!(field.ty.plain(), Type::Shape));
                         assert!(!shown, "{}/{}: the page shows a value for {name} while it's unset", package.package, callable.name);
                     }
                 }
