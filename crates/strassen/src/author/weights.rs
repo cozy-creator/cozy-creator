@@ -553,6 +553,8 @@ enum PartChange {
     WidenToF32,
     /// NVFP4's scales in cuBLASLt's order, for a weight of `[n, k]`.
     ScaleOrder { n: usize, k: usize },
+    /// None, but W4A8's levels have to ascend: a LoRA is merged between neighbours.
+    Ascending,
 }
 
 impl PackedPartPlan {
@@ -563,6 +565,13 @@ impl PackedPartPlan {
             PartChange::WidenToF32 => widen_scale_to_f32(raw, &self.src_dtype, &mut out, ctx)?,
             PartChange::ScaleOrder { n, k } => nvfp4_scales_in_order(raw, n, k, &mut out)
                 .map_err(|e| ExecError::Backend { context: format!("{ctx}({})", self.role), detail: e })?,
+            PartChange::Ascending => {
+                out.copy_from_slice(raw);
+                let levels: Vec<f32> = raw.chunks_exact(4).map(|level| f32::from_le_bytes([level[0], level[1], level[2], level[3]])).collect();
+                if !levels.is_sorted_by(|low, high| low < high) {
+                    return Err(ExecError::Unsupported { context: format!("{ctx}({})", self.role), detail: format!("the levels have to ascend, got {levels:?}") });
+                }
+            }
         }
         Ok(out)
     }
@@ -2965,6 +2974,7 @@ fn plan_packed_parts(
                 Some(PartChange::WidenToF32)
             }
             (WeightEncoding::NvFp4, "scale") => Some(PartChange::ScaleOrder { n, k }),
+            (WeightEncoding::W4a8, "codebook") => Some(PartChange::Ascending),
             _ => None,
         };
         out.push(PackedPartPlan {
@@ -3987,6 +3997,9 @@ mod tests {
         let mounted = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(true), "model").unwrap();
         let meta = mounted.resolve("model", "d.weight").unwrap();
         assert_eq!((meta.encoding, meta.bytes), (WeightEncoding::W4a8, 512 + 256 + 256 + 256));
+        // This file is all zeros, so its levels don't ascend.
+        let unread = mounted.load_weight_bytes_for_ref(&WeightRef::new("model", "d.weight", meta.bytes, meta.encoding)).unwrap_err().to_string();
+        assert!(unread.contains("ascend"), "{unread}");
         let refused = CheckpointWeightStore::from_checkpoint("model", w4a8_ck(false), "model").err().unwrap().to_string();
         assert!(refused.contains("codebook"), "{refused}");
 

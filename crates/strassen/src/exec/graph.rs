@@ -2444,7 +2444,6 @@ impl OpKind {
         }
     }
 
-    /// All weight tensors referenced by this op.
     /// The matrix that a [`WeightEncoding::W4a8`] step unpacks before it multiplies, and its bytes as `Int8`. They are the
     /// end of the step's workspace.
     pub fn unpacks(&self) -> Option<(&WeightRef, [usize; 2], u64)> {
@@ -2459,6 +2458,7 @@ impl OpKind {
         Some((weight, shape, WeightEncoding::Int8.device_bytes(&shape)?))
     }
 
+    /// All weight tensors referenced by this op.
     pub fn weight_refs(&self) -> Vec<&WeightRef> {
         let mut out = Vec::new();
         match self {
