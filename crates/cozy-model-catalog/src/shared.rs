@@ -7,7 +7,7 @@ use cozy_plugin_spec::{
 pub use cozy_plugin_spec::EditFrame;
 
 /// The language models that run: `qwen-lm` has a loader for each and no other (its `ARCHITECTURES`), and every chat package runs them all.
-pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen4.lm/1"];
+pub const LANGUAGE_MODELS: &[&str] = &["cozy.qwen3.lm/1", "cozy.qwen3_vl.lm/1", "cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1", "cozy.qwen4.lm/1"];
 
 /// Canonical `type_json` override for `Option<EditFrame>` fields across image model catalogs.
 pub const EDIT_FRAME_TYPE_JSON: &str = "{\"union\":[\"null\",{\"fields\":[{\"name\":\"x\",\"type\":\"float\"},{\"name\":\"y\",\"type\":\"float\"},{\"name\":\"w\",\"type\":\"float\"},{\"name\":\"h\",\"type\":\"float\"},{\"default\":false,\"name\":\"preserve_interior\",\"type\":\"bool\",\"wire\":\"optional\"}],\"name\":\"EditFrame\"}]}";

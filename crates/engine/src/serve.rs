@@ -94,7 +94,7 @@ fn run(
     // this re-executes the machine without the key in its environment, before any thread.
     if lifetime == Lifetime::Rental {
         grant.provider = ProviderSelf::take(
-            &grant.layout.root,
+            &grant.system_root,
             &config.provider,
             config.provider_api_origin.as_deref(),
         );

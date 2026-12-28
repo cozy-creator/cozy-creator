@@ -2972,6 +2972,39 @@ mod tests {
         })
     }
 
+    /// Two runs of one project accepted together keep its records from other programs once, not twice: they're let go of again as both are over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_accepted_together_let_go_of_their_projects_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, token, other) = project(dir.path());
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 21)).await.unwrap();
+        let machine = host.machine().with_private(project, token);
+        // Its Hub can't be reached, so each waits until it's canceled.
+        let run = |id: &str| v1::RunRequest { id: id.into(), spec: v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
+            ..Default::default()
+        } };
+        for ids in [["one", "two"], ["three", "four"]] {
+            let sent = machine.submit_batch(v1::RunBatch { runs: ids.map(run).to_vec(), ..Default::default() });
+            let sent = tokio::time::timeout(Duration::from_secs(30), sent).await.expect("they're accepted").unwrap().0;
+            assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+            let other = other();
+            assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "another program writes between a run and its records");
+            for id in ids {
+                machine.cancel(id).await.unwrap();
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while other.execute_batch("BEGIN IMMEDIATE").is_err() {
+                assert!(std::time::Instant::now() < until, "the project's records are still held");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        stop(host);
+    }
+
     /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
     fn stop(host: Arc<InProcessHost>) {
         let (stopped, stop) = std::sync::mpsc::channel();

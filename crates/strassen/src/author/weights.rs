@@ -27,9 +27,9 @@ use crate::exec::adapter_cache::{
     bake_int8_convrot_weight_bytes, bake_nvfp4_weight_bytes, compute_adapter_stack_digest,
     next_source_instance_id,
 };
-use crate::exec::cuda_backend::{WeightByteSource, WeightSpan};
+use crate::exec::cuda_backend::{Nvfp4ScaleFile, WeightByteSource, WeightSpan};
 use crate::exec::executor::ExecError;
-use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef};
+use crate::exec::graph::{DType, OpGraph, OpKind, OpNode, TensorDesc, WeightEncoding, WeightRef, nvfp4_scales_in_order};
 use crate::kernels::QuantLane;
 use crate::models::BlockGroupKind;
 use crate::raw_weights::{canonical_component_tensor_key, strip_base_layer_alias_key};
@@ -539,7 +539,30 @@ struct PackedPartPlan {
     src_dtype: CozyDtype,
     offset: usize,
     dst_bytes: usize,
-    widen_to_f32: bool,
+    /// `None`: on the card as in the file.
+    change: Option<PartChange>,
+}
+
+/// What the card has otherwise than the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartChange {
+    /// Scales in FP32, whatever the file has them in.
+    WidenToF32,
+    /// NVFP4's scales in cuBLASLt's order, for a weight of `[n, k]`.
+    ScaleOrder { n: usize, k: usize },
+}
+
+impl PackedPartPlan {
+    /// The part as the card has it, from its bytes in the file.
+    fn changed(&self, change: PartChange, raw: &[u8], ctx: &str) -> Result<Vec<u8>, ExecError> {
+        let mut out = vec![0u8; self.dst_bytes];
+        match change {
+            PartChange::WidenToF32 => widen_scale_to_f32(raw, &self.src_dtype, &mut out, ctx)?,
+            PartChange::ScaleOrder { n, k } => nvfp4_scales_in_order(raw, n, k, &mut out)
+                .map_err(|e| ExecError::Backend { context: format!("{ctx}({})", self.role), detail: e })?,
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Clone)]
@@ -970,8 +993,8 @@ fn load_raw_source(source: &EntrySource, ctx: &str) -> Result<Vec<u8>, ExecError
             for p in parts {
                 let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
                 let dst = &mut packed[p.offset..p.offset + p.dst_bytes];
-                if p.widen_to_f32 {
-                    widen_scale_to_f32(&raw, &p.src_dtype, dst, ctx)?;
+                if let Some(change) = p.change {
+                    dst.copy_from_slice(&p.changed(change, &raw, ctx)?);
                 } else if raw.len() != p.dst_bytes {
                     return Err(ExecError::ByteLengthMismatch {
                         context: format!("{ctx}({})", p.role),
@@ -2062,12 +2085,22 @@ impl CheckpointWeightStore {
                 out.push(WeightSpan::ZeroPad(p.offset - cursor));
                 cursor = p.offset;
             }
-            if p.widen_to_f32 {
-                let raw_scale =
-                    read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
-                let mut widened = vec![0u8; p.dst_bytes];
-                widen_scale_to_f32(&raw_scale, &p.src_dtype, &mut widened, ctx)?;
-                out.push(WeightSpan::Inline(widened));
+            // Streamed weights come by here in every step, so what is large is put in order by the ring's readers.
+            if let Some(PartChange::ScaleOrder { n, k }) = p.change {
+                let pieces = self.open_checkpoint_spans(checkpoint, &p.location).and_then(|spans| {
+                    let piece = |span| match span {
+                        WeightSpan::FileSlice { file, offset, length } => Some((file, offset, length)),
+                        _ => None,
+                    };
+                    spans.into_iter().map(piece).collect::<Option<Vec<_>>>()
+                });
+                let Some(scales) = pieces.and_then(|pieces| Nvfp4ScaleFile::new(n, k, pieces)) else {
+                    return Ok(None);
+                };
+                out.push(WeightSpan::Nvfp4Scales(Arc::new(scales)));
+            } else if let Some(change) = p.change {
+                let raw = read_location(checkpoint, p.location, &format!("{ctx}({})", p.role))?;
+                out.push(WeightSpan::Inline(p.changed(change, &raw, ctx)?));
             } else {
                 let Some(spans) = self.open_checkpoint_spans(checkpoint, &p.location) else {
                     return Ok(None);
@@ -2233,7 +2266,7 @@ impl<'a> RowTable<'a> {
             }
             EntrySource::RawLocation { checkpoint, location } => (checkpoint, location),
             EntrySource::PackedEncoded { checkpoint, parts, .. }
-                if parts.len() == 1 && parts[0].offset == 0 && !parts[0].widen_to_f32 =>
+                if parts.len() == 1 && parts[0].offset == 0 && parts[0].change.is_none() =>
             {
                 (checkpoint, &parts[0].location)
             }
@@ -2940,16 +2973,18 @@ fn plan_packed_parts(
         let p = t
             .part(part.role)
             .ok_or_else(|| refuse(format!("missing encoded part '{}'", part.role)))?;
-        let widen_to_f32 = matches!(
-            (w_enc, part.role),
-            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale")
-                | (WeightEncoding::NvFp4, "scale_2")
-        );
+        let change = match (w_enc, part.role) {
+            (WeightEncoding::Int8 | WeightEncoding::Fp8, "scale") | (WeightEncoding::NvFp4, "scale_2") => {
+                Some(PartChange::WidenToF32)
+            }
+            (WeightEncoding::NvFp4, "scale") => Some(PartChange::ScaleOrder { n, k }),
+            _ => None,
+        };
         out.push(PackedPartPlan {
             role: part.role,
             location: p.at(),
             src_dtype: p.dtype.clone(),
-            widen_to_f32,
+            change,
             offset: usize::try_from(part.offset)
                 .map_err(|_| refuse("offset exceeds usize".into()))?,
             dst_bytes: usize::try_from(part.bytes)
