@@ -14,7 +14,7 @@
 //! count on from the same one, so a merged history has numbers twice.
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -337,6 +337,45 @@ pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
 /// When the oldest edit the history keeps was made: no Undo reaches past it.
 pub(super) fn oldest_ms(folder: &Folder) -> Option<i64> {
     book(folder).entries().iter().map(|entry| entry.at_ms).min()
+}
+
+/// The files that an edit on record names, as it was or as it left it: Undo and Redo put them back.
+#[derive(Default)]
+pub(super) struct Named {
+    whole: BTreeSet<String>,
+    /// What an approval names is only the start of a hash.
+    starts: Vec<String>,
+}
+
+impl Named {
+    pub(super) fn has(&self, sha256: &str) -> bool {
+        self.whole.contains(sha256) || self.starts.iter().any(|start| super::folder::hex_of(sha256).starts_with(start))
+    }
+
+    pub(super) fn add(&mut self, field: &str, value: &Value) {
+        match value {
+            Value::Array(items) => items.iter().for_each(|item| self.add("", item)),
+            Value::Object(fields) => fields.values().for_each(|value| self.add("", value)),
+            Value::Null | Value::Bool(_) => {}
+            said => {
+                let said = said.as_str().map_or_else(|| said.to_string(), str::to_owned).to_ascii_lowercase();
+                self.whole.extend(said.split(|c: char| !c.is_ascii_hexdigit()).filter(|part| part.len() == 64).map(|hex| format!("sha256:{hex}")));
+                if field == "approved" && !said.is_empty() { self.starts.push(said); }
+            }
+        }
+    }
+}
+
+pub(super) fn named(folder: &Folder) -> Named {
+    let mut named = Named::default();
+    for change in book(folder).entries().iter().flat_map(|entry| &entry.changes) {
+        match change {
+            Change::Asset { before, after, .. } => [before, after].into_iter().flatten().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value)),
+            Change::Fields { fields, .. } => fields.iter().for_each(|(field, (before, after))| [before, after].into_iter().for_each(|value| named.add(field, value))),
+            Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => {}
+        }
+    }
+    named
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.
