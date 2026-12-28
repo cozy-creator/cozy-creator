@@ -387,6 +387,146 @@ fn matching_the_colors_counts_each_frame() {
     }
 }
 
+/// SeedVR2 `match_colors` pools Lab/HSV across a batch and clamps strictly after matching (cr-736).
+#[test]
+fn match_colors_batches_lab_hsv_and_clamps_strictly_after_color_matching() {
+    let (width, height) = (16usize, 16usize);
+    let hw = width * height;
+    let budget = HardwareBudget {
+        usable_vram_bytes: 256 << 20,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 0.1,
+    };
+
+    // 1. Two-frame batch with lighting & saturation shift across frames: Lab and HSV must pool
+    //    both frames together (differing from independent per-frame matching) and still count frames.
+    let mut cthw_batch = vec![0.0_f32; 3 * 2 * hw];
+    let mut sources_batch = vec![vec![0u8; hw * 3]; 2];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let t = i as f32 / (hw - 1) as f32;
+            let hi = if ((x ^ y) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+            let r0 = [0.25 + 0.45 * hi, -0.65 - 0.15 * hi, -0.75 - 0.15 * hi];
+            let r1 = [0.10 + 0.25 * t, -0.15 + 0.25 * t, -0.25 + 0.25 * t];
+            let s0 = [83.0 + 25.0 * t, 70.0 + 19.0 * t, 64.0 + 19.0 * t];
+            let s1 = [185.0 + 50.0 * t, 108.0 + 45.0 * t, 83.0 + 45.0 * t];
+            for c in 0..3 {
+                cthw_batch[(c * 2) * hw + i] = r0[c];
+                cthw_batch[(c * 2 + 1) * hw + i] = r1[c];
+                sources_batch[0][i * 3 + c] = s0[c].round() as u8;
+                sources_batch[1][i * 3 + c] = s1[c].round() as u8;
+            }
+        }
+    }
+    let decoded_batch =
+        Decoded { cthw: &cthw_batch, frames: 2, width, height, left: 0, top: 0 };
+    let cthw_f0 = [
+        &cthw_batch[..hw],
+        &cthw_batch[2 * hw..3 * hw],
+        &cthw_batch[4 * hw..5 * hw],
+    ]
+    .concat();
+    let decoded_f0 = Decoded {
+        cthw: &cthw_f0,
+        frames: 1,
+        width,
+        height,
+        left: 0,
+        top: 0,
+    };
+
+    for method in [ColorCorrection::Lab, ColorCorrection::Hsv] {
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(1, OperationId::new("seedvr2", "batch_color"), budget.clone()),
+        );
+        let mut counted = Vec::new();
+        let mut host = SessionRequestHost::new(&mut session)
+            .with_count_cb(|done, total, _| counted.push((done, total)));
+        let batch_out = with_request(&mut host, |req| {
+            match_colors(req, &decoded_batch, &sources_batch, width, height, method, None)
+        })
+        .unwrap();
+        let single_f0 = with_request(&mut host, |req| {
+            match_colors(req, &decoded_f0, &sources_batch[..1], width, height, method, None)
+        })
+        .unwrap();
+        drop(host);
+        assert_eq!(counted, [(1, 2), (2, 2), (1, 1)]);
+        let max_rgb_diff = batch_out[0]
+            .data
+            .iter()
+            .zip(&single_f0[0].data)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rgb_diff >= 10,
+            "{method:?} batch match_colors must differ from per-frame matching (max_rgb_diff={max_rgb_diff})"
+        );
+    }
+
+    // 2. Out-of-range decoder outputs (outside [-1, 1]) must enter color matching unclamped and
+    //    be clamped strictly afterwards.
+    let mut cthw_raw = vec![0.0_f32; 3 * hw];
+    let mut src_u8 = vec![0u8; hw * 3];
+    for y in 0..height {
+        for x in 0..width {
+            let i = y * width + x;
+            let t = i as f32 / (hw - 1) as f32;
+            let hi = if ((x ^ y) & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+            let v = -0.60 + 1.40 * t + 0.65 * hi;
+            cthw_raw[i] = v;
+            cthw_raw[hw + i] = v * 0.9;
+            cthw_raw[2 * hw + i] = v * 0.8;
+            let s = (76.0 + 102.0 * t).round() as u8;
+            src_u8[i * 3] = s;
+            src_u8[i * 3 + 1] = s;
+            src_u8[i * 3 + 2] = s;
+        }
+    }
+    let cthw_pre_clamped: Vec<f32> = cthw_raw.iter().map(|v| v.clamp(-1.0, 1.0)).collect();
+    let dec_raw = Decoded { cthw: &cthw_raw, frames: 1, width, height, left: 0, top: 0 };
+    let dec_clamped =
+        Decoded { cthw: &cthw_pre_clamped, frames: 1, width, height, left: 0, top: 0 };
+    let sources_one = vec![src_u8];
+
+    for method in [
+        ColorCorrection::Adain,
+        ColorCorrection::Wavelet,
+        ColorCorrection::Lab,
+    ] {
+        let mut session = AuthorSession::new(
+            Engine::cpu(SmArch::Sm120),
+            RequestSpec::new(2, OperationId::new("seedvr2", "post_clamp"), budget.clone()),
+        );
+        let mut host = SessionRequestHost::new(&mut session);
+        let raw_out = with_request(&mut host, |req| {
+            match_colors(req, &dec_raw, &sources_one, width, height, method, None)
+        })
+        .unwrap();
+        let clamped_out = with_request(&mut host, |req| {
+            match_colors(req, &dec_clamped, &sources_one, width, height, method, None)
+        })
+        .unwrap();
+        drop(host);
+        let max_rgb_diff = raw_out[0]
+            .data
+            .iter()
+            .zip(&clamped_out[0].data)
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rgb_diff >= 3,
+            "{method:?} match_colors must preserve unclamped decoder values until post-match clamp (max_rgb_diff={max_rgb_diff})"
+        );
+    }
+}
+
 #[test]
 fn compute_720p_windows_matches_upstream_resized_round_and_span_trunc() {
     // At 720p patch grid (h=45, w=80), num_windows=[4, 3, 3] gives wh = 45/3 = 15 (odd).

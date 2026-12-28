@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use strassen::prelude::*;
 use strassen::toolkit::noise::Noise;
 use strassen_media::aspect::{ResolutionTier, fit_video_canvas_by_area};
-use strassen_media::color::{ColorCorrection, correct_frame_chw_f32_masked};
+use strassen_media::color::{ColorCorrection, correct_batch_chw_f32_streaming};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, letterbox_rgb8, resize_lanczos3_rgb8};
 use strassen_media::tiling::{TemporalFadeMode, crossfade_rgb8_overlap, mirror_extend_slice};
@@ -83,13 +83,42 @@ pub async fn restore_window_with_alpha_mask<'r>(
     dit_dtype: DType,
     alpha_mask: Option<&[u8]>,
 ) -> AuthorResult<Vec<RgbImage>> {
+    restore_window_inner(
+        req,
+        cfg,
+        static_state,
+        frames,
+        frames.len(),
+        width,
+        height,
+        options,
+        dit_dtype,
+        alpha_mask,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn restore_window_inner<'r>(
+    req: &mut Request<'r>,
+    cfg: &SeedVr2Config,
+    static_state: &DitStaticState<'r>,
+    frames: &[RgbImage],
+    keep_frames: usize,
+    width: usize,
+    height: usize,
+    options: RestoreOptions,
+    dit_dtype: DType,
+    alpha_mask: Option<&[u8]>,
+) -> AuthorResult<Vec<RgbImage>> {
     req.check_cancelled()?;
-    if frames.is_empty() {
+    if frames.is_empty() || keep_frames == 0 {
         return Ok(Vec::new());
     }
     cfg.validate().map_err(AuthorError::Strassen)?;
 
     let orig_count = frames.len();
+    let keep_count = keep_frames.min(orig_count);
     let pad_t = (1usize + 4 - (orig_count % 4)) % 4;
     let padded_frames = mirror_extend_slice(frames, pad_t, false);
     let t = padded_frames.len();
@@ -100,7 +129,7 @@ pub async fn restore_window_with_alpha_mask<'r>(
     let top = (canvas_h - height) / 2;
 
     // Lanczos3 resize each frame to `(width, height)` + centered edge-replicate pad to `(canvas_w, canvas_h)`.
-    let mut resized_src_rgb: Vec<Vec<u8>> = Vec::with_capacity(t);
+    let mut resized_src_rgb: Vec<Vec<u8>> = Vec::with_capacity(keep_count);
     let mut pixels_cthw = vec![0.0_f32; 3 * t * canvas_h * canvas_w];
     for (ti, f) in padded_frames.iter().enumerate() {
         req.check_cancelled()?;
@@ -131,7 +160,7 @@ pub async fn restore_window_with_alpha_mask<'r>(
                 pixels_cthw[((2 * t + ti) * canvas_h + cy) * canvas_w + cx] = b;
             }
         }
-        if ti < orig_count {
+        if ti < keep_count {
             resized_src_rgb.push(resized);
         }
     }
@@ -186,7 +215,7 @@ pub async fn restore_window_with_alpha_mask<'r>(
     let (sample_cthw, t_out, h_out, w_out) =
         vae_decode_video(req, &cfg.vae, &restored_latent, t_lat, h_lat, w_lat).await?;
     drop(restored_latent);
-    debug_assert!(t_out >= orig_count && h_out == canvas_h && w_out == canvas_w);
+    debug_assert!(t_out >= keep_count && h_out == canvas_h && w_out == canvas_w);
 
     req.stage("matching colors");
     match_colors(
@@ -210,8 +239,10 @@ pub(crate) struct Decoded<'a> {
     pub top: usize,
 }
 
-/// Crops each decoded frame, matches its colors to its source (optionally restricting statistics
-/// to `alpha_mask > 0` pixels), and rounds it cleanly to RGB8. Each frame is counted (cr-607).
+/// Crops each decoded frame, matches colors to its source across the batch (`Lab`, `Hsv`,
+/// `WaveletAdaptive`) or per frame (`Wavelet`, `Adain`, `None`), optionally restricting statistics
+/// to `alpha_mask` subject pixels, and clamps & rounds cleanly to RGB8 strictly after color
+/// matching (`cr-736`). Each frame is counted (`cr-607`).
 pub(crate) fn match_colors(
     req: &mut Request<'_>,
     decoded: &Decoded<'_>,
@@ -222,37 +253,52 @@ pub(crate) fn match_colors(
     alpha_mask: Option<&[u8]>,
 ) -> AuthorResult<Vec<RgbImage>> {
     let hw = width * height;
-    let mut out_frames = Vec::with_capacity(sources.len());
-    for (ti, src_rgb) in sources.iter().enumerate() {
-        req.check_cancelled()?;
-        let mut res_chw = vec![0.0_f32; 3 * hw];
-        let mut src_chw = vec![0.0_f32; 3 * hw];
-        res_chw
-            .par_chunks_mut(width)
-            .zip(src_chw.par_chunks_mut(width))
-            .enumerate()
-            .for_each(|(row, (res, src))| {
-                let (ch, y) = (row / height, row % height);
-                let at = ((ch * decoded.frames + ti) * decoded.height + decoded.top + y)
-                    * decoded.width
-                    + decoded.left;
-                for x in 0..width {
-                    res[x] = decoded.cthw[at + x].clamp(-1.0, 1.0);
-                    src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
+    let n = sources.len();
+    let mut out_frames = Vec::with_capacity(n);
+    let alpha_masks: Option<Vec<&[u8]>> = alpha_mask.map(|m| vec![m; n]);
+    let mut state = (req, &mut out_frames);
+    correct_batch_chw_f32_streaming(
+        n,
+        height,
+        width,
+        method,
+        alpha_masks.as_deref(),
+        &mut state,
+        |(req, _), ti, res_chw, src_chw| {
+            req.check_cancelled()?;
+            let src_rgb = &sources[ti];
+            res_chw
+                .par_chunks_mut(width)
+                .zip(src_chw.par_chunks_mut(width))
+                .enumerate()
+                .for_each(|(row, (res, src))| {
+                    let (ch, y) = (row / height, row % height);
+                    let at = ((ch * decoded.frames + ti) * decoded.height + decoded.top + y)
+                        * decoded.width
+                        + decoded.left;
+                    for x in 0..width {
+                        res[x] = decoded.cthw[at + x];
+                        src[x] = f32::from(src_rgb[(y * width + x) * 3 + ch]) / 127.5 - 1.0;
+                    }
+                });
+            Ok::<(), AuthorError>(())
+        },
+        |(req, out_frames), ti, corrected| {
+            req.check_cancelled()?;
+            let mut data = vec![0u8; hw * 3];
+            data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
+                for (k, px) in out.iter_mut().enumerate() {
+                    let v = corrected[(k % 3) * hw + y * width + k / 3];
+                    *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
                 }
             });
-        let corrected =
-            correct_frame_chw_f32_masked(&res_chw, &src_chw, height, width, method, alpha_mask);
-        let mut data = vec![0u8; hw * 3];
-        data.par_chunks_mut(width * 3).enumerate().for_each(|(y, out)| {
-            for (k, px) in out.iter_mut().enumerate() {
-                let v = corrected[(k % 3) * hw + y * width + k / 3];
-                *px = ((v.clamp(-1.0, 1.0) + 1.0) * 0.5 * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        });
-        out_frames.push(RgbImage { width, height, data });
-        req.count(ti + 1, sources.len(), "frames");
-    }
+            out_frames.push(RgbImage { width, height, data });
+            req.count(ti + 1, n, "frames");
+            Ok(())
+        },
+    )?;
 
     Ok(out_frames)
 }
@@ -338,18 +384,20 @@ where
             batch = mirror_extend_slice(&batch, size - real_len, false);
         }
 
-        let mut restored = restore_window(
+        let mut restored = restore_window_inner(
             req,
             cfg,
             &static_state,
             &batch,
+            real_len,
             fit_w,
             fit_h,
             options,
             dit_dtype,
+            None,
         )
         .await?;
-        restored.truncate(real_len);
+        debug_assert_eq!(restored.len(), real_len);
 
         // Apply overlap crossfade with `prev_tail`.
         if !prev_tail.is_empty() && overlap > 0 {
