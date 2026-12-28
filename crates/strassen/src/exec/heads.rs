@@ -16,6 +16,20 @@ use super::graph::{
 /// in another order.
 const FEWEST_ROWS: usize = 8192;
 
+#[cfg(test)]
+thread_local! {
+    /// Attention of so many rows is cut in this thread, for networks that a test can compute.
+    pub(crate) static CUT_FROM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+fn fewest_rows() -> usize {
+    #[cfg(test)]
+    if let Some(rows) = CUT_FROM.get() {
+        return rows;
+    }
+    FEWEST_ROWS
+}
+
 /// A group's Q, K and V are made from so many parts of the rows, one after the other, as each part's norm lies beside them in
 /// 8 bits. More of them save next to nothing.
 const PARTS_BY_ROWS: usize = 4;
@@ -54,13 +68,13 @@ struct Chain {
 /// `graph` with every attention that can be taken apart in `groups` groups of heads, or `None` if it has none. Its inputs,
 /// outputs and states keep their numbers, so whoever binds them needs to know nothing of it.
 pub fn in_groups(graph: &OpGraph, groups: usize) -> Option<OpGraph> {
-    longer_in_groups(graph, groups, FEWEST_ROWS)
+    longer_in_groups(graph, groups, fewest_rows())
 }
 
 /// Whether [`in_groups`] can take anything of `graph` apart.
 pub fn has_groups(graph: &OpGraph) -> bool {
     goes_in_groups(graph) && {
-        let old = Old::new(graph, FEWEST_ROWS);
+        let old = Old::new(graph, fewest_rows());
         (0..graph.nodes.len()).any(|at| old.cut(at).is_some())
     }
 }
@@ -158,7 +172,7 @@ struct Sum {
 /// the joined value and the result are then never there whole beside the first operand: the result goes over that, if nobody
 /// needs the rows any more. `None` if there's no such sum.
 pub fn sums_by_rows(graph: &OpGraph) -> Option<OpGraph> {
-    longer_sums_by_rows(graph, FEWEST_ROWS)
+    longer_sums_by_rows(graph, fewest_rows())
 }
 
 fn longer_sums_by_rows(graph: &OpGraph, fewest_rows: usize) -> Option<OpGraph> {

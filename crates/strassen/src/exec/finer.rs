@@ -1,7 +1,5 @@
 //! How finely a step is computed: whole where that fits, and else in the fewest pieces with which it does.
 
-use std::ops::Range;
-
 use super::graph::OpGraph;
 #[cfg(any(test, feature = "test-hooks"))]
 use super::graph::OpNode;
@@ -32,6 +30,30 @@ pub(crate) fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
     has_groups(graph) || (by_rows && has_parts(graph))
 }
 
+/// The room for which plans are the right ones. With less a step goes finer, and with more coarser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RightFor {
+    pub(crate) from: u64,
+    pub(crate) below: u64,
+    /// `from` is counted with what can leave the card, as these plans only fit once that's gone.
+    with_leaving: bool,
+    /// They don't fit, and nobody asked whether values that wait in RAM would help.
+    ram_unasked: bool,
+}
+
+impl RightFor {
+    pub(crate) const ANY: Self = Self { from: 0, below: u64::MAX, with_leaving: false, ram_unasked: false };
+
+    /// The room as it was counted for these plans, of `room` beside all that lies on the card and the bytes that can leave.
+    pub(crate) fn counted(&self, room: u64, leaving: Option<u64>) -> u64 {
+        room.saturating_add(leaving.filter(|_| self.with_leaving).unwrap_or(0))
+    }
+
+    pub(crate) fn holds(&self, room: u64, leaving: Option<u64>) -> bool {
+        self.counted(room, leaving) >= self.from && room < self.below && !(self.ram_unasked && leaving.is_some())
+    }
+}
+
 /// The plans of `graph` that fit in `room`, whole or in the fewest pieces with which they do, and else the smallest there are;
 /// and the room for which they are the right ones. They're given up for others only once there's a block's weights more room
 /// than those need, so that two steps don't make each other change plans. `compile` gives the plans of the whole, or of a graph
@@ -46,8 +68,8 @@ pub(crate) fn plans_that_fit(
     leaving: Option<u64>,
     by_rows: bool,
     compile: impl Fn(&OpGraph, Option<Pieces>) -> Result<PlanLadder, PlanError>,
-) -> Result<(PlanLadder, Range<u64>), PlanError> {
-    let mut chosen_for = 0..u64::MAX;
+) -> Result<(PlanLadder, RightFor), PlanError> {
+    let mut right_for = RightFor::ANY;
     let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
     let least = |plans: &Result<PlanLadder, PlanError>| match plans {
         Ok(ladder) => ladder.least_bytes().ok(),
@@ -61,7 +83,6 @@ pub(crate) fn plans_that_fit(
     for (pieces, count) in groups.chain(parts) {
         let Some(needs) = least(&plans) else { break };
         if needs <= room {
-            chosen_for.start = needs;
             break;
         }
         let (cut, by) = match pieces {
@@ -74,18 +95,25 @@ pub(crate) fn plans_that_fit(
         let cut = compile(&cut, Some(pieces));
         // Less than the whole needs, and no refusal in place of plans that run.
         if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
-            (plans, chosen_for.end) = (cut, needs + block);
+            (plans, right_for.below) = (cut, needs + block);
         }
     }
-    if by_heads
-        && let Some(room) = leaving.map(|leaving| room.saturating_add(leaving))
-        && let Some(needs) = least(&plans).filter(|&needs| needs > room)
-        && let Some(waits) = plans_with_values_in_ram(graph, room, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())
-    {
-        chosen_for = waits.least_bytes()?..needs + block;
-        plans = Ok(waits);
+    if let Some(needs) = least(&plans).filter(|_| by_heads || by_rows) {
+        let with_leaving = room.saturating_add(leaving.unwrap_or(0));
+        if needs <= room {
+            right_for.from = needs;
+        } else if by_heads && leaving.is_none() {
+            right_for.ram_unasked = true;
+        } else if by_heads && needs <= with_leaving {
+            right_for = RightFor { from: needs, with_leaving: true, ..right_for };
+        } else if by_heads
+            && let Some(waits) = plans_with_values_in_ram(graph, with_leaving, |cut, any_room| compile(cut, Some(Pieces::InRam { any_room })).ok())
+        {
+            right_for = RightFor { from: waits.least_bytes()?, below: needs + block, with_leaving: true, ram_unasked: false };
+            plans = Ok(waits);
+        }
     }
-    plans.map(|plans| (plans, chosen_for))
+    plans.map(|plans| (plans, right_for))
 }
 
 /// How much more room was counted than there was, after plans that need `needed` at least lacked `missing` bytes, or nobody knows
