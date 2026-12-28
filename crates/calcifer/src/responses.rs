@@ -1539,7 +1539,7 @@ mod tests {
         home.open().unwrap();
         let calcifer = crate::Calcifer::open(&home.calcifer()).unwrap();
         let mut config = ::api::config::Config::default();
-        config.calcifer.send_performance_data = Some(false);
+        config.calcifer.send_run_reports = Some(false);
         let machines = crate::machines::Machines::start_with_resume(
             calcifer.clone(),
             home,

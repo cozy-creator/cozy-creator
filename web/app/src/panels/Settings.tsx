@@ -40,7 +40,7 @@ export function AppearanceChoice({ value, onChange, label }: { value: Appearance
   )
 }
 
-/** This computer's settings for every page (cl-1097): appearance, content filtering, and telemetry preferences. */
+/** This computer's settings for every page (cl-1097): appearance, content filtering, and run reports. */
 export function Settings() {
   const { client } = useConnection()
   const queries = useQueryClient()
@@ -113,13 +113,13 @@ export function Settings() {
             <label className="row center">
               <input
                 type="checkbox"
-                checked={settings?.send_performance_data ?? true}
+                checked={settings?.send_run_reports ?? false}
                 disabled={!settings}
-                onChange={(event) => settings && changeSettings({ ...settings, send_performance_data: event.target.checked })}
+                onChange={(event) => settings && changeSettings({ ...settings, send_run_reports: event.target.checked })}
               />
-              Send anonymous performance data
+              Send run reports
             </label>
-            <p className="muted">Sends which of Cozy&apos;s own tools ran, its public models, GPU, size, timings, and error codes under a random install ID. Never sends prompts, images, names you gave, or your account, and nothing of an encrypted project.</p>
+            <p className="muted">After a run of one of Cozy&apos;s own tools, tells the Hub which tool and public models ran, the size, times and error codes, and the Cozy version, GPU, memory and system it ran on. Reports carry a random number that stays the same until you turn this off, and the Hub sees your IP address, as with any request. Prompts, pictures, names you gave, your account and anything of an encrypted project are never in them.</p>
             <Failure error={ask.error} lead="Couldn't save the setting" />
           </>
         )}

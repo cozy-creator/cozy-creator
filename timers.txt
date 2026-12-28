@@ -3,7 +3,7 @@
 # Categories: a (single-call silence) | b (caller/user lifetime) | c (heartbeat lease) | d (owner ruling) | e (after evidence) | n (non-ending) | todo <issue>.
 # Format: file | item | what | value | category | reason
 crates/api/src/hub/mod.rs | http | read_timeout | STALL | a | per-call Hub HTTP read silence bound (resets on every byte)
-crates/calcifer/src/access.rs | Needs::private_releases | elapsed_cmp | PUBLIC_FOR | n | cache freshness window for public release metadata
+crates/calcifer/src/access.rs | said_public | elapsed_cmp | PUBLIC_FOR | n | cache freshness window for public release metadata
 crates/calcifer/src/access.rs | remember_public | elapsed_cmp | PUBLIC_FOR | n | cache freshness eviction for public release metadata
 crates/calcifer/src/events.rs | save_first | instant_deadline | within | e | caller/shutdown drain bound for flushing pending page saves
 crates/calcifer/src/events.rs | save_first | tokio::sleep_until | until | e | wait up to drain bound for pending page save flush

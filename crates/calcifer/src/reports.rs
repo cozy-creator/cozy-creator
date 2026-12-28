@@ -1,9 +1,9 @@
-//! Anonymous performance data (cl-1006, Paul 11-15): each run of one of Cozy's own functions on any machine, local, added or rented, goes
+//! Run reports (cl-1006): once a person turns them on, each run of one of Cozy's own functions on any machine, local, added or rented, goes
 //! to the Hub for troubleshooting and usage: its function, versions, models, GPU, host, size, times, memory pressure, kernels, outcome
 //! and how it failed, as codes. Never its inputs, outputs, paths, keys or messages, nor a name that a person gave: every word in a report
 //! is one that this program knows (`LANES` and those after it), a model that isn't known here as public goes as `private`, and a run of a person's own
 //! package or in an encrypted project isn't reported at all. It goes with no credential, over connections of its own, under a random install ID this computer made (`calcifer/report-id`), never the account's or machine's.
-//! Off (`calcifer.send_performance_data = false`, the page's Settings, `cozy config set`): nothing is queued or sent and the ID is
+//! Off unless a person turns it on (`calcifer.send_run_reports`, the page's Settings, `cozy config set`): nothing is queued or sent and the ID is
 //! deleted, so turning it on again makes a new one. Sending is off every run's path: reports wait in memory and go together, 64 at
 //! once or 10 minutes after the first, and a batch the Hub doesn't take is dropped.
 use std::{
@@ -69,7 +69,7 @@ struct Waiting {
 
 impl Reports {
     pub(crate) fn new(config: &config::Config, home: &Home) -> Self {
-        let send = config.calcifer.send_performance_data.unwrap_or(true);
+        let send = config.calcifer.send_run_reports.unwrap_or(false);
         let prompt_enhancer = config.calcifer.prompt_enhancer.clone().unwrap_or_default();
         let id_path = home.calcifer().join("report-id");
         if !send {
@@ -124,7 +124,7 @@ impl Machines {
 
     pub(crate) fn settings(&self) -> Settings {
         let (dev, use_ssh) = *lock(&self.dev_ssh);
-        let send_performance_data = self.reports.send.load(Ordering::Relaxed);
+        let send_run_reports = self.reports.send.load(Ordering::Relaxed);
         let prompt_enhancer = self.prompt_enhancer();
         let mut cfg = std::fs::read_to_string(self.home.config())
             .ok()
@@ -133,11 +133,11 @@ impl Machines {
             .unwrap_or_default();
         cfg.dev = dev;
         cfg.calcifer.use_ssh = use_ssh;
-        cfg.calcifer.send_performance_data = Some(send_performance_data);
+        cfg.calcifer.send_run_reports = Some(send_run_reports);
         cfg.calcifer.prompt_enhancer = Some(prompt_enhancer.clone());
         let entries = config::list_entries(&self.home, &cfg, false);
         Settings {
-            send_performance_data,
+            send_run_reports,
             dev,
             use_ssh,
             prompt_enhancer: prompt_enhancer.as_str().to_owned(),
@@ -166,7 +166,7 @@ impl Machines {
         };
         config::set_calcifer_settings(
             &self.home,
-            settings.send_performance_data,
+            settings.send_run_reports,
             settings.dev,
             settings.use_ssh,
         )?;
@@ -174,9 +174,9 @@ impl Machines {
             config::set_prompt_enhancer(&self.home, &mode)?;
             self.rewrites_with(mode);
         }
-        self.reports.send.store(settings.send_performance_data, Ordering::Relaxed);
+        self.reports.send.store(settings.send_run_reports, Ordering::Relaxed);
         *lock(&self.dev_ssh) = (settings.dev, settings.use_ssh);
-        if !settings.send_performance_data {
+        if !settings.send_run_reports {
             *lock(&self.reports.waiting) = Waiting::default();
             self.reports.forget();
         }
@@ -188,8 +188,8 @@ impl Machines {
         let (parsed, entry) = config::set_key(&self.home, &ask.key, ask.value.as_deref())?;
         let mut applied_live = entry.applies_live;
         match entry.key.as_str() {
-            "calcifer.send_performance_data" => {
-                let send = parsed.calcifer.send_performance_data.unwrap_or(true);
+            "calcifer.send_run_reports" => {
+                let send = parsed.calcifer.send_run_reports.unwrap_or(false);
                 self.reports.send.store(send, Ordering::Relaxed);
                 if !send {
                     *lock(&self.reports.waiting) = Waiting::default();
@@ -210,7 +210,7 @@ impl Machines {
         Ok(ConfigSetResponse { entry, applied_live })
     }
 
-    /// Queues a settled run's report, unless performance data is off or the run is not one to report.
+    /// Queues a settled run's report, if a person turned them on, unless the run is not one to report.
     pub(crate) fn report_run(self: &Arc<Self>, row: &RunRow, outcome: &v1::Outcome) {
         if !self.reports.send.load(Ordering::Relaxed) {
             return;

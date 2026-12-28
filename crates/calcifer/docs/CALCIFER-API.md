@@ -196,8 +196,8 @@ media-src 'self' blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; fo
 - `GET /v1/status`: `{version, os, local_usable, signed_in, heap_bytes, home, os_user}`. `os_user` is the OS account Calcifer runs as (uid, or SID on Windows). `home` is this person's home folder, where the page suggests a first project's folder. `heap_bytes` is what Calcifer's code has allocated and not freed: what it holds, without what its allocator keeps of what was freed, which its resident memory counts too. `os` is `linux`, `macos` or `windows`; `local_usable` is
   whether this computer runs models itself; `signed_in` is whether it holds a valid ML-DSA-65 device key for its Hub, which it answers
   without asking the Hub (`GET /v1/account` does).
-- `GET /v1/settings`: `{send_performance_data}`, this computer's settings Calcifer holds (config.toml's `[calcifer]`); `PUT` sends them
-  whole, written to config.toml first. `send_performance_data` (default true, cl-1006): each run of one of
+- `GET /v1/settings`: `{send_run_reports}`, this computer's settings Calcifer holds (config.toml's `[calcifer]`); `PUT` sends them
+  whole, written to config.toml first. `send_run_reports` (default false, cl-1006): each run of one of
   Cozy's own functions on any machine is reported to the Hub (`POST /v1/run-reports`) with no credential, for troubleshooting and usage, never
   estimates: its function, release, lane, models, versions, OS and its release, host memory, GPU, size, times, memory pressure, kernels,
   outcome, error and warning codes, the stage a failed run was in and whether it was slow, under a random install ID this computer made

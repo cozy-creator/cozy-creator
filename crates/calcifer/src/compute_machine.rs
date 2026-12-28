@@ -1054,16 +1054,19 @@ pub(crate) mod tests {
         fn events<'a>(&'a self, id: &'a str, _after: u64) -> BoxFuture<'a, Result<MachineStream<v1::RunEvent>, MachineError>> {
             let id = id.to_owned();
             Box::pin(async move {
+                let ended = self.told.ended.lock().unwrap().clone();
                 let first = v1::RunEvent {
                     sequence: 0,
                     at_ms: 0,
                     event: v1::Event::State(v1::RunState {
                         id,
                         state: "running".into(),
+                        // One that ends says when it began.
+                        started_at_ms: ended.is_some().into(),
                         ..Default::default()
                     }),
                 };
-                let end = self.told.ended.lock().unwrap().clone().map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
+                let end = ended.map(|outcome| v1::RunEvent { sequence: 1, at_ms: 0, event: v1::Event::Outcome(outcome) });
                 Ok(Box::pin(futures_util::stream::iter(std::iter::once(first).chain(end).map(Ok))) as MachineStream<v1::RunEvent>)
             })
         }

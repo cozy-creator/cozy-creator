@@ -3050,9 +3050,9 @@ pub struct ConfigSetResponse {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Settings {
-    /// Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
-    /// outputs or names, and nothing that says who ran it (cl-1006).
-    pub send_performance_data: bool,
+    /// Which of Cozy's own functions ran, versions, GPU, size and times go to the Hub (cl-1006), under a random number this computer made:
+    /// never prompts, inputs, outputs or names that a person gave. Off unless a person turns it on.
+    pub send_run_reports: bool,
     /// Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
     #[serde(default)]
     pub dev: bool,

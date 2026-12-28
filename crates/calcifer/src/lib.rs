@@ -4621,7 +4621,7 @@ impl Calcifer {
                     self.lease_stays_outputs(id, &mut events).await;
                     let store_ms = store_began.elapsed().as_secs_f64() * 1000.0;
                     self.publish(id, events);
-                    // What it took, anonymously, unless this computer turned performance data off (cl-1006).
+                    // What it took, if a person turned run reports on (cl-1006).
                     if let (Some(machines), Ok(Some(row))) = (self.machines(), self.with_run_store(id.as_str(), |store| store.run(id.as_str()))) {
                         machines.report_run(&row, &outcome);
                     }

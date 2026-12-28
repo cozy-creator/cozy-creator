@@ -3490,7 +3490,7 @@ pub(crate) mod tests {
             });
             let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut cfg = api::config::Config { hub_url: api::config::Origin::parse(&format!("http://{}", listen.local_addr().unwrap())).unwrap(), ..Default::default() };
-            (cfg.calcifer.report_seconds, cfg.calcifer.send_performance_data) = (Some(1), Some(true));
+            (cfg.calcifer.report_seconds, cfg.calcifer.send_run_reports) = (Some(1), Some(true));
             tokio::spawn(async move { axum::serve(listen, hub).await.unwrap() });
 
             let api = calcifer_with(&dir, cfg);
@@ -3537,6 +3537,18 @@ pub(crate) mod tests {
             for (asked, body) in &*heard.lock().unwrap() {
                 assert!(!asked.contains(MARK) && !body.contains(MARK), "{asked}\n{body}");
             }
+            // Without a person's choice there are none, and no number of this computer's stays.
+            let number = api.machines.hubs.home().calcifer().join("report-id");
+            assert!(number.exists());
+            let unset = ::api::calcifer::ConfigSetRequest { key: "calcifer.send_run_reports".into(), value: None };
+            api.machines.patch_setting(&unset).unwrap();
+            assert!(!api.machines.settings().send_run_reports && !number.exists());
+            api.machines.report_run(&rows[1], rows[1].outcome.as_ref().unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            assert_eq!((reports().len(), number.exists()), (1, false));
+            std::fs::write(&number, "0".repeat(32)).unwrap();
+            crate::reports::Reports::new(&Default::default(), api.machines.hubs.home());
+            assert!(!number.exists(), "one from before stays");
             api.down().await.unwrap();
         });
     }

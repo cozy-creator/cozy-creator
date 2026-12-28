@@ -208,7 +208,7 @@ mod tests {
             let parsed = ConfigCli::try_parse_from(["config", alias]).unwrap();
             assert!(matches!(parsed.args.command, Some(Command::List)));
         }
-        let parsed = ConfigCli::try_parse_from(["config", "get", "send_performance_data"]).unwrap();
+        let parsed = ConfigCli::try_parse_from(["config", "get", "send_run_reports"]).unwrap();
         assert!(matches!(parsed.args.command, Some(Command::Get { .. })));
 
         let parsed_set = ConfigCli::try_parse_from(["config", "set", "dev", "true"]).unwrap();
@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn shorthand_and_dotted_keys_resolve_canonically() {
-        assert_eq!(resolve_key_for_cli("send_performance_data").unwrap().key, "calcifer.send_performance_data");
+        assert_eq!(resolve_key_for_cli("send_run_reports").unwrap().key, "calcifer.send_run_reports");
         assert_eq!(resolve_key_for_cli("use_ssh").unwrap().key, "calcifer.use_ssh");
         assert_eq!(resolve_key_for_cli("dev").unwrap().key, "dev");
         assert_eq!(resolve_key_for_cli("machine.gpu_memory_limit").unwrap().key, "machine.gpu_memory_limit");

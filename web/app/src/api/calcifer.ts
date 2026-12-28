@@ -3859,10 +3859,10 @@ export type Sent = { "file": Digest } | { "tree": Digest };
  */
 export type Settings = {
 /**
- * Each run's function, package, versions, GPU, size and times go to the Hub anonymously: never its prompts, inputs,
- * outputs or names, and nothing that says who ran it (cl-1006).
+ * Which of Cozy's own functions ran, versions, GPU, size and times go to the Hub (cl-1006), under a random number this computer made:
+ * never prompts, inputs, outputs or names that a person gave. Off unless a person turns it on.
  */
-send_performance_data: boolean,
+send_run_reports: boolean,
 /**
  * Top-level `dev = true`: unhides dev-only CLI options, config keys, and `calcifer.use_ssh`.
  */

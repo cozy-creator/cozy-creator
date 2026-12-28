@@ -97,9 +97,9 @@ pub struct CalciferConfig {
     pub undo_seconds: Option<u32>,
     /// Tests only: Calcifer's warnings and errors, project detail included, also in `calcifer/diagnostics.log`.
     pub diagnostics: bool,
-    /// Anonymous performance data (cl-1006): each run's function, package, versions, GPU, size and times go to the Hub, never
-    /// its inputs or outputs and nothing naming who ran it. Absent: on. `false`: nothing is sent.
-    pub send_performance_data: Option<bool>,
+    /// Run reports (cl-1006): `true` sends which of Cozy's own functions ran, versions, GPU, size and times to the Hub, never
+    /// its inputs or outputs and nothing naming who ran it. Absent or `false`: nothing is sent.
+    pub send_run_reports: Option<bool>,
     /// Tests only: a shorter wait than the fixed 10 minutes from a run's report to its sending.
     pub report_seconds: Option<u32>,
     /// Automatically attach the local default SSH public key to every rental; requires top-level `dev = true`.
@@ -362,11 +362,6 @@ pub fn read_default_ssh_public_key(user_home: &Path) -> Result<(PathBuf, String)
     Ok((file, key))
 }
 
-/// Persist whether anonymous performance data is sent (`calcifer.send_performance_data`). Returns the previous setting.
-pub fn set_send_performance_data(home: &Home, send: bool) -> Result<Option<bool>, Error> {
-    set_calcifer(home, "send_performance_data", Some(toml_edit::value(send)), |config| config.calcifer.send_performance_data)
-}
-
 /// Persist the global prompt enhancement mode (`calcifer.prompt_enhancer`).
 pub fn set_prompt_enhancer(
     home: &Home,
@@ -381,11 +376,11 @@ pub fn set_prompt_enhancer(
     Ok(())
 }
 
-/// Atomically persist `dev` and `[calcifer]` settings (`send_performance_data`, `use_ssh`) while
+/// Atomically persist `dev` and `[calcifer]` settings (`send_run_reports`, `use_ssh`) while
 /// preserving comments, unknown fields, and other sections. Enforces `use_ssh => dev`.
 pub fn set_calcifer_settings(
     home: &Home,
-    send_performance_data: bool,
+    send_run_reports: bool,
     dev: bool,
     use_ssh: bool,
 ) -> Result<(), Error> {
@@ -405,7 +400,7 @@ pub fn set_calcifer_settings(
     let prev = Config::parse(&text, &shown)?.0;
     let mut document: toml_edit::DocumentMut =
         text.parse().map_err(|error| invalid(&shown, "", &format!("{error}")))?;
-    let send_changed = prev.calcifer.send_performance_data != Some(send_performance_data);
+    let send_changed = prev.calcifer.send_run_reports.unwrap_or(false) != send_run_reports;
     let dev_changed = prev.dev != dev;
     let ssh_changed = prev.calcifer.use_ssh != use_ssh;
     if !send_changed && !dev_changed && !ssh_changed {
@@ -420,7 +415,7 @@ pub fn set_calcifer_settings(
         }
         let calcifer = document["calcifer"].as_table_like_mut().expect("validated Calcifer table");
         if send_changed {
-            calcifer.insert("send_performance_data", toml_edit::value(send_performance_data));
+            calcifer.insert("send_run_reports", toml_edit::value(send_run_reports));
         }
         if ssh_changed {
             calcifer.insert("use_ssh", toml_edit::value(use_ssh));
@@ -909,7 +904,7 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "huggingface_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
     KeySpec { key: "civitai_token", secret: true, dev_only: false, applies_live: false, kind: KeyKind::Secret },
     KeySpec { key: "calcifer.port", secret: false, dev_only: false, applies_live: false, kind: KeyKind::U16 },
-    KeySpec { key: "calcifer.send_performance_data", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
+    KeySpec { key: "calcifer.send_run_reports", secret: false, dev_only: false, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "calcifer.prompt_enhancer", secret: false, dev_only: false, applies_live: true, kind: KeyKind::String },
     KeySpec { key: "calcifer.use_ssh", secret: false, dev_only: true, applies_live: true, kind: KeyKind::Bool },
     KeySpec { key: "calcifer.development_web", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
@@ -933,11 +928,11 @@ pub const CONFIG_KEYS: &[KeySpec] = &[
     KeySpec { key: "machine.provider_api_origin", secret: false, dev_only: true, applies_live: false, kind: KeyKind::String },
 ];
 
-/// Resolves a dotted key name (plus CLI shorthands `send_performance_data` and `use_ssh`) to its
+/// Resolves a dotted key name (plus CLI shorthands `send_run_reports` and `use_ssh`) to its
 /// canonical [`KeySpec`].
 pub fn key_spec(key: &str) -> Option<&'static KeySpec> {
     let canonical = match key.trim() {
-        "send_performance_data" => "calcifer.send_performance_data",
+        "send_run_reports" => "calcifer.send_run_reports",
         "prompt_enhancer" => "calcifer.prompt_enhancer",
         "use_ssh" => "calcifer.use_ssh",
         other => other,
@@ -970,7 +965,7 @@ fn format_config_value(config: &Config, key: &str) -> String {
         "huggingface_token" => if config.huggingface_token.is_some() { "set".into() } else { "unset".into() },
         "civitai_token" => if config.civitai_token.is_some() { "set".into() } else { "unset".into() },
         "calcifer.port" => config.calcifer.port.map_or_else(|| DEFAULT_CALCIFER_PORT.to_string(), |p| p.to_string()),
-        "calcifer.send_performance_data" => config.calcifer.send_performance_data.unwrap_or(true).to_string(),
+        "calcifer.send_run_reports" => config.calcifer.send_run_reports.unwrap_or(false).to_string(),
         "calcifer.prompt_enhancer" => config.calcifer.prompt_enhancer.as_ref().map_or("qwen4", |m| m.as_str()).to_owned(),
         "calcifer.use_ssh" => config.calcifer.use_ssh.to_string(),
         "calcifer.development_web" => config.calcifer.development_web.map_or_else(String::new, |a| a.to_string()),
@@ -1170,7 +1165,10 @@ fn extract(table: toml::Table, file: &str, env: &[(&str, &str)]) -> Result<(Conf
     }
     let mut warnings = vec![];
     let mut ignored = |path: serde_ignored::Path<'_>| {
-        warnings.push(format!("{file}: `{path}` is not a setting this cozy reads; ignored"))
+        // Written by the page with any other setting, so it says nothing of what a person chose: `send_run_reports` is that choice.
+        if path.to_string() != "calcifer.send_performance_data" {
+            warnings.push(format!("{file}: `{path}` is not a setting this cozy reads; ignored"))
+        }
     };
     let value = toml::Value::Table(table);
     let mut config: Config = serde_path_to_error::deserialize(serde_ignored::Deserializer::new(value, &mut ignored))
@@ -1277,6 +1275,23 @@ mod tests {
     fn unknown_keys_are_ignored_with_warning() {
         let (_, warnings) = Config::parse("unknown_future_key = true\n", "config.toml").unwrap();
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn run_reports_are_on_only_by_a_choice_of_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::under(dir.path());
+        home.open().unwrap();
+        let on = |text: &str| {
+            std::fs::write(home.config(), text).unwrap();
+            let (config, warnings) = Config::parse(text, "config.toml").unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            config.calcifer.send_run_reports
+        };
+        assert_eq!(on("[calcifer]\nsend_run_reports = true\n"), Some(true));
+        assert_eq!(on("[calcifer]\nsend_performance_data = true\n"), None);
+        set_calcifer_settings(&home, false, true, false).unwrap();
+        assert!(!std::fs::read_to_string(home.config()).unwrap().contains("send_run_reports"), "another setting made the choice");
     }
 
     #[test]
