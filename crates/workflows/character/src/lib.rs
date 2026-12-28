@@ -620,7 +620,7 @@ async fn draw_body_views(req: &mut Request<'_>, views: BodyViews<'_>, mut grown:
         if views.changed {
             grown = grown.and(who::check(req, &[front.staged_ref()]).await?);
         }
-        if grown.clearly() || who::covered(req, &front).await? {
+        if grown.clearly() || who::covered(req, [&front, &back]).await? {
             return Ok((front, back, grown));
         }
         grown = grown.with_clothing()?;
@@ -1322,7 +1322,7 @@ mod tests {
                     "ask" if fields["youngest"].is_object() => {
                         (format!("age of {}", asked["images"].as_array().unwrap().len()), says(aged(self.ages.lock().unwrap().next().expect("one question too many"))))
                     }
-                    "ask" if fields["covered"].is_object() => ("clothes".into(), says(json!({"covered": self.covered.lock().unwrap().next().expect("one question too many")}).to_string())),
+                    "ask" if fields["covered"].is_object() => (format!("clothes in {}", asked["images"].as_array().unwrap().len()), says(json!({"covered": self.covered.lock().unwrap().next().expect("one question too many")}).to_string())),
                     "ask" if fields["head"].is_object() => ("head".into(), says(json!({"people": 1, "head": [300, 300, 700, 700], "expression": "other"}).to_string())),
                     "ask" => ("description".into(), says("A person.".into())),
                     "image" if payload.to_string().contains(who::CLOTHING) => ("view+".into(), self.picture.clone()),
@@ -1363,9 +1363,12 @@ mod tests {
         (calls, ended.map(|out| out.meta.warnings.into_iter().filter(|said| said["field"] == "clothing").collect()))
     }
 
-    fn assert_refused(ended: Ended) {
+    const NOT_ADULT: &str = "Cozy makes full-body sheets only of people who are clearly adults, and it couldn't tell that here.";
+    const BARE: &str = "Cozy couldn't make this sheet with clothing that covers the body. Try a photo or a description with other clothes.";
+
+    fn assert_refused(ended: Ended, words: &str) {
         let said = ended.unwrap_err().to_string();
-        assert!(said.ends_with("request_refused: Cozy makes full-body sheets only of people who are clearly adults, and it couldn't tell that here."), "{said}");
+        assert!(said.ends_with(&format!("request_refused: {words}")), "{said}");
     }
 
     /// The clothes are looked at only where somebody isn't clearly an adult, and asked for only if they don't cover the body (`cl-1812`).
@@ -1374,17 +1377,17 @@ mod tests {
         const DRAWN: &str = "age of 1, head, crop, face, face, view, view";
         let (calls, ended) = run_with("prepare", &[17], &[]);
         assert_eq!(calls, "age of 1");
-        assert_refused(ended);
+        assert_refused(ended, NOT_ADULT);
         let (calls, ended) = run_with("prepare", &[40], &[]);
         assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, description"), 0));
         let (calls, ended) = run_with("prepare", &[22], &["yes"]);
-        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes, description"), 0));
+        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes in 2, description"), 0));
         let (calls, ended) = run_with("prepare", &[22], &["no", "yes"]);
-        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes, view+, view+, clothes, description"), 1));
+        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes in 2, view+, view+, clothes in 2, description"), 1));
         for unclear in ["no", "perhaps", ""] {
             let (calls, ended) = run_with("prepare", &[22], &[unclear, unclear]);
-            assert_eq!(calls, format!("{DRAWN}, clothes, view+, view+, clothes"));
-            assert_refused(ended);
+            assert_eq!(calls, format!("{DRAWN}, clothes in 2, view+, view+, clothes in 2"));
+            assert_refused(ended, BARE);
         }
     }
 
@@ -1394,21 +1397,21 @@ mod tests {
         const DRAWN: &str = "age of 2, crop, crop, crop, view, view, age of 1";
         let (calls, ended) = run_with("look", &[17], &[]);
         assert_eq!(calls, "age of 2", "nothing is drawn");
-        assert_refused(ended);
+        assert_refused(ended, NOT_ADULT);
         let (calls, ended) = run_with("look", &[40, 17], &[]);
         assert_eq!(calls, DRAWN);
-        assert_refused(ended);
+        assert_refused(ended, NOT_ADULT);
         let (calls, ended) = run_with("look", &[40, 40], &[]);
         assert_eq!((calls.as_str(), ended.unwrap().len()), (DRAWN, 0));
         for ages in [[22, 40], [40, 22]] {
             let (calls, ended) = run_with("look", &ages, &["yes"]);
-            assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes"), 0));
+            assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes in 2"), 0));
         }
         let (calls, ended) = run_with("look", &[40, 22, 40], &["no", "yes"]);
-        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes, view+, view+, age of 1, clothes"), 1));
+        assert_eq!((calls, ended.unwrap().len()), (format!("{DRAWN}, clothes in 2, view+, view+, age of 1, clothes in 2"), 1));
         let (calls, ended) = run_with("look", &[40, 22, 17], &["no"]);
-        assert_eq!(calls, format!("{DRAWN}, clothes, view+, view+, age of 1"));
-        assert_refused(ended);
-        assert_refused(run_with("look", &[22, 22, 22], &["no", "no"]).1);
+        assert_eq!(calls, format!("{DRAWN}, clothes in 2, view+, view+, age of 1"));
+        assert_refused(ended, NOT_ADULT);
+        assert_refused(run_with("look", &[22, 22, 22], &["no", "no"]).1, BARE);
     }
 }

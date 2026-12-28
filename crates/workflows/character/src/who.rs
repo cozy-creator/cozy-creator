@@ -13,7 +13,8 @@ const QUESTION: &str = r#"Report who it is: person for any human or humanlike fi
 /// Up to this lowest age the clothes have to cover the body in the sheet.
 const CLOTHED: u32 = 29;
 const ADULT: u32 = 18;
-const COVERED: &str = r#"Do opaque clothes cover the chest, belly, hips and upper thighs of the person in the picture? Costumes, armor and coats count as clothes. yes only if all of these are covered. Only JSON {"covered":"no"}."#;
+const COVERED: &str = r#"The pictures show one person from the front and from behind. Do opaque clothes cover the chest, belly, back, hips and upper thighs? Costumes, armor and coats count as clothes. yes only if all of these are covered, from the front and from behind. Only JSON {"covered":"no"}."#;
+const NOT_COVERED: &str = "Cozy couldn't make this sheet with clothing that covers the body. Try a photo or a description with other clothes.";
 /// It doesn't speak of the reference's outfit: a Look then drew the figure twice, in the old clothes and in the new.
 pub(super) const CLOTHING: &str = "Whatever is asked for above, opaque clothing covers the person's chest, belly, back, hips and thighs. Where the outfit asked for leaves less, it gets longer or additional matching pieces; otherwise it stays exactly as asked for, costumes too.";
 const NOTE: &str = "This sheet was made with clothing that covers the body, so it can look different from the photos or from what was asked for.";
@@ -35,7 +36,7 @@ impl Grown {
 
     /// Asks for clothing that covers the body. If it did already, and the clothes still don't, there's no sheet.
     pub(super) fn with_clothing(self) -> Result<Self> {
-        if self.clothing { Err(refused(NOT_CLEARLY_ADULT)) } else { Ok(Self { clothing: true, ..self }) }
+        if self.clothing { Err(refused(NOT_COVERED)) } else { Ok(Self { clothing: true, ..self }) }
     }
 
     pub(super) fn body_view(self, text: &str) -> String {
@@ -90,9 +91,9 @@ pub(super) fn answered(text: &str) -> Result<Grown> {
     }
 }
 
-/// Whether the clothes in a drawn view cover the body.
-pub(super) async fn covered(req: &mut Request<'_>, view: &Image) -> Result<bool> {
+/// Whether the clothes in the drawn front and back view cover the body.
+pub(super) async fn covered(req: &mut Request<'_>, views: [&Image; 2]) -> Result<bool> {
     let schema = json!({"type":"object","properties":{"covered":{"type":"string","enum":["yes","no"]}},"required":["covered"],"additionalProperties":false});
-    let answer = ask(req, &[view.staged_ref()], COVERED, Some(schema)).await?;
+    let answer = ask(req, &views.map(Image::staged_ref), COVERED, Some(schema)).await?;
     Ok(serde_json::from_str::<serde_json::Value>(&answer).is_ok_and(|answer| answer["covered"] == "yes"))
 }

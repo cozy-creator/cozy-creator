@@ -251,7 +251,7 @@ function Focus({ name, view, character }: Props & { character: Character }) {
 
         {failedTake && !draft && !watchingPending && view.asset ? (
           <>
-            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} />
+            <FailedTakePanel name={name} asset={view.asset} version={failedTake} onEditDraft={() => setDraft(true)} editLabel={isBase ? "Change photos" : undefined} />
             <Status name={name} view={view} />
           </>
         ) : take && !draft && !watchingPending ? (
