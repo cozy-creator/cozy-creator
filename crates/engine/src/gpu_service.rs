@@ -462,14 +462,6 @@ const STRASSEN_STREAMING_ADMISSION_CAP_BYTES: u64 = 4 << 30;
 const STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES: u64 = 512 << 20;
 const STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES: u64 = 4 << 30;
 
-/// Conservative default fractional share divisor used by [`Pool::free_vram`] when an external
-/// GPU arbiter manages cross-tenant sharing (`--gpu-arbiter-socket`) and this container does not
-/// currently hold a lease (e.g. cold wake during `published::prepare_now`, before `AcquireLease`).
-/// Bounds quantization selection to 1/4 of the device's physical VRAM (matching 4-way fractional
-/// packing) instead of raw unshared `cuMemGetInfo()`, preventing both simultaneous cold-wake
-/// over-sizing and sibling-induced quantization drift (`cr-721`).
-const ARBITER_UNLEASED_VRAM_SHARE_DIVISOR: u64 = 4;
-
 /// Tighter effective VRAM ceiling combining optional configured `gpu_memory_limit` and optional
 /// external arbiter lease `vram_cap_bytes`.
 fn effective_gpu_limit(configured: Option<u64>, external_cap: Option<u64>) -> Option<u64> {
@@ -484,36 +476,24 @@ fn effective_gpu_limit(configured: Option<u64>, external_cap: Option<u64>) -> Op
     }
 }
 
-/// Effective VRAM cap for an arbiter-managed GPU (`--gpu-arbiter-socket`).
-/// - When an active external lease is held (`active_lease_cap > 0`), uses the granted lease cap
-///   (clamped by `device_total` and configured `gpu_memory_limit` when present).
-/// - When no lease is held yet (cold wake / post-idle-release), uses a conservative fractional
-///   share (`device_total / 4`, floored at [`STRASSEN_STREAMING_ADMISSION_CAP_BYTES`] when the
-///   device is at least that large), clamped by configured `gpu_memory_limit` when present.
-fn arbiter_effective_vram_cap(
+/// Stable quantization VRAM ceiling for an arbiter-managed GPU (`--gpu-arbiter-socket`).
+/// - When `Welcome.vram_share_bytes` is advertised (e.g. 100% Dedicated, 50% Standard, 25% Lite),
+///   uses that stable tier share (clamped by `device_total` and configured `gpu_memory_limit`).
+/// - When connected to an older arbiter that omits `vram_share_bytes`, falls back safely to
+///   `device_total` (clamped by `gpu_memory_limit`) rather than guessing a hardcoded fraction
+///   that would silently downgrade Dedicated 1× rentals.
+/// - Never substitutes a prior job's transient `active_external_lease().vram_cap_bytes` (`cr-721`).
+fn arbiter_quant_vram_cap(
     device_total: u64,
     gpu_memory_limit: Option<u64>,
-    active_lease_cap: Option<u64>,
+    vram_share_bytes: Option<u64>,
 ) -> u64 {
     let configured = gpu_memory_limit.filter(|&l| l > 0);
-    let base = match active_lease_cap.filter(|&c| c > 0) {
-        Some(lease_cap) => {
-            if device_total > 0 {
-                lease_cap.min(device_total)
-            } else {
-                lease_cap
-            }
-        }
-        None => {
-            if device_total > 0 {
-                let fractional = device_total / ARBITER_UNLEASED_VRAM_SHARE_DIVISOR;
-                fractional
-                    .max(STRASSEN_STREAMING_ADMISSION_CAP_BYTES.min(device_total))
-                    .min(device_total)
-            } else {
-                configured.unwrap_or(STRASSEN_STREAMING_ADMISSION_CAP_BYTES)
-            }
-        }
+    let base = match vram_share_bytes.filter(|&s| s > 0) {
+        Some(share) if device_total > 0 => share.min(device_total),
+        Some(share) => share,
+        None if device_total > 0 => device_total,
+        None => configured.unwrap_or(STRASSEN_STREAMING_ADMISSION_CAP_BYTES),
     };
     match configured {
         Some(limit) => base.min(limit),
@@ -2355,6 +2335,40 @@ impl Pool {
         };
         Some(eff_need.saturating_sub(eff_free))
     }
+    /// Compute admission shortfall and effective external VRAM cap for a standalone child on a GPU
+    /// that may have a parked permanent parent holding live VRAM (`cr-721`).
+    ///
+    /// When a permanent parent is active/parked on `gpu`:
+    /// - Validates `child_required_vram` (the child's real minimum floor, NOT the full lease
+    ///   ceiling `C`) against live free VRAM and remaining lease headroom `C - parent_used`.
+    /// - Caps the child's `external_vram_cap_bytes` to `C.saturating_sub(parent_used).max(1)` so
+    ///   `parent + child` stay within the granted arbiter lease cap `C`.
+    fn standalone_parent_parked_vram_check(
+        &self,
+        gpu: &PhysicalGpuId,
+        ordinal: usize,
+        child_required_vram: u64,
+        external_vram_cap: Option<u64>,
+        overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
+    ) -> (Option<u64>, Option<u64>) {
+        if !self.is_permanent_gpu_active(gpu) {
+            return (Some(0), external_vram_cap);
+        }
+        let shortfall =
+            self.vram_shortfall_on_gpu(gpu, ordinal, None, child_required_vram, overlays);
+        let child_cap = external_vram_cap.filter(|&c| c > 0).map(|lease_cap| {
+            let tracked = self.tracked_resident_bytes_on(ordinal, None);
+            let parent_used = tracked.max(
+                overlays.get(gpu).map_or(0, |ov| {
+                    ov.varena_reclaimable_bytes
+                        .saturating_add(ov.varena_pinned_bytes)
+                }),
+            );
+            lease_cap.saturating_sub(parent_used).max(1)
+        });
+        (shortfall, child_cap)
+    }
+
     fn is_construction_resident_on_gpu(
         &self, gpu: &PhysicalGpuId, inc: u64, pid: Option<u32>, ordinal: usize, construction: &str,
         overlays: &BTreeMap<PhysicalGpuId, GpuStatusOverlay>,
@@ -2590,11 +2604,10 @@ impl Pool {
     /// The first `degree` GPUs' least bytes no other program holds. What our own worker holds (its models, their conversations)
     /// counts as free, idle or not: a model never makes itself not fit. Only a 4-bit floor's lane resolves by it.
     ///
-    /// When `--gpu-arbiter-socket` is active, caps the reported budget to the current arbiter
-    /// lease's granted `vram_cap_bytes` (when leased) or a conservative fractional share of the
-    /// GPU (when unleased on cold wake) rather than raw unshared `cuMemGetInfo()`, preventing
-    /// simultaneous multi-tenant cold-wake over-sizing and sibling-induced quantization drift
-    /// (`cr-721`).
+    /// When `--gpu-arbiter-socket` is active, uses the stable tier share advertised in
+    /// `Welcome.vram_share_bytes` (or physical device total on older arbiters, clamped by
+    /// `gpu_memory_limit`) minus `CUDA` consistently, rather than raw unshared `cuMemGetInfo()` or
+    /// a prior job's transient `vram_cap_bytes` (`cr-721`).
     pub(crate) fn free_vram(&self, degree: u32) -> Option<u64> {
         self.free_vram_with(degree, |memory| memory.fresh_free())
     }
@@ -2606,38 +2619,28 @@ impl Pool {
     ) -> Option<u64> {
         /// What CUDA and its libraries take beside any model (0.4 to 0.5 GB on an RTX 4090): not free, before a worker has it too.
         const CUDA: u64 = 512 << 20;
-        let overlays = self.scheduler.gpu_status_overlays();
         if self.has_arbiter() {
-            let active_lease_cap = self
-                .scheduler
-                .active_external_lease()
-                .map(|lease| lease.vram_cap_bytes)
-                .filter(|&cap| cap > 0);
+            let vram_share = self.scheduler.arbiter_vram_share_bytes();
             return self
                 .devices
                 .iter()
                 .take(degree as usize)
                 .filter_map(|device| {
                     let row = self.inventory(&device.entry)?;
-                    let cap = arbiter_effective_vram_cap(
+                    let cap = arbiter_quant_vram_cap(
                         row.memory_bytes,
                         self.config.gpu_memory_limit,
-                        active_lease_cap,
+                        vram_share,
                     );
-                    let worker_reported = device
-                        .memory
-                        .as_ref()
-                        .and_then(|memory| overlays.get(&PhysicalGpuId(memory.uuid.clone())))
-                        .is_some_and(|worker| worker.worker_reported && worker.telemetry_reported);
-                    Some(if worker_reported {
-                        cap
-                    } else {
-                        cap.saturating_sub(CUDA)
-                    })
+                    // `vram_share_bytes` / `device_total` is a gross VRAM budget including CUDA
+                    // context overhead; always subtract `CUDA` consistently whether or not a
+                    // worker has reported yet to prevent mid-session +512 MiB quantization flaps.
+                    Some(cap.saturating_sub(CUDA))
                 })
                 .min()
                 .map(|free| free.max(1));
         }
+        let overlays = self.scheduler.gpu_status_overlays();
         self.devices
             .iter()
             .take(degree as usize)
@@ -3019,20 +3022,16 @@ impl Pool {
     /// When `--gpu-arbiter-socket` is active, sibling fractional containers legitimately share the
     /// physical GPU while the external GPU arbiter owns cross-container VRAM isolation, so startup
     /// foreign-VRAM quarantine is skipped (`cr-721`).
-    /// Scan startup GPU memory usage and quarantine GPUs held by foreign processes unless an
-    /// external GPU arbiter (`--gpu-arbiter-socket`) owns cross-container VRAM isolation (`cr-721`).
+    /// Scan startup GPU memory usage: always sweeps any stale `earlier_executor` PIDs belonging
+    /// to this machine, and quarantines GPUs held by foreign processes unless an external GPU
+    /// arbiter (`--gpu-arbiter-socket`) owns cross-container VRAM isolation (`cr-721`).
     fn record_foreign_at_start(
         &self,
         read_device: impl Fn(&str) -> Option<platform::gpu::Reading>,
     ) -> Option<Vec<(usize, Exact)>> {
-        if self.has_arbiter() {
-            tracing::info!(
-                target: crate::config::MACHINE,
-                "shared arbiter-managed GPU: skipping startup foreign-VRAM quarantine (VRAM isolation owned by external GPU arbiter)"
-            );
-            return None;
-        }
-        let dedicated = matches!(self.config.host.mode, HostMode::Dedicated);
+        let arbiter_managed = self.has_arbiter();
+        let dedicated = matches!(self.config.host.mode, HostMode::Dedicated) && !arbiter_managed;
+        let mut saw_arbiter_foreign = false;
         let mut found = BTreeMap::new();
         // The executors it ended, by GPU: their exits are what it waits for.
         let mut holders: Vec<(usize, Exact)> = vec![];
@@ -3063,9 +3062,18 @@ impl Pool {
                 }
             }
             if ended.is_empty() && !dedicated {
+                if arbiter_managed {
+                    saw_arbiter_foreign = true;
+                }
                 continue;
             }
             found.insert(d, Foreign { at: std::time::Instant::now(), bytes: used, pids, ended });
+        }
+        if saw_arbiter_foreign && found.is_empty() {
+            tracing::info!(
+                target: crate::config::MACHINE,
+                "shared arbiter-managed GPU: skipping startup foreign-VRAM quarantine (VRAM isolation owned by external GPU arbiter)"
+            );
         }
         if found.is_empty() {
             return None;
@@ -6130,11 +6138,14 @@ impl Pool {
             .native_executor
             .as_ref()
             .is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
+        let mut standalone_external_vram_cap =
+            grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         if let Some(ref g) = grant {
             // P1-11 / #5158: surgically reclaim idle resident VRAM on the granted GPU BEFORE
             // launching the standalone worker, leaving warm models resident when both fit, unless that was too little for it once.
             let incoming_bytes = plan_incoming_vram_bytes(&held, &plan);
-            let lacked = engine.get(id)?.needs_vram.is_some();
+            let needs_vram = engine.get(id)?.needs_vram;
+            let lacked = needs_vram.is_some();
             let target = if lacked { EvictTarget::All } else { EvictTarget::FitIncoming(incoming_bytes) };
             let released_perm = self.evict_idle_for_grant(g, None, target);
             if released_perm > 0 {
@@ -6144,24 +6155,42 @@ impl Pool {
             }
             // Codex #5419 review item #3: if a permanent worker is parked on this GPU (so
             // `evict_idle_for_grant` cannot evict its live state/resident weights), verify real
-            // physical free VRAM fits the child's required VRAM floor before spawning a doomed
-            // standalone worker; otherwise refuse cleanly at this safe point!
+            // physical free VRAM (and remaining external lease headroom `C - parent_used`) fits
+            // the child's required VRAM floor before spawning a doomed standalone worker, and cap
+            // the child to remaining headroom so `parent + child <= C` (`cr-721`).
             if let Some(gpu) = g.gang_gpus.first() {
                 if self.is_permanent_gpu_active(gpu) {
                     let required_vram = if uses_custom_gpu {
                         incoming_bytes
+                    } else if g.external_vram_cap_bytes.is_some() {
+                        // Under an external arbiter lease, `g.vram_budget_bytes` holds the lease
+                        // ceiling `C`, not the child's minimum floor; use the child's real
+                        // per-rank floor so a parked parent holding `U` bytes admits any child
+                        // needing `need <= C - U`.
+                        let child_min_activation = min_activation_vram_bytes_for(
+                            entrypoint_capabilities_for_plan(&held, None, &plan.entrypoint),
+                        );
+                        let child_floor = self.plan_per_rank_vram_bytes(
+                            &plan,
+                            held.record.native_executor.as_ref(),
+                            child_min_activation,
+                        );
+                        needs_vram
+                            .unwrap_or(child_floor)
+                            .max(incoming_bytes.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES))
                     } else {
                         g.vram_budget_bytes
                             .max(incoming_bytes.min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES))
                     };
                     let overlays = self.scheduler.gpu_status_overlays();
-                    let shortfall = self.vram_shortfall_on_gpu(
+                    let (shortfall, child_cap) = self.standalone_parent_parked_vram_check(
                         gpu,
                         start,
-                        None,
                         required_vram,
+                        g.external_vram_cap_bytes,
                         &overlays,
                     );
+                    standalone_external_vram_cap = child_cap;
                     if shortfall.is_some_and(|s| s > 0) {
                         let free_str = overlays
                             .get(gpu)
@@ -6254,7 +6283,6 @@ impl Pool {
             self.record_gpu_grant(engine, id, g);
         }
 
-        let external_vram_cap = grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         let res = self.run_standalone_call(
             engine,
             id,
@@ -6265,7 +6293,7 @@ impl Pool {
             start,
             degree,
             host_credit,
-            external_vram_cap,
+            standalone_external_vram_cap,
             uses_custom_gpu,
             Some(files),
             calls,
@@ -13527,7 +13555,7 @@ mod option_b_pool_tests {
     }
 
     #[test]
-    fn cr721_free_vram_respects_arbiter_lease_and_unleased_fractional_cap() {
+    fn cr721_free_vram_uses_welcome_vram_share_and_ignores_transient_lease_cap() {
         const GIB: u64 = 1 << 30;
         const CUDA: u64 = 512 << 20;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -13555,9 +13583,11 @@ mod option_b_pool_tests {
         standalone.stop().expect("stop standalone");
 
         // 2. Arbiter-managed machine:
-        //    - Before any lease (cold wake): capped to conservative 1/4 share (24 GiB - CUDA),
-        //      never raw unshared 95 GiB AND immune to transient sibling dips (e.g. 4 GiB raw free).
-        //    - While a lease is held: capped tightly to `lease.vram_cap_bytes`.
+        //    - Legacy arbiter (`Welcome.vram_share_bytes = None`): falls back safely to
+        //      `device_total - CUDA` (does NOT downgrade Dedicated 1x to /4!).
+        //    - Tier shares (`96 GiB` Dedicated, `48 GiB` Standard, `24 GiB` Lite): uses exact
+        //      stable `vram_share_bytes - CUDA`, immune to raw NVML dips AND unaffected by a
+        //      prior job's smaller transient `active_external_lease().vram_cap_bytes`.
         let mut arbiter_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
             "devices": "0",
             "arbiter_managed": true,
@@ -13565,35 +13595,49 @@ mod option_b_pool_tests {
         .unwrap();
         arbiter_cfg.inventory = vec![gpu_row.clone()];
         let arbiter = Pool::new(&dir.path().join("arbiter"), arbiter_cfg, store.clone()).expect("arbiter");
-        assert_eq!(
-            arbiter.free_vram_with(1, |_| Some(95 * GIB)),
-            Some(24 * GIB - CUDA),
-            "unleased arbiter-managed GPU must use conservative 1/4 share, never raw 95 GiB"
-        );
+
         assert_eq!(
             arbiter.free_vram_with(1, |_| Some(4 * GIB)),
-            Some(24 * GIB - CUDA),
-            "unleased arbiter-managed GPU must not flap quantization on transient sibling usage"
+            Some(96 * GIB - CUDA),
+            "legacy arbiter without Welcome.vram_share_bytes must fall back to device_total - CUDA"
         );
 
+        // Dedicated 1x (100% share)
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(96 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(96 * GIB - CUDA));
+
+        // Standard 2x (50% share)
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(48 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(48 * GIB - CUDA));
+
+        // Lite 4x (25% share): immune to both raw 95 GiB AND transient 4 GiB sibling dips.
+        arbiter.scheduler().set_arbiter_vram_share_for_test(Some(24 * GIB));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(24 * GIB - CUDA));
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(4 * GIB)), Some(24 * GIB - CUDA));
+
+        // Active small lease (6 GiB from Job N-1) MUST NOT downgrade Job N's quantization budget!
         arbiter.scheduler().set_external_lease_for_test(Some(
             crate::scheduler::types::ExternalGpuLease {
-                lease_id: "lease-12g".into(),
+                lease_id: "lease-job-n-minus-1".into(),
                 gpu_indices: vec![0],
-                vram_cap_bytes: 12 * GIB,
+                vram_cap_bytes: 6 * GIB,
                 time_slice_ms: 10_000,
             },
         ));
         assert_eq!(
             arbiter.free_vram_with(1, |_| Some(95 * GIB)),
-            Some(12 * GIB - CUDA),
-            "leased arbiter-managed GPU must cap free_vram to active lease vram_cap_bytes"
+            Some(24 * GIB - CUDA),
+            "transient per-job lease vram_cap_bytes must never leak into quantization free_vram"
         );
-        arbiter.scheduler().set_external_lease_for_test(None);
-        assert_eq!(arbiter.free_vram_with(1, |_| Some(95 * GIB)), Some(24 * GIB - CUDA));
+
+        // P1: even after a worker reports telemetry, CUDA (512 MiB) stays subtracted consistently
+        // so quantization never jumps +512 MiB mid-session.
+        arbiter.scheduler().update_nvml_free(PhysicalGpuId::new("GPU-cap-0"), 1, 90 * GIB);
+        arbiter.scheduler().caught_up();
+        assert_eq!(arbiter.free_vram_with(1, |_| Some(90 * GIB)), Some(24 * GIB - CUDA));
         arbiter.stop().expect("stop arbiter");
 
-        // 3. Configured `gpu_memory_limit` still tightens below both unleased share and active lease.
+        // 3. Configured `gpu_memory_limit` still tightens below both Welcome share and device_total.
         let mut capped_cfg: GpuConfig = serde_json::from_value(serde_json::json!({
             "devices": "0",
             "arbiter_managed": true,
@@ -13603,7 +13647,36 @@ mod option_b_pool_tests {
         capped_cfg.inventory = vec![gpu_row];
         let capped = Pool::new(&dir.path().join("capped"), capped_cfg, store).expect("capped");
         assert_eq!(capped.free_vram_with(1, |_| Some(95 * GIB)), Some(8 * GIB - CUDA));
-        capped.scheduler().set_external_lease_for_test(Some(
+        capped.scheduler().set_arbiter_vram_share_for_test(Some(24 * GIB));
+        assert_eq!(capped.free_vram_with(1, |_| Some(95 * GIB)), Some(8 * GIB - CUDA));
+        capped.stop().expect("stop capped");
+    }
+
+    #[test]
+    fn cr721_parent_parked_standalone_child_admitted_within_remaining_lease_headroom() {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let gpu_id = PhysicalGpuId::new("GPU-parent-0");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({
+            "devices": "0",
+            "arbiter_managed": true,
+        }))
+        .unwrap();
+        cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "NVIDIA RTX PRO 6000 Blackwell Server Edition".into(),
+            device_uuid: gpu_id.as_str().into(),
+            driver_version: "615.71.10".into(),
+            memory_bytes: 96 * GIB,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "12.0".into(),
+            memory_class: "discrete".into(),
+        }];
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store).expect("pool");
+
+        // Grant a 16 GiB external arbiter lease `C`.
+        pool.scheduler().set_external_lease_for_test(Some(
             crate::scheduler::types::ExternalGpuLease {
                 lease_id: "lease-16g".into(),
                 gpu_indices: vec![0],
@@ -13611,8 +13684,41 @@ mod option_b_pool_tests {
                 time_slice_ms: 10_000,
             },
         ));
-        assert_eq!(capped.free_vram_with(1, |_| Some(95 * GIB)), Some(8 * GIB - CUDA));
-        capped.stop().expect("stop capped");
+
+        // Parked permanent parent holds `U = 6 GiB` live VRAM on GPU 0 (raw physical free = 90 GiB).
+        let mut overlays = BTreeMap::new();
+        overlays.insert(
+            gpu_id.clone(),
+            GpuStatusOverlay {
+                telemetry_reported: true,
+                nvml_free_bytes: 90 * GIB,
+                varena_pinned_bytes: 6 * GIB,
+                varena_reclaimable_bytes: 0,
+                ..Default::default()
+            },
+        );
+
+        // Without an active/parked permanent parent, child receives the full lease cap `C`.
+        assert_eq!(
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays),
+            (Some(0), Some(16 * GIB))
+        );
+
+        // With permanent parent parked holding U = 6 GiB under lease C = 16 GiB:
+        // - Child needing 4 GiB <= C - U (10 GiB) is ADMITTED and capped to remaining 10 GiB!
+        // - Child needing 12 GiB > C - U (10 GiB) is REFUSED with 2 GiB shortfall!
+        let _parent_guard = pool.mark_permanent_gpus_active(std::slice::from_ref(&gpu_id));
+        let (admit_shortfall, child_cap) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 4 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(admit_shortfall, Some(0), "child needing 4 GiB must fit in 10 GiB remaining headroom");
+        assert_eq!(child_cap, Some(10 * GIB), "child must be capped to C - U = 10 GiB so parent + child <= C");
+
+        let (refuse_shortfall, _) =
+            pool.standalone_parent_parked_vram_check(&gpu_id, 0, 12 * GIB, Some(16 * GIB), &overlays);
+        assert_eq!(refuse_shortfall, Some(2 * GIB), "child needing 12 GiB must fail with 2 GiB shortfall");
+
+        drop(_parent_guard);
+        pool.stop().expect("stop pool");
     }
 
     #[test]
