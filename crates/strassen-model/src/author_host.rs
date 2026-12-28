@@ -1796,6 +1796,7 @@ impl HostAuthorSession {
         let profile = env.profile();
         let attention_backend = env.attention_backend();
         let work_dir = env.work_dir().map(Path::to_path_buf);
+        let loras = Arc::clone(env.loras());
         let vram_reliever = env.vram_reliever();
         let bound_weight_slots: Vec<String> = env
             .weights()
@@ -1931,6 +1932,7 @@ impl HostAuthorSession {
                         guard.0.on_count(done, total, unit);
                     }
                 });
+            host = host.with_host_resource_any(crate::weights::LORAS_RESOURCE_KEY, loras);
             if let Some(dir) = work_dir {
                 host = host.with_host_resource_any(crate::weights::WORK_DIR_RESOURCE_KEY, Arc::new(dir));
             }

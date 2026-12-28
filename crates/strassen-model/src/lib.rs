@@ -150,7 +150,7 @@ pub const STAGED_INPUTS_RESOURCE_KEY: &str = "__cozy_staged_inputs__";
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
     BoundWeightSlot, HOST_LATENT_MEMO_MAX_BYTES, HOST_LATENT_MEMO_MAX_ENTRIES, HostLatentMemo,
-    INVOKE_UNBOUND_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
+    INVOKE_UNBOUND_RESOURCE_KEY, LORAS_RESOURCE_KEY, LazyResource, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
     VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
     WORK_DIR_RESOURCE_KEY, WeightSlots, align_checkpoint_tensors_on_store,
     detect_outlier_qk_norm_layers, load_checkpoint_tokenizer, mount_encoded_conv3d_on_store,
