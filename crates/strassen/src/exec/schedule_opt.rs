@@ -89,13 +89,18 @@ pub fn required_quant_act_scratch_bytes(graph: &OpGraph, arena: &ArenaLayout) ->
 /// ([`only_in_quant_act_scratch`]).
 pub(super) fn leave_to_quant_act_scratch(graph: &OpGraph, choices: &mut [KernelChoice]) {
     for (at, _) in in_quant_act_scratch(graph, choices) {
-        choices[at].workspace_bytes = Some(0);
+        choices[at].workspace_bytes = Some(only_unpacks(graph, at));
     }
+}
+
+/// The workspace of a `Linear` whose quantized input lies elsewhere.
+fn only_unpacks(graph: &OpGraph, at: usize) -> u64 {
+    graph.nodes[at].op.unpacks().map_or(0, |(_, _, bytes)| bytes)
 }
 
 /// Whether some `Linear` of `graph` has no workspace of its own for its quantized input.
 pub(super) fn only_in_quant_act_scratch(graph: &OpGraph, choices: &[KernelChoice]) -> bool {
-    in_quant_act_scratch(graph, choices).into_iter().any(|(at, _)| choices[at].workspace_bytes == Some(0))
+    in_quant_act_scratch(graph, choices).into_iter().any(|(at, _)| choices[at].workspace_bytes == Some(only_unpacks(graph, at)))
 }
 
 /// The nodes that [`required_quant_act_scratch_bytes`] is about, each with its bytes.
@@ -578,7 +583,7 @@ pub(super) fn plan_analyzed_range(
         else {
             continue;
         };
-        if *out_in != 2 * ff || w_in.encoding != WeightEncoding::Int8 {
+        if *out_in != 2 * ff || w_in.encoding.computed() != WeightEncoding::Int8 {
             continue;
         }
         let h_slice = outs_in[0].1;
@@ -590,7 +595,10 @@ pub(super) fn plan_analyzed_range(
         let out_overlaps_h = outs_out
             .iter()
             .any(|(_, os)| ranges_overlap(h_slice.offset, h_slice.len, os.offset, os.len));
-        if !has_safe_ws || out_overlaps_h {
+        // Unpacking a weight comes before the read.
+        let unpacks_over_h = node_out.op.unpacks().is_some()
+            && ws_out.is_some_and(|w| ranges_overlap(h_slice.offset, h_slice.len, w.offset, w.len));
+        if !has_safe_ws || out_overlaps_h || unpacks_over_h {
             continue;
         }
         let mut safe = true;
@@ -1253,12 +1261,13 @@ pub(super) fn plan_analyzed_range(
             // Workspace check: either dedicated `quant_act_scratch` suffices, or `next_ws`
             // suffices AND does not overlap any prologue input arena slice.
             let uses_scratch = quant_scratch_bytes >= need_ws;
-            if !uses_scratch {
+            // Unpacking a weight comes before the read.
+            if !uses_scratch || next_node.op.unpacks().is_some() {
                 let Some(ws_s) = next_ws else {
                     valid_run = false;
                     break;
                 };
-                if ws_s.len < need_ws
+                if (!uses_scratch && ws_s.len < need_ws)
                     || input_vals
                         .iter()
                         .any(|(_, s)| ranges_overlap(ws_s.offset, ws_s.len, s.offset, s.len))

@@ -254,6 +254,8 @@ struct Live {
     waiting: Option<String>,
     /// What `waiting` is a wait for, which what acts on it reads: its words are only shown (xs-215).
     waits_for: WaitKind,
+    /// The machine its prompt is rewritten on and that rewrite's key (`Rewriting::key`), while `waiting` is that wait (`REWRITTEN`).
+    rewriting: Option<(String, String)>,
     /// The GPUs it waits for, while `waiting` is that wait, as its machine said it (cl-1247).
     gpus: Option<::api::calcifer::GpuWait>,
     /// Its place in its machine's line while it waits there, as the machine says it (1 next).
@@ -546,6 +548,18 @@ const ANOTHER_RUN: &str = "another project's run";
 /// How often a run waiting behind other runs' downloads says its progress moved with theirs: well inside the
 /// minute a follower waits before it says "no progress".
 const LINE_MOVED_MS: i64 = 30_000;
+/// What a run waits for whose prompt isn't rewritten yet; what the rewriter downloads for it follows (`observe_downloads`).
+const REWRITTEN: &str = "waiting for its prompt to be rewritten";
+
+/// What `downloads` have fetched of what they have to, together, in steps of a hundredth: so often it's said anew. None: nobody knows yet.
+fn fetched<'a>(downloads: impl IntoIterator<Item = &'a v1::Operation>) -> Option<(u64, u64)> {
+    let (mut done, mut total) = (0, 0);
+    for op in downloads {
+        done += op.bytes_done.min(op.bytes_total);
+        total += op.bytes_total;
+    }
+    (total > 0).then(|| (total / 100 * (done * 100 / total), total))
+}
 
 /// Why a driver's step stopped short of its run's end.
 #[derive(Debug)]
@@ -2339,6 +2353,7 @@ impl Calcifer {
                 self.line_moved(&id);
             }
         }
+        self.observe_fetched(machine, &downloads, &waiting);
         let mut behind = HashMap::new();
         for run in waiting {
             let (own, others): (Vec<&v1::Operation>, Vec<&v1::Operation>) = downloads.iter().partition(|op| op.runs.contains(run));
@@ -2347,7 +2362,7 @@ impl Calcifer {
                 continue;
             }
             let mut names: Vec<String> = (ahead.iter().flat_map(|op| &op.runs))
-                .map(|id| self.with_run_store(id, |store| store.run(id)).ok().flatten().map_or_else(|| "another run".to_owned(), |row| self.named_for(&row, run)))
+                .map(|id| self.run_store_by(id, project::RunOwner::try_store).and_then(|store| store.run(id)).ok().flatten().map_or_else(|| "another run".to_owned(), |row| self.named_for(&row, run)))
                 .collect();
             names.sort();
             names.dedup();
@@ -2366,6 +2381,48 @@ impl Calcifer {
             let Ok(id) = RunId::try_from(id) else { continue };
             self.waiting(&id, reason);
             self.line_moved(&id);
+        }
+    }
+
+    /// How much of what they wait for has come: the runs in `waiting` say it in their progress, and those whose prompt is rewritten on
+    /// `machine` in their wait, by the very run that rewrites it. Reads no project's store: one that's being locked holds up no machine.
+    fn observe_fetched(&self, machine: &str, downloads: &[&v1::Operation], waiting: &HashSet<&String>) {
+        let of = |id: &str| -> Vec<&v1::Operation> {
+            downloads.iter().copied().filter(|op| op.runs.iter().any(|run| store::calcifer_id(run) == id)).collect()
+        };
+        let rewrites = self.api().map(|api| api.enhancer.runs()).unwrap_or_default();
+        let mut said = vec![];
+        {
+            let mut live = lock(&self.live);
+            for id in waiting.iter().filter_map(|run| RunId::try_from(store::calcifer_id(run).to_owned()).ok()) {
+                let Some(progress) = live.get_mut(&id).and_then(|live| live.progress.as_mut()).filter(|progress| !progress.waiting_on.is_empty()) else { continue };
+                let now = fetched(of(id.as_str())).unwrap_or_default();
+                if (progress.fetched, progress.to_fetch) != now {
+                    (progress.fetched, progress.to_fetch) = now;
+                    said.push((id, Event::Progress { progress: progress.clone() }));
+                }
+            }
+            for (id, live) in live.iter_mut() {
+                let (Some((on, key)), Some(was)) = (&live.rewriting, &live.waiting) else { continue };
+                if on != machine || !was.starts_with(REWRITTEN) {
+                    continue;
+                }
+                let ops = rewrites.get(key).map(|run| of(run.as_str())).unwrap_or_default();
+                let reason = match fetched(ops.iter().copied()) {
+                    Some((done, total)) => {
+                        let names: Vec<&str> = ops.iter().map(|op| op.subject.rsplit('/').next().unwrap_or(&op.subject)).collect();
+                        format!("{REWRITTEN}, downloading {}: {} of {}", names.join(" and "), bytes(done as f64), bytes(total as f64))
+                    }
+                    None => REWRITTEN.to_owned(),
+                };
+                if *was != reason {
+                    live.waiting = Some(reason.clone());
+                    said.push((id.clone(), Event::Waiting { reason, gpus: None }));
+                }
+            }
+        }
+        for event in said {
+            let _ = self.events.send(event);
         }
     }
 
@@ -2645,6 +2702,9 @@ impl Calcifer {
             let mut live = lock(&self.live);
             let live = live.entry(id.clone()).or_default();
             progress.done_fraction = done_fraction(&progress);
+            if let Some(was) = live.progress.as_ref().filter(|was| !was.waiting_on.is_empty() && was.waiting_on == progress.waiting_on) {
+                (progress.fetched, progress.to_fetch) = (was.fetched, was.to_fetch);
+            }
             let (done, total) = (progress.bytes_done, progress.bytes_total);
             if done > 0 || total > 0 {
                 progress.bytes_per_s = rate(&mut live.moving, &progress.stage, done, Instant::now());
@@ -3026,7 +3086,8 @@ impl Calcifer {
             wake.notified().await;
             return Ok(true);
         };
-        self.waiting(id, "waiting for its prompt to be rewritten".into());
+        lock(&self.live).entry(id.clone()).or_default().rewriting = Some((machine.to_owned(), unwritten.rewriting.key(&run.owner)));
+        self.waiting(id, REWRITTEN.into());
         let project = Some(run.owner.clone()).filter(|owner| !owner.is_empty());
         unwritten.hold_pictures(&api, project.as_deref(), self.run_input_root(run)?).await;
         let place = Place {

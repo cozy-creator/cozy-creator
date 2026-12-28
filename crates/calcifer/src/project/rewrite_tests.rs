@@ -991,6 +991,75 @@ fn a_box_renders_with_its_own_seed_after_another() {
     });
 }
 
+/// A take with a set seed isn't made twice, but asked for once its file is gone it's made again (cl-1862). One a machine keeps isn't gone.
+#[test]
+fn a_take_whose_file_is_gone_is_made_again_when_asked() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS, "seed": 5}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        kept("studio");
+        for take in asked(&api, &project, json!({})).await.unwrap().takes {
+            assert!(decided(&project, &take).await.is_none(), "a machine has it");
+        }
+        kept("");
+        let again = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        assert_eq!(sent(&project, &again).await.version.number, 2);
+        api.down().await.unwrap();
+    });
+}
+
+/// What a box is told whose picture's file is gone helps: a take it names by number, or an approved one, isn't replaced by a newer one.
+#[test]
+fn what_brings_a_gone_file_back_goes_by_the_take_thats_read() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        applied(&api, &project, json!({TOOL: {"prompt": WORDS}, "rewriter": "off"})).await;
+        let first = asked(&api, &project, json!({})).await.unwrap().takes.remove(0);
+        sent(&project, &first).await;
+        lands(&api, &project, &first).await;
+        let kept = |machine: &str| {
+            project.folder.update_lock(|lock| {
+                let sha256 = lock.asset("shot").unwrap().version(1).unwrap().main().unwrap().clone();
+                lock.files.get_mut(&sha256).unwrap().machine = machine.into();
+            }).unwrap();
+        };
+        let helps = async |name: &str, words: &str| {
+            let body = json!({"nodes": {name: {TOOL: {"prompt": words}, "rewriter": "off"}}}).to_string();
+            let applied = apply::apply(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(body))).await.unwrap().0;
+            assert!(applied.errors.is_empty(), "{applied:?}");
+            asked(&api, &project, json!({"names": [name]})).await.unwrap();
+            let failed = || project.folder.lock().unwrap().asset(name).and_then(|held| held.failed.clone());
+            until("refused", || failed().is_some()).await;
+            let error = failed().unwrap().error;
+            assert_eq!(error.code, "file_missing", "{error:?}");
+            error.remedy.clone().unwrap()
+        };
+        kept("");
+        let newest = helps("newest", "<shot> comes alive.").await;
+        assert!(newest.starts_with("Render shot again, take shot out of newest"), "{newest}");
+        let numbered = helps("numbered", "<shot.1> comes alive.").await;
+        assert!(numbered.starts_with("Render shot again and use the new one in numbered, take shot.1 out"), "{numbered}");
+        kept("studio");
+        let pin = Bytes::from(json!({"name": "shot", "version": "1"}).to_string());
+        super::approve(State(api.clone()), Path(project.id.clone()), Ok(pin)).await.map_err(|refused| refused.0).unwrap();
+        kept("");
+        let approved = helps("approved", "<shot> comes alive.").await;
+        assert!(approved.starts_with("Render shot again and approve the new one"), "{approved}");
+        api.down().await.unwrap();
+    });
+}
+
 /// A failed take asked again has its own seed, though another of its box failed after it, and no other take gets that one. `cozy render`
 /// joins the one with the seed it would go on with.
 #[test]

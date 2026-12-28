@@ -26,7 +26,7 @@ pub(in crate::exec) fn late_reads(graph: &OpGraph) -> Vec<(ValId, usize)> {
                 in_features,
                 weight,
                 ..
-            } if weight.encoding == WeightEncoding::Int8 => {
+            } if weight.encoding.computed() == WeightEncoding::Int8 => {
                 late.extend(made_by.swiglu_halves(node, *in_features).map(|v| (v, at)));
             }
             // `fused_ssm_conv`: history and new rows.

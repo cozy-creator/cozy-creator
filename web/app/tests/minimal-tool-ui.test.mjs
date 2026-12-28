@@ -382,6 +382,7 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
           resolve({ lost: [] })
         }),
       history: async () => ({ entries: [], undo: null, redo: null }),
+      canvas: async () => ({ seq: 1, cards: { [nodeName]: { x: 0, y: 0 } } }),
     }
 
     const store = new CanvasStore(client, { add: (action) => queue.push(action), edits: () => [] }, "p")
@@ -675,5 +676,32 @@ describe("cl-1844: CanvasStore Reset to Auto and Focus model dropdown setTool", 
     said().action.run()
     await queue.shift().send("u2", "a3", 3)
     assert.deepEqual(undone[1].target, { edit: star.edit })
+  })
+
+  it("a refused Undo says only that it was refused, and the box's edit is still there to undo", async () => {
+    const { notes, past, unread } = await vite.ssrLoadModule("/src/ui/notes.ts")
+    const { ApiError } = await vite.ssrLoadModule("/src/api/client.ts")
+    const { store, queue } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    const switched = () => (store.setTool("shot", H3_GENERATE.id), queue.shift())
+    const { edit } = switched()
+    const [listed, count] = [past.get().length, unread.get()]
+    store.undo()
+    assert.match(notes.get().at(-1).message, /^Undone: /)
+    queue.shift().refused(new ApiError(409, { kind: "conflict", code: "history_conflict", message: "shot has changed since. Delete it instead.", next: [] }))
+    assert.deepEqual(past.get().slice(listed).map((note) => note.message), ["shot has changed since. Delete it instead."])
+    assert.equal(unread.get(), count + 1)
+    assert.equal(store.get("shot").asset.tool, H3_GENERATE.id)
+    assert.equal(store.history.nextUndo().target.edit, edit)
+  })
+
+  it("a box that another pushed aside goes where Calcifer puts it later", () => {
+    const { store } = createStoreHarness("shot", LTX_GENERATE.id, { prompt: "a cat" })
+    const rec = store.get("shot")
+    const target = { x: 300, y: 0, w: 240 }
+    store.commitRecord({ ...rec, pose: { kind: "moving", target, from: { x: 0, y: 0, w: 240 }, baseCanvasSeq: 1, edits: new Set(["drop"]), stage: "in_flight" } })
+    store.pushesSent({ moves: { shot: target }, ids: new Map([[rec.id, target]]), placed: {} })
+    store.applyRows({ shot: { x: 0, y: 0, w: 240 } }, store.canvasSeq + 1)
+    const { pose } = store.get("shot")
+    assert.equal((pose.card ?? pose.target).x, 0)
   })
 })

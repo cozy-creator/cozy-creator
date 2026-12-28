@@ -708,6 +708,32 @@ pub struct LiveBackendConfig {
     pub oom_limit_bytes: Option<u64>,
 }
 
+/// The weights that have other bytes than when they were last bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedWeights {
+    /// All weights of these slots.
+    pub slots: BTreeSet<String>,
+    /// These alone, by slot and key: what a LoRA changes, or changed.
+    pub weights: BTreeSet<(String, String)>,
+}
+
+impl ChangedWeights {
+    /// Whether any weight of `slot` is another.
+    fn any_in(&self, slot: &str) -> bool {
+        self.slots.contains(slot) || self.weights.range((slot.to_owned(), String::new())..).next().is_some_and(|(first, _)| first == slot)
+    }
+
+    /// Whether what is held under `key` is another: the weight, what some of the adapters make of it, or a layer's room, which can hold
+    /// any of its experts.
+    fn has(&self, key: &(String, String)) -> bool {
+        if self.slots.contains(&key.0) || key.1.contains(ROOM) && self.any_in(&key.0) {
+            return true;
+        }
+        let own = key.1.split_once("::adapters[").map_or(key.1.as_str(), |(own, _)| own);
+        self.weights.contains(&(key.0.clone(), own.to_owned()))
+    }
+}
+
 /// Exact pinned-weight eviction and retention counts from one weight-source rebind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendWeightInvalidation {
@@ -1285,6 +1311,8 @@ struct CudaExecState {
     /// allocated in `prepare()` under `FullResident` so `CachedQuantAct`, `CachedGgmlQ81`, and
     /// fused prologues never suffer arena output overlap misses.
     quant_act_scratch: Option<DeviceBuf>,
+    /// The W4A8 weight that the running step has unpacked, and where: as [`WeightEncoding::Int8`].
+    unpacked: Option<(WeightKey, CuDevicePtr)>,
     /// Intra-schedule reusable quantized INT8/FP8 activation cache (e.g., shared `normed` across
     /// `to_q`/`to_k`/`to_v`/`ff.linear_in`), invalidated on any overlapping write.
     cached_quant_act: Option<CachedQuantAct>,
@@ -1418,6 +1446,7 @@ impl CudaExecState {
             direct_device_input_ptrs: DirectInputs::default(),
             trace: None,
             quant_act_scratch: None,
+            unpacked: None,
             cached_quant_act: None,
             kv_meta_scratch: None,
             cached_kv_max: std::sync::Mutex::new(None),
@@ -2999,15 +3028,14 @@ impl LiveExecBackend {
         self.weight_source = Some(source);
     }
 
-    /// Publish a new source version invalidating ONLY pinned/staged weights belonging to
-    /// `changed_slots` (when `Some`), preserving unrelated resident slots and captured graphs on
-    /// unified multi-network sessions (`AUDIT.md` #3).
+    /// Publish a new source version invalidating ONLY the pinned/staged weights in `changed` (when `Some`),
+    /// preserving all others and captured graphs on unified multi-network sessions (`AUDIT.md` #3).
     pub fn bind_weight_source_slots(
         &mut self,
         source: Arc<dyn WeightByteSource>,
-        changed_slots: Option<&BTreeSet<String>>,
+        changed: Option<&ChangedWeights>,
     ) -> BackendWeightInvalidation {
-        let inv = self.invalidate_weight_bindings_scoped(None, changed_slots);
+        let inv = self.invalidate_weight_bindings_scoped(None, changed);
         self.weight_source = Some(source);
         inv
     }
@@ -3056,7 +3084,7 @@ impl LiveExecBackend {
     fn invalidate_weight_bindings_scoped(
         &mut self,
         replaced: Option<&(String, String)>,
-        changed_slots: Option<&BTreeSet<String>>,
+        changed: Option<&ChangedWeights>,
     ) -> BackendWeightInvalidation {
         let host_weights = &self.host_weights;
         let matches_base = |key: &WeightKey, binding: &(String, String)| -> bool {
@@ -3068,17 +3096,17 @@ impl LiveExecBackend {
                         .strip_prefix(&binding.1)
                         .is_some_and(|rest| rest.starts_with("::adapters[")))
         };
-        let affected = |key: &WeightKey| match (replaced, changed_slots) {
+        let affected = |key: &WeightKey| match (replaced, changed) {
             (Some(binding), _) => matches_base(key, binding),
-            (None, Some(slots)) => slots.contains(&key.0) && !host_weights.contains_key(key),
+            (None, Some(changed)) => changed.has(key) && !host_weights.contains_key(key),
             (None, None) => !host_weights.contains_key(key),
         };
         #[cfg(feature = "cuda")]
         if let Some(state) = &mut self.cuda_state {
             // Any part of a layer's experts may be another now, not only the one whose key they go by.
-            state.experts_in_ram.retain(|key, _| match (replaced, changed_slots) {
+            state.experts_in_ram.retain(|key, _| match (replaced, changed) {
                 (Some(binding), _) => key.0 != binding.0,
-                (None, Some(slots)) => !slots.contains(&key.0),
+                (None, Some(changed)) => !changed.any_in(&key.0),
                 (None, None) => false,
             });
             let before_bytes = state.pinned.total_bytes();
@@ -3087,7 +3115,7 @@ impl LiveExecBackend {
                 .staged
                 .values()
                 .any(|s| s.offsets.keys().any(|k| affected(k)));
-            if changed_slots.is_some() && !any_pinned_affected && !any_staged_affected {
+            if changed.is_some() && !any_pinned_affected && !any_staged_affected {
                 self.stats.resident_pinned_bytes = before_bytes;
                 return BackendWeightInvalidation {
                     evicted_pinned_weights: 0,
@@ -5514,7 +5542,7 @@ impl LiveExecBackend {
                                 None
                             };
                             let hit = state.cached_quant_act.is_some_and(|c| {
-                                c.encoding == weight.encoding
+                                c.encoding == weight.encoding.computed()
                                     && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
                                     && c.m == rows
                                     && c.k == *in_features
@@ -5539,7 +5567,7 @@ impl LiveExecBackend {
                                             .filter(|&(_, l)| l >= need)
                                     });
                                 state.cached_quant_act = chosen_ws.map(|(ws_ptr, _)| CachedQuantAct {
-                                    encoding: weight.encoding,
+                                    encoding: weight.encoding.computed(),
                                     x_val,
                                     x_ptr,
                                     x_len,
@@ -8421,6 +8449,38 @@ impl LiveExecBackend {
         .map_err(|e| map_strassen_err(&node.name, 0, e))
     }
 
+    /// Unpacks a W4A8 weight of `node` into the end of its workspace, and gives the rest of that back. Everything after this reads
+    /// the weight as INT8's.
+    #[cfg(feature = "cuda")]
+    fn unpack_weight(&mut self, node: &OpNode, workspace: Option<&ArenaSlice>, weight_slot: Option<SlotRef>) -> Result<Option<ArenaSlice>, ExecError> {
+        let Some((weight, [n, k], bytes)) = node.op.unpacks() else { return Ok(workspace.copied()) };
+        let fail = |detail: &str| ExecError::Backend { context: node.name.clone(), detail: format!("unpacking '{}': {detail}", weight.key) };
+        let cuda = self.engine.cuda_inner().map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        let state = self.cuda_state.as_mut().ok_or_else(|| fail("no CUDA state"))?;
+        let workspace = workspace.filter(|ws| ws.len >= bytes).ok_or_else(|| fail("the workspace is too small"))?;
+        let own = ArenaSlice { len: workspace.len - bytes, ..*workspace };
+        let arena = state.arena.as_ref().ok_or_else(|| fail("no arena"))?;
+        let to = arena.ptr_at((workspace.offset + own.len) as usize).map_err(|e| map_strassen_err(&node.name, bytes, e))?;
+        let from = stored_weight_ptr(state, weight, weight_slot)?;
+        let (stored, plain) = (WeightEncoding::W4a8.quant_layout(&[n, k]), WeightEncoding::Int8.quant_layout(&[n, k]));
+        let part = |layout: &Option<crate::exec::graph::QuantLayout>, role| layout.as_ref().and_then(|l| l.offset(role)).ok_or_else(|| fail("no such part"));
+        let dim = |v: usize| i32::try_from(v).map_err(|_| fail("too large"));
+        let (ops, stream) = (cuda.ops(), cuda.compute_stream());
+        ops.w4a8_unpack(
+            from + part(&stored, "weight")?, from + part(&stored, "group_scale")?, from + part(&stored, "codebook")?,
+            to + part(&plain, "weight")?, dim(n)?, dim(k)?, self.engine.sm_count(), stream,
+        )
+        .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        cuda.dtod_async(to + part(&plain, "scale")?, from + part(&stored, "scale")?, n * 4).map_err(|e| map_strassen_err(&node.name, 0, e))?;
+        // A quantized input kept from an earlier step may have lain there.
+        state.cached_quant_act = state.cached_quant_act.filter(|c| !ranges_overlap(c.ws_ptr, c.ws_need, to, bytes));
+        if let Ok(mut last) = state.last_act_quant.lock() {
+            *last = last.filter(|c| !cuda_ranges_overlap(c.q_ptr, c.ws_end, to, to + bytes));
+        }
+        state.unpacked = Some((weight.scoped_cache_key(), to));
+        Ok((own.len > 0).then_some(own))
+    }
+
     #[cfg(feature = "cuda")]
     #[allow(clippy::too_many_arguments)]
     fn exec_split_int8_linear_in(
@@ -8436,6 +8496,8 @@ impl LiveExecBackend {
         let OpKind::Linear { in_features, out_features, weight, .. } = &node.op else {
             unreachable!();
         };
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -8468,6 +8530,7 @@ impl LiveExecBackend {
         let w_base = resolve_cuda_weight_ptr(state, weight, weight_slot)?;
         let layout = weight
             .encoding
+            .computed()
             .quant_layout(&[*out_features, *in_features])
             .ok_or_else(|| ExecError::Backend {
                 context: node.name.clone(),
@@ -8559,6 +8622,8 @@ impl LiveExecBackend {
         let OpKind::Linear { out_features, weight, bias, .. } = &node.op else {
             unreachable!();
         };
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -8586,6 +8651,7 @@ impl LiveExecBackend {
         };
         let layout = weight
             .encoding
+            .computed()
             .quant_layout(&[*out_features, ff])
             .ok_or_else(|| ExecError::Backend {
                 context: node.name.clone(),
@@ -9613,6 +9679,23 @@ fn resolve_cuda_weight_ptr(
     weight_slot: Option<SlotRef>,
 ) -> Result<CuDevicePtr, ExecError> {
     let key = weight.scoped_cache_key();
+    if weight.encoding == WeightEncoding::W4a8 {
+        return match &state.unpacked {
+            Some((unpacked, at)) if *unpacked == key => Ok(*at),
+            _ => Err(ExecError::Backend { context: format!("weight '{}'", weight.key), detail: "read before it was unpacked".to_owned() }),
+        };
+    }
+    stored_weight_ptr(state, weight, weight_slot)
+}
+
+/// Where a weight lies as it is stored.
+#[cfg(feature = "cuda")]
+fn stored_weight_ptr(
+    state: &CudaExecState,
+    weight: &WeightRef,
+    weight_slot: Option<SlotRef>,
+) -> Result<CuDevicePtr, ExecError> {
+    let key = weight.scoped_cache_key();
     // `dispatch_cuda_quant_linear` finds the rows of a weight with scales, and those.
     let rows_at = weight.first_byte().unwrap_or(0);
     if let Some(slot_ref) = weight_slot {
@@ -9686,7 +9769,7 @@ impl ExecBackend for LiveExecBackend {
         let check = |w: &WeightRef| -> Result<(), PlanError> {
             if (matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8
             ) || w.encoding.is_ggml())
                 && !self
                     .host_weights
@@ -9837,7 +9920,7 @@ impl ExecBackend for LiveExecBackend {
             }
             if (matches!(
                 w.encoding,
-                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4
+                WeightEncoding::Int8 | WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8
             ) || w.encoding.is_ggml())
                 && (w.adapter_subset.is_some() || !self.host_weights.contains_key(&raw_key))
                 && let Some(src) = self.weight_source.as_deref()
@@ -13224,6 +13307,7 @@ impl LiveExecBackend {
                 continue;
             };
             let built = match kernel_id.as_str() {
+                _ if graph.node(*node_id).is_some_and(|node| node.op.unpacks().is_some()) => cuda.ops().has_w4a8_unpack(),
                 "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
                 "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
                 "cublaslt_matmul_fp8" => {
@@ -14423,6 +14507,8 @@ impl LiveExecBackend {
         workspace_slice: Option<&ArenaSlice>,
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
+        let trimmed = self.unpack_weight(node, workspace_slice, weight_slot)?;
+        let workspace_slice = trimmed.as_ref();
         let cuda = self
             .engine
             .cuda_inner()
@@ -15119,7 +15205,7 @@ impl LiveExecBackend {
                         None
                     };
                     let cached_hit = state.cached_quant_act.filter(|c| {
-                        c.encoding == weight.encoding
+                        c.encoding == weight.encoding.computed()
                             && (c.x_val == x_val || (c.x_ptr != 0 && c.x_ptr == x_ptr))
                             && c.m == rows
                             && c.k == *in_features
@@ -15163,7 +15249,7 @@ impl LiveExecBackend {
                                 || cuda_ranges_overlap(yp, ye, cached.q_ptr, cached.ws_end)
                         });
                         if !y_clobbers
-                            && cached.encoding == weight.encoding
+                            && cached.encoding == weight.encoding.computed()
                             && cached.x_ptr == x_ptr
                             && cached.m == rows
                             && cached.k == *in_features
@@ -15228,7 +15314,7 @@ impl LiveExecBackend {
                             && !cuda_ranges_overlap(out_ptr, out_end, ws_ptr, ws_end)
                         {
                             *guard = Some(CachedActQuant {
-                                encoding: weight.encoding,
+                                encoding: weight.encoding.computed(),
                                 x_ptr,
                                 x_end,
                                 m: rows,
@@ -15334,6 +15420,7 @@ impl LiveExecBackend {
                     );
                     let layout = weight
                         .encoding
+                        .computed()
                         .quant_layout(&[*out_features, *in_features])
                         .ok_or_else(|| ExecError::Backend {
                             context: node.name.clone(),
@@ -24296,12 +24383,12 @@ fn dispatch_cuda_quant_linear(
 ) -> Result<(), Error> {
     let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
     let in_all = weight.rows_in_all(n);
-    let layout = weight
-        .encoding
+    let encoding = weight.encoding.computed();
+    let layout = encoding
         .quant_layout(&[in_all, k])
         .ok_or_else(|| fail(format!("{} has no [{in_all}, {k}] layout", weight.encoding)))?;
     let first = weight.rows.map_or(0, |rows| rows.start);
-    if first > 0 && !matches!(weight.encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
+    if first > 0 && !matches!(encoding, WeightEncoding::Int8 | WeightEncoding::Fp8) {
         return Err(fail(format!("{} can't be read from row {first}", weight.encoding)));
     }
     let part = |role: &str| {

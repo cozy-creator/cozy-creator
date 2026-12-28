@@ -42,7 +42,7 @@ import type {
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
 import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
-import { dismiss, say, type SayOffer } from "../ui/notes"
+import { dismiss, removePast, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
@@ -3926,7 +3926,7 @@ export class CanvasStore {
     }
     const edit = this.stepNode(key, `Discarded ${asset.noun} ${number} of ${key}`)
     let note = 0
-    this.dropTake(key, number, edit, () => dismiss(note))
+    this.dropTake(key, number, edit, () => removePast(note))
     const charApproved = Boolean(
       asset.fields?.character &&
         targetVersion?.id &&
@@ -4038,7 +4038,7 @@ export class CanvasStore {
     }
     this.joinStep(edit, [key, ...readers.map((one) => one.name)])
     let note = 0
-    this.dropTake(key, number, edit, () => dismiss(note))
+    this.dropTake(key, number, edit, () => removePast(note))
     for (const one of readers) void this.write(one.name, one.next, `update the prompt in ${one.name}`, { edit })
     const stands =
       asset.pinned && asset.approved === number ? ` It was the approved one, so ${from} now follows its inputs.` : ""
@@ -4074,10 +4074,10 @@ export class CanvasStore {
       {
         done: (answer) => {
           const cur = this.getById(rec.id)
-          if (answer.already) dismiss(note)
+          if (answer.already) removePast(note)
           else if (cur) this.view(cur.localName, answer.number)
         },
-        refused: () => dismiss(note),
+        refused: () => removePast(note),
         adds: number,
       },
     )
@@ -4098,7 +4098,7 @@ export class CanvasStore {
     let source = ""
     let note = 0
     const undo = () => {
-      dismiss(note)
+      removePast(note)
       this.takeLost(id, number, here)
       const now = this.getById(id)
       if (now?.ui.viewed === number) this.view(now.localName, viewed)
@@ -4119,7 +4119,7 @@ export class CanvasStore {
           const now = this.getById(id)
           if (now?.ui.viewed === number) this.view(now.localName, answer.number)
           if (!answer.already) return
-          dismiss(note)
+          removePast(note)
           this.history.forget(edit)
           this.note(`${now?.localName ?? key} already has that ${main.field}`)
         },
@@ -4329,7 +4329,7 @@ export class CanvasStore {
           pruneTyped()
           answer.warnings?.forEach((line) => this.note(line))
         },
-        refused: () => dismiss(note),
+        refused: () => removePast(note),
       },
     )
     if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
@@ -4367,7 +4367,7 @@ export class CanvasStore {
       { fields: { starred: on || null } },
       on ? "star" : "unstar",
       edit,
-      { refused: () => dismiss(note) },
+      { refused: () => removePast(note) },
     )
   }
 
@@ -6047,7 +6047,7 @@ export class CanvasStore {
           }
           this.ports.readAgain([targetName], true)
           this.history.forget(edit)
-          dismiss(note)
+          removePast(note)
           this.note(`Couldn't delete ${name}`, error)
         },
       })
@@ -6219,7 +6219,7 @@ export class CanvasStore {
       done: (answer, at) => {
         shown.settle(at)
         if (answer.lost?.length) {
-          dismiss(note)
+          removePast(note)
           this.stepped = this.note(`${back ? "Undone" : "Redone"}: ${words}. ${lostSaid(answer.lost)}`, undefined, {
             action: { label: back ? "Redo" : "Undo", run: () => (back ? this.redo(target) : this.undo(target)) },
           })
@@ -6229,7 +6229,7 @@ export class CanvasStore {
       refused: (error) => {
         shown.release()
         this.history.unmark(target)
-        dismiss(note)
+        removePast(note)
         if (error instanceof ApiError && error.body.code === "history_unknown" && target.edit) {
           this.history.forget(target.edit)
         } else if (error instanceof ApiError && error.body.code === "history_conflict") {
@@ -7312,7 +7312,7 @@ export class CanvasStore {
       if (!rec || rec.pose.kind !== "moving") continue
       const serverName = rec.serverName ?? rec.localName
       const keptRow = serverName in kept ? kept[serverName] : undefined
-      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackAt, keptRow })
+      const { pose } = ackMovePose(rec.pose, { sentTarget, sentEdits: rec.pose.edits, ackAt, ackCanvasSeq: this.canvasSeq, keptRow })
       this.commitRecord({ ...rec, pose })
     }
     for (const [served, row] of Object.entries(kept)) {
