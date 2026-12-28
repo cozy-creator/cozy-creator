@@ -27,6 +27,8 @@ impl Page {
     /// A project with the text Slogan, and Performer with one picture.
     async fn open(root: &std::path::Path) -> (Self, String) {
         let (api, project, face) = plain_tests::stage(root).await;
+        // Its picture has a time, as every take that lands: what a step on the canvas may take back goes by it.
+        project.folder.update_lock(|lock| lock.asset_mut("Performer", "image").versions[0].created_at_ms = Some(now_ms())).unwrap();
         let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let at = format!("http://{}/v1/projects/{}", listen.local_addr().unwrap(), project.id);
         let routes = super::routes(&api).with_state(api.clone());

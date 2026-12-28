@@ -84,6 +84,7 @@ test("UI-8: a deleted box is found under Recently deleted and brought back, what
     await shots.snap(page, "gone")
     await page.keyboard.press("Escape")
     await expect(list(page)).toBeHidden()
+    await expect(page.locator(".history").getByRole("button", { name: "Redo", exact: true })).toBeDisabled()
     await page.keyboard.press("Control+Shift+Z")
     await page.getByRole("button", { name: "Recently deleted" }).click()
     await expect(list(page)).toContainText("Nothing.")
