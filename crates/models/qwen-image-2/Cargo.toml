@@ -35,6 +35,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+strassen = { path = "../../strassen", features = ["test-hooks"] }
 tempfile.workspace = true
 
 [lints]

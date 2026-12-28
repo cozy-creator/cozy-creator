@@ -36,8 +36,7 @@ use crate::exec::executor::{
     tensors_of,
 };
 use crate::exec::graph::{GraphFingerprint, OpGraph, TensorDesc, ValId};
-use crate::exec::heads::{has_groups, in_groups};
-use crate::exec::parts::{has_parts, in_parts};
+use crate::exec::finer::{self, Pieces};
 use crate::exec::kernels::{ExecTarget, PlanError};
 use crate::exec::planner::{
     CompiledPlan, HardwareBudget, PlanLadder, PlanSearchPolicy, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES,
@@ -637,6 +636,9 @@ pub struct AuthorSession {
     plan_cache: BoundedPlanCache,
     /// How each graph's last run fitted.
     fits: HashMap<ExecutableKey, Fit>,
+    /// How much less room the card had for this request's steps of a graph than was counted, where that wasn't enough for its
+    /// smallest plan.
+    miscounted: HashMap<GraphFingerprint, u64>,
     /// This request's graphs that have [`Ways`].
     ways: HashMap<GraphFingerprint, Ways>,
     /// Whether this request's steps may go in parts of the picture's rows (`MemoryPhase::MayGoInParts`).
@@ -981,6 +983,7 @@ impl AuthorSession {
                 DEFAULT_PLAN_CACHE_MAX_BYTES,
             ),
             fits: HashMap::new(),
+            miscounted: HashMap::new(),
             ways: HashMap::new(),
             may_go_in_parts: false,
             running_fit: true,
@@ -2224,41 +2227,42 @@ impl AuthorSession {
     /// have themselves, and what the step gives out.
     fn room_beside(&self, graph: &OpGraph, planned: u64) -> u64 {
         let kept = self.backend.tensor_store().resident_tensor_bytes().saturating_sub(planned) + CompiledPlan::surviving_output_bytes(graph, graph.unique_outputs());
-        self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept)
+        let counted = self.backend.limit_for_model().unwrap_or(u64::MAX).min(self.spec.hw_budget.effective_cap_bytes()).saturating_sub(kept);
+        counted.saturating_sub(self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0))
     }
 
-    /// The plans of `graph`, whole wherever that fits, and else with its attention in the fewest groups of heads with
-    /// which it does, or what lies between its norms in the fewest parts of the rows; and the room for which they are the right ones. They're given up for others only once there's a block's
-    /// weights more room than those need, so that two steps don't make each other change plans.
-    fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
-        let (policy, budget) = (self.spec.plan_search_policy_for(graph), &self.spec.hw_budget);
-        let (room, mut chosen_for) = (self.room_beside(graph, planned), 0..u64::MAX);
-        let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
-        let least = |plans: &Result<PlanLadder, PlanError>| match plans {
-            Ok(ladder) => ladder.least_bytes().ok(),
-            Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => Some(*min_floor_bytes),
-            Err(_) => None,
-        };
-        let mut plans = compile_plan_for_with_policy(graph, &self.backend, budget, policy);
-        let (by_heads, by_rows) = (has_groups(graph), self.may_go_in_parts && has_parts(graph));
-        let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (true, groups));
-        let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (false, parts));
-        for (heads, count) in groups.chain(parts) {
-            let Some(needs) = least(&plans) else { break };
-            if needs <= room {
-                chosen_for.start = needs;
-                break;
-            }
-            let Some(cut) = (if heads { in_groups(graph, count) } else { in_parts(graph, count) }) else { continue };
-            let by = if heads { "groups of heads" } else { "parts of the picture's rows" };
-            tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
-            let cut = compile_plan_for_with_policy(&cut, &self.backend, budget, PlanSearchPolicy { tight: true, over_operands: !heads, ..policy });
-            // Less than the whole needs, and no refusal in place of plans that run.
-            if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
-                (plans, chosen_for.end) = (cut, needs + block);
-            }
+    /// Whether a step of `graph` can be computed in finer pieces, now that `err` ended it: its smallest plan lacked memory on the
+    /// card, though by the count it fitted. What that plan needed, less what was missing, is all that there was, and the count
+    /// goes by that until the request ends. A count is always a little off somewhere, and no run may end by it (cr-741).
+    fn goes_finer(&mut self, graph: &OpGraph, planned: u64, err: &AuthorError) -> bool {
+        let Some(short) = err.out_of_memory().map(|full| full.short).filter(|short| short.memory == crate::Memory::Gpu) else { return false };
+        if !finer::has_pieces(graph, self.may_go_in_parts) {
+            return false;
         }
-        plans.map(|plans| (plans, chosen_for))
+        let key = self.executable_key(graph);
+        let Some(needed) = self.plan_cache.get(&key).and_then(|failed| failed.ladder.least_bytes().ok()) else { return false };
+        let missing = short.asked.zip(short.free).map_or(0, |(asked, free)| asked.saturating_sub(free));
+        let Some(over) = finer::overcounted(self.room_beside(graph, planned), needed, missing) else { return false };
+        let before = self.miscounted.get(&graph.fingerprint).copied().unwrap_or(0);
+        self.miscounted.insert(graph.fingerprint, before + over);
+        let finer = self.resolve_beside(graph, planned).ok().and_then(|(plans, ..)| plans.ladder.least_bytes().ok()).filter(|&needs| needs < needed);
+        match finer {
+            Some(needs) => tracing::info!(needed_mib = needed >> 20, missing_mib = missing.div_ceil(1 << 20), needs_mib = needs >> 20, "a step found less room than was counted, and goes finer: {err}"),
+            None => _ = self.miscounted.insert(graph.fingerprint, before),
+        }
+        finer.is_some()
+    }
+
+    /// The plans of `graph` for the room there is, whole or in pieces, and the room for which they are the right ones.
+    fn plans_that_fit(&self, graph: &OpGraph, planned: u64) -> Result<(PlanLadder, Range<u64>), PlanError> {
+        let policy = self.spec.plan_search_policy_for(graph);
+        finer::plans_that_fit(graph, self.room_beside(graph, planned), self.may_go_in_parts, |graph, pieces| {
+            let policy = match pieces {
+                Some(pieces) => PlanSearchPolicy { tight: true, over_operands: pieces == Pieces::Rows, ..policy },
+                None => policy,
+            };
+            compile_plan_for_with_policy(graph, &self.backend, &self.spec.hw_budget, policy)
+        })
     }
 
     fn query_free_vram_bytes(&self) -> Option<u64> {
@@ -2289,6 +2293,7 @@ impl AuthorSession {
         self.backend.model_fits = false;
         self.backend.tensors_must_leave = false;
         self.ways.clear();
+        self.miscounted.clear();
         self.may_go_in_parts = false;
         self.backend.others_stay = false;
         self.ends_prompt = false;
@@ -2493,6 +2498,8 @@ impl AuthorSession {
         Ok((needs <= room || nearly && self.backend.refused_beside.is_none_or(|refused| kept < refused), kept))
     }
 
+    /// Runs `graph` by its plans, and if the card has less room than was counted, once more from the start in finer pieces, as
+    /// long as there are any. A failed try leaves nothing behind that the next one reads.
     fn execute_planned(
         &mut self,
         graph: &OpGraph,
@@ -2503,6 +2510,25 @@ impl AuthorSession {
         mut parent: Option<&mut AuthorSession>,
     ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let planned = self.backend.tensor_store().bytes_on_device(&planned_tensors(graph, inputs));
+        loop {
+            match self.execute_by_plans(graph, planned, inputs, output_bindings, allow_graph_capture, drafted, parent.as_deref_mut()) {
+                Err(err) if self.goes_finer(graph, planned, &err) => {}
+                done => return done,
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_by_plans(
+        &mut self,
+        graph: &OpGraph,
+        planned: u64,
+        inputs: &BTreeMap<ValId, ExecInput<'_>>,
+        output_bindings: &BTreeMap<ValId, ExecOutputBinding>,
+        allow_graph_capture: bool,
+        drafted: Drafted<'_>,
+        mut parent: Option<&mut AuthorSession>,
+    ) -> AuthorResult<(BoundExecOutput, ExecReceipt)> {
         let (compiled, cache_hit, key) = self.resolve_beside(graph, planned)?;
         let (ladder, graph) = (&compiled.ladder, &compiled.ladder.graph);
         let runner = self
@@ -3377,6 +3403,52 @@ mod tests {
             session.backend_mut().uncounted = uncounted;
             assert_eq!(least(&mut session) == whole, fits);
         }
+    }
+
+    /// A card that has less than it says (cr-741): no plan of the whole network finds room, so it goes in parts, to the same
+    /// result, and the request's next step begins so. Where nothing finer is left, or RAM is what lacks, the run ends.
+    #[test]
+    fn a_step_that_finds_less_room_than_was_counted_goes_finer() {
+        use crate::Memory;
+        use crate::exec::parts::tests::{Size, graph};
+        // Plans count whole pages of 2 MiB, so its values have to be larger than that.
+        let (graph, store) = graph(crate::DType::F32, Size { channels: 4, frames: 5, rows: 256, wide: 128 });
+        let mut spec = make_spec(1, 25.0, 1);
+        spec.hw_budget.usable_vram_bytes = 1 << 30;
+        let mut session = AuthorSession::new(Engine::cpu(SmArch::Sm120), spec);
+        session.rebind_weights(store);
+        let bytes = |input: ValId| -> Vec<u8> {
+            let numel = graph.value_desc(input).unwrap().numel().unwrap();
+            crate::exec::heads::tests::numbers(numel, input.0).iter().flat_map(|number| number.to_le_bytes()).collect()
+        };
+        let inputs: BTreeMap<_, _> = graph.inputs.iter().map(|&input| (input, bytes(input))).collect();
+        let run = |session: &mut AuthorSession| {
+            let inputs = inputs.iter().map(|(&input, bytes)| (input, ExecInput::Host(bytes))).collect();
+            session.execute_graph_with_bindings(&graph, &inputs, &BTreeMap::new()).map(|(out, _)| out.host_outputs)
+        };
+        let least = |session: &mut AuthorSession| session.resolve_compiled(&graph).unwrap().0.ladder.least_bytes().unwrap();
+        let tries = |session: &mut AuthorSession| session.backend_mut().inject_oom_above.unwrap().1;
+
+        session.may_go_in_parts = true;
+        let whole = run(&mut session).unwrap();
+        let needs = least(&mut session);
+        session.backend_mut().inject_oom_above = Some((needs - 1, u32::MAX, Memory::Ram));
+        assert!(run(&mut session).unwrap_err().lacks_ram());
+        session.backend_mut().inject_oom_above = Some((needs - 1, u32::MAX, Memory::Gpu));
+        assert!(run(&mut session).unwrap() == whole, "in parts it's the same");
+        let in_parts = least(&mut session);
+        assert!(in_parts < needs, "{in_parts} bytes for {needs}");
+        let first = tries(&mut session);
+        assert!(run(&mut session).unwrap() == whole);
+        let second = tries(&mut session);
+        assert!(first - second < u32::MAX - first, "the next step doesn't begin with the whole again");
+
+        session.backend_mut().inject_oom_above = Some((0, u32::MAX, Memory::Gpu));
+        assert!(run(&mut session).unwrap_err().lacks_room_on_card(), "nothing is that fine");
+        session.forget_request();
+        session.plan_cache.clear();
+        session.backend_mut().inject_oom_above = Some((needs - 1, u32::MAX, Memory::Gpu));
+        assert!(run(&mut session).unwrap_err().lacks_room_on_card(), "its caller doesn't let it go in parts");
     }
 
     /// The other chat had to wait until this answer was finished, only for it to be faster.

@@ -1,0 +1,102 @@
+//! How finely a step is computed: whole where that fits, and else in the fewest pieces with which it does.
+
+use std::ops::Range;
+
+use super::graph::OpGraph;
+#[cfg(any(test, feature = "test-hooks"))]
+use super::graph::OpNode;
+use super::heads::{has_groups, in_groups};
+#[cfg(any(test, feature = "test-hooks"))]
+use super::kernels::ExecTarget;
+use super::kernels::PlanError;
+use super::parts::{has_parts, in_parts};
+use super::planner::PlanLadder;
+#[cfg(any(test, feature = "test-hooks"))]
+use super::planner::{HardwareBudget, PlanSearchPolicy, compile_plan_ladder_prepared_with_policy};
+
+/// The pieces in which a graph can be computed to the same result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pieces {
+    /// Its attention, by groups of heads (cr-619).
+    Heads,
+    /// What lies between its norms, by parts of the picture's rows (cr-681).
+    Rows,
+}
+
+/// Whether `graph` has pieces at all. Those by rows are the caller's to allow.
+pub fn has_pieces(graph: &OpGraph, by_rows: bool) -> bool {
+    has_groups(graph) || (by_rows && has_parts(graph))
+}
+
+/// The plans of `graph` that fit in `room`, whole or in the fewest pieces with which they do, and else the smallest there are;
+/// and the room for which they are the right ones. They're given up for others only once there's a block's weights more room
+/// than those need, so that two steps don't make each other change plans. `compile` gives the plans of the whole, or of a graph
+/// cut into pieces.
+pub fn plans_that_fit(
+    graph: &OpGraph,
+    room: u64,
+    by_rows: bool,
+    compile: impl Fn(&OpGraph, Option<Pieces>) -> Result<PlanLadder, PlanError>,
+) -> Result<(PlanLadder, Range<u64>), PlanError> {
+    let mut chosen_for = 0..u64::MAX;
+    let block = graph.blocks.iter().map(|block| block.weight_bytes).max().unwrap_or(0);
+    let least = |plans: &Result<PlanLadder, PlanError>| match plans {
+        Ok(ladder) => ladder.least_bytes().ok(),
+        Err(PlanError::InfeasibleFloor { min_floor_bytes, .. }) => Some(*min_floor_bytes),
+        Err(_) => None,
+    };
+    let mut plans = compile(graph, None);
+    let (by_heads, by_rows) = (has_groups(graph), by_rows && has_parts(graph));
+    let groups = [2, 4, 8].into_iter().filter(|_| by_heads).map(|groups| (Pieces::Heads, groups));
+    let parts = [4, 8, 16].into_iter().filter(|_| by_rows).map(|parts| (Pieces::Rows, parts));
+    for (pieces, count) in groups.chain(parts) {
+        let Some(needs) = least(&plans) else { break };
+        if needs <= room {
+            chosen_for.start = needs;
+            break;
+        }
+        let (cut, by) = match pieces {
+            Pieces::Heads => (in_groups(graph, count), "groups of heads"),
+            Pieces::Rows => (in_parts(graph, count), "parts of the picture's rows"),
+        };
+        let Some(cut) = cut else { continue };
+        tracing::info!(count, needs_mib = needs >> 20, room_mib = room >> 20, "a step doesn't fit, and goes by {by}");
+        let cut = compile(&cut, Some(pieces));
+        // Less than the whole needs, and no refusal in place of plans that run.
+        if least(&cut).is_some_and(|cut| cut < needs) && (cut.is_ok() || plans.is_err()) {
+            (plans, chosen_for.end) = (cut, needs + block);
+        }
+    }
+    plans.map(|plans| (plans, chosen_for))
+}
+
+/// How much more room was counted than there was, after plans that need `needed` at least lacked `missing` bytes, or nobody knows
+/// how many (0). None if it was known before that they need more than there is: there's nothing finer then.
+pub fn overcounted(room: u64, needed: u64, missing: u64) -> Option<u64> {
+    let there_was = needed.saturating_sub(missing.max(1));
+    room.checked_sub(there_was).filter(|&over| over > 0)
+}
+
+/// A card that says it has `said` bytes for a step and has `there`, and what the plans need with which the step gets through on it,
+/// as a session finds them: after each try that ends for want of memory it goes by what there was. `None` if none does. `space`
+/// is what a node's kernel needs of its own.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn gets_through(graph: &OpGraph, said: u64, there: u64, by_rows: bool, space: impl Fn(&OpGraph, &OpNode) -> u64) -> Option<u64> {
+    let (mut counted, mut last) = (said, u64::MAX);
+    loop {
+        let compile = |graph: &OpGraph, pieces: Option<Pieces>| {
+            let budget = HardwareBudget { usable_vram_bytes: 1 << 40, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+            let policy = PlanSearchPolicy { tight: pieces.is_some(), over_operands: pieces == Some(Pieces::Rows), ..PlanSearchPolicy::default() };
+            compile_plan_ladder_prepared_with_policy(graph, ExecTarget::Sm89, &budget, policy, |node, _| Ok(space(graph, node)))
+        };
+        let needs = plans_that_fit(graph, counted, by_rows, compile).ok()?.0.least_bytes().ok()?;
+        if needs <= there {
+            return Some(needs);
+        }
+        if needs >= last {
+            return None;
+        }
+        last = needs;
+        counted -= overcounted(counted, needs, needs - there)?;
+    }
+}
