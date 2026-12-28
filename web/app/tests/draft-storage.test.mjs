@@ -292,3 +292,14 @@ it("a canceled take's words come back beside what was opened since, and in a pag
   assert.equal(calcifer.fields.prompt, "one")
   assert.deepEqual(words(later.store), [[take, "two"], ["a", "one"]])
 })
+
+it("a draft whose take was missed for a moment goes once that take is there", async () => {
+  const { store, calcifer, take, read, all } = await rendered(two())
+  await all(); read(true); read(false); await all()
+  assert.deepEqual(words(store), [[take, "two"], ["a", "one"]])
+  read(true); await all()
+  assert.deepEqual(words(store), [["a", "one"]])
+  read(false); read(false, [{ number: 3, id: take }]); await all()
+  assert.deepEqual(words(store), [["a", "one"]])
+  assert.deepEqual(calcifer.takes.map(({ id }) => id), ["a"])
+})

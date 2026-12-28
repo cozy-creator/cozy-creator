@@ -1252,11 +1252,11 @@ export class CanvasStore {
   /** A draft whose take was canceled or never came is there again; where the box still says its words, it's open again as it was. */
   private settleDrafts(id: NodeId) {
     const rec = this.getById(id)
-    const sent = this.sentDrafts.get(id)
-    if (!rec?.asset || !sent) return
+    if (!rec?.asset) return
+    const sent = this.sentDrafts.get(id) ?? []
     const cur = this.draftTakes.get(id) ?? EMPTY_NODE_DRAFTS
     const next = settleSent(cur, sent, ...this.takesOf(rec))
-    if (next.sent.length === sent.length && !next.back.length) return
+    if (next.state === cur) return
     const open = next.state.activeDraftId ? undefined : next.back.find((draft) => asksSame(draft, this.liveSeedFor(rec)))
     this.setDrafts(id, open ? { ...next.state, activeDraftId: open.id } : next.state, next.sent)
     void this.keepDrafts(id)
