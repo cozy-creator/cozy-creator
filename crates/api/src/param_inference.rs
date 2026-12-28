@@ -788,4 +788,16 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn ltx_2_5_duration_s_is_hidden_and_inferable_unless_explicit() {
+        let iface = crate::builtins::find("ltx-2.5").unwrap().interface();
+        let generate = iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let dur = generate.field("duration_s").expect("ltx-2.5/generate duration_s");
+        assert!(dur.is_hidden());
+        assert!(dur.is_inferable());
+        assert_eq!(offered(generate, json!({"prompt": "rain on a tin roof"})), ["duration_s"]);
+        assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration_s": 8.0})).is_empty());
+        assert!(offered(generate, json!({"prompt": "rain on a tin roof", "duration": 8.0})).is_empty());
+    }
 }
