@@ -3114,6 +3114,19 @@ impl Pool {
             !worker.loaded.keys().any(|construction| members.contains(construction))
         });
         let _ = self.scheduler.evict_idle_workers_confirmed("the machine exits idle");
+        self.scheduler.release_idle_with_arbiter();
+    }
+
+    /// Connect this pool's [`NodeScheduler`] to an external `cozy-arbiter/1` GPU lease arbiter
+    /// (`--gpu-arbiter-socket`, `cr-721`).
+    pub(crate) fn attach_arbiter(
+        &self,
+        config: crate::arbiter_client::ArbiterClientConfig,
+        on_park_now: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
+        can_idle_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> io::Result<Arc<crate::arbiter_client::ArbiterClient>> {
+        self.scheduler
+            .attach_arbiter(config, on_park_now, can_idle_exit)
     }
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.
@@ -5263,6 +5276,15 @@ impl Pool {
             .native_executor
             .as_ref()
             .and_then(|n| n.wasm_module());
+        let effective_gpu_limit = match (
+            self.config.gpu_memory_limit.filter(|&l| l > 0),
+            grant.external_vram_cap_bytes.filter(|&c| c > 0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let start_template = Start {
             devices: "0".into(),
             application: held.record.application.clone(),
@@ -5273,7 +5295,7 @@ impl Pool {
                 process_bytes: -1,
                 entry_bytes: crate::memo::ENTRY_BYTES,
             }),
-            gpu_memory_limit: self.config.gpu_memory_limit,
+            gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace_refs(&gpus),
@@ -5393,7 +5415,7 @@ impl Pool {
             worker_incarnation: hello.worker_incarnation,
             gpus: ordinals.clone(),
             group_generation: 0,
-            vram_budget: self.config.gpu_memory_limit,
+            vram_budget: effective_gpu_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
             store_leases: Vec::new(),
@@ -5948,8 +5970,15 @@ impl Pool {
         }
         if let Some(ref g) = grant {
             self.record_gpu_grant(engine, id, g);
+            if let Some(cancel) = cancellation.lock().unwrap().clone() {
+                let req_cancel = request.clone();
+                g.set_cancel_hook(Some(Arc::new(move || {
+                    let _ = cancel.cancel(&req_cancel);
+                })));
+            }
         }
 
+        let external_vram_cap = grant.as_ref().and_then(|g| g.external_vram_cap_bytes);
         let res = self.run_standalone_call(
             engine,
             id,
@@ -5960,10 +5989,14 @@ impl Pool {
             start,
             degree,
             host_credit,
+            external_vram_cap,
             uses_custom_gpu,
             Some(files),
             calls,
         );
+        if let Some(ref g) = grant {
+            g.set_cancel_hook(None);
+        }
         if let Some(cancel) = cancellation.lock().unwrap().as_ref() {
             cancel.disable();
         }
@@ -6156,10 +6189,20 @@ impl Pool {
         start: usize,
         degree: u32,
         host_credit: u64,
+        external_vram_cap: Option<u64>,
         uses_custom_gpu: bool,
         files: Option<RunFiles>,
         calls: Option<&Arc<crate::calls::Calls>>,
     ) -> io::Result<Option<Postprocess>> {
+        let effective_gpu_limit = match (
+            self.config.gpu_memory_limit.filter(|&l| l > 0),
+            external_vram_cap.filter(|&c| c > 0),
+        ) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let load_only = files.is_none();
         worker.executor.begin_request();
         let _live = self.live(worker.executor.birth.pid, &plan.construction);
@@ -6200,7 +6243,7 @@ impl Pool {
             call_interfaces: crate::calls::call_interfaces_for(held, Some(plan.entrypoint.as_str()), installed),
             constructions: constructions(plan),
             memo: worker.executor.memo_settings(),
-            gpu_memory_limit: self.config.gpu_memory_limit,
+            gpu_memory_limit: effective_gpu_limit,
             shared: self.config.host.mode == HostMode::Shared,
             display_limit: self.display_limit(&lane_str),
             display_pace: self.display_pace(gpus),
@@ -6511,7 +6554,7 @@ impl Pool {
             worker_incarnation: worker.executor.hello.worker_incarnation,
             gpus: if degree > 0 { vec![start as u32] } else { Vec::new() },
             group_generation: 0,
-            vram_budget: self.config.gpu_memory_limit,
+            vram_budget: effective_gpu_limit,
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
             store_leases: invoke_store_leases,
@@ -6782,6 +6825,7 @@ impl Pool {
             start,
             1,
             host_credit,
+            grant.external_vram_cap_bytes,
             false,
             None,
             None,

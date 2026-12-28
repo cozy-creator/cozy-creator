@@ -308,6 +308,15 @@ pub struct PausedJob {
     pub grows_from: Option<(Tick, Vec<PhysicalGpuId>)>,
 }
 
+/// External GPU lease granted by an external coordinator (`--gpu-arbiter-socket`, `cr-721`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExternalGpuLease {
+    pub lease_id: String,
+    pub gpu_indices: Vec<u32>,
+    pub vram_cap_bytes: u64,
+    pub time_slice_ms: u64,
+}
+
 /// Pure input events processed by [`super::Core::apply`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
@@ -444,6 +453,18 @@ pub enum Event {
     ParentGpuReacquireRequested {
         job_id: JobId,
         grant_token: String,
+    },
+    // External GPU lease arbiter lifecycle (`--gpu-arbiter-socket`, `cr-721`).
+    ExternalArbiterConfigured {
+        required: bool,
+    },
+    ExternalLeaseGranted(ExternalGpuLease),
+    ExternalLeaseYieldRequested {
+        lease_id: String,
+        reason: String,
+    },
+    ExternalLeaseReleased {
+        lease_id: String,
     },
 }
 

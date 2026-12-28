@@ -9,6 +9,7 @@ mod activity;
 mod ahead;
 mod adapter;
 mod api;
+pub mod arbiter_client;
 mod blob_store;
 mod boundary_json;
 pub(crate) mod estimate;

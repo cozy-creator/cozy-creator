@@ -17,24 +17,20 @@ pub fn main(args: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         flags: Flags,
     }
     let serve = <Serve as clap::Parser>::parse_from(args);
-    machine_with_flags(
-        serve.flags.lifetime(),
-        serve.flags.home.as_deref(),
-        serve.flags.allow_unpinned_kernels,
-    )
+    machine_with_flags(&serve.flags)
 }
 
 /// The machine's stable parent and supervised service. Exits the process on failure.
 pub fn machine(lifetime: Lifetime) -> ExitCode {
-    machine_with_flags(lifetime, None, false)
+    let flags = Flags {
+        rental: lifetime == Lifetime::Rental,
+        ..Flags::default()
+    };
+    machine_with_flags(&flags)
 }
 
-fn machine_with_flags(
-    lifetime: Lifetime,
-    explicit_home: Option<&std::path::Path>,
-    allow_unpinned_kernels: bool,
-) -> ExitCode {
-    if let Err(error) = run(lifetime, explicit_home, allow_unpinned_kernels) {
+fn machine_with_flags(flags: &Flags) -> ExitCode {
+    if let Err(error) = run(flags) {
         config::init_logs(None);
         tracing::error!("{error}");
         crate::machine::supervise::leave(1);
@@ -42,11 +38,10 @@ fn machine_with_flags(
     ExitCode::SUCCESS
 }
 
-fn run(
-    lifetime: Lifetime,
-    explicit_home: Option<&std::path::Path>,
-    allow_unpinned_kernels: bool,
-) -> io::Result<()> {
+fn run(flags: &Flags) -> io::Result<()> {
+    let lifetime = flags.lifetime();
+    let explicit_home = flags.home.as_deref();
+    let allow_unpinned_kernels = flags.allow_unpinned_kernels;
     use crate::machine::{identity, provider::ProviderSelf, ssh, supervise, update};
     // Sanitize the daemon environment before any thread starts (cl-1379): retired security env
     // vars fail loudly; on Unix, off-allowlist vars trigger one clean re-exec.
@@ -72,12 +67,17 @@ fn run(
         platform::process::reserve_handed()?;
     }
     let mut config = config::load(lifetime, explicit_home)?;
+    let (gpu_arbiter_socket, idle_vram_release_secs, idle_exit_secs) =
+        config::resolve_arbiter_flags(flags, ::api::env::environment())?;
     validate_allow_unpinned_kernels(
         allow_unpinned_kernels,
         strassen_kernels::pins::allow_unpinned_kernels_build_allowed(),
         config.dev,
     )?;
     config.allow_unpinned_kernels = allow_unpinned_kernels;
+    config.gpu_arbiter_socket = gpu_arbiter_socket;
+    config.idle_vram_release_secs = idle_vram_release_secs;
+    config.idle_exit_secs = idle_exit_secs;
     config::init_logs(Some(&config.logs));
     for warning in pre_warnings.iter().chain(config.warnings.iter()) {
         tracing::warn!("{warning}");
@@ -215,6 +215,9 @@ fn run_machine(
         vault_quota_bytes,
         encrypt_objects,
         allow_unpinned_kernels,
+        gpu_arbiter_socket,
+        idle_vram_release_secs,
+        idle_exit_secs,
         ..
     } = config;
     if allow_unpinned_kernels {
@@ -463,11 +466,72 @@ fn run_machine(
             .map_err(io::Error::other)?
             .checked()?;
         let store = store.clone();
-        service.configure_pool(crate::gpu_service::Pool::new(
-            &engine.join("gpu"),
-            config,
-            store,
-        )?)?;
+        let pool = crate::gpu_service::Pool::new(&engine.join("gpu"), config, store)?;
+        // Attach the external GPU lease arbiter BEFORE `service.configure_pool` so no persisted
+        // queued GPU run can ever dispatch unleased on startup (`P0-2`).
+        if let Some(socket_path) = gpu_arbiter_socket.clone() {
+            let mut arbiter_cfg = crate::arbiter_client::ArbiterClientConfig::new(&socket_path);
+            arbiter_cfg.idle_vram_release =
+                idle_vram_release_secs.map(std::time::Duration::from_secs);
+            arbiter_cfg.idle_exit = idle_exit_secs.map(std::time::Duration::from_secs);
+            let idle_check_service = service.clone();
+            let can_idle_exit: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+                idle_check_service.idle().unwrap_or(false)
+                    && !crate::private_io::working(&idle_check_service.engine.projects())
+            });
+            let park_service = service.clone();
+            let on_park_now: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |reason| {
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    reason,
+                    "clean park shutdown requested; draining engine state and exiting cleanly"
+                );
+                if reason == "idle_exit_timeout" {
+                    // Never abort live non-GPU CPU/install runs on idle-exit timeout (`P0-5`).
+                    // Returning `false` tells `ArbiterClient` to clear its park fence and wake
+                    // `NodeScheduler` for any queued GPU work (`P1-2`).
+                    match park_service.stop() {
+                        Ok(true) => crate::machine::supervise::leave(0),
+                        Ok(false) => {
+                            tracing::info!(
+                                target: crate::config::MACHINE,
+                                "idle exit deferred: non-GPU work became active"
+                            );
+                            return false;
+                        }
+                        Err(error) => {
+                            tracing::warn!("idle exit stop failed ({error}); deferring exit");
+                            return false;
+                        }
+                    }
+                }
+                match park_service.stop() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = park_service.force_stop();
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            "clean park stop reported error ({error}); forcing state flush"
+                        );
+                        let _ = park_service.force_stop();
+                    }
+                }
+                crate::machine::supervise::leave(0);
+            });
+            let client =
+                pool.attach_arbiter(arbiter_cfg, Some(on_park_now), Some(can_idle_exit))?;
+            tracing::info!(
+                target: crate::config::MACHINE,
+                socket = %socket_path.display(),
+                server = %client.welcome().server_version,
+                heartbeat_ms = client.welcome().heartbeat_interval_ms,
+                idle_vram_release_secs = ?idle_vram_release_secs,
+                idle_exit_secs = ?idle_exit_secs,
+                "connected to external GPU lease arbiter"
+            );
+        }
+        service.configure_pool(pool)?;
         service.complete_store_reconciliation()?;
         if let Some(pool) = service.pool() {
             if !gpus.is_empty() && broken.is_none() {
@@ -485,11 +549,29 @@ fn run_machine(
                     pool.set_sidecar_healer(Arc::new(healer));
                 }
             }
-            let pool = Arc::downgrade(&pool);
+            let pool_weak = Arc::downgrade(&pool);
             updates.on_retire_native(Arc::new(move || {
-                pool.upgrade().map_or(Ok(()), |pool| pool.retire_native_executors())
+                pool_weak
+                    .upgrade()
+                    .map_or(Ok(()), |pool| pool.retire_native_executors())
             }));
         }
+    }
+    if gpu_arbiter_socket.is_none()
+        && (idle_vram_release_secs.is_some() || idle_exit_secs.is_some())
+    {
+        let idle_service = service.clone();
+        let idle_engine = service.engine.clone();
+        std::thread::Builder::new()
+            .name("idle-policy".into())
+            .spawn(move || {
+                run_standalone_idle_policy(
+                    idle_service,
+                    idle_engine,
+                    idle_vram_release_secs.map(std::time::Duration::from_secs),
+                    idle_exit_secs.map(std::time::Duration::from_secs),
+                );
+            })?;
     }
     if !gpus.is_empty() && gpu_samples.is_none() {
         let monitored: Vec<(u32, String)> = gpus
@@ -499,7 +581,7 @@ fn run_machine(
         platform::gpu::start_monitor(&monitored);
     }
     let pairing = Arc::new(crate::machine::pair::PairingStore::new());
-    if !rental {
+    if !rental && gpu_arbiter_socket.is_none() {
         let (lifecycle, engine, home) = (lifecycle.clone(), service.engine.clone(), grant.home.clone());
         let (released, stopped, warm, kill_service) = (service.clone(), service.clone(), service.clone(), service.clone());
         let pairing_for_idle = pairing.clone();
@@ -909,6 +991,74 @@ fn contain(engine: &std::path::Path) {
         Err(why) => tracing::warn!(
             "memory: the kernel does not contain this machine ({why}); a run that outgrows the computer is stopped only by the machine's own limits"
         ),
+    }
+}
+
+/// Standalone idle-VRAM release and idle-exit policy loop when `--idle-vram-release-secs` or
+/// `--idle-exit-secs` is explicitly configured without `--gpu-arbiter-socket` (`cr-721`).
+fn run_standalone_idle_policy(
+    service: Arc<crate::service::Service>,
+    engine: Arc<crate::execution::Engine>,
+    idle_vram_release: Option<std::time::Duration>,
+    idle_exit: Option<std::time::Duration>,
+) {
+    let mut idle_since: Option<std::time::Instant> = None;
+    let mut released_for_episode = false;
+    loop {
+        let seen = engine.activity_epoch();
+        if service.stopping() {
+            return;
+        }
+        let is_idle = service.idle().unwrap_or(false);
+        if !is_idle {
+            idle_since = None;
+            released_for_episode = false;
+            engine.wait_activity(seen, Some(std::time::Duration::from_secs(5)));
+            continue;
+        }
+        let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+        let elapsed = since.elapsed();
+        if let Some(limit) = idle_vram_release {
+            if !released_for_episode && elapsed >= limit {
+                tracing::info!(
+                    target: crate::config::MACHINE,
+                    idle_secs = elapsed.as_secs(),
+                    "idle VRAM release threshold reached; dropping resident GPU weights"
+                );
+                service.release_idle();
+                released_for_episode = true;
+            }
+        }
+        if let Some(limit) = idle_exit {
+            if elapsed >= limit {
+                match service.stop() {
+                    Ok(true) => {
+                        tracing::info!(
+                            target: crate::config::MACHINE,
+                            idle_secs = elapsed.as_secs(),
+                            "idle exit threshold reached; exiting cleanly with code 0"
+                        );
+                        crate::machine::supervise::leave(0);
+                    }
+                    Ok(false) => {
+                        idle_since = None;
+                        released_for_episode = false;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!("idle exit stop failed: {error}");
+                    }
+                }
+            }
+        }
+        let mut wait = std::time::Duration::from_secs(5);
+        if let Some(limit) = idle_vram_release.filter(|_| !released_for_episode) {
+            wait = wait.min(limit.saturating_sub(elapsed));
+        }
+        if let Some(limit) = idle_exit {
+            wait = wait.min(limit.saturating_sub(elapsed));
+        }
+        engine.wait_activity(seen, Some(wait.max(std::time::Duration::from_millis(50))));
     }
 }
 

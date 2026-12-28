@@ -150,6 +150,19 @@ crates/engine/src/ahead.rs | unlisted | elapsed_cmp | ADOPTABLE | n | speculativ
 crates/engine/src/api/cozy1.rs | session | tokio::sleep_until | dyn | c | session heartbeat / keepalive wake deadline
 crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
+crates/engine/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | instant_deadline | delay | n | bounded backoff deadline after external arbiter Denied { retry_after_ms } reply
+crates/engine/src/arbiter_client.rs | imp::ArbiterClient::acquire_lease | wait_timeout | rem | n | wakeable condvar sleep during Denied backoff (interrupts immediately on cancel/park/stop)
+crates/engine/src/arbiter_client.rs | imp::ClientShared::clear_park_if_idle_exit_aborted | instant_deadline | 50ms | n | retry backoff target after deferring idle_exit because non-GPU work became active
+crates/engine/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | instant_deadline | delay | n | bounded exponential backoff deadline (200ms..5s) before reconnecting to external GPU arbiter
+crates/engine/src/arbiter_client.rs | imp::ClientShared::sleep_interruptible_for_reconnect | wait_timeout | rem | n | wakeable condvar sleep during external GPU arbiter reconnect backoff (wakes on stop/park)
+crates/engine/src/arbiter_client.rs | imp::connect_and_handshake | set_read_timeout | dyn | a | single-call Welcome handshake read bound on external GPU arbiter Unix socket
+crates/engine/src/arbiter_client.rs | imp::connect_and_handshake | set_write_timeout | dyn | a | single-call Hello handshake write bound on external GPU arbiter Unix socket
+crates/engine/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_read_timeout | None | n | restore blocking socket read for arbiter reader loop after handshake completes
+crates/engine/src/arbiter_client.rs | imp::connect_and_handshake#2 | set_write_timeout | DEFAULT_WRITE_TIMEOUT | a | single-call write silence bound preventing stalled arbiter socket from blocking sender
+crates/engine/src/arbiter_client.rs | imp::run_heartbeat_loop | instant_deadline | init_hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
+crates/engine/src/arbiter_client.rs | imp::run_heartbeat_loop | wait_timeout | 200ms | n | wakeable condvar wait while detached shutdown thread evaluates deferred idle_exit
+crates/engine/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | instant_deadline | hb_interval | c | next scheduled external GPU arbiter Heartbeat lease cadence
+crates/engine/src/arbiter_client.rs | imp::run_heartbeat_loop#2 | wait_timeout | wait | c | sleep until next external GPU arbiter Heartbeat or idle-release/idle-exit threshold
 crates/engine/src/device_executor.rs | DeviceExecutor::connect | set_write_timeout | WORKER_WRITE_TIMEOUT | a | single-call worker IPC socket write silence bound preventing stalled worker deadlock
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange

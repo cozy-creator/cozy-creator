@@ -72,6 +72,14 @@ pub const RENTAL_ENV: &[(&str, &str)] = &[
     ("CUDA_VISIBLE_DEVICES", "machine.visible_devices"),
 ];
 
+/// External GPU lease arbiter and idle-lifecycle environment variables accepted by
+/// `cozy machine serve` (`cr-721`).
+pub const MACHINE_ARBITER_ENV: &[&str] = &[
+    "COZY_GPU_ARBITER_SOCKET",
+    "COZY_IDLE_VRAM_RELEASE_SECS",
+    "COZY_IDLE_EXIT_SECS",
+];
+
 /// Provider-supplied rental environment variables (read only by `cozy machine serve --rental`).
 pub const RENTAL_PROVIDER_ENV: &[&str] = &[
     "RUNPOD_PUBLIC_IP",
@@ -284,21 +292,27 @@ pub fn ignored_env_warnings(
 pub fn sanitize_daemon_process(role: &str, rental: bool) -> Result<Vec<String>, Error> {
     let raw: BTreeMap<String, String> = std::env::vars().collect();
     check_retired_security_env_in(&raw)?;
+    let is_machine_arbiter = |name: &str| role == "machine" && MACHINE_ARBITER_ENV.contains(&name);
     let warnings = ignored_env_warnings(&raw, role, |name| {
-        rental && RENTAL_ENV.iter().any(|(var, _)| *var == name)
+        (rental && RENTAL_ENV.iter().any(|(var, _)| *var == name)) || is_machine_arbiter(name)
     });
     #[cfg(unix)]
     {
         let has_disallowed = raw
             .keys()
-            .any(|name| !is_daemon_allowed_var(name, false, rental));
+            .any(|name| !is_daemon_allowed_var(name, false, rental) && !is_machine_arbiter(name));
         if has_disallowed {
             for warning in &warnings {
                 eprintln!("{warning}");
             }
             if let Ok(exe) = std::env::current_exe() {
                 use std::os::unix::process::CommandExt as _;
-                let clean = daemon_environment(&raw, false, rental);
+                let mut clean = daemon_environment(&raw, false, rental);
+                for (k, v) in &raw {
+                    if is_machine_arbiter(k) {
+                        clean.insert(k.clone(), v.clone());
+                    }
+                }
                 let mut cmd = std::process::Command::new(exe);
                 cmd.args(std::env::args_os().skip(1));
                 cmd.env_clear();
@@ -414,5 +428,20 @@ mod tests {
                 "missing warning for {name}: {warnings:?}"
             );
         }
+    }
+
+    #[test]
+    fn machine_arbiter_env_vars_are_known_for_machine_and_ignored_for_calcifer() {
+        let env = BTreeMap::from([
+            ("COZY_GPU_ARBITER_SOCKET".into(), "/tmp/arbiter.sock".into()),
+            ("COZY_IDLE_VRAM_RELEASE_SECS".into(), "30".into()),
+            ("COZY_IDLE_EXIT_SECS".into(), "120".into()),
+        ]);
+        let machine_warnings =
+            ignored_env_warnings(&env, "machine", |n| MACHINE_ARBITER_ENV.contains(&n));
+        assert!(machine_warnings.is_empty(), "{machine_warnings:?}");
+
+        let calcifer_warnings = ignored_env_warnings(&env, "calcifer", |_| false);
+        assert_eq!(calcifer_warnings.len(), 3);
     }
 }

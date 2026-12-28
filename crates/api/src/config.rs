@@ -765,6 +765,8 @@ pub fn load_from_mode(
     };
     warnings.extend(env::ignored_env_warnings(environment, role, |name| {
         (mode == LoadMode::Cli && name == HOME_ENV)
+            || (matches!(mode, LoadMode::Daemon | LoadMode::Rental)
+                && env::MACHINE_ARBITER_ENV.contains(&name))
             || env_map.iter().any(|(var, _)| *var == name)
     }));
     Ok(Loaded {
@@ -1495,5 +1497,29 @@ mod tests {
         assert_eq!(loaded.home.root(), custom);
         assert_eq!(loaded.home.runtime_dir(), custom.join("run"));
         assert_eq!(loaded.home.cache_dir(), custom.join("cache"));
+    }
+
+    #[test]
+    fn daemon_and_rental_loads_suppress_ignoring_warnings_for_machine_arbiter_envs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([
+            ("COZY_GPU_ARBITER_SOCKET".into(), "/tmp/arbiter.sock".into()),
+            ("COZY_IDLE_VRAM_RELEASE_SECS".into(), "30".into()),
+            ("COZY_IDLE_EXIT_SECS".into(), "120".into()),
+        ]);
+        let daemon =
+            load_from_mode(&env, dir.path().to_path_buf(), LoadMode::Daemon, None).unwrap();
+        assert!(
+            daemon.warnings.is_empty(),
+            "daemon load must not warn on MACHINE_ARBITER_ENV: {:?}",
+            daemon.warnings
+        );
+        let rental =
+            load_from_mode(&env, dir.path().to_path_buf(), LoadMode::Rental, None).unwrap();
+        assert!(
+            rental.warnings.is_empty(),
+            "rental load must not warn on MACHINE_ARBITER_ENV: {:?}",
+            rental.warnings
+        );
     }
 }
