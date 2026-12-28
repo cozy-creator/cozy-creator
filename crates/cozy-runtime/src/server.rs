@@ -10682,13 +10682,15 @@ struct TellsSlower;
 impl TellsSlower {
     fn through(sink: Arc<dyn FrameSink>) -> Self {
         varena::when_runs_slow_down(Some(Arc::new(move || {
-            for (call, told) in RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-                if std::mem::replace(told, true) {
-                    continue;
-                }
+            // Sent without the lock: while the pipe is full, no call could begin or end.
+            let untold: Vec<String> = {
+                let mut calls = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                calls.iter_mut().filter_map(|(call, told)| (!std::mem::replace(told, true)).then(|| call.clone())).collect()
+            };
+            for request_id in untold {
                 let frame = Frame {
                     event: Some(Event::Progress),
-                    request_id: call.clone(),
+                    request_id,
                     kind: Kind::Log,
                     name: "Other programs need this computer's RAM, so this goes on much slower.".into(),
                     value: json!("warning"),

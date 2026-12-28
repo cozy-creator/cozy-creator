@@ -141,6 +141,9 @@ impl Model {
             if finish == "capacity" {
                 result["capacity_resource"] = json!("kv_cache");
             }
+            if self.card.lock().unwrap().is_some() {
+                result["context"]["short_of_ram"] = json!(true);
+            }
             v1::Outcome { status: "succeeded".into(), result: Some(v1::Json::parse(&result.to_string()).unwrap()), ..Default::default() }
         };
         (heard.summary, heard.refused) = (summary, refused);
@@ -649,12 +652,14 @@ fn a_chat_longer_than_fits_its_card_goes_on() {
         let slow = async |chat: &Chat| chat.row("chat").await.prefixes.pop().unwrap().slow;
         let chat = Chat::new(SMALL, 40_000).await;
         chat.talks(9).await;
+        let short_of_ram = async || chat.row("chat").await.prefixes.pop().unwrap().short_of_ram;
+        assert!(!short_of_ram().await);
         *chat.model.card.lock().unwrap() = Some(4_096);
         for (question, summed) in [("RECALL", false), ("RECALL", true)] {
             chat.asks(question).await;
             let (_, _, answer, summary, failure) = chat.shown("chat").await.pop().unwrap();
             assert_eq!((answer.as_str(), summary.is_some(), failure), (FACTS, summed, None));
-            assert!(!slow(&chat).await);
+            assert!(!slow(&chat).await && short_of_ram().await);
         }
         let heard = chat.model.heard();
         assert!(heard.iter().all(|heard| !heard.refused && (!heard.summary || read(heard) < 4_096)));
