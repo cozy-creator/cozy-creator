@@ -152,7 +152,8 @@ impl AttentionCopies {
     }
 }
 
-/// Whether [`strassen::exec::heads`] takes attention apart whose projections are in this format.
+/// Whether [`strassen::exec::heads`] takes attention apart whose projections are in this format, and a step needs no more than in
+/// 8 bits. W4A8 needs a layer's unpacked weights on top, so it's counted whole; no H3 file has it.
 const fn attention_goes_by_heads(lane: QuantLane) -> bool {
     matches!(lane, QuantLane::Bf16 | QuantLane::Fp16 | QuantLane::Int8ConvRot)
 }
