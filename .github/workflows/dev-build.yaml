@@ -330,6 +330,7 @@ jobs:
           one() { name=$1; shift; timeout 1500 $N -I $C/include -I $C/tools/util/include -DNAME=$name "$@" -c cutlass_gemm.cu -o ../obj/$name.o > ../dist/$name.log 2>&1 && echo "$name built" || { echo "$name FAILED"; grep -m6 -E 'error|assert' ../dist/$name.log; rm -f ../obj/$name.o; }; }
           one c128 -DTM=128 -DTN=128 -DTK=128 & one m256 -DTM=256 -DTN=128 -DTK=128 & wait
           one n256 -DTM=128 -DTN=256 -DTK=128 & one k256 -DTM=128 -DTN=128 -DTK=256 & wait
+          one mm256 -DTM=256 -DTN=128 -DTK=256 & one sw256 -DSWAP -DTM=256 -DTN=128 -DTK=128 & wait
           one swap -DSWAP -DTM=128 -DTN=128 -DTK=128 & one ping -DSCHEDULE=$P -DTM=128 -DTN=128 -DTK=128 & wait
           g++ ../obj/*.o -o ../dist/bench769 -static-libstdc++ -static-libgcc -L/usr/local/cuda/lib64 -lcublasLt -lcudart_static -lrt -ldl -lpthread && ls -la ../dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
