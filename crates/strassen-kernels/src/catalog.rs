@@ -10,7 +10,7 @@
 //! - Linear / GEMM (`csrc/adapted/`, `csrc/custom/`): `int8.convrot` (`quantize_activations.cu`,
 //!   `gemm_int8_mma.cu`, `gemm_int8_tma.cu`), `fp8.rowwise` (`gemm_fp8_tma.cu`,
 //!   `gemm_fp8_gated_residual_tma.cu`), `w4a8.convrot` (`gemm_w4a8_mma.cu`), `svdq.nvfp4`
-//!   (`svdquant.cu`), `nvfp4` (`gemm_nvfp4.cu`, `gemm_nvfp4_tcgen05.cu`), MoE grouped GEMM
+//!   (`svdquant.cu`), `nvfp4` (`gemv_nvfp4.cu`; comfy-kitchen's quantizer and cuBLASLt for more than 8 rows), MoE grouped GEMM
 //!   (`moe.cu`), and fused activation-quantization prologues (`gemm_int8.h`).
 //! - Attention (`csrc/shims/cudnn_fe.cpp`, `csrc/custom/`): lossless cuDNN 9 SDPA & FlashAttention-2
 //!   (`flash_attention.cu`, `flash_attention_fp16acc.cu`), `mma.sync` INT8 dense & block-sparse
@@ -86,18 +86,6 @@ pub enum Fp8GemmStrategy {
     MmaSyncSm120,
 }
 
-/// Hardware NVFP4 / SVDQuant execution strategy for an NVIDIA [`SmArch`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Nvfp4Strategy {
-    /// Ampere/Ada/Hopper: no hardware FP4 Tensor Cores.
-    FusedDequantBf16,
-    /// Datacenter Blackwell `sm_100a`/`sm_103a`: `tcgen05` block-scaled FP4 / cuBLASLt NVFP4.
-    Tcgen05BlockScaled,
-    /// Consumer Blackwell `sm_120a`/`sm_121a`: `mma.sync.kind::mxf4nvf4` (`svdquant.cu`) / cuBLASLt NVFP4.
-    MmaSyncBlockScaled,
-}
-
 /// Declarative per-SM hardware capability & dispatch specification (single source of truth
 /// replacing scattered `SmArch` / `QuantLane` match ladders across `catalog.rs`, `ops.rs`,
 /// and `adapter.rs`).
@@ -119,12 +107,9 @@ pub struct ArchSpec {
     /// Ordered preference list for `--lane auto` (`SmArch::preferred_auto_lane`), eliminating
     /// any contradiction between hardware peak lane and runtime auto-lane fallback.
     pub auto_lane_priority: &'static [QuantLane],
-    /// Top-throughput hardware quantization lane for automatic lane selection.
-    pub default_quant_lane: QuantLane,
     pub prefers_tma_int8: bool,
     pub int8_gemm_strategy: Int8GemmStrategy,
     pub fp8_gemm_strategy: Fp8GemmStrategy,
-    pub nvfp4_strategy: Nvfp4Strategy,
     pub w4a8_unpack_min_m: Option<usize>,
 
     // Attention & Conv strategies
@@ -167,11 +152,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
-        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
         supports_auto_sol_sparse: true,
@@ -191,11 +174,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::FusedDequantBf16,
-        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: false,
         supports_auto_sol_sparse: true,
@@ -215,11 +196,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Int8ConvRot,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::MmaSync,
         fp8_gemm_strategy: Fp8GemmStrategy::CublasLtOnly,
-        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -239,14 +218,12 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: true,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: true,
         int8_gemm_strategy: Int8GemmStrategy::TmaWgmma,
         fp8_gemm_strategy: Fp8GemmStrategy::WgmmaHybridCublasLt {
             cublas_min_m: 4096,
             cublas_min_n: 2048,
         },
-        nvfp4_strategy: Nvfp4Strategy::FusedDequantBf16,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -266,11 +243,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: true,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: true,
         int8_gemm_strategy: Int8GemmStrategy::TmaTcgen05,
         fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
-        nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: Some(32),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -290,11 +265,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: true,
         auto_lane_priority: &[QuantLane::Fp8Rowwise, QuantLane::Bf16],
-        default_quant_lane: QuantLane::Fp8Rowwise,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::Unsupported,
         fp8_gemm_strategy: Fp8GemmStrategy::Tcgen05,
-        nvfp4_strategy: Nvfp4Strategy::Tcgen05BlockScaled,
         w4a8_unpack_min_m: None,
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -314,11 +287,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::SvdqNvfp4,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
         fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
-        nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -338,11 +309,9 @@ pub const ARCH_SPECS: [ArchSpec; 8] = [
         has_wgmma: false,
         has_tcgen05: false,
         auto_lane_priority: &[QuantLane::Int8ConvRot, QuantLane::Bf16],
-        default_quant_lane: QuantLane::SvdqNvfp4,
         prefers_tma_int8: false,
         int8_gemm_strategy: Int8GemmStrategy::TmaSm120,
         fp8_gemm_strategy: Fp8GemmStrategy::MmaSyncSm120,
-        nvfp4_strategy: Nvfp4Strategy::MmaSyncBlockScaled,
         w4a8_unpack_min_m: Some(2048),
         prefers_cudnn_sdpa: true,
         supports_auto_sol_sparse: true,
@@ -375,12 +344,6 @@ const _: () = {
             assert!(matches!(
                 spec.fp8_gemm_strategy,
                 Fp8GemmStrategy::FusedDequantBf16
-            ));
-        }
-        if !spec.has_nvfp4_tc {
-            assert!(matches!(
-                spec.nvfp4_strategy,
-                Nvfp4Strategy::FusedDequantBf16
             ));
         }
         assert!(!(spec.has_wgmma && spec.has_tcgen05));
@@ -1937,7 +1900,6 @@ mod tests {
             // cr-403 / audit-kernels.md: 0-caller dead kernels are omitted from required symbols.
             assert!(!linux_syms.contains(&"ck_gemm_int8_mma"));
             assert!(!win_syms.contains(&"ck_gemm_int8_mma"));
-            assert!(!linux_syms.contains(&"gemm_nvfp4_tcgen05"));
             assert!(!linux_syms.contains(&"flux2_vae_unpatchify_bf16"));
 
             if spec.has_int8_tc {
@@ -1975,7 +1937,7 @@ mod tests {
                 assert!(!linux_syms.contains(&"gemm_int8_tma"));
             }
             // INT8 TMA (`gemm_int8_tma.cu`) remains Linux-only; FP8 TMA (`gemm_fp8_tma_windows.cu`)
-            // and plain NVFP4 (`gemm_nvfp4.cu`) are exported on both Linux and Windows.
+            // and NVFP4 (`gemv_nvfp4`, `quantize_nvfp4`) are exported on both Linux and Windows.
             assert!(!win_syms.contains(&"gemm_int8_tma"));
             if matches!(
                 spec.fp8_gemm_strategy,
@@ -1990,11 +1952,15 @@ mod tests {
                 assert!(!win_syms.contains(&"gemm_fp8_tma"));
             }
             if spec.has_nvfp4_tc {
-                assert!(linux_syms.contains(&"gemm_nvfp4"));
-                assert!(win_syms.contains(&"gemm_nvfp4"));
+                assert!(linux_syms.contains(&"gemv_nvfp4"));
+                assert!(linux_syms.contains(&"quantize_nvfp4"));
+                assert!(win_syms.contains(&"gemv_nvfp4"));
+                assert!(win_syms.contains(&"quantize_nvfp4"));
             } else {
-                assert!(!linux_syms.contains(&"gemm_nvfp4"));
-                assert!(!win_syms.contains(&"gemm_nvfp4"));
+                assert!(!linux_syms.contains(&"gemv_nvfp4"));
+                assert!(!linux_syms.contains(&"quantize_nvfp4"));
+                assert!(!win_syms.contains(&"gemv_nvfp4"));
+                assert!(!win_syms.contains(&"quantize_nvfp4"));
             }
         }
 

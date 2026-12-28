@@ -13,7 +13,7 @@ use crate::exec::graph::{
 };
 use crate::exec::kernels::ggml_kernel;
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
-use crate::exec::schedule_opt::act_quant_layout;
+use crate::exec::schedule_opt::{act_quant_layout, shares_quantized_input};
 use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
 const BF16: &[DType] = &[DType::Bf16];
@@ -45,7 +45,7 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
         "cublaslt_matmul_fp8" => (OpTag::Linear, BF16),
-        "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4" => (OpTag::Linear, BF16),
+        "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_nvfp4" => (OpTag::Linear, BF16),
         "cuda_backend::modulate" => (OpTag::Modulate, DENSE),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, DENSE),
         "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
@@ -186,11 +186,12 @@ pub(crate) fn bind_cuda_plan_with_ulysses(
 
 /// Whether a plan's `QuantActScratch` of `bytes` holds the quantized input of `node`.
 fn in_quant_act_scratch(node: &OpNode, kernel_id: &str, inputs: &[&TensorDesc], bytes: u64) -> bool {
-    let (OpKind::Linear { in_features, .. }, "gemm_int8_mma" | "gemm_fp8_tma") = (&node.op, kernel_id) else {
+    let OpKind::Linear { in_features, weight, .. } = &node.op else { return false };
+    if !shares_quantized_input(kernel_id) {
         return false;
-    };
+    }
     let rows = inputs.first().and_then(|x| x.numel().ok()).map_or(0, |numel| numel / (*in_features).max(1));
-    act_quant_layout(rows, *in_features).is_some_and(|(_, need)| need <= bytes)
+    act_quant_layout(weight.encoding, rows, *in_features).is_some_and(|(_, need)| need <= bytes)
 }
 
 /// Strict compound-op parameter broadcast classification (`A16`, `review-5400-ulysses-kernels.md` S5):
@@ -285,7 +286,7 @@ fn bind_node(
     if node.sequence_partitioned
         && matches!(
             kernel_id,
-            "gemm_nvfp4" | "attention_int8_mma" | "block_sparse_attention_int8_mma"
+            "cublaslt_matmul_nvfp4" | "attention_int8_mma" | "block_sparse_attention_int8_mma"
         )
     {
         return Err(format!(
@@ -425,7 +426,7 @@ fn quant_gemm_encoding(kernel_id: &str) -> Option<WeightEncoding> {
     match kernel_id {
         "gemm_int8_mma" => Some(WeightEncoding::Int8),
         "gemm_fp8_tma" | "cublaslt_matmul_fp8" => Some(WeightEncoding::Fp8),
-        "gemm_nvfp4" => Some(WeightEncoding::NvFp4),
+        "cublaslt_matmul_nvfp4" => Some(WeightEncoding::NvFp4),
         _ => None,
     }
 }
@@ -474,7 +475,7 @@ fn check_quant_weight(
     ensure(k.is_multiple_of(align) && k <= max_k, || {
         format!("{kernel_id} needs k a multiple of {align} up to {max_k}, got {k}")
     })?;
-    ensure(has_workspace || enc == WeightEncoding::NvFp4, || {
+    ensure(has_workspace, || {
         format!("{kernel_id} needs a workspace for the quantized activation")
     })
 }
@@ -814,8 +815,6 @@ fn check_operands(
                             x.dtype
                         )
                     })?;
-                    // Even `gemm_nvfp4` (which needs zero workspace for plain `Linear`) requires
-                    // a scratch workspace for `SwiGluLinear`'s `silu_mul_bf16` intermediate.
                     ensure(has_workspace, || {
                         format!("{kernel_id} SwiGluLinear needs a scratch workspace")
                     })?;
@@ -3313,7 +3312,7 @@ mod tests {
         for (enc, kernel) in [
             (WeightEncoding::Int8, "gemm_int8_mma"),
             (WeightEncoding::Fp8, "gemm_fp8_tma"),
-            (WeightEncoding::NvFp4, "gemm_nvfp4"),
+            (WeightEncoding::NvFp4, "cublaslt_matmul_nvfp4"),
         ] {
             let g = linear_graph(&quant_resolver(enc, n, k), n, k);
             let plan = plan_on_sm120(&g).unwrap_or_else(|e| panic!("{enc} plans on sm_120: {e}"));
@@ -3542,7 +3541,7 @@ mod tests {
             "got {err:?}"
         );
 
-        // 2. Per-tensor activation scale kernel (`gemm_nvfp4`) refused on sequence-partitioned tensor (`A14`).
+        // 2. Per-tensor activation scale kernel (`cublaslt_matmul_nvfp4`) refused on sequence-partitioned tensor (`A14`).
         let mut b2 = GraphBuilder::new();
         b2.set_ulysses_rank(rank2);
         let x = b2.input("x", bf16(&[4, 256]));
@@ -3706,10 +3705,10 @@ mod tests {
         .unwrap();
 
         let plan = plan_on_sm120(&g).expect("nvfp4 swiglu plans on sm_120");
-        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "gemm_nvfp4");
+        assert_eq!(plan.arena.kernel_choices[0].kernel_id, "cublaslt_matmul_nvfp4");
         assert_eq!(
             plan.arena.kernel_choices[0].workspace_query.as_deref(),
-            Some("swiglu_linear_workspace_bytes")
+            Some("quantize_nvfp4")
         );
         bind_cuda_plan(&g, &plan).expect("nvfp4 swiglu binds with workspace");
 

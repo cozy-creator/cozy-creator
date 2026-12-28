@@ -141,24 +141,4 @@ __device__ __forceinline__ void mma_m16n8k64_e2m1_nvfp4_f32(
     return packed;
 }
 
-[[nodiscard]] __device__ __forceinline__ uint32_t cvt_e2m1x8_f32(const float* v) noexcept {
-    uint32_t bits;
-    asm volatile(
-        "{\n"
-        ".reg .b8 byte0;\n"
-        ".reg .b8 byte1;\n"
-        ".reg .b8 byte2;\n"
-        ".reg .b8 byte3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
-        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
-        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
-        "}"
-        : "=r"(bits)
-        : "f"(v[0]), "f"(v[1]), "f"(v[2]), "f"(v[3]),
-          "f"(v[4]), "f"(v[5]), "f"(v[6]), "f"(v[7]));
-    return bits;
-}
-
 }  // namespace strassen::ptx

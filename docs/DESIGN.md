@@ -157,7 +157,7 @@ For the first Qwen Image slice, prove a change in one weight name or projection 
 
 The checkpoint store names the adapters of each weight, for one base revision, slot, adapter epoch, subset and encoding. Setting adapters only checks that they fit. Each layer's size is checked again whenever a weight's adapters are looked up, since the weight can be mounted later. On a GPU, the upload of an adapted weight is its checkpoint bytes followed by a merge in place, on the copy stream, in the buffer where the weight is used. Weights that a plan streams every step are merged once before the run and read back to the RAM cache; those that don't fit there are merged in their streaming slot each time, with memory reserved before the run. A CPU engine merges as it loads. After a merge in place the checkpoint's bytes are gone from the card, so a plan sees a weight only once its merge has been launched without an error. A merge that fails or is canceled drops the weight, which is then uploaded again, and fails the run with the LoRA's name and what to do. Invalidating the binding revokes lookup immediately, while host accounting keeps charging retired payloads until the last reader releases them.
 
-A LoRA's change is often far smaller than a step of a quantized weight, so INT8, FP8 and NVFP4 round a merged value up as often as it is near the next step: on average the whole change arrives (`cr-735`). The random numbers come from the weight's name and the place in it alone, never from the LoRAs, the card or the free memory, so a request gives the same file warm and in a new process (only on a card too full for the product of the factors do its sums run in another order, which can move single roundings). INT8 and FP8 fit a row's scale anew. NVFP4 keeps its scales, except for a block that outgrows its own, as a new one would quantize the whole weight once more. BF16 still rounds to the nearest value.
+A LoRA's change is often far smaller than a step of a quantized weight, so BF16, INT8, FP8 and NVFP4 round a merged value up as often as it is near the next step: on average the whole change arrives (`cr-735`). The random numbers come from the weight's name and the place in it alone, never from the LoRAs, the card or the free memory, so a request gives the same file warm and in a new process (only on a card too full for the product of the factors do its sums run in another order, which can move single roundings). INT8 and FP8 fit a row's scale anew. NVFP4 keeps its scales, except for a block that outgrows its own, as a new one would quantize the whole weight once more. BF16 is added and rounded some rows at a time, like the quantized ones; only with a DoRA is the whole weight merged in FP32 first. FP16 rounds to the nearest value.
 
 ### External text conditioning
 
@@ -364,25 +364,27 @@ To let another kernel start early: launch it with `strassen::launch`, call `let_
 |---|---|---|---|
 | **`sk_exact`** | CUDA C++20 | **NEVER `--use_fast_math`**; strict IEEE-754 + build-time `ptxas` **0 B spill gate** | Norms, online-softmax attention (`attention_int8_mma`, `attention_int8_fp8_wgmma`, `attention_fp8_tcgen05`), Sol block-sparse routing (`mu + tau * sigma`), W4A8 ConvRot, NVFP4, SVDQuant (`nunchaku` `302e0e9`), MoE routing, fused LLM ops, strict-FP32 vocoder |
 | **`sk_cudnn`** | Host C++20 | Zero `DT_NEEDED` on `libcudnn` or `libnvrtc`; lazy `dlopen`/`LoadLibrary` trampoline | NVIDIA **`cudnn-frontend` v1.35.1** (`9fcfa0e86cff618778fcfb9eb0e96b541dcf2cef`) Flash SDPA + NHWC Conv2d + NDHWC Conv3d (load-time pre-warm, per-key lock-free compile, UBJSON plan cache under `--kernel-cache/cudnn_plans`, real `compile_ms` telemetry; attention over a cached prefix needs a plan per pair of run lengths, built beside the planner when a graph is first planned) |
-| **`sk_adapted`** | CUDA C++20 | Targeted CUTLASS GDC flags (`CUTLASS_ENABLE_GDC_FOR_SM90/100`) | Cozy-adapted **NVIDIA `cutlass` v4.9.0** (`0383f97e16189dd5872503395e2f9be7dcf26c3f`) INT8/FP8/NVFP4 `mma.sync`/TMA/EVT GEMMs, `conv3d_int8_mma`, comfy-kitchen shim |
-| **`sk_upstream`** | CUDA C++17 | Upstream comfy-kitchen flags; `ops/adaln.cu` **never** `--use_fast_math` | Unmodified **Comfy-Org `comfy-kitchen` v0.2.44** (`ab8e3cb3656344814806ef58622389ffbe0dbedf`) (`na3d`, FP16 conv3d, INT4 attention, RMSNorm/RoPE) |
+| **`sk_adapted`** | CUDA C++20 | Targeted CUTLASS GDC flags (`CUTLASS_ENABLE_GDC_FOR_SM90/100`) | Cozy-adapted **NVIDIA `cutlass` v4.9.0** (`0383f97e16189dd5872503395e2f9be7dcf26c3f`) INT8/FP8 `mma.sync`/TMA/EVT GEMMs, `conv3d_int8_mma`, comfy-kitchen shim |
+| **`sk_upstream`** | CUDA C++17 | Upstream comfy-kitchen flags; `ops/adaln.cu` **never** `--use_fast_math` | Unmodified **Comfy-Org `comfy-kitchen` v0.2.44** (`ab8e3cb3656344814806ef58622389ffbe0dbedf`) (`na3d`, FP16 conv3d, INT4 attention, RMSNorm/RoPE, `quantize_nvfp4`) |
 | **`sk_ggml_cuda`** | CUDA C++17 | Upstream ggml flags (`-use_fast_math -extended-lambda`); hidden-symbol shim | Unmodified MIT **`ggml-cuda`** subset from **`llama.cpp` `b13235`** (`6790357d4f99d81e3ead72b4e7f64e33467d6066`, pinned in `UPSTREAM-PINS.toml [pins.llama_cpp]`): `mmvq`, `mmq`, `fattn-vec`, `gdn`, `topk-moe`, `top-k`, `rope` |
 
 - **Consolidated PTX Headers (`cr-411`):** Every inline PTX instruction resides exclusively inside [`crates/strassen-kernels/csrc/ptx/`](../crates/strassen-kernels/csrc/ptx/): `mma_sm80.hpp` (Ampere/Ada/consumer Blackwell `mma.sync`), `wgmma_sm90.hpp` (Hopper `wgmma`), and `tcgen05_sm100.hpp` (datacenter Blackwell `tcgen05` UMMA/TMEM).
 - **Zero-Spill Enforcement (`cr-414`):** `cmake/check_ptxas_spills.cmake` and [`scripts/ci/check-kernel-spills.sh`](../scripts/ci/check-kernel-spills.sh) enforce 0 B register spills across all 8 SMs (`sm_80`–`sm_121`). Following `cr-414`'s spill elimination across 7 formerly allowlisted kernels (slashing total allowlisted spills from `2,060 B` across 8 kernels to `4 B` across 1 kernel), [`scripts/ci/kernel-spill-allowlist.txt`](../scripts/ci/kernel-spill-allowlist.txt) permits only `svdquant_gemm_kernel=4` (4 B on `sm_120`/`sm_121`; 0 B on all other SMs).
 - **Declarative Architecture Dispatch (`ARCH_SPECS`):** [`crates/strassen-kernels/src/catalog.rs`](../crates/strassen-kernels/src/catalog.rs) encodes hardware capability flags for all 8 NVIDIA architectures (`sm_80`–`sm_121a`) in one compile-time-verified `[ArchSpec; 8]` table, paired with universal Apple Silicon Metal slices:
 
-| Target Arch | Representative GPUs | Default Lane | INT8 GEMM | FP8 GEMM | NVFP4 Strategy | cuDNN SDPA | Shipped Platforms |
-|---|---|---|---|---|---|---|---|
-| `sm_80` | A100 | `Int8ConvRot` | `MmaSync` | `FusedDequantBf16` | `FusedDequantBf16` | No | Linux x64 / arm64 |
-| `sm_86` | RTX 3090 / 30xx | `Int8ConvRot` | `MmaSync` | `FusedDequantBf16` | `FusedDequantBf16` | No | Linux x64 / arm64, Win x64 |
-| `sm_89` | RTX 4090 / 4060 Ti / L40S | `Int8ConvRot` | `MmaSync` | `CublasLtOnly` | `FusedDequantBf16` | Yes | Linux x64 / arm64, Win x64 |
-| `sm_90a` | H100 / H200 | `Fp8Rowwise` | `TmaWgmma` | `WgmmaHybridCublasLt` | `FusedDequantBf16` | Yes | Linux x64 / arm64 |
-| `sm_100a` | B200 | `Fp8Rowwise` | `TmaTcgen05` | `Tcgen05` | `Tcgen05BlockScaled` | Yes | Linux x64 / arm64 |
-| `sm_103a` | B300 *(0 INT8 TC)* | `Fp8Rowwise` | `Unsupported` | `Tcgen05` | `Tcgen05BlockScaled` | Yes | Linux x64 / arm64 |
-| `sm_120a` | RTX 5090 / PRO 6000 | `SvdqNvfp4` | `TmaSm120` | `MmaSyncSm120` | `MmaSyncBlockScaled` | Yes | Linux x64 / arm64, Win x64 |
-| `sm_121a` | DGX Spark | `SvdqNvfp4` | `TmaSm120` | `MmaSyncSm120` | `MmaSyncBlockScaled` | Yes | Linux x64 / arm64 |
-| `apple7–9+` | M1–M4+ Metal | `Bf16` / `Fp16` | MSL `simdgroup` | Native / RNE | Software dequant | MSL | macOS arm64 (`metallib`) |
+| Target Arch | Representative GPUs | INT8 GEMM | FP8 GEMM | cuDNN SDPA | Shipped Platforms |
+|---|---|---|---|---|---|
+| `sm_80` | A100 | `MmaSync` | `FusedDequantBf16` | No | Linux x64 / arm64 |
+| `sm_86` | RTX 3090 / 30xx | `MmaSync` | `FusedDequantBf16` | No | Linux x64 / arm64, Win x64 |
+| `sm_89` | RTX 4090 / 4060 Ti / L40S | `MmaSync` | `CublasLtOnly` | Yes | Linux x64 / arm64, Win x64 |
+| `sm_90a` | H100 / H200 | `TmaWgmma` | `WgmmaHybridCublasLt` | Yes | Linux x64 / arm64 |
+| `sm_100a` | B200 | `TmaTcgen05` | `Tcgen05` | Yes | Linux x64 / arm64 |
+| `sm_103a` | B300 *(0 INT8 TC)* | `Unsupported` | `Tcgen05` | Yes | Linux x64 / arm64 |
+| `sm_120a` | RTX 5090 / PRO 6000 | `TmaSm120` | `MmaSyncSm120` | Yes | Linux x64 / arm64, Win x64 |
+| `sm_121a` | DGX Spark | `TmaSm120` | `MmaSyncSm120` | Yes | Linux x64 / arm64 |
+| `apple7–9+` | M1–M4+ Metal | MSL `simdgroup` | Native / RNE | MSL | macOS arm64 (`metallib`) |
+
+NVFP4 runs on `sm_100a` to `sm_121a`: the input is quantized once by comfy-kitchen's `quantize_nvfp4` for all products that read it, and cuBLASLt multiplies (`cublaslt_matmul_nvfp4`). A weight's and an input's E4M3 scales lie on the card in cuBLASLt's order (`nvfp4_scale_at`); a weight's are put into it while it is read from the file. Up to 8 rows go through `gemv_nvfp4`, with a BF16 input (`cr-751`).
 
 ### 3.4 Single-Shipped-Unit Digest-Pinned Delivery (D2, `cr-404`, `cl-1446`)
 
