@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use super::{
-    AudioTrackClip, Clip, ClipAudioMode, EditSourceClip, MAX_ASSEMBLY_PIECES, Rate, Shot, Timeline,
+    Clip, ClipAudioMode, EditSourceClip, MAX_ASSEMBLY_PIECES, Rate, Shot, Timeline,
     VideoTrack, name_key,
 };
 use crate::{FrameGrid, MediaError, Result};

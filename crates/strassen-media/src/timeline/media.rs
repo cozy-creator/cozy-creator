@@ -36,7 +36,7 @@ pub fn extract_single_frame_png(video_path: &Path, frame_idx: usize) -> Result<V
             decoded.frame_count
         )));
     }
-    encode_png_rgb(decoded.width, decoded.height, &decoded.data)
+    encode_png_rgb(&decoded.data, decoded.width, decoded.height)
 }
 
 /// Slice `[start_s, end_s)` from a time-aligned audio file into `output` (WAV PCM stereo 48 kHz)
