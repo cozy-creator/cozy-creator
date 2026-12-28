@@ -236,7 +236,11 @@ fn run_machine(
     let layout = grant.layout.clone();
     let lifetime = identity::open(&layout)?;
     let rental = grant.lifetime == Lifetime::Rental;
-    let readiness = receipt::Readiness::open(Some(layout.bootstrap.join("readiness.json")), rental)?;
+    let readiness = receipt::Readiness::open_with_arbiter(
+        Some(layout.bootstrap.join("readiness.json")),
+        rental,
+        gpu_arbiter_socket.is_some(),
+    )?;
     if let Some(facts) = readiness.facts() {
         if receipt::boot_id(&facts).as_deref() != Some(lifetime.boot_id.as_str()) {
             return Err(io::Error::other("the retained readiness facts name another boot than this machine root"));
@@ -461,6 +465,7 @@ fn run_machine(
             "zero_trace": zero_trace,
             "ephemeral_root": zero_trace.then(|| service.engine.run_data_root().to_path_buf()),
             "memory_root": service.engine.memory_root(),
+            "arbiter_managed": gpu_arbiter_socket.is_some(),
         });
         let config = serde_json::from_value::<crate::gpu_service::GpuConfig>(config)
             .map_err(io::Error::other)?

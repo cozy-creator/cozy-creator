@@ -1176,6 +1176,8 @@ pub(crate) struct NodeScheduler {
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     active_external_lease: Arc<RwLock<Option<ExternalGpuLease>>>,
+    /// True once an external GPU lease arbiter (`--gpu-arbiter-socket`) has been attached.
+    arbiter_attached: Arc<AtomicBool>,
     /// The lease is being given back, and nothing new starts under it.
     lease_asked_back: Arc<AtomicBool>,
     idle_tracker: Arc<Mutex<IdleTracker>>,
@@ -1219,6 +1221,7 @@ impl NodeScheduler {
             Arc::new(RwLock::new(None));
         let active_external_lease: Arc<RwLock<Option<ExternalGpuLease>>> =
             Arc::new(RwLock::new(None));
+        let arbiter_attached = Arc::new(AtomicBool::new(false));
         let lease_asked_back = Arc::new(AtomicBool::new(false));
         let idle_tracker = Arc::new(Mutex::new(IdleTracker {
             active_or_waiting: 0,
@@ -1306,6 +1309,7 @@ impl NodeScheduler {
             wake,
             preemption_hook,
             active_external_lease,
+            arbiter_attached,
             lease_asked_back,
             idle_tracker,
             arbiter_client: Mutex::new(None),
@@ -1342,10 +1346,39 @@ impl NodeScheduler {
             unused_for,
         });
         let client = ArbiterClient::connect(config, hooks)?;
+        self.arbiter_attached.store(true, Ordering::Release);
         *self.arbiter_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
         let _ = self.inbox.send(InboxMsg::AttachArbiter(Arc::clone(&client)));
         self.caught_up();
         Ok(client)
+    }
+
+    pub(crate) fn has_arbiter(&self) -> bool {
+        self.arbiter_attached.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_external_lease_for_test(&self, lease: Option<ExternalGpuLease>) {
+        match lease {
+            Some(lease) => {
+                let _ = self.inbox.send(InboxMsg::CoreEvent(
+                    CoreEvent::ExternalArbiterConfigured { required: true },
+                ));
+                let _ = self.inbox.send(InboxMsg::CoreEvent(
+                    CoreEvent::ExternalLeaseGranted(lease),
+                ));
+            }
+            None => {
+                if let Some(active) = self.active_external_lease() {
+                    let _ = self.inbox.send(InboxMsg::CoreEvent(
+                        CoreEvent::ExternalLeaseReleased {
+                            lease_id: active.lease_id,
+                        },
+                    ));
+                }
+            }
+        }
+        self.caught_up();
     }
 
     pub(crate) fn active_external_lease(&self) -> Option<ExternalGpuLease> {
