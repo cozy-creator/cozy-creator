@@ -1361,9 +1361,15 @@ def used_mib() -> float:
     return float(out.splitlines()[0].strip())
 
 
-def gpu_processes() -> int:
-    out = subprocess.check_output(["nvidia-smi", "-i", "0", "--query-compute-apps=pid", "--format=csv,noheader"], text=True, timeout=10)
-    return len(out.split())
+def gpu_processes() -> dict:
+    """Each process on the GPU with its memory in MiB."""
+    out = subprocess.check_output(["nvidia-smi", "-i", "0", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"], text=True, timeout=10)
+    rows = [line.split(",") for line in out.splitlines() if "," in line]
+    return {pid.strip(): float(mib) if mib.strip().isdigit() else 0.0 for pid, mib in rows}
+
+
+# Cozy's own executor may stay on the GPU, idle and with little memory.
+IDLE = gpu_processes()
 
 
 class RestOfTheGpu:
@@ -1414,7 +1420,8 @@ class NvmlPeak:
         while not self._stop.is_set():
             try:
                 self.peak_mib = max(self.peak_mib, used_mib())
-                self.shared |= gpu_processes() > 1 + RestOfTheGpu.processes
+                now = gpu_processes()
+                self.shared |= len(now.keys() - IDLE.keys()) > 1 + RestOfTheGpu.processes or any(now.get(pid, 0.0) > mib + 64 for pid, mib in IDLE.items())
             except Exception:
                 pass
             self._stop.wait(self.interval)
