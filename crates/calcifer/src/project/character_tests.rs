@@ -223,6 +223,33 @@ async fn stage_character_with_looks(
     (api, project, raw, ids, [face1, face2])
 }
 
+/// The page shows it under the take (cl-1827).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_function_says_of_a_characters_sheets_is_in_their_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, ..) = stage_character_with_looks(root.path(), true).await;
+    let run: api::calcifer::Run = serde_json::from_value(json!({
+        "id": "run-1", "number": 101, "name": "", "kind": "call", "target": "_/character/prepare", "hub": "", "machine": "rental", "status": "completed", "cancel_requested": false,
+        "output": [], "created_at_ms": 1, "adjustments": [
+            {"field": "photos", "kind": "warn", "reason": "The face is small.", "source": "handler"},
+            {"field": "steps", "kind": "clamp", "requested": "90", "applied": "50", "reason": "At most 50.", "source": "policy"}
+        ]
+    })).unwrap();
+    project.folder.update_lock(|lock| {
+        let said = super::said_by(&run).iter().map(|said| format!("Actor: {said}")).collect();
+        lock.asset_mut("Actor", "image").versions[0].warnings = said;
+    }).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = format!("http://{}/v1/projects/{}", listener.local_addr().unwrap(), project.id);
+    let routes = super::routes(&api).with_state(api.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let state: api::calcifer::project::State = reqwest::get(&at).await.unwrap().json().await.unwrap();
+    let actor = state.assets.iter().find(|asset| asset.name == "Actor").unwrap();
+    let said: Vec<_> = actor.prefixes.iter().map(|take| take.said.as_slice()).collect();
+    assert_eq!(said, [&["The face is small.".to_owned()][..], &[], &[], &[]]);
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn character_discard_non_approved_take_undo_and_redo_are_atomic() {
     let root = tempfile::tempdir().unwrap();

@@ -2755,6 +2755,11 @@ mod tests {
             map_author_error(AuthorError::ChildCancelled { call_index: 3 }),
             ModelError::Execution(ref msg) if msg.contains("child operation 3 cancelled")
         ));
+        // The runtime tells a function's own no by this beginning (`cl-1827`).
+        assert!(matches!(
+            map_author_error(AuthorError::Refused("Describe the new Look.".into())),
+            ModelError::InvalidInput(ref no) if no == "request_refused: Describe the new Look."
+        ));
     }
 
     /// A GPU that wasn't given back after a call is no want of memory, and which memory was short survives a ladder's end.

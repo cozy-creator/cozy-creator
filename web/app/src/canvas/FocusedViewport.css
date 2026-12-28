@@ -118,6 +118,11 @@
 .focus-warnings-inner {
   padding: 0 0 6px;
 }
+.focus-said {
+  flex: none;
+  margin: 6px 0 0;
+  text-align: center;
+}
 .focus-heading > .tb {
   height: 44px;
   padding: 8px 14px;
