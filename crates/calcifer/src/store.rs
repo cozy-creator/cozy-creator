@@ -877,25 +877,17 @@ pub(crate) trait RunJournal {
     fn journal_served(&self, tx: &Transaction<'_>, name: &str) -> Result<bool>;
 
     /// Unsettled function runs by machine, how busy its GPUs are (Paul 11-11, cl-889): how many it accepted, and how many wait to
-    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run.
-    fn machine_load(&self) -> Result<std::collections::HashMap<String, (u32, u32)>> {
+    /// be sent or accepted. An install, a download, an update or a removal is no job; neither is a copied run. `stays`: without those that
+    /// are just being stopped.
+    fn machine_load(&self, stays: bool) -> Result<std::collections::HashMap<String, (u32, u32)>> {
         self.journal_read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT machine, SUM(state = 'accepted'), SUM(state <> 'accepted') FROM runs
-                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1) GROUP BY machine",
+                 WHERE state <> 'settled' AND machine IS NOT NULL AND kind = 'call' AND (?1 IS NULL OR owner=?1)
+                 AND NOT (?2 AND cancel_requested <> 0) GROUP BY machine",
             )?;
-            let rows = statement.query_map([self.journal_owner_id()], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            let rows = statement.query_map(params![self.journal_owner_id(), stays], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-    /// How many of the function runs `machine` accepted are being stopped.
-    fn stopping(&self, machine: &str) -> Result<u32> {
-        self.journal_read(|conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM runs WHERE machine = ?1 AND state = 'accepted' AND cancel_requested <> 0 AND kind = 'call' AND (?2 IS NULL OR owner=?2)",
-                params![machine, self.journal_owner_id()],
-                |r| r.get(0),
-            )?)
         })
     }
     /// How many runs `machine` has been sent and hasn't settled, an update's aside: its work going.
@@ -4183,7 +4175,8 @@ fn record(conn: &Connection, row: &RunRow) -> Result<Run> {
     })
 }
 
-fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
+/// How many GPUs the run that ended so had; none: none, or unknown.
+pub(crate) fn outcome_gpu_width(outcome: &v1::Outcome) -> Option<u32> {
     outcome.gpu_width.filter(|&w| w > 0).or_else(|| {
         let measured: serde_json::Value =
             serde_json::from_str(outcome.measurements.as_ref()?.get()).ok()?;

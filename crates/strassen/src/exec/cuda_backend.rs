@@ -2927,9 +2927,9 @@ impl LiveExecBackend {
         inv
     }
 
-    /// The bytes of `weight` after a GPU merge of its adapters.
+    /// The bytes of `weight` after a GPU merge of its adapters. Without `room` as on a card that has none for the product of the factors.
     #[cfg(feature = "cuda")]
-    pub fn merged_weight_bytes(&self, weight: &WeightRef) -> Result<Vec<u8>, ExecError> {
+    pub fn merged_weight_bytes(&self, weight: &WeightRef, room: bool) -> Result<Vec<u8>, ExecError> {
         let cuda = self
             .engine
             .cuda_inner()
@@ -2943,7 +2943,11 @@ impl LiveExecBackend {
         let loaded =
             load_weight_for_dma_ref(&self.host_weights, self.weight_source.as_deref(), weight)?;
         let staging = merge_staging(cuda, loaded.len())?;
-        ring.load(|ring| loaded.queue(cuda, ring, &mut None, &staging, 0))?;
+        let mut work = match &loaded {
+            LoadedWeightBytes::Spans { adapters: Some(merge), .. } if !room => Some(Arc::new(MergeWork::least_for(cuda, merge)?)),
+            _ => None,
+        };
+        ring.load(|ring| loaded.queue(cuda, ring, &mut work, &staging, 0))?;
         read_back(&staging, loaded.len(), cuda.copy_stream())
     }
 
@@ -11780,10 +11784,17 @@ impl CausalConvPlan {
     }
 }
 
+/// The card has no kernel for an [`OpKind::CausalConv3d`] of these shapes in `dtype`; whoever asked may have another type.
+#[cfg(any(feature = "cuda", test))]
+fn declined_causal_conv3d(node: &OpNode, dtype: DType) -> PlanError {
+    let kernel_id = if dtype == DType::Fp16 { "cudnn_conv3d_ndhwc_f16" } else { "cudnn_conv3d_ndhwc_bf16" };
+    PlanError::KernelDeclined { kernel_id: kernel_id.to_owned(), node_name: node.name.clone() }
+}
+
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
-    use crate::author::{CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
+    use crate::author::{AuthorError, CausalConv3d, CheckpointWeightStore, MemoryWeightResolver, Net, compile_plan_for};
     use crate::exec::planner::{HardwareBudget, compile_plan_ladder_prepared};
     use crate::kernels::SmArch;
 
@@ -11816,6 +11827,38 @@ mod workspace_query_tests {
             asked,
             vec![Some("cublasLtMatmulAlgoGetHeuristic".to_owned())]
         );
+    }
+
+    /// Whoever asks for a 3D convolution that cuDNN doesn't take in FP16 can tell that from any other error, and BF16 is still there.
+    #[test]
+    fn a_declined_causal_conv3d_says_so_and_plans_in_another_type() {
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let planned = |dtype| {
+            let mut r = MemoryWeightResolver::new();
+            for (key, shape) in [("conv.weight", vec![8, 8, 3, 3, 3]), ("conv.bias", vec![8])] {
+                match dtype {
+                    DType::Fp16 => r.insert_f16("model", key, shape).unwrap(),
+                    _ => r.insert_bf16("model", key, shape).unwrap(),
+                };
+            }
+            let x = TensorDesc::contiguous(vec![1, 5, 16, 16, 8], dtype);
+            let g = Net::record(&[("x", x)], &r, |net, x| Ok(net.causal_conv3d("conv", x[0], 8, [3, 3, 3], CausalConv3d::default())?.0)).unwrap();
+            compile_plan_ladder_prepared(&g, ExecTarget::Sm120, &budget, |node, _| match node.op {
+                OpKind::CausalConv3d { .. } if dtype == DType::Fp16 => Err(declined_causal_conv3d(node, dtype)),
+                _ => Ok(1 << 20),
+            })
+            .map(|_| ())
+        };
+        let declined = planned(DType::Fp16).unwrap_err();
+        assert!(matches!(&declined, PlanError::KernelDeclined { kernel_id, .. } if kernel_id == "cudnn_conv3d_ndhwc_f16"), "{declined}");
+        assert!(AuthorError::from(ExecError::from(declined)).is_declined());
+        planned(DType::Bf16).unwrap();
     }
 
     /// An F32 conv2d gets the arena's free bytes for more rows a strip, and the arena stays the size
@@ -13022,9 +13065,9 @@ impl LiveExecBackend {
             ) => {
                 let x = input(0, 5)?;
                 let given = (padding.before == FramesBefore::Given).then(|| input(1, 5)).transpose()?;
-                CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
-                    .map(|plan| plan.bytes() as u64)
-                    .ok_or_else(|| Error::Unsupported(format!("no kernel for a causal_conv3d on {:?} {}", x.shape, x.dtype)))
+                let plan = CausalConvPlan::new(cuda.ops(), x, given, *out_channels, *kernel, *stride, *padding, *keep, norm.as_ref().map(|norm| norm.groups))
+                    .ok_or_else(|| declined_causal_conv3d(node, x.dtype))?;
+                Ok(plan.bytes() as u64)
             }
             // The arm splits the slice into 256-aligned im2col and output halves; each holds at
             // least one output row strip.
@@ -17578,7 +17621,7 @@ impl LiveExecBackend {
                     let before = given.then(|| input_descs[1]);
                     let groups = norm.as_ref().map(|norm| norm.groups);
                     let plan = CausalConvPlan::new(ops, x, before, *out_channels, *kernel, *stride, *padding, *keep, groups)
-                        .ok_or_else(|| failed(Error::Unsupported("the loaded kernel library can't run this causal_conv3d".into())))?;
+                        .ok_or_else(|| declined_causal_conv3d(node, x.dtype))?;
                     let space = workspace_slice.filter(|space| space.len as usize >= plan.bytes()).ok_or_else(|| ExecError::Backend {
                         context: node.name.clone(),
                         detail: format!("causal_conv3d needs {} B of workspace", plan.bytes()),
@@ -17639,7 +17682,7 @@ impl LiveExecBackend {
                         .conv3d_ndhwc(x.dtype, read, turned, out, plan.input, *out_channels, [plan.taps, kh, kw], *stride, &part(plan.scratch), stream)
                         .map_err(failed)?;
                     if !ran {
-                        return Err(failed(Error::Unsupported("cuDNN declined a planned causal_conv3d".into())));
+                        return Err(declined_causal_conv3d(node, x.dtype).into());
                     }
 
                     let cv = cuda.conv_vae_ops().ok_or_else(|| failed(Error::Unsupported("the kernel library has no conv_vae ops".into())))?;

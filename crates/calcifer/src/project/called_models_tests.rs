@@ -49,7 +49,7 @@ fn a_rewrite_is_quoted_the_model_it_calls() {
 
         let goes = async |on: &[&str]| {
             let set: Vec<On> = on.iter().map(|name| On::Machine((*name).into())).collect();
-            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], v1::JobSize::default(), 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
+            let (chosen, offers, said, _) = super::run_on(&api, &set, hub, &package, "enhance", Some(&json!({"prompt": "a boat"})), &[], None, 1, 0, true, None, v1::Priority::Normal, 1, false, &[]).await;
             assert!(said.is_empty(), "{said:?}");
             let fetches: Vec<u64> = offers[0].iter().map(|offer| offer.fetch_bytes / GB).collect();
             (chosen.map(|(on, _)| on.to_string()).map_err(|refused| refused.code.clone()), fetches)
@@ -198,6 +198,17 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = ?1", [name]).unwrap(), 1);
         };
         let missed = |name: &str| super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == name).and_then(|row| row.no_room?.missed);
+        // The machine a run was just sent to ends, and its place in the queue is looked at before it's noted who asked for it.
+        let looks = tokio::spawn(api.machines.clone().place_runs());
+        let ends = async |name: &str, taken: Vec<(api::ids::RunId, api::calcifer::Event)>| {
+            let mut heard = api.calcifer.subscribe();
+            api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
+            for (run, event) in taken { api.calcifer.publish(&run, vec![event]); }
+            let left = async { while !matches!(heard.recv().await.unwrap().1, api::calcifer::Event::Waiting { reason, .. } if reason.contains("it on a new rental")) {} };
+            tokio::time::timeout(Duration::from_secs(60), left).await.unwrap_or_else(|_| panic!("nobody looked for {name}"));
+            // And again for each event it still had: none is left to make it look once it's noted.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
         // One that had served and stops: its prompt's rewrite is lost there, and the render isn't sent as it was typed.
         rental(&api, "served", 5, Some(1 << 40));
         project.folder.set_machines(&["rental".into(), "served".into()]).unwrap();
@@ -212,27 +223,29 @@ fn a_render_whose_rental_never_came_waits_as_before() {
                 super::as_written(State(api.clone()), Path((project.id.clone(), "Shot".into()))).await.unwrap_or_else(|refused| panic!("{:?}", refused.0));
                 until("its own model has no room", &|| held(&project) == ["This needs 6 GB of models, and rental has room for 2 GB."]).await;
             }
-            let waits = held(&project);
+            let (waits, unnoted) = (held(&project), api.calcifer.unnoted.lock().await);
             reached_by_nobody(name, n);
             project.folder.set_machines(&["rental".into(), name.into()]).unwrap();
             api.calcifer.machine_changed();
             until("it goes to the new one", &|| went(target, name)).await;
             assert_eq!((missed("Shot"), held(&project).len()), (None, 0));
             // A run's own driver can put it back before the machine's end gets to it.
-            if n == 2 { assert!(!store.requeue_machine(name, "it ended", &|_| None).unwrap().is_empty()); }
-            api.calcifer.machine_ended(name, "no rtx-a4000 x1 is on sale from any provider").unwrap();
-            api.machines.place_unplaced().await;
+            let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
+            assert_eq!(taken.is_empty(), n != 2);
+            ends(name, taken).await;
+            drop(unnoted);
             until("it waits as before", &|| missed("Shot").is_some()).await;
             assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
             assert_eq!(held(&project), waits);
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
         // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
+        let unnoted = api.calcifer.unnoted.lock().await;
         reached_by_nobody("for-boat-alone", 4);
         renders(&api, &project, json!({"names": ["Boat"], "on": ["for-boat-alone"], "no_enhance": true})).await;
         until("it goes there", &|| went("p-h3-image", "for-boat-alone")).await;
-        api.calcifer.machine_ended("for-boat-alone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
-        api.machines.place_unplaced().await;
+        ends("for-boat-alone", vec![]).await;
+        drop(unnoted);
         let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat").and_then(|row| Some(row.no_machine?.line));
         until("it waits too", &|| held(&project).len() == 2 && line().is_some()).await;
         assert_eq!(line().unwrap(), "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider. This computer has no GPU, and nothing measured says \
@@ -240,6 +253,7 @@ fn a_render_whose_rental_never_came_waits_as_before() {
         free(&api, 60);
         until("it's sent once there's room", &|| went("minimax-h3", "rental")).await;
         assert!(missed("Shot").is_none());
+        looks.abort();
         api.down().await.unwrap();
     });
 }

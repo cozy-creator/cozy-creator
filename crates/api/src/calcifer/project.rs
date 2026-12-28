@@ -988,6 +988,9 @@ pub struct VersionPrefix {
     /// A chat's: the GPU that answered had no room for all of it, and it isn't summed up, so the next answers can be slow.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub slow: bool,
+    /// A chat's: with more free RAM where it was answered it could get longer before it's summed up.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_of_ram: bool,
     /// A chat's: the functions its answer calls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<Called>,
@@ -1012,6 +1015,9 @@ pub struct VersionPrefix {
     /// A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face: Option<MainFile>,
+    /// What its run said of it, a line each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<String>,
     /// The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,

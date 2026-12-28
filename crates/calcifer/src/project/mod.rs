@@ -43,6 +43,8 @@ mod files_room_tests;
 #[cfg(test)]
 mod called_models_tests;
 #[cfg(test)]
+mod picture_size_tests;
+#[cfg(test)]
 mod video_timeline_tests;
 #[cfg(test)]
 mod web_seed_tests;
@@ -84,6 +86,8 @@ mod chat_work_tests;
 mod copied_tests;
 #[cfg(test)]
 mod newer_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -1282,6 +1286,7 @@ pub(crate) struct Landed<'a> {
 
 /// What's measured of a file: a picture's or video's size, a video's rate and frames, a picture's alpha, a sound's length.
 pub(crate) use folder::{File as Facts, Folder, sent_here};
+pub(crate) use tools::shape_of;
 
 /// What's measured of the picture, video or sound at `path`, as a project measures its files, with ffprobe (and ffmpeg, for a picture's
 /// alpha) from `tools`, else PATH's. None of anything else, or with no ffprobe here.
@@ -1317,6 +1322,11 @@ pub(crate) fn landed(project: &FsPath, made: &Landed, dest: &FsPath) -> Result<(
 /// Run `run`'s video in the project is `film`, or it has none. Any other listed as that goes, and so do `earlier`, if nothing else names them.
 pub(crate) fn only_film(project: &FsPath, run: &RunId, film: Option<&str>, earlier: Vec<String>) -> Result<(), Error> {
     Folder::at(&vault::resolve_path(project)?).only_film(run, film, earlier)
+}
+
+/// All that run `run` made in `project` goes, but what something else names, and what was drawn of it.
+pub(crate) fn drop_run(project: &FsPath, run: &RunId) -> Result<(), Error> {
+    Folder::at(&vault::resolve_path(project)?).drop_run(run)
 }
 
 /// The files a landed one took the place of go, if nothing else names them, once their run's record names the new one.
@@ -3223,6 +3233,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     summary: chat::summary(version),
                     unsummed: version.turn.as_ref().and_then(|turn| turn.unsummed.as_ref()).filter(|failed| !failed.stopped).map(|failed| failed.why.clone()),
                     slow: held.is_some_and(|held| chat::slow(held, version)),
+                    short_of_ram: version.turn.as_ref().and_then(|turn| turn.room).is_some_and(|room| room.short_of_ram),
                     calls: version.turn.as_ref().map(chat::Turn::called).unwrap_or_default(),
                     ended: version.turn.as_ref().map(|turn| turn.ended.clone()).unwrap_or_default(),
                     latents: version.files.get("latents").and_then(|sha256| lock.files.get(sha256)).filter(|file| file.stays()).map(|file| file.machine.clone()),
@@ -3231,6 +3242,7 @@ fn row(reading: &Reading, i: usize) -> Row {
                     main: main_file(folder, lock, version),
                     character_look: character_look_of(asset, version),
                     face: character_face(folder, lock, asset, version),
+                    said: version.warnings.iter().map(|line| line.strip_prefix(&format!("{}: ", asset.name)).unwrap_or(line).to_owned()).collect(),
                     aspect_ratio: version.fields.as_ref().and_then(|fields| fields.get("aspect_ratio")?.as_str()).map(str::to_owned),
                     from: cut_from(lock, version),
                     without: version.without.iter().map(folder::Without::said).collect(),
@@ -4683,6 +4695,30 @@ fn stop_at_machines(api: &Arc<Api>, project: &Project, name: &str) {
 
 /// `source` kept as a file of the project, in the lock.
 async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusal> {
+    keep_told(folder, source, &|_, _| {}, std::future::pending()).await
+}
+
+/// `keep_file` for somebody's project: a link's file has its row in the queue while it comes, and can be stopped there (cl-1761).
+async fn keep_for(api: &Api, project: &Project, source: &str) -> Result<folder::Kept, Refusal> {
+    if !folder::is_url(source) {
+        return keep_file(&project.folder, source).await;
+    }
+    let listed = api.calcifer.listed("local", Some(&project.located()), api::calcifer::OperationKind::Import, &file_in(source), 0);
+    let told = |done: u64, whole: Option<u64>| match whole {
+        Some(whole) => listed.sized(whole),
+        None => listed.moved(done),
+    };
+    keep_told(&project.folder, source, &told, listed.stopped()).await
+}
+
+/// What link `source` calls its file, else its host: never its query, which can hold a key.
+fn file_in(source: &str) -> String {
+    let rest = source.split_once("://").map_or(source, |(_, rest)| rest).split(['?', '#']).next().unwrap_or_default();
+    let host = rest.split('/').next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
+    rest.rsplit('/').find(|part| !part.is_empty()).filter(|_| rest.contains('/')).filter(|part| !part.contains('@')).unwrap_or(host).to_owned()
+}
+
+async fn keep_told(folder: &Folder, source: &str, told: folder::Told<'_>, stopped: impl Future<Output = ()>) -> Result<folder::Kept, Refusal> {
     // A file of the project's by the start of its hash, as `status` shows it: what lifting a take out of its asset names.
     let whole = written_hash(source).and_then(|hex| match folder.lock().ok()?.matching(&hex).as_slice() {
         [file] => Some(file.sha256.clone()),
@@ -4690,7 +4726,10 @@ async fn keep_file(folder: &Folder, source: &str) -> Result<folder::Kept, Refusa
     });
     let source = whole.as_deref().unwrap_or(source);
     let mut kept = match held_name(source)? {
-        None => folder.import(source).await.map_err(|why| import_failed(source, why))?,
+        None => folder.import(source, told, stopped).await.map_err(|why| match why {
+            Some(why) => import_failed(source, why),
+            None => Refusal(Error::new(Kind::Conflict, "import_stopped", format!("The download of {} was stopped.", file_in(source)))),
+        })?,
         Some(digest) => match crate::runs::files::held_for(&folder.dir, &digest) {
             Some(at) => tokio::task::block_in_place(|| folder.take_held(&at, &digest.to_string())).map_err(|why| import_failed(source, why))?,
             None => {
@@ -4891,7 +4930,7 @@ async fn import(
             return Err(Refusal(format::name_taken(&doc, &wanted)));
         }
     }
-    let kept = keep_file(folder, &asked.source).await?;
+    let kept = keep_for(&api, &project, &asked.source).await?;
     let landing = (folder.path(&kept.file.path), kept.file.sha256.clone(), kept.field);
     // Its answer is kept with it, in its transaction (cl-885).
     let answer = folder.act(|| {
@@ -5223,7 +5262,8 @@ async fn job_read(host: &Host, dir: &FsPath, key: String, on: Vec<On>, hub: &str
             let admitted = package.admitted().clone();
             let function = renderer.function.clone();
             let req = req.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
+            let pictures = asked.map(|(asking, _)| ::needs::pictures(&req, &|digest| asking.lock.measured(digest))).unwrap_or_default();
+            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req, &pictures))).await.ok()
         }
         None => None,
     };
@@ -7373,9 +7413,11 @@ impl Walk {
         }
         let code = error.cause.as_deref().unwrap_or(&error.code);
         let why = error.message.strip_prefix(name).unwrap_or(&error.message);
+        // Why a prompt couldn't be rewritten stands under its headline (cl-1799): two reasons aren't the same failure.
+        let under = error.remedy.as_deref().filter(|_| error.code == UNSENT).map(|under| format!("{why} {under}"));
         for on in &target.on {
             if let On::Machine(machine) = on {
-                self.fault(machine, code, why)?;
+                self.fault(machine, code, under.as_deref().unwrap_or(why))?;
             }
         }
         Ok(())
@@ -7928,6 +7970,7 @@ impl Walk {
                 let expected = bound.payload.get("plate").and_then(Value::as_str)
                     .ok_or_else(|| cannot(&name, "Missing source plate.".into()))?;
                 let access = vault::admit_work(&self.project).await?;
+                let _row = self.films(&name, "cutting the part that's rendered anew");
                 let plate = tokio::task::block_in_place(|| {
                     let _read = access.here();
                     video_timeline::clip(self.folder(), timeline, span, expected)
@@ -8453,6 +8496,12 @@ impl Walk {
             }
         };
         crate::private_io::diagnose(&self.folder().dir, || format!("{key} ({name}) sent to {}: run {}", run.machine.as_deref().unwrap_or("-"), run.number));
+        #[cfg(test)]
+        drop(self.host.api().calcifer.unnoted.lock().await);
+        // Kept before it's noted: from then on it can come back, and its box says what became of its machine (`Machines::never_came`).
+        if let Some(offer) = &offer {
+            self.host.placed(&self.project.id, &run.id, &offer.placed());
+        }
         // Lost with this computer's power, it is noted again at the next start (`owe_unsent`).
         self.folder().note_walk(|walk| match walk.pending.contains_key(key) {
             true => walk.sent_as(key, run.number),
@@ -8464,10 +8513,10 @@ impl Walk {
             return Ok(());
         }
         if let Some(offer) = offer {
-            self.host.placed(&self.project.id, &run.id, &offer.placed());
             self.host.quoted(&run.id, offer.quoted());
             self.project.walker.lock().expect("walker lock").sent.insert(job, offer);
         }
+        self.host.api().calcifer.noted();
         self.sync();
         crate::events::project_settled(&self.folder().dir);
         Ok(())
@@ -8829,7 +8878,9 @@ impl Walk {
             let video = run.output.iter().find(|file| file.name == "video" && file.index <= 1).and_then(|file| file.path.as_ref());
             let video = video.map(|path| vault::resolve_path(path)).transpose()?.filter(|file| file.is_file())
                 .ok_or_else(|| Error::new(Kind::Unavailable, "video_span", "The generated interval was not delivered locally."))?;
+            let row = self.films(&name, "putting the new part into the film");
             let digest = video_timeline::finish(folder, draft, span, video)?;
+            drop(row);
             (version.seams, version.shot) = (None, None);
             saved.insert("video".to_owned(), digest);
         }
@@ -9135,13 +9186,19 @@ impl Walk {
         let access = vault::admit_work(&self.project).await?;
         rendering.lock().expect("rendering lock").insert(rendered.clone(), 0.0);
         crate::events::project_settled(&folder.dir);
+        let row = self.films(&asset.name, "");
         // Gone with this walk, and the cut with it: the one that takes its place cuts the same film.
         let walk = Arc::new(());
         let walking = Arc::downgrade(&walk);
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
-            let _held = cutting.lock().expect("cutting lock");
+            // `ok` first: a poisoned lock's error holds the lock itself.
+            let _held = cutting.try_lock().ok().unwrap_or_else(|| {
+                row.stage("waiting for another video");
+                cutting.lock().expect("cutting lock")
+            });
+            row.begins();
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
             let told = move |done: f64| -> bool {
@@ -9149,6 +9206,7 @@ impl Walk {
                 if now.get(&rendered).is_none_or(|was| done - was >= 0.05) {
                     now.insert(rendered.clone(), done.min(1.0));
                     drop(now);
+                    row.share(done);
                     crate::events::project_settled(&dir);
                 }
                 walking.strong_count() > 0
@@ -9204,6 +9262,13 @@ impl Walk {
             self.say(Told::Warning { message: format!("{name} was cut without {piece}: {}. {}", inner(&answer), render_first(&piece, on)), name: None });
             without.push(folder::Without { piece, why, absent: false });
         }
+    }
+
+    /// Box `name`'s film is worked on by this computer's own ffmpeg, a row in its queue until what this returns is dropped (cl-1761).
+    fn films(&self, name: &str, stage: &str) -> crate::doing::Listed<Arc<crate::Calcifer>> {
+        let row = crate::doing::Listed::of(self.host.api().calcifer.clone(), "local", Some(&self.project.located()), api::calcifer::OperationKind::Edit, name, 0);
+        row.stage(stage);
+        row
     }
 
     /// Said once of a film at the root that couldn't be replaced: its version stands, and `film_follows` puts it there the next time it can.
@@ -9278,7 +9343,7 @@ impl Walk {
             self.say(Told::Said { message: format!("{}: downloading {}, which {which}.", asset.name, piece.asset), name: Some(asset.name.clone()) });
             let brought = match file.stays() && self.host.fetchable(&file.sha256, &file.machine).await {
                 true => self.host.fetch(&file.sha256, &file.machine).await,
-                false => self.host.pull_one(&self.project, &target.hub, file.clone()).await,
+                false => self.host.pull_one(&self.project, &target.hub, file.clone(), &piece.asset).await,
             };
             let Err(reason) = brought else { continue };
             let answer = changed.then(|| tools::unread(ffprobe, &piece.path)).flatten().map_or(String::new(), |answer| format!(" ({answer})"));
@@ -9446,11 +9511,12 @@ fn new_seed() -> u64 {
     u64::from(u32::from_le_bytes(seed) >> 1)
 }
 
-/// What a run's function said of its result (its `warnings`), and its machine's.
+/// What a run's function said of its result (its `warnings`, and what it warned of on the way), and its machine's.
 fn said_by(run: &Run) -> Vec<String> {
+    let warned = run.adjustments.iter().filter(|said| said.kind == "warn" && said.source == "handler").map(|said| said.reason.clone());
     let result = run.result.as_ref().and_then(|result| result["warnings"].as_array()).into_iter().flatten();
     let result = result.filter_map(|said| said.as_str().map(str::to_owned));
-    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).collect()
+    run.warnings.iter().map(|warning| warning.message.clone()).chain(result).chain(warned).collect()
 }
 
 fn find(doc: &Doc, name: &str) -> Result<usize, Error> {
@@ -9533,9 +9599,11 @@ pub(crate) fn taken_back(api: &Api, row: &crate::store::RunRow) -> bool {
     if row.started_at_ms.is_some() || made() {
         return false;
     }
+    // Let go before the project's own locks are taken.
+    let awaited = crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id);
     let project = || api.projects.now_open().into_iter().find(|project| project.id == row.owner).filter(|project| *project.walking.lock().expect("walking lock"));
     let sent = |walk: folder::WalkFile| walk.pending.values().any(|pending| pending.run == row.number && !pending.stopped);
-    crate::machines::lock(&api.calcifer.awaited).contains_key(&row.id) || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
+    awaited || project().is_some_and(|project| project.folder.walk_now().is_ok_and(sent))
 }
 
 /// Why a run ends that goes back to whoever asked for it (`taken_back`).
@@ -9586,7 +9654,11 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
             let admitted = read.admitted().clone();
             let function = function.to_owned();
             let payload = payload.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &payload))).await.ok()
+            let staged = api.calcifer.run_input_root(row).ok();
+            tokio::task::spawn_blocking(move || {
+                let shape = |digest: &str| shape_of(&staged.as_ref()?.join(digest.trim_start_matches("sha256:")));
+                Arc::new(admitted.cost(&function, &payload, &::needs::pictures(&payload, &shape)))
+            }).await.ok()
         }
         None => None,
     };
@@ -9641,20 +9713,12 @@ pub(crate) async fn queued_on(api: &Arc<Api>, set: &[On], row: &crate::store::Ru
 /// offers, a line for each machine that didn't answer, and whether a model was counted: one the Hub gives no size of in time is left
 /// out of a quote, as if it were there.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], size: v1::JobSize, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
+pub(crate) async fn run_on(api: &Arc<Api>, set: &[On], hub: &str, read: &Package, function: &str, request: Option<&Value>, chosen: &[v1::ModelChoice], cost: Option<Arc<::needs::Cost>>, goes: u32, gpus: u32, gpu: bool, files: Option<&[v1::InputFile]>, priority: v1::Priority, count: u32, update: bool, preferred_machines: &[String]) -> (Result<(On, Option<String>), Error>, Vec<Vec<Offer>>, Vec<String>, bool) {
     // Its models, for placement, and what its needs rules say `request` needs (cl-1103), as the release the run resolved says them.
     let made = chosen_models(chosen);
     let models = fit::checkpoints(api, hub, read, function, &made, request).await;
     let named = read.estimated(function);
-    let cost = match request {
-        Some(req) => {
-            let admitted = read.admitted().clone();
-            let function = function.to_owned();
-            let req = req.clone();
-            tokio::task::spawn_blocking(move || Arc::new(admitted.cost(&function, &req))).await.ok()
-        }
-        None => None,
-    };
+    let size = cost.as_ref().map(|cost| cost.size.clone()).unwrap_or_default();
     let files_bytes = files.map_or(0, |files| files_bytes(read, function, request.unwrap_or(&Value::Null), files.iter().map(|file| (file.media_type.as_str(), file.length))));
     let jobs: Vec<placement::Job> = (0..count.max(1))
         .map(|copy| placement::Job { key: copy.to_string(), target: named.clone(), function: named.clone(), models: models.clone(), size: size.clone(), goes, gpus, files_bytes, disk: None, gpu, priority, on: set.to_vec(), scope: None, source: None, cost: cost.clone(), preferred_machines: preferred_machines.to_vec(), rewrite: None, divider: None })

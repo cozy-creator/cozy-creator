@@ -2450,7 +2450,11 @@ bytes_per_s?: number | null,
 /**
  * The seconds its bytes still take at that rate, as its machine says.
  */
-eta_s?: number | null, started_at_ms: number,
+eta_s?: number | null,
+/**
+ * How much of it is done, 0 to 1, where that's not said in bytes.
+ */
+share?: number | null, started_at_ms: number,
 /**
  * When it was over (`MachineStatus::finished`).
  */
@@ -2459,6 +2463,10 @@ ended_at_ms?: number | null,
  * When a run last read the model that was removed.
  */
 used_ms?: number | null,
+/**
+ * It can be stopped (`DELETE /v1/operations/{id}`). One that runs wait on ends with them.
+ */
+stops?: boolean,
 /**
  * The runs waiting on it, by number: this computer's own runs, or those of `project`.
  */
@@ -2493,7 +2501,7 @@ display_label?: string, };
 /**
  * What an operation does. Every kind has its row in the page (`KINDS`, `panels/machines/activity.ts`), which doesn't compile without it.
  */
-export type OperationKind = "download" | "install" | "remove" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "other";
+export type OperationKind = "download" | "install" | "remove" | "clear" | "result" | "send" | "encrypt" | "decrypt" | "sync" | "publish" | "update" | "import" | "edit" | "dataset_pull" | "dataset_push" | "other";
 
 /**
  * `POST /v1/orgs/{org}/claim` (`{hub}`): the org is the caller's once a handle it lists shows
@@ -4603,6 +4611,10 @@ unsummed?: string | null,
  */
 slow?: boolean,
 /**
+ * A chat's: with more free RAM where it was answered it could get longer before it's summed up.
+ */
+short_of_ram?: boolean,
+/**
  * A chat's: the functions its answer calls.
  */
 calls?: Array<Called>,
@@ -4634,6 +4646,10 @@ character_look?: string | null,
  * A Character's: the face sheet for this version (including when inherited from an earlier Look/version).
  */
 face?: MainFile | null,
+/**
+ * What its run said of it, a line each.
+ */
+said?: Array<string>,
 /**
  * The shape its render asked for, `16:9`, whatever size its model made: what its box says of it. None: Auto, or no render's.
  */

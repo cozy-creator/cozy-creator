@@ -728,11 +728,11 @@ fn mount_h3_image_vae_and_meta(
 
     let (dit_lane, static_adaln_source, outlier_key_blocks, block_norm_weights) =
         mount_h3_image_dit_trunk(store, primary_ck, &mut cfg.dit, pruned_layout.as_ref())?;
-    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, dec_ck, &dec_comp_name, false)
+    let vae_decoder_dtype = mount_h3_vae_on_store(store, VAE_DECODER_SLOT, dec_ck, &dec_comp_name, H3DecoderMode::Image2d)
         .map_err(|e| ModelError::Weights(format!("mount 2D vae_decoder: {e}")))?;
     let vae_encoder_dtype = match encoder {
         Some((enc_ck, enc_comp)) => Some(
-            mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, enc_ck, &enc_comp, false)
+            mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, enc_ck, &enc_comp, H3DecoderMode::Image2d)
                 .map_err(|e| ModelError::Weights(format!("mount vae_encoder: {e}")))?,
         ),
         None => None,

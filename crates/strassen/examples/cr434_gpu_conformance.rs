@@ -60,7 +60,7 @@ use strassen::exec::{
     bake_nvfp4_weight_bytes, bake_weight_bytes, bind_cuda_plan, checked_diff_f32,
     checked_exact_bytes, checked_max_abs_diff_f32, compile_plan_ladder_prepared,
     compute_lora_set_digest, decode_fp8_rowwise_packed, decode_nvfp4_packed, digest_plan_layout,
-    encode_fp8_rowwise_packed, encode_nvfp4_packed, partition_schedule_into_segments,
+    encode_fp8_rowwise_packed, encode_int8_convrot_packed, encode_nvfp4_packed, partition_schedule_into_segments,
     with_request_cancellation,
 };
 #[cfg(feature = "cuda")]
@@ -8225,14 +8225,68 @@ fn merged_on_gpu(
     store: &Arc<CheckpointWeightStore>,
     weight: &WeightRef,
 ) -> Result<Vec<u8>, String> {
+    merged_on_gpu_with(engine, store, weight, true)
+}
+
+fn merged_on_gpu_with(
+    engine: &Arc<Engine>,
+    store: &Arc<CheckpointWeightStore>,
+    weight: &WeightRef,
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))] room: bool,
+) -> Result<Vec<u8>, String> {
     let mut backend = LiveExecBackend::new_cuda(Arc::clone(engine)).map_err(|e| e.to_string())?;
     backend.bind_weight_source(Arc::clone(store) as Arc<dyn WeightByteSource>);
     #[cfg(feature = "cuda")]
     return backend
-        .merged_weight_bytes(weight)
+        .merged_weight_bytes(weight, room)
         .map_err(|e| format!("GPU merge of {}: {e}", weight.key));
     #[cfg(not(feature = "cuda"))]
     Err(format!("GPU merge of {}: built without cuda", weight.key))
+}
+
+/// The card's merge draws the numbers of the processor's, so the bytes are the same. Only the order of the sums is another, which moves one
+/// in some hundred thousand.
+fn merged_alike(
+    engine: &Arc<Engine>,
+    store: &Arc<CheckpointWeightStore>,
+    set: &LoraSet,
+    base: &[u8],
+    spec: DenseWeightSpec,
+) -> Result<(), String> {
+    let weight = WeightRef::new("model", "proj.weight", base.len() as u64, spec.encoding);
+    let here = bake_weight_bytes(set, "proj", base, spec).map_err(|e| e.to_string())?;
+    let codes = spec.out_features * spec.in_features / if spec.encoding == WeightEncoding::NvFp4 { 2 } else { 1 };
+    for room in [true, false] {
+        let card = merged_on_gpu_with(engine, store, &weight, room)?;
+        let other = card[..codes].iter().zip(&here[..codes]).filter(|(a, b)| a != b).count();
+        if card.len() != here.len() || other > 2 + codes / 10_000 {
+            return Err(format!("{}, room {room}: {other} of {codes} bytes differ between the card's merge and the processor's", spec.encoding));
+        }
+    }
+    Ok(())
+}
+
+/// The same for weights as large as a model's, which the card merges in several launches, the last one short.
+fn large_weights_merged_alike(engine: &Arc<Engine>) -> Result<(), String> {
+    let (n, k, rank) = (1100usize, 4096usize, 4usize);
+    let wave = |len: usize, step: usize, size: f32| (0..len).map(|i| ((i * step % 8191) as f32 / 8191.0 - 0.5) * size).collect::<Vec<f32>>();
+    let plain = wave(n * k, 4099, 1.0);
+    // A change of about a hundredth of a step.
+    let layer = LoraLayerDelta::new("proj", k, n, rank, rank as f32, wave(rank * k, 31, 0.02), wave(n * rank, 17, 0.02), None, LoraFormat::StandardLora)
+        .map_err(|e| e.to_string())?;
+    let set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("weak", LoraFormat::StandardLora, 1.0, vec![layer])));
+    for (encoding, base) in [
+        (WeightEncoding::Int8, encode_int8_convrot_packed(&plain, n, k)),
+        (WeightEncoding::Fp8, encode_fp8_rowwise_packed(&plain, n, k)),
+        (WeightEncoding::NvFp4, encode_nvfp4_packed(&plain, n, k)),
+    ] {
+        let base = base.map_err(|e| e.to_string())?;
+        let store = Arc::new(CheckpointWeightStore::new());
+        store.insert_bytes("model", "proj.weight", [n, k], encoding, base.clone()).map_err(|e| e.to_string())?;
+        store.set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&set))).map_err(|e| e.to_string())?;
+        merged_alike(engine, &store, &set, &base, DenseWeightSpec::new(encoding, n, k))?;
+    }
+    Ok(())
 }
 
 fn case_14_int8_convrot_lora_and_dora_refusal(
@@ -8412,6 +8466,9 @@ fn case_14_int8_convrot_lora_and_dora_refusal(
     let valid_digest = store
         .set_adapters(AdapterOverlay::from_lora_set(Arc::clone(&lora_set)))
         .map_err(|e| format!("int8.convrot set_adapters failed: {e}"))?;
+
+    merged_alike(engine, &store, &lora_set, &packed_base, DenseWeightSpec::new(WeightEncoding::Int8, n, k))?;
+    large_weights_merged_alike(engine)?;
 
     // Run through `AuthorSession` with CUDA graphs ON on two distinct BF16 inputs.
     let mut sess = build_author_session(
@@ -8839,6 +8896,7 @@ fn case_16_fp8_nvfp4_lora(
             WeightEncoding::Fp8,
         ),
     )?;
+    merged_alike(engine, &fp8_store, &lora_set, &fp8_base, DenseWeightSpec::new(WeightEncoding::Fp8, n, k))?;
     let fp8_baked_deq =
         decode_fp8_rowwise_packed(&fp8_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let fp8_weight_diff = checked_diff_f32(&fp8_baked_deq, &fp8_oracle_w)?;
@@ -8983,6 +9041,7 @@ fn case_16_fp8_nvfp4_lora(
             WeightEncoding::NvFp4,
         ),
     )?;
+    merged_alike(engine, &nvfp4_store, &lora_set, &nvfp4_base, DenseWeightSpec::new(WeightEncoding::NvFp4, n, k))?;
     let nvfp4_baked_deq =
         decode_nvfp4_packed(&nvfp4_baked_bytes, n, k).map_err(|e| e.to_string())?;
     let nvfp4_weight_diff = checked_diff_f32(&nvfp4_baked_deq, &nvfp4_oracle_w)?;
@@ -9132,6 +9191,8 @@ fn case_16_fp8_nvfp4_lora(
         for row in 1..on {
             base_adv[row * ok] = 0.0625;
         }
+        // NVFP4 keeps the scale of the whole weight: no merged value gets larger than the weight's largest was.
+        base_adv[(on - 1) * ok + 2] = 1.0;
         let mut down_pos = vec![0.0_f32; ok];
         down_pos[1] = 1.0;
         let mut down_neg = vec![0.0_f32; ok];

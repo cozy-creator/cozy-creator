@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use super::{CROP, CropInput, CropRect, ask, invalid};
+use super::{CROP, CropInput, CropRect, ask, invalid, refused};
 use cozy_plugin_spec::StagedMedia;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,7 +85,7 @@ pub(super) fn crop_spec_for_head(
     bounds: [f64; 4],
 ) -> Result<HeadCropSpec> {
     if width == 0 || height == 0 || !bounds.iter().all(|v| (0.0..=1000.0).contains(v)) {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let w = f64::from(width);
     let h = f64::from(height);
@@ -99,7 +99,7 @@ pub(super) fn crop_spec_for_head(
     let head_w = right - left;
     let head_h = bottom - top;
     if head_w < HEAD_CROP_MIN_PX || head_h < HEAD_CROP_MIN_PX {
-        return Err(invalid("No usable face crop. Add a closer portrait."));
+        return Err(refused("No usable face crop. Add a closer portrait."));
     }
     let low_res = head_w < HEAD_CROP_WARN_PX || head_h < HEAD_CROP_WARN_PX;
     let pad = (head_w.max(head_h) * HEAD_CROP_PAD_RATIO).round();
@@ -174,7 +174,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     count: usize,
 ) -> Result<SelectedViews<O::Crop>> {
     if count == 0 {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let chosen = if count == 1 {
         Selection {
@@ -195,7 +195,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             .iter()
             .any(|n| *n > count)
     {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
 
     let mut located_people: BTreeMap<usize, usize> = BTreeMap::new();
@@ -207,7 +207,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     let face_found = ops.locate(chosen.face).await?;
     located_people.insert(chosen.face, face_found.people);
     if face_found.people != 1 {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let (face_w, face_h) = ops.photo_dims(chosen.face);
     let face_spec = crop_spec_for_head(face_w, face_h, face_found.head)?;
@@ -228,22 +228,18 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
     // 2. Optional expression picks (`chosen.neutral`, `chosen.smile`): degrade gracefully with a
     //    warning instead of aborting the whole workflow (`cr-712`).
     let mut seen_expr: Vec<usize> = vec![chosen.face];
-    for (role, index) in [("neutral", chosen.neutral), ("smile", chosen.smile)] {
+    for (face, index) in [("neutral", chosen.neutral), ("smiling", chosen.smile)] {
         if index == 0 || seen_expr.contains(&index) {
             continue;
         }
         seen_expr.push(index);
+        let unused = format!("Photo {index} couldn't be used for the {face} face, so the main photo of the face was.");
         ops.stage("Locating the face");
         let found = match ops.locate(index).await {
             Ok(h) => h,
-            Err(err) => {
+            Err(_) => {
                 ops.check_cancelled()?;
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };
@@ -251,36 +247,23 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
         if found.people != 1 {
             ops.warn(
                 "expression_photo",
-                format!(
-                    "Skipping optional {role} expression reference #{index} (expected 1 person, found {}); using the primary face reference.",
-                    found.people
-                ),
+                format!("Photo {index} wasn't used for the {face} face, as it shows {} people.", found.people),
             );
             continue;
         }
         let (pw, ph) = ops.photo_dims(index);
         let spec = match crop_spec_for_head(pw, ph, found.head) {
             Ok(s) => s,
-            Err(err) => {
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+            Err(_) => {
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };
         let crop = match ops.crop(index, spec.rect).await {
             Ok(c) => c,
-            Err(err) => {
+            Err(_) => {
                 ops.check_cancelled()?;
-                ops.warn(
-                    "expression_photo",
-                    format!(
-                        "Skipping optional {role} expression reference #{index} ({err}); using the primary face reference."
-                    ),
-                );
+                ops.warn("expression_photo", unused);
                 continue;
             }
         };
@@ -307,7 +290,7 @@ pub(super) async fn select_with<O: PhotoSelectOps>(
             }
         };
         if body_people != 1 {
-            return Err(invalid(ONE_PERSON));
+            return Err(refused(ONE_PERSON));
         }
     }
 
@@ -382,6 +365,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
             y: rect.y,
             width: rect.width,
             height: rect.height,
+            side: None,
         };
         self.req.spawn(CROP, region).await
     }
@@ -389,7 +373,7 @@ impl PhotoSelectOps for RequestPhotoOps<'_, '_> {
 
 pub(super) async fn select(req: &mut Request<'_>, count: usize) -> Result<Views> {
     if count == 0 {
-        return Err(invalid(ONE_PERSON));
+        return Err(refused(ONE_PERSON));
     }
     let sources = (0..count)
         .map(|i| req.staged_image(&format!("source-{i}")))

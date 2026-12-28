@@ -2,9 +2,9 @@ import { useQuery } from "@tanstack/react-query"
 import { machinesQuery } from "../../api/queries"
 import { useConnection } from "../../app/Connection"
 import type { ClientRun, Machine, Operation, OperationKind, Readied, Run } from "../../api/calcifer"
-import { incompleteFraction, leftWords, shown, span } from "../format"
+import { incompleteFraction, leftWords, percentOf, shown, span } from "../format"
 import { byteProgress, rateWords, runName as runLabel, settled, size, stageLine, target } from "../runs/words"
-import { holdWords } from "./words"
+import { endingWords, fetchesToStart, holdWords } from "./words"
 
 /** One thing a machine is doing, or Calcifer with it: an operation (`KINDS`), a run, a run of another project or of the open one while it's
  *  locked (`own`; its state alone), a locked project's run (`locked`: Calcifer says nothing more of it, cl-1130), a run another computer
@@ -16,7 +16,7 @@ export type Doing =
   | { kind: "other"; key: string; state: string; own?: boolean; locked?: boolean; gpus?: number[] }
   | { kind: "client"; key: string; other: ClientRun }
   | { kind: "hold"; key: string; words: string }
-  | { kind: "boot"; key: string; words: string }
+  | { kind: "boot"; key: string; name: string; words: string }
 
 /** Whether `machine` has more than one GPU. */
 export const isMultiGpu = (machine: Machine | undefined): boolean => (machine?.status?.gpus?.length ?? 0) > 1
@@ -213,7 +213,7 @@ export const packageWords = (pkg: string) => shown(pkg).replace(/^local\//, "")
 
 /** Every kind of operation in its row (cl-1761): its mark, its word, and what it's called to one who may not know what it's about. A kind
  *  that `OperationKind` gets has none until it's here, which the compiler says. */
-export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install"; word: string; nameless: string }> = {
+export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "install" | "work"; word: string; nameless: string }> = {
   download: { mark: "download", word: "Download", nameless: "A model" },
   install: { mark: "install", word: "Install", nameless: "A package" },
   result: { mark: "download", word: "Result", nameless: "Another project's result" },
@@ -224,6 +224,11 @@ export const KINDS: Record<OperationKind, { mark: "download" | "upload" | "insta
   publish: { mark: "upload", word: "Publishing", nameless: "A package" },
   update: { mark: "install", word: "Update", nameless: "Cozy" },
   remove: { mark: "install", word: "Removed", nameless: "A model" },
+  clear: { mark: "install", word: "Cleared", nameless: "Old results and caches" },
+  import: { mark: "download", word: "File", nameless: "Another project's file" },
+  dataset_pull: { mark: "download", word: "Dataset", nameless: "A dataset" },
+  dataset_push: { mark: "upload", word: "Dataset", nameless: "A dataset" },
+  edit: { mark: "work", word: "Video", nameless: "Another project's video" },
   other: { mark: "install", word: "Working", nameless: "This machine" },
 }
 
@@ -240,9 +245,11 @@ export function operationWords(operation: Operation): string {
   const { kind } = operation
   // One that's asked for by itself is for nobody else.
   const whom = operation.project || operation.unnamed ? ` · for ${waitersWords(operation)}` : ""
-  if (kind === "download") return fetchedWords(operation) + whom
+  // What no run waits for, as this computer's libraries, says what it's for.
+  if (kind === "download" && (whom || operation.runs.length)) return fetchedWords(operation) + whom
   if (kind === "install") return sentence(operation.stage || "installing") + whom
-  const moved = operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : ""
+  const share = operation.share == null ? "" : [`${percentOf(operation.share)}%`, operation.eta_s ? leftWords(operation.eta_s) : ""].filter(Boolean).join(" · ")
+  const moved = share || (operation.bytes_total || operation.bytes_done ? fetchedWords(operation) : "")
   return [moved, sentence(operation.stage ?? ""), kind === "send" && operation.subject ? "ahead of your render" : ""].filter(Boolean).join(" · ")
 }
 
@@ -278,6 +285,10 @@ export const waits = (run: Run) => run.status === "queued" || run.machine_state 
  *  this computer's own runs and that project's (another project's it only counts, and one naming another shown project's isn't here). */
 export const ownActivity = (machine: Machine | undefined, project: string | null | undefined) =>
   [...(machine?.operations ?? []), ...(machine?.status?.activity ?? [])].filter((operation) => !operation.project || operation.project === project)
+
+/** `machine` with the `files` this page is sending, if it's this computer's (cl-1761): Calcifer doesn't know of them, and they're no other's. */
+export const withFiles = (machine: Machine, files: readonly Operation[]): Machine =>
+  machine.kind === "local" && files.length ? { ...machine, operations: [...(machine.operations ?? []), ...files] } : machine
 
 /** Active (user-initiated / non-speculative) installs and downloads visible to `project`. */
 export const activeActivity = (machine: Machine | undefined, project: string | null | undefined) =>
@@ -487,7 +498,12 @@ export const working = (run: Run, on?: Operation) => run.started_at_ms != null &
  *  `project`'s too while it's `locked` (cl-1099), whose installs and downloads aren't shown. */
 export function doingOf(machine: Machine, project: string | null, locked = false): Doing[] {
   const activity = activeActivity(machine, locked ? null : project)
-  const booting: Doing[] = machine.state === "booting" ? [{ kind: "boot", key: "boot", words: machine.boot ?? "booting" }] : []
+  const booting: Doing[] =
+    machine.state === "booting"
+      ? [{ kind: "boot", key: "boot", name: "Starting up", words: fetchesToStart(machine) ? "" : (machine.boot ?? "booting") }]
+      : machine.state === "ending" && machine.kind === "rental"
+        ? [{ kind: "boot", key: "end", name: "Ending", words: endingWords(machine) }]
+        : []
   const operations: Doing[] = [...activity]
     .sort((a, b) => Number(a.kind === "download") - Number(b.kind === "download"))
     .map((operation) => ({ kind: "operation", key: operation.id, operation }))
@@ -620,7 +636,7 @@ export function fetchedWords(operation: Operation): string {
   return parts.join(" · ")
 }
 
-export const fractionOf = (operation: Operation) => incompleteFraction(operation.bytes_done, operation.bytes_total)
+export const fractionOf = (operation: Operation) => operation.share != null ? incompleteFraction(operation.share, 1) : incompleteFraction(operation.bytes_done, operation.bytes_total)
 
 /** What `run` waits on, kept by the machines' stream: a box says it while it waits. */
 export function useWaitsOn(run: Run | undefined): Operation | undefined {

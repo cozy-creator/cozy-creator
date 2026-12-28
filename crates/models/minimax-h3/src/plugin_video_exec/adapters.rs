@@ -546,10 +546,10 @@ pub(crate) fn mount_h3_video_slots(
         load_h3_block_norm_weights_from_store(store, "model", cfg.num_layers, cfg.hidden_size as usize);
 
     let video_enc_dtype =
-        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
+        mount_h3_vae_on_store(store, VAE_ENCODER_SLOT, Arc::clone(vae_ck), vae_comp_name, H3DecoderMode::Video3d)
             .map_err(|e| ModelError::Weights(format!("mount H3VaeEncoder: {e}")))?;
     let video_dec_dtype =
-        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name, true)
+        mount_h3_vae_on_store(store, VAE_DECODER_SLOT, Arc::clone(vae_ck), vae_comp_name, H3DecoderMode::Video3d)
             .map_err(|e| ModelError::Weights(format!("mount H3ViTDecoder: {e}")))?;
     let has_decoder_proj_in = store.contains(VAE_DECODER_SLOT, "decoder.proj_in.weight");
     let video_dec_comp = vae_ck

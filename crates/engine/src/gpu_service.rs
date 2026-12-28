@@ -543,9 +543,16 @@ fn declared_components(model: &serde_json::Value) -> Vec<String> {
 
 /// The parts of `grant`'s model its slot reads: those the run `asked` for (`model:part`), else those the package declares, else all.
 /// A text encoder's slot also takes a model that is only a `model`, as a single file (a GGUF) is imported.
+/// A model's own VAE may be whole (`vae`) where the package declares half of it, as the lanes of one model differ in that (cr-695).
 fn slot_parts(slot: &serde_json::Value, asked: &[String], grant: &ModelGrant) -> io::Result<Vec<String>> {
     let held = &grant.components;
-    let wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    let mut wanted = if asked.is_empty() { declared_components(slot) } else { asked.to_vec() };
+    // Not for a slot that reads only a VAE: any model's would do for it, and fail once it's downloaded.
+    if asked.is_empty() && wanted.len() > 1 && held.iter().any(|part| part == "vae") {
+        for half in wanted.iter_mut().filter(|part| matches!(part.as_str(), "vae_decoder" | "vae_encoder") && !held.contains(part)) {
+            *half = "vae".to_owned();
+        }
+    }
     let missing: Vec<&str> = wanted.iter().filter(|part| !held.contains(part)).map(String::as_str).collect();
     if missing.is_empty() && !held.is_empty() {
         return Ok(held.iter().filter(|part| wanted.is_empty() || wanted.contains(part)).cloned().collect());
@@ -12535,7 +12542,7 @@ mod option_b_pool_tests {
         let mut h3_rec = ltx_rec.clone();
         h3_rec.invocation.package = "_/minimax-h3".into();
         let h3_no_refs = pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens;
-        h3_rec.size = Some(api::machine::JobSize { values: Default::default(), refs: Some(2) });
+        h3_rec.size = Some(api::machine::JobSize { refs: Some(2), ..Default::default() });
         assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
         let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });

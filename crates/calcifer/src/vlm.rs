@@ -352,6 +352,8 @@ struct CalciferRunGuard {
     api: Arc<Api>,
     id: RunId,
     ended: bool,
+    /// Given up after its run is canceled.
+    _turn: Option<crate::enhance::Turn>,
 }
 
 impl Drop for CalciferRunGuard {
@@ -376,8 +378,8 @@ struct Asked {
 }
 
 impl Asked {
-    /// Awaits terminal completion and returns the settled run's JSON result document.
-    async fn result_value(mut self) -> Result<Value, Error> {
+    /// Awaits its run's end; an error if it failed.
+    async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
@@ -418,14 +420,14 @@ impl Asked {
                 said.unwrap_or_else(|| "VLM run failed on machine.".to_owned()),
             ));
         }
-        Ok(self.run.result.unwrap_or(Value::Null))
+        Ok(self.run)
     }
 
     /// Completed raw response text + `finish_reason` from the settled run result.
     async fn complete(self) -> Result<ChatCompletion, Error> {
-        let result = self.result_value().await?;
-        let raw_text = extract_qwen_result_text(Some(&result)).unwrap_or_default();
-        let finish_reason = extract_qwen_finish_reason(Some(&result));
+        let result = self.ended().await?.result;
+        let raw_text = extract_qwen_result_text(result.as_ref()).unwrap_or_default();
+        let finish_reason = extract_qwen_finish_reason(result.as_ref());
         Ok(ChatCompletion {
             raw_text,
             finish_reason,
@@ -707,7 +709,17 @@ pub(crate) async fn run_json_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Value, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line } = place;
+    Ok(run_call(api, place, target, input).await?.result.unwrap_or(Value::Null))
+}
+
+/// `run_json_call`, answered by its run, which has files too.
+pub(crate) async fn run_call(
+    api: &Arc<Api>,
+    place: crate::enhance::Place,
+    target: &str,
+    input: Map<String, Value>,
+) -> Result<Run, Error> {
+    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -731,9 +743,10 @@ pub(crate) async fn run_json_call(
             priority > ::api::machine::Priority::Batch,
             cancel,
             in_line,
+            turn,
         )
         .await?;
-        asked.result_value().await
+        asked.ended().await
     }
     .await;
     // A stop cancels it too (`vlm_routes::project_cancel_signal`), whichever is heard first.
@@ -795,9 +808,13 @@ async fn ask_calcifer_run(
         req.allow_rent,
         req.cancel,
         None,
+        None,
     )
     .await
 }
+
+/// What the key of each run begins with that Calcifer asks for by itself.
+pub(crate) const OWN_KEY: &str = "vlm-";
 
 #[allow(clippy::too_many_arguments)]
 async fn submit_internal_run(
@@ -816,6 +833,7 @@ async fn submit_internal_run(
     allow_rent: bool,
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
+    turn: Option<crate::enhance::Turn>,
 ) -> Result<Asked, Error> {
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
@@ -828,27 +846,13 @@ async fn submit_internal_run(
     if priority == ::api::machine::Priority::Batch {
         // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
         // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
-        // placement to already-ready, currently idle machines: what is being stopped there, as this box's last rewrite once its words
-        // changed, holds up nothing (cl-1766).
-        let stopping = |machine: &str| api.calcifer.each_store(|store| store.stopping(machine)).map_or(0, |held| held.iter().sum::<u32>());
-        let idle_ready: Vec<String> = api
-            .machines
-            .list(false)
-            .await
-            .map(|list| {
-                list.machines
-                    .into_iter()
-                    .filter(|m| m.state == ::api::calcifer::MachineState::Ready && (m.running == 0 || m.running <= stopping(&m.name)))
-                    .map(|m| m.name)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // placement to already-ready, currently idle machines.
         if effective_on.contains(&On::Any) {
             effective_on.clear();
         }
         // Of its project's machines, when it names none.
         effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
-        effective_on.retain(|on| matches!(on, On::Machine(name) if idle_ready.contains(name)));
+        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
         if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
@@ -894,13 +898,18 @@ async fn submit_internal_run(
         let mut tail = api.calcifer.subscribe();
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).expect("OS provides randomness");
-        let key = format!("vlm-{}", hex::encode(nonce));
+        let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
-        let (owner, ask) = (api.clone(), ask.clone());
+        let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
-            if !submitted.preparing { crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default()); }
-            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner };
+            #[cfg(test)]
+            drop(owner.calcifer.unnoted.lock().await);
+            if !submitted.preparing {
+                crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default());
+                owner.calcifer.noted();
+            }
+            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner, _turn: turn };
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));

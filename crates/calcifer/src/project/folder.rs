@@ -1097,6 +1097,11 @@ impl Take {
 }
 
 impl Lock {
+    /// The width and height of the file `sha256`, 0 where nothing measured it yet.
+    pub(super) fn measured(&self, sha256: &str) -> Option<(u64, u64)> {
+        self.files.get(sha256).map(|file| (file.width, file.height))
+    }
+
     /// The files whose hash starts with `prefix`.
     pub(crate) fn matching(&self, prefix: &str) -> Vec<&File> {
         let from = format!("sha256:{prefix}");
@@ -3413,6 +3418,24 @@ impl Folder {
         self.drop_unused(&gone)
     }
 
+    /// See `project::drop_run`.
+    pub(super) fn drop_run(&self, run: &api::ids::RunId) -> Result<(), Error> {
+        let its = |row: &RunFile| row.run_id.as_ref() == Some(run);
+        let mut gone = self.reading_walk(|walk| walk.walk.landing.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?;
+        gone.extend(self.reading_lock(|lock| lock.runs.iter().filter(|row| its(row)).map(|row| row.sha256.clone()).collect::<Vec<_>>())?);
+        if gone.is_empty() {
+            return Ok(());
+        }
+        self.act(|| {
+            self.update_walk(|walk| walk.walk.landing.retain(|row| !its(row)))?;
+            self.update_lock(|lock| lock.runs.retain(|row| !its(row)))
+        })?;
+        self.drop_unused(&gone)?;
+        let here = self.lock()?.files;
+        super::purge::forget_derived(&self.dir, &gone.into_iter().filter(|sha256| !here.contains_key(sha256)).collect(), &[]);
+        Ok(())
+    }
+
     /// An output its machine keeps, in the lock's table: its hash, which machine, and no file.
     pub(crate) fn stays(&self, sha256: &str, machine: &str, length: u64, name: &str) -> Result<(), Error> {
         self.update_lock(|lock| lock.away(sha256, machine, length, name, false))
@@ -3457,10 +3480,11 @@ impl Folder {
 
     /// The `http(s)` URL `source`, streamed directly into a `.part` file under `files/` with incremental SHA-256,
     /// its type read from its bytes, and recorded in the lock.
-    /// Err: why not. A client's own file comes held (`PUT /v1/files`), never by its path.
-    pub(crate) async fn import(&self, source: &str) -> Result<Kept, String> {
+    /// Err: why not, or None if `stopped` ended first: that ends only the download, so once all of it is here it's kept as any other.
+    /// A client's own file comes held (`PUT /v1/files`), never by its path.
+    pub(crate) async fn import(&self, source: &str, told: Told<'_>, stopped: impl Future<Output = ()>) -> Result<Kept, Option<String>> {
         if !is_url(source) {
-            return Err("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into());
+            return Err(Some("it isn't an uploaded file's sha256:<hex>, a file in this project, or an http(s) link".into()));
         }
         let files_dir = self.dir.join(FILES);
         let temp = tokio::task::spawn_blocking(move || -> std::io::Result<tempfile::NamedTempFile> {
@@ -3470,7 +3494,11 @@ impl Folder {
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-        let fetched = fetch_url_to_file(source, temp).await?;
+        let fetched = tokio::select! {
+            fetched = fetch_url_to_file(source, temp, told) => fetched?,
+            // What came goes with its file under way (`NamedTempFile`).
+            () = stopped => return Err(None),
+        };
         let folder = Self {
             dir: self.dir.clone(),
             tools: self.tools.clone(),
@@ -3486,6 +3514,7 @@ impl Folder {
         })
         .await
         .map_err(|e| e.to_string())?
+        .map_err(Some)
     }
 
     /// An import's bytes at `path`, written by `write` unless the project has them under any name, named in the lock.
@@ -3965,16 +3994,18 @@ struct Fetched {
 
 /// Streams `url` directly into `temp`, public addresses only at every hop, up to `URL_MOST`,
 /// computing incremental SHA-256.
-async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Result<Fetched, String> {
+async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile, told: Told<'_>) -> Result<Fetched, String> {
     use std::io::{Seek as _, SeekFrom, Write as _};
     let mut written: u64 = 0;
     let mut hasher = Sha256::new();
     let mut rehash = false;
+    let within = |length: u64| {
+        if length <= URL_MOST as u64 { return Ok(()); }
+        let detail = format!("it's larger than {}, the most Cozy downloads from a link, so download it yourself and import the file", crate::bytes(URL_MOST as f64));
+        Err(Refusal { code: Code::SOURCE_NOT_ALLOWED, detail })
+    };
     let mut sink = |at: u64, frame: &[u8]| {
-        if at.saturating_add(frame.len() as u64) > URL_MOST as u64 {
-            let detail = format!("it's larger than {}, the most Cozy downloads from a link, so download it yourself and import the file", crate::bytes(URL_MOST as f64));
-            return Err(Refusal { code: Code::SOURCE_NOT_ALLOWED, detail });
-        }
+        within(at.saturating_add(frame.len() as u64))?;
         let mut write_io = || -> std::io::Result<()> {
             let file = temp.as_file_mut();
             if at != written {
@@ -3999,11 +4030,12 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
             hasher.update(frame);
         }
         written = at + frame.len() as u64;
+        told(written, None);
         Ok(())
     };
     // Cl-1375: no whole-transfer 300 s `URL_LONGEST` cutoff; `tensorfs::fetch::get_link` already
     // bounds per-read silence (category a) and `URL_MOST` bounds size.
-    match tensorfs::fetch::get_link(url, &mut sink).await {
+    match tensorfs::fetch::get_link(url, &mut |whole| within(whole).map(|()| told(0, Some(whole))), &mut sink).await {
         // A refusal's first sentence says it; the rest is for whoever reads the policy.
         Err(refused) => {
             let why = refused.detail.split(". ").next().unwrap_or_default();
@@ -4015,6 +4047,9 @@ async fn fetch_url_to_file(url: &str, mut temp: tempfile::NamedTempFile) -> Resu
         }
     }
 }
+
+/// Told how much of a link's file is here, and how long it is once that's known.
+pub(crate) type Told<'a> = &'a (dyn Fn(u64, Option<u64>) + Sync);
 
 /// SHA-256 hex digest of an empty (0-byte) file.
 const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

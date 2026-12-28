@@ -63,6 +63,12 @@ export function viewedFailedVersion(node: NodeRecord): (VersionPrefix & { failur
   return found?.failure ? (found as VersionPrefix & { failure: ErrorBody }) : null
 }
 
+/** What a Character's view opens on: the failure somebody chose, or with no sheets to show the last one, which says why there are none. */
+export function failureInView(node: NodeRecord, sheets: boolean): (VersionPrefix & { failure: ErrorBody }) | null {
+  if (sheets || isDraftMode(node) || watched(node)) return viewedFailedVersion(node)
+  return viewedFailedVersion(node) ?? (takeScope(node).versions.filter(isFailedVersion).at(-1) as (VersionPrefix & { failure: ErrorBody }) | undefined) ?? null
+}
+
 /** Use the same take IDs for the rail, shortcuts and preview. A Look selects a pair
  * of files. Its approved take is independent of any other Look's approval, while failed
  * attempts stay attributed to their originating Look via `character_look`. */

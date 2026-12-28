@@ -519,7 +519,7 @@ impl Machines {
             self.local_row()?;
         }
         let rows = self.store().live_machines().map_err(internal)?;
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let mut machines = Vec::new();
         let listed = |r: &&MachineRow| r.state != MachineState::Ended && (here || r.kind != MachineKind::Local);
         for row in rows.iter().filter(listed) {
@@ -1140,18 +1140,35 @@ impl Machines {
         start.await.unwrap_or_else(|_| Err(Error::new(Kind::Internal, "machine_start_stopped", "Starting this computer's machine stopped unexpectedly.")))
     }
 
+    /// Takes what this computer's machine downloads for its graphics card: a row in the queue, as any download has (cl-1761), and its words.
+    pub(crate) fn for_the_card(self: &Arc<Self>) -> Arc<dyn Fn(Option<engine::ForTheCard>) + Send + Sync> {
+        let machines = Arc::downgrade(self);
+        let row = Mutex::new(None);
+        Arc::new(move |files: Option<engine::ForTheCard>| {
+            let Some(me) = machines.upgrade() else { return };
+            let mut row = lock(&row);
+            let Some(now) = &files else {
+                *row = None;
+                me.local.downloads.send_replace(None);
+                return me.calcifer.machine_changed();
+            };
+            let (name, what_for) = now.said();
+            if row.as_ref().is_none_or(|(listed, _)| *listed != name) {
+                let listed = crate::doing::Listed::of(me.calcifer.clone(), "local", None, wire::OperationKind::Download, name, now.total);
+                listed.stage(what_for);
+                *row = Some((name, listed));
+            }
+            if let Some((_, listed)) = &*row { listed.moved(now.done); }
+            me.local.downloads.send_replace(files);
+        })
+    }
+
     async fn start_local(self: &Arc<Self>) -> Result<(), Error> {
         if self.local_runs() {
             return Ok(());
         }
         let key = self.owner_key()?;
-        let machines = Arc::downgrade(self);
-        let downloads = Arc::new(move |words| {
-            if let Some(me) = machines.upgrade() {
-                me.local.downloads.send_replace(words);
-                me.calcifer.machine_changed();
-            }
-        });
+        let downloads = self.for_the_card();
         let starts = self.local.in_process().is_none();
         let started = self
             .local
@@ -1773,10 +1790,21 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
+    /// Whether `name` is ready and runs nothing. What it's just stopping doesn't count (cl-1766): one look at the runs says both, or one
+    /// that ends between two would count as work.
+    pub(crate) fn idle(&self, name: &str) -> bool {
+        let picture = || {
+            let row = self.store().machine(name).map_err(internal)?;
+            let load = self.calcifer.machine_load(true).map_err(internal)?;
+            row.map(|row| self.picture_for_with_load(&row, &[], &load)).transpose()
+        };
+        picture().ok().flatten().is_some_and(|machine| machine.state == MachineState::Ready && machine.running == 0)
+    }
+
     /// The machine, its installs and downloads naming those of `projects`' own runs that wait on each: never another project's, nor a
     /// locked one's, which are counted (`operation`).
     pub(crate) fn picture_for(&self, row: &MachineRow, projects: &[String]) -> Result<Machine, Error> {
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         self.picture_for_with_load(row, projects, &load)
     }
 
@@ -1856,7 +1884,7 @@ impl Machines {
             machine.attempt = seen.attempt;
         }
         if row.kind == MachineKind::Local {
-            let words = self.local.downloads.borrow().clone();
+            let words = self.local.downloads.borrow().as_ref().map(ToString::to_string);
             if words.is_some() || lock(&self.local.start).is_some() {
                 (machine.state, machine.boot) = (MachineState::Booting, words);
             }
@@ -2129,8 +2157,8 @@ impl Machines {
         Some(wire::Operation {
             id:operation.id.clone(),kind:wire::OperationKind::of(&operation.kind),subject:operation.subject.clone(),release:operation.release.clone(),
             components:operation.components.clone(),lane:operation.lane.clone(),stage:operation.stage.clone(),bytes_done:operation.bytes_done,bytes_total:operation.bytes_total,
-            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,
-            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),runs,names,unnamed,project,speculative,label,display_label,
+            bytes_here:operation.bytes_here,bytes_per_s:Some(operation.bytes_per_s).filter(|rate|*rate>=1.0),eta_s:operation.eta_s,share:None,
+            started_at_ms:operation.started_at_unix_ms,ended_at_ms:Some(operation.ended_at_unix_ms).filter(|at|*at>0),used_ms:Some(operation.used_ms).filter(|at|*at>0),stops:false,runs,names,unnamed,project,speculative,label,display_label,
         })
     }
 
@@ -2839,7 +2867,7 @@ impl Machines {
 
     /// Places each job of Calcifer's queue, now, whenever one is created or returns to it, and whenever a machine appears, is
     /// ready, or answers again.
-    async fn place_runs(self: Arc<Self>) {
+    pub(crate) async fn place_runs(self: Arc<Self>) {
         let mut events = self.calcifer.subscribe();
         loop {
             {
@@ -2967,7 +2995,7 @@ impl Machines {
     /// memory is capped: as in the render set, it runs only what names it (cl-920).
     fn fitting(&self, gpus: u32) -> Result<Option<String>, Error> {
         let store = self.store();
-        let load = self.calcifer.machine_load().map_err(internal)?;
+        let load = self.calcifer.machine_load(false).map_err(internal)?;
         let queues: Vec<(String, Vec<v1::Queued>)> =
             lock(&self.seen).iter().filter_map(|(name, seen)| Some((name.clone(), seen.frame.as_ref()?.queue.clone()?))).collect();
         let others: HashMap<String, u32> =

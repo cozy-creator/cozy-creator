@@ -13,7 +13,7 @@
 
 use std::f64::consts::FRAC_PI_2;
 #[cfg(feature = "ffmpeg")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "ffmpeg")]
 use std::ffi::{OsStr, OsString};
 #[cfg(feature = "ffmpeg")]
@@ -2387,6 +2387,36 @@ impl Mp4Reader {
         start_frame: usize,
         max_frames: Option<usize>,
     ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
+        let select = match max_frames {
+            _ if start_frame == 0 => None,
+            Some(n) => {
+                let end_incl = start_frame
+                    .checked_add(n)
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| {
+                        MediaError::Geometry(format!(
+                            "start_frame ({start_frame}) + max_frames ({n}) overflow"
+                        ))
+                    })?;
+                Some(format!("between(n\\,{start_frame}\\,{end_incl})"))
+            }
+            None => Some(format!("gte(n\\,{start_frame})")),
+        };
+        Self::read_selected_frames_rgb8(path, select, max_frames)
+    }
+
+    /// The frames of `path` with these numbers, in the order they're shown. One past its end is left out.
+    pub fn read_video_frames_at(path: &Path, frames: &BTreeSet<usize>) -> Result<DecodedVideoRgb8> {
+        let each: Vec<String> = frames.iter().map(|frame| format!("eq(n\\,{frame})")).collect();
+        Self::read_selected_frames_rgb8(path, Some(each.join("+")), Some(frames.len())).map(|(_, frames)| frames)
+    }
+
+    /// The frames that ffmpeg's `select` takes, all without it, up to `max_frames`.
+    fn read_selected_frames_rgb8(
+        path: &Path,
+        select: Option<String>,
+        max_frames: Option<usize>,
+    ) -> Result<(Mp4Probe, DecodedVideoRgb8)> {
         let (mut probe, non_square_sar, _) = Self::probe_internal(path)?;
         if max_frames == Some(0) {
             let (width, height) = (probe.width, probe.height);
@@ -2414,22 +2444,8 @@ impl Mp4Reader {
         if probe.color_space.is_none() {
             vf_parts.push(format!("setparams=colorspace={}", probe.untagged_colors()));
         }
-        if start_frame > 0 {
-            let end_expr = match max_frames {
-                Some(n) => {
-                    let end_incl = start_frame
-                        .checked_add(n)
-                        .and_then(|v| v.checked_sub(1))
-                        .ok_or_else(|| {
-                            MediaError::Geometry(format!(
-                                "start_frame ({start_frame}) + max_frames ({n}) overflow"
-                            ))
-                        })?;
-                    format!("between(n\\,{start_frame}\\,{end_incl})")
-                }
-                None => format!("gte(n\\,{start_frame})"),
-            };
-            vf_parts.push(format!("select='{end_expr}'"));
+        if let Some(select) = select {
+            vf_parts.push(format!("select='{select}'"));
         }
         if non_square_sar {
             vf_parts.push(format!(
@@ -2441,9 +2457,7 @@ impl Mp4Reader {
             cmd.args(["-vf", &vf_parts.join(",")]);
         }
         cmd.args(ffmpeg_passthrough_args());
-        if start_frame == 0
-            && let Some(n) = max_frames
-        {
+        if let Some(n) = max_frames {
             cmd.args(["-frames:v", &n.to_string()]);
         }
         cmd.args([
@@ -3714,5 +3728,29 @@ mod tests {
             px(80, crop.height - 1)
         );
         assert!(!reader.read_next_frame_into(&mut out).unwrap());
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn frames_read_by_their_numbers_are_those_frames() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let made = Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x48:r=24:d=2", "-g", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(&clip)
+            .status();
+        assert!(made.unwrap().success());
+        let all = Mp4Reader::read_video_frames_rgb8(&clip, 0, None).unwrap();
+        assert_eq!(all.frame_count, 48);
+        let some = Mp4Reader::read_video_frames_at(&clip, &BTreeSet::from([31, 0, 7, 47, 48])).unwrap();
+        assert_eq!(some.frame_count, 4);
+        for (at, frame) in [0, 7, 31, 47].into_iter().enumerate() {
+            assert!(some.frame(at) == all.frame(frame), "frame {frame}");
+        }
+        let part = Mp4Reader::read_video_frames_rgb8(&clip, 5, Some(3)).unwrap();
+        assert!((0..3).all(|at| part.frame(at) == all.frame(5 + at)) && part.frame_count == 3);
     }
 }

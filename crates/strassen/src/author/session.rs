@@ -656,7 +656,7 @@ pub struct AuthorSession {
     recorded_lm_graphs: HashMap<LmBucketKey, Arc<RecordedLmGraph>>,
     pub(crate) expert_fit: ExpertFit,
     /// How many tokens a conversation can have here, by the model that reads it (`llm::room_of`).
-    lm_rooms: HashMap<LmRoomKey, usize>,
+    lm_rooms: HashMap<LmRoomKey, (usize, bool)>,
     executed_kernels: BTreeSet<String>,
     recorded_telemetry_plans: HashSet<(GraphFingerprint, ResidencyMode)>,
     peak_plan_vram_bytes: u64,
@@ -1223,14 +1223,14 @@ impl AuthorSession {
         self.recorded_lm_graphs.insert(key, graph);
     }
 
-    pub(crate) fn lm_rooms(&mut self) -> &mut HashMap<LmRoomKey, usize> {
+    pub(crate) fn lm_rooms(&mut self) -> &mut HashMap<LmRoomKey, (usize, bool)> {
         &mut self.lm_rooms
     }
 
     /// What a run of `graph` takes of the card beside its inputs: with every weight it reads there and those of the model's draft `head`,
     /// but only the fewest experts that a growing chat leaves there if `ram` bytes can hold the others, and with as few weights at a
-    /// time as it can run with. The experts that are there now change nothing.
-    pub(crate) fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<(u64, u64)> {
+    /// time as it can run with. Last, the first with RAM for all of the others. Those that are there now change nothing.
+    pub(crate) fn step_bytes(&self, graph: &OpGraph, head: Option<&OpGraph>, ram: u64) -> AuthorResult<[u64; 3]> {
         let layers = if self.spec.expert_slots.is_some() { Vec::new() } else { self.experts_that_can_leave(graph) };
         let all = (!layers.is_empty()).then(|| graph.clone().with_all_experts());
         let graph = all.as_ref().unwrap_or(graph);
@@ -1241,16 +1241,18 @@ impl AuthorSession {
         };
         let first = PlanSearchPolicy { max_candidates: 1, ..PlanSearchPolicy::default() };
         let ladder = compile_plan_for_with_policy(graph, &self.backend, &open, first)?;
-        let mut whole = ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes);
+        let mut whole = [ladder.primary().map_or(ladder.min_floor_bytes, |plan| plan.peak_total_vram_bytes); 2];
         if !layers.is_empty() {
-            whole = ExpertFit::of(layers, self.weights_revision_pair()).with_fewest(whole, ram);
+            let experts = ExpertFit::of(layers, self.weights_revision_pair());
+            whole = [ram, u64::MAX].map(|ram| experts.with_fewest(whole[0], ram));
         }
         if let Some(head) = head {
             let here = graph.weight_bytes(true);
             let more = head.weight_bytes(true).into_iter().filter(|(key, _)| !here.contains_key(key));
-            whole += more.map(|(_, bytes)| bytes).sum::<u64>();
+            let more = more.map(|(_, bytes)| bytes).sum::<u64>();
+            whole = whole.map(|bytes| bytes + more);
         }
-        Ok((whole, ladder.min_floor_bytes))
+        Ok([whole[0], ladder.min_floor_bytes, whole[1]])
     }
 
     /// Unique non-marker kernel IDs executed across plans in this session (host telemetry only).
@@ -2840,14 +2842,16 @@ mod tests {
             let now = whole.clone().with_expert_slots(SlotLayers::every(slots)).unwrap();
             assert_eq!(s.step_bytes(&now, None, u64::MAX).unwrap(), first, "with {slots} on the card");
         }
-        assert!(s.step_bytes(&whole, None, 0).unwrap().0 > first.0, "without RAM for them all experts stay on the card");
+        let without_ram = s.step_bytes(&whole, None, 0).unwrap();
+        assert!(without_ram[0] > first[0], "without RAM for them all experts stay on the card");
+        assert_eq!((without_ram[2], first[2]), (first[0], first[0]), "with it they don't");
         let (table, stride) = (1536, 131_040);
         let head = whole.clone().with_expert_slots(SlotLayers::every(8)).unwrap();
         for (head, more) in [(&whole, 0), (&head, table + 8 * stride)] {
-            assert_eq!(s.step_bytes(&whole, Some(head), u64::MAX).unwrap(), (first.0 + more, first.1), "what both read counts once");
+            assert_eq!(s.step_bytes(&whole, Some(head), u64::MAX).unwrap(), [first[0] + more, first[1], first[0] + more], "what both read counts once");
         }
         s.bound_slot_adapter_digests.insert("model".into(), [1; 32]);
-        let (adapted, _) = s.step_bytes(&whole, None, u64::MAX).unwrap();
+        let [adapted, ..] = s.step_bytes(&whole, None, u64::MAX).unwrap();
         let all = whole.pinned_weight_bytes;
         assert!((all..all + (8 << 20)).contains(&adapted), "adapted experts stay, and count once: {adapted} for {all}");
     }

@@ -2,6 +2,7 @@ import { type ClipboardEvent, type ReactNode, useEffect, useLayoutEffect, useMem
 import { useConnection } from "../app/Connection"
 import type { Called, ErrorBody, MessageNow, Question, Returned, RunEvent, SummaryNow, SumNow, ToolField } from "../api/calcifer"
 import { holdThinking } from "../api/events"
+import { plain } from "../panels/common"
 import { follow } from "../panels/follow"
 import { settled } from "../panels/runs/words"
 import { CopyButton } from "../ui/Copyable"
@@ -38,12 +39,14 @@ const CUT: Record<string, string> = {
   memory: "The GPU ran out of memory here. Ask it to go on, or first close what else uses the GPU.",
 }
 
-/** What turn `id`'s run thinks before it answers, as it comes. Heard to the run's end: its answer comes on another stream, which can be ahead. */
-function useThinking(id: string | undefined, run: number | undefined): string | undefined {
+/** What turn `id`'s run thinks before it answers, as it comes, and what it last warned of, such as why it's slow. Heard to the run's
+ *  end: its answer comes on another stream, which can be ahead. */
+function useThinking(id: string | undefined, run: number | undefined): { thinking?: string; warning?: string } {
   const { client } = useConnection()
   const store = useCanvasStore()
   const project = store.projectId
   const [, heard] = useState(0)
+  const [warned, setWarned] = useState<{ id: string; warning: string }>()
   useEffect(() => {
     if (!id || run === undefined || !project) return
     const stop = new AbortController()
@@ -72,6 +75,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
         try { event = JSON.parse(data) as RunEvent } catch { return }
         if ("sequence_number" in event) after = Math.max(after, event.sequence_number)
         if (event.type === "run.completed" || event.type === "run.failed" || event.type === "run.canceled") ended = true
+        if (event.type === "run.log" && event.level === "warning") setWarned({ id, warning: plain(event.text) })
         if (event.type !== "reasoning_text.delta") return
         if (event.attempt !== attempt) {
           attempt = event.attempt
@@ -90,7 +94,7 @@ function useThinking(id: string | undefined, run: number | undefined): string | 
       if (timer !== undefined) keep()
     }
   }, [client, store, project, id, run])
-  return id ? store.thoughtOf(id) : undefined
+  return { thinking: id && store.thoughtOf(id), warning: warned?.id === id ? warned?.warning : undefined }
 }
 
 /** `words` laid out as JSON when they are, else as they are. */
@@ -177,9 +181,9 @@ function Aside({ line, text, live, summary, children }: { line: string; text: st
 }
 
 /** Where the model stops reading older messages, what it reads instead, and the files in them it doesn't see any more. */
-function Summary({ text, unseen = [] }: SummaryNow) {
+function Summary({ text, unseen = [], shortOfRam }: SummaryNow & { shortOfRam?: boolean }) {
   const files = unseen.length === 1 ? `one ${unseen[0]!.kind}` : unseen.every((file) => file.kind === unseen[0]!.kind) ? `${unseen.length} ${unseen[0]?.kind}s` : `${unseen.length} files`
-  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}`
+  const line = `From here the model reads a summary of the older messages${unseen.length ? `, and no longer sees ${files}` : ""}${shortOfRam ? ", as there was too little free RAM for a longer conversation" : ""}`
   return (
     <Aside line={line} text={text} summary>
       {unseen.length > 0 && (
@@ -194,12 +198,12 @@ function Summary({ text, unseen = [] }: SummaryNow) {
 const wordsIn = new Intl.Segmenter(undefined, { granularity: "word" })
 
 /** Older messages being summed up, with how much of that is written. */
-function SummingUp({ view, sum, children }: { view: NodeRecord; sum: SumNow; children?: ReactNode }) {
+function SummingUp({ view, sum, shortOfRam, children }: { view: NodeRecord; sum: SumNow; shortOfRam?: boolean; children?: ReactNode }) {
   const written = useWords(view, sum.run ?? undefined)
   const count = useMemo(() => [...wordsIn.segment(written ?? "")].filter((part) => part.isWordLike).length, [written])
   return (
     <p className="chat-note" data-summing>
-      Summing up the older messages to fit the model…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
+      Summing up the older messages{shortOfRam ? ", as there's too little free RAM for a longer conversation" : " to fit the model"}…{count > 0 && ` ${count} ${count === 1 ? "word" : "words"} so far.`}
       {children}
     </p>
   )
@@ -273,7 +277,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
   if (spoken.current.id !== live?.id) spoken.current = { id: live?.id }
   if (now !== undefined) spoken.current.words = now
   const words = spoken.current.words
-  const thinking = useThinking(live?.id, live?.run)
+  const { thinking, warning } = useThinking(live?.id, live?.run)
 
   // What has landed is its version's from here.
   useEffect(() => {
@@ -464,6 +468,7 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const answer = turn === live ? words : turn.answer
           const thought = turn === live ? thinking : store.thoughtOf(turn.id)
           const own = turn.calls?.filter((call) => call.own) ?? []
+          const before = turns.find((other) => other.id === turn.after)
           const theirs = turn.calls?.filter((call) => !call.own) ?? []
           const working = work?.answer === turn.id ? work : undefined
           let question = index
@@ -471,8 +476,8 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
           const goesOn = index + 1 < said.length && wentOn(said[index + 1]!)
           return (
             <article key={turn.id} className="chat-turn" data-turn={turn.id} data-version={turn.number} data-went-on={wentOn(turn) || undefined} data-writing={turn === live || undefined}>
-              {turn.summary && <Summary {...turn.summary} />}
-              {turn.asked?.returned?.length ? <Returns calls={turns.find((other) => other.id === turn.after)?.calls} returned={turn.asked.returned} /> : null}
+              {turn.summary && <Summary {...turn.summary} shortOfRam={before?.shortOfRam} />}
+              {turn.asked?.returned?.length ? <Returns calls={before?.calls} returned={turn.asked.returned} /> : null}
               {turn.asked && (turn.asked.text.trim() || turn.asked.files?.length) ? <Asked name={name} asked={turn.asked} /> : null}
               <div className="chat-answer">
                 {thought && <Aside line={turn === live && !answer ? "Thinking…" : "Thoughts"} text={thought} live={turn === live && !answer} />}
@@ -485,13 +490,14 @@ export function ChatCard({ name, view, field, status }: { name: string; view: No
                   if (editing) leaveEdit()
                   store.ask(name, "", turn, undefined, returned)
                 } : undefined} />}
-                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && !answer && !thought && (stopping ? <p className="chat-note">Stopping…</p> : turn.waits ? <p className="chat-note">It's sent once a machine is up.</p> : turn.summing ? <SummingUp view={view} sum={turn.summing} shortOfRam={before?.shortOfRam} /> : turn.run === undefined ? <p className="chat-note">Waiting…</p> : <RunFace view={view} name={name} number={turn.run} whole above />)}
+                {turn === live && warning && <p className="chat-note" role="status">{warning}</p>}
                 {turn !== live && turn.number === undefined && !turn.failure && <p className="chat-note">This wasn't answered.</p>}
                 {turn.absent && <p className="chat-note">This answer isn't on this computer.</p>}
                 {turn.failure && <Failed name={name} failure={turn.failure} />}
                 {turn.cut && <p className="chat-note">{CUT[turn.cut]}{turn.cut === "stopped" && !turn.ended && turn === last && !work && wentOn(turn) && goOn(turn.after!)}</p>}
                 {sum?.answer === turn.id && (
-                  <SummingUp view={view} sum={sum}>
+                  <SummingUp view={view} sum={sum} shortOfRam={turn.shortOfRam}>
                     <button type="button" className="tb canvas-control" title="Stop summing up" disabled={ending === turn.id} onClick={() => endWork(turn.id)}><Icon name="stop" />Stop</button>
                   </SummingUp>
                 )}

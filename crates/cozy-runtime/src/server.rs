@@ -7332,6 +7332,10 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 message: msg.clone(),
             }
         }
+        Error::Config(ref msg) if msg.starts_with(strassen::AuthorError::REFUSED) => InvokeError::Categorized {
+            code: strassen::AuthorError::REFUSED,
+            message: msg.trim_start_matches(strassen::AuthorError::REFUSED).trim_start_matches(": ").to_owned(),
+        },
         Error::Config(ref msg) if msg.starts_with(CONTEXT_LENGTH_EXCEEDED) => {
             InvokeError::Categorized {
                 code: CONTEXT_LENGTH_EXCEEDED,
@@ -7439,7 +7443,7 @@ fn invoke_error_to_frame(
                 return Ok(typed_invoke_refusal(request_id, code, message, t0));
             }
             // The request's own doing, said in its words alone.
-            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED) {
+            if matches!(code, executor_api::INPUT_NOT_STAGED_CODE | CONTEXT_LENGTH_EXCEEDED | strassen::AuthorError::REFUSED) {
                 return Ok(Frame {
                     reply: "invoke".into(),
                     ok: true,
@@ -9279,14 +9283,16 @@ fn write_plugin_spool_outputs(
             let mut doc = document.clone();
             let mut outputs = Vec::with_capacity(images.len());
             for (idx, (name, image)) in images.iter().enumerate() {
-                if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"));
-                }
+                // `image`, or `frames[2]` in a list.
+                let place = format!("/{}", name.replace('[', "/").replace(']', ""));
+                let named = !name.is_empty() && place[1..].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'/');
+                let place = doc.pointer_mut(&place).filter(|_| named)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid image output name"))?;
                 let asset_ref = format!("attempt:{}/image/{idx}", invoke.request_id);
                 let media_type = image.artifact.format.media_type();
                 let size = image.bytes.len() as u64;
                 let inline_bytes_b64 = emit_output_bytes(&invoke.spool, &format!("image-{idx}"), &image.bytes)?;
-                doc[name.as_str()] = json!({
+                *place = json!({
                     "asset_ref": asset_ref, "kind": "image", "media_type": media_type,
                     "width": image.artifact.width, "height": image.artifact.height,
                     "digest": format!("sha256:{}", hex_digest(&image.bytes)), "length": size,
@@ -10709,13 +10715,15 @@ struct TellsSlower;
 impl TellsSlower {
     fn through(sink: Arc<dyn FrameSink>) -> Self {
         varena::when_runs_slow_down(Some(Arc::new(move || {
-            for (call, told) in RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
-                if std::mem::replace(told, true) {
-                    continue;
-                }
+            // Sent without the lock: while the pipe is full, no call could begin or end.
+            let untold: Vec<String> = {
+                let mut calls = RUNNING_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                calls.iter_mut().filter_map(|(call, told)| (!std::mem::replace(told, true)).then(|| call.clone())).collect()
+            };
+            for request_id in untold {
                 let frame = Frame {
                     event: Some(Event::Progress),
-                    request_id: call.clone(),
+                    request_id,
                     kind: Kind::Log,
                     name: "Other programs need this computer's RAM, so this goes on much slower.".into(),
                     value: json!("warning"),
@@ -14110,6 +14118,12 @@ mod tests {
             long.message,
             "the conversation is 50000 tokens and this model reads at most 40960 on this GPU. Start a new one."
         );
+
+        // A function's own no comes out as a refusal of the request, in the function's words alone.
+        let no = strassen_model::ModelError::InvalidInput(format!("{}: Describe the new Look.", strassen::AuthorError::REFUSED));
+        let no = map_strassen_invoke_err(crate::plugin_host::model_error_to_strassen(no));
+        let no = invoke_error_to_frame(no, "req-no".into(), "_/character", 0, 0, t0).unwrap().outcome.unwrap();
+        assert_eq!([&no.terminal, &no.origin, &no.code, &no.message], ["refused", "request", "request_refused", "Describe the new Look."]);
 
         // A plugin's typed `LlmUnavailable` is refused as `llm_unavailable`, never a generic failure.
         let llm_frame = invoke_error_to_frame(

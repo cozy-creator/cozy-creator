@@ -81,6 +81,9 @@ pub(crate) struct Room {
     pub tokens: u64,
     pub fits: u64,
     pub target: u64,
+    /// It's no longer because the computer was short of RAM.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub short_of_ram: bool,
 }
 
 fn share(limit: u64, (part, most): (u64, u64)) -> u64 {
@@ -97,7 +100,7 @@ impl Room {
     pub(crate) fn refused(code: &str, message: &str) -> Option<Self> {
         let after = |said: &str| -> Option<u64> { message.split_once(said)?.1.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok() };
         let fits = after("at most ")?;
-        let room = Self { tokens: after("the conversation is ")?, fits, target: fits };
+        let room = Self { tokens: after("the conversation is ")?, fits, target: fits, short_of_ram: false };
         (code == TOO_LONG && fits > 0).then_some(room)
     }
 
@@ -679,7 +682,7 @@ mod tests {
             let mut messages: Vec<Value> = vec![];
             for n in 0.. {
                 messages.extend(turn(n));
-                if (Room { tokens: all(&messages), fits: limit, target: limit }).tight() {
+                if (Room { tokens: all(&messages), fits: limit, target: limit, short_of_ram: false }).tight() {
                     break;
                 }
             }
@@ -689,7 +692,7 @@ mod tests {
             let Compacted { summary, from } = model.sums_up(&messages, json!("Question")).await;
 
             let kept: Vec<Value> = std::iter::once(summary.opening("")).chain(messages[from..].iter().cloned()).collect();
-            let now = Room { tokens: all(&kept), fits: limit, target: limit };
+            let now = Room { tokens: all(&kept), fits: limit, target: limit, short_of_ram: false };
             assert!(!now.tight() && now.answers(None), "{limit}: {now:?} of {}, from {from} of {}", all(&messages), messages.len());
             assert!(all(&messages[from..]) <= limit / 4 && all(&messages[from..]) <= KEPT.1 + size, "{limit}");
             assert!(begins(&messages[from]) && messages.last().unwrap()["role"] == "tool");

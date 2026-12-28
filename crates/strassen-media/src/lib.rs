@@ -34,6 +34,7 @@ pub mod image;
 pub mod image_ops;
 pub mod mask;
 pub mod mux;
+pub mod place;
 pub mod rational;
 pub mod resize;
 pub mod signs;
