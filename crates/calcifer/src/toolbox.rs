@@ -59,8 +59,9 @@ const MOST_BROWSED: u32 = 200;
 const LISTED: u32 = 50;
 /// How many cards `browse` reads at once; each is read once, then kept.
 const READS: usize = 8;
-/// A Hub slower than this leaves callers with local facts.
-pub(crate) const HUB_LATE: Duration = Duration::from_secs(5);
+/// A Hub slower than this leaves callers with local facts. Longer than a connection is given, so that one that didn't come about is known
+/// to the next (`tensorfs::fetch::just_unreached`).
+pub(crate) const HUB_LATE: Duration = Duration::from_secs(6);
 /// Body limit for `POST /v1/packages/install` (accommodates 32 MiB `.wasm` base64-encoded + JSON metadata).
 pub(crate) const MAX_INSTALL_BODY: usize = 48 << 20;
 /// Timeout for downloading a `.wasm` artifact from TensorHub during `POST /v1/packages/install`.

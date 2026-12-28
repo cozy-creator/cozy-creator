@@ -72,6 +72,7 @@ pub struct Client {
     /// Signed seconds to add to local Unix time when signing `Credential::Worker` requests
     /// (`worker.clock_skew` resync, th-439). Shared across clones and clients for the same Hub.
     worker_clock_offset_s: Arc<AtomicI64>,
+    at_once: bool,
 }
 
 /// Explicit model/checkpoint JSON representation; legacy Hubs may ignore this on reads.
@@ -101,7 +102,15 @@ impl Client {
             bulk_http: None,
             credential,
             worker_clock_offset_s: Arc::new(AtomicI64::new(0)),
+            at_once: false,
         }
+    }
+
+    /// Whether a person waits for its calls, at a computer that may have no network: while no connection came about a moment ago, none
+    /// is tried then.
+    pub fn at_once(mut self, at_once: bool) -> Self {
+        self.at_once = at_once;
+        self
     }
 
     /// Shares a worker clock offset (signed seconds added to local Unix time when signing
@@ -152,6 +161,7 @@ impl Client {
             bulk_http: self.bulk_http.clone(),
             credential,
             worker_clock_offset_s: self.worker_clock_offset_s.clone(),
+            at_once: self.at_once,
         }
     }
 
@@ -1136,11 +1146,16 @@ impl Client {
 
     async fn execute(&self, request: Request) -> Result<Response, Error> {
         let (method, path) = (request.method().clone(), request.url().path().to_owned());
-        let response = self.http.execute(request).await.map_err(|e| {
-            let error = Error::unanswered(&e);
-            tracing::warn!(%method, path = asks(&path), "the Hub did not answer: {error}");
-            error
-        })?;
+        if self.at_once && tensorfs::fetch::just_unreached(&self.origin) {
+            return Err(Error::Unreached(format!("Couldn't reach {} a moment ago", self.origin)));
+        }
+        let answered = self.http.execute(request).await.map_err(|e| Error::unanswered(&e));
+        match answered {
+            Err(Error::Unreached(_)) if self.at_once => tensorfs::fetch::unreached(&self.origin, true),
+            Err(Error::Unreached(_)) => {}
+            _ => tensorfs::fetch::unreached(&self.origin, false),
+        }
+        let response = answered.inspect_err(|error| tracing::warn!(%method, path = asks(&path), "the Hub did not answer: {error}"))?;
         crate::hub::workload::observe(response.url(), response.headers());
         Ok(response)
     }
@@ -1439,5 +1454,28 @@ mod catalog_tests {
         assert!(!from_hub, "404 must degrade to offline embedded registry");
         assert_eq!(fallback.guides.len(), 1);
         assert_eq!(fallback.guides[0].lineage, "qwen-image-2");
+    }
+
+    /// Without a network a person waits for one connection, not for one at every question, and is asked for again soon after.
+    #[tokio::test]
+    async fn a_connection_that_did_not_come_about_is_known_for_as_long_as_one_is_given() {
+        use std::io::{Read as _, Write as _};
+        let address = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let client = Client::connect(&format!("http://{address}"), reqwest::Client::new(), Credential::Anonymous);
+        let waited_for = client.clone().at_once(true);
+        assert!(matches!(waited_for.get_software().await, Err(Error::Unreached(_))));
+
+        let listen = std::net::TcpListener::bind(address).unwrap();
+        std::thread::spawn(move || for socket in listen.incoming() {
+            let mut socket = socket.unwrap();
+            let _ = socket.read(&mut [0; 4096]);
+            let _ = write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy");
+        });
+        assert!(matches!(waited_for.get_software().await, Err(Error::Unreached(why)) if why.contains("a moment ago")));
+        assert!(matches!(client.get_software().await, Err(Error::Hub { status: 503, .. })), "others try each time");
+        tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+        for _ in 0..2 {
+            assert!(matches!(waited_for.get_software().await, Err(Error::Hub { status: 503, .. })), "a busy Hub is reached");
+        }
     }
 }

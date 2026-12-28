@@ -104,7 +104,7 @@ impl Hub {
             ::api::hub::Error::Hub { status: 401, code, .. } if code == "worker.ended" => Refusal::Ended,
             error @ ::api::hub::Error::Hub { status: 401 | 403, .. } => Refusal::Denied(error.to_string()),
             ::api::hub::Error::Hub { status: 425, .. } => Refusal::NotReady,
-            ::api::hub::Error::Call(why) => Refusal::Transport(format!("reach Tensorhub: {why}"), None),
+            ::api::hub::Error::Call(why) | ::api::hub::Error::Unreached(why) => Refusal::Transport(format!("reach Tensorhub: {why}"), None),
             other => {
                 let wait = other.stated_wait();
                 Refusal::Transport(other.to_string(), wait)
