@@ -10198,7 +10198,7 @@ impl Places {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                let vram_bytes = cache.with_runner(|runner| runner.weight_vram_bytes(dev)).flatten();
+                let vram_bytes = cache.with_runner(|runner| crate::warm_cache::WarmCacheValue::weight_vram_bytes(runner, dev)).flatten();
                 entries.insert((gpu, name.clone()), (tier, cache.holds_ram(), vram_bytes));
             }
         }

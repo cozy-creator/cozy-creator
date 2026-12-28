@@ -5224,7 +5224,7 @@ impl Pool {
         // only once that wasn't enough for it, or on several GPUs, whose workers don't agree on what gives.
         let lacked = engine.get(id)?.needs_vram;
         let released_permanent = if width > 1 || lacked.is_some() {
-            let incoming_bytes = plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+            let incoming_bytes = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
             let target = EvictTarget::FitIncoming(incoming_bytes.max(lacked.unwrap_or(0)));
             self.evict_idle_for_grant(&grant, Some(&plan.construction), target)
         } else {
@@ -10197,7 +10197,7 @@ mod option_b_pool_tests {
         wait_pred(Box::new(|| lease_counts(&writer) == (0, 0)));
         assert!(released.lock().unwrap().iter().any(|v| v.iter().any(|c| c == "c-resident-dit")));
 
-        // 4. Foreground Strassen run switching constructions evicts unrelated idle preload first.
+        // 4. A foreground run that its worker had too little memory for has an unrelated idle preload leave first.
         wait_idle();
         let mut preload = make_plan(&held_strassen, "", &blob_a.sha256, 4096);
         let lora = Applied { model: "org/lora".into(), strength: 0.8, components: vec!["transformer".into()], layers: 1 };
@@ -10215,7 +10215,10 @@ mod option_b_pool_tests {
             objects: &[], spec: b"{}",
         }], false).unwrap().into_iter().next().unwrap().unwrap().0;
         let fg_plan = make_plan(&held_strassen, "c-fg-qwen", &blob_b.sha256, 8192);
-        let rec_fg = engine.bind_prepared(&rec_fg.id, rec_fg.invocation.clone(), &fg_plan.id, Default::default(), None).unwrap();
+        engine.bind_prepared(&rec_fg.id, rec_fg.invocation.clone(), &fg_plan.id, Default::default(), None).unwrap();
+        engine.with_journal(|journal| journal.claim(&rec_fg.id, 1)).unwrap();
+        engine.wait_for_vram(&rec_fg.id, 8192).unwrap();
+        let rec_fg = engine.get(&rec_fg.id).unwrap();
         let fg_spec = pool.build_job_spec(&engine, &rec_fg, &held_strassen, &fg_plan);
         pool.submit_gpu_run(&engine, &rec_fg, catalog.resolve("44444444444444444444444444444444").unwrap(), fg_plan, fg_spec, None).unwrap();
         wait_pred(Box::new(|| engine.get(&rec_fg.id).unwrap().state == State::Completed));
