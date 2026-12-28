@@ -825,6 +825,9 @@ impl TimelineV1 {
                         turbo: None,
                         take: None,
                         take_history: Vec::new(),
+                        prompt_edited_by: None,
+                        synced_ledger_rev: None,
+                        approved_take_id: None,
                     });
                     clips.push(Clip {
                         id: format!("clip-{shot_id}"),

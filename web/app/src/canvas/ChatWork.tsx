@@ -100,7 +100,7 @@ export function Asks({ name, answer, asks, saying, changed }: { name: string; an
       {homeless && <p className="muted">No machine is up. You can rent one for it.</p>}
       <div className="chat-asks-say">
         {homeless
-          ? <NewRental quote={quote} disabled={saying} onAgree={agree} />
+          ? <NewRental quote={quote} disabled={saying} onAgree={(card, agreed) => agree(card, agreed)} />
           : <button type="button" className="tb primary canvas-control" disabled={saying} onClick={() => agree()}>{renders.length ? "Render" : "Yes"}</button>}
         {canDirect && (
           <button

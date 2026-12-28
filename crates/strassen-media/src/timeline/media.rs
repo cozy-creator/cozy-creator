@@ -131,7 +131,7 @@ pub fn extract_watch_frames_png(
             let scale = edge_cap as f64 / long_edge as f64;
             let dst_w = ((w as f64 * scale).round() as usize).max(2);
             let dst_h = ((h as f64 * scale).round() as usize).max(2);
-            rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::HalfToEven)?;
+            rgb = resize_bilinear_rgb8(&rgb, w, h, dst_w, dst_h, RoundingMode::TiesToEven)?;
             w = dst_w;
             h = dst_h;
         }
