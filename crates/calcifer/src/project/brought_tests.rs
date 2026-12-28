@@ -239,7 +239,7 @@ fn a_lock_during_a_fetch_fails_no_box() {
             let rendered = tokio::spawn(crate::private_io::context(away.scope(), async move {
                 let walk = Walk::new(&api, &project);
                 let ended = match kind {
-                    "image" => walk.fetching("", "made", "image", &digest, "away").await,
+                    "image" => walk.fetching("", "made", "image", &digest, "away", None).await,
                     _ => {
                         let (lock, doc) = (project.folder.lock().unwrap(), Doc::load(&project.folder).unwrap());
                         walk.tool(&Ask::default(), &doc, &doc.stand(&lock), &lock, doc.find("made").unwrap()).await
@@ -414,6 +414,52 @@ fn a_render_that_waits_for_a_file_says_so_and_stops() {
             let ended: Vec<_> = away.open.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state)).collect();
             assert_eq!(ended, [("made".to_owned(), ::api::calcifer::project::JobState::Canceled)], "{tool}");
             assert!(away.open.fetching.lock().unwrap().is_empty());
+            off(&away.api).await;
+        }
+    });
+}
+
+/// Auto sees a picture that's on another machine before it chooses its tool. If the picture can't be had, it isn't even asked.
+#[test]
+fn auto_sees_a_picture_from_another_machine() {
+    plain_tests::deep(async {
+        for ended in [false, true] {
+            let away = read_by(&format!("auto-{ended}"), ("image", "image/png", b"a face".to_vec()), "cozy/auto", serde_json::json!({"prompt": "<Source> in moody neon rain."})).await;
+            if ended {
+                let store = away.api.calcifer.maintenance_store();
+                let machine = store.machine("away").unwrap().unwrap();
+                store.put_machine(&crate::store::MachineRow { state: ::api::calcifer::MachineState::Ended, ..machine }).unwrap();
+            }
+            away.asked().await;
+            let asks = || RunOwner::of(&away.open, &away.api.calcifer).store().unwrap().run_by_number(2).unwrap();
+            let failed = || away.open.folder.lock().unwrap().asset("made").and_then(|made| made.failed.as_ref().map(|failed| failed.error.message.clone()));
+            until(|| asks().is_some() || failed().is_some()).await;
+            if ended {
+                assert_eq!((asks().is_none(), failed().as_deref()), (true, Some("made: <Source>'s picture was only on away, and Cozy can't get it from there.")));
+            } else {
+                let asks = asks().unwrap();
+                assert!(asks.target.contains("ask"), "{}", asks.target);
+                assert!(serde_json::to_string(&asks.spec).unwrap().contains(&away.digest), "it chooses without the picture");
+                away.whole();
+            }
+            off(&away.api).await;
+        }
+    });
+}
+
+/// A box that waits for a picture from another machine holds up no other box for the same machine, whether Auto chooses its tool or not.
+#[test]
+fn a_box_that_waits_for_a_picture_holds_up_no_others() {
+    plain_tests::deep(async {
+        for tool in ["minimax-h3/generate", "cozy/auto"] {
+            let away = read_by(&tool.replace('/', "-"), ("image", "image/png", vec![7; FOUR]), tool, serde_json::json!({"prompt": "<Source> turns to the camera."})).await;
+            away.told.slow.send_modify(|slow| drop(slow.insert((away.sent.clone(), "kept".to_owned()))));
+            chat_tests::make(&away.api, &away.open, serde_json::json!({"name": "other", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street."}})).await;
+            let ask = serde_json::json!({"names": ["made", "other"], "on": ["rental"], "no_enhance": true});
+            render(&away.api, &away.open.id, serde_json::from_value(ask).unwrap()).await.unwrap_or_else(|refused| panic!("{}", refused.0.message));
+            until(|| away.part().is_some()).await;
+            until(|| away.open.folder.walk_now().unwrap().pending.values().any(|pending| pending.asset == "other" && pending.run > 0)).await;
+            assert!(away.open.jobs.board().jobs.iter().any(|job| job.why.as_deref() == Some("downloading Source from away")), "{tool}");
             off(&away.api).await;
         }
     });

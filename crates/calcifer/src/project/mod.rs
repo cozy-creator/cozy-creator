@@ -7672,6 +7672,20 @@ impl Walk {
                         format!("{name}: write a prompt before rendering with cozy/auto."),
                     )
                 })?;
+                // It looks at the pictures as it chooses, so they have to be here first.
+                for read in &standing.reads {
+                    let of = &doc.assets[read.asset].name;
+                    for sha256 in read.files.values() {
+                        let Some(file) = lock.files.get(sha256).filter(|file| file.media() == Some("image")) else { continue };
+                        match self.reach(file, &[]).await {
+                            Reach::Fetch => self.fetching(&key, &name, of, sha256, &file.machine, Some(&member)).await?,
+                            Reach::Gone if folder::main_of(&read.files) == Some(sha256) => {
+                                return Err(cannot(&name, format!("<{of}>'s picture was only on {}, and Cozy can't get it from there", file.machine)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 let api = self.host.api();
                 let backend = crate::vlm::VlmBackend::resolve(&api, Some(&self.project.id))?;
                 let (mentions, image_targets) = vlm_routes::collect_rewrite_context(
@@ -7784,7 +7798,7 @@ impl Walk {
                 match (self.reach(file, &target.on).await, read) {
                     (Reach::Gone, _) => drop(gone.insert(sha256)),
                     (Reach::Fetch | Reach::There(_), Some(read)) if file.media() == Some(format::TEXT) || file.media() == Some("video") && parts.contains(&read) => {
-                        self.fetching(&key, &name, &doc.assets[read].name, &sha256, &file.machine).await?;
+                        self.fetching(&key, &name, &doc.assets[read].name, &sha256, &file.machine, Some(&member)).await?;
                         came |= file.media() == Some("video");
                     }
                     _ => {}
@@ -8295,7 +8309,9 @@ impl Walk {
     }
 
     /// [`Self::brought`] for box `name`, which can't render without it. A lock says nothing of whether it can be had.
-    async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str) -> Result<(), Error> {
+    /// What comes may take minutes: the others it would go with (`member`) go without it.
+    async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str, member: Option<&host::Member>) -> Result<(), Error> {
+        if let Some(member) = member { member.leave(); }
         let Err(why) = self.brought(key, what, sha256, machine).await else { return Ok(()) };
         vault::still_open(&self.project).await?;
         Err(cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
@@ -8369,7 +8385,7 @@ impl Walk {
     /// `target`'s machines: everything it reads is where it can be read from. The asset's `models` and `lora`, `made`, go on top, as
     /// `cozy run --input` takes them. `waited`: someone waits for its words.
     #[allow(clippy::too_many_arguments)]
-    async fn ready(&self, key: &str, job: &str, mut payload: Map<String, Value>, package: &Package, name: &str, made: &Map<String, Value>, target: &Target, priority: v1::Priority, plate: Option<&video_timeline::Plate>) -> Result<Ready, Error> {
+    async fn ready(&self, key: &str, job: &str, mut payload: Map<String, Value>, package: &Package, name: &str, made: &Map<String, Value>, target: &Target, priority: v1::Priority, plate: Option<&video_timeline::Plate>, member: Option<&host::Member>) -> Result<Ready, Error> {
         let renderer = package.maker()?.ok_or_else(|| cannot(name, "its tool has no function to run".into()))?;
         let (on, hub, name) = (target.on.clone(), target.hub.clone(), name.to_owned());
         let named = |e: Error| {
@@ -8424,7 +8440,7 @@ impl Walk {
                 }
                 Reach::Fetch => {
                     let began = std::time::Instant::now();
-                    let fetched = self.fetching(job, &name, what, &digest, &file.machine).await;
+                    let fetched = self.fetching(job, &name, what, &digest, &file.machine, member).await;
                     crate::private_io::diagnose(&self.folder().dir, || format!("{key} waited {} ms for {field} from {}", began.elapsed().as_millis(), file.machine));
                     fetched?;
                 }
@@ -8503,7 +8519,7 @@ impl Walk {
         pending.version.tool = Some(renderer.target());
         let job = pending.job_of(key).to_owned();
         let priority = pending.take.as_ref().map(|take| take.priority()).unwrap_or_default();
-        let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate).await?;
+        let Ready { mut submit, offer } = self.ready(key, &job, payload, package, &name, made, &pending.target, priority, plate, Some(&member)).await?;
         submit.prompt = prompt;
         let whole = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str::<Map<String, Value>>(payload.get()).ok());
         let mut called = package.callable(&renderer.function).zip(whole);
@@ -9172,7 +9188,7 @@ impl Walk {
                 let Some(file) = file else { return Err(cannot(&name, format!("{} has no file", read.name))) };
                 if file.stays() && !self.folder().file_exists(&file.path) {
                     tokio::select! {
-                        fetched = self.fetching(&version.id, &name, &doc.assets[read.asset].name, &file.sha256, &file.machine) => fetched?,
+                        fetched = self.fetching(&version.id, &name, &doc.assets[read.asset].name, &file.sha256, &file.machine, None) => fetched?,
                         () = self.canceled(&version.id) => return Ok(()),
                     }
                 }
