@@ -878,12 +878,6 @@ fn pack_fibo2_encoded_tensor_bytes(
                 });
             }
             out[off..off + dst_len].copy_from_slice(&widened);
-        } else if (encoding, part_spec.role) == (WeightEncoding::NvFp4, "scale") {
-            let refuse = |detail: String| ExecError::Backend { context: format!("{phys}:{}", part.role), detail };
-            let &[n, k] = shape else { return Err(refuse(format!("an NVFP4 weight of {shape:?}"))) };
-            let mut raw = vec![0u8; usize::try_from(part.length).map_err(|e| refuse(e.to_string()))?];
-            checkpoint.bytes_into(&part.at(), &mut raw).map_err(|e| refuse(e.to_string()))?;
-            strassen::exec::graph::nvfp4_scales_in_order(&raw, n, k, &mut out[off..off + dst_len]).map_err(refuse)?;
         } else {
             if part.length != part_spec.bytes {
                 return Err(ExecError::Backend {
