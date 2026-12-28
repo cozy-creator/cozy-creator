@@ -35,7 +35,7 @@ Then open a new terminal, so that it finds `cozy`.
 
 Intel Macs aren't supported.
 
-The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, which installs what's missing: `git`, `ffmpeg`, and what encrypted projects need (FUSE on Linux, WinFsp on Windows, nothing on macOS). Cozy keeps its state in `~/.cozy` and its caches in `~/.cache/cozy` (`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows).
+The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, which installs what's missing: `git`, `ffmpeg`, and what encrypted projects need (FUSE on Linux, WinFsp on Windows, nothing on macOS). On Linux it asks before it uses `sudo`; where it can't ask, it names the command for you to run. Cozy keeps its state in `~/.cozy` and its caches in `~/.cache/cozy` (`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows).
 
 `cozy update` installs the newest release, `cozy update 0.1.0` a certain one. It checks the release's signature first. With Homebrew it's `brew upgrade cozy`.
 
@@ -67,7 +67,7 @@ A rental with nothing to do ends by itself after 15 minutes.
 
 ### Run a model from the command line
 
-Runs belong to a project, so call these inside its folder. The first run of a model downloads it, which can be many gigabytes.
+Runs belong to a project, so call these inside its folder. The first run of a model downloads it: about 46 GB for the first picture below, 54 GB for the video. On your own computer Cozy always leaves 50 GB of the disk free, so have about 100 GB free to begin with. `cozy model uninstall` makes room.
 
 ```sh
 # Pictures
