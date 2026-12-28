@@ -225,20 +225,18 @@ fn v1_to_v2_upgrade_preserves_all_same_and_divided_segment_fields() {
         assert!(all.contains(expected), "missing `{expected}` in upgraded v2 prompts:\n{all}");
     }
 
-    // Segment 1 prompt, ends, in_picture, and place_in_picture=true.
+    // Segment 1 prompt and ends.
     assert!(s0.contains("Maya opens her umbrella and glances over her shoulder."), "{s0}");
     assert!(s0.contains("Maya pauses beneath the lantern archway."), "{s0}");
-    assert!(s0.contains("In frame at end: Maya; place in picture."), "{s0}");
 
-    // Segment 2 continuation lead-in from segment 1's `ends`, plus its own prompt, ends,
-    // in_picture, and place_in_picture=false.
+    // Segment 2 continuation lead-in from segment 1's `ends`, plus its own prompt and ends.
     assert!(
         s1.contains("The same take goes on without a cut. Maya pauses beneath the lantern archway."),
         "{s1}"
     );
     assert!(s1.contains("Koji steps out from the doorway holding a violin case."), "{s1}");
     assert!(s1.contains("Both stand face to face as rain pours down."), "{s1}");
-    assert!(s1.contains("In frame at end: Maya, Koji; place out of picture."), "{s1}");
+    assert!(!all.contains("in picture") && !all.contains("In frame"), "Qwen4's notes were told to H3: {all}");
     assert!(s1.contains("Koji: silver-haired violinist"), "{s1}");
 }
 

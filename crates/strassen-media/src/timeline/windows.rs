@@ -331,6 +331,11 @@ pub struct AssemblyPlan {
 }
 
 impl Timeline {
+    /// Where a frame lies, to the tenth of a second.
+    fn seconds(&self, frame: u32) -> f64 {
+        (f64::from(frame) * f64::from(self.fps.den) / f64::from(self.fps.num) * 10.0).round() / 10.0
+    }
+
     /// Compile the v2 timeline into a validated multi-track `AssemblyPlan` via an `O(C log C)`
     /// boundary sweep (`cl-1845` §4.2).
     pub fn compile_assembly(&self, goes: &Goes) -> Result<AssemblyPlan> {
@@ -465,7 +470,9 @@ impl Timeline {
                 continue;
             } else {
                 return Err(MediaError::Config(format!(
-                    "Frames [{a}, {b}) have no video clip or edit source."
+                    "There's nothing on the timeline from {} s to {} s. Add a shot there, or close the gap.",
+                    self.seconds(a),
+                    self.seconds(b)
                 )));
             };
 

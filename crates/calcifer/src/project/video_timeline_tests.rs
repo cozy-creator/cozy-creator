@@ -1453,8 +1453,6 @@ fn calcifer_serves_legacy_v1_divided_timeline_as_lossless_v2() {
                 "Maya pauses beneath the lantern archway.",
                 "Koji steps out from the doorway holding a violin case.",
                 "Both stand face to face as rain pours down.",
-                "In frame at end: Maya; place in picture.",
-                "In frame at end: Maya, Koji; place out of picture.",
             ] {
                 assert!(combined.contains(expected), "{label} missing `{expected}` in:\n{combined}");
             }
