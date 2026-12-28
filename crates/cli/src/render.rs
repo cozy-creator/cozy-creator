@@ -203,7 +203,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         pickup,
         question: None,
         pasted: vec![],
-        character_look: None, video_span: args.video_span.clone(),
+        character_look: None, video_shot: args.video_shot.clone(), video_span: None,
         returned: vec![],
         seeds: args.seeds.clone(),
         takes: vec![],
