@@ -242,7 +242,7 @@ fn attach(lock: &Lock, draft: &Timeline, prior: Option<&Value>) -> Result<(), Er
             .assets
             .values()
             .flat_map(|asset| &asset.versions)
-            .any(|take| take.id == id && take.main() == Some(sha256));
+            .any(|take| take.id == id && take.main().map(String::as_str) == Some(sha256));
         if !matches_live {
             return Err(bad(format!(
                 "The selected take and {what} file no longer match."

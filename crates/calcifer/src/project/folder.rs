@@ -964,7 +964,7 @@ impl Pending {
                 .or_else(|| self.version.fields.as_ref()?.get("video_span"))?
                 .as_str()
         };
-        self.take.as_ref().map_or_else(made, Take::target_video_shot)
+        self.take.as_deref().map_or_else(made, Take::target_video_shot)
     }
 
     /// Approved when it lands (`--approve`).
