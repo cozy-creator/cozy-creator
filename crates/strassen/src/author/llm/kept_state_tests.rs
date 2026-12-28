@@ -2820,6 +2820,58 @@ fn copies_of_a_chat_that_grew_make_way_for_the_new_ones() {
     }
 }
 
+/// A message was stopped while it was read, so the point it went on from is still the chat's last: its copy stays, and it leaves as one.
+#[test]
+fn a_stopped_message_leaves_no_earlier_point() {
+    let _alone = LEAVES_CHATS.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let (_, names) = weights();
+    let store = loaded(dir.path(), 6.0);
+    for engine in engines() {
+        for copied in [true, false] {
+            let mut session = session_with(Arc::clone(&engine), &store);
+            {
+                let mut host = host_of(&mut session, &store, &names).with_authority_scope(Some("project:stopped:chat".into()));
+                with_request(&mut host, |req| {
+                    let mut chat = req.session("m").reusable();
+                    say(&AVERAGE, req, &mut chat, Prompt(Tokens::from_ids(&[2, 9, 4])), 2, DraftPolicy::Off).unwrap();
+                });
+            }
+            while copied && session.copy_chats_ahead() {}
+            let copies = saved_chats_bytes();
+            assert_eq!(copies > 0, copied);
+
+            let saved = session.llm_prefix_cache.latest_first()[0].clone();
+            let tensors: Vec<u64> = saved.state.values().map(DeviceTensorId::id).collect();
+            let end = saved.consumed + 1;
+            let message = LlmPrefixQuery {
+                authority_scope: saved.authority_scope,
+                role: saved.role,
+                model_ptr: saved.model_ptr,
+                config_digest: saved.config_digest,
+                weights_revision: saved.weights_revision,
+                adapter_digest: saved.adapter_digest,
+                template_id: saved.template_id,
+                tokens: [&saved.tokens[..], &[7, 3]].concat(),
+                positions: [&saved.positions[..], &[end as i32 - 1, end as i32]].concat(),
+                mrope_positions: None,
+                kinds: [&saved.kinds[..], &[TokenKind::Text; 2]].concat(),
+                media_spans: Vec::new(),
+                drafts: DraftPolicy::Off,
+            };
+            let reads = session.will_be_saved(message, end);
+            assert!(tensors.iter().all(|&tensor| session.tensor_store().is_earlier_point(tensor)));
+            drop(reads);
+            while copied && session.copy_chats_ahead() {}
+            assert_eq!(saved_chats_bytes(), copies);
+            drop(session);
+            let left = crate::author::saved_chats::take(&store.content().unwrap());
+            let earlier: Vec<bool> = left.iter().flat_map(|left| &left.chats).map(|chat| chat.earlier).collect();
+            assert_eq!(earlier, [false], "copied before: {copied}");
+        }
+    }
+}
+
 /// What a model had read of a chat is there again after another model had the card (cr-663), also when it's loaded anew then: for that
 /// chat's project and those weights, until that project is locked or RAM is short.
 #[test]

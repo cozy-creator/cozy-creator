@@ -1472,10 +1472,7 @@ impl AuthorSession {
     /// What nothing that runs needs leaves RAM while other programs [need it](varena::PinnedHostBudget::owe): chats of models that aren't
     /// on the card, experts that wait to come back, saved chats, the one read longest ago first, and results and merged weights that can be made again.
     pub(super) fn give_back_idle(&mut self) {
-        // Whether they were saved, failed or were stopped.
-        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
-            self.note_earlier_points();
-        }
+        self.forget_ended_messages();
         let ram = Arc::clone(self.backend.tensor_store().host_ram_budget());
         let owed = || ram.owed_bytes().0;
         let asked = owed();
@@ -1639,6 +1636,7 @@ impl AuthorSession {
     /// Saved chats make way for another model: they leave the card for RAM, the longest unused first, until `bytes` of them have. One
     /// that RAM has no room for is dropped, as it can be read again.
     fn leave_saved_chats(&mut self, bytes: u64) {
+        self.forget_ended_messages();
         // The ranks of a gang have to keep a chat together, or lose it together.
         let weights = self.weights.as_ref().filter(|_| self.backend.process_group().is_none());
         let Some(weights) = weights.filter(|_| !self.llm_prefix_cache.is_empty()).and_then(|store| store.content()) else {
@@ -1691,6 +1689,7 @@ impl AuthorSession {
         if self.backend.process_group().is_some() || store.host_ram_budget().owed_bytes().0 > 0 {
             return false;
         }
+        self.forget_ended_messages();
         // Those of a chat that has gone on since aren't worth their room any more, and the new ones need it.
         self.backend.tensor_store_mut().drop_old_copies();
         let store = self.backend.tensor_store();
@@ -1755,6 +1754,13 @@ impl AuthorSession {
         self.saved_later.push(SavedLater { message, end, alive: Arc::downgrade(&alive) });
         self.note_earlier_points();
         alive
+    }
+
+    /// Whether they were saved, failed or were stopped: the points they went on from are earlier ones only if a later one was saved.
+    fn forget_ended_messages(&mut self) {
+        if self.saved_later.extract_if(.., |message| message.alive.strong_count() == 0).count() > 0 {
+            self.note_earlier_points();
+        }
     }
 
     /// Of a chat that has been saved again since, the earlier point leaves RAM before another chat's only one.
