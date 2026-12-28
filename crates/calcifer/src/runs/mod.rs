@@ -1263,6 +1263,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
         api.projects.store(api, named).await?.machines_ended_said();
     }
+    // Its project's choice of machines was passed over: its record says so too.
+    submit.warnings.extend(placement_warnings.iter().map(|said| ::api::calcifer::Warning { code: "machine_passed_over".into(), message: said.clone() }));
     for warning in placement_warnings.into_iter().chain(ended) {
         notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
@@ -1329,7 +1331,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let one = purpose == For::Run && matches!(on, On::Machine(_));
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
-            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
+            let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, !ask.on.is_empty(), &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
             named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
@@ -2584,6 +2586,43 @@ pub(crate) mod tests {
                 other.prompt_guide = guide;
                 assert_eq!(crate::enhance::rewrites("acme/klein", &other, &image), other.prompt_guide.is_some());
             }
+            api.down().await.unwrap();
+        });
+    }
+
+    /// An encrypted project's run whose person named a machine that may write its memory to a disk is refused, saying which could take it:
+    /// it never goes to that one by itself. If its project only prefers that machine, it goes on, and the run's record says why.
+    #[test]
+    fn a_run_goes_to_no_other_machine_than_the_one_named() {
+        use ::api::machine::{NodePhase, NodeStatus, StatusFrame, Swap};
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let api = offline(dir.path());
+            let _serial = crate::project::vault::locking_tests::VAULT_TEST_SERIAL.lock().await;
+            let vault = crate::project::vault::locking_tests::open_test_vault(&api, dir.path(), "private", "one");
+            for (name, state, swap) in [("swaps", ::api::calcifer::MachineState::Ready, Swap::Disk), ("keeps", ::api::calcifer::MachineState::Booting, Swap::Off)] {
+                api.calcifer.maintenance_store().put_machine(&rented(dir.path(), name, state)).unwrap();
+                let phase = if name == "swaps" { NodePhase::Ready } else { NodePhase::default() };
+                let node = NodeStatus { phase, ..Default::default() };
+                api.machines.record_test_frame(name, StatusFrame { files_memory_bytes: Some(1 << 30), swap: Some(swap), node, ..Default::default() });
+            }
+            let ask = |on: Vec<super::On>| RunRequest {
+                target: "_/qwen4/ask".into(), project: Some(vault.id.clone()), on, input: serde_json::json!({"prompt": "a cat"}).as_object().cloned(), ..Default::default()
+            };
+            let refused = match super::prepare(&api, "named", &ask(vec![super::On::Machine("swaps".into())]), super::For::Run).await {
+                Err(refused) => refused,
+                Ok(_) => panic!("it goes elsewhere"),
+            };
+            assert_eq!(refused.code, "machine_swaps");
+            assert!(refused.message.starts_with("swaps ") && refused.remedy.as_ref().is_some_and(|remedy| remedy.contains("keeps")), "{refused:?}");
+
+            // Chosen for the project, it's said at once.
+            let chosen: serde_json::Value = reqwest::Client::new().put(format!("{}/v1/projects/{}/machines", served(&api).await, vault.id))
+                .json(&serde_json::json!({"machines": ["swaps"]})).send().await.unwrap().json().await.unwrap();
+            assert!(chosen["said"][0].as_str().is_some_and(|said| said.starts_with("swaps ")), "{chosen}");
+            let Ok(super::Prepared::Run { submit, .. }) = super::prepare(&api, "preferred", &ask(vec![]), super::For::Run).await else { panic!("a preference refuses nothing") };
+            assert_ne!(submit.on, super::On::Machine("swaps".into()));
+            assert!(submit.warnings.iter().any(|said| said.code == "machine_passed_over" && said.message.starts_with("swaps ")), "{:?}", submit.warnings);
             api.down().await.unwrap();
         });
     }
