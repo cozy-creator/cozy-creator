@@ -87,7 +87,7 @@ on:
         required: false
         default: "10.0"
       bootstrap_new_sku:
-        description: "Allow bootstrapping a brand-new GPU SKU with zero prior benchmark ledger baseline (emits BOOTSTRAP verdict)"
+        description: "Allow a card with no journey's row in the benchmark ledger yet: its numbers are a first entry, not compared"
         type: boolean
         required: false
         default: false
