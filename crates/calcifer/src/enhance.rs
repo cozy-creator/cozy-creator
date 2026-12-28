@@ -11,6 +11,7 @@
 //!   compatible third-party `.wasm` package).
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
@@ -622,6 +623,23 @@ async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input
     let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
     if !callable.request.open && !callable.has_field("seed") {
         input.remove("seed");
+    }
+}
+
+/// Marks `pickup` as present in `fields` when a project render supplies `pickup` out-of-band
+/// (`next.take.pickup`), keeping `PromptFor::rewriting()` aligned with
+/// `binder::Binder::inferred_top_level_value()` for `When("pickup")` inferable fields such as
+/// `carried_frames` (`cl-1844`).
+pub(crate) fn prompt_inputs_with_pickup<'a>(
+    fields: &'a Map<String, Value>,
+    has_pickup: bool,
+) -> Cow<'a, Map<String, Value>> {
+    if has_pickup && fields.get("pickup").is_none_or(Value::is_null) {
+        let mut with_pickup = fields.clone();
+        with_pickup.insert("pickup".to_owned(), Value::Bool(true));
+        Cow::Owned(with_pickup)
+    } else {
+        Cow::Borrowed(fields)
     }
 }
 
@@ -2128,6 +2146,63 @@ mod tests {
         assert!(!gen_unset_rw.input.contains_key("duration_s"));
         assert!(!gen_unset_rw.input.contains_key("generate_audio"));
         assert!(!gen_unset_rw.input.contains_key("hear_source_audio"));
+
+        // 1b. Project `--pickup` renders supply `pickup` out-of-band via `next.take.pickup`;
+        //     `prompt_inputs_with_pickup` offers `carried_frames` (`When("pickup")`) to Qwen-4
+        //     with a distinct cache key, while explicit `carried_frames` stays locked (`cl-1844`).
+        let pickup_inputs = prompt_inputs_with_pickup(&gen_unset_payload, true);
+        let gen_pickup_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&gen_unset_explicit),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup rewriting built");
+        assert_eq!(
+            gen_pickup_rw
+                .inferable_params
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "duration_s",
+                "carried_frames",
+                "hear_source_audio",
+                "generate_audio",
+            ]
+        );
+        assert_ne!(gen_pickup_rw.cache_key, gen_unset_rw.cache_key);
+
+        let mut explicit_with_carried = gen_unset_explicit.clone();
+        explicit_with_carried.insert("carried_frames".to_owned());
+        let gen_pickup_locked_rw = PromptFor {
+            package: h3.package,
+            entrypoint: "generate",
+            model_target: "minimax-h3/generate",
+            callable: gen_call,
+            interface: Some(&h3_iface),
+            made: &Map::new(),
+            canonical: &gen_unset,
+            explicit_inputs: pickup_inputs.as_ref(),
+            explicit_fields: Some(&explicit_with_carried),
+            mode: EnhancerMode::Qwen4,
+        }
+        .rewriting()
+        .expect("pickup locked rewriting built");
+        assert!(
+            !gen_pickup_locked_rw
+                .inferable_params
+                .iter()
+                .any(|s| s.name == "carried_frames"),
+            "explicit carried_frames must stay locked on pickup renders"
+        );
 
         // 2. Explicit overrides (15s, muted) plumb through `build_enhancer_input`, suppress `inferable_params`,
         //    and produce a distinct cache key.
