@@ -28,17 +28,18 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
-    ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
-    compress_staged_ref_latents, compute_aspect_snapped_size, concat_optional_tensors,
-    encode_image_dit_prompt, finish_rgba8_webp_output, import_rope_pair, log_spatial_prune_stats,
-    prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
+    FlowOutpaintDevice, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
+    attach_flow_outpaint_tables, blend_flow_outpaint_velocity, compress_staged_ref_latents,
+    compute_aspect_snapped_size, concat_optional_tensors, encode_image_dit_prompt,
+    finish_rgba8_webp_output, flow_outpaint_step, import_rope_pair, log_spatial_prune_stats,
+    prepare_flow_outpaint_from_device, prepare_staged_image_references, reference_conditioned_torch_cpu_noise,
     resize_rgba8_and_white_rgb8, validate_text_hidden_seq,
 };
 use strassen_model::geometry::validate_megapixels;
 use strassen_model::staged_media::take_edit_references;
 use strassen_model::prepare::positive_steps;
 use strassen_model::{
-    BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
+    BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
     ImageDitRequestInput, ImageDitResolvedLayout, InPlaceEditSnapback, ModelError, PDD_SLOT,
     PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
@@ -50,7 +51,7 @@ use strassen_model::{
 
 use crate::model::{
     forward_prefix, forward_prefix_block, forward_prefix_embed, forward_step, forward_step_block,
-    forward_step_embed, forward_step_out_and_euler, slice_block_mods,
+    euler_step, forward_step_embed, forward_step_out, slice_block_mods,
 };
 use crate::{
     CompressedRefCoords, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_IMG_TOKENS_PER_SLOT,
@@ -249,7 +250,7 @@ pub fn qwen2_shifted_rope_placement(
 }
 /// White beside the source, which the model paints over in all four geometries tried, with the original pasted back (`cl-1463`).
 pub const QWEN2_OUTPAINT_FILL: OutpaintFill = OutpaintFill::White;
-pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::PixelPaste;
+pub const QWEN2_OUTPAINT_BLEND: OutpaintBlendMode = OutpaintBlendMode::LatentEarly;
 const QWEN2_CANVAS: ImageCanvasSpec = ImageCanvasSpec {
     aspect_grid: QWEN2_SIZE_MULTIPLE,
     override_grid: QWEN2_SIZE_MULTIPLE,
@@ -549,20 +550,21 @@ async fn denoise<'r>(
     sampler: &Sampler,
     start_step: usize,
     pdd_steps: Option<usize>,
+    lock: &Option<FlowOutpaintDevice<'r>>,
     policy: &Qwen2PrefixOptPolicy,
     by_block: bool,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let refs = ref_latents;
     if !by_block {
         let (start, began) = (latent.clone(), std::time::Instant::now());
-        match denoise_whole(req, cfg, joint, prompt_embeds, refs, start, sigmas, sampler, start_step, pdd_steps).await {
+        match denoise_whole(req, cfg, joint, prompt_embeds, refs, start, sigmas, sampler, start_step, pdd_steps, lock).await {
             Err(err) if err.lacks_room_on_card() => {
                 tracing::info!(tried_ms = began.elapsed().as_millis() as u64, "the picture is made block by block: {err}")
             }
             done => return done,
         }
     }
-    denoise_by_block(req, cfg, joint, prompt_embeds, refs, latent, sigmas, sampler, start_step, pdd_steps, policy).await
+    denoise_by_block(req, cfg, joint, prompt_embeds, refs, latent, sigmas, sampler, start_step, pdd_steps, lock, policy).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -577,6 +579,7 @@ async fn denoise_whole<'r>(
     sampler: &Sampler,
     start_step: usize,
     pdd_steps: Option<usize>,
+    lock: &Option<FlowOutpaintDevice<'r>>,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let t_dim = cfg.timestep_embed_dim as usize;
     let t_sin = |timestep: f32| {
@@ -609,11 +612,14 @@ async fn denoise_whole<'r>(
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
     let attention = resolve_qwen2_attention(req);
-    let cond = (&cos_target, &sin_target, &prefix_kv);
+    let cond = (&cos_target, &sin_target, &prefix_kv, lock);
     let outcome = req
-        .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
+        .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv, lock)| {
             let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
-            forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_step, &attention)
+            let v = forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_step, &attention)?;
+            let Some(original) = lock else { return Ok(v) };
+            let step = [st.tensor("op_w_z0")?, st.tensor("op_w_eps0")?, st.tensor("op_inv_dt")?, st.tensor("op_str")?];
+            held(ops, v, x, original, step)
         })
         .await?;
     Ok(match outcome {
@@ -636,6 +642,18 @@ async fn denoise_whole<'r>(
     })
 }
 
+/// The velocity that keeps the original at its place in the first steps while the rest takes shape, as in FLUX.3 Klein (cr-637).
+fn held<'g>(
+    ops: &Ops<'g>, v: Value<'g>, x: Value<'g>, (original, noise, keep): (Value<'g>, Value<'g>, Value<'g>), [w_z0, w_eps0, inv_dt, strength]: [Value<'g>; 4],
+) -> Result<Value<'g>> {
+    let shape = ops.shape(x)?;
+    let rows = [shape[1], shape[2]];
+    let v = blend_flow_outpaint_velocity(
+        ops, ops.reshape(v, rows)?, ops.reshape(x, rows)?, original, noise, keep, w_z0, w_eps0, inv_dt, strength,
+    )?;
+    ops.reshape(v, shape)
+}
+
 fn step_timestep(sigmas: &[f64], step: &StepInfo) -> f32 {
     qwen2_model_timestep(sigmas.get(step.index()).copied().unwrap_or_else(|| f64::from(step.sigma())))
 }
@@ -654,6 +672,7 @@ async fn denoise_by_block<'r>(
     sampler: &Sampler,
     start_step: usize,
     pdd_steps: Option<usize>,
+    lock: &Option<FlowOutpaintDevice<'r>>,
     policy: &Qwen2PrefixOptPolicy,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let total_steps = sampler.num_steps();
@@ -843,11 +862,24 @@ async fn denoise_by_block<'r>(
         }
 
         let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
+        let step = match lock {
+            Some(original) => {
+                let [w_z0, w_eps0, inv_dt, strength] = flow_outpaint_step(&st, s_idx, total_steps, false);
+                let one = |v: f32| HostTensor::from_f32(&[v], [1, 1]);
+                let values = (req.import(one(w_z0)?).await?, req.import(one(w_eps0)?).await?, req.import(one(inv_dt)?).await?, req.import(one(strength)?).await?);
+                Some((original.clone(), values))
+            }
+            None => None,
+        };
         let next_latent = req
             .compute(
-                &((&cur_latent, &h), (&norm_out_scale, &dt_dev)),
-                |ops, ((x, h_in), (nos, dt))| {
-                    forward_step_out_and_euler(ops, x, h_in, nos, dt, cfg, pdd_step)
+                &((&cur_latent, &h), (&norm_out_scale, &dt_dev), &step),
+                |ops, ((x, h_in), (nos, dt), step)| {
+                    let mut v = forward_step_out(ops, h_in, nos, cfg, pdd_step)?;
+                    if let Some((original, (w_z0, w_eps0, inv_dt, strength))) = step {
+                        v = held(ops, v, x, original, [w_z0, w_eps0, inv_dt, strength])?;
+                    }
+                    euler_step(ops, x, v, dt)
                 },
             )
             .await?;
@@ -907,6 +939,7 @@ struct Qwen2ResumeState {
     prompt_embeds: HostTensor,
     ref_latents: Option<HostTensor>,
     image_pad_mask: Option<Vec<bool>>,
+    lock: Option<FlowOutpaintHost>,
     outpaint_mask: Option<Vec<u8>>,
     edit_source: Option<SourceImage>,
 }
@@ -966,10 +999,11 @@ fn decode_qwen2_resume_checkpoint(
         .then(|| ckpt.take_host_tensor("ref_latents", &[1, total_ref_tokens, packed_in_ch], TensorDtypeCheck::AnyFloat))
         .transpose()?;
     let image_pad_mask = ckpt.take_bool_mask("image_pad_mask", prompt_seq)?;
+    let lock = ckpt.take_flow_outpaint_host(target_len, packed_in_ch, !layout.upscale && layout.edit_frame.is_some())?;
     let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(eff_w, eff_h, !layout.upscale)?;
     let next_step = ckpt.next_step;
     let meta = ckpt.finish()?;
-    Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, outpaint_mask, edit_source })
+    Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, lock, outpaint_mask, edit_source })
 }
 
 async fn run_qwen2_entrypoint<'r>(
@@ -1006,7 +1040,7 @@ async fn run_qwen2_entrypoint<'r>(
         Some(plan) => plan.sigmas.clone(),
         None => build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), layout.steps.max(1), target_len),
     };
-    let sampler = Sampler::new(
+    let mut sampler = Sampler::new(
         SamplerKind::Euler,
         Grid::sigmas(sigmas_f64.iter().map(|&s| s as f32).collect(), SigmaSpace::Flow)?,
         PredictionKind::Velocity,
@@ -1033,6 +1067,7 @@ async fn run_qwen2_entrypoint<'r>(
         outpaint_mask,
         edit_source,
         init_f32,
+        lock,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let ckpt = decode_qwen2_resume_checkpoint(
             &resume_bytes,
@@ -1055,6 +1090,14 @@ async fn run_qwen2_entrypoint<'r>(
             None => None,
         };
         let init_f32 = req.import(ckpt.latent).await?;
+        let lock = match ckpt.lock {
+            Some((original, noise, keep)) => {
+                let steps: Vec<StepInfo> = sampler.steps().collect();
+                sampler = attach_flow_outpaint_tables(sampler, &steps, false)?;
+                Some((req.import(original).await?, req.import(noise).await?, req.import(keep).await?))
+            }
+            None => None,
+        };
         (
             ckpt.next_step,
             false,
@@ -1072,6 +1115,7 @@ async fn run_qwen2_entrypoint<'r>(
             ckpt.outpaint_mask,
             ckpt.edit_source,
             init_f32,
+            lock,
         )
     } else {
         // 1. Preprocess staged references for VLM + 4-channel RGBA QwenImage21VAE + edit preservation.
@@ -1163,6 +1207,8 @@ async fn run_qwen2_entrypoint<'r>(
         for ht in &prep_refs.vae_inputs {
             enc_refs.push(qwen_image_vae_encode_packed_on_request(req, VAE_SLOT, ht, &vae_cfg).await?);
         }
+        // Extending a picture, its first reference is the canvas with the original at its place (cr-637).
+        let original = prep_refs.overlap_tok_rect.zip(enc_refs.first().cloned());
         let protect_first = policy.protect_edit_target_ref
             && (layout.has_edit_target
                 || layout.edit_frame.is_some()
@@ -1192,6 +1238,17 @@ async fn run_qwen2_entrypoint<'r>(
         );
         let init_f32 = req.noise(&noise_spec)?;
         req.tap("init.noise", &init_f32)?;
+        let lock = match original {
+            Some((place, original)) if original.shape() == init_f32.shape() => {
+                let rows = [target_len, packed_in_ch];
+                let original = req.compute(&original, |ops, x| ops.reshape(x, rows)).await?;
+                let noise = req.compute(&init_f32, |ops, x| ops.reshape(x, rows)).await?;
+                let held = prepare_flow_outpaint_from_device(req, sampler, &original, &noise, target_lat_h, target_lat_w, place, false).await?;
+                sampler = held.0;
+                held.1
+            }
+            _ => None,
+        };
 
         (
             0usize,
@@ -1210,6 +1267,7 @@ async fn run_qwen2_entrypoint<'r>(
             prep_refs.outpaint_mask,
             prep_refs.edit_source,
             init_f32,
+            lock,
         )
     };
 
@@ -1239,6 +1297,7 @@ async fn run_qwen2_entrypoint<'r>(
         &sampler,
         start_step,
         pdd_steps,
+        &lock,
         &policy,
         by_block,
     )
@@ -1274,12 +1333,13 @@ async fn run_qwen2_entrypoint<'r>(
             w.push_tensor(req, "prompt_embeds", &prompt_embeds).await?;
             w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
             w.push_opt_bool_mask("image_pad_mask", image_pad_mask.as_deref())?;
+            w.push_flow_outpaint(req, lock.as_ref()).await?;
             w.push_outpaint_artifacts(outpaint_mask.as_deref(), edit_source.as_ref())?;
             match w.finish_paused(req)? {}
         }
     };
     req.tap("latent.final", &final_latent)?;
-    drop((prompt_embeds, ref_latents));
+    drop((prompt_embeds, ref_latents, lock));
 
     // 6. Unified Qwen-Image VAE decode + optional masked edit preservation + WebP encode.
     req.stage(STAGE_DECODING);
@@ -2709,7 +2769,7 @@ mod tests {
                     let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality);
                     let (refs, pdd) = (rl.as_ref(), turbo.then_some(4usize));
                     match denoise(
-                        req, &cfg_c, &joint, &pe, refs, lat, &sigmas, &sampler, start_step, pdd, &policy, by_block,
+                        req, &cfg_c, &joint, &pe, refs, lat, &sigmas, &sampler, start_step, pdd, &None, &policy, by_block,
                     )
                     .await?
                     {
@@ -2814,7 +2874,7 @@ mod tests {
                     // In BF16 both ways make the same picture.
                     let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact);
                     match denoise(
-                        req, &cfg, &joint, &prompt, Some(&refs), latent, &sigmas, &sampler, 0, None, &policy, false,
+                        req, &cfg, &joint, &prompt, Some(&refs), latent, &sigmas, &sampler, 0, None, &None, &policy, false,
                     )
                     .await?
                     {
@@ -2871,11 +2931,16 @@ mod tests {
             .unwrap()
             .with_default_slot(DIT_SLOT);
 
-        let run_case = |host: &mut HostAuthorSession,
-                        by_block: bool,
-                        storage: KvStorageDType,
-                        kv_policy: KvResidencyPolicy,
-                        encrypt_disk: bool|
+        // The original at the left half of the picture, where it's held (cr-637).
+        const ORIGINAL: [f32; 16] = [0.4, -1.2, 0.9, 0.1, 1.3, -0.6, 0.7, -0.3, -0.9, 0.2, 1.1, 0.5, -0.1, 0.8, -1.4, 0.6];
+        const HELD_AT: (u32, u32, u32, u32) = (0, 0, 1, 2);
+        let run = |host: &mut HostAuthorSession,
+                   by_block: bool,
+                   storage: KvStorageDType,
+                   kv_policy: KvResidencyPolicy,
+                   encrypt_disk: bool,
+                   sigmas: Vec<f64>,
+                   held: bool|
          -> (Vec<f32>, KvCacheStats) {
             let tmp = tempfile::tempdir().unwrap();
             let mut harness = LocalRunHarness::new();
@@ -2903,6 +2968,14 @@ mod tests {
                         let pe = req.import(prompt_c).await?;
                         let rl = req.import(ref_c).await?;
                         let lat = req.import(init_c).await?;
+                        let (sampler, lock) = if held {
+                            let rows = [4, in_c];
+                            let noise = req.compute(&lat, |ops, x| ops.reshape(x, rows)).await?;
+                            let original = req.import(HostTensor::from_f32(&ORIGINAL, rows)?).await?;
+                            prepare_flow_outpaint_from_device(req, sampler, &original, &noise, 2, 2, HELD_AT, false).await?
+                        } else {
+                            (sampler, None)
+                        };
                         let joint = build_joint_layout_with_compressed_refs(
                             3,
                             (2, 2),
@@ -2915,7 +2988,7 @@ mod tests {
                         )
                         .map_err(|e| AuthorError::InvalidOp { op: "joint".into(), detail: e.to_string() })?;
                         match denoise(
-                            req, &cfg_c, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, None, &policy, by_block,
+                            req, &cfg_c, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, None, &lock, &policy, by_block,
                         )
                         .await?
                         {
@@ -2931,6 +3004,22 @@ mod tests {
             assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
             out
         };
+        let run_case = |host: &mut HostAuthorSession, by_block, storage, kv_policy, encrypt_disk| {
+            run(host, by_block, storage, kv_policy, encrypt_disk, sigmas.to_vec(), false)
+        };
+
+        // Nearly all of the way in the first step, in which the lock holds.
+        let once = |host: &mut HostAuthorSession, by_block, held| {
+            run(host, by_block, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false, vec![1.0, 1e-4, 0.0], held).0
+        };
+        let (free, held) = (once(&mut host, false, false), once(&mut host, false, true));
+        assert_eq!(held, once(&mut host, true, true), "the lock is the same block by block");
+        let keep = strassen_media::edit_frame::build_latent_keep_weights_f32(2, 2, HELD_AT, 1);
+        assert!(keep[0] > 0.0 && keep[1] == 0.0);
+        for (i, at) in held.iter().enumerate() {
+            let expected = free[i] + keep[i / in_c] * (ORIGINAL[i] - free[i]);
+            assert!((at - expected).abs() < 1e-2, "value {i}: {at} instead of {expected}");
+        }
 
         let (bf16_vram, st_bf16_vram) =
             run_case(&mut host, true, KvStorageDType::Bf16, KvResidencyPolicy::ForceVram, false);
@@ -3158,6 +3247,7 @@ mod tests {
                         &sampler,
                         0,
                         None,
+                        &None,
                         &policy,
                         false,
                     )

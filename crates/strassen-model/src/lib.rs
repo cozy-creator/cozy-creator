@@ -65,7 +65,7 @@ pub use crate::diffusion::{
     encode_image_dit_prompt, enter_text_encode_stage, estimate_reference_tokens,
     finish_rgba8_webp_output, import_rope_pair, is_vram_oom_error, log_spatial_prune_stats,
     outpaint_early_clamp_steps, planar_f32_neg1_pos1_to_rgba8,
-    prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
+    flow_outpaint_step, prepare_flow_outpaint_from_device, prepare_flow_outpaint_from_host,
     prepare_image_reference_rgba, prepare_staged_image_references, readback_tensor_bf16_bytes,
     reference_conditioned_noise_stream, reference_conditioned_seed,
     reference_conditioned_torch_cpu_noise, resize_rgb8_to_canvas, resize_rgba8_and_white_rgb8,

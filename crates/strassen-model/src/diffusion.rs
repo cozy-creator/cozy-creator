@@ -966,6 +966,17 @@ pub fn outpaint_early_clamp_steps(num_steps: usize) -> usize {
         .clamp(1, num_steps - 1)
 }
 
+/// What the lock computes the `idx`th of `num_steps` steps with, for either convention of [`attach_flow_outpaint_tables`]: `w_z0`, `w_eps0`,
+/// `1 / dt` and whether it holds.
+pub fn flow_outpaint_step(step: &strassen::prelude::StepInfo, idx: usize, num_steps: usize, data_ward: bool) -> [f32; 4] {
+    let next = step.sigma_next();
+    let dt = next - step.sigma();
+    let (w_z0, w_eps0) = if data_ward { (next, 1.0 - next) } else { (1.0 - next, next) };
+    let moves = dt.abs() > 1e-6;
+    let holds = moves && idx < outpaint_early_clamp_steps(num_steps);
+    [w_z0, w_eps0, if moves { 1.0 / dt } else { 0.0 }, if holds { 1.0 } else { 0.0 }]
+}
+
 /// Attach per-step scalar tables (`op_w_z0`, `op_w_eps0`, `op_inv_dt`, `op_str`) to `sampler`
 /// for [`blend_flow_outpaint_velocity`] (`0 B` H2D per step).
 ///
@@ -979,18 +990,12 @@ pub fn attach_flow_outpaint_tables(
     steps: &[strassen::prelude::StepInfo],
     data_ward: bool,
 ) -> strassen::prelude::Result<strassen::prelude::Sampler> {
-    let clamp_steps = outpaint_early_clamp_steps(steps.len());
     let mut w_z0_ts = Vec::with_capacity(steps.len());
     let mut w_eps0_ts = Vec::with_capacity(steps.len());
     let mut inv_dt_ts = Vec::with_capacity(steps.len());
     let mut str_ts = Vec::with_capacity(steps.len());
     for (idx, st) in steps.iter().enumerate() {
-        let s = st.sigma();
-        let sn = st.sigma_next();
-        let dt = sn - s;
-        let (w_z0, w_eps0) = if data_ward { (sn, 1.0 - sn) } else { (1.0 - sn, sn) };
-        let inv_dt = if dt.abs() > 1e-6 { 1.0 / dt } else { 0.0 };
-        let strength = if idx < clamp_steps && dt.abs() > 1e-6 { 1.0 } else { 0.0 };
+        let [w_z0, w_eps0, inv_dt, strength] = flow_outpaint_step(st, idx, steps.len(), data_ward);
         w_z0_ts.push(strassen::prelude::HostTensor::from_f32(&[w_z0], vec![1, 1])?);
         w_eps0_ts.push(strassen::prelude::HostTensor::from_f32(&[w_eps0], vec![1, 1])?);
         inv_dt_ts.push(strassen::prelude::HostTensor::from_f32(&[inv_dt], vec![1, 1])?);

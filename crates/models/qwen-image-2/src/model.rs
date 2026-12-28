@@ -435,17 +435,8 @@ pub fn forward_step_out<'g>(
     }
 }
 
-/// [`forward_step_out`] fused with the exact FP32 Euler velocity update `latents_f32 + v_pred_f32 * dt_f32`.
-pub fn forward_step_out_and_euler<'g>(
-    ops: &Ops<'g>,
-    latents_f32: Value<'g>,
-    h: Value<'g>,
-    norm_out_scale: Value<'g>,
-    dt_f32: Value<'g>,
-    cfg: &QwenImage2Config,
-    pdd_step: Option<usize>,
-) -> AuthorResult<Value<'g>> {
-    let v_pred = forward_step_out(ops, h, norm_out_scale, cfg, pdd_step)?;
+/// The exact FP32 Euler update `latents_f32 + v_pred_f32 * dt_f32`.
+pub fn euler_step<'g>(ops: &Ops<'g>, latents_f32: Value<'g>, v_pred: Value<'g>, dt_f32: Value<'g>) -> AuthorResult<Value<'g>> {
     let v_f32 = if ops.dtype(v_pred)? == DType::F32 {
         v_pred
     } else {
