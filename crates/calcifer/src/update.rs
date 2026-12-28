@@ -182,7 +182,7 @@ impl Machines {
         if !held && self.follows(name).is_some() && !crate::rc::on_rc(&frame.node.version) {
             return Ok(self.bootstrap_rc(name, &frame).await);
         }
-        if same_minor(&frame.node.version, own) || rc_version() {
+        if same_minor(&frame.node.version, own) || rc_version() || crate::rc::on_rc(&frame.node.version) {
             return Ok(self.rc_moving(name).map_or(Before::Nothing, Before::Update));
         }
         if !older_minor(&frame.node.version, own) {
@@ -838,9 +838,9 @@ mod tests {
             let message = format!("It has no field called shine. pod runs Cozy {versions}. Its built-ins are {is}, which may be why. {remedy}.");
             assert_eq!(said(version, peer, "invalid_request"), (message, next.map(str::to_owned).into_iter().collect::<Vec<_>>()));
         }
-        let (message, next) = said("0.29.0", true, "release_absent");
-        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.29.0, and this computer ") && next.is_empty(), "{message} {next:?}");
-        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.29.0", "cuda_out_of_memory")] {
+        let (message, next) = said("0.0.9", true, "release_absent");
+        assert!(message.starts_with("pod found no flux.3-klein to run. pod runs Cozy 0.0.9, and this computer ") && next.is_empty(), "{message} {next:?}");
+        for (version, code) in [(::api::VERSION, "invalid_request"), ("0.0.9", "cuda_out_of_memory")] {
             assert_eq!(said(version, false, code), ("It has no field called shine.".to_owned(), vec![]));
         }
     }

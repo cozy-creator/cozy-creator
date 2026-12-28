@@ -67,8 +67,8 @@ async fn a_canceled_update_changes_nothing_and_starts_when_asked_again() {
             }
         }).await.expect("no update to cancel")
     };
-    // One in development, as this is, or kept up by hand only says what's needed.
-    assert_eq!(cozy::update(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err(), lacking(">=0.99.0"));
+    // One in development, as this is but for a release's own tests, or kept up by hand only says what's needed.
+    if cozy::by_hand(&api) { assert_eq!(cozy::update(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap_err(), lacking(">=0.99.0")); }
     let mut before = None;
     for _ in 0..2 {
         let (to, run) = cozy::update_for(&api, "acme/lantern", lacking(">=0.99.0"), lantern()).await.unwrap();
