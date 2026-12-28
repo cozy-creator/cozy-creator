@@ -679,7 +679,10 @@ impl Client {
     ) -> Result<bool, Error> {
         let sha = normalize_sha256(sha256).map_err(Error::Answer)?;
         let path = path.to_path_buf();
+        let mut sent = false;
         self.upload_dataset_blob_with(&sha, length, move || {
+            // Sent to another place as well, it moves once more.
+            if std::mem::replace(&mut sent, true) { told(Stretch::Due(length)); }
             let file = std::fs::File::open(&path)
                 .map_err(|e| Error::Call(format!("open {}: {e}", path.display())))?;
             Ok(told_body(file, told.clone()))

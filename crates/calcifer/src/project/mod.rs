@@ -9187,7 +9187,11 @@ impl Walk {
         let cutting_result = tokio::task::spawn_blocking(move || {
             // Held by this blocking task now: its own reads of the project (a tool it starts) are granted beside it.
             let _access = access.here();
-            let _held = cutting.lock().expect("cutting lock");
+            let _held = cutting.try_lock().unwrap_or_else(|_| {
+                row.stage("waiting for another video");
+                cutting.lock().expect("cutting lock")
+            });
+            row.begins();
             let dir = project.folder.dir.clone();
             // Each twentieth, so a page shows it moving and reads the project a few times, however long the film.
             let told = move |done: f64| -> bool {
