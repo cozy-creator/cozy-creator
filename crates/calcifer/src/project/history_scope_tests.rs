@@ -772,17 +772,16 @@ fn normalize_scopes_ignores_undone_box_creations_when_walking_legacy_history() {
     assert_eq!(entries[0].scope, "node:id-old", "undone creation must not overwrite id-old in legacy scope inference");
 }
 
-/// An 8x8 PNG, `n` telling one file from another.
-fn picture(at: &std::path::Path, n: u8) -> String {
-    let png = "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001149444154789c633811a58115310c2d090064a852814d951e860000000049454e44ae426082";
-    let path = at.join(format!("photo-{n}.png"));
-    std::fs::write(&path, [hex::decode(png).unwrap(), vec![n]].concat()).unwrap();
-    path.to_string_lossy().into_owned()
+/// An 8x8 PNG as the page uploads one, `n` telling one from another.
+fn picture(api: &Arc<Api>, project: &Project, n: u8) -> String {
+    let png = hex::decode("89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc0000001149444154789c633811a58115310c2d090064a852814d951e860000000049454e44ae426082").unwrap();
+    crate::runs::files::hold_in(api, &project.id, &[png, vec![n]].concat()).unwrap().to_string()
 }
 
 /// The stage with two canvas edits: a note made, and moved from 100 to 260.
 async fn moved_note(root: &std::path::Path) -> (Arc<Api>, Arc<Project>, Page) {
     let (api, project, _) = plain_tests::stage(root).await;
+    project.folder.update_lock(|lock| lock.asset_mut("Performer", "image").versions[0].created_at_ms = Some(1)).unwrap();
     let page = Page::of(&api, &project.id).await;
     let _: AssetMade = page.post_json("assets", json!({ "name": "Note", "tool": "", "fields": { "text": "" }, "at": { "x": 100.0, "y": 50.0, "w": 240.0 } })).await;
     page.patch_json("canvas", json!({ "cards": { "Note": { "x": 260.0, "y": 50.0, "w": 240.0 } } })).await;
@@ -820,14 +819,14 @@ async fn canvas_undo_takes_back_a_drop_and_a_copy_with_the_takes_they_came_with(
     // One file, several of one drop, and a copy of a box with takes.
     for (made, by) in [(1, "drop"), (3, "drop"), (1, "copy")] {
         let root = tempfile::tempdir().unwrap();
-        let (_api, project, page) = moved_note(root.path()).await;
+        let (api, project, page) = moved_note(root.path()).await;
         let names: Vec<String> = match by {
             "drop" => (0..made).map(|n| format!("photo{n}")).collect(),
             _ => vec!["Performer_2".into()],
         };
         if by == "drop" {
             for (n, name) in names.iter().enumerate() {
-                let body = json!({ "source": picture(root.path(), n as u8), "name": name, "at": { "x": 500.0, "y": 80.0, "w": 240.0 } });
+                let body = json!({ "source": picture(&api, &project, n as u8), "name": name, "at": { "x": 500.0, "y": 80.0, "w": 240.0 } });
                 let answer = page.http.post(format!("{}/imports", page.at)).header("cozy-edit", "one-drop").json(&body).send().await.unwrap();
                 assert!(answer.status().is_success(), "{}", answer.text().await.unwrap());
             }
@@ -850,8 +849,8 @@ async fn canvas_undo_takes_back_a_drop_and_a_copy_with_the_takes_they_came_with(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canvas_undo_refuses_a_dropped_box_with_a_later_take_once_and_then_goes_on() {
     let root = tempfile::tempdir().unwrap();
-    let (_api, project, page) = moved_note(root.path()).await;
-    let _: api::calcifer::project::Imported = page.post_json("imports", json!({ "source": picture(root.path(), 0), "name": "photo", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } })).await;
+    let (api, project, page) = moved_note(root.path()).await;
+    let _: api::calcifer::project::Imported = page.post_json("imports", json!({ "source": picture(&api, &project, 0), "name": "photo", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } })).await;
     renders(&project, "photo").await;
     let (status, body) = page.step_raw("undo", canvas()).await;
     assert_eq!((status, body["error"]["message"].as_str()), (reqwest::StatusCode::CONFLICT, Some("photo has changed since. Delete it instead.")));
@@ -869,7 +868,7 @@ async fn canvas_undo_refuses_a_dropped_box_with_a_later_take_once_and_then_goes_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn canvas_undo_takes_back_a_box_that_was_brought_back_unless_it_was_worked_on_since() {
     let root = tempfile::tempdir().unwrap();
-    let (_api, project, page) = moved_note(root.path()).await;
+    let (api, project, page) = moved_note(root.path()).await;
     page.patch_json("assets/Performer", json!({ "fields": { "description": "an actor" } })).await;
     let held = project.folder.written().unwrap().get("Performer").unwrap().clone();
     page.delete("assets/Performer").await;
