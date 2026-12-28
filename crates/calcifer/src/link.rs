@@ -318,6 +318,15 @@ impl Link {
         Ok(self.machine.cancel(id.as_str()).await?)
     }
 
+    /// Monotonically raises the priority of a queued/active run on the machine (`cl-1855`).
+    pub(crate) async fn promote_priority(
+        &self,
+        id: &store::Sent,
+        priority: v1::Priority,
+    ) -> Result<Option<v1::RunState>, LinkError> {
+        Ok(self.machine.promote_priority(id.as_str(), priority).await?)
+    }
+
     /// Asks a remote machine to immediately purge a terminal run's artifacts, blobs,
     /// staging/scratch, and journal rows once all outputs have landed locally.
     pub(crate) async fn purge_artifacts(&self, id: &store::Sent) -> Result<(), LinkError> {

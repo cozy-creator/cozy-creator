@@ -219,6 +219,8 @@ pub mod path {
     pub const EVENTS: &str = "/v1/runs/{id}/events";
     /// `POST`: cancels the run; answers its [`super::RunState`].
     pub const CANCEL: &str = "/v1/runs/{id}/cancel";
+    /// `POST` a [`super::PriorityUpdate`]: monotonically raises the priority of a queued/active run; answers its [`super::RunState`].
+    pub const PRIORITY: &str = "/v1/runs/{id}/priority";
     /// `DELETE`: immediately purges all artifacts, blobs, staging/scratch, and journal rows for terminal run `{id}`.
     pub const RUN_ARTIFACTS: &str = "/v1/runs/{id}/artifacts";
     /// `POST`: creates or extends a lease on a retained remote artifact (`REMOTE_ARTIFACTS_V1`).
@@ -782,6 +784,12 @@ impl Priority {
     pub fn is_interactive(self) -> bool {
         self == Self::Interactive
     }
+}
+
+/// `POST /v1/runs/{id}/priority`: monotonically raises a queued or active run's priority (`cl-1855`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorityUpdate {
+    pub priority: Priority,
 }
 
 /// What a guess waits for (`RunState::waiting`) on a person's own computer while its models aren't there: they come once it's asked for.

@@ -253,7 +253,9 @@ pub(super) fn has_qwen4(api: &Api) {
     api.machines.stream_test_frame("rental", frame);
 }
 
-/// A rewrite made while its prompt is typed goes to an idle machine, as urgent as a render's: a render can come to wait for that very run.
+/// A rewrite made while its prompt is typed queues at `Priority::Batch` (`Flex`) even when the
+/// machine is busy running a render, supersedes cleanly on further edits so at most 1 speculative
+/// run exists per box, and promotes to `Priority::Normal` when Render coalesces onto it (`cl-1855`).
 #[test]
 fn a_rewrite_made_ahead_goes_as_a_renders_does() {
     deep(async {
@@ -283,15 +285,21 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
         let first = ask();
         let (target, _) = tokio::time::timeout(Duration::from_secs(60), first_run(&api, &project)).await.expect("no run was recorded");
         assert!(target.contains("prompt-enhancer/enhance"), "{target}");
-        assert_eq!(priority(&api, &project).await, Priority::Normal);
+        assert_eq!(priority(&api, &project).await, Priority::Batch);
 
-        // Typing goes on: the page asks for the new words' as it lets go of the first, which its machine works on. That one holds up nothing.
+        // Typing goes on: the box's prompt changes and the page asks for the new words' rewrite while
+        // the previous speculative run is still active on the machine. The old slot is superseded
+        // cleanly and waits for the old run to cancel before submitting the replacement (at most 1).
         let store = api.projects.store(&api, &project.id).await.unwrap();
         let newest = || store.runs(&RunFilter { limit: 1, ..Default::default() }).unwrap().0.remove(0).id;
         let run = newest();
         store.place(run.as_str(), "rental").unwrap();
         store.mark_sent(run.as_str(), "rental").unwrap();
         store.accept(run.as_str(), "rental", &v1::RunState { id: run.to_string(), number: 1, state: "running".into(), ..Default::default() }).unwrap();
+        let patch_body = json!({"fields": {"prompt": "A lit street at night in rain."}}).to_string();
+        assets::patch(State(api.clone()), Path((project.id.clone(), "Shot".into())), Ok(Bytes::from(patch_body)))
+            .await
+            .unwrap();
         let mut second = ask();
         first.abort();
         tokio::select! {
@@ -306,6 +314,171 @@ fn a_rewrite_made_ahead_goes_as_a_renders_does() {
             () = tokio::time::sleep(Duration::from_secs(60)) => panic!("never sent"),
         }
         second.abort();
+    });
+}
+
+/// Busy-machine queueing, priority promotion on Render, and zero-ready-machine no-auto-rent (`cl-1855`).
+#[test]
+fn speculative_enhance_queues_on_busy_machine_and_promotes_on_render_cl1855() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project, _) = stage(root.path()).await;
+        let made = json!({"name": "Shot", "exact": true, "tool": "minimax-h3/generate", "fields": {"prompt": "A lit street at night."}});
+        let _ = assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+
+        // 1. With zero ready machines (rental is Booting), speculative enhance refuses cleanly without renting.
+        let zero_ready = super::vlm_routes::enhance_asset(
+            State(api.clone()),
+            Path((project.id.clone(), "Shot".into())),
+            Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(zero_ready["status"], json!("skipped"));
+        assert!(
+            zero_ready["note"].as_str().unwrap_or_default().contains("No ready GPU machine"),
+            "{zero_ready}"
+        );
+
+        // 2. Make rental Ready + holding Qwen-4, and put an active running render on rental (so it's BUSY!).
+        super::files_room_tests::rental(&api, "rental", 1, Some(1 << 40));
+        has_qwen4(&api);
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let busy_render_id = api::ids::RunId::mint([7; 12]);
+        store
+            .submit(
+                "active-render",
+                "active-render",
+                crate::store::NewRun {
+                    project: Some(project.id.clone()),
+                    id: busy_render_id.clone(),
+                    kind: api::calcifer::Kind::Call,
+                    target: "minimax-h3/generate".into(),
+                    hub: None,
+                    machine: Some("rental".into()),
+                    pinned: true,
+                    spec: v1::RunSpec { priority: Priority::Normal, ..Default::default() },
+                    out_dir: super::landing(&project.root),
+                    warnings: vec![],
+                    inputs: vec![],
+                    wants: None,
+                    agreed: None,
+                    stays: vec![],
+                    batch: String::new(),
+                    job: None,
+                    task: crate::store::Task::None,
+                },
+            )
+            .unwrap();
+        store.mark_sent(busy_render_id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                busy_render_id.as_str(),
+                "rental",
+                &v1::RunState { id: busy_render_id.to_string(), number: 1, state: "running".into(), ..Default::default() },
+            )
+            .unwrap();
+        assert!(api.machines.ready("rental") && !api.machines.idle("rental"), "rental must be Ready + Busy");
+
+        // 3. Speculative enhance queues at Priority::Batch instead of skipping!
+        let api_spec = api.clone();
+        let proj_id = project.id.clone();
+        let spec_task = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_spec),
+                Path((proj_id, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": true}).to_string())),
+            )
+            .await
+        });
+
+        let wait_enhance_run = async || {
+            loop {
+                let (rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
+                if let Some(row) = rows.into_iter().find(|r| r.target.contains("prompt-enhancer/enhance")) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let enhance_row = tokio::time::timeout(Duration::from_secs(30), wait_enhance_run())
+            .await
+            .expect("speculative enhance must queue on busy ready machine");
+        assert_eq!(enhance_row.spec.priority, Priority::Batch, "speculative enhance must queue at Priority::Batch");
+
+        // Box's live status must show `queued` with `Qwen-4` label!
+        let state = super::model::of(&api, &project).await.unwrap().state(&project, true);
+        let shot = state.assets.iter().find(|a| a.name == "Shot").unwrap();
+        let enhancing = shot.enhancing.as_ref().expect("box must expose live enhancing status while queued");
+        assert_eq!(enhancing.phase, "queued");
+        assert_eq!(enhancing.rewriter_label, "Qwen-4");
+
+        // 4. Explicit Refresh (Interactive) coalesces onto the same Batch run and promotes it!
+        let api_ref = api.clone();
+        let proj_id2 = project.id.clone();
+        let refresh_task = tokio::spawn(async move {
+            super::vlm_routes::enhance_asset(
+                State(api_ref),
+                Path((proj_id2, "Shot".into())),
+                Ok(Bytes::from(json!({"mode": "qwen4", "on": ["rental"], "speculative": false, "force": false}).to_string())),
+            )
+            .await
+        });
+
+        let promoted = async {
+            loop {
+                let row = store.run(enhance_row.id.as_str()).unwrap().unwrap();
+                if row.spec.priority == Priority::Interactive {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let promoted_row = tokio::time::timeout(Duration::from_secs(15), promoted)
+            .await
+            .expect("coalescing Refresh must promote queued Batch run to Interactive");
+        assert_eq!(promoted_row.id, enhance_row.id, "must coalesce onto the exact same run");
+        let (all_rows, ..) = store.runs(&RunFilter { limit: 10, ..Default::default() }).unwrap();
+        let enhance_count = all_rows.iter().filter(|r| r.target.contains("prompt-enhancer/enhance")).count();
+        assert_eq!(enhance_count, 1, "zero duplicate enhance runs on coalesce");
+
+        // Complete the enhanced run and verify both callers receive the enhanced prompt.
+        let outcome = json!({
+            "status": "succeeded",
+            "result": {
+                "prompt": "A rain-slicked neon street at midnight, cinematic 35mm.",
+                "rewriter": "qwen4",
+                "rewriter_label": "Qwen-4",
+                "checkpoint": "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1"
+            }
+        });
+        store.mark_sent(enhance_row.id.as_str(), "rental").unwrap();
+        store
+            .accept(
+                enhance_row.id.as_str(),
+                "rental",
+                &v1::RunState { id: enhance_row.id.to_string(), number: 2, state: "running".into(), ..Default::default() },
+            )
+            .unwrap();
+        store
+            .settle(enhance_row.id.as_str(), &serde_json::from_value(outcome).unwrap(), 1)
+            .unwrap();
+        let ended = api.calcifer.record(&store.run(enhance_row.id.as_str()).unwrap().unwrap()).unwrap();
+        api.calcifer.publish(
+            &enhance_row.id,
+            vec![api::calcifer::Event::Completed { sequence_number: 1, run: ended }],
+        );
+
+        let spec_res = tokio::time::timeout(Duration::from_secs(15), spec_task).await.unwrap().unwrap().unwrap().0;
+        let ref_res = tokio::time::timeout(Duration::from_secs(15), refresh_task).await.unwrap().unwrap().unwrap().0;
+        assert_eq!(spec_res["status"], json!("enhanced"));
+        assert_eq!(ref_res["status"], json!("enhanced"));
+        assert_eq!(
+            ref_res["prompt"],
+            json!("A rain-slicked neon street at midnight, cinematic 35mm.")
+        );
+        api.down().await.unwrap();
     });
 }
 

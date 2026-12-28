@@ -2332,6 +2332,7 @@ impl Engine {
         self.with_journal_coalesced(|j| j.fetched(id, from, to))
     }
     /// See `Journal::set_width`.
+    /// See `Journal::set_width`.
     pub(crate) fn set_width(&self, id: &str, width: u32) -> io::Result<()> {
         let key = self.run_key(id);
         if let Some(((), waiters)) = self.run_table.mutate(&key, |live| {
@@ -2344,6 +2345,62 @@ impl Engine {
             return Ok(());
         }
         self.with_journal_coalesced(|j| j.set_width(id, width))
+    }
+
+    /// Monotonically raises priority on public run `id` and all active/queued descendant runs
+    /// (`cl-1855`). Returns the updated root record and every `RunKey` in the promoted subtree so
+    /// `Service` can forward `Event::PromoteJob` to `NodeScheduler`.
+    pub(crate) fn promote_priority(
+        &self,
+        actor: Option<&str>,
+        id: &str,
+        priority: api::machine::Priority,
+    ) -> io::Result<(Execution, Vec<RunKey>)> {
+        let scope = self.current_vault_scope();
+        let stored = crate::journal::stored_id(crate::private_io::current().as_ref(), id);
+        let root = if let Some(live) = self.run_table.get_public(scope.as_deref(), actor, &stored) {
+            live
+        } else {
+            self.get_public(actor, id)?
+        };
+        let root_key = RunKey::new(scope.clone(), &root.id);
+        let mut promoted_keys = Vec::new();
+        let mut queue = std::collections::VecDeque::from([root_key.clone()]);
+        let mut seen = std::collections::HashSet::from([root_key.clone()]);
+        let mut root_updated: Option<Execution> = None;
+        let mut any_changed = false;
+
+        while let Some(key) = queue.pop_front() {
+            promoted_keys.push(key.clone());
+            for child_id in self.run_table.all_child_ids(&key) {
+                let child_key = RunKey::new(scope.clone(), &child_id);
+                if seen.insert(child_key.clone()) {
+                    queue.push_back(child_key);
+                }
+            }
+            if let Some(((rec, changed), waiters)) = self.run_table.mutate(&key, |live| {
+                let changed = !live.record.state.terminal() && priority > live.record.invocation.priority;
+                if changed {
+                    live.record.invocation.priority = priority;
+                }
+                Ok((live.record.clone(), changed))
+            })? {
+                waiters.fire();
+                any_changed |= changed;
+                if key == root_key {
+                    root_updated = Some(rec);
+                }
+            } else if key == root_key && !root.state.terminal() {
+                let before = root.invocation.priority;
+                let rec = self.with_journal_coalesced(|j| j.promote_priority(&root.id, priority))?;
+                any_changed |= rec.invocation.priority > before;
+                root_updated = Some(rec);
+            }
+        }
+        if any_changed {
+            self.notify_activity();
+        }
+        Ok((root_updated.unwrap_or(root), promoted_keys))
     }
     /// See `Journal::needs`.
     pub(crate) fn needs(&self, id: &str, account: crate::journal::Account) -> io::Result<()> {

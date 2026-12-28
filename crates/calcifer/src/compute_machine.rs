@@ -138,6 +138,15 @@ pub(crate) trait ComputeMachine: Send + Sync + 'static {
     /// Requests cancellation of run `id`.
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>>;
 
+    /// Monotonically raises the scheduling priority of queued/active run `id` (`cl-1855`).
+    fn promote_priority<'a>(
+        &'a self,
+        _id: &'a str,
+        _priority: v1::Priority,
+    ) -> BoxFuture<'a, Result<Option<v1::RunState>, MachineError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Purges a terminal run's artifacts, blobs, staging/scratch, and journal rows on remote machines.
     fn purge_artifacts<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(async { Ok(()) })
@@ -377,6 +386,14 @@ impl ComputeMachine for RemoteMachine {
 
     fn cancel<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<v1::RunState, MachineError>> {
         Box::pin(self.machine.cancel(id))
+    }
+
+    fn promote_priority<'a>(
+        &'a self,
+        id: &'a str,
+        priority: v1::Priority,
+    ) -> BoxFuture<'a, Result<Option<v1::RunState>, MachineError>> {
+        Box::pin(self.machine.promote_priority(id, priority))
     }
 
     fn purge_artifacts<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
@@ -778,6 +795,20 @@ impl ComputeMachine for InProcessMachine {
         Box::pin(async move { self.inner.cancel(id).await.map_err(map_in_process_error) })
     }
 
+    fn promote_priority<'a>(
+        &'a self,
+        id: &'a str,
+        priority: v1::Priority,
+    ) -> BoxFuture<'a, Result<Option<v1::RunState>, MachineError>> {
+        Box::pin(async move {
+            self.inner
+                .promote_priority(id, priority)
+                .await
+                .map(Some)
+                .map_err(map_in_process_error)
+        })
+    }
+
     fn purge_artifacts<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), MachineError>> {
         Box::pin(async move { self.inner.purge_artifacts(id).await.map_err(map_in_process_error) })
     }
@@ -920,6 +951,7 @@ pub(crate) mod tests {
         pub(crate) gone: std::sync::Mutex<Vec<v1::ViewGone>>,
         pub(crate) sent: std::sync::Mutex<Vec<String>>,
         pub(crate) canceled: std::sync::Mutex<Vec<String>>,
+        pub(crate) promoted: std::sync::Mutex<Vec<(String, v1::Priority)>>,
         pub(crate) away: tokio::sync::watch::Sender<bool>,
         /// How often it was told that it isn't idle.
         pub(crate) kept: std::sync::atomic::AtomicUsize,
@@ -1150,6 +1182,22 @@ pub(crate) mod tests {
                     state: "canceled".into(),
                     ..Default::default()
                 })
+            })
+        }
+
+        fn promote_priority<'a>(
+            &'a self,
+            id: &'a str,
+            priority: v1::Priority,
+        ) -> BoxFuture<'a, Result<Option<v1::RunState>, MachineError>> {
+            self.told.promoted.lock().unwrap().push((id.to_owned(), priority));
+            let id = id.to_owned();
+            Box::pin(async move {
+                Ok(Some(v1::RunState {
+                    id,
+                    state: "queued".into(),
+                    ..Default::default()
+                }))
             })
         }
 

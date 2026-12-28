@@ -285,6 +285,35 @@ impl Runs {
         self.state_of(&canceled)
     }
 
+    /// Monotonically raises the scheduling priority of `actor`'s active/queued run `id` and any
+    /// queued/active descendant GPU jobs (`cl-1855`). Non-owner peers are capped at `Normal`.
+    pub(crate) fn promote_priority(
+        &self,
+        actor: VerifiedActor,
+        id: &str,
+        priority: v1::Priority,
+    ) -> Result<v1::RunState, Error> {
+        let effective = if actor.owner { priority } else { priority.min(v1::Priority::Normal) };
+        let filter = reader(actor);
+        let existing = self.service.engine.get_public(filter.as_deref(), id).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => Error::not_found("run_not_found", "this machine has no such run"),
+            _ => problem(error),
+        })?;
+        if !scope_allows(&existing) {
+            return Err(Error::forbidden(
+                "private_storage_scope",
+                "the run belongs to another project storage scope",
+            ));
+        }
+        let (updated, promoted_keys) = self
+            .service
+            .engine
+            .promote_priority(filter.as_deref(), id, effective)
+            .map_err(problem)?;
+        self.service.promote_gpu_jobs(&promoted_keys, effective);
+        self.state_of(&updated)
+    }
+
     /// Immediately purges all output/input blobs, result/staging/scratch dirs, in-memory triage,
     /// and journal rows for terminal run `id` owned by `actor`; `wholly`, what's held of it for reuse too. Idempotent if already purged.
     pub(crate) fn purge_artifacts(&self, actor: VerifiedActor, id: &str, wholly: bool) -> Result<(), Error> {

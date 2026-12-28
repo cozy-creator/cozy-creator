@@ -1242,6 +1242,13 @@ impl NodeScheduler {
         }));
     }
 
+    pub(crate) fn promote_job(&self, job_id: JobId, priority: Priority) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::PromoteJob {
+            job_id,
+            priority,
+        }));
+    }
+
     pub(crate) fn plan_failed(&self, job_id: JobId, reason: impl Into<String>) {
         let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::PlanFailed {
             job_id,

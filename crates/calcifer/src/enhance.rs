@@ -213,10 +213,148 @@ impl Rewriting {
     /// What this rewrite is known by in `project`, to `EnhancerService::runs`.
     pub(crate) fn key(&self, project: &str) -> String { owned(project, &self.cache_key) }
 
+    /// Stable cache key for this exact compiled prompt/media/model/rewriter request.
+    pub(crate) fn cache_key(&self) -> &str {
+        &self.cache_key
+    }
+
     /// The same words written another way: they take the place of those written before (`cache_key`).
-    fn anew(mut self) -> Self {
+    pub(crate) fn anew(mut self) -> Self {
         self.input.insert("seed".into(), json!(fresh_seed()));
         self
+    }
+}
+
+/// Live phase of a queued or in-progress speculative prompt enhancement (`cl-1855`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpeculativePhase {
+    Queued,
+    Enhancing,
+}
+
+impl SpeculativePhase {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Enhancing => "enhancing",
+        }
+    }
+}
+
+/// Callback invoked when a speculative enhancement moves between `Queued` and `Enhancing`.
+pub(crate) type PhaseCallback = Arc<dyn Fn(SpeculativePhase, Option<&str>) + Send + Sync>;
+
+/// Coordinates live monotonic priority promotion for one in-flight enhancement run (`cl-1855`).
+///
+/// Tracks the highest priority requested across all coalesced waiters. When a higher-priority
+/// caller (Render at `Normal`, or explicit Refresh at `Interactive`) joins an in-flight `Batch`
+/// enhancement:
+/// - If the Calcifer run has not yet been submitted, `current()` is already raised so `vlm.rs`
+///   submits directly at the promoted priority.
+/// - If the run is already submitted, `promote()` immediately updates Calcifer's durable spec and
+///   forwards `POST /v1/runs/{id}/priority` to the machine (`Engine` + `NodeScheduler`), and
+///   releases any speculative per-box turn so subsequent edits never block behind Render.
+pub(crate) struct PriorityHandle {
+    state: Mutex<PriorityState>,
+}
+
+struct PriorityState {
+    priority: Priority,
+    attached: Option<(Arc<Api>, ::api::ids::RunId)>,
+    turn: Option<Turn>,
+    on_promote: Option<Arc<dyn Fn(Priority) + Send + Sync>>,
+}
+
+impl PriorityHandle {
+    pub(crate) fn new(priority: Priority) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PriorityState {
+                priority,
+                attached: None,
+                turn: None,
+                on_promote: None,
+            }),
+        })
+    }
+
+    pub(crate) fn with_turn(priority: Priority, turn: Option<Turn>) -> Arc<Self> {
+        let kept_turn = (priority == Priority::Batch).then_some(turn).flatten();
+        Arc::new(Self {
+            state: Mutex::new(PriorityState {
+                priority,
+                attached: None,
+                turn: kept_turn,
+                on_promote: None,
+            }),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hook(
+        priority: Priority,
+        on_promote: Arc<dyn Fn(Priority) + Send + Sync>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PriorityState {
+                priority,
+                attached: None,
+                turn: None,
+                on_promote: Some(on_promote),
+            }),
+        })
+    }
+
+    pub(crate) fn current(&self) -> Priority {
+        self.state.lock().expect("priority handle lock").priority
+    }
+
+    /// Attaches the Calcifer run id once submitted; if another waiter already promoted priority
+    /// past `submitted_priority` while submission was in flight, forwards the promotion immediately.
+    pub(crate) fn attach_run(
+        &self,
+        api: Arc<Api>,
+        id: ::api::ids::RunId,
+        submitted_priority: Priority,
+    ) {
+        let promote_to = {
+            let mut state = self.state.lock().expect("priority handle lock");
+            state.attached = Some((api.clone(), id.clone()));
+            (state.priority > submitted_priority).then_some(state.priority)
+        };
+        if let Some(next) = promote_to {
+            api.calcifer.promote_priority(&id, next);
+        }
+    }
+
+    /// Monotonically raises priority; returns `true` iff priority increased.
+    pub(crate) fn promote(&self, next: Priority) -> bool {
+        let (attached, on_promote, dropped_turn) = {
+            let mut state = self.state.lock().expect("priority handle lock");
+            if next <= state.priority {
+                return false;
+            }
+            state.priority = next;
+            let dropped_turn = if next > Priority::Batch {
+                state.turn.take()
+            } else {
+                None
+            };
+            (state.attached.clone(), state.on_promote.clone(), dropped_turn)
+        };
+        drop(dropped_turn);
+        if let Some(cb) = on_promote {
+            cb(next);
+        }
+        if let Some((api, id)) = attached {
+            api.calcifer.promote_priority(&id, next);
+        }
+        true
+    }
+
+    /// Releases any held speculative per-box turn (called AFTER `calcifer.cancel` in drop guard).
+    pub(crate) fn release_turn(&self) {
+        let dropped = self.state.lock().expect("priority handle lock").turn.take();
+        drop(dropped);
     }
 }
 
@@ -238,6 +376,10 @@ pub(crate) struct Place {
     pub turn: Option<Turn>,
     /// Told its run, once there is one.
     pub began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>>,
+    /// Live priority promotion handle shared across coalesced waiters (`cl-1855`).
+    pub priority_handle: Option<Arc<PriorityHandle>>,
+    /// Optional phase observer (`Queued` -> `Enhancing`) for live box UI status (`cl-1855`).
+    pub phase: Option<PhaseCallback>,
 }
 
 pub(crate) type Turn = Arc<tokio::sync::OwnedMutexGuard<()>>;
@@ -336,13 +478,76 @@ struct RewriteError {
 /// A rewrite under way, `Shared` by all who wait for it: it goes on while one of them does, and is dropped, its run canceled, with the
 /// last. Failed, it says why, and what a render that goes on without it says.
 type Rewrite = BoxFuture<'static, Result<EnhancedResult, RewriteError>>;
+
+struct InFlightEntry {
+    number: u64,
+    future: WeakShared<Rewrite>,
+    priority: Arc<PriorityHandle>,
+}
+
+/// Single active speculative enhancement slot for one `(project_id, box_id)` (`cl-1855`).
+struct SpeculativeSlot {
+    generation: u64,
+    cache_key: String,
+    waiters: usize,
+    cancel_tx: watch::Sender<bool>,
+    status: ::api::calcifer::project::EnhancingNow,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Claim returned by [`EnhancerService::begin_speculative`], ensuring at most 1 speculative
+/// enhancement slot exists per `(project_id, box_id)`.
+pub(crate) struct SpeculativeClaim {
+    pub(crate) generation: u64,
+    pub(crate) cancel_rx: watch::Receiver<bool>,
+    pub(crate) turn: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) coalesced: bool,
+    pub(crate) guard: SpeculativeGuard,
+}
+
+/// RAII guard that releases one waiter from `(project_id, box_id)`'s speculative slot on drop,
+/// removing the slot and notifying listeners only if `generation` still owns it and no waiter remains.
+pub(crate) struct SpeculativeGuard {
+    service: EnhancerService,
+    key: (String, String),
+    generation: u64,
+}
+
+impl Drop for SpeculativeGuard {
+    fn drop(&mut self) {
+        let on_change = {
+            let mut slots = self.service.slots.lock().expect("enhancer slots lock");
+            let Some(slot) = slots.get_mut(&self.key) else {
+                return;
+            };
+            if slot.generation != self.generation {
+                return;
+            }
+            slot.waiters = slot.waiters.saturating_sub(1);
+            if slot.waiters == 0 {
+                slots.remove(&self.key).and_then(|old| old.on_change)
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = on_change {
+            cb();
+        }
+    }
+}
+
 /// Memoized, in-flight coalesced prompt enhancement service owned by [`Api`].
 #[derive(Clone, Default)]
 pub(crate) struct EnhancerService {
     cache: Arc<Mutex<CacheState>>,
-    /// The newest rewrite under way of each key, with its number.
-    in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
-    /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
+    /// The newest rewrite under way of each key, with its number and priority handle.
+    in_flight: Arc<Mutex<HashMap<String, InFlightEntry>>>,
+    /// At most 1 active speculative enhancement slot per `(project_id, box_id)` (`cl-1855`).
+    slots: Arc<Mutex<HashMap<(String, String), SpeculativeSlot>>>,
+    /// Per-`(project_id, box_id)` serialization turn so a superseded speculative run finishes
+    /// issuing cancel before its replacement submits (`cl-1766`, `cl-1855`).
+    turns: Arc<Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
+    /// Counts the rewrites and speculative slot generations as they begin.
     numbers: Arc<AtomicU64>,
     /// The run that makes each rewrite under way, by its key, with its number.
     runs: Arc<Mutex<HashMap<String, (u64, crate::RunId)>>>,
@@ -356,7 +561,7 @@ struct InFlight(EnhancerService, String, u64);
 impl Drop for InFlight {
     fn drop(&mut self) {
         let mut in_flight = self.0.in_flight.lock().expect("enhancer in_flight lock");
-        if in_flight.get(&self.1).is_some_and(|(number, _)| *number == self.2) {
+        if in_flight.get(&self.1).is_some_and(|entry| entry.number == self.2) {
             in_flight.remove(&self.1);
         }
         drop(in_flight);
@@ -370,12 +575,228 @@ impl EnhancerService {
         self.runs.lock().expect("enhancer runs lock").iter().map(|(key, (_, run))| (key.clone(), run.clone())).collect()
     }
 
-    /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept.
+    /// `project` is let go, by a lock for one: how its prompts were rewritten isn't kept, and
+    /// every speculative enhancement slot for `project` is canceled immediately (`cl-1855`).
     pub(crate) fn forget(&self, project: &str) {
         let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
         cache.entries.retain(|key, _| !key.starts_with(&its));
         cache.order.retain(|key| !key.starts_with(&its));
+        drop(cache);
         self.refused.lock().expect("refused lock").retain(|key| !key.starts_with(&its));
+        let canceled: Vec<(watch::Sender<bool>, Option<Arc<dyn Fn() + Send + Sync>>)> = {
+            let mut slots = self.slots.lock().expect("enhancer slots lock");
+            let keys: Vec<(String, String)> = slots
+                .keys()
+                .filter(|(proj, _)| proj == project)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| slots.remove(&k))
+                .map(|slot| (slot.cancel_tx, slot.on_change))
+                .collect()
+        };
+        self.turns
+            .lock()
+            .expect("enhancer turns lock")
+            .retain(|(proj, _), _| proj != project);
+        for (tx, on_change) in canceled {
+            let _ = tx.send(true);
+            if let Some(cb) = on_change {
+                cb();
+            }
+        }
+    }
+
+    /// Claims the single speculative enhancement slot for `(project_id, box_id)` (`cl-1855`).
+    /// - If an active speculative slot for the exact same `cache_key` already exists, coalesces
+    ///   onto it without canceling.
+    /// - If a different `cache_key` was queued/running for that box, immediately supersedes and
+    ///   cancels the previous slot so at most 1 speculative enhancement exists per box.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_speculative(
+        &self,
+        project_id: &str,
+        box_id: &str,
+        cache_key: String,
+        initial_phase: SpeculativePhase,
+        rewriter_label: String,
+        model_key: String,
+        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> SpeculativeClaim {
+        let key = (project_id.to_owned(), box_id.to_owned());
+        let turn = {
+            let mut turns = self.turns.lock().expect("enhancer turns lock");
+            turns.entry(key.clone()).or_default().clone()
+        };
+        let (claim, superseded_tx, notify) = {
+            let mut slots = self.slots.lock().expect("enhancer slots lock");
+            if let Some(existing) = slots.get_mut(&key)
+                && existing.cache_key == cache_key
+                && !*existing.cancel_tx.borrow()
+            {
+                existing.waiters += 1;
+                if on_change.is_some() {
+                    existing.on_change = on_change;
+                }
+                let generation = existing.generation;
+                let cancel_rx = existing.cancel_tx.subscribe();
+                let guard = SpeculativeGuard {
+                    service: self.clone(),
+                    key: key.clone(),
+                    generation,
+                };
+                (
+                    SpeculativeClaim {
+                        generation,
+                        cancel_rx,
+                        turn,
+                        coalesced: true,
+                        guard,
+                    },
+                    None,
+                    None,
+                )
+            } else {
+                let generation = self.numbers.fetch_add(1, Ordering::Relaxed) + 1;
+                let (cancel_tx, cancel_rx) = watch::channel(false);
+                let notify = on_change.clone();
+                let old = slots.insert(
+                    key.clone(),
+                    SpeculativeSlot {
+                        generation,
+                        cache_key,
+                        waiters: 1,
+                        cancel_tx,
+                        status: ::api::calcifer::project::EnhancingNow {
+                            phase: initial_phase.as_str().to_owned(),
+                            rewriter_label,
+                            model_key,
+                            machine: None,
+                        },
+                        on_change,
+                    },
+                );
+                let guard = SpeculativeGuard {
+                    service: self.clone(),
+                    key,
+                    generation,
+                };
+                (
+                    SpeculativeClaim {
+                        generation,
+                        cancel_rx,
+                        turn,
+                        coalesced: false,
+                        guard,
+                    },
+                    old.map(|slot| slot.cancel_tx),
+                    notify,
+                )
+            }
+        };
+        if let Some(tx) = superseded_tx {
+            let _ = tx.send(true);
+        }
+        if let Some(cb) = notify {
+            cb();
+        }
+        claim
+    }
+
+    /// Updates the live phase/machine of `(project_id, box_id)`'s active speculative slot if
+    /// `generation` still owns it, invoking `on_change` when the visible status changes.
+    pub(crate) fn update_speculative_phase(
+        &self,
+        project_id: &str,
+        box_id: &str,
+        generation: u64,
+        phase: SpeculativePhase,
+        machine: Option<&str>,
+    ) {
+        let notify = {
+            let mut slots = self.slots.lock().expect("enhancer slots lock");
+            let Some(slot) = slots.get_mut(&(project_id.to_owned(), box_id.to_owned())) else {
+                return;
+            };
+            if slot.generation != generation {
+                return;
+            }
+            let next_phase = phase.as_str();
+            let next_machine = machine
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            let changed = slot.status.phase != next_phase
+                || (next_machine.is_some() && slot.status.machine != next_machine);
+            if !changed {
+                return;
+            }
+            slot.status.phase = next_phase.to_owned();
+            if next_machine.is_some() {
+                slot.status.machine = next_machine;
+            }
+            slot.on_change.clone()
+        };
+        if let Some(cb) = notify {
+            cb();
+        }
+    }
+
+    /// Cancels and removes any active speculative enhancement slot for `(project_id, box_id)`
+    /// (on prompt/tool/model edit, draft switch, box deletion, or explicit Cancel, `cl-1855`).
+    pub(crate) fn cancel_box(&self, project_id: &str, box_id: &str) -> bool {
+        let removed = {
+            let mut slots = self.slots.lock().expect("enhancer slots lock");
+            slots.remove(&(project_id.to_owned(), box_id.to_owned()))
+        };
+        let Some(slot) = removed else {
+            return false;
+        };
+        let _ = slot.cancel_tx.send(true);
+        if let Some(cb) = slot.on_change {
+            cb();
+        }
+        true
+    }
+
+    /// Cancels `(project_id, box_id)`'s active speculative slot only if it targets a different
+    /// `cache_key` (used by explicit Refresh so matching `Batch` runs stay alive to coalesce & promote).
+    pub(crate) fn cancel_box_if_different(
+        &self,
+        project_id: &str,
+        box_id: &str,
+        cache_key: &str,
+    ) -> bool {
+        let removed = {
+            let mut slots = self.slots.lock().expect("enhancer slots lock");
+            let key = (project_id.to_owned(), box_id.to_owned());
+            if slots.get(&key).is_some_and(|slot| slot.cache_key != cache_key) {
+                slots.remove(&key)
+            } else {
+                None
+            }
+        };
+        let Some(slot) = removed else {
+            return false;
+        };
+        let _ = slot.cancel_tx.send(true);
+        if let Some(cb) = slot.on_change {
+            cb();
+        }
+        true
+    }
+
+    /// Snapshot of active speculative enhancement statuses for `project_id`, keyed by `box_id`.
+    pub(crate) fn enhancing_for_project(
+        &self,
+        project_id: &str,
+    ) -> HashMap<String, ::api::calcifer::project::EnhancingNow> {
+        let slots = self.slots.lock().expect("enhancer slots lock");
+        slots
+            .iter()
+            .filter(|((proj, _), _)| proj == project_id)
+            .map(|((_, box_id), slot)| (box_id.clone(), slot.status.clone()))
+            .collect()
     }
 
     /// Memoized + in-flight coalesced execution core (also directly unit-testable without a GPU).
@@ -419,11 +840,85 @@ impl EnhancerService {
         allowed_params: Vec<InferableParamSpec>,
         force: bool,
         hard_fail: bool,
-        mut in_line: Option<oneshot::Sender<()>>,
+        in_line: Option<oneshot::Sender<()>>,
         run_enhancer: F,
     ) -> Result<EnhanceOutcome, Error>
     where
         F: FnOnce(Option<oneshot::Sender<()>>, u64) -> Fut,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
+    {
+        self.enhance_with_priority_numbered(
+            project,
+            cache_key,
+            mode,
+            fallback_label,
+            allowed_params,
+            Priority::Normal,
+            None,
+            force,
+            hard_fail,
+            in_line,
+            move |in_line, _, number| run_enhancer(in_line, number),
+        )
+        .await
+    }
+
+    /// Memoized + in-flight coalesced execution core with live priority promotion (`cl-1855`):
+    /// when a higher-priority caller (`Normal` Render or `Interactive` Refresh) coalesces onto an
+    /// active `Batch` enhancement for the exact same `cache_key`, it joins that run with zero
+    /// duplicate work and promotes its priority via [`PriorityHandle::promote`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enhance_with_priority<F, Fut>(
+        &self,
+        project: &str,
+        cache_key: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
+        allowed_params: Vec<InferableParamSpec>,
+        priority: Priority,
+        priority_handle: Option<Arc<PriorityHandle>>,
+        force: bool,
+        hard_fail: bool,
+        in_line: Option<oneshot::Sender<()>>,
+        run_enhancer: F,
+    ) -> Result<EnhanceOutcome, Error>
+    where
+        F: FnOnce(Option<oneshot::Sender<()>>, Arc<PriorityHandle>) -> Fut,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
+    {
+        self.enhance_with_priority_numbered(
+            project,
+            cache_key,
+            mode,
+            fallback_label,
+            allowed_params,
+            priority,
+            priority_handle,
+            force,
+            hard_fail,
+            in_line,
+            move |in_line, handle, _| run_enhancer(in_line, handle),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn enhance_with_priority_numbered<F, Fut>(
+        &self,
+        project: &str,
+        cache_key: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
+        allowed_params: Vec<InferableParamSpec>,
+        priority: Priority,
+        mut priority_handle: Option<Arc<PriorityHandle>>,
+        force: bool,
+        hard_fail: bool,
+        mut in_line: Option<oneshot::Sender<()>>,
+        run_enhancer: F,
+    ) -> Result<EnhanceOutcome, Error>
+    where
+        F: FnOnce(Option<oneshot::Sender<()>>, Arc<PriorityHandle>, u64) -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
         if *mode == EnhancerMode::Off {
@@ -443,28 +938,56 @@ impl EnhancerService {
             return Ok(reused(hit));
         }
 
-        // Join an existing in-flight call for the same cache key (e.g. Render arriving while
-        // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
-        // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
+        // Join an existing in-flight call for the same cache key (e.g. Render or Refresh arriving
+        // while speculative blur/idle pre-enhance is queued/running at `Priority::Batch`) so zero
+        // duplicate work runs, promote its priority immediately, and dropping all waiters cancels
+        // the underlying enhancement run (`cl-1539`, `cl-1855`).
         let mut asks = Some((fallback_label, allowed_params, run_enhancer));
         loop {
-            let (rewrite, joined) = {
+            let (rewrite, joined, promote) = {
                 let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
-                match in_flight.get(&cache_key).filter(|_| !force).and_then(|(_, going)| going.upgrade()) {
-                    Some(going) => {
+                let existing = in_flight
+                    .get(&cache_key)
+                    .and_then(|entry| entry.future.upgrade().map(|going| (going, entry.priority.clone())));
+                let can_join = existing
+                    .as_ref()
+                    .is_some_and(|(_, handle)| !force || handle.current() == Priority::Batch);
+                match existing.filter(|_| can_join) {
+                    Some((going, handle)) => {
                         // That one's run is in line, or as good as.
                         drop(in_line.take());
-                        (going, true)
+                        (going, true, Some(handle))
                     }
                     None => {
-                        let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
+                        let (fallback_label, allowed_params, run_enhancer) =
+                            asks.take().expect("asked for itself once");
                         let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take(), number));
-                        in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
-                        (rewrite, false)
+                        let handle = priority_handle
+                            .take()
+                            .unwrap_or_else(|| PriorityHandle::new(priority));
+                        let rewrite = self.rewrite(
+                            cache_key.clone(),
+                            number,
+                            mode.clone(),
+                            fallback_label,
+                            allowed_params,
+                            run_enhancer(in_line.take(), handle.clone(), number),
+                        );
+                        in_flight.insert(
+                            cache_key.clone(),
+                            InFlightEntry {
+                                number,
+                                future: rewrite.downgrade().expect("not polled yet"),
+                                priority: handle,
+                            },
+                        );
+                        (rewrite, false, None)
                     }
                 }
             };
+            if let Some(handle) = promote {
+                handle.promote(priority);
+            }
             return match rewrite.await {
                 Ok(done) if joined => Ok(reused(done)),
                 Ok(done) => Ok(EnhanceOutcome::Enhanced(done)),
@@ -592,25 +1115,57 @@ impl EnhancerService {
         let own = matches!(mode, EnhancerMode::Custom(_));
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
+        let priority = place.priority;
+        let turn = place.turn.take();
+        let priority_handle = place
+            .priority_handle
+            .take()
+            .or_else(|| Some(PriorityHandle::with_turn(priority, turn)));
         let key = owned(&project, &cache_key);
         let (runs, by) = (self.runs.clone(), key.clone());
         if self.refused.lock().expect("refused lock").contains(&key) {
             input.insert("seed".into(), json!(fresh_seed()));
         }
-        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
-            if own {
-                without_unknown_seed(&api, &place, &target, &mut input).await;
-            }
-            let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
-                Some(Box::new(move |run| {
-                    let mut runs = runs.lock().expect("enhancer runs lock");
-                    if runs.get(&by).is_none_or(|(newer, _)| *newer < number) {
-                        runs.insert(by, (number, run.clone()));
+        let outcome = self
+            .enhance_with_priority_numbered(
+                &project,
+                cache_key,
+                &mode,
+                label,
+                inferable_params,
+                priority,
+                priority_handle,
+                force,
+                hard_fail,
+                in_line,
+                |in_line, handle, number| async move {
+                    if own {
+                        without_unknown_seed(&api, &place, &target, &mut input).await;
                     }
-                }));
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, began, ..place }, &target, input).await?)
-        })
-        .await?;
+                    let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
+                        Some(Box::new(move |run| {
+                            let mut runs = runs.lock().expect("enhancer runs lock");
+                            if runs.get(&by).is_none_or(|(newer, _)| *newer < number) {
+                                runs.insert(by, (number, run.clone()));
+                            }
+                        }));
+                    EnhancerPackageReply::from_result_value(
+                        &vlm::run_json_call(
+                            &api,
+                            Place {
+                                in_line,
+                                began,
+                                priority_handle: Some(handle),
+                                ..place
+                            },
+                            &target,
+                            input,
+                        )
+                        .await?,
+                    )
+                },
+            )
+            .await?;
         let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
             if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
                 self.refused.lock().expect("refused lock").remove(&key);
@@ -2084,5 +2639,299 @@ mod tests {
         assert_eq!(img_canonical.duration_s, None);
         assert_eq!(img_canonical.generate_audio, None);
         assert_eq!(img_canonical.hear_source_audio, None);
+    }
+
+    #[tokio::test]
+    async fn speculative_slot_supersedes_in_place_per_box_id_and_cancels_on_edit_or_lock_cl1855() {
+        let svc = EnhancerService::default();
+        let changes = Arc::new(AtomicUsize::new(0));
+        let on_change = || {
+            let c = changes.clone();
+            Some(Arc::new(move || {
+                c.fetch_add(1, Ordering::SeqCst);
+            }) as Arc<dyn Fn() + Send + Sync>)
+        };
+
+        // Rapid 5 edits on the same immutable `(project_id, box_id)` supersede 1..=4 immediately
+        // and leave strictly 1 active slot holding the 5th prompt.
+        let mut claims = Vec::new();
+        for i in 1..=5 {
+            let claim = svc.begin_speculative(
+                "proj-1",
+                "box-immutable-id",
+                format!("key-{i}"),
+                SpeculativePhase::Queued,
+                "Qwen-4".into(),
+                "minimax-h3-image/generate".into(),
+                on_change(),
+            );
+            assert!(!claim.coalesced, "distinct prompt edit {i} must supersede previous slot");
+            claims.push(claim);
+        }
+        for (idx, claim) in claims[..4].iter().enumerate() {
+            assert!(
+                *claim.cancel_rx.borrow(),
+                "superseded speculative edit {} must be canceled immediately",
+                idx + 1
+            );
+        }
+        assert!(!*claims[4].cancel_rx.borrow(), "5th (latest) edit must remain active");
+
+        // Same cache key on the same box coalesces cleanly without canceling the active slot.
+        let dup = svc.begin_speculative(
+            "proj-1",
+            "box-immutable-id",
+            "key-5".into(),
+            SpeculativePhase::Queued,
+            "Qwen-4".into(),
+            "minimax-h3-image/generate".into(),
+            on_change(),
+        );
+        assert!(dup.coalesced);
+        assert!(!*claims[4].cancel_rx.borrow());
+
+        // Live phase transition Queued -> Enhancing updates visible box snapshot cleanly.
+        let snap_q = svc.enhancing_for_project("proj-1");
+        assert_eq!(snap_q["box-immutable-id"].phase, "queued");
+        assert_eq!(snap_q["box-immutable-id"].rewriter_label, "Qwen-4");
+        svc.update_speculative_phase(
+            "proj-1",
+            "box-immutable-id",
+            claims[4].generation,
+            SpeculativePhase::Enhancing,
+            Some("pod-a"),
+        );
+        let snap_e = svc.enhancing_for_project("proj-1");
+        assert_eq!(snap_e["box-immutable-id"].phase, "enhancing");
+        assert_eq!(snap_e["box-immutable-id"].machine.as_deref(), Some("pod-a"));
+
+        // Stale guard drops from superseded claims 1..=4 must NOT disturb active slot 5.
+        claims.drain(..4);
+        assert!(svc.enhancing_for_project("proj-1").contains_key("box-immutable-id"));
+
+        // Another box in the same project has an independent slot.
+        let other_box = svc.begin_speculative(
+            "proj-1",
+            "box-other-id",
+            "key-other".into(),
+            SpeculativePhase::Queued,
+            "Qwen-4".into(),
+            "minimax-h3-image/generate".into(),
+            on_change(),
+        );
+        assert_eq!(svc.enhancing_for_project("proj-1").len(), 2);
+
+        // cancel_box cancels only the targeted box.
+        assert!(svc.cancel_box("proj-1", "box-immutable-id"));
+        assert!(*claims[0].cancel_rx.borrow());
+        assert!(*dup.cancel_rx.borrow());
+        assert!(!*other_box.cancel_rx.borrow());
+        assert_eq!(svc.enhancing_for_project("proj-1").len(), 1);
+
+        // Project lock (`forget`) cancels all remaining slots for that project.
+        svc.forget("proj-1");
+        assert!(*other_box.cancel_rx.borrow());
+        assert!(svc.enhancing_for_project("proj-1").is_empty());
+        assert!(changes.load(Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn render_and_refresh_coalesce_onto_batch_and_promote_priority_cl1855() {
+        let svc = Arc::new(EnhancerService::default());
+        let promoted = Arc::new(Mutex::new(Vec::<Priority>::new()));
+        let promoted_hook = promoted.clone();
+        let handle = PriorityHandle::with_hook(
+            Priority::Batch,
+            Arc::new(move |p| promoted_hook.lock().unwrap().push(p)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        // 1. Speculative Batch enhancement starts and waits in queue.
+        let (svc_bg, calls_bg, started_bg, gate_bg) =
+            (svc.clone(), calls.clone(), started.clone(), gate.clone());
+        let bg = tokio::spawn(async move {
+            svc_bg
+                .enhance_with_priority(
+                    "proj-1",
+                    "prompt-key".into(),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    vec![],
+                    Priority::Batch,
+                    Some(handle),
+                    false,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        calls_bg.fetch_add(1, Ordering::SeqCst);
+                        started_bg.notify_one();
+                        gate_bg.notified().await;
+                        Ok(EnhancerPackageReply {
+                            prompt: "Enhanced cinema prompt.".into(),
+                            rewriter: Some("qwen4".into()),
+                            rewriter_label: Some("Qwen-4".into()),
+                            checkpoint: "ckpt".into(),
+                            params: BTreeMap::new(),
+                        })
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+
+        // 2. Render arrives at Priority::Normal -> coalesces (zero duplicate call) and promotes Batch -> Normal.
+        let (svc_r, calls_r) = (svc.clone(), calls.clone());
+        let render = tokio::spawn(async move {
+            svc_r
+                .enhance_with_priority(
+                    "proj-1",
+                    "prompt-key".into(),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    vec![],
+                    Priority::Normal,
+                    None,
+                    false,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        calls_r.fetch_add(1, Ordering::SeqCst);
+                        panic!("Render must coalesce onto in-flight Batch enhancement");
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until Normal promotion has fired.
+        while promoted.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*promoted.lock().unwrap(), vec![Priority::Normal]);
+
+        // 3. Unforced Interactive caller (Refresh while queued/pending) promotes Normal -> Interactive.
+        let (svc_i, calls_i) = (svc.clone(), calls.clone());
+        let interactive = tokio::spawn(async move {
+            svc_i
+                .enhance_with_priority(
+                    "proj-1",
+                    "prompt-key".into(),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    vec![],
+                    Priority::Interactive,
+                    None,
+                    false,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        calls_i.fetch_add(1, Ordering::SeqCst);
+                        panic!("Interactive caller must coalesce onto active enhancement");
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        while promoted.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            *promoted.lock().unwrap(),
+            vec![Priority::Normal, Priority::Interactive]
+        );
+
+        gate.notify_one();
+        let (r_bg, r_render, r_int) = tokio::join!(bg, render, interactive);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "strictly one enhancer invocation");
+        for outcome in [r_bg.unwrap(), r_render.unwrap(), r_int.unwrap()] {
+            match outcome {
+                EnhanceOutcome::Enhanced(res) => assert_eq!(res.prompt, "Enhanced cinema prompt."),
+                other => panic!("expected Enhanced, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn force_refresh_coalesces_and_promotes_when_in_flight_is_batch_cl1855() {
+        let svc = Arc::new(EnhancerService::default());
+        let promoted = Arc::new(Mutex::new(Vec::<Priority>::new()));
+        let promoted_hook = promoted.clone();
+        let handle = PriorityHandle::with_hook(
+            Priority::Batch,
+            Arc::new(move |p| promoted_hook.lock().unwrap().push(p)),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let (svc_bg, calls_bg, started_bg, gate_bg) =
+            (svc.clone(), calls.clone(), started.clone(), gate.clone());
+        let bg = tokio::spawn(async move {
+            svc_bg
+                .enhance_with_priority(
+                    "proj-1",
+                    "refresh-key".into(),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    vec![],
+                    Priority::Batch,
+                    Some(handle),
+                    false,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        calls_bg.fetch_add(1, Ordering::SeqCst);
+                        started_bg.notify_one();
+                        gate_bg.notified().await;
+                        Ok(EnhancerPackageReply {
+                            prompt: "Promoted via refresh.".into(),
+                            rewriter: Some("qwen4".into()),
+                            rewriter_label: Some("Qwen-4".into()),
+                            checkpoint: "ckpt".into(),
+                            params: BTreeMap::new(),
+                        })
+                    },
+                )
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+
+        let (svc_f, calls_f) = (svc.clone(), calls.clone());
+        let refresh = tokio::spawn(async move {
+            svc_f
+                .enhance_with_priority(
+                    "proj-1",
+                    "refresh-key".into(),
+                    &EnhancerMode::Qwen4,
+                    "Qwen-4".into(),
+                    vec![],
+                    Priority::Interactive,
+                    None,
+                    true,
+                    false,
+                    None,
+                    move |_, _| async move {
+                        calls_f.fetch_add(1, Ordering::SeqCst);
+                        panic!("force Refresh must coalesce & promote a Batch in-flight run");
+                    },
+                )
+                .await
+                .unwrap()
+        });
+
+        while promoted.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*promoted.lock().unwrap(), vec![Priority::Interactive]);
+        gate.notify_one();
+        let (r_bg, r_ref) = tokio::join!(bg, refresh);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(r_bg.unwrap(), EnhanceOutcome::Enhanced(_)));
+        assert!(matches!(r_ref.unwrap(), EnhanceOutcome::Enhanced(_)));
     }
 }

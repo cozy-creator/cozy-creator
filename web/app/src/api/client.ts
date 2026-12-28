@@ -126,7 +126,7 @@ export interface EnhanceAssetRequest {
 
 /** Response returned from `POST /v1/projects/{id}/assets/{name}/enhance`. */
 export interface EnhanceAssetResponse {
-  status: "enhanced" | "cached" | "skipped" | "off"
+  status: "enhanced" | "cached" | "skipped" | "off" | "superseded" | "canceled"
   model_key?: string
   prompt?: string
   rewriter?: string | null
@@ -841,6 +841,14 @@ export class Client {
       body,
       undefined,
       { once: signal },
+    )
+  }
+
+  /** Cancels any active queued or running speculative prompt enhancement for this box (`cl-1855`). */
+  cancelEnhanceAsset(id: string, name: string): Promise<void> {
+    return this.write(
+      "DELETE",
+      `${project(id)}/assets/${encodeURIComponent(name)}/enhance`,
     )
   }
 

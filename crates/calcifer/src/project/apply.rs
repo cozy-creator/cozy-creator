@@ -2029,6 +2029,11 @@ impl Worked {
 
     /// What follows its write, once that has committed.
     pub(super) async fn done(self, api: &Arc<Api>, project: &Arc<Project>) -> Result<Applied, Error> {
+        for planned in self.wrote() {
+            if let Some(on) = &planned.on {
+                api.enhancer.cancel_box(&project.id, &super::unseen::id_of(on));
+            }
+        }
         for reading in project.walker.lock().expect("walker lock").readings.values_mut() {
             self.wrote().filter(|planned| planned.did == "created").for_each(|planned| reading.moved(&planned.name));
         }

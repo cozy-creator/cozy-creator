@@ -1842,6 +1842,26 @@ pub(crate) trait RunJournal {
         self.journal_write(|tx| cancel_in(tx, id))
     }
 
+    /// Monotonically raises the priority stored in an unsettled run's spec (`cl-1855`).
+    fn promote_priority(&self, id: &str, priority: v1::Priority) -> Result<bool> {
+        self.journal_write(|tx| {
+            let Some(mut row) =
+                run_in(tx, id)?.filter(|row| row.state != State::Settled && priority > row.spec.priority)
+            else {
+                return Ok(false);
+            };
+            row.spec.priority = priority;
+            let spec = seal_run(
+                tx,
+                id,
+                &run_context(id, "spec"),
+                &serde_json::to_vec(&row.spec).expect("serializes"),
+            )?;
+            tx.execute("UPDATE runs SET spec = ?2 WHERE id = ?1", params![id, spec])?;
+            Ok(true)
+        })
+    }
+
     /// `request_cancel` as the project locks: however the run ends, it's canceled for that (`end`), unless it was canceled before.
     fn cancel_for_lock(&self, id: &str) -> Result<Vec<Event>> {
         self.journal_write(|tx| {

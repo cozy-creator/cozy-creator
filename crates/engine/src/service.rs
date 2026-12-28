@@ -44,6 +44,7 @@ pub(crate) struct Call {
 struct TrackedGpuJob {
     sent: crate::gpu_service::Submitted,
     cancel_forwarded: bool,
+    gpu_wait_reported: bool,
 }
 
 pub(crate) struct Service {
@@ -1257,8 +1258,18 @@ impl Service {
                         && cpu_active()? <= self.parallelism
                     {
                         if let Some(sent) = self.submit_gpu(&pool, &record, calls.clone())? {
-                            self.submitted_gpu_jobs.lock().unwrap().insert(key.clone(), TrackedGpuJob { sent, cancel_forwarded: false });
+                            self.submitted_gpu_jobs.lock().unwrap().insert(
+                                key.clone(),
+                                TrackedGpuJob {
+                                    sent,
+                                    cancel_forwarded: false,
+                                    gpu_wait_reported: false,
+                                },
+                            );
                             self.went(&key, &record);
+                            if !root && !on_gpus.is_empty() {
+                                self.report_child_gpu_wait(&key, &scope, &record, &on_gpus);
+                            }
                             // Still track as waiting in case NodeScheduler queued it behind active work.
                             left_waiting.push((key.clone(), record.clone()));
                             if !next_gpu_seen && root {
@@ -1270,6 +1281,9 @@ impl Service {
                             return Ok(());
                         }
                         return Ok(());
+                    }
+                    if !root && !on_gpus.is_empty() {
+                        self.report_child_gpu_wait(&key, &scope, &record, &on_gpus);
                     }
                     left_waiting.push((key.clone(), record.clone()));
                     if !next_gpu_seen {
@@ -1419,7 +1433,7 @@ impl Service {
         let function = api::interface::entrypoint(&held.record.interface, &run.entrypoint);
         function.map_or(Ok(0), |function| self.engine.files_size(&record.id, function, &run.input, &run.inputs))
     }
-    /// The runs holding this machine's GPUs, each as what was asked (a call's root), with its job there.
+    /// The runs holding this machine's GPUs, each with its job.
     fn on_gpus(&self, pool: &Pool) -> Vec<(Option<String>, Execution, Option<crate::scheduler::JobId>)> {
         let asked = |key: &RunKey| {
             crate::sealed_vault::within_scope_opt(key.scope.as_deref(), || {
@@ -1428,6 +1442,68 @@ impl Service {
             })
         };
         pool.gpu_holders().into_iter().filter_map(|(key, job)| Some((key.scope.clone(), asked(&key).ok()?, job))).collect()
+    }
+
+    /// Emits a single `gpu: { state: "wait", .. }` frame on a child GPU run's root when all GPUs
+    /// are held by other runs so parent orchestrators (e.g. `_/prompt-enhancer/enhance`) surface
+    /// queued-for-GPU status cleanly until `record_gpu_grant_ordinals` emits `state: "grant"` (`cl-1855`).
+    fn report_child_gpu_wait(
+        &self,
+        key: &RunKey,
+        scope: &Option<String>,
+        record: &Execution,
+        on_gpus: &[(Option<String>, Execution, Option<crate::scheduler::JobId>)],
+    ) {
+        let root_id = if record.invocation.root.is_empty() {
+            record.invocation.parent.as_str()
+        } else {
+            record.invocation.root.as_str()
+        };
+        if root_id.is_empty() {
+            return;
+        }
+        // Only emit if another root actually holds the GPU(s).
+        if on_gpus.iter().all(|(hscope, holder, _)| hscope == scope && holder.id == root_id) {
+            return;
+        }
+        let mut map = self.submitted_gpu_jobs.lock().unwrap();
+        let Some(entry) = map.get_mut(key).filter(|entry| !entry.gpu_wait_reported) else {
+            return;
+        };
+        entry.gpu_wait_reported = true;
+        drop(map);
+        let behind = on_gpus
+            .iter()
+            .find(|(hscope, holder, _)| {
+                hscope == scope
+                    && holder.id != root_id
+                    && holder.invocation.local_private.is_none()
+                    && record.invocation.local_private.is_none()
+            })
+            .and_then(|(_, holder, _)| holder.submission.as_ref().map(|s| s.request_id.clone()))
+            .unwrap_or_default();
+        let width = record.invocation.widths.first().copied().unwrap_or(record.invocation.degree).max(1);
+        let _ = self.engine.append_gpu(
+            root_id,
+            &serde_json::json!({ "gpu": { "state": "wait", "width": width, "behind": behind } }),
+        );
+    }
+
+    /// Forwards priority promotions (`Batch` -> `Normal` / `Interactive`) to `NodeScheduler` for
+    /// any tracked GPU jobs in `keys` (`cl-1855`).
+    pub(crate) fn promote_gpu_jobs(&self, keys: &[RunKey], priority: api::machine::Priority) {
+        let Some(pool) = self.pool() else {
+            return;
+        };
+        let jobs: Vec<crate::scheduler::JobId> = {
+            let map = self.submitted_gpu_jobs.lock().unwrap();
+            keys.iter()
+                .filter_map(|key| map.get(key).map(|entry| entry.sent.job))
+                .collect()
+        };
+        for job in jobs {
+            pool.scheduler().promote_job(job, priority);
+        }
     }
     /// What GPU run `record` waits for: those holding the GPUs that pause for it, else those that end first.
     pub(crate) fn gpu_wait(&self, scope: &Option<String>, record: &Execution, held: &[(&Option<String>, &Execution, bool)]) -> String {

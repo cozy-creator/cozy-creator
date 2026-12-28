@@ -307,6 +307,8 @@ struct CalciferRunGuard {
     api: Arc<Api>,
     id: RunId,
     ended: bool,
+    /// Priority handle owning any speculative per-box turn, released AFTER cancel runs (`cl-1855`).
+    priority_handle: Option<Arc<crate::enhance::PriorityHandle>>,
     /// Given up after its run is canceled.
     _turn: Option<crate::enhance::Turn>,
 }
@@ -319,6 +321,9 @@ impl Drop for CalciferRunGuard {
         {
             tracing::warn!(run = %self.id, "canceling VLM run after caller dropped stream: {err}");
         }
+        if let Some(handle) = self.priority_handle.take() {
+            handle.release_turn();
+        }
     }
 }
 
@@ -330,12 +335,22 @@ struct Asked {
     tail: broadcast::Receiver<(RunId, Event)>,
     stop: watch::Receiver<bool>,
     cancel: Option<watch::Receiver<bool>>,
+    phase: Option<crate::enhance::PhaseCallback>,
+    started_busy: bool,
 }
 
 impl Asked {
     /// Awaits its run's end; an error if it failed.
     async fn ended(mut self) -> Result<Run, Error> {
         let project = self.run.project_id.clone();
+        let mut had_gpu_wait = self.run.waiting.as_deref().is_some_and(|w| !w.is_empty());
+        let report_phase = |phase: &Option<crate::enhance::PhaseCallback>,
+                            next: crate::enhance::SpeculativePhase,
+                            machine: Option<&str>| {
+            if let Some(cb) = phase {
+                cb(next, machine);
+            }
+        };
         while !is_terminal_status(self.run.status) {
             let received = tokio::select! {
                 received = self.tail.recv() => received,
@@ -349,6 +364,44 @@ impl Asked {
                     | Event::Failed { run, .. }
                     | Event::Canceled { run, .. },
                 )) if id == self.guard.id => self.run = run,
+                Ok((id, Event::Queued { run, .. })) if id == self.guard.id => {
+                    report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, run.machine.as_deref());
+                    self.run = run;
+                }
+                Ok((id, Event::Waiting { reason, gpus, .. })) if id == self.guard.id => {
+                    if reason.is_empty() {
+                        had_gpu_wait = false;
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Enhancing,
+                            self.run.machine.as_deref(),
+                        );
+                    } else {
+                        had_gpu_wait |= gpus.is_some();
+                        report_phase(
+                            &self.phase,
+                            crate::enhance::SpeculativePhase::Queued,
+                            self.run.machine.as_deref(),
+                        );
+                    }
+                }
+                Ok((id, Event::Progress { .. } | Event::OutputDelta { .. })) if id == self.guard.id => {
+                    report_phase(
+                        &self.phase,
+                        crate::enhance::SpeculativePhase::Enhancing,
+                        self.run.machine.as_deref(),
+                    );
+                }
+                Ok((id, Event::InProgress { run, .. })) if id == self.guard.id => {
+                    let machine = run.machine.as_deref();
+                    if run.waiting.as_deref().is_some_and(|w| !w.is_empty()) {
+                        had_gpu_wait = true;
+                        report_phase(&self.phase, crate::enhance::SpeculativePhase::Queued, machine);
+                    } else if run.gpu_width.is_some() || (!self.started_busy && !had_gpu_wait) {
+                        report_phase(&self.phase, crate::enhance::SpeculativePhase::Enhancing, machine);
+                    }
+                    self.run = run;
+                }
                 Ok(_) => {}
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     self.run = crate::api::as_it_stands(&self.guard.api, project.as_deref(), &self.guard.id).await?;
@@ -674,7 +727,19 @@ pub(crate) async fn run_call(
     target: &str,
     input: Map<String, Value>,
 ) -> Result<Run, Error> {
-    let crate::enhance::Place { project, on, placed, hub, priority, cancel, in_line, turn, began } = place;
+    let crate::enhance::Place {
+        project,
+        on,
+        placed,
+        hub,
+        priority,
+        cancel,
+        in_line,
+        turn,
+        began,
+        priority_handle,
+        phase,
+    } = place;
     ::api::config::check_retired_vlm_env()?;
     let hub = if hub.trim().is_empty() {
         crate::runs::hub(api, "")
@@ -699,6 +764,8 @@ pub(crate) async fn run_call(
             cancel,
             in_line,
             turn,
+            priority_handle,
+            phase,
         )
         .await?;
         if let Some(began) = began {
@@ -767,6 +834,8 @@ async fn ask_calcifer_run(
         req.cancel,
         None,
         None,
+        None,
+        None,
     )
     .await
 }
@@ -792,7 +861,13 @@ async fn submit_internal_run(
     mut cancel: Option<watch::Receiver<bool>>,
     mut in_line: Option<oneshot::Sender<()>>,
     turn: Option<crate::enhance::Turn>,
+    priority_handle: Option<Arc<crate::enhance::PriorityHandle>>,
+    phase: Option<crate::enhance::PhaseCallback>,
 ) -> Result<Asked, Error> {
+    let effective_priority = priority_handle
+        .as_ref()
+        .map_or(priority, |handle| handle.current().max(priority));
+    let allow_rent = allow_rent || effective_priority > ::api::machine::Priority::Batch;
     let mut effective_on: Vec<On> = if allow_rent {
         on.to_vec()
     } else {
@@ -801,21 +876,22 @@ async fn submit_internal_run(
             .cloned()
             .collect()
     };
-    if priority == ::api::machine::Priority::Batch {
-        // Owner decision (2026-12-18, cl-1426): speculative draft preparation must NEVER rent a
-        // new GPU and must NEVER evict or delay an active render on a busy machine. Restrict
-        // placement to already-ready, currently idle machines.
+    if effective_priority == ::api::machine::Priority::Batch {
+        // Owner decision (2026-12-28, cl-1855): speculative prompt enhancements MUST NEVER rent a
+        // new GPU (`allow_rent: false`), and instead of refusing when GPUs are busy, queue cleanly
+        // onto ready machines at `Priority::Batch` (`Flex`) behind active renders (preferring idle
+        // ready machines when available, else shortest ETA via `runs::prepare`).
         if effective_on.contains(&On::Any) {
             effective_on.clear();
         }
         // Of its project's machines, when it names none.
         effective_on = crate::placement::candidates(api, &crate::placement::Work::named(project_id, &effective_on))?.machines;
-        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.idle(name)));
+        effective_on.retain(|on| matches!(on, On::Machine(name) if api.machines.ready(name)));
         if effective_on.is_empty() {
             return Err(Error::new(
                 Kind::Unavailable,
                 DEFERRED,
-                "All ready machines are busy; prompt enhancement will run when you press Render.",
+                "No ready GPU machine is available; prompt enhancement will run when you press Render.",
             ));
         }
     }
@@ -831,17 +907,18 @@ async fn submit_internal_run(
         agreed: if allow_rent { agreed.cloned() } else { None },
         no_enhance: true,
         plain,
-        ahead: priority == ::api::machine::Priority::Batch,
-        // `Batch` went to an idle machine (above) and isn't sent as that: a render can come to wait for this very run
-        // (`EnhancerService::in_flight`), and nothing raises the priority of a run once sent.
-        priority: priority.max(::api::machine::Priority::Normal),
+        ahead: effective_priority == ::api::machine::Priority::Batch,
+        // Send speculative enhancements at true `Priority::Batch` (`Flex`) so they never preempt
+        // or delay active renders; if Render (`Normal`) or Refresh (`Interactive`) coalesces onto
+        // this in-flight run, `PriorityHandle::promote` raises it live (`cl-1855`).
+        priority: effective_priority,
         ..Default::default()
     };
 
     let mut stop = api.stop_signal();
     let mut prepare_state = PrepareRetryState::new(MAX_PREPARE_ATTEMPTS);
 
-    let (submitted, guard, tail) = loop {
+    let (submitted, guard, tail, started_busy) = loop {
         if *stop.borrow() {
             return Err(stopping());
         }
@@ -858,7 +935,12 @@ async fn submit_internal_run(
         getrandom::fill(&mut nonce).expect("OS provides randomness");
         let key = format!("{OWN_KEY}{}", hex::encode(nonce));
         // In a task of its own: a caller gone as its run is recorded leaves it canceled, not queued with no one to follow it.
-        let (owner, ask, turn) = (api.clone(), ask.clone(), turn.clone());
+        let (owner, ask, turn, handle_for_task) = (
+            api.clone(),
+            ask.clone(),
+            turn.clone(),
+            priority_handle.clone(),
+        );
         let submitting = async move {
             let submitted = crate::runs::request_vlm(&owner, &key, ask, placed).await?;
             #[cfg(test)]
@@ -867,7 +949,13 @@ async fn submit_internal_run(
                 crate::machines::lock(&owner.calcifer.awaited).insert(submitted.run.id.clone(), submitted.run.machine.clone().unwrap_or_default());
                 owner.calcifer.noted();
             }
-            let guard = CalciferRunGuard { id: submitted.run.id.clone(), ended: submitted.preparing, api: owner, _turn: turn };
+            let guard = CalciferRunGuard {
+                id: submitted.run.id.clone(),
+                ended: submitted.preparing,
+                api: owner,
+                priority_handle: (!submitted.preparing).then_some(handle_for_task).flatten(),
+                _turn: turn,
+            };
             Ok::<_, Error>((submitted, guard))
         };
         let submitting = tokio::spawn(crate::private_io::context(crate::private_io::current(), submitting));
@@ -875,7 +963,25 @@ async fn submit_internal_run(
         // It's in line, or can't be before its machine is ready.
         drop(in_line.take());
         match prepare_state.on_submitted(submitted.preparing) {
-            PrepareStep::Ready => break (submitted, guard, tail),
+            PrepareStep::Ready => {
+                if let Some(handle) = &priority_handle {
+                    handle.attach_run(api.clone(), submitted.run.id.clone(), effective_priority);
+                }
+                let machine = submitted.run.machine.as_deref();
+                let busy_now = machine.is_some_and(|m| !api.machines.idle(m));
+                if let Some(cb) = &phase {
+                    let initial = if busy_now
+                        || submitted.run.status == Status::Queued
+                        || submitted.run.waiting.as_deref().is_some_and(|w| !w.is_empty())
+                    {
+                        crate::enhance::SpeculativePhase::Queued
+                    } else {
+                        crate::enhance::SpeculativePhase::Enhancing
+                    };
+                    cb(initial, machine);
+                }
+                break (submitted, guard, tail, busy_now);
+            }
             PrepareStep::Exhausted => {
                 // Never cancel shared singleton preparation runs (`Prepared::Install` /
                 // `Prepared::Cozy`); let them finish in the background.
@@ -918,6 +1024,8 @@ async fn submit_internal_run(
         tail,
         stop,
         cancel,
+        phase,
+        started_busy,
     })
 }
 

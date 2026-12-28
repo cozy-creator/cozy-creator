@@ -1780,6 +1780,23 @@ impl InProcessMachine {
         .await
     }
 
+    /// Monotonically raises a queued/active run's scheduling priority (`cl-1855`).
+    pub async fn promote_priority(
+        &self,
+        id: &str,
+        priority: v1::Priority,
+    ) -> Result<v1::RunState, InProcessError> {
+        let (id, actor) = (id.to_owned(), self.actor);
+        self.scoped(move |live| async move {
+            run_id(&id)?;
+            let state =
+                blocking(&live.runs, move |runs| runs.promote_priority(actor, &id, priority))
+                    .await?;
+            Ok(state)
+        })
+        .await
+    }
+
     /// Purges a terminal run's artifacts, blobs, staging/scratch, and journal rows from the local
     /// in-process engine (`cl-1331`). Idempotent if already purged.
     pub async fn purge_artifacts(&self, id: &str) -> Result<(), InProcessError> {

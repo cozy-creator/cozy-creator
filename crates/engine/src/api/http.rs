@@ -145,6 +145,7 @@ fn routes() -> Router<Machine> {
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
         .route(path::CANCEL, post(cancel))
+        .route(path::PRIORITY, post(promote_priority))
         .route(path::RUN_ARTIFACTS, delete(delete_run_artifacts))
         .route(path::ARTIFACTS_LEASE, post(lease_artifact))
         .route(path::ARTIFACT_LEASE, delete(release_artifact_lease))
@@ -1105,6 +1106,25 @@ async fn cancel(State(m): State<Machine>, Path(id): Path<String>, headers: Heade
     }
     m.require_scope_unlocked(&headers, &caller)?;
     Ok(json(StatusCode::OK, &m.call(move |runs| runs.cancel(actor, &id)).await?))
+}
+
+/// `POST /v1/runs/{id}/priority`: monotonically raises a queued/active run's priority (`cl-1855`).
+async fn promote_priority(
+    State(m): State<Machine>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    run_id(&id)?;
+    m.require_scope_unlocked(&headers, &caller)?;
+    let asked: v1::PriorityUpdate = read(&body, "the priority update")?;
+    let actor = caller.actor;
+    Ok(json(
+        StatusCode::OK,
+        &m.call(move |runs| runs.promote_priority(actor, &id, asked.priority)).await?,
+    ))
 }
 
 /// `DELETE /v1/runs/{id}/artifacts`: immediately unlinks all output/input blobs, results, staging,

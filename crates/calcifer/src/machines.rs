@@ -1807,6 +1807,16 @@ impl Machines {
         self.picture_for(row, &[])
     }
 
+    /// Whether `name` is ready (`MachineState::Ready`, serving — whether idle or busy).
+    pub(crate) fn ready(&self, name: &str) -> bool {
+        let picture = || {
+            let row = self.store().machine(name).map_err(internal)?;
+            let load = self.calcifer.machine_load(true).map_err(internal)?;
+            row.map(|row| self.picture_for_with_load(&row, &[], &load)).transpose()
+        };
+        picture().ok().flatten().is_some_and(|machine| machine.state == MachineState::Ready)
+    }
+
     /// Whether `name` is ready and runs nothing. What it's just stopping doesn't count (cl-1766): one look at the runs says both, or one
     /// that ends between two would count as work.
     pub(crate) fn idle(&self, name: &str) -> bool {
@@ -1912,7 +1922,12 @@ impl Machines {
             status.runs = held.into_iter().filter_map(|run| self.held(run, projects, &queue)).collect();
             let mut waiters = vec![];
             // A project's runs execute in its own engine (or wait to be sent): listed from its journal, as the machine holds them (cl-811).
-            for project_run in self.calcifer.project_runs_on(&row.name).into_iter().filter(|run| !listed.contains(run.id.as_str())) {
+            for project_run in self
+                .calcifer
+                .project_runs_on(&row.name)
+                .into_iter()
+                .filter(|run| !listed.contains(run.id.as_str()) && !(run.cancel_requested && run.spec.priority == v1::Priority::Batch))
+            {
                 let default_state = match project_run.state {
                     crate::store::State::Accepted => "running",
                     _ => "queued",
@@ -2060,7 +2075,9 @@ impl Machines {
     fn held(&self, run:v1::RunState, projects:&[String], queue:&[v1::Queued])->Option<wire::LiveRun> {
         // A run sent again (cl-935) is `<id>~<attempt>` there.
         let row=self.calcifer.active_run(crate::store::calcifer_id(&run.id))?;
-        if row.state == crate::store::State::Settled {
+        if row.state == crate::store::State::Settled
+            || (row.cancel_requested && row.spec.priority == v1::Priority::Batch)
+        {
             return None;
         }
         let gpus = if !run.gpus.is_empty() {

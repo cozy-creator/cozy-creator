@@ -380,6 +380,11 @@ pub enum Event {
         job_id: JobId,
         reason: String,
     },
+    /// Monotonically raises a queued, paused, or running job's scheduling priority (`cl-1855`).
+    PromoteJob {
+        job_id: JobId,
+        priority: Priority,
+    },
     JobProgress {
         job_id: JobId,
         gpu: PhysicalGpuId,

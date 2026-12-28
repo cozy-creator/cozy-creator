@@ -331,8 +331,8 @@ pub(crate) struct Project {
     rewriting: Mutex<HashSet<String>>,
     /// What jobs download before they begin, by key: `Source from desk`.
     fetching: Mutex<BTreeMap<String, String>>,
-    /// Whose turn it is to rewrite a box's prompt ahead, by the box's name: one at a time (cl-1766).
-    ahead: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Shared prompt-enhancement service (owns per-`(project_id, box_id)` speculative slots, `cl-1855`).
+    enhancer: crate::enhance::EnhancerService,
     /// Held while a cut is made.
     cutting: Arc<Mutex<()>>,
     /// How far each Edit being rendered here is, 0 to 1.
@@ -425,7 +425,7 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/copies", post(assets::copy))
         .route("/v1/projects/{id}/assets/{name}", get(assets::read).patch(assets::patch).delete(assets::delete))
         .route("/v1/projects/{id}/assets/{name}/caption", post(vlm_routes::caption_asset))
-        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset))
+        .route("/v1/projects/{id}/assets/{name}/enhance", post(vlm_routes::enhance_asset).delete(vlm_routes::cancel_enhance_asset))
         .route("/v1/projects/{id}/assets/{name}/shots/{shot}/segments", post(divide::divide_shot))
         .route("/v1/projects/{id}/assets/{name}/prompt-context", get(vlm_routes::context::read))
         .route("/v1/projects/{id}/assets/{name}/crop", post(crop::crop_asset))
@@ -750,7 +750,7 @@ impl Projects {
                     canceled_ids: Mutex::default(),
                     rewriting: Mutex::default(),
                     fetching: Mutex::default(),
-                    ahead: Mutex::default(),
+                    enhancer: api.enhancer.clone(),
                     cutting: Arc::default(),
                     rendering: Arc::default(),
                     moving: tokio::sync::Mutex::default(),
@@ -3408,6 +3408,7 @@ fn row(reading: &Reading, i: usize) -> Row {
         rendering: None,
         unseen: vec![],
         drafts: None,
+        enhancing: None,
     }
 }
 

@@ -640,6 +640,11 @@ pub(super) async fn enhance_asset(
         })?;
         let asset = &doc.assets[i];
         let canonical_name = asset.name.clone();
+        let box_id = if asset.id.is_empty() {
+            format!("name:{}", graph::name_key(&asset.name))
+        } else {
+            asset.id.clone()
+        };
 
         let mode = asked
             .mode
@@ -733,6 +738,7 @@ pub(super) async fn enhance_asset(
         let made = asset.made.clone();
         (
             canonical_name,
+            box_id,
             mode,
             package,
             entrypoint,
@@ -747,6 +753,7 @@ pub(super) async fn enhance_asset(
     };
     let (
         canonical_name,
+        box_id,
         mode,
         package,
         entrypoint,
@@ -766,12 +773,6 @@ pub(super) async fn enhance_asset(
 
     let hub = api.machines.hubs.default_origin();
     let cancel = Some(project_cancel_signal(&api, &project.root));
-    // The page lets go of the rewrite before this one as it asks for this one: once that has given up its turn, its run is being stopped.
-    let turn = asked.speculative.then(|| project.ahead.lock().expect("ahead lock").entry(canonical_name.clone()).or_default().clone());
-    let turn = match turn {
-        Some(turn) => Some(Arc::new(turn.lock_owned().await)),
-        None => None,
-    };
 
     let prompt = PromptFor {
         package: &package,
@@ -785,16 +786,114 @@ pub(super) async fn enhance_asset(
         explicit_fields: Some(&explicit_fields),
         mode,
     };
-    let place = Place {
-        project: Some(project.id.clone()),
-        on: asked.on,
-        hub,
-        priority: if asked.speculative { ::api::machine::Priority::Batch } else { ::api::machine::Priority::Interactive },
-        cancel,
-        turn: turn.clone(),
-        ..Default::default()
+    let Some(rewriting) = prompt.rewriting() else {
+        return Ok(Json(json!({ "status": "off" })));
     };
-    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force, false)).await.map_err(Refusal)?;
+    let rewriting = if asked.force { rewriting.anew() } else { rewriting };
+    let cache_key = rewriting.cache_key().to_owned();
+
+    let (outcome, _speculative_guard) = if asked.speculative {
+        let candidates = crate::placement::candidates(
+            &api,
+            &crate::placement::Work::named(Some(&project.id), &asked.on),
+        )
+        .map_err(Refusal)?;
+        let ready_machines: Vec<&str> = candidates
+            .machines
+            .iter()
+            .filter_map(|on| match on {
+                ::api::calcifer::On::Machine(name) if api.machines.ready(name) => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if ready_machines.is_empty() {
+            return Ok(Json(json!({
+                "status": "skipped",
+                "model_key": model_key,
+                "note": "No ready GPU machine is available; prompt enhancement will run when you press Render.",
+            })));
+        }
+        let initial_phase = if ready_machines.iter().any(|name| api.machines.idle(name)) {
+            crate::enhance::SpeculativePhase::Enhancing
+        } else {
+            crate::enhance::SpeculativePhase::Queued
+        };
+        let project_dir = project.folder.dir.clone();
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            crate::events::project_settled(&project_dir);
+        });
+        let mut claim = api.enhancer.begin_speculative(
+            &project.id,
+            &box_id,
+            cache_key,
+            initial_phase,
+            rewriting.label.clone(),
+            model_key.clone(),
+            Some(on_change),
+        );
+        let turn = if claim.coalesced {
+            None
+        } else {
+            let acquired = tokio::select! {
+                biased;
+                _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
+                    return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+                }
+                guard = claim.turn.clone().lock_owned() => guard,
+            };
+            if *claim.cancel_rx.borrow() {
+                return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+            }
+            Some(Arc::new(acquired))
+        };
+        let phase_enhancer = api.enhancer.clone();
+        let phase_project = project.id.clone();
+        let phase_box = box_id.clone();
+        let phase_gen = claim.generation;
+        let phase_cb: crate::enhance::PhaseCallback = Arc::new(move |next_phase, machine| {
+            phase_enhancer.update_speculative_phase(
+                &phase_project,
+                &phase_box,
+                phase_gen,
+                next_phase,
+                machine,
+            );
+        });
+        let place = Place {
+            project: Some(project.id.clone()),
+            on: asked.on,
+            hub,
+            priority: ::api::machine::Priority::Batch,
+            cancel,
+            turn,
+            phase: Some(phase_cb),
+            ..Default::default()
+        };
+        let outcome = tokio::select! {
+            biased;
+            _ = claim.cancel_rx.wait_for(|canceled| *canceled) => {
+                return Ok(Json(json!({ "status": "superseded", "model_key": model_key })));
+            }
+            outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, false, false)) => {
+                outcome.map_err(Refusal)?
+            }
+        };
+        (outcome, Some(claim.guard))
+    } else {
+        api.enhancer.cancel_box_if_different(&project.id, &box_id, &cache_key);
+        let place = Place {
+            project: Some(project.id.clone()),
+            on: asked.on,
+            hub,
+            priority: ::api::machine::Priority::Interactive,
+            cancel,
+            ..Default::default()
+        };
+        let outcome = Box::pin(api.enhancer.rewritten(&api, rewriting, place, asked.force, false))
+            .await
+            .map_err(Refusal)?;
+        (outcome, None)
+    };
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
@@ -834,6 +933,27 @@ pub(super) async fn enhance_asset(
             Ok(Json(reply))
         }
     }
+}
+
+/// `DELETE /v1/projects/{id}/assets/{name}/enhance`: cancels any active queued or running
+/// speculative prompt enhancement for this box (`cl-1855`).
+pub(super) async fn cancel_enhance_asset(
+    State(api): State<Arc<Api>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<StatusCode, Refusal> {
+    let project = api.projects.get(&api, &id)?;
+    let _access = vault::admit_root(project.folder_root())
+        .await
+        .map_err(Refusal)?;
+    project.require_view().map_err(Refusal)?;
+    let box_id = project
+        .folder
+        .reading_boxes(|written| written.get(&name).map(super::unseen::id_of))
+        .map_err(Refusal)?;
+    if let Some(box_id) = box_id {
+        api.enhancer.cancel_box(&project.id, &box_id);
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Builds digest-only [`VlmImage`] references for `image_targets`.

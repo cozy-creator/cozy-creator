@@ -1901,6 +1901,28 @@ impl Calcifer {
         }
     }
 
+    /// Monotonically raises the priority of unsettled run `id` (e.g. `Batch` -> `Normal` when a
+    /// Render coalesces onto a queued speculative enhancement, or `Batch` -> `Interactive` on
+    /// explicit Refresh, `cl-1855`). Updates Calcifer's durable spec and forwards the promotion
+    /// to the machine if already sent/accepted.
+    pub(crate) fn promote_priority(self: &Arc<Self>, id: &RunId, priority: v1::Priority) {
+        let changed = self
+            .with_run_store(id.as_str(), |store| store.promote_priority(id.as_str(), priority))
+            .unwrap_or(false);
+        if changed {
+            self.wake(id);
+        }
+        let sent = self
+            .with_run_store(id.as_str(), |store| store.run(id.as_str()))
+            .ok()
+            .flatten()
+            .is_some_and(|row| should_stop_at_machine(row.state));
+        if sent && let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (me, id) = (self.clone(), id.clone());
+            runtime.spawn(async move { me.tell_promote_priority(&id, priority).await });
+        }
+    }
+
     /// Moves run `id`, waiting for its machine, to `machine`, which finishes it sooner (cl-1073): one held here (its machine updating)
     /// goes there now; one in its machine's queue is canceled there before it starts and sent again, the same run, there
     /// (`Store::moved`). Whether it goes: one that started, is canceled, or reads a file only its machine keeps, stays.
@@ -1959,6 +1981,27 @@ impl Calcifer {
             None => link,
         };
         let _ = link.cancel(&row.sent_id()).await;
+    }
+
+    /// Asks run `id`'s machine to promote its scheduling priority (`cl-1855`).
+    async fn tell_promote_priority(self: &Arc<Self>, id: &RunId, priority: v1::Priority) {
+        let Ok(Some(row)) = self.with_run_store(id.as_str(), |store| store.run(id.as_str())) else { return };
+        let (Some(machine), true) = (row.machine.clone(), should_stop_at_machine(row.state)) else { return };
+        let machine = self.machine_name_now(&machine);
+        let Ok(Some(link)) = self.link(&machine) else { return };
+        if self.still_there(id.as_str()).is_err() { return; }
+        let project = match self.run_store(id.as_str()) {
+            Ok(store::RunStore::Project(store)) => Some(store.located()),
+            _ => None,
+        };
+        let link = match project {
+            Some(project) => match private_io::existing_run_link(&project, &machine, &link).await {
+                Ok(link) => link,
+                Err(_) => return,
+            },
+            None => link,
+        };
+        let _ = link.promote_priority(&row.sent_id(), priority).await;
     }
 
     /// What a failed run of a package that says it needs another cozy than this one says of that (cl-978): where its module can't be used here
@@ -4222,6 +4265,7 @@ impl Calcifer {
     ) -> Result<(), Stop> {
         use v1::Event as Frame;
         let (id, sent, attempt) = (&run.id, run.sent_id(), run.attempt.max(1));
+        let mut sent_priority = run.spec.priority;
         const BATCH_MAX_FRAMES: usize = 256;
         const BATCH_MAX_AGE: Duration = Duration::from_millis(100);
         const HEARD_MAX_OUTPUTS: usize = 64;
@@ -4264,6 +4308,10 @@ impl Calcifer {
                         if (run.cancel_requested || lock(&self.canceling).contains(id.as_str())) && !canceled {
                             link.cancel(&run.sent_id()).await?;
                             canceled = true;
+                        }
+                        if run.spec.priority > sent_priority {
+                            let _ = link.promote_priority(&run.sent_id(), run.spec.priority).await;
+                            sent_priority = run.spec.priority;
                         }
                         continue;
                     }
