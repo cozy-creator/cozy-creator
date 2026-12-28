@@ -374,7 +374,7 @@ fn run_machine(
     let (mut gpus, mut gpu_problems, opened) = receipt::gpus(visible_devices.as_deref(), !stuck.is_empty());
     // A driver below CUDA 13.0's floor serves no GPU; the machine stays for CPU work.
     if let Some(why) = gpus.first().and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version)) {
-        gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+        gpu_problems.push(why);
         gpus.clear();
     }
     gpu_problems.iter().for_each(|problem| tracing::error!("{problem}"));
