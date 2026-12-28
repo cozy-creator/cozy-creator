@@ -195,7 +195,7 @@ fn in_quant_act_scratch(node: &OpNode, kernel_id: &str, inputs: &[&TensorDesc], 
 }
 
 /// Strict compound-op parameter broadcast classification (`A16`, `review-5400-ulysses-kernels.md` S5):
-/// accepts ONLY PerBatch (`[B, 1, ..., D]`, `[B, D]`, or `[D]` when `B == 1`), Full (`== x.shape`),
+/// accepts ONLY PerBatch (`[B, 1, ..., D]`, `[B, D]`, or `[D]` when `B == 1`), Full (`== x.shape`, or `[rows, D]` when `B == 1`),
 /// or scalar `[1]` (only when `allow_scalar == true`). Cyclic `rows % mod_rows` broadcast is refused!
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ModBroadcast {
@@ -223,7 +223,8 @@ pub(crate) fn validate_mod_param_shape(
     if allow_scalar && param_shape == [1] {
         return Ok(ModBroadcast::Scalar);
     }
-    if param_shape == x_shape {
+    // Without a batch, `[rows, D]` is the same rows: it's what `Rows::Full` lets a model pass.
+    if param_shape == x_shape || (batch == 1 && param_shape == [rows, dim]) {
         return Ok(ModBroadcast::Full { rows });
     }
     let is_per_batch_2d =
@@ -3632,6 +3633,11 @@ mod tests {
         let g_bad = b_bad.finish().unwrap();
         let detail = refusal(&g_bad);
         assert!(detail.contains("cyclic broadcast refused"), "{detail}");
+
+        // 3. A row for each token without the batch dimension, for one batch only.
+        assert_eq!(validate_mod_param_shape(&[1, 4, 8], &[4, 8], false), Ok(ModBroadcast::Full { rows: 4 }));
+        assert!(validate_mod_param_shape(&[1, 4, 8], &[2, 8], false).is_err());
+        assert!(validate_mod_param_shape(&[2, 4, 8], &[8, 8], false).is_err());
     }
 
     #[test]

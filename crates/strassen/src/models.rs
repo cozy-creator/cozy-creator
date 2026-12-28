@@ -29,7 +29,7 @@ pub struct DenoiseGeometry {
     /// Whether a step has fewer tokens if the video, or a clip it goes by, is shorter. The model says so.
     #[serde(default)]
     pub length_counts: bool,
-    /// The bytes that something else than a step needs at once at least, where the model knows of more than a step needs.
+    /// The bytes that the model knows it needs at once at least, in a step or beside its steps. It can only raise what is counted.
     #[serde(default)]
     pub beside_steps_bytes: u64,
     /// The bytes of what a step reads beside its tokens, such as a row of modulation for each stretch of them.

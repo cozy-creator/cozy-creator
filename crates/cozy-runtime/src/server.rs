@@ -4812,6 +4812,12 @@ impl ExecutorSession {
                 incoming_owner_ids_by_dev.push((d, oid));
             }
         }
+        for &d in devs {
+            let owners: Vec<u64> = incoming_owner_ids_by_dev.iter().filter(|&&(on, _)| on == d).map(|&(_, owner)| owner).collect();
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.run_begins(&owners);
+            }
+        }
         let relieved = run_pre_invoke_vram_relief(
             live_free,
             active_required,
@@ -10153,7 +10159,7 @@ struct Places(Arc<Mutex<BTreeMap<String, std::sync::Weak<ConstructionWarmCache>>
 
 impl Places {
     fn resident(&self, authority: &GpuMemoryAuthority, session_devs: &[i32]) -> Vec<ResidentModel> {
-        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool)> = BTreeMap::new();
+        let mut entries: BTreeMap<(u32, String), (ResidencyTier, bool, Option<u64>)> = BTreeMap::new();
 
         // 1. Authoritative node-wide per-GPU model residency from `GpuMemoryAuthority`.
         for ctx in authority.device_contexts() {
@@ -10166,7 +10172,7 @@ impl Places {
                     ModelResidencyTier::HostRam => ResidencyTier::Ram,
                     ModelResidencyTier::Cold => ResidencyTier::Cold,
                 };
-                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram));
+                entries.insert((gpu, rec.name), (tier, tier == ResidencyTier::Ram, None));
             }
         }
 
@@ -10195,17 +10201,19 @@ impl Places {
                 let Ok(gpu) = u32::try_from(dev) else {
                     continue;
                 };
-                entries.insert((gpu, name.clone()), (tier, cache.holds_ram()));
+                let vram_bytes = cache.with_runner(|runner| crate::warm_cache::WarmCacheValue::weight_vram_bytes(runner, dev)).flatten();
+                entries.insert((gpu, name.clone()), (tier, cache.holds_ram(), vram_bytes));
             }
         }
 
         entries
             .into_iter()
-            .map(|((gpu, construction), (tier, holds_ram))| ResidentModel {
+            .map(|((gpu, construction), (tier, holds_ram, vram_bytes))| ResidentModel {
                 construction,
                 gpu,
                 tier,
                 holds_ram,
+                vram_bytes,
                 ..ResidentModel::default()
             })
             .collect()

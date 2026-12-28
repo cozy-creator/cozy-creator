@@ -472,14 +472,16 @@ fn normalize_family_key(raw: &str) -> String {
 }
 
 fn canonical_lineage_id(raw: &str) -> Option<&'static str> {
-    match normalize_family_key(raw).as_str() {
+    let key = normalize_family_key(raw);
+    match key.as_str() {
         "qwen-image-2" | "qwen-image2" | "qwen-image" => Some("qwen-image-2"),
         "flux-3-klein" | "flux.3-klein" | "flux3-klein" => Some("flux-3-klein"),
         "ideogram-4-6" | "ideogram-4.6" | "ideogram46" => Some("ideogram-4-6"),
         "minimax-h3-image" => Some("minimax-h3-image"),
         "p-h3-image" | "ph3-image" => Some("p-h3-image"),
         "minimax-h3" | "minimaxh3" | "h3" => Some("minimax-h3"),
-        _ => None,
+        // Any other guide by its own name.
+        _ => all().iter().map(|guide| guide.lineage.as_str()).find(|own| *own == key),
     }
 }
 
@@ -506,15 +508,6 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
-
-    const EXPECTED_LINEAGES: &[&str] = &[
-        "flux-3-klein",
-        "ideogram-4-6",
-        "minimax-h3",
-        "minimax-h3-image",
-        "p-h3-image",
-        "qwen-image-2",
-    ];
 
     /// Someone writing the whole prompt has what the rewriter is given, word for word, for a model or one of its tools.
     #[test]
@@ -546,11 +539,11 @@ mod tests {
     }
 
     #[test]
-    fn manifest_derived_registry_contains_all_active_lineages() {
+    fn every_guide_of_a_built_in_is_whole_and_found_by_its_name() {
         let reg = registry();
         assert_eq!(reg.schema, PACKAGE_GUIDES_SCHEMA);
         assert_eq!(reg.version, 1);
-        assert_eq!(reg.guides.len(), EXPECTED_LINEAGES.len());
+        assert!(!reg.guides.is_empty());
 
         let mut seen = HashSet::new();
         for guide in &reg.guides {
@@ -562,11 +555,7 @@ mod tests {
             assert!(!guide.family.is_empty(), "{} missing family", guide.lineage);
             assert!(!guide.summary.is_empty(), "{} missing summary", guide.lineage);
             assert!(!guide.prompting.rules.is_empty(), "{} missing rules", guide.lineage);
-        }
-
-        for expected in EXPECTED_LINEAGES {
-            let found = find(expected).unwrap_or_else(|| panic!("missing lineage {expected}"));
-            assert_eq!(found.lineage, *expected);
+            assert_eq!(find(&guide.lineage), Some(guide), "{} by its name", guide.lineage);
         }
     }
 

@@ -478,7 +478,7 @@ pub fn prepare_conditioned_edit_frame_rgba_with_fill(
 /// `_/qwen-image-2`, and `_/flux.3-klein`.
 ///
 /// Explicitly excludes:
-/// - `upscale` requests (own semantics; `KEEP_MAX_UPSCALE = 1.25×` also skips),
+/// - `upscale` requests (own semantics),
 /// - Workflow (1) Pure Outpainting (`interior_preserve == true`), which keeps its `outpaint_mask`
 ///   path untouched,
 /// - Workflow (2) Edit + Canvas Expansion (`edit_frame.has_outpaint()`), owned by `cr-664`/`cr-665`,

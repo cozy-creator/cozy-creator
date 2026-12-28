@@ -5,7 +5,6 @@
 crates/api/src/hub/mod.rs | http | read_timeout | STALL | a | per-call Hub HTTP read silence bound (resets on every byte)
 crates/calcifer/src/access.rs | Needs::private_releases | elapsed_cmp | PUBLIC_FOR | n | cache freshness window for public release metadata
 crates/calcifer/src/access.rs | remember_public | elapsed_cmp | PUBLIC_FOR | n | cache freshness eviction for public release metadata
-crates/calcifer/src/cozy.rs | run | tokio::timeout | SETTLE | e | post-update restart settle wait before handing back to followers
 crates/calcifer/src/events.rs | save_first | instant_deadline | within | e | caller/shutdown drain bound for flushing pending page saves
 crates/calcifer/src/events.rs | save_first | tokio::sleep_until | until | e | wait up to drain bound for pending page save flush
 crates/calcifer/src/hub/account.rs | Codes::answers | elapsed_cmp | WAITS | n | in-memory sign-in code cache TTL
@@ -118,7 +117,6 @@ crates/cli/src/render/action.rs | wait | instant_deadline | d | b | user-supplie
 crates/cli/src/render/action.rs | wait | tokio::timeout | limit | b | user-supplied CLI render action wait bound
 crates/cli/src/top.rs | Toast::error | instant_deadline | TOAST_TTL | n | TUI error toast display duration
 crates/cli/src/top.rs | Toast::info | instant_deadline | TOAST_TTL | n | TUI info toast display duration
-crates/cli/src/update.rs | after_update | elapsed_cmp | 30s | n | post-update status notice cadence
 crates/cli/src/update.rs | offer | tokio::timeout | 3s | a | best-effort daily CLI update check bound
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case | timeout | timeout | b | caller-configured cozy-eval fal.ai HTTP request timeout
 crates/cozy-eval/src/bench/runners.rs | FalRunner::run_case#2 | timeout | dl_timeout | b | caller-configured cozy-eval fal.ai media download timeout

@@ -34,8 +34,6 @@ pub(crate) enum Resolved {
         from: ReleaseFrom,
         /// What the run moved to and from, in a line: off a yanked release (a warning), or onto one newer than its machine's.
         moved: Option<Note>,
-        /// cozy updates itself first, to a release whose line runs it (cl-978): started by whatever sends the run.
-        cozy: Option<crate::cozy::Wanted>,
         /// Locally installed (`~/.cozy/packages/<sha256>/`) or direct-file `.wasm` package metadata,
         /// when resolved locally rather than from Hub wheels.
         wasm: Option<crate::packages_store::InstalledWasm>,
@@ -67,7 +65,6 @@ impl Resolved {
             moved: None,
             release,
             from: ReleaseFrom::Installed,
-            cozy: None,
             wasm: None,
         }
     }
@@ -221,7 +218,6 @@ fn resolve_local_wasm_with(
         release: Some("local".to_owned()),
         from: ReleaseFrom::Local,
         moved: None,
-        cozy: None,
         wasm: Some(installed),
     }))
 }
@@ -415,7 +411,6 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
                 release,
                 from: ReleaseFrom::Installed,
                 moved: None,
-                cozy: None,
                 wasm: Some(installed),
             });
         }
@@ -429,11 +424,11 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     };
     let holds = |package: &str| held.as_ref().is_some_and(|held| !held.releases(package).is_empty());
     if let Some(owned) = owned.as_ref().filter(|owned| release.is_none() && holds(owned) && !holds(&package)) {
-        let Found { card, from, moved, cozy } = release_of(api, hub, owned, None, held.as_ref()).await?;
-        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, cozy, wasm: None });
+        let Found { card, from, moved } = release_of(api, hub, owned, None, held.as_ref()).await?;
+        return Ok(Resolved::Release { package: owned.clone(), function: None, card, release, from, moved, wasm: None });
     }
     let root = crate::stages::stage("release card", release_of(api, hub, &package, release.as_deref(), held.as_ref())).await;
-    let (package, function, Found { card, from, moved, cozy }) = match (root, owned) {
+    let (package, function, Found { card, from, moved }) = match (root, owned) {
         (Ok(found), _) => (package, function, found),
         (Err(e), Some(owned)) if matches!(e.kind, Kind::NotFound | Kind::Usage) => {
             match release_of(api, hub, &owned, release.as_deref(), held.as_ref()).await {
@@ -452,7 +447,7 @@ pub(crate) async fn published(api: &Arc<Api>, hub: &str, text: &str, on: Option<
     if on.is_some() {
         crate::hub::held::keep_behind(api, hub, &package, &card.release);
     }
-    Ok(Resolved::Release { package, function, card, release, from, moved, cozy, wasm: None })
+    Ok(Resolved::Release { package, function, card, release, from, moved, wasm: None })
 }
 
 /// What the machine a run goes to holds and runs.
@@ -486,7 +481,6 @@ struct Found {
     card: Card,
     from: ReleaseFrom,
     moved: Option<Note>,
-    cozy: Option<crate::cozy::Wanted>,
 }
 
 /// Which release a run binds against and runs, once, before binding: the one asked, else the Hub's
@@ -495,11 +489,11 @@ struct Found {
 async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, held: Option<&Held>) -> Result<Found, Error> {
     let (asked, from, moved) = match (release, held) {
         (Some(release), _) => {
-            return Ok(Found { card: card_of(api, hub, package, release).await?, from: ReleaseFrom::Asked, moved: None, cozy: None });
+            return Ok(Found { card: card_of(api, hub, package, release).await?, from: ReleaseFrom::Asked, moved: None });
         }
         (None, Some(held)) => match unversioned(api, hub, package, held).await? {
             Ok(installed) => {
-                return Ok(Found { card: card_of(api, hub, package, &installed).await?, from: ReleaseFrom::Installed, moved: None, cozy: None });
+                return Ok(Found { card: card_of(api, hub, package, &installed).await?, from: ReleaseFrom::Installed, moved: None });
             }
             Err(Unversioned { candidates, said }) => (candidates, ReleaseFrom::Latest, said),
         },
@@ -512,7 +506,7 @@ async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&s
                 Ok((card, _)) => card,
                 Err(_) => card_of(api, hub, package, &newest).await?,
             };
-            return Ok(Found { card, from: ReleaseFrom::Latest, moved: None, cozy: None });
+            return Ok(Found { card, from: ReleaseFrom::Latest, moved: None });
         }
     };
     let held = held.expect("a machine's run");
@@ -526,15 +520,21 @@ async fn release_of(api: &Arc<Api>, hub: &str, package: &str, release: Option<&s
     } else {
         from
     };
-    Ok(Found { card, from, moved, cozy: None })
+    Ok(Found { card, from, moved })
 }
 
 /// The first of `candidates`, newest first, that this cozy meets or that is in `held` already, which runs whatever it asks for; and why not a
-/// newer one. Err: none, and what the newest needs.
+/// newer one. One whose card this cozy can't read is none of them. Err: none, and what the newest needs.
 pub(crate) async fn fitting(api: &Arc<Api>, hub: &str, package: &str, candidates: &[String], held: &[&str]) -> Result<(Card, Option<String>), Error> {
-    let mut newest: Option<Card> = None;
+    let (mut newest, mut unread) = (None::<Card>, None);
     for release in candidates {
-        let card = card_of(api, hub, package, release).await?;
+        let card = match card_of(api, hub, package, release).await {
+            Err(e) if e.code == "hub.package_interface_invalid" => {
+                unread.get_or_insert(e);
+                continue;
+            }
+            card => card?,
+        };
         if !held.contains(&release.as_str()) && api::interface::lacked_cozy(card.interface_document()).is_some() {
             newest.get_or_insert(card);
             continue;
@@ -545,20 +545,20 @@ pub(crate) async fn fitting(api: &Arc<Api>, hub: &str, package: &str, candidates
         });
         return Ok((card, why));
     }
-    let newest = newest.ok_or_else(|| Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", display_package(package))))?;
+    let newest = newest.ok_or_else(|| unread.unwrap_or_else(|| Error::new(Kind::NotFound, "release_absent", format!("{} has no published release.", display_package(package)))))?;
     crate::packages_store::fits_this_cozy(package, &newest.release, newest.interface_document())?;
     Ok((newest, None))
 }
 
 /// What an install of `package` `on` its machine takes, as a run's release is chosen (`release_of`).
-pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, on: &On) -> Result<(String, Option<Note>, Option<crate::cozy::Wanted>), Error> {
+pub(crate) async fn installed_release(api: &Arc<Api>, hub: &str, package: &str, release: Option<&str>, on: &On) -> Result<(String, Option<Note>), Error> {
     if let Some(builtin) = api::builtins::find(package) {
-        return Ok((api::RELEASE.to_owned(), moved_to_own(api, builtin, release, on), None));
+        return Ok((api::RELEASE.to_owned(), moved_to_own(api, builtin, release, on)));
     }
     let held = Held::read(api, hub, on, true).await;
-    let Found { card, moved, cozy, .. } = release_of(api, hub, package, release, Some(&held)).await?;
+    let Found { card, moved, .. } = release_of(api, hub, package, release, Some(&held)).await?;
     crate::packages_store::fits_this_cozy(package, &card.release, card.interface_document())?;
-    Ok((card.release, moved, cozy))
+    Ok((card.release, moved))
 }
 
 /// The card of `release`: `v0.2.0` for the release named `0.2.0` too.

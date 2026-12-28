@@ -511,7 +511,6 @@ mod guide_tests {
         assert_eq!(parsed_list["schema"], api::guides::PACKAGE_GUIDES_SCHEMA);
         let guides = parsed_list["guides"].as_array().unwrap();
         assert_eq!(guides.len(), api::guides::all().len());
-        assert_eq!(guides.len(), 6);
 
         // Single lineage output (Markdown and JSON) and BrokenPipe safety.
         let mut qwen_md = Vec::new();

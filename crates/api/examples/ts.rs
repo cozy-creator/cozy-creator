@@ -132,6 +132,8 @@ fn main() {
     v.visit::<tool::Browsed>();
     v.visit::<tool::InstalledPackages>();
     v.visit::<tool::InstallPackageRequest>();
+    v.visit::<tool::InstallAnswer>();
+    v.visit::<hub::CozyUpdated>();
     v.visit::<tool::UninstalledPackage>();
     let twice: Vec<_> = v.decls.iter().filter(|(_, rust)| rust.len() > 1).collect();
     if !twice.is_empty() {

@@ -16,7 +16,7 @@ use crate::author::ops::DenseAttention;
 use crate::author::session::ReusableResultKey;
 use crate::author::text::{EncodedHostOutput, TextEncode};
 use crate::exec::GraphFingerprint;
-use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
+use crate::exec::expert_slots::{ExpertFitted, Reads, SlotLayers};
 use crate::exec::graph::{OpGraph, TensorDesc};
 use crate::exec::kv_cache::{KvCacheConfig, KvCacheStats, KvLayerInfo, KvTier};
 use crate::exec::tensor_store::SliceUndoRegion;
@@ -154,7 +154,7 @@ pub enum MemoryPhase {
     /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
     NeedsRam { bytes: u64 },
     /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
-    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    /// The caller says so for the steps that had better go so than its own smaller way, or have none.
     MayGoInParts(bool),
 }
 
@@ -259,8 +259,8 @@ pub(crate) trait RequestHost {
     fn backend_residency_counters(&self) -> (u64, u64, u64, u64, u64);
     /// Which mixtures of the language model in `slot` keep only some experts on the card, and how many; `None` for all.
     fn expert_slots(&self, slot: &str) -> Option<SlotLayers>;
-    /// What the expert slots were chosen for.
-    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted;
+    /// What the expert slots were chosen for, asked before each step with what it `reads`.
+    fn expert_fit(&mut self, step: GraphFingerprint, reads: Reads) -> ExpertFitted;
     /// Chooses the expert slots anew if `steps`, each with whether it is the draft head's, and `more` bytes of state don't
     /// fit beside them. True if they changed.
     fn fit_experts(&mut self, steps: &[(&OpGraph, bool)], more: u64) -> AuthorResult<bool>;

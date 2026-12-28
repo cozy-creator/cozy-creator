@@ -11,7 +11,7 @@
 //!   compatible third-party `.wasm` package).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     sync::{
         Arc, Mutex,
@@ -161,8 +161,11 @@ impl EnhancerPackageReply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum EnhanceOutcome {
     Enhanced(EnhancedResult),
-    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended.
-    Skipped { note: String, no_room: bool, unsent: Option<Error> },
+    /// `no_room`: none of its machines has the disk space for its rewriter. `unsent`: its run came back from a machine that ended. `refused`:
+    /// its rewriter gave no usable answer, and why.
+    Skipped { note: String, no_room: bool, unsent: Option<Error>, refused: Option<String> },
+    /// The same, for a model that reads its prompt in a form of its own: nothing is sent to it until a person says so (cl-1819).
+    Unwritten(Error),
     Off,
 }
 
@@ -195,7 +198,16 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    /// The model it's for, as a person reads it.
+    #[serde(default)]
+    model: String,
+    /// That one reads nothing but a form of its own.
+    #[serde(default)]
+    in_form: bool,
 }
+
+/// The code of a render that wasn't sent, as its prompt couldn't be rewritten into its model's form.
+pub(crate) const UNWRITTEN: &str = "prompt_unwritten";
 
 impl Rewriting {
     /// The same words written another way: they take the place of those written before (`cache_key`).
@@ -327,6 +339,8 @@ pub(crate) struct EnhancerService {
     in_flight: Arc<Mutex<HashMap<String, (u64, WeakShared<Rewrite>)>>>,
     /// Counts the rewrites as they begin: of two with one key, as a Refresh makes them, the later one's words count.
     numbers: Arc<AtomicU64>,
+    /// The keys of those whose rewriter gave no usable answer: asked again, each needs another seed, or it gives the same one.
+    refused: Arc<Mutex<HashSet<String>>>,
 }
 
 /// A rewrite's place in `in_flight` by its key and number, until it ends or a newer one has it.
@@ -347,6 +361,7 @@ impl EnhancerService {
         let (its, mut cache) = (owned(project, ""), self.cache.lock().expect("enhancer cache lock"));
         cache.entries.retain(|key, _| !key.starts_with(&its));
         cache.order.retain(|key| !key.starts_with(&its));
+        self.refused.lock().expect("refused lock").retain(|key| !key.starts_with(&its));
     }
 
     /// Memoized + in-flight coalesced execution core (also directly unit-testable without a GPU).
@@ -446,6 +461,7 @@ impl EnhancerService {
                 Err(fail) => Ok(EnhanceOutcome::Skipped {
                     note: fail.note,
                     no_room: ["machine_disk_full", crate::project::UNSENT].contains(&fail.error.code.as_str()),
+                    refused: (fail.error.code == vlm::REFUSED).then(|| fail.error.message.clone()),
                     unsent: Some(fail.error).filter(|error| error.code == crate::project::UNSENT),
                 }),
             };
@@ -558,17 +574,33 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, mut input, cache_key, mode, label, inferable_params } = rewriting;
+        let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
         let own = matches!(mode, EnhancerMode::Custom(_));
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
-        self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
+        let key = owned(&project, &cache_key);
+        if self.refused.lock().expect("refused lock").contains(&key) {
+            input.insert("seed".into(), json!(fresh_seed()));
+        }
+        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
             if own {
                 without_unknown_seed(&api, &place, &target, &mut input).await;
             }
             EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
         })
-        .await
+        .await?;
+        let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
+            if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
+                self.refused.lock().expect("refused lock").remove(&key);
+            }
+            return Ok(outcome);
+        };
+        self.refused.lock().expect("refused lock").insert(key);
+        let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
+        Ok(match in_form {
+            true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
+            false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unsent, refused: Some(why) },
+        })
     }
 }
 
@@ -676,6 +708,7 @@ impl PromptFor<'_> {
             loras_override,
             &inferable_params,
         );
+        let builtin = ::api::builtins::find(self.package);
         Some(Rewriting {
             target: enhancer_target,
             input,
@@ -683,6 +716,8 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            model: builtin.as_ref().map_or_else(|| self.package.to_owned(), |builtin| builtin.title()),
+            in_form: builtin.and_then(|builtin| builtin.spec.prompting.form).is_some_and(|form| form.is_all_it_reads()),
         })
     }
 }

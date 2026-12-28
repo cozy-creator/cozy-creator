@@ -784,6 +784,9 @@ impl Priority {
     }
 }
 
+/// What a guess waits for (`RunState::waiting`) on a person's own computer while its models aren't there: they come once it's asked for.
+pub const ITS_RENDER: &str = "its render";
+
 /// What a waiting reason waits on, for a log, which says each once: a run on the GPU is one wait, whichever runs hold it meanwhile.
 pub fn waits_on(why: &str) -> &str {
     let on_a_run = why.starts_with("waiting for ") && (why.ends_with(" to pause") || why.ends_with(" to finish"));

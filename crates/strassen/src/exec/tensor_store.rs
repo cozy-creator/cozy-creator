@@ -669,7 +669,8 @@ impl DeviceTensorStore {
 
     /// Reserve `bytes` of pinned host RAM for a Tier 1 `KvCache` slab against the single
     /// authoritative `varena::PinnedHostBudget` (plus cross-process `RS-10` host ledger admission
-    /// when live admission is enabled, and optional host-RAM reclaim hook on contention).
+    /// when live admission is enabled, and optional host-RAM reclaim hook on contention). Last, idle
+    /// models make way.
     pub(crate) fn reserve_kv_host_budget(
         &self,
         bytes: usize,
@@ -715,7 +716,7 @@ impl DeviceTensorStore {
                 }
             }
         }
-        None
+        self.host_ram_budget.or_from_idle(bytes, try_once)
     }
 
     pub(crate) fn snapshot_admission_allows(&self, bytes: usize) -> bool {
@@ -738,6 +739,7 @@ impl DeviceTensorStore {
         self.host_ram_reclaim = Some(reclaim);
     }
 
+    /// RAM for tensors that have to leave the device. What this session only caches there makes way first, then idle models do.
     fn try_reserve_host_ram_tier(
         &self,
         len: usize,
@@ -769,7 +771,8 @@ impl DeviceTensorStore {
                 }
             }
         }
-        Err(ExecError::out_of_ram(at, location, len, &self.host_ram_budget))
+        let ram = &self.host_ram_budget;
+        ram.or_from_idle(len, || ram.try_reserve(len)).ok_or_else(|| ExecError::out_of_ram(at, location, len, ram))
     }
 
     /// RAM for a tensor of `len` bytes that leaves the device. An earlier point of a chat takes no place of [other models' chats](InRam).

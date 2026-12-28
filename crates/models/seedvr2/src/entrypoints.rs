@@ -34,7 +34,7 @@ use crate::config::{
     CONDITIONING_COMPONENT_NAME, DIT_COMPONENT_NAME, SeedVr2Config, SeedVr2DitConfig,
     SeedVr2VaeConfig, VAE_COMPONENT_NAME,
 };
-use crate::dit::dit_precompute_static;
+use crate::dit::{dit_precompute_static, least_bytes_of_a_block, most_tokens_at_once};
 use crate::pipeline::{
     RestoreOptions, restore_window_with_alpha_mask, upscale_video_frames,
 };
@@ -253,6 +253,12 @@ async fn upscale_image(req: &mut Request<'_>, _input: UpscaleImageInput) -> Auth
 // Pure-Rust Typed Preparation & Declarative `TypedEntrypointPackage`
 // ============================================================================
 
+/// What the net has on the card at once, for `frames` that go through it together.
+fn states_its_tokens(of: DenoiseGeometry, frames: usize) -> DenoiseGeometry {
+    let tokens = most_tokens_at_once(frames, of.width as usize, of.height as usize);
+    of.with_sequence_tokens(tokens as u32, tokens as u32).with_beside_steps_bytes(least_bytes_of_a_block(tokens))
+}
+
 fn prepare_upscale_video(
     input: &UpscaleInput,
     ctx: &TypedPrepareCtx<'_>,
@@ -298,7 +304,9 @@ fn prepare_upscale_video(
         .and_then(|p| p.frame_count)
         .unwrap_or(25)
         .max(1) as u32;
-    hints.geometry = Some(DenoiseGeometry::video(cw as u32, ch as u32, frames_hint));
+    // In one go, or a batch at a time; mirrored frames come before the first.
+    let at_once = (frames_hint as usize + prepend_frames).min(batch_size.unwrap_or(usize::MAX));
+    hints.geometry = Some(states_its_tokens(DenoiseGeometry::video(cw as u32, ch as u32, frames_hint), at_once));
     hints.steps_hint = 1;
     hints.output_meta.width = cw as u32;
     hints.output_meta.height = ch as u32;
@@ -347,7 +355,7 @@ fn prepare_upscale_image(
     let (gw, gh) = probed_dims
         .and_then(|(w, h)| picture_size(w as usize, h as usize, resolution).ok())
         .unwrap_or_else(|| resolution.canvas());
-    hints.geometry = Some(DenoiseGeometry::image(gw as u32, gh as u32));
+    hints.geometry = Some(states_its_tokens(DenoiseGeometry::image(gw as u32, gh as u32), 1));
     hints.steps_hint = 1;
     hints.output_meta.width = gw as u32;
     hints.output_meta.height = gh as u32;

@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::SchemaError;
 use crate::output::OutputKind;
+use crate::prompt_form::PromptForm;
 use crate::traits::ModelInputs;
 use crate::types::MediaKind;
 
@@ -821,7 +822,8 @@ pub struct RecommendedDefaultsSpec {
 /// Prompting discovery metadata and optional native prompt enhancer declared by a model plugin.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PromptingSpec {
-    pub dialect: &'static str,
+    /// The form it reads its prompt in. None: it reads no prompt a person writes.
+    pub form: Option<PromptForm>,
     pub edit_first: bool,
     pub capabilities: &'static [&'static str],
     pub styles: &'static [&'static str],
@@ -833,7 +835,7 @@ pub struct PromptingSpec {
 impl PromptingSpec {
     /// Empty prompting spec for non-prompted utility/vision/LLM packages.
     pub const NONE: Self = Self {
-        dialect: "",
+        form: None,
         edit_first: true,
         capabilities: &[],
         styles: &[],
@@ -1636,7 +1638,7 @@ impl ModelSpec {
             .any(|f| matches!(f.ty, FieldType::Prompt { .. }) || f.name == "prompt");
         if !ep.internal
             && has_prompt_field
-            && (!self.prompting.dialect.is_empty()
+            && (self.prompting.form.is_some()
                 || self.prompting.native_rewriter.is_some()
                 || !self.prompting.capabilities.is_empty())
         {
@@ -1907,18 +1909,14 @@ impl ModelSpec {
     }
 
     fn emit_prompting_json(&self) -> Option<Value> {
-        if self.prompting.dialect.is_empty()
+        if self.prompting.form.is_none()
             && self.prompting.native_rewriter.is_none()
             && self.prompting.capabilities.is_empty()
         {
             return None;
         }
 
-        let dialect = if self.prompting.dialect.is_empty() {
-            "natural"
-        } else {
-            self.prompting.dialect
-        };
+        let dialect = self.prompting.form.unwrap_or(PromptForm::Words).dialect();
         // Keep `rules` as a concise single-line summary for catalog/discovery listings (`cozy explain
         // --catalog`); the full Markdown prompting guide lives solely in top-level `prompt_guide`
         // (`PROMPT_GUIDE.md`) without duplicating 4–5 KiB per package manifest.

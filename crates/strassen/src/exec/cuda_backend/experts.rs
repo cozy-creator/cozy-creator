@@ -109,9 +109,10 @@ fn fill(parts: &[(LoadedWeightBytes, usize)], stride: usize, all: UninitByteSlic
     })
 }
 
-/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read.
+/// Whether `bytes` of experts fit in page-locked RAM, asked before the first is read. Idle models make way for them.
 pub(super) fn room_in_ram(bytes: usize) -> Result<(), ExecError> {
-    if bytes == 0 || varena::global_pinned_host_budget().try_reserve_live_for_alloc(bytes).is_some() {
+    let ram = varena::global_pinned_host_budget();
+    if bytes == 0 || ram.or_from_idle(bytes, || ram.try_reserve_live_for_alloc(bytes)).is_some() {
         Ok(())
     } else {
         Err(no_ram(bytes))
