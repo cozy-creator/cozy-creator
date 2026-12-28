@@ -128,7 +128,7 @@ fn build_references_schema(bundle: &PromptBundle) -> Value {
     Value::Object(obj)
 }
 
-fn build_params_schema(specs: &[InferableParamSpec]) -> Value {
+pub fn build_params_schema(specs: &[InferableParamSpec]) -> Value {
     let mut props = Map::new();
     for spec in specs {
         if let Some(prop) = inferable_param_schema(spec) {

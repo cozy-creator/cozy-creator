@@ -412,45 +412,62 @@ fn parse_ref_limits(raw: Option<&Value>) -> Option<RefLimits> {
         .and_then(|v| serde_json::from_value::<RefLimits>(v.clone()).ok())
 }
 
-/// `prompt` without the lines that only say a setting again, as `generate_audio: false`: those belong in `params` alone, and the video model
-/// would read them as words (cl-1844).
-fn without_settings(prompt: &str, specs: &[InferableParamSpec]) -> String {
-    let marks = |c: char| c.is_whitespace() || "`*\"'-,".contains(c);
-    let says = |line: &str| {
-        line.split_once([':', '=']).is_some_and(|(name, value)| {
-            let (name, value) = (name.trim_matches(marks), value.trim_matches(marks).to_lowercase());
-            let read = serde_json::from_str(value.trim_end_matches(" seconds").trim_end_matches(" s")).unwrap_or(Value::String(value));
-            specs.iter().any(|spec| spec.name == name && sanitize_param_value(&read, spec).is_some())
-        })
-    };
-    let mut kept: Vec<&str> = vec![];
-    for line in prompt.lines().filter(|line| !says(line)) {
-        if !(line.trim().is_empty() && kept.last().is_none_or(|last| last.trim().is_empty())) {
-            kept.push(line);
-        }
-    }
-    kept.join("\n").trim().to_owned()
-}
-
-/// Assemble the Qwen-4 system prompt: concise director preamble + model's `PROMPT_GUIDE.md` +
-/// optional inferable parameter bounds. Does NOT duplicate the raw JSON Schema (because
-/// `strassen_model::llm_entrypoint` already appends the schema automatically when `schema` is set).
-fn build_qwen4_system_prompt(guide: &str, specs: &[InferableParamSpec]) -> String {
-    let mut out = String::with_capacity(DIRECTOR_PREAMBLE.len() + guide.len() + 512);
-    out.push_str(DIRECTOR_PREAMBLE);
-    out.push_str("\n\n");
-    out.push_str(guide.trim());
-    if !specs.is_empty() {
-        out.push_str(
-            "\n\n## Inferable Parameters (`params`)\n\
-             Only include a key below in `params` when the user's prompt clearly implies a value; omit any parameter not clearly implied (use `{}` when none apply):\n",
-        );
-        for spec in specs {
-            out.push_str(&spec.format_prompt_line());
-            out.push('\n');
-        }
+/// The question for the settings alone, asked before the plan. In one JSON object with the prompt, Qwen4 wrote them into its text and left
+/// out the parts after them in half of the edits (cl-1844).
+fn ask_for_settings(system: &str, specs: &[InferableParamSpec]) -> String {
+    let mut out = format!(
+        "{}\n\n## This time: the settings alone\n\
+         Don't choose references and don't write the prompt yet. Read the request as the guide above says and choose its unset settings. Answer with ONLY one JSON object of settings, no fences and no commentary, as `{{\"name\": value}}`:\n\
+         - Name a setting only where the user's words, or the guide's rule for it, call for a value; leave the others out (`{{}}` if none).\n\
+         - Use exact valid values matching each setting's type, choices or bounds.\n\nSettings:\n",
+        system.trim_end()
+    );
+    for spec in specs {
+        out.push_str(&spec.format_prompt_line());
+        out.push('\n');
     }
     out
+}
+
+/// The settings that `raw` names, those that may be chosen and fit. None: it isn't an object of settings.
+fn chosen_settings(raw: &str, specs: &[InferableParamSpec]) -> Option<BTreeMap<String, Value>> {
+    let cleaned = api::think::strip_think_blocks(raw);
+    let text = strip_markdown_fence(&cleaned);
+    let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+    let said = match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(said)) => said,
+        _ => api::param_inference::extract_last_json_object_with_any_key(text, &names)?,
+    };
+    Some(specs.iter().filter_map(|spec| Some((spec.name.clone(), sanitize_param_value(said.get(&spec.name)?, spec)?))).collect())
+}
+
+/// `bundle` with each setting as it will be made: `chosen`, else its tool's own. Nothing is left to choose in it, and what the kind of edit
+/// needs is asked of the references.
+fn with_settings(mut bundle: PromptBundle, chosen: &BTreeMap<String, Value>) -> PromptBundle {
+    for spec in std::mem::take(&mut bundle.inferable_params) {
+        let Some(value) = chosen.get(&spec.name).or(spec.default.as_ref()) else { continue };
+        let text = || value.as_str().map(str::to_owned);
+        match spec.name.as_str() {
+            "duration_s" | "duration" => bundle.duration_s = value.as_f64(),
+            "generate_audio" => bundle.generate_audio = value.as_bool(),
+            "hear_source_audio" => bundle.hear_source_audio = value.as_bool(),
+            "edit" => bundle.edit_mode = text(),
+            "aspect_ratio" => bundle.aspect_ratio = text(),
+            _ => {}
+        }
+        bundle.locked_params.insert(spec.name, value.clone());
+    }
+    if let Some(min) = effective_min_references(&bundle, chosen) {
+        bundle.ref_limits.get_or_insert_with(RefLimits::default).min_total = Some(min);
+    }
+    bundle.lock_required_single_reference();
+    bundle
+}
+
+/// Assemble the Qwen-4 system prompt: concise director preamble + model's `PROMPT_GUIDE.md`. Does NOT duplicate the raw JSON Schema
+/// (because `strassen_model::llm_entrypoint` already appends the schema automatically when `schema` is set).
+fn build_qwen4_system_prompt(guide: &str) -> String {
+    format!("{DIRECTOR_PREAMBLE}\n\n{}", guide.trim())
 }
 
 /// Build the Qwen-4 user turn with explicit 1:1 inline `<__media__>` vision anchoring ahead of the
@@ -664,13 +681,6 @@ fn read_qwen4_plan(
     if let Some(trunc_reason) = schema::hit_max_length(&prompt_body) {
         return Err(Unused::from(trunc_reason));
     }
-    let prompt_body = match prompt_body {
-        PromptBody::Text(words) => PromptBody::Text(without_settings(&words, &bundle.inferable_params)),
-        object => object,
-    };
-    if matches!(&prompt_body, PromptBody::Text(words) if words.is_empty()) {
-        return Err(Unused::from("it has settings alone for its \"prompt\""));
-    }
 
     // 2. Parse `references` (optional in legacy fallback; array of bare string IDs or `{id, role}` objects).
     let parsed_refs: Option<Vec<SelectedRef>> = match reply_obj.get("references") {
@@ -702,9 +712,7 @@ fn read_qwen4_plan(
         Some(_) => return Err(Unused::from("its \"params\" must be an object")),
     };
 
-    // 4. Validate references against allowlist (`bundle.available_assets`) and `ref_limits`,
-    //    including when Qwen-4 itself inferred an edit mode requiring a reference (e.g.
-    //    `character_swap` / `head_swap` / `motion_transfer` on `minimax-h3/edit`).
+    // 4. Validate references against allowlist (`bundle.available_assets`) and `ref_limits`.
     let resolved = resolve_plan_references(bundle, parsed_refs.as_deref(), &prompt_body);
     if !resolved.unknown_ids.is_empty() {
         let valid = bundle.selectable_asset_ids();
@@ -725,22 +733,6 @@ fn read_qwen4_plan(
     if let Some(limit_err) = resolved.exceeded_limits {
         return Err(ValidationError::RefLimitExceeded(limit_err).into());
     }
-    if let Some(min) = effective_min_references(bundle, &params) {
-        let inferred_requires = params
-            .get("edit")
-            .and_then(Value::as_str)
-            .is_some_and(|m| edit_mode_requires_reference(Some(m)));
-        let available_selectable = bundle.selectable_asset_ids().len();
-        if (available_selectable >= min || inferred_requires) && resolved.selected.len() < min {
-            return Err(ValidationError::RefLimitExceeded(format!(
-                "selected {} reference{}, below required minimum of {min}",
-                resolved.selected.len(),
-                if resolved.selected.len() == 1 { "" } else { "s" }
-            ))
-            .into());
-        }
-    }
-
     // 5. Validate `prompt` body against `form` and protective invariants.
     let has_selected_refs = !resolved.selected.is_empty();
     let mut validated_body =
@@ -1175,7 +1167,7 @@ pub mod ops {
                     );
                 }
             }
-            let mut bundle = PromptBundle {
+            let bundle = PromptBundle {
                 human_prompt: prompt_trimmed.to_owned(),
                 available_assets,
                 target_model,
@@ -1190,12 +1182,8 @@ pub mod ops {
                 generate_audio: canonical.generate_audio,
                 hear_source_audio: canonical.hear_source_audio,
             };
-            bundle.lock_required_single_reference();
-
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
-            let system = build_qwen4_system_prompt(&guide, &bundle.inferable_params);
-            let user_prompt = build_qwen4_user_prompt(&bundle, &attached_image_indices);
-            let json_schema = build_invocation_plan_schema(&bundle, form);
+            let system = build_qwen4_system_prompt(&guide);
             let checkpoint = input
                 .checkpoint
                 .as_deref()
@@ -1205,9 +1193,6 @@ pub mod ops {
                 .to_owned();
 
             let mut payload = Map::new();
-            payload.insert("prompt".into(), Value::String(user_prompt));
-            payload.insert("system".into(), Value::String(system.clone()));
-            payload.insert("schema".into(), json_schema);
             if !capped_images.is_empty() {
                 payload.insert(
                     "images".into(),
@@ -1226,6 +1211,45 @@ pub mod ops {
             api::builtins::plain_sampling("qwen4/ask", &mut payload);
 
             let base_seed = payload.get("seed").and_then(Value::as_u64).unwrap_or(0);
+            let ask = |payload: &Map<String, Value>| {
+                ChildCallEnvelope::new(Value::Object(payload.clone()))
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
+                    .with_saved(saved_files.clone())
+            };
+
+            // First what nobody has set, then the plan with it given. No usable answer to that, twice: it's made as its tool does.
+            let mut params = BTreeMap::new();
+            if !bundle.inferable_params.is_empty() {
+                let mut question = payload.clone();
+                question.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
+                question.insert("system".into(), Value::String(ask_for_settings(&system, &bundle.inferable_params)));
+                question.insert("schema".into(), schema::build_params_schema(&bundle.inferable_params));
+                question.insert("max_tokens".into(), json!(200));
+                for attempt in 0..2u64 {
+                    question.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
+                    let answer = match req.spawn(QWEN4_ASK_OP, ask(&question)).await {
+                        Ok(answer) => answer,
+                        Err(err) if is_grammar_truncation_error(&err) => continue,
+                        Err(err) => return Err(err),
+                    };
+                    match whole(&answer) {
+                        Ok(raw) => if let Some(chosen) = chosen_settings(raw, &bundle.inferable_params) {
+                            params = chosen;
+                            break;
+                        },
+                        Err(unused) if unused.by_machine => return Err(unused.ends("Qwen-4")),
+                        Err(_) => {}
+                    }
+                }
+                // Nobody to swap in: then it's no swap, whatever the words sound like.
+                if bundle.selectable_asset_ids().is_empty() && edit_mode_requires_reference(params.get("edit").and_then(Value::as_str)) {
+                    params.remove("edit");
+                }
+            }
+            let bundle = with_settings(bundle, &params);
+            payload.insert("prompt".into(), Value::String(build_qwen4_user_prompt(&bundle, &attached_image_indices)));
+            payload.insert("schema".into(), build_invocation_plan_schema(&bundle, form));
+
             let mut unused = Unused::from("");
             for attempt in 0..2u64 {
                 if attempt == 0 {
@@ -1238,10 +1262,7 @@ pub mod ops {
                     );
                     payload.insert("seed".into(), json!(base_seed.wrapping_add(attempt)));
                 }
-                let env = ChildCallEnvelope::new(Value::Object(payload.clone()))
-                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
-                    .with_saved(saved_files.clone());
-                let reply = match req.spawn(QWEN4_ASK_OP, env).await {
+                let reply = match req.spawn(QWEN4_ASK_OP, ask(&payload)).await {
                     Ok(reply) => reply,
                     Err(err) if is_grammar_truncation_error(&err) => {
                         unused = Unused::from("it was cut off at its token limit");
@@ -1257,7 +1278,7 @@ pub mod ops {
                             checkpoint,
                             rewriter_label: Some("Qwen-4".to_owned()),
                             references: Some(selected_refs),
-                            params: plan.params,
+                            params,
                         });
                     }
                     Err(why) => unused = why,
@@ -1433,37 +1454,6 @@ mod tests {
         )
     }
 
-    /// Seen on a card: an edit's rewrite with `edit: vfx_edit` and its sound's settings among the sections that H3 reads (cl-1844).
-    #[test]
-    fn a_setting_is_no_line_of_the_prompt() {
-        let specs = super::parse_inferable_params(&[
-            json!({"name": "edit", "type": "choice", "choices": ["vfx_edit", "head_swap"]}),
-            json!({"name": "generate_audio", "type": "bool"}),
-            json!({"name": "duration_s", "type": "float", "min": 5.0, "max": 15.0}),
-        ]);
-        assert_eq!(specs.len(), 3);
-        let prompt = super::without_settings("summary:\nSnow falls.\n\nedit: vfx_edit\n\n- `generate_audio`: False\nduration_s = 12 s\n\ndetailed_description:\n[Shot 1] He sings.", &specs);
-        assert_eq!(prompt, "summary:\nSnow falls.\n\ndetailed_description:\n[Shot 1] He sings.");
-        // Words that only look like it stay.
-        let words = "vfx_edit:\nedit: he cuts the film by hand\nturbo: true\nA sign says generate_audio: loud.";
-        assert_eq!(super::without_settings(words, &specs), words);
-
-        // An answer is read so, and one of nothing else is asked for once more.
-        let dir = tempfile::tempdir().expect("tempdir");
-        for (words, asked) in [("A red fox trots across untouched snow at dawn.\naspect_ratio: 16:9", 1), ("aspect_ratio: 16:9", 2)] {
-            let (made, calls) = run_enhance_with_mock(
-                json!({"prompt": "a fox, wide", "target_model": "flux.3-klein/image", "inferable_params": [{"name": "aspect_ratio", "type": "aspect_ratio"}]}),
-                StagedInputs::new(),
-                dir.path().to_path_buf(),
-                json!({"texts": [json!({"references": [], "params": {"aspect_ratio": "16:9"}, "prompt": words}).to_string()], "finish_reason": "stop"}),
-            );
-            assert_eq!(calls.len(), asked, "{words}");
-            if asked == 1 {
-                let made = made.expect(words);
-                assert_eq!((&made["prompt"], &made["params"]["aspect_ratio"]), (&json!("A red fox trots across untouched snow at dawn."), &json!("16:9")));
-            }
-        }
-    }
 
     #[test]
     fn enhance_qwen4_uses_grammar_json_schema_inline_media_anchors_and_supports_ref_omission() {
@@ -1523,19 +1513,13 @@ mod tests {
                 }
             ],
             "target_model": "ideogram-4-6/generate",
-            "prompt_form": "json",
-            "inferable_params": [{
-                "name": "aspect_ratio",
-                "type": "aspect_ratio",
-                "min_ratio": 0.16,
-                "max_ratio": 6.0
-            }]
+            "prompt_form": "json"
         });
 
         // Qwen-4 deliberately omits `ashlyn.face` on a rear view and returns native nested JSON object!
         let plan_reply = json!({
             "references": ["ashlyn.body"],
-            "params": { "aspect_ratio": "16:9" },
+            "params": {},
             "prompt": {
                 "instruction_caption": {
                     "high_level_instruction": "Rear view of <ashlyn> walking away into a misty pine forest.",
@@ -1558,7 +1542,7 @@ mod tests {
             serde_json::from_value(ok.expect("enhance must succeed")).expect("decode output");
         assert_eq!(out.rewriter, "qwen4");
         assert_eq!(out.references, Some(vec![SelectedRef::new("ashlyn.body")]));
-        assert_eq!(out.params.get("aspect_ratio"), Some(&json!("16:9")));
+        assert!(out.params.is_empty());
         let parsed_prompt: Value = serde_json::from_str(&out.prompt).expect("compact JSON prompt");
         assert_eq!(
             parsed_prompt["instruction_caption"]["high_level_instruction"],
@@ -2373,17 +2357,17 @@ mod tests {
         });
         let bad_swap = json!({
             "references": [],
-            "params": { "edit": "character_swap" },
+            "params": {},
             "prompt": "integrated_multimodal_description:\n[Shot 1] A dancer moves across a studio."
         });
-        let (err, calls) = run_enhance_with_mock(
-            req,
-            StagedInputs::new(),
-            dir.path().to_path_buf(),
-            json!({ "texts": [bad_swap.to_string()], "finish_reason": "stop" }),
-        );
-        assert_eq!(calls.len(), 2);
-        let retry_sys = calls[1].payload["payload"]["system"].as_str().unwrap();
+        let answers = |settings: &str| {
+            json!({ "texts": [settings], "finish_reason": "stop", "again": { "texts": [bad_swap.to_string()], "finish_reason": "stop" } })
+        };
+        let swap = r#"{"edit": "character_swap"}"#;
+        let (err, calls) = run_enhance_with_mock(req.clone(), StagedInputs::new(), dir.path().to_path_buf(), answers(swap));
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].payload["payload"]["schema"]["properties"]["references"]["minItems"], json!(1), "the grammar asks for somebody to swap in");
+        let retry_sys = calls[2].payload["payload"]["system"].as_str().unwrap();
         assert!(
             retry_sys.contains("below required minimum of 1"),
             "retry must cite required min ref for inferred character_swap: {retry_sys}"
@@ -2393,5 +2377,59 @@ mod tests {
                 .to_string()
                 .contains("below required minimum of 1")
         );
+
+        // With nobody to swap in it's no swap.
+        let mut nobody = req;
+        nobody["available_assets"].as_array_mut().unwrap().truncate(1);
+        let (made, calls) = run_enhance_with_mock(nobody, StagedInputs::new(), dir.path().to_path_buf(), answers(swap));
+        assert_eq!(calls.len(), 2);
+        assert_eq!(made.expect("goes as its tool does")["params"].get("edit"), None);
+    }
+
+    /// The settings are asked for by themselves; the plan is then asked for with them given (cl-1844).
+    #[test]
+    fn the_settings_nobody_set_are_chosen_first_and_the_plan_is_made_for_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ask = |settings: &str, prompt: &str| {
+            let request = json!({
+                "prompt": "Head swap with <r1>.", "target_model": "minimax-h3/edit", "prompt_form": "h3_sections", "seed": 41,
+                "available_assets": [
+                    {"id": "plate", "kind": "video", "role": "edit", "asset": "sha256:1111", "locked_edit": true, "locked_include": true, "slot_only": true},
+                    {"id": "r1", "kind": "image", "role": "reference", "asset": "sha256:2222"}
+                ],
+                "inferable_params": [
+                    {"name": "edit", "type": "choice", "choices": ["head_swap", "vfx_edit"], "default": "vfx_edit"},
+                    {"name": "hear_source_audio", "type": "bool", "default": true},
+                    {"name": "generate_audio", "type": "bool", "default": false}
+                ],
+            });
+            let said = |text: String| json!({"texts": [text], "finish_reason": "stop"});
+            let mut answers = said(settings.to_owned());
+            answers["again"] = said(json!({"references": ["r1"], "params": {}, "prompt": prompt}).to_string());
+            let (made, calls) = run_enhance_with_mock(request, StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (made.map(|made| serde_json::from_value::<EnhanceOutput>(made).unwrap()), calls)
+        };
+        let shot = "subject_definitions:\n<Subject 1> is the man in <r1>.\n\nsummary:\n[video editing] A head swap.\n\nretention_analysis:\n<Subject 1>: fully_preserved - his head.\n\ndetailed_description:\n[Shot 1] <Subject 1> sings on.\n\noverall_soundscape:\nHis voice.\n\nnon_diegetic_music:\nN/A";
+        for settings in [r#"{"edit": "head_swap", "generate_audio": "loud", "steps": 4}"#, "```json\n{\"edit\": \"head_swap\"}\n```", "<think>his head</think>It's {\"edit\": \"head_swap\"}"] {
+            let (made, calls) = ask(settings, shot);
+            let made = made.unwrap();
+            assert_eq!((made.prompt.as_str(), made.params), (shot, BTreeMap::from([("edit".to_owned(), json!("head_swap"))])), "{settings}");
+            assert_eq!(calls.len(), 2);
+            let (first, second) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
+            assert!(first["system"].as_str().unwrap().contains("- edit (choice, choices: head_swap | vfx_edit"));
+            assert!(first["schema"]["properties"]["edit"].is_object() && first["schema"]["properties"].get("prompt").is_none());
+            let (system, asked) = (second["system"].as_str().unwrap(), second["prompt"].as_str().unwrap());
+            assert!(!system.contains("the settings alone") && first["system"].as_str().unwrap().starts_with(system.trim_end()));
+            for given in ["\"edit_mode\": \"head_swap\"", "\"hear_source_audio\": true", "\"generate_audio\": false"] {
+                assert!(asked.contains(given) && !first["prompt"].as_str().unwrap().contains(given), "{given}: {asked}");
+            }
+            assert_eq!(second["schema"]["properties"]["params"]["properties"], json!({}), "nothing is left to choose");
+        }
+        // Nothing to choose, or no answer to it, twice: as the tool does by itself.
+        for (settings, asked) in [("{}", 0), ("I'd say a head swap.", 1)] {
+            let (made, calls) = ask(settings, shot);
+            assert_eq!(calls[1..].iter().filter(|call| call.payload["payload"]["system"].as_str().unwrap().contains("the settings alone")).count(), asked, "{settings}");
+            assert!(made.unwrap().params.is_empty(), "{settings}");
+        }
     }
 }
