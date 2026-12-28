@@ -35,7 +35,7 @@ Then open a new terminal, so that it finds `cozy`.
 
 Intel Macs aren't supported.
 
-The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, which installs what's missing: `git`, `ffmpeg`, and what encrypted projects need (FUSE on Linux, WinFsp on Windows, nothing on macOS). On Linux it asks before it uses `sudo`; where it can't ask, it names the command for you to run. Cozy keeps its state in `~/.cozy` and its caches in `~/.cache/cozy` (`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows).
+The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, which installs what's missing: `git`, `ffmpeg`, and what encrypted projects need (FUSE on Linux, WinFsp on Windows, nothing on macOS). On a Mac without `git` it only names Apple's command for it, `xcode-select --install`. On Linux it asks before it uses `sudo`; where it can't ask, it names the command for you to run. Cozy keeps its state in `~/.cozy` and its caches in `~/.cache/cozy` (`~/Library/Caches/cozy` on macOS, `%LOCALAPPDATA%\cozy\cache` on Windows).
 
 `cozy update` installs the newest release, `cozy update 0.1.0` a certain one. It checks the release's signature first. With Homebrew it's `brew upgrade cozy`.
 
@@ -43,11 +43,13 @@ The installer puts `cozy` into `~/.local/bin` and runs `cozy doctor --fix`, whic
 
 ## Quick Start
 
+This makes a project and opens it in your browser:
+
 ```sh
-cozy new garden      # makes the project and opens it in your browser
-cd garden
-cozy open            # opens it again later
+cozy new garden
 ```
+
+Later, `cd garden` and `cozy open` open it again.
 
 A new project is **encrypted**: you choose a passphrase, and Cozy gives you a recovery secret. Keep that outside this computer, in a password manager or on paper. `cozy new --unencrypted garden` makes one without encryption. More in [PROJECT-ENCRYPTION.md](crates/calcifer/docs/PROJECT-ENCRYPTION.md).
 
@@ -55,13 +57,13 @@ A new project is **encrypted**: you choose a passphrase, and Cozy gives you a re
 
 On Linux with a card that fits, you need neither an account nor a rental. Everywhere else, models run on a rented GPU or on a Linux computer you've added. To rent, you need a TensorHub account with credit.
 
-```sh
-cozy login you@example.com
-cozy machine rent              # the cards and their prices; rents nothing
-cozy machine rent rtx-4090     # shows the price and asks before it rents
-cozy machine ls                # your machines, and what they cost
-cozy machine end <name>        # ends a rental
-```
+| Command | What it does |
+|---|---|
+| `cozy login you@example.com` | Signs you in |
+| `cozy machine rent` | Shows the cards and their prices; rents nothing |
+| `cozy machine rent rtx-4090` | Shows the price and asks before it rents |
+| `cozy machine ls` | Your machines, and what they cost |
+| `cozy machine end NAME` | Ends a rental |
 
 A rental with nothing to do ends by itself after 15 minutes.
 
@@ -69,23 +71,33 @@ A rental with nothing to do ends by itself after 15 minutes.
 
 Runs belong to a project, so call these inside its folder. The first run of a model downloads it: about 46 GB for the first picture below, 54 GB for the video. On your own computer Cozy always leaves 50 GB of the disk free, so have about 100 GB free to begin with. `cozy model uninstall` makes room.
 
+Pictures, the second one with its inputs from a file:
+
 ```sh
-# Pictures
 cozy run flux.3-klein/image prompt='a lighthouse on a basalt cliff at dusk, oil painting' aspect_ratio=16:9 seed=7
 cozy run qwen-image-2/image --input request.yaml seed=8
-cozy run flux.3-klein/image --describe        # every input and model it takes; runs nothing
+```
 
-# A video with sound
+A video with sound:
+
+```sh
 cozy run minimax-h3/generate prompt='ocean waves breaking against coastal basalt cliffs, slow tracking shot' duration_s=5
+```
 
-# Words
+Words:
+
+```sh
 cozy run qwen3.5/ask prompt='Why is the sky blue?'
+```
 
-# Cut out the background, or enlarge to 4K
+Cut out the background, or enlarge to 4K:
+
+```sh
 cozy run birefnet/remove_background output_mode=rgba --file image=./character.png
 cozy run seedvr2/upscale_image --file image=./photo.png
 ```
 
+- `cozy run flux.3-klein/image --describe` shows every input and model it takes, and runs nothing.
 - `--input request.yaml` reads the inputs from a file. Inputs on the command line go before it.
 - `--file image=./photo.png` gives it a file of yours.
 - `--model SLOT=REF` takes another model, `--lora REF` adds a LoRA.
@@ -95,13 +107,13 @@ cozy run seedvr2/upscale_image --file image=./photo.png
 
 ### Models, LoRAs and your computer
 
-```sh
-cozy package ls      # what's built in, and packages on the Hub
-cozy model ls        # search the models on the Hub, and those you have
-cozy lora ls         # the same for LoRAs
-cozy top             # what's running, live
-cozy doctor          # checks this computer; --fix repairs
-```
+| Command | What it does |
+|---|---|
+| `cozy package ls` | Lists what's built in, and packages on the Hub |
+| `cozy model ls` | Searches the models on the Hub, and those you have |
+| `cozy lora ls` | The same for LoRAs |
+| `cozy top` | Shows what's running, live |
+| `cozy doctor` | Checks this computer; `--fix` repairs |
 
 ---
 
@@ -132,15 +144,15 @@ cozy doctor          # checks this computer; --fix repairs
 
 A project is a folder with a database, `project.db`, and its files. You work on it in the browser, agents and scripts work on it as YAML, and both see each other's changes:
 
-```sh
-cozy get                          # the project's boxes, one a line
-cozy get shot_2 > shot_2.yaml     # one box with all its fields
-cozy diff -f shot_2.yaml          # what your changes would do; writes nothing
-cozy apply -f shot_2.yaml         # merges them in; Undo in the browser takes them back
-cozy render shot_2                # renders it
-cozy explain                      # what such a file can hold
-cozy explain --guide              # how to write prompts for each model
-```
+| Command | What it does |
+|---|---|
+| `cozy get` | Lists the project's boxes, one a line |
+| `cozy get shot_2 > shot_2.yaml` | Writes one box with all its fields into a file |
+| `cozy diff -f shot_2.yaml` | Shows what your changes would do; writes nothing |
+| `cozy apply -f shot_2.yaml` | Merges them in; Undo in the browser takes them back |
+| `cozy render shot_2` | Renders it |
+| `cozy explain` | Says what such a file can hold |
+| `cozy explain --guide` | Says how to write prompts for each model |
 
 **On several computers:** `cozy machine share --tier vault` on one and `cozy machine join` on the other pair them. `cozy vault sync` and `cozy vault clone` then copy an encrypted project between them, encrypted all the way.
 
@@ -163,10 +175,10 @@ The SDKs aren't on crates.io, npm or PyPI yet: use them from this repository.
 
 ## Build & Local Development
 
-Needs the Rust toolchain that `rust-toolchain.toml` names, and Node with `pnpm` 11 for the page in `web/app`:
+Needs the Rust toolchain that `rust-toolchain.toml` names, and Node with `pnpm` 11 for the page in `web/app`. The first line builds that page, which `cozy` carries inside:
 
 ```sh
-web/build.sh     # the page, which cozy carries inside
+web/build.sh
 cargo build --release -p cozy --features dev-unpinned-kernels
 ```
 
@@ -213,7 +225,7 @@ macOS:
 launchctl bootout gui/$(id -u)/com.cozy-creator.calcifer
 pkill -f 'cozy (calcifer|machine|__cozy_vault)'
 find ~/.cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" -xdev -type d -perm 0 -exec chmod 700 {} \; 2>/dev/null
-rm -rfx ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.*.plist
+rm -rfx ~/.local/bin/cozy ~/.cozy ~/Library/Caches/cozy "$(getconf DARWIN_USER_CACHE_DIR)cozy" ~/.config/cozy ~/Library/LaunchAgents/com.cozy-creator.calcifer.plist
 ```
 
 Windows (PowerShell):
