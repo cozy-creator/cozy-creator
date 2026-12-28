@@ -336,6 +336,16 @@ pub(crate) enum State {
     Settled,
 }
 
+/// A file that a run made: the key the run was sent under, its number, when it ended, and what the file is.
+pub(crate) struct Made {
+    pub key: String,
+    pub run: u64,
+    pub at_ms: i64,
+    pub digest: String,
+    pub length: u64,
+    pub media_type: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct RunRow {
     pub project_root: Option<PathBuf>,
@@ -1929,6 +1939,21 @@ pub(crate) trait RunJournal {
             }
             events.sort_by_key(Event::sequence_number);
             Ok(events)
+        })
+    }
+
+    /// Every file that the runs sent under a key that begins with `prefix` made, each output's newest.
+    fn made(&self, prefix: &str) -> Result<Vec<Made>> {
+        self.journal_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT runs.idempotency_key, runs.number, COALESCE(runs.settled_at, runs.created_at), outputs.digest, outputs.length, outputs.media_type
+                 FROM outputs JOIN runs ON runs.id = outputs.run
+                 WHERE substr(runs.idempotency_key, 1, length(?2)) = ?2 AND outputs.digest <> '' AND (?1 IS NULL OR runs.owner = ?1)",
+            )?;
+            let made = statement.query_map(params![self.journal_owner_id(), prefix], |row| Ok(Made {
+                key: row.get(0)?, run: row.get::<_, i64>(1)? as u64, at_ms: row.get(2)?, digest: row.get(3)?, length: row.get::<_, i64>(4)? as u64, media_type: row.get(5)?,
+            }))?;
+            Ok(made.collect::<rusqlite::Result<_>>()?)
         })
     }
 
