@@ -573,17 +573,24 @@ pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes
     if folder.ops_unread()? {
         return Ok(None);
     }
-    let its: Vec<Its> = gone.iter().map(|(id, name)| Its::of_box(id, name)).collect();
-    let entries = book(folder).entries();
-    let beside = entries.iter().filter(|entry| !its.iter().any(|its| its.whole(entry))).map(|entry| {
-        let changes = entry.changes.iter().filter(|change| !its.iter().any(|its| its.has(change))).cloned().collect();
-        Entry { changes, ..entry.clone() }.row()
-    });
-    let Some(mut named) = named_by(beside) else { return Ok(None) };
-    folder.written()?.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
+    let written = folder.written()?;
+    let Some(mut named) = named_in(folder.ops()?, &written, gone) else { return Ok(None) };
+    written.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
     super::draft_takes::stored(folder, gone)?.into_iter().for_each(|draft| named.add("", &draft.into()));
     takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
     Ok(Some(named))
+}
+
+/// What the edits `rows` of a project with the boxes `written` name, but for those of the deleted boxes `gone`. None: one can't be read.
+pub(super) fn named_in(rows: Vec<db::OpRow>, written: &Written, gone: &[(String, String)]) -> Option<Named> {
+    let its: Vec<Its> = gone.iter().map(|(id, name)| Its::of_box(id, name)).collect();
+    let mut entries: Vec<Entry> = rows.iter().cloned().map(Entry::of).collect::<Option<_>>()?;
+    normalize_scopes(&mut entries, Some(written));
+    named_by(rows.into_iter().zip(entries).filter(|(_, entry)| !its.iter().any(|its| its.whole(entry))).map(|(row, mut entry)| {
+        let was = entry.changes.len();
+        entry.changes.retain(|change| !its.iter().any(|its| its.has(change)));
+        if entry.changes.len() == was { row } else { entry.row() }
+    }))
 }
 
 /// `changes`, made by `by`, in `entries`: one more entry, or onto what `edits` began, if one did and it stands. The rows that change.

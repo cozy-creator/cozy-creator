@@ -886,12 +886,12 @@ impl Document {
         }
     }
 
-    /// The files (`sha256:…`) that only takes gone for good had, once `chunks` are merged in. A copy's log and other computers may still
-    /// name them.
+    /// The files (`sha256:…`) that only what's gone for good had, once `chunks` are merged in: takes, and boxes that named them themselves. A copy's log
+    /// and other computers may still name them.
     pub(super) fn purged_files(&self, chunks: &[Vec<u8>]) -> Result<BTreeSet<String>, Error> {
         let mut merged = self.clone();
         merged.merge_incremental(chunks)?;
-        let (mut purged, mut used) = (BTreeSet::new(), String::new());
+        let (mut purged, mut media, mut used) = (BTreeSet::new(), BTreeSet::new(), String::new());
         for (key, group) in merged.projection.iter().filter(|(key, _)| key.as_str() != "history") {
             let records = match group {
                 Group::Records(records) => records,
@@ -902,9 +902,10 @@ impl Document {
             };
             for record in records.values() {
                 if present(record) {
-                    let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || *field != "versions");
+                    let own = record.as_object().into_iter().flatten().filter(|(field, _)| key != "assets" || !matches!(field.as_str(), "versions" | PURGED_MEDIA));
                     own.for_each(|(_, value)| used.push_str(&value.to_string()));
                 }
+                if key == "assets" { media.extend(files_in(record, PURGED_MEDIA)); }
                 for version in object(record, "versions").filter(|_| key == "assets").into_iter().flat_map(Map::values) {
                     match version["purged"].as_bool() {
                         Some(true) => {
@@ -918,11 +919,30 @@ impl Document {
         }
         // By their hash's prefix, as a box's `approved` has no more of it.
         let wide = super::folder::PREFIX;
-        let prefixes: BTreeSet<&str> = purged.iter().map(|file| super::folder::prefix_of(file)).collect();
+        let prefixes: BTreeSet<String> = purged.iter().chain(&media).map(|file| super::folder::prefix_of(file).to_owned()).collect();
         let hex = used.split(|c: char| !c.is_ascii_hexdigit()).flat_map(|run| (wide..=run.len()).map(|end| &run[end - wide..end]));
-        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(at)).collect();
+        let named: BTreeSet<&str> = hex.filter(|at| prefixes.contains(*at)).collect();
         purged.retain(|file| !named.contains(super::folder::prefix_of(file)));
+        media.retain(|file| !named.contains(super::folder::prefix_of(file)));
+        if !media.is_empty() {
+            purged.extend(merged.unnamed_by_edits(media)?);
+        }
         Ok(purged)
+    }
+
+    /// Those of `files` that no edit names, but for the edits of boxes gone for good: Undo in any other puts such a file back. None while one can't be read.
+    fn unnamed_by_edits(&self, mut files: BTreeSet<String>) -> Result<BTreeSet<String>, Error> {
+        let there = |id: &str| root_records(&self.projection, "boxes").and_then(|boxes| boxes.get(id)).is_some_and(|row| present(row));
+        let emptied = |row: &Value| !row["deleted_ms"].is_null() && row["held"].is_null() && files_in(row, "held_media").is_empty()
+            && object(row, "versions").is_none_or(|versions| versions.values().all(|version| version["purged"].as_bool().unwrap_or(false)));
+        let gone: Vec<(String, String)> = record_entries(&self.projection, "assets").filter(|(id, row)| !there(id) && (!present(row) || emptied(row))).map(|(id, row)| (id.clone(), text(row, "name"))).collect();
+        let rows = ops_in(&self.projection)?;
+        let whole = rows.len() == record_entries(&self.projection, "history").filter(|(_, row)| present(row)).count();
+        match super::history::named_in(rows, &written_of(&self.projection), &gone).filter(|_| whole) {
+            Some(named) => files.retain(|file| !named.has(file)),
+            None => files.clear(),
+        }
+        Ok(files)
     }
 
     #[cfg(test)]
@@ -2521,6 +2541,10 @@ fn asset_doc_value(
     map.insert("deleted_ms".into(), json!(asset.deleted_ms));
     map.insert("held".into(), json!(asset.held));
     put_media(&mut map, asset);
+    if let Some(previous) = previous {
+        let held = files_in(previous, "held_media").into_iter().filter(|file| asset.deleted_ms.is_some() && !asset.held_media.contains(file));
+        put_purged(&mut map, files_in(previous, PURGED_MEDIA).into_iter().chain(held).collect());
+    }
     if key.contains(TOMBSTONE) && asset.deleted_ms.is_none() {
         map.insert("tombstone".into(), Value::Bool(true));
     }
@@ -2529,7 +2553,18 @@ fn asset_doc_value(
 }
 
 /// What this Cozy knows of an asset's record. Its versions are records of their own.
-const ASSET: [&str; 8] = ["present", "name", "kind", "deleted_ms", "held", "held_media", "tombstone", "versions"];
+const ASSET: [&str; 9] = ["present", "name", "kind", "deleted_ms", "held", "held_media", PURGED_MEDIA, "tombstone", "versions"];
+/// The files that a box named itself and that went for good with it (`held_media` until then), as its `purged` versions are kept. They only ever get more,
+/// and count for nothing while anything names them.
+const PURGED_MEDIA: &str = "purged_media";
+
+fn put_purged(record: &mut Map<String, Value>, files: BTreeSet<String>) {
+    if !files.is_empty() { record.insert(PURGED_MEDIA.into(), json!(files)); }
+}
+
+fn files_in(record: &Value, field: &str) -> BTreeSet<String> {
+    record.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).filter(|file| super::folder::valid_sha256(file)).map(str::to_owned).collect()
+}
 
 // Keep legacy rows unchanged unless a deleted node pins several project files.
 fn put_media(map: &mut Map<String, Value>, asset: &Asset) {
@@ -2560,7 +2595,10 @@ fn retire_asset_records<'a>(records: &mut Records, live: impl Iterator<Item = &'
         row_mut["present"] = Value::Bool(false);
         row_mut["deleted_ms"] = Value::Null;
         row_mut["held"] = Value::Null;
-        row_mut.as_object_mut().expect("asset map").remove("held_media");
+        let purged = files_in(row_mut, PURGED_MEDIA).into_iter().chain(files_in(row_mut, "held_media")).collect();
+        let map = row_mut.as_object_mut().expect("asset map");
+        map.remove("held_media");
+        put_purged(map, purged);
         if let Some(versions) = row_mut.get_mut("versions").and_then(Value::as_object_mut) {
             for v in versions.values_mut() {
                 if let Some(obj) = v.as_object_mut() {
@@ -2698,6 +2736,7 @@ struct RawAssetDoc {
     deleted_ms: Option<i64>,
     held: Option<String>,
     held_media: BTreeSet<String>,
+    purged_media: BTreeSet<String>,
     tombstone: bool,
     versions: BTreeMap<String, RawVersionDoc>,
     /// The record that won, for what this Cozy doesn't know of it.
@@ -2807,12 +2846,8 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
             .iter()
             .rev()
             .find_map(|v| v.get("held").and_then(Value::as_str).map(str::to_owned));
-        let held_media = materialized_assets.iter()
-            .filter_map(|v| v.get("held_media")?.as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|digest| super::folder::valid_sha256(digest))
-            .map(str::to_owned).collect();
+        let held_media = materialized_assets.iter().flat_map(|v| files_in(v, "held_media")).collect();
+        let purged_media = materialized_assets.iter().flat_map(|v| files_in(v, PURGED_MEDIA)).collect();
         let tombstone = materialized_assets
             .iter()
             .any(|v| v.get("tombstone").and_then(Value::as_bool).unwrap_or(false));
@@ -2914,6 +2949,7 @@ fn read_raw_assets_from_doc(doc: &AutoCommit) -> Result<BTreeMap<String, RawAsse
                 deleted_ms,
                 held,
                 held_media,
+                purged_media,
                 tombstone,
                 versions,
                 won: materialized_assets.pop().unwrap_or_default(),
@@ -2940,6 +2976,7 @@ fn merged_asset_records_from_doc(doc: &AutoCommit) -> Result<Records, Error> {
         if !asset.held_media.is_empty() {
             map.insert("held_media".into(), json!(asset.held_media));
         }
+        put_purged(&mut map, asset.purged_media);
         if asset.tombstone && asset.deleted_ms.is_none() {
             map.insert("tombstone".into(), Value::Bool(true));
         }

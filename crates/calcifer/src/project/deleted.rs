@@ -20,7 +20,7 @@ use super::{
     format,
     graph::name_key,
     history::{self, Deletion, Gone},
-    now_ms, purge,
+    now_ms, purge, vault_sync,
     written::{Boxed, Written},
 };
 use crate::api::{Api, Refusal};
@@ -112,7 +112,8 @@ fn one(folder: &Folder, id: &str) -> Result<There, Error> {
 pub(super) async fn list(State(api): State<Arc<Api>>, Path(id): Path<String>) -> Result<Json<Deleted>, Refusal> {
     let project = api.projects.get(&api, &id)?;
     let (written, lock) = (project.folder.written().map_err(Refusal)?, project.folder.lock().map_err(Refusal)?);
-    Ok(Json(Deleted { items: there(&project.folder, &written, &lock).into_iter().map(|there| there.item).collect() }))
+    let synced = vault_sync::synced(&project.folder).map_err(Refusal)?;
+    Ok(Json(Deleted { items: there(&project.folder, &written, &lock).into_iter().map(|there| there.item).collect(), synced }))
 }
 
 /// `POST /v1/projects/{id}/deleted/{item}`: it back, by a name of its own if another has its old one by now.

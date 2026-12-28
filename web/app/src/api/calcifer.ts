@@ -862,7 +862,11 @@ without?: Array<string>, };
 /**
  * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
  */
-export type Deleted = { items: Array<DeletedItem>, };
+export type Deleted = { items: Array<DeletedItem>,
+/**
+ * Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+ */
+synced?: boolean, };
 
 /**
  * A deleted box, or with `take` one take of a box that's there.

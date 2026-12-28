@@ -30,6 +30,7 @@ export function RecentlyDeleted() {
   const project = store.projectId
   const [open, setOpen] = useState(false)
   const [items, setItems] = useState<DeletedItem[]>()
+  const [synced, setSynced] = useState(false)
   const [failed, setFailed] = useState(false)
   const [busy, setBusy] = useState(false)
   /** What's asked about before it goes for good. */
@@ -42,7 +43,9 @@ export function RecentlyDeleted() {
   const read = useCallback(async () => {
     if (!project) return
     try {
-      setItems((await client.deleted(project)).items)
+      const deleted = await client.deleted(project)
+      setItems(deleted.items)
+      setSynced(Boolean(deleted.synced))
       setFailed(false)
     } catch {
       setFailed(true)
@@ -125,7 +128,7 @@ export function RecentlyDeleted() {
             </header>
             {asked && (
               <div className="gone-ask" role="alertdialog" aria-label="Delete for good">
-                <p>Delete {asked.length === 1 ? called(asked[0]) : `all ${asked.length}`} for good? {asked.length === 1 ? "It" : "They"} can't be brought back after that.</p>
+                <p>Delete {asked.length === 1 ? called(asked[0]) : `all ${asked.length}`} for good? {asked.length === 1 ? "It" : "They"} can't be brought back after that.{synced && " Computers this project was synced with keep their copy."}</p>
                 <button type="button" autoFocus disabled={busy} onClick={() => setAsked(undefined)}>
                   Keep
                 </button>
