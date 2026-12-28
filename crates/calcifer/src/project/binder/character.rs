@@ -200,7 +200,7 @@ impl PromptBindState {
                     return false;
                 };
                 let mut def = format!(
-                    "{name} is one person. Use {face_lbl} for facial identity only. Show the person once, without the sheet layout."
+                    "{name} is one person. Use {face_lbl} for facial identity only. Show this person once, without the sheet layout."
                 );
                 if editing {
                     def.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");

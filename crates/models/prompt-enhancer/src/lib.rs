@@ -752,7 +752,7 @@ fn read_qwen4_plan(
             &bundle.target_model,
             form,
             &bundle.human_prompt,
-            !bundle.selectable_asset_ids().is_empty(),
+            &bundle.available_assets,
         )?;
     }
 
@@ -2006,7 +2006,7 @@ mod tests {
                     name,
                     form,
                     "example draft",
-                    !asset_refs.is_empty(),
+                    &mock_assets,
                 )
                 .unwrap_or_else(|e| {
                     panic!("{name} example #{found} failed validate_semantic_tags_and_slots: {e}\n{block}")
@@ -2088,7 +2088,7 @@ mod tests {
             "prompt": "<mara> standing beside image 3 on a lantern-lit stone bridge at dusk."
         });
         let (stray_err, stray_calls) = run_enhance_with_mock(
-            mara_req,
+            mara_req.clone(),
             StagedInputs::new(),
             spool.clone(),
             json!({ "texts": [stray_reply.to_string()], "finish_reason": "stop" }),
@@ -2097,6 +2097,16 @@ mod tests {
         let stray_retry_sys = stray_calls[1].payload["payload"]["system"].as_str().unwrap();
         assert!(stray_retry_sys.contains("image 3"), "retry must cite image 3: {stray_retry_sys}");
         assert!(stray_err.expect_err("stray image 3 must refuse").to_string().contains("image 3"));
+
+        // A tag the person wrote themselves stays. That of a slot, which has no place in the prompt, doesn't, though they wrote it.
+        let mut own_req = mara_req.clone();
+        own_req["prompt"] = json!("<mara.face> in <s0> style, as in <plate>");
+        own_req["available_assets"].as_array_mut().unwrap().push(json!({"id": "plate", "kind": "image", "role": "reference", "asset": "sha256:cccc", "slot_only": true}));
+        for (words, asked) in [("<mara.face> on a bridge in <s0> style.", 1), ("<mara.face> on a bridge as in <plate>.", 2)] {
+            let reply = json!({"references": ["mara.face"], "params": {}, "prompt": words});
+            let (_, calls) = run_enhance_with_mock(own_req.clone(), StagedInputs::new(), spool.clone(), json!({ "texts": [reply.to_string()], "finish_reason": "stop" }));
+            assert_eq!(calls.len(), asked, "{words}");
+        }
 
         // 4. Valid H3 prompt with `<Subject 1>` and `<d>...</d>` passes cleanly!
         let h3_req = json!({

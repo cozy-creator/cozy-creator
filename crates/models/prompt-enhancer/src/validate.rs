@@ -459,15 +459,17 @@ fn collect_bare_native_slots(text: &str, out: &mut Vec<String>) {
 /// Validates that a Stage 2A semantic `InvocationPlan` prompt contains ONLY chosen semantic
 /// `<id>` / `<group>` tags plus valid target-model structural tags (H3's `<Subject N>` and
 /// `<d>` / `</d>`), and ZERO hallucinated `<...>` tags (`<Bob>`, `<mara.back>`, `<plate>`) or
-/// stray native slot labels (`image 3`, `Picture 1`, `<image1>`, `<Picture 1>`).
+/// stray native slot labels (`image 3`, `Picture 1`, `<image1>`, `<Picture 1>`). A tag the person wrote themselves that names no
+/// asset (a LoRA's trigger `<s0>`) is theirs and stays.
 pub fn validate_semantic_tags_and_slots(
     body: &PromptBody,
     selected: &[&AvailableAsset],
     target_model: &str,
     form: PromptForm,
     human_prompt: &str,
-    has_selectable_assets: bool,
+    available: &[AvailableAsset],
 ) -> Result<(), ValidationError> {
+    let has_selectable_assets = available.iter().any(AvailableAsset::is_selectable_reference);
     let short_pkg = target_model
         .trim()
         .strip_prefix("_/")
@@ -521,6 +523,12 @@ pub fn validate_semantic_tags_and_slots(
                 continue;
             }
             let tag = format!("<{raw_inner}>");
+            let names_an_asset = available
+                .iter()
+                .any(|a| asset_key(&a.id) == key || a.group.as_deref().is_some_and(|g| asset_key(g) == key));
+            if !names_an_asset && !is_bracketed_native_slot_tag(raw_inner) && human_prompt.contains(&tag) {
+                continue;
+            }
             if is_bracketed_native_slot_tag(raw_inner) {
                 if !stray_slots.contains(&tag) {
                     stray_slots.push(tag);
