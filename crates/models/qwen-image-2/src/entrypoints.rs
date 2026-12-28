@@ -86,6 +86,12 @@ pub struct Qwen2ShiftedRopePlacement {
 }
 
 impl Qwen2ShiftedRopePlacement {
+    /// Beside other references a picture in the middle of its canvas goes in at 1 MP at most: it lands in the same place, and a step takes 6 to
+    /// 11 % less. One that's off the middle would move there (cr-664).
+    fn needs_no_place(self, ref_count: usize) -> bool {
+        ref_count > 1 && self.rope_offset_hw == (0, 0)
+    }
+
     /// Recompute `(h_off, w_off)` if the actual encoded latent grid `(ov_lat_h, ov_lat_w)` differs
     /// from the planned grid (clamping origin safely in-bounds).
     pub fn rope_offset_for_grid(
@@ -1165,7 +1171,11 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
                 (eff_w, eff_h),
                 vae_scale,
             );
-            vec![placement.rope_offset_for_grid(ov_lat_h, ov_lat_w, target_lat_h, target_lat_w)]
+            if placement.needs_no_place(layout.references.len()) {
+                Vec::new()
+            } else {
+                vec![placement.rope_offset_for_grid(ov_lat_h, ov_lat_w, target_lat_h, target_lat_w)]
+            }
         } else {
             Vec::new()
         };
@@ -1467,14 +1477,17 @@ fn resolve_ref_dims(
             && !allow_outpaint_padding
         {
             // Workflow (2) edit + canvas expansion (`cr-664`): exact 1:1 overlap-scale `<image1>`
-            // paired with centered M-RoPE `ref_spatial_offsets` (single-ref and multi-ref alike).
+            // paired with centered M-RoPE `ref_spatial_offsets`, but for `needs_no_place`.
             let placement = qwen2_shifted_rope_placement(
                 ef,
                 (src_w, src_h),
                 (canvas_w, canvas_h),
                 QWEN2_VAE_SCALE_FACTOR,
             );
-            (placement.prep_width, placement.prep_height)
+            let there = (placement.prep_width, placement.prep_height);
+            let (rw, rh) = ef.overlap_dimensions(src_w, src_h);
+            let small = calculate_qwen2_reference_dimensions(rw, rh)?;
+            if placement.needs_no_place(ref_count) && small.0 * small.1 < there.0 * there.1 { small } else { there }
         } else if !upscale && !allow_outpaint_padding && ref_count > 1 {
             // For non-outpaint multi-ref edits (`ref_count > 1`), cap `<image1>` to upstream
             // `QwenImage21Pipeline`'s 1 MP condition area using the cropped aspect ratio.
@@ -4250,11 +4263,24 @@ mod tests {
         let (src_w, src_h) = (1536, 864);
         let (cw, ch) = (3040, 1376);
 
-        // Workflow (2) edit + expand (`allow_outpaint_padding == false`) locks exact 1:1
-        // overlap-scale `<image1>` (`2016x1152`) for both single-ref and 5-ref edits.
-        for ref_count in [1usize, 5] {
-            let d = resolve_ref_dims(false, true, Some(ef), false, ref_count, 0, src_w, src_h, cw, ch).unwrap();
-            assert_eq!(d, (2016, 1152));
+        // Workflow (2) edit + expand (`allow_outpaint_padding == false`): `<image1>` at its size on the canvas (`2016x1152`) when it's alone or off
+        // the middle, and at 1 MP beside others in the middle. On a small canvas it's never made larger than it is there.
+        let edited = |ef, refs, (cw, ch): (u32, u32)| resolve_ref_dims(false, true, Some(ef), false, refs, 0, src_w, src_h, cw, ch).unwrap();
+        let one = calculate_qwen2_reference_dimensions(src_w, src_h).unwrap();
+        assert_eq!(edited(ef, 1, (cw, ch)), (2016, 1152));
+        for (refs, canvas) in [(2, (cw, ch)), (5, (cw, ch)), (5, (6080, 2752))] {
+            assert_eq!(edited(ef, refs, canvas), one);
+        }
+        let place = |ef, canvas| qwen2_shifted_rope_placement(ef, (src_w, src_h), canvas, QWEN2_VAE_SCALE_FACTOR);
+        let small = place(ef, (1504, 672));
+        assert!(small.needs_no_place(5) && edited(ef, 5, (1504, 672)) == (small.prep_width, small.prep_height), "{small:?}");
+        for (ef, canvas) in [
+            (EditFrame::rect(0.0, 0.0, 1.6, 1.0), (3456, 1216)), (EditFrame::rect(-0.6, 0.0, 1.6, 1.0), (3456, 1216)),
+            (EditFrame::rect(0.0, -0.5, 1.0, 1.5), (2208, 1856)), (EditFrame::rect(-0.25, -0.1, 1.5, 1.4), (2816, 1472)),
+        ] {
+            let p = place(ef, canvas);
+            assert!(p.rope_offset_hw != (0, 0) && !p.needs_no_place(5), "{p:?}");
+            assert_eq!(edited(ef, 5, canvas), (p.prep_width, p.prep_height));
         }
 
         // Extra references (`idx >= 1`) stay at ~1 MP.
