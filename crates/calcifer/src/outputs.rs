@@ -332,6 +332,12 @@ impl Calcifer {
         }
     }
 
+    /// How much of what stays on `machine`, or is on its way from it, has come in the try that goes now. 0: none goes.
+    pub(crate) fn come(&self, digest: &str, machine: &str) -> u64 {
+        let Ok(Some((run, item))) = self.making_scoped(digest, machine) else { return 0 };
+        lock(&self.exports.moving).get(&(run.id, item.name, item.index)).map_or(0, |(bytes, _)| bytes.load(Ordering::Relaxed))
+    }
+
     /// Whether `machine` still has what stays on it, a byte of it read as `bring` reads it, or it's on its way here. Only its saying
     /// it holds that no more is a no: one out of reach may have it yet.
     pub(crate) async fn still_holds(&self, digest: &str, machine: &str) -> bool {

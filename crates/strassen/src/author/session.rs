@@ -1429,8 +1429,9 @@ impl AuthorSession {
             // Another model in the same session.
             let layers = if draft_head { Vec::new() } else { self.experts_that_can_leave(graph) };
             if !layers.is_empty() && self.expert_fit.layers != layers {
+                let can_read_file = self.backend.can_read_experts(&layers);
                 self.expert_fit.begin_anew(layers, weights);
-                self.expert_fit.loaded = loaded;
+                (self.expert_fit.loaded, self.expert_fit.can_read_file) = (loaded, can_read_file);
             }
             if self.expert_fit.layers.is_empty() {
                 self.expert_fit.seen.insert(graph.fingerprint);
@@ -1578,17 +1579,23 @@ impl AuthorSession {
     /// Makes the room that the choice of slots counts on.
     fn keep_experts(&mut self, limits: ExpertLimits) {
         self.lacked_room_bytes = None;
-        let fit = &self.expert_fit;
         let started = std::time::Instant::now();
         #[cfg(feature = "cuda")]
         {
+            let fit = &self.expert_fit;
             let kept = fit.kept();
             let layers = kept.iter().map(|(layer, slots)| (&layer.weights, layer.experts, slots.as_ref()));
-            self.backend.experts_streamed = !fit.resident;
+            (self.backend.experts_streamed, self.backend.experts_in_file) = (!fit.resident, fit.in_file);
             self.backend.keep_experts(layers);
+            // Only now, as what was locked for them has left RAM.
+            if fit.in_file && !self.backend.hold_file_way(&fit.layers) {
+                self.expert_fit.give_up_file();
+                (self.backend.experts_streamed, self.backend.experts_in_file) = (true, false);
+            }
         }
-        let (took_ms, slots, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.state());
-        tracing::info!(?slots, ?limits, state, took_ms, "experts on the card");
+        let fit = &self.expert_fit;
+        let (took_ms, slots, in_file, state) = (started.elapsed().as_millis() as u64, fit.slots, fit.in_file, fit.state());
+        tracing::info!(?slots, in_file, ?limits, state, took_ms, "experts on the card");
     }
 
     /// Makes more room for a step that failed with `err`, by fewer expert slots or else by streaming layers. False if it
@@ -3445,7 +3452,7 @@ mod tests {
         assert_eq!(session.plan_cache_misses(), 1);
     }
 
-    /// A decoder that has tiles is refused, and takes smaller ones. Only who says that it has nothing smaller goes in parts.
+    /// Whoever doesn't say so is refused, and takes the smaller way it has.
     #[test]
     fn a_network_goes_in_parts_only_where_its_caller_says_so() {
         use crate::exec::parts::tests::{Size, graph};

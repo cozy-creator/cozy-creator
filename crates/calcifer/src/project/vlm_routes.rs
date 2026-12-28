@@ -803,6 +803,11 @@ pub(super) async fn enhance_asset(
             "model_key": model_key,
             "note": note,
         }))),
+        EnhanceOutcome::Unwritten(error) => Ok(Json(json!({
+            "status": "skipped",
+            "model_key": model_key,
+            "note": format!("{} {}", error.message, error.remedy.as_deref().unwrap_or_default()),
+        }))),
         EnhanceOutcome::Enhanced(res) => {
             if let Ok(_access) = vault::admit_root(project.folder_root()).await {
                 let entry = res.to_crdt_entry(current_basis.clone());

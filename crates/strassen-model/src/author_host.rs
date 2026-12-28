@@ -2882,9 +2882,9 @@ mod tests {
 
     #[test]
     fn host_author_session_auto_mounts_registered_llm_arch_and_encodes_on_device() {
+        use crate::llm_arch::register_global_llm_arch;
         use crate::native_llm::{
             CozytensorsConfigCtx, LlmArchSpec, MountedArchFacts, ParsedLlmConfig,
-            register_global_llm_arch,
         };
         use strassen::llm::prelude::{Kv, Lm, LmOut, Pos, Toks};
         use strassen::prelude::Ops;

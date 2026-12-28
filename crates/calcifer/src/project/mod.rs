@@ -79,6 +79,8 @@ mod chat_fit_tests;
 #[cfg(test)]
 mod chat_line_tests;
 #[cfg(test)]
+mod purge_tests;
+#[cfg(test)]
 mod soon_tests;
 #[cfg(test)]
 mod chat_work_tests;
@@ -90,6 +92,8 @@ mod newer_tests;
 mod lacks_cozy_tests;
 #[cfg(test)]
 mod link_tests;
+#[cfg(test)]
+mod update_tests;
 #[cfg(all(test, unix))]
 mod power_loss_tests;
 mod nodes;
@@ -1596,6 +1600,12 @@ fn identify_with(api: &Api, dir: &FsPath, kept: Option<(String, String)>, kept_c
 /// answers. Never waits: what holds one of the locks is work too, and may be who asks.
 fn at_work(api: &Api, open: &Project) -> bool {
     api.projects.left.lock().expect("left lock").contains_key(&open.id) || open.walking.try_lock().map_or(true, |walking| *walking) || api.calcifer.has_runs(&open.id) || open.working.try_lock().map_or(true, |working| !working.is_empty())
+}
+
+/// Whether an open project is `at_work`, moves or cuts files, or still owes something, as a long shot does between two of its parts.
+pub(crate) fn any_at_work(api: &Api) -> bool {
+    let busy = |open: &Arc<Project>| at_work(api, open) || open.moving.try_lock().is_err() || open.cutting.try_lock().is_err() || open.folder.lock().is_ok_and(|lock| lock.owes());
+    api.projects.now_open().iter().any(busy)
 }
 
 /// Where the folder of a project at work is now, wherever it was moved: None if that can't be told.
@@ -5640,6 +5650,9 @@ struct Missed {
 /// How often a walk with no network looks again.
 const OFFLINE: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// How often it's looked whether more of a file has come, and the rental that waits for it isn't idle: a third of its idle window.
+const KEEPS: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(500) } else { std::time::Duration::from_secs(5 * 60) };
+
 /// A run followed to its end: its key, the asset, inputs and number it was a try at if it was still owed, and what landing it came to.
 struct Followed {
     key: String,
@@ -6955,10 +6968,40 @@ impl Walk {
     /// `gone`, in the act that lists what run `key` made of `name`. Refused if its box was renamed since `name` was read, as a sync can: it lands again,
     /// by its new name, never in a box that took the old one.
     fn gone_since(&self, key: &str, name: &str) -> Result<bool, Error> {
-        match self.folder().walk_now()?.pending.get(key) {
+        let walk = self.folder().walk_now()?;
+        let pending = walk.pending.get(key);
+        // Its own box, whatever that's called since: a new one of its name isn't it.
+        if let Some(pending) = pending.filter(|pending| !pending.box_id.is_empty()) {
+            let Some(called) = self.folder().reading_boxes(|written| written.name_of(&pending.box_id).map(str::to_owned))? else { return Ok(true) };
+            if name_key(&called) == name_key(name) {
+                return Ok(false);
+            }
+            self.folder().update_walk(|walk| if let Some(pending) = walk.pending.get_mut(key) { pending.asset.clone_from(&called) })?;
+            return Err(Error::new(Kind::Conflict, RENAMED, format!("{name} is {called} now.")));
+        }
+        match pending {
             Some(pending) if name_key(&pending.asset) != name_key(name) => Err(Error::new(Kind::Conflict, RENAMED, format!("{name} was renamed to {} meanwhile.", pending.asset))),
             _ => Ok(self.gone(name)),
         }
+    }
+
+    /// `version`, made under `key` of box `name`, which was deleted meanwhile, kept with that box for Undo; whether it could be. Refused if the box is back: it lands again.
+    fn keep_deleted(&self, key: &str, name: &str, kind: &str, version: &Version, away: impl Fn(&mut Lock)) -> Result<bool, Error> {
+        self.folder().act(|| {
+            if !self.gone_since(key, name)? {
+                return Err(Error::new(Kind::Conflict, RENAMED, format!("{name} is back.")));
+            }
+            let id = self.folder().walk_now()?.pending.get(key).map(|pending| pending.box_id.clone()).unwrap_or_default();
+            // An older Cozy sent it, and nothing says which box it was.
+            if id.is_empty() {
+                return Ok(false);
+            }
+            self.folder().update_lock(|lock| {
+                away(lock);
+                lock.list_deleted(name, &id, kind, version.clone());
+            })?;
+            Ok(true)
+        })
     }
 
     /// What job `key`'s box is called now: it was `name` as its turn began, and a rename since, a sync's too, has moved the job.
@@ -6997,14 +7040,18 @@ impl Walk {
 
     /// A job's asset was deleted, and it ended with nothing made: its row, and a line, say so.
     fn deleted(&self, job: &str, name: &str) {
-        self.say(Told::Said { message: deleted_why(name), name: Some(name.to_owned()) });
+        self.deleted_as(job, name, deleted_why(name));
+    }
+
+    fn deleted_as(&self, job: &str, name: &str, why: String) {
+        self.say(Told::Said { message: why.clone(), name: Some(name.to_owned()) });
         keep_job(
             self.folder(),
             self.project.jobs.ended(Job {
                 id: job.to_owned(),
                 asset: name.to_owned(),
                 state: JobState::Canceled,
-                why: Some(deleted_why(name)),
+                why: Some(why),
                 ..Job::default()
             }),
         );
@@ -7986,7 +8033,7 @@ impl Walk {
                                     active_enhanced = Some(ep);
                                 }
                                 // No room for its rewriter: it waits for that as for its own model's, not sent as it was typed.
-                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent }) => {
+                                Ok(crate::enhance::EnhanceOutcome::Skipped { note, no_room: true, unsent, .. }) => {
                                     let waits = self.rewrite_waits(&key, &target, &enhancer_mode, prompt().rewriting()).await;
                                     if let Some(mut unsent) = unsent {
                                         // Why, and what can be done, stands under it.
@@ -8002,6 +8049,7 @@ impl Walk {
                                 Ok(crate::enhance::EnhanceOutcome::Skipped { note, .. }) => {
                                     enhance_note = Some(note);
                                 }
+                                Ok(crate::enhance::EnhanceOutcome::Unwritten(error)) => return Err(error),
                                 Ok(crate::enhance::EnhanceOutcome::Off) => {}
                                 // Cut off by Calcifer's stop: the take stays in the queue, for the next one to send (cl-1628).
                                 Err(_) => std::future::pending().await,
@@ -8252,7 +8300,7 @@ impl Walk {
             version.pickup = pickup;
             version.turn = turn;
             let words = (asset.kind == format::TEXT).then(|| api::calcifer::tool::text_field(&callable).map(str::to_owned)).flatten();
-            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false };
+            let pending = Pending { job: key.clone(), kind: asset.kind.clone(), ask: ask.id.clone(), asset: name.clone(), version, run: 0, take: next.take.clone().map(|take| Box::new(folder::Take { number, ..take })), words, target: send_target, stopped: false, box_id: asset.id.clone() };
             let settling = |walk: &mut folder::WalkFile| settle(&mut walk.walk);
             if now.asset(&name).is_some_and(|held| held.failed.is_some()) {
                 self.folder().update_lock(|lock| {
@@ -8336,7 +8384,27 @@ impl Walk {
     /// What comes may take minutes: the others it would go with (`member`) go without it.
     async fn fetching(&self, key: &str, name: &str, what: &str, sha256: &str, machine: &str, member: Option<&host::Member>) -> Result<(), Error> {
         if let Some(member) = member { member.leave(); }
-        let Err(why) = self.brought(key, what, sha256, machine).await else { return Ok(()) };
+        // The rental it goes to isn't idle as the file begins to come, nor as long as more of it comes. Never while nothing does: it's paid for.
+        let keeps = async {
+            let Some(On::Machine(goes)) = member.map(|member| &member.goes) else { return std::future::pending().await };
+            let mut most = 0;
+            loop {
+                self.host.keeps(goes).await;
+                loop {
+                    tokio::time::sleep(KEEPS).await;
+                    let now = self.host.come(&self.folder().dir, sha256, machine).await;
+                    if now > most {
+                        most = now;
+                        break;
+                    }
+                }
+            }
+        };
+        let brought = tokio::select! {
+            brought = self.brought(key, what, sha256, machine) => brought,
+            never = keeps => never,
+        };
+        let Err(why) = brought else { return Ok(()) };
         vault::still_open(&self.project).await?;
         Err(cannot(name, format!("couldn't download {what} from {machine}: {}", inner(&why))))
     }
@@ -8886,8 +8954,9 @@ impl Walk {
         let folder = self.folder();
         let Some(mut pending) = folder.walk_now()?.pending.remove(key) else { return Ok(None) };
         let name = pending.asset.clone();
-        // Nothing lands under a name that's gone: a later asset of that name would inherit it.
-        if self.gone(&name) {
+        // Nothing lands under a name that's gone: a later asset of that name would inherit it. What it made is kept with the deleted box.
+        let gone = self.gone_since(key, &name)?;
+        if gone && (run.status != RunStatus::Completed || pending.interval().is_some()) {
             self.deleted(pending.job_of(key), &name);
             return Ok(None);
         }
@@ -9040,6 +9109,10 @@ impl Walk {
             }
         }
         if saved.is_empty() && version.files.is_empty() {
+            if gone {
+                self.deleted(pending.job_of(key), &name);
+                return Ok(None);
+            }
             let said = format!("{name}: run {} finished without saving a file.", run.number);
             let err = Error::new(Kind::Unavailable, "version_unsaved", said).next(format!("cozy run watch {}", run.number));
             if version.number > 0 {
@@ -9095,12 +9168,18 @@ impl Walk {
         };
         let kind = pending.kind.clone();
         let noun = if take { "take" } else { "version" };
+        let mut late = version.clone();
+        if let Some(turn) = late.turn.as_mut().filter(|_| calls) {
+            turn.halted(chat_work::STOPPED.0, chat_work::STOPPED.1);
+        }
         // An answer stopped partway is no one's choice: it's neither approved nor what the rest of its render reads. Nor is a shot that
         // ended before all of it was made.
         let stopped = stopped || version.stopped();
         let selected = (!stopped && format::KINDS.contains(&kind.as_str())).then(|| version.main().cloned()).flatten();
         let Some(number) = self.record(Some(key), &name, &kind, version, noun, pending.approve() && !stopped && !run.cancel_requested, list_away)? else {
-            self.deleted(pending.job_of(key), &name);
+            let kept = self.keep_deleted(key, &name, &pending.kind, &late, |lock| away.iter().for_each(|(sha256, machine, length, name, coming)| lock.away(sha256, machine, *length, name, *coming)))?;
+            let why = if kept { format!("{name} was deleted. What was finished by then comes back with it if you undo that") } else { deleted_why(&name) };
+            self.deleted_as(pending.job_of(key), &name, why);
             return Ok(None);
         };
         if coming {

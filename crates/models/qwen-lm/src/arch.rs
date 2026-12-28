@@ -21,6 +21,7 @@ use tensorfs::format::{
 };
 use tensorfs::store::Checkpoint;
 
+use crate::common::{opt_f32, opt_f32_3, opt_u64, opt_usize};
 use crate::qwen3::{self, Qwen3Config};
 use crate::qwen3_5::{self, Qwen35Config};
 use crate::qwen3_vl::{
@@ -67,35 +68,6 @@ pub fn register_global_architectures() {
 // Shared Qwen Vision / Preprocessor / Sibling-mmproj Config Helpers
 // ============================================================================
 
-struct JsonKv<'a> {
-    obj: &'a serde_json::Map<String, Json>,
-}
-
-impl<'a> JsonKv<'a> {
-    fn new(raw: &'a Json) -> Option<Self> {
-        Some(Self { obj: raw.as_object()? })
-    }
-
-    fn get_u64(&self, key: &str) -> Option<u64> {
-        let v = self.obj.get(key)?;
-        v.as_u64()
-            .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-    }
-
-    fn get_usize(&self, key: &str) -> Option<usize> {
-        self.get_u64(key).and_then(|u| usize::try_from(u).ok())
-    }
-
-    fn get_f32(&self, key: &str) -> Option<f32> {
-        self.obj.get(key).and_then(Json::as_f64).map(|v| v as f32)
-    }
-
-    fn get_f32_3(&self, key: &str) -> Option<[f32; 3]> {
-        let arr = self.obj.get(key).and_then(Json::as_array).filter(|a| a.len() == 3)?;
-        Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32, arr[2].as_f64()? as f32])
-    }
-}
-
 fn apply_qwen3vl_preprocessor_overrides(
     ckpt: &Checkpoint,
     comp: &CozyComponent,
@@ -123,14 +95,10 @@ fn apply_qwen3vl_preprocessor_overrides(
         (_, Some(hi)) if hi >= vision.min_pixels => vision.max_pixels = hi,
         _ => {}
     }
-    let parse_rgb3 = |key: &str| {
-        let arr = obj.get(key).and_then(Json::as_array).filter(|a| a.len() == 3)?;
-        Some([arr[0].as_f64()? as f32, arr[1].as_f64()? as f32, arr[2].as_f64()? as f32])
-    };
-    if let Some(mean) = parse_rgb3("image_mean") {
+    if let Some(mean) = opt_f32_3(&obj, "image_mean") {
         vision.image_mean = mean;
     }
-    if let Some(std) = parse_rgb3("image_std") {
+    if let Some(std) = opt_f32_3(&obj, "image_std") {
         vision.image_std = std;
     }
 }
@@ -158,14 +126,13 @@ fn build_qwen3vl_vision_config_from_mmproj_json(
     raw: &Json,
     text_hidden_size: usize,
 ) -> Option<Qwen3VlVisionConfig> {
-    let kv = JsonKv::new(raw)?;
-    let depth = kv.get_usize("clip.vision.block_count")?;
-    let hidden_size = kv.get_usize("clip.vision.embedding_length")?;
-    let out_hidden_size = kv
-        .get_usize("clip.vision.projection_dim")
-        .unwrap_or(text_hidden_size);
-    let num_heads = kv.get_usize("clip.vision.attention.head_count")?;
-    let intermediate_size = kv.get_usize("clip.vision.feed_forward_length")?;
+    let obj = raw.as_object()?;
+    let depth = opt_usize(obj, "clip.vision.block_count")?;
+    let hidden_size = opt_usize(obj, "clip.vision.embedding_length")?;
+    let out_hidden_size =
+        opt_usize(obj, "clip.vision.projection_dim").unwrap_or(text_hidden_size);
+    let num_heads = opt_usize(obj, "clip.vision.attention.head_count")?;
+    let intermediate_size = opt_usize(obj, "clip.vision.feed_forward_length")?;
     let num_position_embeddings = store
         .resolve(slot, "v.position_embd.weight")
         .ok()
@@ -177,32 +144,29 @@ fn build_qwen3vl_vision_config_from_mmproj_json(
                 || store.contains(slot, &format!("v.deepstack.{i}.norm.weight"))
         })
         .collect();
-    let min_pixels = kv.get_u64("clip.vision.image_min_pixels").unwrap_or(65_536);
-    let max_pixels = kv
-        .get_u64("clip.vision.image_max_pixels")
+    let min_pixels = opt_u64(obj, "clip.vision.image_min_pixels").unwrap_or(65_536);
+    let max_pixels = opt_u64(obj, "clip.vision.image_max_pixels")
         .unwrap_or(16_777_216)
         .max(min_pixels);
     let cfg = Qwen3VlVisionConfig {
         in_channels: 3,
-        patch_size: kv.get_usize("clip.vision.patch_size").unwrap_or(16),
+        patch_size: opt_usize(obj, "clip.vision.patch_size").unwrap_or(16),
         temporal_patch_size: 2,
-        spatial_merge_size: kv.get_usize("clip.vision.spatial_merge_size").unwrap_or(2),
+        spatial_merge_size: opt_usize(obj, "clip.vision.spatial_merge_size").unwrap_or(2),
         hidden_size,
         out_hidden_size,
         depth,
         num_heads,
         intermediate_size,
         num_position_embeddings,
-        layer_norm_eps: kv
-            .get_f32("clip.vision.attention.layer_norm_epsilon")
-            .unwrap_or(1e-6),
+        layer_norm_eps: opt_f32(obj, "clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6),
         rope_theta: 10_000.0,
         rope_sections: None,
         deepstack_visual_indexes,
         min_pixels,
         max_pixels,
-        image_mean: kv.get_f32_3("clip.vision.image_mean").unwrap_or([0.5, 0.5, 0.5]),
-        image_std: kv.get_f32_3("clip.vision.image_std").unwrap_or([0.5, 0.5, 0.5]),
+        image_mean: opt_f32_3(obj, "clip.vision.image_mean").unwrap_or([0.5, 0.5, 0.5]),
+        image_std: opt_f32_3(obj, "clip.vision.image_std").unwrap_or([0.5, 0.5, 0.5]),
         vision_start_token_id: DEFAULT_VISION_START_ID,
         vision_end_token_id: DEFAULT_VISION_END_ID,
         image_pad_token_id: DEFAULT_IMAGE_PAD_ID,
@@ -547,114 +511,6 @@ impl LlmArchSpec for Qwen35ArchSpec {
     }
 }
 
-/// Refuse a Qwen4 checkpoint whose weights carry a per-layer embedding table/block or a QSA
-/// sparse-attention indexer that its `Qwen4Config` does not declare (`tfs-328`).
-fn check_qwen4_ple_and_indexer(
-    store: &CheckpointWeightStore,
-    slot: &str,
-    cfg: &Qwen4Config,
-    retained: usize,
-) -> Result<()> {
-    let mut has_ple_table = false;
-    let mut ple_weight_layers = std::collections::BTreeSet::new();
-    let mut non_blk_ple_keys = Vec::new();
-    let mut indexer_weight_layers = std::collections::BTreeSet::new();
-    let mut non_blk_indexer_keys = Vec::new();
-
-    for key in store.slot_keys(slot) {
-        if key == "per_layer_token_embd"
-            || key.starts_with("per_layer_token_embd.")
-            || key == "embed_tokens_per_layer"
-            || key.starts_with("embed_tokens_per_layer.")
-            || key.contains(".embed_tokens_per_layer.")
-            || key.ends_with(".embed_tokens_per_layer")
-            || key == "engram_embd"
-            || key.starts_with("engram_embd.")
-            || key == "ple_embed"
-            || key.starts_with("ple_embed.")
-        {
-            has_ple_table = true;
-            continue;
-        }
-        if let Some(rest) = key.strip_prefix("blk.")
-            && let Some((idx_s, sub)) = rest.split_once('.')
-            && let Ok(idx) = idx_s.parse::<usize>()
-        {
-            if sub.starts_with("ple_key.")
-                || sub.starts_with("ple_value.")
-                || sub.starts_with("ple_norm_")
-                || sub.starts_with("ple_conv1d.")
-            {
-                ple_weight_layers.insert(idx);
-            }
-            if sub.starts_with("indexer.") {
-                indexer_weight_layers.insert(idx);
-            }
-            continue;
-        }
-        if key.contains(".ple_key.")
-            || key.contains(".ple_value.")
-            || key.contains(".ple_norm_")
-            || key.contains(".ple_conv1d.")
-            || key.contains(".ple.")
-        {
-            non_blk_ple_keys.push(key);
-        } else if key.contains(".indexer.")
-            || key.contains(".indexer_q_proj")
-            || key.contains(".indexer_k_proj")
-            || key.contains(".indexer_q_norm")
-            || key.contains(".indexer_k_norm")
-        {
-            non_blk_indexer_keys.push(key);
-        }
-    }
-
-    if has_ple_table || !ple_weight_layers.is_empty() || !non_blk_ple_keys.is_empty() {
-        let Some(ref ple) = cfg.ple else {
-            return Err(Error::Config(format!(
-                "Qwen4 checkpoint has per-layer embedding weights (table={has_ple_table}, \
-                 blocks={ple_weight_layers:?}, extra={non_blk_ple_keys:?}), \
-                 but config does not declare `ple`"
-            )));
-        };
-        if has_ple_table && ple.layers.is_empty() {
-            return Err(Error::Config(
-                "Qwen4 checkpoint has per-layer embedding table (per_layer_token_embd.*), \
-                 but config `ple.layers` is empty"
-                    .into(),
-            ));
-        }
-        for i in ple_weight_layers {
-            if !cfg.has_ple_at(i) {
-                return Err(Error::Config(format!(
-                    "Qwen4 checkpoint has per-layer embedding weights on blk.{i}, \
-                     but config `ple.layers` ({:?}) does not declare layer {i}",
-                    ple.layers
-                )));
-            }
-        }
-    }
-
-    if !indexer_weight_layers.is_empty() || !non_blk_indexer_keys.is_empty() {
-        if cfg.qsa.is_none() {
-            return Err(Error::Config(format!(
-                "Qwen4 checkpoint has QSA sparse-attention indexer weights \
-                 (blocks={indexer_weight_layers:?}, extra={non_blk_indexer_keys:?}), \
-                 but config does not declare `qsa`"
-            )));
-        }
-        for i in indexer_weight_layers {
-            if i < retained && cfg.is_recurrent(i) {
-                return Err(Error::Config(format!(
-                    "Qwen4 checkpoint has QSA indexer weights on blk.{i}, \
-                     but config marks layer {i} as recurrent"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 impl LlmArchSpec for Qwen4ArchSpec {
     fn id(&self) -> &'static str {
         "qwen4"
@@ -715,7 +571,9 @@ impl LlmArchSpec for Qwen4ArchSpec {
         }
         cfg.has_mtp_draft =
             resolve_mtp_draft(ctx.store, ctx.slot, cfg.has_mtp_draft, declared, retained)?;
-        check_qwen4_ple_and_indexer(ctx.store, ctx.slot, &cfg, retained)?;
+        let slot_keys = ctx.store.slot_keys(ctx.slot);
+        cfg.validate_ple_and_qsa_keys(retained, slot_keys.iter().map(String::as_str))
+            .map_err(|e| Error::Config(e.to_string()))?;
         let (has_vision, video_sample_fps) =
             finalize_vision(ctx, &mut cfg.vision, cfg.hidden_size);
         finish_parsed(

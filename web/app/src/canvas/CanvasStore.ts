@@ -40,7 +40,7 @@ import type {
 } from "../api/calcifer"
 import type { Entity, Project } from "../types"
 import { bodyDiagnostics } from "../ui/CopyError"
-import { formatRenderFailure } from "../ui/errorCopy"
+import { AS_WRITTEN, UNWRITTEN, formatRenderFailure } from "../ui/errorCopy"
 import { dismiss, say, type SayOffer } from "../ui/notes"
 import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
@@ -3653,6 +3653,7 @@ export class CanvasStore {
             character_look: also.characterLook,
             video_span: also.videoSpan,
             gpus: also.gpus,
+            ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
             question: asks.question,
             ...(asks.question && also.pasted?.length ? { pasted: counted(pastedAfter(also.pasted, also.question!, asks.question), asks.question) } : {}),
@@ -3731,13 +3732,20 @@ export class CanvasStore {
           : { label: "View", run: jump }
     this.note(formatted.headline, undefined, {
       action,
+      other: failure.code === UNWRITTEN && versionNumber === undefined ? { label: AS_WRITTEN, run: () => this.retryAsWritten(id) } : undefined,
       remedy: formatted.remedy,
       technical: formatted.technical,
       copy: formatted.copy,
     })
   }
 
-  retry(name: string) {
+  /** Its next render alone sends the prompt as it was written (cl-1819). */
+  private retryAsWritten(id: NodeId) {
+    const rec = this.getById(id)
+    if (rec) this.retry(rec.localName, { asWritten: true })
+  }
+
+  retry(name: string, how: Pick<Also, "asWritten"> = {}) {
     const rec = this.get(name)
     if (!rec?.asset) return
     if (this.chatOf(name)) {
@@ -3749,7 +3757,7 @@ export class CanvasStore {
           characterLook: viewedFailedVersion(rec)?.character_look ?? takeScope(rec).look?.id ?? "default",
           take: newTakeId(),
         }
-      : {}
+      : how
     if (!this.ports.machines().length) {
       this.patchUiById(rec.id, { waiting: also })
       this.note(`No machine is up to render ${name} on: rent one, and it renders there`, undefined, {

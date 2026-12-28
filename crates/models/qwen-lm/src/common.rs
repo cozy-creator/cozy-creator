@@ -91,10 +91,14 @@ pub(crate) fn opt_usize_checked(obj: &JsonObj, key: &str, op: &str) -> AuthorRes
     }
 }
 
+pub(crate) fn opt_u64(obj: &JsonObj, key: &str) -> Option<u64> {
+    let v = obj.get(key)?;
+    v.as_u64()
+        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
+}
+
 pub(crate) fn opt_usize(obj: &JsonObj, key: &str) -> Option<usize> {
-    obj.get(key)
-        .and_then(Json::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
+    opt_u64(obj, key).and_then(|v| usize::try_from(v).ok())
 }
 
 pub(crate) fn opt_u32(obj: &JsonObj, key: &str) -> Option<u32> {
@@ -112,6 +116,18 @@ pub(crate) fn opt_bool(obj: &JsonObj, key: &str) -> Option<bool> {
 
 pub(crate) fn opt_f32(obj: &JsonObj, key: &str) -> Option<f32> {
     obj.get(key).and_then(Json::as_f64).map(|v| v as f32)
+}
+
+pub(crate) fn opt_f32_3(obj: &JsonObj, key: &str) -> Option<[f32; 3]> {
+    let arr = obj
+        .get(key)
+        .and_then(Json::as_array)
+        .filter(|a| a.len() == 3)?;
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
 }
 
 pub(crate) fn opt_u64_vec(obj: &JsonObj, key: &str) -> Vec<u64> {

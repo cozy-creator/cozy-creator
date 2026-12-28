@@ -4,7 +4,7 @@ pub mod subjects;
 
 use cozy_plugin_spec::{
     AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, GoesOnSpec, InputFieldSchema, MediaKind, ModelChoice,
-    ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
+    ModelInputs, ModelSpec, OutputKind, PromptForm, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec,
     RecommendedDefaultsSpec, RetiredFieldSpec, RuntimeKind, SchemaError, SlotKind, SlotSpec,
     StagedInputs, StagedMedia, ToolRole, WeightsOutputSpec, entrypoint_spec,
 };
@@ -1174,7 +1174,7 @@ pub const SPEC: ModelSpec = ModelSpec {
     parallel_degrees: &[1, 2, 4, 7, 8],
     canvas: None,
     prompting: PromptingSpec {
-        dialect: "six_section",
+        form: Some(PromptForm::H3Sections),
         edit_first: true,
         capabilities: &["t2v", "i2v", "ref2v", "edit"],
         styles: &["cinematic", "realistic", "anime", "commercial"],

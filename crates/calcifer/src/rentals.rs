@@ -472,6 +472,7 @@ impl Machines {
     /// What became of the rental that `run`, which nothing has begun, was placed on, if that ended before it ever came up and nobody ended it: said on its box (cl-1799).
     pub(crate) fn never_came(&self, run: &::api::calcifer::Run) -> Option<::api::calcifer::project::MissedRental> {
         let last = lock(&self.calcifer.awaited).get(&run.id).filter(|last| !last.is_empty()).cloned();
+        let last = last.or_else(|| self.calcifer.with_run_store(run.id.as_str(), |store| store.came_from(run.id.as_str())).ok().flatten());
         let machine = last.or_else(|| run.placed.as_ref().map(|placed| placed.machine.clone())).or_else(|| run.machine.clone()).filter(|_| run.started_at_ms.is_none())?;
         let row = self.calcifer.machine_now(&machine).ok().flatten().filter(|row| row.kind == MachineKind::Rental && row.state == MachineState::Ended && !row.served)?;
         let why = row.reason.as_deref().filter(|why| *why != "owner_stop")?;
