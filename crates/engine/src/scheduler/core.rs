@@ -4671,6 +4671,7 @@ mod tests {
         parent.yieldable = false;
         let _ = c.apply(Tick(5), Event::SubmitJob(parent));
         assert_eq!(dispatched(&c.apply(Tick(6), Event::SubmitJob(called_by(1, long(2, Priority::Normal, "a", 1))))), [JobId(2)]);
+        let _ = c.apply(Tick(6), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: StagePhase::Denoise, step_ms: Some(1_500), remaining_ms: Some(27_000) });
         assert_eq!(asked_to_pause(&c.apply(Tick(7), Event::SubmitJob(long(3, Priority::Interactive, "chat", 1)))), [JobId(2)]);
         assert_eq!(dispatched(&c.apply(Tick(8), Event::JobPaused { job_id: JobId(2), state_bytes: 1 << 20, next_step: 4, total_steps: 20 })), [JobId(3)]);
         assert_eq!(asked_to_pause(&c.apply(Tick(9), asked_back())), [JobId(3)]);
