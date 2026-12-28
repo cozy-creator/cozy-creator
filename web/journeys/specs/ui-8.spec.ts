@@ -54,6 +54,11 @@ test("UI-8: a deleted box is found under Recently deleted and brought back, what
     await expect(list(page).locator(".gone-picture img")).toBeVisible()
     await expect(list(page)).toContainText(/left/)
     await shots.snap(page, "listed")
+    // On a phone's width too, all of it can be reached.
+    await page.setViewportSize({ width: 390, height: 844 })
+    for (const button of ["Delete all now", "Bring back lamp", "Delete lamp now"]) await expect(list(page).getByRole("button", { name: button })).toBeInViewport({ ratio: 1 })
+    await shots.snap(page, "narrow")
+    await page.setViewportSize({ width: 1440, height: 900 })
     await list(page).getByRole("button", { name: "Bring back lamp" }).click()
     await expect.poll(() => there("lamp")).toBe(true)
     expect(held()).toBe(before)
