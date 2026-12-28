@@ -1570,6 +1570,37 @@ mod tests {
         }
     }
 
+    /// The rows of a clip of 15 s before the first step (cr-732), in 32 bits first: made a few at a time they need little more than
+    /// twice what they are, and all at once three times.
+    #[test]
+    fn a_long_clips_rows_need_less_a_few_at_a_time() {
+        use crate::runner::{H3StaticRun, forward_h3_project_static_rows};
+        let cfg = MinimaxH3Config::ref2va();
+        let (h, width, sound_width, clip, sound) = (cfg.hidden_size as usize, cfg.video_patch_dim() as usize, cfg.audio_in_channels as usize, 107_000, 380);
+        let mut r = MemoryWeightResolver::new();
+        for (name, width) in [("proj_in", width), ("audio_proj_in", sound_width)] {
+            r.insert_shaped("model", format!("{name}.weight"), vec![h, width], WeightEncoding::F32).unwrap();
+            r.insert_shaped("model", format!("{name}.bias"), vec![h], WeightEncoding::F32).unwrap();
+        }
+        let runs = [H3StaticRun::CondAudio { offset: 0, len: sound }, H3StaticRun::CondVideo { offset: 0, len: clip }];
+        let of = |shape: [usize; 2], dtype| TensorDesc::contiguous(shape.to_vec(), dtype);
+        let inputs = [("clip", of([clip, width], DType::F32)), ("sound", of([sound, sound_width], DType::F32))];
+        let made = ((clip + sound) * h * 2) as u64;
+        let needs = |at_a_time: usize| {
+            let graph = Ops::record_multi(&inputs, &r, |ops, xs| {
+                Ok(vec![forward_h3_project_static_rows(ops, &cfg, &runs, DType::Bf16, None, Some(xs[0]), Some(xs[1]), at_a_time)?])
+            });
+            let graph = graph.unwrap();
+            let budget = HardwareBudget { usable_vram_bytes: 60 << 30, vram_cap_bytes: None, pcie_h2d_gbps: 25.0, steps: 8, block_compute_ms_hint: 1.0 };
+            let plans = compile_plan_ladder_prepared_with_policy(&graph, ExecTarget::Sm89, &budget, PlanSearchPolicy::default(), |node, _| Ok(room_of_its_own(&graph, node))).unwrap();
+            bind_cuda_plan(&graph, plans.primary().unwrap()).unwrap();
+            plans.least_bytes().unwrap()
+        };
+        let (at_once, a_few) = (needs(usize::MAX), needs(8192));
+        eprintln!("{} MiB of rows: {} MiB all at once, {} a few at a time", made >> 20, at_once >> 20, a_few >> 20);
+        assert!(at_once > made * 29 / 10 && a_few < made * 23 / 10);
+    }
+
     /// A clip's rows are used up before the blocks. On the card for the whole step they'd be missing there: at 10 GiB it has 912
     /// MiB to spare with a clip of 15 s, by the log on an RTX 4090 (cr-664). From 512 MiB on, inputs are read in place.
     #[test]
