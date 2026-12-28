@@ -1,11 +1,12 @@
 //! Bind a Character mention once to an approved snapshot. Each sheet travels as
-//! an ordinary image (`body` first, then `face`, `cl-1851`). Keep the grouping until edit
-//! promotion and Stage 3 binding determine native labels.
+//! an ordinary image (`face` first, then `body`, preserving RC direct-call and pre-PR saved
+//! rewrite ordering). Keep the grouping until edit promotion and Stage 3 binding determine labels.
 use super::{
     Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
 use api::canonical_prompt::six_section;
+use serde_json::Value;
 
 pub(super) struct Subject {
     asset: usize,
@@ -76,15 +77,16 @@ impl Binder<'_> {
             state.references.push(reference);
             Ok(key)
         };
-        // Canonical sheet order (`cl-1851`): `body` first, then `face`, copying `description` onto
-        // `body` too so omitting `face` never loses the character's appearance description.
+        // Preserve RC sheet order (`face` first, then `body`) so direct calls and pre-PR saved
+        // rewrites keep identical `<Picture 1>` / `<Picture 2>` mappings. Copy `description` onto
+        // `body` too so omitting `face` via Qwen-4 never loses the character's appearance text.
         // For `<Face:Name>`, `take.body` is `None` and `take.description` is empty (zero body/wardrobe leak).
+        let face = add("face", &take.face, &take.description)?;
         let body = take
             .body
             .as_deref()
             .map(|hash| add("body", hash, &take.description))
             .transpose()?;
-        let face = add("face", &take.face, &take.description)?;
         let subject = Subject {
             asset: j,
             group,
@@ -142,19 +144,139 @@ impl PromptBindState {
         Ok(())
     }
 
-    pub(super) fn face_only_subject_indices(&self) -> Vec<usize> {
-        self.characters
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.face_only().then_some(i + 1))
-            .collect()
-    }
+    /// Deterministically ground EVERY chosen character in an H3 six-section rewrite (`cl-1851`):
+    /// - Numbers kept character image sheets as `Picture N` (matching RC and `needs::labels::settle`)
+    /// - Replaces every chosen character's `<Subject N>` line inside `subject_definitions:` with
+    ///   Cozy's exact definition naming ONLY that character's own chosen `<Picture k>` sheet(s)
+    ///   (never allowing a rewrite to swap or mix sheets between actors)
+    /// - Rejects (`Ok(None)`) any `retention_analysis:` line that mixes a face-only subject onto a
+    ///   multi-person or non-leading line so face-only refs never inherit clothing/body details.
+    pub(super) fn ground_six_section_rewrite(
+        &self,
+        prompt_text: &str,
+        references: &mut [Value],
+        editing: bool,
+    ) -> Result<Option<String>, &'static str> {
+        six_section::check_budget(
+            references
+                .iter()
+                .map(|r| r["type"].as_str().unwrap_or("")),
+        )?;
 
-    pub(super) fn semantic_group_labels(&self) -> HashMap<String, String> {
-        self.characters
-            .iter()
-            .map(|s| (s.token(), format!("<{}>", s.group)))
-            .collect()
+        let mut picture = 0usize;
+        let mut char_pics: Vec<(Option<String>, Option<String>)> =
+            vec![(None, None); self.characters.len()];
+        let mut character_pictures: Vec<String> = Vec::new();
+        let mut sem_to_pic: Vec<(String, String)> = Vec::new();
+
+        for r in references.iter_mut() {
+            if r["type"] != "image" {
+                continue;
+            }
+            picture += 1;
+            let pic_key = format!("Picture {picture}");
+            let pic_tag = format!("<{pic_key}>");
+            let meta_group = r
+                .get("metadata")
+                .and_then(|m| m.get("group"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let meta_sheet = r
+                .get("metadata")
+                .and_then(|m| m.get("sheet"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let meta_sem = r
+                .get("metadata")
+                .and_then(|m| m.get("semantic_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let (Some(group), Some(sheet)) = (meta_group, meta_sheet)
+                && let Some(idx) = self
+                    .characters
+                    .iter()
+                    .position(|s| name_key(&s.group) == name_key(&group))
+            {
+                match sheet.as_str() {
+                    "face" => char_pics[idx].0 = Some(pic_tag.clone()),
+                    "body" => char_pics[idx].1 = Some(pic_tag.clone()),
+                    _ => {}
+                }
+                character_pictures.push(pic_tag.clone());
+                if let Some(sem) = meta_sem {
+                    sem_to_pic.push((format!("<{sem}>"), pic_tag));
+                }
+                r["key"] = json!(pic_key);
+            }
+        }
+
+        let mut names: std::collections::HashSet<_> = (1..=self.characters.len())
+            .map(|n| format!("subject {n}"))
+            .collect();
+        for r in references.iter() {
+            if let Some(key) = r["key"].as_str()
+                && !names.insert(name_key(key))
+            {
+                return Err("an asset name collides with a Character subject or picture label");
+            }
+        }
+
+        // Replace any surviving raw `<group.sheet>` tags left after Stage 3 expansion with their
+        // canonical `<Picture N>` labels so zero orphan semantic tags remain.
+        let mut text = prompt_text.to_owned();
+        for (sem_tag, pic_tag) in &sem_to_pic {
+            text = text.replace(sem_tag, pic_tag);
+        }
+
+        let mut definitions = Vec::new();
+        let mut faces = Vec::new();
+        for (subject, (face_pic, body_pic)) in self.characters.iter().zip(char_pics.iter()) {
+            if face_pic.is_none() && body_pic.is_none() {
+                continue;
+            }
+            let n = definitions.len() + 1;
+            let name = six_section::subject(n);
+            let mut def = if subject.face_only() {
+                faces.push(n);
+                let face = face_pic.as_deref().unwrap_or("<Picture 1>");
+                let mut line = format!(
+                    "{name} is one person. Use {face} for facial identity only. Show this person once, without the sheet layout."
+                );
+                if editing {
+                    line.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
+                }
+                line
+            } else {
+                match (face_pic.as_deref(), body_pic.as_deref()) {
+                    (Some(face), Some(body)) => format!(
+                        "{name} is one person. Use the facial features from {face} and the build and clothing from {body}. Show the person once, without the sheet layout."
+                    ),
+                    (None, Some(body)) => format!(
+                        "{name} is one person. Use the build and appearance from {body}. Show the person once, without the sheet layout."
+                    ),
+                    (Some(face), None) => format!(
+                        "{name} is one person. Use the facial features from {face}. Show the person once, without the sheet layout."
+                    ),
+                    (None, None) => unreachable!(),
+                }
+            };
+            if !subject.description.is_empty() {
+                def.push(' ');
+                def.push_str(&subject.description);
+            }
+            definitions.push(def);
+        }
+
+        if definitions.is_empty() {
+            return Ok(Some(text));
+        }
+
+        Ok(six_section::render_rewrite_with_pictures(
+            &text,
+            &definitions,
+            &faces,
+            &character_pictures,
+        ))
     }
 
     pub(super) fn character_text(
@@ -181,8 +303,8 @@ impl PromptBindState {
                     format!("{name}:")
                 } else {
                     format!(
-                        "{name} is one person. Use the build and clothing from {} and the facial features from {}. Show the person once, without the sheet layout.",
-                        labels[body], labels[&subject.face]
+                        "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
+                        labels[&subject.face], labels[body]
                     )
                 }
             } else {
@@ -200,16 +322,18 @@ impl PromptBindState {
             }
             definitions.push(line);
         }
-        let text = render_tokenized_prompt(segments, &labels);
-        // Per `cl-1851`: NEVER discard a rewrite via prose-scraping (`keeps_prose_bindings` /
-        // `six_section::keeps_groups` deleted). Keep rewrites cleanly, sanitizing only face-only
-        // retention lines on H3 six-section prompts.
-        if original.is_some() {
-            return if six_section && !faces.is_empty() {
-                six_section::sanitize_face_retention(&text, &faces)
+        let mut text = render_tokenized_prompt(segments, &labels);
+        if let Some(original) = original {
+            if six_section {
+                if let Some(rewritten) = six_section::render_rewrite(&text, &definitions, &faces) {
+                    return rewritten;
+                }
+                self.said
+                    .push("The rewrite lost a Character grouping. Using the original prompt.".into());
+                text = render_tokenized_prompt(original, &labels);
             } else {
-                text
-            };
+                return text;
+            }
         }
         if six_section {
             six_section::render(&text, &definitions, &faces)

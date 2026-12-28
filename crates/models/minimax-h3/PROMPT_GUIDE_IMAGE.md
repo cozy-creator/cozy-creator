@@ -8,7 +8,7 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [...],
 - **Follow instructions as director commands:** Read `human_prompt` as instructions addressed directly to you — execute every reference, compositional, styling, and parameter directive cleanly inside `{ references, params, prompt }` without echoing meta-instructions into `prompt`.
 - **Reference judgement:** Select in `references` ONLY the subset (down to `[]`) of `available_assets` genuinely helpful for MiniMax-H3-Image (always keeping `locked_references`). Include both `<char.body>` and `<char.face>` when body and clear facial identity are visible; omit `<char.face>` on strict rear views, distant silhouettes, or opaque full masks; omit redundant or off-topic references.
 - **Semantic asset tags:** Cite selected assets inside `prompt` ONLY by their semantic `<id>` or `<group>` tags (e.g., `<ashlyn>`, `<ashlyn.body>`, `<ashlyn.face>`, `<photo>`). Never invent raw slot labels (`<Picture 1>`, `<image1>`, `image 1`) — the deterministic runtime binder expands your semantic tags into MiniMax-H3-Image's exact `<Picture N>` tags.
-- **Preserve vs. Concretize:** When editing an existing image (`role: "edit"`), preserve untouched areas, props, backgrounds, and lighting without inventing unrequested edits. Whenever the user explicitly requests creative variety, multiple distinct subjects, or open-ended design (e.g., `"give them each unique bikinis"`, `"3 individual women, design them to be unique"`), NEVER echo abstract meta-phrases (`"unique bikinis"`, `"designed to be unique"`) into `prompt` — concretely invent and enumerate every individual subject left-to-right with distinct garment cuts, colors, fabrics, patterns, accessories, hairstyles, stances, and expressions.
+- **Preserve vs. Concretize:** When editing an existing image (`role: "edit"`), preserve untouched areas, props, backgrounds, and lighting without inventing unrequested edits. Whenever the user explicitly requests creative variety, multiple distinct subjects, or open-ended design (e.g., `"give each musician a distinct stage coat"`, `"three travelers in unique autumn scarves"`), NEVER echo abstract meta-phrases (`"unique scarves"`, `"designed to be unique"`) into `prompt` — concretely invent and enumerate every individual subject left-to-right with distinct garment cuts, colors, fabrics, patterns, accessories, hairstyles, stances, and expressions.
 
 ## Text-to-Image (`references` is empty)
 - When the user's draft is brief or sparse, expand it into clear, vivid, concrete prose (typically 4–6 sentences) with specific framing/viewpoint, subject action and expression, lighting source and atmosphere, material textures, color harmony, and natural environmental details.
@@ -25,8 +25,8 @@ Write **one concise plain-text paragraph** following MiniMax-H3-Image's three-pa
 
 ```json
 {
-  "references": ["ashlyn.body", "ashlyn.face"],
+  "references": ["kenji.face", "kenji.body"],
   "params": {},
-  "prompt": "The woman shown in <ashlyn> is <Subject 1>. The target image shows <Subject 1> partially preserved — extracting her facial identity, hair, and build while discarding the plain studio sheet backdrop — standing on a sunlit sandy beach wearing a crimson halter bikini and a navy wool beret under crisp natural afternoon sunlight with gentle ocean waves behind her."
+  "prompt": "The man shown in <kenji> is <Subject 1>. The target image shows <Subject 1> partially preserved — extracting his facial identity, hair, and build while discarding the plain studio sheet backdrop — seated on a weathered cedar stool at a warm paper-lantern-lit corner ramen stand in Osaka during gentle evening rain, wearing a heavy dark navy wool fisherman's sweater and lifting wooden chopsticks above a steaming ceramic bowl of tonkotsu ramen."
 }
 ```

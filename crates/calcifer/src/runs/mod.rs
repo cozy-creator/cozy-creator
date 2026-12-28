@@ -1138,6 +1138,14 @@ impl Unwritten {
                 &typed,
                 true,
             );
+            // Never apply a rewrite that dropped below the tool's required reference minimum
+            // (e.g. `minimax-h3/edit` character_swap / head_swap / motion_transfer or `orbit`).
+            if let Some(min) = bundle.ref_limits.as_ref().and_then(|l| l.min_total)
+                && bundle.selectable_asset_ids().len() >= min
+                && bound.references.len() < min
+            {
+                return None;
+            }
             if !crate::enhance::apply_enhanced_prompt_to_payload(
                 &self.field,
                 &mut sent,
@@ -1564,7 +1572,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             false => ask.plain.then(|| "off".into()),
         };
     }
-    let mut compiled_bundle: Option<(::api::invocation_plan::PromptBundle, ::api::canonical_prompt::CanonicalPrompt)> = None;
     if purpose == For::Run
         && ask.warm.is_none()
         && !ask.recipes
@@ -1616,81 +1623,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         explicit_fields: explicit_fields.clone(),
                         callable_doc,
                     });
-                }
-            }
-        }
-        compiled_bundle = Some((bundle, canonical));
-    }
-    // Stage 2B universal runtime direct-send (`--no-enhance` / `rewriter = "off"`): deterministically
-    // wrap raw prompts for structured-form models (`Json` / `H3Sections`) through the exact same
-    // Stage 3 binder, guarded by `!ask.plain`, `preserve_blank_edit`, and already-formatted passthrough.
-    if unwritten.is_none()
-        && submit.goes.is_none()
-        && purpose == For::Run
-        && ask.warm.is_none()
-        && !ask.recipes
-        && !ask.plain
-        && !interface.runs_recipes(callable)
-    {
-        let form = crate::project::binder::prompt_form_for_package(package);
-        if form.kind() != ::api::invocation_plan::PromptFormKind::Words
-            && let Some(field) = crate::project::binder::primary_prompt_field(callable)
-            && let Some(bound_payload) = bound.as_ref()
-        {
-            let bundle_opt = compiled_bundle.map(|(b, _)| b).or_else(|| {
-                crate::enhance::compile_bound_bundle(
-                    package,
-                    callable,
-                    bound_payload,
-                    raw_prompt_text.as_deref(),
-                    &explicit_fields,
-                )
-                .map(|(b, _)| b)
-            });
-            if let Some(mut bundle) = bundle_opt {
-                let prompt_refs = bound_payload
-                    .get(field)
-                    .map(::needs::labels::references)
-                    .unwrap_or_default();
-                bundle.preserve_blank_edit =
-                    crate::project::binder::is_blank_single_image_outpaint_refs(
-                        bound_payload.get(crate::project::binder::EDIT_FRAME_FIELD),
-                        &bundle.human_prompt,
-                        &prompt_refs,
-                    );
-                let direct_plan = ::api::invocation_plan::compile_direct_plan(&bundle, form);
-                let prompt_spec = callable
-                    .request
-                    .fields
-                    .iter()
-                    .find(|f| f.name == field)
-                    .and_then(|f| match f.ty.plain() {
-                        ::api::interface::Type::Prompt(spec) => Some(spec),
-                        _ => None,
-                    });
-                let bound_plan = ::needs::bind_invocation_plan(
-                    &bundle,
-                    direct_plan,
-                    callable,
-                    prompt_spec,
-                    bound_payload,
-                    false,
-                );
-                let mut updated = bound_payload.clone();
-                if crate::enhance::apply_enhanced_prompt_to_payload(
-                    field,
-                    &mut updated,
-                    &bound_plan.prompt_text,
-                ) {
-                    if let Some(serde_json::Value::Object(obj)) = updated.get_mut(field)
-                        && obj.contains_key("references")
-                    {
-                        obj.insert(
-                            "references".into(),
-                            serde_json::Value::Array(bound_plan.references),
-                        );
-                    }
-                    submit.spec.payload = Some(bind::json_object(&updated));
                 }
             }
         }
@@ -3135,6 +3067,8 @@ pub(crate) mod tests {
             let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
             for (tool, words) in [
                 ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("ideogram-4-6/generate", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
+                ("minimax-h3/generate", "<Mara> takes the seat of the woman in <Stage>. Nobody but <Mara> wears a hat."),
                 ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
                 ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
                 ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
@@ -3171,7 +3105,7 @@ pub(crate) mod tests {
             for (tool, prompt, words) in [
                 (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
                 ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
-                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "subject_definitions:\n- <Stage>: edit\n- <Mara>: reference\n\ndetailed_description:\n[Shot 1] <Mara> stands on <Stage>."),
+                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "<mara> stands on <STAGE>."),
             ] {
                 let first = sent(tool, &prompt, true).await["prompt"].take();
                 assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");

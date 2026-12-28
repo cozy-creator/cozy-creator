@@ -110,16 +110,7 @@ fn a_render_that_skips_the_rewrite_sends_the_words_as_written() {
             assert_eq!(priority(&api, &project).await, api::machine::Priority::Normal, "a render, its rewrite too, pauses no other: {said}");
             if let Some(words) = sends {
                 assert!(target.contains(TOOL), "{said}: {target}");
-                if words == WORDS {
-                    // Stage 2B direct-send compiles `PromptForm::H3Sections` with canonical
-                    // `subject_definitions:` + `detailed_description:` headers (`cl-1851`).
-                    let expected = format!(
-                        "subject_definitions:\n- <Performer>: reference\n\ndetailed_description:\n[Shot 1] {words}"
-                    );
-                    assert_eq!(payload["prompt"]["text"], json!(expected), "{said}");
-                } else {
-                    assert_eq!(payload["prompt"]["text"], json!(words), "{said}");
-                }
+                assert_eq!(payload["prompt"]["text"], json!(words), "{said}");
                 assert_eq!(payload["prompt"]["references"][0]["key"], json!("Performer"), "{said}: {payload}");
                 assert_eq!(payload["prompt"]["references"][0]["file"], json!(sha), "{said}: {payload}");
                 let run = api.projects.store(&api, &project.id).await.unwrap().run_by_number(1).unwrap().unwrap();
@@ -870,15 +861,9 @@ async fn two_boxes(api: &Arc<Api>, project: &Project) {
 #[test]
 fn a_take_that_is_ready_waits_for_no_rewrite() {
     deep(async {
-        let direct_words = format!(
-            "subject_definitions:\n- <Performer>: reference\n\ndetailed_description:\n[Shot 1] {WORDS}"
-        );
         for (end, words) in [
             (Some(Ok(json!({"prompt": REWRITTEN}))), Some(REWRITTEN)),
-            (
-                Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))),
-                Some(direct_words.as_str()),
-            ),
+            (Some(Err(Error::new(Kind::Conflict, "refused", "It can't be rewritten."))), Some(WORDS)),
             (None, None),
         ] {
             let root = tempfile::tempdir().unwrap();

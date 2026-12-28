@@ -1379,14 +1379,19 @@ fn build_prompt_bundle(
         callable.name
     );
 
-    PromptBundle {
+    let mut bundle = PromptBundle {
         human_prompt: human_prompt.to_owned(),
         available_assets,
         target_model,
         prompt_form: form.kind(),
         locked_params,
         inferable_params,
-        ref_limits: RefLimits::for_callable(package, callable, prompt_spec),
+        ref_limits: RefLimits::for_callable_with_edit_mode(
+            package,
+            callable,
+            prompt_spec,
+            canon.edit_mode.as_deref(),
+        ),
         edit_mode: canon.edit_mode.clone(),
         negative_prompt: canon.negative_prompt.clone(),
         aspect_ratio: canon.aspect_ratio.clone(),
@@ -1394,7 +1399,9 @@ fn build_prompt_bundle(
         generate_audio: canon.generate_audio,
         hear_source_audio: canon.hear_source_audio,
         preserve_blank_edit: false,
-    }
+    };
+    bundle.lock_required_single_reference();
+    bundle
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI

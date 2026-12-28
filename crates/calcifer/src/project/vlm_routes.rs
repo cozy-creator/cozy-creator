@@ -256,6 +256,7 @@ pub(super) fn collect_context_from_prompts(
                         image_targets.push((digest, path));
                         Ok(())
                     };
+                    add(&key, selected.face)?;
                     if let Some(body) = selected.body {
                         let body_key = format!("@{key} body");
                         add(&body_key, body)?;
@@ -265,11 +266,10 @@ pub(super) fn collect_context_from_prompts(
                             mentions.push(RouteMention {
                                 key: body_key, role, kind: "image".into(),
                                 asset_type: Some("character".into()),
-                                description: Some("Clothing and build of the person in the next image.".into()),
+                                description: Some("Clothing and build of the person in the previous image.".into()),
                             });
                         }
                     }
-                    add(&key, selected.face)?;
                 }
                 continue;
             }

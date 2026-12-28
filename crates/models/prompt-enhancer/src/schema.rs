@@ -10,16 +10,63 @@
 //!   its token budget.
 
 use api::{
-    invocation_plan::PromptBundle,
+    invocation_plan::{PromptBody, PromptBundle},
     param_inference::InferableParamSpec,
 };
 use cozy_plugin_spec::PromptForm;
 use serde_json::{Map, Value, json};
 
-const MAX_PROMPT_TEXT_LEN: u32 = 6000;
-const MAX_DESC_LEN: u32 = 1200;
-const MAX_TEXT_LITERAL_LEN: u32 = 600;
-const MAX_TYPE_TAG_LEN: u32 = 80;
+pub const MAX_PROMPT_TEXT_LEN: u32 = 6000;
+pub const MAX_DESC_LEN: u32 = 1200;
+pub const MAX_TEXT_LITERAL_LEN: u32 = 600;
+pub const MAX_TYPE_TAG_LEN: u32 = 80;
+
+/// Returns a retryable truncation reason if `body` hit any `Grammar::JsonSchema` `maxLength` cap
+/// (where constrained decoding forcibly closed the string mid-sentence and returned `finish_reason: "stop"`).
+pub fn hit_max_length(body: &PromptBody) -> Option<&'static str> {
+    match body {
+        PromptBody::Text(text) => (text.chars().count() >= MAX_PROMPT_TEXT_LEN as usize)
+            .then_some("it hit the prompt length cap and may be truncated"),
+        PromptBody::JsonObject(map) => json_object_hit_max_length(map),
+    }
+}
+
+fn json_object_hit_max_length(map: &Map<String, Value>) -> Option<&'static str> {
+    for (key, val) in map {
+        match val {
+            Value::String(s) => {
+                let cap = match key.as_str() {
+                    "text" => Some(MAX_TEXT_LITERAL_LEN as usize),
+                    "type" => Some(MAX_TYPE_TAG_LEN as usize),
+                    "high_level_description"
+                    | "background"
+                    | "desc"
+                    | "high_level_instruction" => Some(MAX_DESC_LEN as usize),
+                    _ => None,
+                };
+                if cap.is_some_and(|limit| s.chars().count() >= limit) {
+                    return Some("a prompt JSON field hit its length cap and may be truncated");
+                }
+            }
+            Value::Object(child) => {
+                if let Some(reason) = json_object_hit_max_length(child) {
+                    return Some(reason);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    if let Value::Object(child) = item
+                        && let Some(reason) = json_object_hit_max_length(child)
+                    {
+                        return Some(reason);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 /// Build a `Grammar::JsonSchema`-compatible JSON Schema object constraining `_/qwen4/ask` to emit
 /// `{ "references": [...], "params": {...}, "prompt": ... }` in causal autoregressive key order.
@@ -59,14 +106,26 @@ fn build_references_schema(bundle: &PromptBundle) -> Value {
         .and_then(|l| l.max_total)
         .unwrap_or(ids.len())
         .min(ids.len());
-    json!({
-        "type": "array",
-        "maxItems": cap,
-        "items": {
+    let min_items = bundle
+        .ref_limits
+        .as_ref()
+        .and_then(|l| l.min_total)
+        .filter(|&m| m > 0)
+        .map(|m| m.min(cap));
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("array"));
+    if let Some(min) = min_items {
+        obj.insert("minItems".into(), json!(min));
+    }
+    obj.insert("maxItems".into(), json!(cap));
+    obj.insert(
+        "items".into(),
+        json!({
             "type": "string",
             "enum": ids
-        }
-    })
+        }),
+    );
+    Value::Object(obj)
 }
 
 fn build_params_schema(specs: &[InferableParamSpec]) -> Value {
@@ -318,9 +377,14 @@ fn build_prompt_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
             // Ideogram 4.6 is currently the sole `PromptForm::Json` model; extend with a per-shape
             // match here if future JSON-form models declare distinct `keys` / `with_media` schemas.
             let has_selectable = !bundle.selectable_asset_ids().is_empty();
+            let requires_ref = bundle
+                .ref_limits
+                .as_ref()
+                .and_then(|l| l.min_total)
+                .is_some_and(|m| m >= 1);
             if !has_selectable {
                 ideogram_t2i_schema()
-            } else if bundle.has_locked_selectable_ref() {
+            } else if bundle.has_locked_selectable_ref() || requires_ref {
                 ideogram_i2i_schema()
             } else {
                 // Qwen-4 may choose `[]` (T2I) or 1+ references (I2I); zero siblings beside `anyOf`.
@@ -358,6 +422,7 @@ mod tests {
             locked_params: BTreeMap::new(),
             inferable_params: inferable,
             ref_limits: Some(RefLimits {
+                min_total: None,
                 max_images: Some(10),
                 max_videos: None,
                 max_audios: None,
@@ -497,5 +562,32 @@ mod tests {
                 .validate()
                 .unwrap_or_else(|err| panic!("{label}: JsonSchema::parse rejected schema: {err}"));
         }
+
+        // Required minimum references (`min_total: Some(1)`) emits valid `minItems: 1`.
+        let mut required_bundle = base_bundle(sample_assets(false), vec![]);
+        required_bundle.ref_limits = Some(RefLimits {
+            min_total: Some(1),
+            max_images: Some(9),
+            max_videos: Some(3),
+            max_audios: Some(3),
+            max_total: Some(12),
+        });
+        let req_schema = build_invocation_plan_schema(&required_bundle, PromptForm::H3Sections);
+        assert_eq!(req_schema["properties"]["references"]["minItems"], json!(1));
+        Grammar::json_schema(req_schema.to_string())
+            .validate()
+            .expect("minItems schema must validate");
+
+        // `hit_max_length` detects exact cap hits on text and JSON fields.
+        assert!(hit_max_length(&PromptBody::Text("a".repeat(MAX_PROMPT_TEXT_LEN as usize - 1))).is_none());
+        assert!(hit_max_length(&PromptBody::Text("a".repeat(MAX_PROMPT_TEXT_LEN as usize))).is_some());
+        let long_json = PromptBody::JsonObject(
+            serde_json::from_value(json!({
+                "high_level_description": "x".repeat(MAX_DESC_LEN as usize),
+                "compositional_deconstruction": { "background": "", "elements": [] }
+            }))
+            .unwrap(),
+        );
+        assert!(hit_max_length(&long_json).is_some());
     }
 }

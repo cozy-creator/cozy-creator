@@ -293,7 +293,7 @@ mod tests {
                     "instruction_caption": {
                         "high_level_instruction": "Rear view of <ashlyn> walking toward the ocean.",
                         "content_change_instructions": [
-                            { "type": "character_add", "desc": "Back view of <ashlyn.body> in an olive bikini." }
+                            { "type": "character_add", "desc": "Back view of <ashlyn.body> in an olive wool coat." }
                         ],
                         "content_that_stay_the_same": [],
                         "style_change_instructions": [],
@@ -320,7 +320,7 @@ mod tests {
         );
         assert_eq!(
             parsed["instruction_caption"]["content_change_instructions"][0]["desc"],
-            json!("Back view of image 1 in an olive bikini.")
+            json!("Back view of image 1 in an olive wool coat.")
         );
     }
 
@@ -338,10 +338,11 @@ mod tests {
         assert_eq!(bound.selected_ids, vec!["ashlyn.body", "ashlyn.face"]);
         assert!(bound.omitted_ids.is_empty());
         assert_eq!(bound.references.len(), 2);
-        let parsed: Value = serde_json::from_str(&bound.prompt_text).expect("valid Ideogram JSON");
+        // Direct-send (`--no-enhance`) preserves user words verbatim with only reference labels
+        // expanded — never wrapping into synthetic Ideogram JSON.
         assert_eq!(
-            parsed["instruction_caption"]["high_level_instruction"],
-            json!("image 1 and image 2 walking on a beach at sunset")
+            bound.prompt_text,
+            "image 1 and image 2 walking on a beach at sunset"
         );
     }
 

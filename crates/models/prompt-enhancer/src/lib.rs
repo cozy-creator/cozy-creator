@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use api::canonical_prompt::{CanonicalMedia, CanonicalPrompt};
 use api::invocation_plan::{
     AssetRole, AvailableAsset, InvocationPlan, PromptBody, PromptBundle, RefLimits, SelectedRef,
-    resolve_plan_references,
+    edit_mode_requires_reference, missing_selected_tags, resolve_plan_references,
 };
 use api::param_inference::{
     InferableParamSpec, extract_json_object_lenient, sanitize_param_value, strip_markdown_fence,
@@ -127,7 +127,7 @@ const DIRECTOR_PREAMBLE: &str = "\
 4. **Semantic tags inside `prompt`:** Refer to selected assets ONLY via their semantic `<id>` or `<group>` tags (e.g. `<ashlyn>`, `<ashlyn.body>`, `<ashlyn.face>`, `<beach_photo>`). Never invent raw slot numbers (`image 1`, `<Picture 1>`, `<image1>`) — the deterministic runtime binder renders the target model's exact native labels from your semantic tags.
 5. **Preserve vs. Concretize:**
    - **Edit preservation (`role: \"edit\"` present):** Never invent unrequested changes to untouched areas, props, backgrounds, or text of the edited image.
-   - **Creative concretization:** Whenever the user explicitly asks for creative variety, multiple distinct subjects, or open-ended design (e.g. \"give them each unique bikinis\", \"3 individual women, design them to be unique\"), NEVER echo abstract meta-phrases like \"unique bikinis\" or \"designed to be unique\" into `prompt`. Instead, concretely invent and enumerate every individual subject left-to-right with vivid, distinct, specific visual details (exact garment cuts, colors, fabrics, patterns, headwear/accessories, hairstyles, poses, and expressions).";
+   - **Creative concretization:** Whenever the user explicitly asks for creative variety, multiple distinct subjects, or open-ended design (e.g. \"give each artisan a distinct patterned apron\", \"three ceramicists in unique studio outfits\"), NEVER echo abstract meta-phrases like \"unique aprons\" or \"designed to be unique\" into `prompt`. Instead, concretely invent and enumerate every individual subject left-to-right with vivid, distinct, specific visual details (exact garment cuts, colors, fabrics, patterns, accessories, hairstyles, poses, and expressions).";
 
 /// Prepared staged image paths extracted once at prepare/resolve time.
 #[derive(Clone, Debug, Default)]
@@ -622,6 +622,12 @@ fn read_qwen4_plan(
         _ => return Err(Unused::from("its \"prompt\" must be text or a JSON object")),
     };
 
+    // 1b. Detect `Grammar::JsonSchema` `maxLength` cap hits where constrained decoding forcibly
+    //     closed the string mid-sentence with `finish_reason: "stop"` (must retry/refuse!).
+    if let Some(trunc_reason) = schema::hit_max_length(&prompt_body) {
+        return Err(Unused::from(trunc_reason));
+    }
+
     // 2. Parse `references` (optional in legacy fallback; array of bare string IDs or `{id, role}` objects).
     let parsed_refs: Option<Vec<SelectedRef>> = match reply_obj.get("references") {
         None | Some(Value::Null) => None,
@@ -674,10 +680,21 @@ fn read_qwen4_plan(
         return Err(ValidationError::RefLimitExceeded(limit_err).into());
     }
 
-    // 5. Validate `prompt` body against `form` and protective invariants (NO media-label prose scraping!).
+    // 5. Validate `prompt` body against `form` and protective invariants.
     let has_selected_refs = !resolved.selected.is_empty();
     let validated_body =
         validate_prompt_body(prompt_body, form, has_selected_refs, &bundle.human_prompt)?;
+
+    // 6. Verify every reference Qwen-4 chose in `references` actually has its semantic `<id>` or
+    //    `<group>` tag present in `prompt` — otherwise retry once with the exact missing tag(s).
+    let selected_assets: Vec<&AvailableAsset> = resolved.selected.iter().map(|(a, _)| *a).collect();
+    let missing_tags = missing_selected_tags(&selected_assets, &validated_body);
+    if !missing_tags.is_empty() {
+        return Err(Unused::from(format!(
+            "it selected reference(s) {} without citing them in `prompt` (cite each chosen semantic tag or omit unused optional references)",
+            missing_tags.join(", ")
+        )));
+    }
 
     let final_refs: Vec<SelectedRef> = resolved
         .selected
@@ -1035,19 +1052,30 @@ pub mod ops {
                 .as_deref()
                 .and_then(PromptFormKind::parse_lenient)
                 .unwrap_or_else(|| form.kind());
-            let bundle = PromptBundle {
+            let target_model = input
+                .target_model
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            let mut ref_limits = parse_ref_limits(input.ref_limits.as_ref());
+            let (target_pkg, target_ep) = split_target_model(&target_model);
+            let needs_min_ref = (target_pkg == "minimax-h3"
+                && target_ep.as_deref() == Some("edit")
+                && edit_mode_requires_reference(canonical.edit_mode.as_deref()))
+                || target_ep.as_deref() == Some("orbit");
+            if needs_min_ref {
+                let limits = ref_limits.get_or_insert_with(RefLimits::default);
+                limits.min_total = Some(limits.min_total.unwrap_or(1).max(1));
+            }
+            let mut bundle = PromptBundle {
                 human_prompt: prompt_trimmed.to_owned(),
                 available_assets,
-                target_model: input
-                    .target_model
-                    .as_deref()
-                    .map(str::trim)
-                    .unwrap_or_default()
-                    .to_owned(),
+                target_model,
                 prompt_form: prompt_form_kind,
                 locked_params: parse_locked_params(input.locked_params.as_ref()),
                 inferable_params: inferable_specs,
-                ref_limits: parse_ref_limits(input.ref_limits.as_ref()),
+                ref_limits,
                 edit_mode: canonical.edit_mode.clone(),
                 negative_prompt: canonical.negative_prompt.clone(),
                 aspect_ratio: canonical.aspect_ratio.clone(),
@@ -1056,6 +1084,7 @@ pub mod ops {
                 hear_source_audio: canonical.hear_source_audio,
                 preserve_blank_edit: false,
             };
+            bundle.lock_required_single_reference();
 
             let guide = resolve_guide(input.guide.as_deref(), input.target_model.as_deref());
             let system = build_qwen4_system_prompt(&guide, &bundle.inferable_params);
@@ -1478,9 +1507,193 @@ mod tests {
             },
         );
         let (trunc_ok, trunc_calls) =
-            run_enhance_with_dispatcher(req, staged, spool, trunc_disp);
+            run_enhance_with_dispatcher(req.clone(), staged.clone(), spool.clone(), trunc_disp);
         assert!(trunc_ok.is_ok(), "Grammar::JsonSchema ended partway must retry: {trunc_ok:?}");
         assert_eq!(trunc_calls.len(), 2);
+
+        // Verify missing chosen-reference tag in `prompt` retries once naming the missing tag!
+        let missing_tag_reply = json!({
+            "references": ["ashlyn.body", "ashlyn.face"],
+            "params": {},
+            "prompt": {
+                "instruction_caption": {
+                    "high_level_instruction": "Rear view of <ashlyn.body> walking into a misty pine forest.",
+                    "content_change_instructions": [],
+                    "content_that_stay_the_same": [],
+                    "style_change_instructions": [],
+                    "style_that_stay_the_same": []
+                }
+            }
+        });
+        let (missing_ok, missing_calls) = run_enhance_with_mock(
+            req.clone(),
+            staged.clone(),
+            spool.clone(),
+            json!({
+                "texts": [missing_tag_reply.to_string()],
+                "finish_reason": "stop",
+                "again": { "texts": [plan_reply.to_string()], "finish_reason": "stop" }
+            }),
+        );
+        assert!(missing_ok.is_ok(), "missing chosen-tag retry must succeed: {missing_ok:?}");
+        assert_eq!(missing_calls.len(), 2);
+        let missing_sys = missing_calls[1].payload["payload"]["system"].as_str().unwrap();
+        assert!(
+            missing_sys.contains("<ashlyn.face>"),
+            "retry reason must name missing chosen tag: {missing_sys}"
+        );
+
+        // Verify hitting the 6000-char maxLength cap is treated as truncated (retries & refuses if twice).
+        let capped_text_req = json!({
+            "prompt": "a quiet ceramic workshop at dawn",
+            "target_model": "flux.3-klein/image"
+        });
+        let capped_reply = json!({
+            "references": [],
+            "params": {},
+            "prompt": "x".repeat(schema::MAX_PROMPT_TEXT_LEN as usize)
+        });
+        let (cap_err, cap_calls) = run_enhance_with_mock(
+            capped_text_req,
+            StagedInputs::new(),
+            spool.clone(),
+            json!({ "texts": [capped_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert!(cap_err.is_err(), "hitting maxLength cap twice must refuse");
+        assert_eq!(cap_calls.len(), 2);
+        assert!(
+            cap_err.unwrap_err().to_string().contains("length cap"),
+            "refusal must cite length cap"
+        );
+
+        // Verify `minimax-h3/edit` (`character_swap`) pins sole donor ref, emits `minItems: 1`,
+        // and rejects empty `references: []` on multi-sheet character swap.
+        let swap_req = json!({
+            "prompt": "Replace the dancer in the guide plate with <ashlyn>",
+            "edit_mode": "character_swap",
+            "target_model": "minimax-h3/edit",
+            "prompt_form": "h3_sections",
+            "available_assets": [
+                {
+                    "id": "plate",
+                    "kind": "video",
+                    "role": "edit",
+                    "asset": "sha256:vid1",
+                    "locked_edit": true,
+                    "locked_include": true,
+                    "slot_only": true
+                },
+                {
+                    "id": "ashlyn.face",
+                    "group": "ashlyn",
+                    "kind": "image",
+                    "role": "character_face",
+                    "asset": face_digest
+                },
+                {
+                    "id": "ashlyn.body",
+                    "group": "ashlyn",
+                    "kind": "image",
+                    "role": "character_body",
+                    "asset": body_digest
+                }
+            ]
+        });
+        let empty_swap_reply = json!({
+            "references": [],
+            "params": {},
+            "prompt": "integrated_multimodal_description:\n[Shot 1] A dancer moves across a studio."
+        });
+        let (swap_err, swap_calls) = run_enhance_with_mock(
+            swap_req,
+            staged,
+            spool,
+            json!({ "texts": [empty_swap_reply.to_string()], "finish_reason": "stop" }),
+        );
+        assert!(swap_err.is_err(), "character_swap with 0 selected refs must be rejected");
+        assert_eq!(swap_calls.len(), 2);
+        assert_eq!(
+            swap_calls[0].payload["payload"]["schema"]["properties"]["references"]["minItems"],
+            json!(1),
+            "character_swap schema must require minItems: 1"
+        );
+    }
+
+    #[test]
+    fn official_rewriter_retries_and_refuses_dropped_media_label() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let request = json!({
+            "prompt": "make the coat in <Picture 1> crimson red",
+            "mode": "official",
+            "target_model": "p-h3-image/generate",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "<Picture 1>",
+                "asset": "sha256:1111"
+            }]
+        });
+        // Dropping `<Picture 1>` twice must refuse with `"it leaves out"`.
+        let (err, calls) = run_enhance_with_mock(
+            request.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["Edit the coat to be crimson red. Keep everything else as it is."],
+                "finish_reason": "stop"
+            }),
+        );
+        assert_eq!(calls.len(), 2);
+        let msg = err.expect_err("dropped label must refuse").to_string();
+        assert!(
+            msg.contains("it leaves out") || msg.contains("form P-H3-Image reads"),
+            "unexpected official refusal: {msg}"
+        );
+
+        // Specifically test `qwen-image-2` official JSON upsampler dropping `<image1>` -> `it leaves out`.
+        let qwen_official_req = json!({
+            "prompt": "make the coat in <image1> crimson red",
+            "mode": "official",
+            "target_model": "qwen-image-2/image",
+            "media": [{
+                "slot": 1,
+                "role": "edit",
+                "kind": "image",
+                "label": "<image1>",
+                "asset": "sha256:1111"
+            }]
+        });
+        let (q_err, q_calls) = run_enhance_with_mock(
+            qwen_official_req.clone(),
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"rewritten_prompt\":\"Turn the wool coat deep crimson red.\"}"],
+                "finish_reason": "stop"
+            }),
+        );
+        assert_eq!(q_calls.len(), 2);
+        let q_msg = q_err.expect_err("official qwen-image-2 dropping <image1> must refuse").to_string();
+        assert!(q_msg.contains("it leaves out"), "expected MissingMediaLabel refusal, got: {q_msg}");
+
+        // Attempt 2 restoring `<image1>` succeeds cleanly!
+        let (q_ok, q_ok_calls) = run_enhance_with_mock(
+            qwen_official_req,
+            StagedInputs::new(),
+            dir.path().to_path_buf(),
+            json!({
+                "texts": ["{\"rewritten_prompt\":\"Turn the wool coat deep crimson red.\"}"],
+                "finish_reason": "stop",
+                "again": {
+                    "texts": ["{\"rewritten_prompt\":\"Edit <image1> to turn the wool coat deep crimson red while keeping the background unchanged.\"}"],
+                    "finish_reason": "stop"
+                }
+            }),
+        );
+        assert_eq!(q_ok_calls.len(), 2);
+        let out: EnhanceOutput = serde_json::from_value(q_ok.expect("retry succeeds")).unwrap();
+        assert!(out.prompt.contains("<image1>"));
     }
 
     #[test]
@@ -1673,9 +1886,40 @@ mod tests {
                 found += 1;
                 let plan: InvocationPlan = serde_json::from_str(block)
                     .unwrap_or_else(|e| panic!("{name} example #{found} invalid InvocationPlan JSON: {e}\n{block}"));
-                let has_refs = plan.references.as_deref().is_some_and(|r| !r.is_empty());
-                validate_prompt_body(plan.prompt, form, has_refs, "example draft")
+                let chosen_refs = plan.references.clone().unwrap_or_default();
+                let has_refs = !chosen_refs.is_empty();
+                let validated = validate_prompt_body(plan.prompt, form, has_refs, "example draft")
                     .unwrap_or_else(|e| panic!("{name} example #{found} failed validate_prompt_body: {e}\n{block}"));
+                let mock_assets: Vec<AvailableAsset> = chosen_refs
+                    .iter()
+                    .map(|r| {
+                        let group = r
+                            .id
+                            .rsplit_once('.')
+                            .filter(|(_, sheet)| matches!(*sheet, "face" | "body" | "front" | "back" | "face_neutral" | "face_smile"))
+                            .map(|(g, _)| g.to_owned());
+                        AvailableAsset {
+                            id: r.id.clone(),
+                            group,
+                            kind: "image".into(),
+                            role: AssetRole::Reference,
+                            asset: "sha256:0000".into(),
+                            description: None,
+                            mentioned: true,
+                            locked_edit: false,
+                            locked_include: false,
+                            slot_only: false,
+                            asset_type: None,
+                            metadata: Map::new(),
+                        }
+                    })
+                    .collect();
+                let asset_refs: Vec<&AvailableAsset> = mock_assets.iter().collect();
+                let missing = missing_selected_tags(&asset_refs, &validated);
+                assert!(
+                    missing.is_empty(),
+                    "{name} example #{found} missing semantic tag(s) {missing:?} in prompt:\n{block}"
+                );
                 rest = &after[end + "\n```".len()..];
             }
             assert!(

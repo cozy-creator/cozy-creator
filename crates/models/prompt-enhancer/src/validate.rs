@@ -1,16 +1,17 @@
 //! Output sanitization and invariant validation for `_/prompt-enhancer/enhance`
 //! (`cl-1454`, `cl-1496`, `cl-1851`).
 //!
-//! Per `cl-1851`: prose-scraping media-label rejection (`MissingMediaLabel`) is DELETED.
-//! Semantic `<id>` / `<group>` binding is owned deterministically by Stage 3 Rust (`needs`), while
-//! Stage 2A validates only genuinely protective invariants: empty/truncated output, unclosed
-//! `<think>`, leaked CoT/tool-call scratchpads, chatbot refusal/chatter, structural `PromptForm`
-//! validity, and reference allowlist / modality limits.
+//! - Qwen-4 (`validate_prompt_body`): validates protective invariants (empty/truncated output,
+//!   unclosed `<think>`, leaked CoT/tool-call scratchpads, chatbot refusal/chatter, bold draft
+//!   notes across text and JSON leaves, structural `PromptForm` validity, and reference allowlist /
+//!   modality limits), while Stage 3 Rust (`needs`) handles semantic tag expansion.
+//! - Official native rewriters (`read_rewrite` / `validate_enhanced_output`): cannot omit
+//!   references, so requested media-label preservation (`MissingMediaLabel`) stays enforced.
 
 use std::{collections::HashSet, fmt};
 
 use api::{
-    canonical_prompt::CanonicalPrompt,
+    canonical_prompt::{CanonicalPrompt, contains_media_label},
     invocation_plan::PromptBody,
     think::{has_unclosed_think_block, strip_think_blocks},
 };
@@ -23,6 +24,7 @@ pub enum ValidationError {
     UnclosedThink,
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
+    MissingMediaLabel(String),
     Notes,
     OnlyTheRequest,
     NotInForm(String),
@@ -40,6 +42,9 @@ impl fmt::Display for ValidationError {
             }
             Self::ChatbotChatter(phrase) => {
                 write!(f, "it talks to the person ({phrase:?})")
+            }
+            Self::MissingMediaLabel(label) => {
+                write!(f, "it leaves out {label:?}")
             }
             Self::Notes => f.write_str("it holds notes on the way to a prompt"),
             Self::OnlyTheRequest => f.write_str("it only repeats the request"),
@@ -207,12 +212,27 @@ pub fn validate_prompt_text(raw: &str) -> Result<String, ValidationError> {
     Ok(cleaned.to_owned())
 }
 
-/// Validate an output string for an official / legacy rewrite without prose-scraping media labels.
+/// Validate an output string for an official native rewriter: official rewriters cannot omit
+/// references, so every media label emitted into `canonical.prompt` must survive intact.
 pub fn validate_enhanced_output(
-    _canonical: &CanonicalPrompt,
+    canonical: &CanonicalPrompt,
     raw: &str,
 ) -> Result<String, ValidationError> {
-    validate_prompt_text(raw)
+    let cleaned = validate_prompt_text(raw)?;
+    for media in &canonical.media {
+        let label = media.label.trim();
+        if label.is_empty() {
+            continue;
+        }
+        // Only require labels that were actually emitted into the compiled prompt.
+        if !contains_media_label(&canonical.prompt, label) {
+            continue;
+        }
+        if !contains_media_label(&cleaned, label) {
+            return Err(ValidationError::MissingMediaLabel(label.to_owned()));
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Validate a [`PromptBody`] (`Text` or native nested `JsonObject`) against `form`,
@@ -263,8 +283,13 @@ pub fn validate_prompt_body(
                     leaf_err = Some(ValidationError::UnclosedThink);
                     return;
                 }
-                if let Err(err) = check_clean_prose(leaf.trim()) {
+                let trimmed = leaf.trim();
+                if let Err(err) = check_clean_prose(trimmed) {
                     leaf_err = Some(err);
+                    return;
+                }
+                if holds_notes(trimmed) {
+                    leaf_err = Some(ValidationError::Notes);
                 }
             });
             if let Some(err) = leaf_err {
@@ -300,9 +325,10 @@ fn before_negative_prompt(text: &str) -> &str {
 }
 
 /// `raw` as a rewrite of `canonical` for a model that reads `form` (used by official upsamplers).
-/// The request itself is none, unless it was in that form already.
+/// Enforces requested media-label preservation (`MissingMediaLabel`) since official rewriters cannot
+/// omit references. The request itself is none, unless it was in that form already.
 pub fn read_rewrite(canonical: &CanonicalPrompt, form: PromptForm, raw: &str) -> Result<String, ValidationError> {
-    let prompt = validate_prompt_text(raw)?;
+    let prompt = validate_enhanced_output(canonical, raw)?;
     let prompt = form.closed(&prompt).unwrap_or(prompt);
     let missed = |text: &str| form.missed_by(text, !canonical.media.is_empty());
     let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
@@ -589,5 +615,51 @@ mod tests {
             validate_prompt_body(refusal, ideogram, false, "a poster"),
             Err(ValidationError::ChatbotChatter(_))
         ));
+
+        // Rejects bold draft notes (`holds_notes`) inside JSON leaf strings too.
+        let notes_in_json = PromptBody::JsonObject(
+            serde_json::from_value(json!({
+                "high_level_description": "1. **Analyze the Request:**\nA clean poster of a ceramic vase.",
+                "compositional_deconstruction": { "background": "", "elements": [] }
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            validate_prompt_body(notes_in_json, ideogram, false, "a ceramic vase poster"),
+            Err(ValidationError::Notes)
+        );
+    }
+
+    #[test]
+    fn official_read_rewrite_enforces_missing_media_label() {
+        let canonical = CanonicalPrompt {
+            prompt: "Make the coat in <Picture 1> crimson red.".into(),
+            media: vec![api::canonical_prompt::CanonicalMedia {
+                slot: 1,
+                role: "edit".into(),
+                kind: "image".into(),
+                label: "<Picture 1>".into(),
+                asset: "sha256:1111".into(),
+                description: None,
+            }],
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+        };
+        assert_eq!(
+            read_rewrite(&canonical, PromptForm::Words, "A crimson wool coat on a foggy street."),
+            Err(ValidationError::MissingMediaLabel("<Picture 1>".into()))
+        );
+        assert!(
+            read_rewrite(
+                &canonical,
+                PromptForm::Words,
+                "Edit <Picture 1> so the coat is deep crimson wool."
+            )
+            .is_ok()
+        );
     }
 }

@@ -14,7 +14,7 @@ use api::{
     interface::{Callable, Field, PromptSpec, Snap, Struct, Type, Wire},
     invocation_plan::{
         AssetRole, AvailableAsset, InvocationPlan, PromptBody, PromptBundle, PromptForm,
-        RefLimits, SelectedRef, asset_key, compile_direct_plan,
+        RefLimits, SelectedRef, asset_key,
     },
     calcifer::project::{Pickup, Unused},
     calcifer::tool::{MEDIA, PLATFORM, snap},
@@ -188,15 +188,14 @@ struct Binder<'a> {
     edited_keys: BTreeSet<String>,
     /// Bound before it's sent (`foreseen`): a mention of a box with no file yet goes as its kind, with no file.
     foreseen: bool,
-    /// Skip Stage 2B direct-form wrapping (`PromptForm::Json` / `PromptForm::H3Sections`) while
-    /// preserving full project-box `call.own` semantics (`bind_raw`, `cl-1851`).
-    skip_direct_form_wrap: bool,
     /// Names that reached a typed prompt or slot, including explicit slot mentions.
     used_inline: BTreeSet<String>,
     /// A named run must fail if the prompt's limit would discard an attachment.
     inline_overflow: Option<String>,
     /// A bad Character selection is never silently omitted from a shot.
     character_error: Option<String>,
+    /// A required reference (e.g. `minimax-h3/edit` swap donor or `orbit`) was dropped by an enhanced plan.
+    reference_error: Option<String>,
     /// The first box named here whose file can't be had, and why: what a person put in is never left out of a run.
     lost: Option<(String, String)>,
     selected_looks: HashMap<usize, (String, bool)>,
@@ -223,10 +222,10 @@ impl<'a> Binder<'a> {
             text_edits: vec![],
             edited_keys: BTreeSet::new(),
             foreseen,
-            skip_direct_form_wrap: false,
             used_inline: BTreeSet::new(),
             inline_overflow: None,
             character_error: None,
+            reference_error: None,
             lost: None,
             selected_looks: HashMap::new(),
         }
@@ -319,29 +318,19 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
-    bind_with(call, false)
-}
-
-/// Bind `call` preserving full project-box `call.own` semantics (leftover fields, legacy toggles,
-/// `<self.N>`, deleted-box mention cleanup), but skipping Stage 2B direct-form wrapping
-/// (`PromptForm::Json` / `PromptForm::H3Sections`) so callers extracting the raw typed prompt
-/// (`compile_project_bundle`, `AskedPrompt.typed`) never receive pre-wrapped JSON or H3 sections.
-pub(crate) fn bind_raw(call: &Call) -> Result<Bound, Error> {
-    bind_with(call, true)
-}
-
-fn bind_with(call: &Call, skip_direct_form_wrap: bool) -> Result<Bound, Error> {
     if let Some(asset) = call.own.and_then(|i| call.doc.assets.get(i))
         && super::migrate::request_vocab::meaning_step(&asset.target, &asset.inputs).is_some_and(|step| step > call.doc.vocab)
     {
         return Err(Error::new(Kind::Unavailable, "request_migration_pending", "Reopen the project to finish upgrading its request fields."));
     }
     let mut binder = Binder::new(call, false);
-    binder.skip_direct_form_wrap = skip_direct_form_wrap;
     binder.scan_edited();
     binder.fields()?;
     if let Some(message) = binder.character_error {
         return Err(Error::new(Kind::Validation, "character_reference", message));
+    }
+    if let Some(message) = binder.reference_error {
+        return Err(Error::new(Kind::Validation, "reference_required", message));
     }
     if let Some((name, message)) = binder.lost {
         return Err(Error::new(Kind::NotFound, "file_missing", message).remedy(format!("Render {name} again, or take it out of {}.", call.name)));
@@ -659,33 +648,17 @@ pub(crate) fn available_assets_from_references(
         .collect()
 }
 
+/// Bind `call` preserving full project-box `call.own` semantics without synthetic wrapping
+/// (direct `bind` itself now preserves verbatim user words across all forms, matching RC).
+pub(crate) fn bind_raw(call: &Call) -> Result<Bound, Error> {
+    bind(call)
+}
+
 /// Target model's declared [`PromptForm`] (defaults to [`PromptForm::Words`]).
 pub(crate) fn prompt_form_for_package(package: &str) -> PromptForm {
     api::builtins::find(package)
         .and_then(|b| b.spec.prompting.form)
         .unwrap_or(PromptForm::Words)
-}
-
-/// Returns `true` for Workflow (1) single-image pure outpaint (`cr-584`) where the prompt text
-/// must stay blank/unwrapped so downstream `is_blank_edit_prompt` / `settle_pure_outpaint` stays `true`.
-pub(crate) fn is_blank_single_image_outpaint_refs(
-    edit_frame_val: Option<&Value>,
-    prompt_text: &str,
-    references: &[Value],
-) -> bool {
-    let Some(ef_val) = edit_frame_val else {
-        return false;
-    };
-    let Ok(Some(ef)) = strassen_media::edit_frame::EditFrame::from_value(ef_val) else {
-        return false;
-    };
-    ef.has_outpaint()
-        && references.len() == 1
-        && references[0]
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|k| k.eq_ignore_ascii_case("image"))
-        && strassen_media::edit_frame::is_blank_edit_prompt(prompt_text)
 }
 
 /// Returns the semantic human prompt for `call` with `<text_box>` mentions expanded cycle-safely,
@@ -1684,18 +1657,18 @@ impl<'a> Binder<'a> {
             nothing: vec![],
             missing_keys: BTreeSet::new(),
         };
-        let mut original_tokens = None;
+        let original_tokens = None;
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
 
         // Stage 3 unified path for enhanced prompts (`cl-1851`):
         // Original supplies the semantic allowlist of `available_assets`, while `call.enhanced`
         // supplies the `InvocationPlan` (`prompt`, optional `selected_references`/`omitted_references`,
-        // `pinned_references`). Stage 3 deterministically prunes omitted optional assets and expands
-        // semantic `<id>` / `<group>` tags into the target model's native labels — NEVER rejecting
-        // or discarding Qwen-4 rewrites via prose scraping!
+        // `pinned_references`). Stage 3 deterministically prunes omitted optional assets, enforces
+        // required minimums, expands semantic `<id>` / `<group>` tags into native labels, and
+        // deterministically grounds H3 `<Subject N>` sheet definitions.
         if let Some(original) = carried {
-            let _ = tokenize_prompt_mentions(original, &mut |inner| {
+            let orig_tokens = tokenize_prompt_mentions(original, &mut |inner| {
                 self.bind_prompt_mention(at, ptr, &takes, inner, true, &mut state)
             });
             let ep = self.call.enhanced;
@@ -1712,9 +1685,10 @@ impl<'a> Binder<'a> {
                     .collect::<Vec<_>>()
             });
 
-            // Strip any missing/deleted mentions recorded from Original AND normalize versioned
-            // aliases (e.g. `<hero.v1>` -> `<hero.1>`) so Stage 3 tag expansion matches canonical
-            // reference keys cleanly without touching native `<Picture N>` / `<imageN>` tags.
+            // Strip any missing/deleted mentions recorded from Original AND normalize author
+            // aliases (e.g. dotted-box `<hero.v1>` -> `<hero_v1>`, `<self.1>` -> `<Shot.1>`)
+            // to their bound canonical reference keys so Stage 3 tag expansion matches cleanly
+            // without touching native `<Picture N>` / `<imageN>` tags or character mentions.
             let cleaned_text = {
                 let missing_keys = &state.missing_keys;
                 let toks = tokenize_prompt_mentions(text, &mut |inner| {
@@ -1735,12 +1709,8 @@ impl<'a> Binder<'a> {
                     {
                         return PromptAction::Strip;
                     }
-                    if mention.version.is_some() {
-                        let canonical = format!(
-                            "<{}{}>",
-                            mention.written_prefix(),
-                            mention.spelled(resolved_name)
-                        );
+                    if let Some(found) = state.keys.keys().find(|k| canonical_media_key(k) == key) {
+                        let canonical = format!("<{}{found}>", mention.written_prefix());
                         if canonical != format!("<{inner}>") {
                             return PromptAction::Words(canonical);
                         }
@@ -1750,7 +1720,13 @@ impl<'a> Binder<'a> {
                 render_tokenized_prompt(toks, &HashMap::new())
             };
 
-            let bundle = PromptBundle {
+            let edit_mode = self
+                .call
+                .fields
+                .get("edit")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let mut bundle = PromptBundle {
                 human_prompt: original.to_owned(),
                 available_assets,
                 target_model: format!(
@@ -1761,8 +1737,13 @@ impl<'a> Binder<'a> {
                 prompt_form: form.kind(),
                 locked_params: BTreeMap::new(),
                 inferable_params: vec![],
-                ref_limits: RefLimits::for_callable(self.call.package, self.call.callable, Some(spec)),
-                edit_mode: None,
+                ref_limits: RefLimits::for_callable_with_edit_mode(
+                    self.call.package,
+                    self.call.callable,
+                    Some(spec),
+                    edit_mode.as_deref(),
+                ),
+                edit_mode,
                 negative_prompt: None,
                 aspect_ratio: None,
                 duration_s: None,
@@ -1770,6 +1751,7 @@ impl<'a> Binder<'a> {
                 hear_source_audio: None,
                 preserve_blank_edit: false,
             };
+            bundle.lock_required_single_reference();
             let plan = InvocationPlan {
                 references: plan_refs,
                 params: BTreeMap::new(),
@@ -1784,6 +1766,21 @@ impl<'a> Binder<'a> {
                 &request_map,
                 true,
             );
+
+            // Guard tools/edit modes that cannot run without their required reference(s)
+            // (e.g. `minimax-h3/edit` character_swap/head_swap/motion_transfer or `orbit`).
+            if let Some(min) = bundle.ref_limits.as_ref().and_then(|l| l.min_total)
+                && bundle.selectable_asset_ids().len() >= min
+                && bound_plan.references.len() < min
+            {
+                self.reference_error.get_or_insert_with(|| format!(
+                    "{}: {} requires at least {min} reference{}, but the enhanced prompt omitted all required references.",
+                    self.call.name,
+                    self.call.title,
+                    if min == 1 { "" } else { "s" }
+                ));
+                return Value::Null;
+            }
 
             // Record `left_out` warnings for any overflow references truncated by `spec.max`
             // inside Stage 3 (never refusing a valid Qwen-4 subset already pruned to `<= spec.max`).
@@ -1801,84 +1798,51 @@ impl<'a> Binder<'a> {
                 )
                 .is_some_and(|g| g.prompting.dialect == "six_section");
             if six_section {
-                if let Err(why) = api::canonical_prompt::six_section::check_budget(
-                    bound_plan
-                        .references
-                        .iter()
-                        .map(|r| r["type"].as_str().unwrap_or("")),
+                match state.ground_six_section_rewrite(
+                    &bound_plan.prompt_text,
+                    &mut bound_plan.references,
+                    self.video_plate().is_some(),
                 ) {
-                    self.character_error.get_or_insert_with(|| why.to_owned());
-                    return Value::Null;
-                }
-                let faces = state.face_only_subject_indices();
-                if !faces.is_empty() {
-                    // Replace only face-only subject definitions so a rewrite cannot invent
-                    // wardrobe/body traits on an explicit `<Face:Name>` binding, while never
-                    // discarding the rewrite itself (`cl-1851`).
-                    let editing = self.video_plate().is_some();
-                    let mut face_defs = Vec::new();
-                    let mut pic_num = 0usize;
-                    let mut pic_by_key = HashMap::new();
-                    for r in &bound_plan.references {
-                        if r["type"] == "image" {
-                            pic_num += 1;
-                            if let Some(k) = r["key"].as_str() {
-                                pic_by_key.insert(k.to_owned(), format!("<Picture {pic_num}>"));
-                            }
-                        }
+                    Err(why) => {
+                        self.character_error.get_or_insert_with(|| why.to_owned());
+                        return Value::Null;
                     }
-                    for &subj_idx in &faces {
-                        let subj = &state.characters[subj_idx - 1];
-                        let sem_face = format!("{}.face", subj.group);
-                        let pic = pic_by_key
-                            .get(&sem_face)
-                            .map(String::as_str)
-                            .unwrap_or("<Picture 1>");
-                        let mut def = format!(
-                            "<Subject {subj_idx}> is one person. Use {pic} for facial identity only. Show this person once, without the sheet layout."
+                    Ok(Some(grounded)) => {
+                        bound_plan.prompt_text = grounded;
+                    }
+                    Ok(None) => {
+                        // A face-only subject appeared on a multi-person or non-leading line in
+                        // `retention_analysis:`: never let it pull clothing/body details — fall
+                        // back cleanly to Original's deterministic six-section rendering.
+                        state.said.push(
+                            "The rewrite mixed a face-only Character retention line. Using the original prompt."
+                                .into(),
                         );
-                        if editing {
-                            def.push_str(" Keep this performer's original hair, body, clothing, expression and performance from the source video, except for changes requested by the editor.");
+                        labels::promote_edit(spec, &mut state.references);
+                        if let Err(why) = state.number_character_images() {
+                            self.character_error.get_or_insert_with(|| why.to_owned());
+                            return Value::Null;
                         }
-                        face_defs.push((subj_idx, def));
-                    }
-                    let mut rewritten_lines = Vec::new();
-                    let mut in_defs = false;
-                    for line in bound_plan.prompt_text.lines() {
-                        let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
-                        if trimmed.starts_with("subject_definitions:") {
-                            in_defs = true;
-                            rewritten_lines.push(line.to_owned());
-                            continue;
-                        }
-                        if [
-                            "summary:",
-                            "retention_analysis:",
-                            "detailed_description:",
-                            "integrated_multimodal_description:",
-                            "overall_soundscape:",
-                            "non_diegetic_music:",
-                        ]
-                        .iter()
-                        .any(|h| trimmed.starts_with(h))
-                        {
-                            in_defs = false;
-                        }
-                        if in_defs
-                            && let Some((_, def)) = face_defs
-                                .iter()
-                                .find(|(n, _)| trimmed.starts_with(&format!("<Subject {n}>")))
-                        {
-                            rewritten_lines.push(def.clone());
-                        } else {
-                            rewritten_lines.push(line.to_owned());
-                        }
-                    }
-                    bound_plan.prompt_text =
-                        api::canonical_prompt::six_section::sanitize_face_retention(
-                            &rewritten_lines.join("\n"),
-                            &faces,
+                        let label_by_key = labels::labels(
+                            spec,
+                            &self.call.callable.request,
+                            &self.request(),
+                            &state.references,
+                            &state.names,
+                            false,
                         );
+                        bound_plan.prompt_text = state.character_text(
+                            orig_tokens,
+                            None,
+                            label_by_key,
+                            true,
+                            spec.renders_description(),
+                            self.video_plate().is_some(),
+                        );
+                        bound_plan.references = std::mem::take(&mut state.references);
+                        bound_plan.selected_ids.clear();
+                        bound_plan.omitted_ids.clear();
+                    }
                 }
             }
 
@@ -1961,82 +1925,6 @@ impl<'a> Binder<'a> {
             if let Some(file) = r.get("file").and_then(Value::as_str) {
                 self.record_cut_slot(&format!("{ptr}/references/{idx}/file"), file);
             }
-        }
-
-        // Stage 2B -> Stage 3 universal direct-send template for project boxes (`own.is_some()`)
-        // on structured-form models (`Json` like Ideogram 4.6, `H3Sections` like MiniMax-H3)
-        // when enhancement is skipped (`cl-1851`). Direct `cozy run` (`own.is_none()`) runs Stage 2B
-        // once in `runs/mod.rs` guarded by `!ask.plain`.
-        if is_primary
-            && self.call.own.is_some()
-            && !self.foreseen
-            && !self.skip_direct_form_wrap
-            && form != PromptForm::Words
-        {
-            let preserve_blank_edit = is_blank_single_image_outpaint_refs(
-                self.call.fields.get(EDIT_FRAME_FIELD),
-                text,
-                &state.references,
-            );
-            let semantic_human = if state.characters.is_empty() {
-                let mut key_to_tag: HashMap<String, String> = HashMap::new();
-                for r in &state.references {
-                    if let Some(k) = r.get("key").and_then(Value::as_str) {
-                        key_to_tag.insert(k.to_owned(), format!("<{k}>"));
-                    }
-                }
-                render_tokenized_prompt(segments, &key_to_tag)
-            } else if six_section {
-                let label_by_key = labels::labels(spec, &self.call.callable.request, &self.request(), &state.references, &state.names, false);
-                state.character_text(segments, original_tokens.take(), label_by_key, true, spec.renders_description(), self.video_plate().is_some())
-            } else {
-                let mut key_to_tag = state.semantic_group_labels();
-                for r in &state.references {
-                    if let Some(k) = r.get("key").and_then(Value::as_str) {
-                        let sem = r.get("metadata")
-                            .and_then(|m| m.get("semantic_id"))
-                            .and_then(Value::as_str)
-                            .unwrap_or(k);
-                        key_to_tag.entry(k.to_owned()).or_insert_with(|| format!("<{sem}>"));
-                    }
-                }
-                render_tokenized_prompt(segments, &key_to_tag)
-            };
-
-            let available_assets = available_assets_from_references(&state.references, &[]);
-            let bundle = PromptBundle {
-                human_prompt: semantic_human,
-                available_assets,
-                target_model: format!(
-                    "{}/{}",
-                    self.call.package.trim().strip_prefix("_/").unwrap_or(self.call.package.trim()),
-                    self.call.callable.name
-                ),
-                prompt_form: form.kind(),
-                locked_params: BTreeMap::new(),
-                inferable_params: vec![],
-                ref_limits: RefLimits::for_callable(self.call.package, self.call.callable, Some(spec)),
-                edit_mode: None,
-                negative_prompt: None,
-                aspect_ratio: None,
-                duration_s: None,
-                generate_audio: None,
-                hear_source_audio: None,
-                preserve_blank_edit,
-            };
-            let direct_plan = compile_direct_plan(&bundle, form);
-            let request_map = self.request().as_object().cloned().unwrap_or_default();
-            let bound_plan = needs::bind_invocation_plan(
-                &bundle,
-                direct_plan,
-                self.call.callable,
-                Some(spec),
-                &request_map,
-                false,
-            );
-            state.said.into_iter().for_each(|line| self.warn(line));
-            self.nothing.extend(state.nothing);
-            return json!({"text": bound_plan.prompt_text, "references": bound_plan.references});
         }
 
         // 4. Compute each kept reference's rendered label once from `spec.labels` (xs-253).
@@ -3183,15 +3071,15 @@ mod tests {
         let bound = run(text, None, BTreeSet::new()).unwrap();
         let wire = &bound.payload["prompt"];
         let ordered = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
-        // Canonical sheet order (`cl-1851`): edit plate first, then each character's `body` before `face`.
-        assert_eq!(ordered, ['e','b','a','d','c'].map(|c| json!(hash(c))));
+        // Preserve RC sheet order: edit plate first, then each character's `face` before `body`.
+        assert_eq!(ordered, ['e','a','b','c','d'].map(|c| json!(hash(c))));
         let prompt = wire["text"].as_str().unwrap();
         assert!(prompt.contains("<Subject 1> greets <Subject 2>"), "{prompt}");
         assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
-        // Stage 3 (`cl-1851`) never discards rewrites via prose-scraping; character sheet pairs
-        // still follow edit promotion in canonical `body` before `face` order.
+        // Stage 3 (`cl-1851`) deterministically grounds `<Subject 1>` and `<Subject 2>` onto
+        // their exact `<Picture N>` sheets in RC `face` before `body` order even on rewrites.
         let rewritten = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
         let rewritten_refs = rewritten.payload["prompt"]["references"]
             .as_array()
@@ -3199,8 +3087,17 @@ mod tests {
             .iter()
             .map(|r| r["file"].clone())
             .collect::<Vec<_>>();
-        assert_eq!(rewritten_refs, ['e','b','a','d','c'].map(|c| json!(hash(c))));
-        assert_eq!(rewritten.payload["prompt"]["text"], json!("Two people in a park"));
+        assert_eq!(rewritten_refs, ['e','a','b','c','d'].map(|c| json!(hash(c))));
+        let rewritten_text = rewritten.payload["prompt"]["text"].as_str().unwrap();
+        assert!(rewritten_text.contains("Two people in a park"), "{rewritten_text}");
+        assert!(
+            rewritten_text.lines().any(|l| l.starts_with("<Subject 1> is one person.") && l.contains("facial features from <Picture 2>") && l.contains("build and clothing from <Picture 3>")),
+            "{rewritten_text}"
+        );
+        assert!(
+            rewritten_text.lines().any(|l| l.starts_with("<Subject 2> is one person.") && l.contains("facial features from <Picture 4>") && l.contains("build and clothing from <Picture 5>")),
+            "{rewritten_text}"
+        );
         assert_eq!(run("<plate> at dusk", None, BTreeSet::new()).unwrap().payload["prompt"]["text"], "<plate> at dusk");
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
@@ -3387,8 +3284,8 @@ mod tests {
             .iter()
             .map(|r| r["file"].clone())
             .collect();
-        // Edit plate (`a`), then Character `body` (`c`) before `face` (`b`), then `sophia` (`d`).
-        assert_eq!(h3_refs, ['a', 'c', 'b', 'd'].map(|c| json!(hash(c))));
+        // Edit plate (`a`), then Character `face` (`b`) before `body` (`c`), then `sophia` (`d`) (exact RC order).
+        assert_eq!(h3_refs, ['a', 'b', 'c', 'd'].map(|c| json!(hash(c))));
 
         // 2. Omitting Character's face sheet (`cl-1851` Qwen-4 reference judgement): Stage 3 prunes
         //    `Character.face` cleanly from downstream references and expands `<Character>` to ONLY
@@ -3461,7 +3358,8 @@ mod tests {
             .collect();
         assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
 
-        // 4. Ideogram 4.6 nested JSON object leaf expansion + Stage 2B direct-send wrapping!
+        // 4. Ideogram 4.6 direct-send preserves user words verbatim with only reference labels
+        //    expanded (no synthetic JSON wrapper when rewriter is off, matching RC).
         let ideo_builtin = api::builtins::find("ideogram-4-6").unwrap();
         let ideo_iface = ideo_builtin.interface();
         let ideo_callable = ideo_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -3483,13 +3381,15 @@ mod tests {
             enhanced: None,
         })
         .unwrap();
-        let ideo_json: Value = serde_json::from_str(
-            ideo_direct.payload["prompt"]["text"].as_str().unwrap(),
-        )
-        .expect("Ideogram direct-send must emit valid instruction_caption JSON");
-        assert_eq!(
-            ideo_json["instruction_caption"]["high_level_instruction"],
-            json!("image 1 and image 2 on a sunlit beach")
+        let ideo_text = ideo_direct.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            !ideo_text.trim_start().starts_with('{'),
+            "Ideogram direct-send must not wrap user words into JSON: {ideo_text}"
+        );
+        assert!(
+            ideo_text.contains("Use the facial features from image 1 and the build and clothing from image 2")
+                && ideo_text.ends_with("Character 1 on a sunlit beach"),
+            "unexpected direct Ideogram text: {ideo_text}"
         );
     }
 
@@ -3539,10 +3439,10 @@ mod tests {
             gone:&BTreeSet::new(),pickup:None,inline:&[],enhanced:None};
         let (_bundle, canonical) = crate::enhance::compile_project_bundle(&call, &[]).unwrap().unwrap();
         let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
-        // Plate (`d`), `<Face:Mara>` (`a`), then Liam `body` (`c`) before `face` (`b`) (`cl-1851`).
-        assert_eq!(media, ['d','a','c','b'].map(hash));
+        // Plate (`d`), `<Face:Mara>` (`a`), then Jay `face` (`b`) before `body` (`c`) (RC order).
+        assert_eq!(media, ['d','a','b','c'].map(hash));
         assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));
-        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> is one person from <Picture 2> and <Picture 3> in a blue shirt.\nsummary:\nWaving in daylight.\nretention_analysis:\n<Subject 1>: fully_preserved - stolen satin suit.\n<Subject 2>: keep green glasses.".into()),..Default::default()};
+        let rewrite = EnhancedPrompt {prompt:Some("subject_definitions:\n<Subject 1> from <Picture 1> wears a stolen dress.\n<Subject 2> from <Picture 2> and <Picture 3>.\nsummary:\nWaving in daylight.\nretention_analysis:\n<Subject 1>: fully_preserved - stolen satin suit.\n<Subject 2>: keep green glasses.".into()),..Default::default()};
         for enhanced in [None,Some(&rewrite)] {
             call.enhanced = enhanced;
             let result = bind(&call).unwrap();
@@ -3550,7 +3450,7 @@ mod tests {
             assert_eq!(result.payload["edit"],"character_swap");
             let wire = &result.payload["prompt"];
             let refs = wire["references"].as_array().unwrap();
-            assert_eq!(refs.iter().map(|r| r["file"].clone()).collect::<Vec<_>>(), ['a','c','b'].map(|c| json!(hash(c))));
+            assert_eq!(refs.iter().map(|r| r["file"].clone()).collect::<Vec<_>>(), ['a','b','c'].map(|c| json!(hash(c))));
             assert_eq!(refs[0]["metadata"]["scope"],"face");
             assert_eq!(refs[0]["description"],"");
             let prompt = wire["text"].as_str().unwrap();
@@ -5960,7 +5860,7 @@ mod tests {
         assert!(!bound_slot.payload.contains_key("last_frame"));
         assert_eq!(
             bound_slot.payload["prompt"]["text"],
-            json!("integrated_multimodal_description:\n[Shot 1] Camera pushes forward through mist.")
+            json!("Camera pushes forward through mist.")
         );
         assert!(
             bound_slot
@@ -6509,11 +6409,14 @@ mod tests {
         assert!(!h3_raw_text.contains("subject_definitions:"));
         assert!(h3_raw.warnings.iter().any(|w| w.contains("leftover_field")));
 
-        let h3_direct = bind(&h3_call).expect("direct bind must still apply Stage 2B wrapping");
+        // Direct send (`--no-enhance` / rewriter off) preserves verbatim user words with only
+        // reference labels expanded — zero H3Sections wrapping, matching RC.
+        let h3_direct = bind(&h3_call).expect("direct bind must preserve verbatim user words");
         let h3_direct_text = h3_direct.payload["prompt"]["text"].as_str().unwrap();
-        assert!(
-            h3_direct_text.starts_with("subject_definitions:\n- <self>: edit\n\ndetailed_description:\n[Shot 1] "),
-            "unexpected direct H3 text: {h3_direct_text}"
+        assert_eq!(
+            h3_direct_text,
+            "Continue from <self> walking past at dusk.",
+            "direct H3 send must not fabricate subject_definitions/[Shot 1]: {h3_direct_text}"
         );
 
         let h3_enhanced = EnhancedPrompt {
@@ -6530,7 +6433,8 @@ mod tests {
 
         // 2. FLUX.3 Klein (`generate` declares `negative_prompt`): verify deleted-box mention
         //    `<Fog>` in `negative_prompt` is stripped cleanly in both `PromptBundle` and
-        //    `CanonicalPrompt` (proving `call.own` is preserved, not switched to direct-run mode).
+        //    `CanonicalPrompt` (proving `call.own` is preserved, not switched to direct-run mode),
+        //    and direct send preserves user words with Klein's `image 1` label.
         let klein = api::builtins::find("flux.3-klein").unwrap();
         let klein_iface = klein.interface();
         let klein_gen = klein_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -6556,9 +6460,15 @@ mod tests {
             .expect("klein bundle compiled");
         assert_eq!(klein_bundle.negative_prompt.as_deref(), Some("Avoid and glare"));
         assert_eq!(klein_canon.negative_prompt.as_deref(), Some("Avoid and glare"));
+        let klein_direct = bind(&klein_call).expect("direct Klein bind must succeed");
+        assert_eq!(
+            klein_direct.payload["prompt"]["text"],
+            json!("Continue from image 1 walking past at dusk.")
+        );
 
-        // 3. Ideogram 4.6 (`PromptForm::Json`): `bind_raw` leaves `AskedPrompt.typed` as raw user
-        //    words instead of wrapping into `instruction_caption` JSON, while `bind` still wraps.
+        // 3. Ideogram 4.6 (`PromptForm::Json`): BOTH `bind_raw` and direct `bind` leave raw user
+        //    words unwrapped (zero `instruction_caption` JSON fabrication), while an enhanced JSON
+        //    prompt still binds cleanly and keeps `AskedPrompt.typed` unwrapped.
         let ideo = api::builtins::find("ideogram-4-6").unwrap();
         let ideo_iface = ideo.interface();
         let ideo_gen = ideo_iface.callables.iter().find(|c| c.name == "generate").unwrap();
@@ -6587,12 +6497,9 @@ mod tests {
         );
         assert_eq!(ideo_raw_text, "Continue from image 1 walking past at dusk.");
 
-        let ideo_direct = bind(&ideo_call).expect("direct Ideogram bind must Stage-2B wrap");
-        let ideo_json: Value =
-            serde_json::from_str(ideo_direct.payload["prompt"]["text"].as_str().unwrap())
-                .expect("direct Ideogram bind must emit valid JSON");
+        let ideo_direct = bind(&ideo_call).expect("direct Ideogram bind must preserve verbatim words");
         assert_eq!(
-            ideo_json["instruction_caption"]["high_level_instruction"],
+            ideo_direct.payload["prompt"]["text"],
             json!("Continue from image 1 walking past at dusk.")
         );
 
@@ -6614,5 +6521,452 @@ mod tests {
             Some("Continue from image 1 walking past at dusk."),
             "AskedPrompt.typed on Ideogram must stay unwrapped"
         );
+    }
+
+    #[test]
+    fn saved_pre_pr_rewrite_preserves_rc_face_before_body_sheet_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for c in ['a', 'b'] {
+            lock.files.insert(
+                hash(c),
+                folder::File {
+                    sha256: hash(c),
+                    path: format!("files/{c}.png"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "mara-id".into(),
+                    name: "Mara".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "character".into(),
+                            json!({
+                                "raws": [],
+                                "looks": [{
+                                    "id": "default",
+                                    "name": "Default",
+                                    "approved": "t1",
+                                    "takes": [{
+                                        "id": "t1",
+                                        "face": hash('a'),
+                                        "body": hash('b'),
+                                        "description": "linen workshop apron"
+                                    }]
+                                }]
+                            }),
+                        ),
+                    ],
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "Shot".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("tool".into(), json!("minimax-h3/generate")),
+                        ("prompt".into(), json!("<Mara> throws stoneware clay at a potter's wheel.")),
+                    ],
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+        let fields = doc.inputs_of(1);
+
+        // Pre-PR saved rewrite: holds native `<Picture 1>` (face) and `<Picture 2>` (body) with
+        // empty `selected_references` / `omitted_references`. Face and body MUST NOT swap!
+        let pre_pr_h3 = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n<Subject 1> uses <Picture 1> for face and <Picture 2> for body.\nsummary:\n[reference generation] <Subject 1> shapes a stoneware bowl.\ndetailed_description:\n[Shot 1] <Subject 1> centers clay calmly on a wooden wheel.".into()),
+            ..Default::default()
+        };
+        let h3 = api::builtins::find("minimax-h3").unwrap();
+        let h3_iface = h3.interface();
+        let h3_gen = h3_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let bound_h3 = bind(&Call {
+            name: "Shot",
+            tool: "minimax-h3/generate",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_gen,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&pre_pr_h3),
+        })
+        .unwrap();
+        let h3_refs: Vec<_> = bound_h3.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect();
+        assert_eq!(h3_refs, vec![json!(hash('a')), json!(hash('b'))], "face (`a`) must stay <Picture 1> and body (`b`) <Picture 2>");
+        let h3_text = bound_h3.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            h3_text.contains("Use the facial features from <Picture 1> and the build and clothing from <Picture 2>"),
+            "saved pre-PR H3 rewrite must bind <Picture 1> as face and <Picture 2> as body: {h3_text}"
+        );
+
+        // Pre-PR saved rewrite on MiniMax-H3-Image also preserves `<Picture 1>` = face, `<Picture 2>` = body.
+        let h3_img = api::builtins::find("minimax-h3-image").unwrap();
+        let h3_img_iface = h3_img.interface();
+        let h3_img_gen = h3_img_iface.callables.iter().find(|c| c.name == "generate").unwrap();
+        let pre_pr_img = EnhancedPrompt {
+            prompt: Some("The woman shown in <Picture 1> (face) and <Picture 2> (body) is <Subject 1>. The target image shows <Subject 1> shaping clay in morning sunlight.".into()),
+            ..Default::default()
+        };
+        let bound_img = bind(&Call {
+            name: "Shot",
+            tool: "minimax-h3-image/generate",
+            package: h3_img.package,
+            title: h3_img.spec.title,
+            callable: h3_img_gen,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(1),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&pre_pr_img),
+        })
+        .unwrap();
+        let img_refs: Vec<_> = bound_img.payload["prompt"]["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["file"].clone())
+            .collect();
+        assert_eq!(img_refs, vec![json!(hash('a')), json!(hash('b'))]);
+        assert_eq!(bound_img.payload["prompt"]["text"], json!(pre_pr_img.prompt.unwrap()));
+    }
+
+    #[test]
+    fn six_section_rewrite_grounds_two_characters_against_sheet_mixup_and_face_only_multi_person_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for (c, ext) in [('a', "png"), ('b', "png"), ('c', "png"), ('d', "mp4")] {
+            lock.files.insert(
+                hash(c),
+                folder::File {
+                    sha256: hash(c),
+                    path: format!("files/{c}.{ext}"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "mara-id".into(),
+                    name: "Mara".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "character".into(),
+                            json!({
+                                "raws": [],
+                                "looks": [{
+                                    "id": "default",
+                                    "name": "Default",
+                                    "approved": "t1",
+                                    "takes": [{"id": "t1", "face": hash('a'), "body": hash('b'), "description": "crimson wool cloak"}]
+                                }]
+                            }),
+                        ),
+                    ],
+                },
+                Boxed {
+                    id: "jay-id".into(),
+                    name: "Jay".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "character".into(),
+                            json!({
+                                "raws": [],
+                                "looks": [{
+                                    "id": "default",
+                                    "name": "Default",
+                                    "approved": "t2",
+                                    "takes": [{"id": "t2", "face": hash('b'), "body": hash('c'), "description": "slate chore jacket"}]
+                                }]
+                            }),
+                        ),
+                    ],
+                },
+                Boxed {
+                    id: "vid-id".into(),
+                    name: "Clip".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("approved".into(), json!("d".repeat(64))),
+                    ],
+                },
+                Boxed {
+                    id: "shot-id".into(),
+                    name: "Shot".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("tool".into(), json!("minimax-h3/edit")),
+                        ("edit".into(), json!("character_swap")),
+                        ("prompt".into(), json!("<Edit:Clip> Swap <Face:Mara> beside <Jay> in the courtyard.")),
+                    ],
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let stand = doc.stand(&lock);
+        let gone = BTreeSet::new();
+        let fields = doc.inputs_of(3);
+        let h3 = api::builtins::find("minimax-h3").unwrap();
+        let h3_iface = h3.interface();
+        let h3_edit = h3_iface.callables.iter().find(|c| c.name == "edit").unwrap();
+        let base_call = Call {
+            name: "Shot",
+            tool: "minimax-h3/edit",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_edit,
+            fields: &fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(3),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+
+        // 1. A Qwen-4 rewrite that tries to mix Mara's and Jay's sheets in `subject_definitions:`
+        //    is deterministically overwritten with exact per-character `<Subject N>` definitions!
+        let mixup = EnhancedPrompt {
+            prompt: Some("subject_definitions:\nThe person in <Mara.face> and <Jay.body> is <Subject 1>.\n<Subject 2> uses <Jay.face> and <Mara.face>.\n\nsummary:\n[video editing] <Subject 1> greets <Subject 2> in the courtyard.\n\nretention_analysis:\n<Subject 1>: fully_preserved - crimson wool cloak.\n<Subject 2>: partially_preserved - slate chore jacket.\n\ndetailed_description:\n[Shot 1] <Subject 1> nods toward <Subject 2>.".into()),
+            selected_references: vec!["Mara.face".into(), "Jay.face".into(), "Jay.body".into()],
+            ..Default::default()
+        };
+        let grounded = bind(&Call { enhanced: Some(&mixup), ..base_call }).unwrap();
+        let text = grounded.payload["prompt"]["text"].as_str().unwrap();
+        let defs_section = text.split("summary:").next().unwrap();
+        assert!(
+            defs_section.contains("<Subject 1> is one person. Use <Picture 1> for facial identity only."),
+            "Subject 1 must bind ONLY <Picture 1> (face-only): {defs_section}"
+        );
+        assert!(
+            defs_section.contains("<Subject 2> is one person. Use the facial features from <Picture 2> and the build and clothing from <Picture 3>. Show the person once, without the sheet layout. slate chore jacket"),
+            "Subject 2 must bind ONLY <Picture 2> (face) and <Picture 3> (body): {defs_section}"
+        );
+        assert!(
+            !defs_section.contains("The person in") && !defs_section.contains("<Subject 2> uses"),
+            "model-written mixed subject lines must be stripped completely: {defs_section}"
+        );
+        assert!(!text.contains("crimson wool cloak"), "face-only Subject 1 must never leak wardrobe: {text}");
+        assert!(text.contains("<Subject 1>: partially_preserved - keep the facial identity only."), "{text}");
+
+        // 2. A rewrite that puts face-only `<Subject 1>` onto a multi-person clothing line inside
+        //    `retention_analysis:` MUST NEVER let `<Subject 1>` pull clothes/body details from it.
+        let mixed_retention = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n<Subject 1> is <Mara.face>.\n<Subject 2> is <Jay>.\n\nsummary:\n[video editing] Walk.\n\nretention_analysis:\n<Subject 1> and <Subject 2>: fully_preserved - keep their stolen velvet coats.\n\ndetailed_description:\n[Shot 1] Both walk forward.".into()),
+            selected_references: vec!["Mara.face".into(), "Jay.face".into(), "Jay.body".into()],
+            ..Default::default()
+        };
+        let safe = bind(&Call { enhanced: Some(&mixed_retention), ..base_call }).unwrap();
+        let safe_text = safe.payload["prompt"]["text"].as_str().unwrap();
+        assert!(
+            !safe_text.contains("stolen velvet coats"),
+            "face-only subject must never pull clothes from a multi-person retention line: {safe_text}"
+        );
+        assert!(
+            safe_text.contains("<Subject 1>: partially_preserved - keep the facial identity only."),
+            "fallback must enforce clean face-only retention: {safe_text}"
+        );
+        assert!(
+            safe.warnings.iter().any(|w| w.contains("face-only Character retention")),
+            "expected warning on mixed face-only retention fallback: {:?}",
+            safe.warnings
+        );
+    }
+
+    #[test]
+    fn character_swap_edit_guards_required_reference_against_omission() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let mut lock = Lock::default();
+        for (c, ext) in [('a', "png"), ('b', "png"), ('c', "mp4")] {
+            lock.files.insert(
+                hash(c),
+                folder::File {
+                    sha256: hash(c),
+                    path: format!("files/{c}.{ext}"),
+                    here: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "donor-id".into(),
+                    name: "Donor".into(),
+                    at: None,
+                    fields: vec![("node_kind".into(), json!("image"))],
+                },
+                Boxed {
+                    id: "jay-id".into(),
+                    name: "Jay".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("image")),
+                        (
+                            "character".into(),
+                            json!({
+                                "raws": [],
+                                "looks": [{
+                                    "id": "default",
+                                    "name": "Default",
+                                    "approved": "t1",
+                                    "takes": [{"id": "t1", "face": hash('a'), "body": hash('b'), "description": "indigo jacket"}]
+                                }]
+                            }),
+                        ),
+                    ],
+                },
+                Boxed {
+                    id: "clip-id".into(),
+                    name: "Clip".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("approved".into(), json!("c".repeat(64))),
+                    ],
+                },
+                Boxed {
+                    id: "swap-single".into(),
+                    name: "SwapSingle".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("tool".into(), json!("minimax-h3/edit")),
+                        ("edit".into(), json!("character_swap")),
+                        ("prompt".into(), json!("<Edit:Clip> Replace dancer with <Donor>")),
+                    ],
+                },
+                Boxed {
+                    id: "swap-char".into(),
+                    name: "SwapChar".into(),
+                    at: None,
+                    fields: vec![
+                        ("node_kind".into(), json!("video")),
+                        ("tool".into(), json!("minimax-h3/edit")),
+                        ("edit".into(), json!("character_swap")),
+                        ("prompt".into(), json!("<Edit:Clip> Replace dancer with <Jay>")),
+                    ],
+                },
+            ],
+        };
+        let doc = Doc::of(&Folder::at(dir.path()), &written, &lock).unwrap();
+        let mut stand = doc.stand(&lock);
+        stand[0].files = Some(Files::from([("image".into(), hash('a'))]));
+        let gone = BTreeSet::new();
+        let h3 = api::builtins::find("minimax-h3").unwrap();
+        let h3_iface = h3.interface();
+        let h3_edit = h3_iface.callables.iter().find(|c| c.name == "edit").unwrap();
+
+        // 1. Single swap donor reference is automatically pinned (`locked_include = true`) in
+        //    `PromptBundle` and kept by Stage 3 even if an enhanced prompt tries to omit it!
+        let single_fields = doc.inputs_of(3);
+        let single_call = Call {
+            name: "SwapSingle",
+            tool: "minimax-h3/edit",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_edit,
+            fields: &single_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(3),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: None,
+        };
+        let (bundle, _) = crate::enhance::compile_project_bundle(&single_call, &[])
+            .unwrap()
+            .unwrap();
+        assert_eq!(bundle.ref_limits.as_ref().and_then(|l| l.min_total), Some(1));
+        let donor_asset = bundle.find_asset("Donor").expect("Donor in bundle");
+        assert!(donor_asset.locked_include, "sole swap donor must be pinned so Qwen-4 cannot drop it");
+        let omit_donor = EnhancedPrompt {
+            prompt: Some("subject_definitions:\n- <Donor>: dancer\ndetailed_description:\n[Shot 1] <Donor> dances.".into()),
+            selected_references: vec![],
+            omitted_references: vec!["Donor".into()],
+            ..Default::default()
+        };
+        let bound_single = bind(&Call { enhanced: Some(&omit_donor), ..single_call }).unwrap();
+        assert_eq!(
+            bound_single.payload["prompt"]["references"].as_array().unwrap().len(),
+            1,
+            "sole required swap donor must not be dropped"
+        );
+
+        // 2. Multi-sheet character on `character_swap`: omitting ALL sheets (`[]`) is refused
+        //    cleanly with `reference_required` before starting a run!
+        let char_fields = doc.inputs_of(4);
+        let omit_all = EnhancedPrompt {
+            prompt: Some("integrated_multimodal_description:\n[Shot 1] Someone dances.".into()),
+            selected_references: vec![],
+            omitted_references: vec!["Jay.face".into(), "Jay.body".into()],
+            ..Default::default()
+        };
+        let err = bind(&Call {
+            name: "SwapChar",
+            tool: "minimax-h3/edit",
+            package: h3.package,
+            title: h3.spec.title,
+            callable: h3_edit,
+            fields: &char_fields,
+            reserved: &[],
+            doc: &doc,
+            own: Some(4),
+            lock: &lock,
+            stand: &stand,
+            gone: &gone,
+            pickup: None,
+            inline: &[],
+            enhanced: Some(&omit_all),
+        })
+        .expect_err("character_swap with all swap references omitted must be refused");
+        assert_eq!(err.code, "reference_required");
     }
 }

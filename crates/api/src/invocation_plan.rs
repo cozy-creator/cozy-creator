@@ -107,9 +107,12 @@ impl AssetRole {
     }
 }
 
-/// Model reference modality caps enforced across Stage 2A (grammar/retry) and Stage 3 (binding).
+/// Model reference modality caps and required minimums enforced across Stage 2A (grammar/retry)
+/// and Stage 3 (binding).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_total: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_images: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,16 +123,46 @@ pub struct RefLimits {
     pub max_total: Option<usize>,
 }
 
+/// Whether `edit_mode` on `minimax-h3/edit` requires at least one donor/subject reference image
+/// in `prompt.references` (never runnable with 0 references).
+pub fn edit_mode_requires_reference(edit_mode: Option<&str>) -> bool {
+    edit_mode.is_some_and(|mode| {
+        matches!(
+            mode.trim().to_ascii_lowercase().replace('-', "_").as_str(),
+            "character_swap" | "body_swap" | "head_swap" | "motion_transfer"
+        )
+    })
+}
+
 impl RefLimits {
     /// Derive the effective reference modality limits for `(package, callable, prompt_spec)`.
     pub fn for_callable(
         package: &str,
-        _callable: &Callable,
+        callable: &Callable,
         prompt_spec: Option<&PromptSpec>,
     ) -> Option<Self> {
+        Self::for_callable_with_edit_mode(package, callable, prompt_spec, None)
+    }
+
+    /// Derive the effective reference modality limits including edit-mode minimum requirements
+    /// (e.g. `minimax-h3/edit` `character_swap`/`head_swap`/`motion_transfer` and `orbit` `min: 1`).
+    pub fn for_callable_with_edit_mode(
+        package: &str,
+        callable: &Callable,
+        prompt_spec: Option<&PromptSpec>,
+        edit_mode: Option<&str>,
+    ) -> Option<Self> {
         let short = package.trim().strip_prefix("_/").unwrap_or(package.trim());
-        if short == "minimax-h3" {
+        let mut min_total = prompt_spec.and_then(|s| s.min).filter(|&m| m > 0);
+        if short == "minimax-h3"
+            && callable.name == "edit"
+            && edit_mode_requires_reference(edit_mode)
+        {
+            min_total = Some(min_total.unwrap_or(1).max(1));
+        }
+        if short == "minimax-h3" && callable.name != "orbit" {
             return Some(Self {
+                min_total,
                 max_images: Some(six_section::H3_MAX_IMAGE_REFERENCES),
                 max_videos: Some(six_section::H3_MAX_VIDEO_REFERENCES),
                 max_audios: Some(six_section::H3_MAX_AUDIO_REFERENCES),
@@ -141,10 +174,16 @@ impl RefLimits {
         let max_images = max_total.filter(|_| kinds.iter().any(|k| k == "image"));
         let max_videos = max_total.filter(|_| kinds.iter().any(|k| k == "video"));
         let max_audios = max_total.filter(|_| kinds.iter().any(|k| k == "audio"));
-        if max_total.is_none() && max_images.is_none() && max_videos.is_none() && max_audios.is_none() {
+        if min_total.is_none()
+            && max_total.is_none()
+            && max_images.is_none()
+            && max_videos.is_none()
+            && max_audios.is_none()
+        {
             return None;
         }
         Some(Self {
+            min_total,
             max_images,
             max_videos,
             max_audios,
@@ -152,8 +191,18 @@ impl RefLimits {
         })
     }
 
-    /// Validate selected prompt references against these modality caps.
+    /// Validate selected prompt references against these modality caps and required minimums.
     pub fn validate(&self, selected: &[&AvailableAsset]) -> Result<(), String> {
+        self.validate_with_available(selected, usize::MAX)
+    }
+
+    /// Validate selected prompt references against modality caps, enforcing `min_total` whenever
+    /// at least `min_total` selectable assets were offered in `available_assets`.
+    pub fn validate_with_available(
+        &self,
+        selected: &[&AvailableAsset],
+        available_selectable: usize,
+    ) -> Result<(), String> {
         let (mut images, mut videos, mut audios, mut total) = (0usize, 0usize, 0usize, 0usize);
         for asset in selected {
             if asset.slot_only {
@@ -166,6 +215,15 @@ impl RefLimits {
                 "audio" => audios += 1,
                 _ => {}
             }
+        }
+        if let Some(min) = self.min_total
+            && available_selectable >= min
+            && total < min
+        {
+            return Err(format!(
+                "selected {total} reference{}, below required minimum of {min}",
+                if total == 1 { "" } else { "s" }
+            ));
         }
         if let Some(max) = self.max_images
             && images > max
@@ -245,8 +303,8 @@ pub struct PromptBundle {
     /// Raw human prompt preserving semantic mentions (`<ashlyn>`, `<Edit:Photo>`), NOT yet
     /// rewritten to raw `"image 1"` / `"<Picture 1>"` slot strings.
     pub human_prompt: String,
-    /// All assets Qwen-4 may view and choose from (ordered deterministically; Characters emit
-    /// `body` before `face`).
+    /// All assets Qwen-4 may view and choose from (ordered deterministically; Characters preserve
+    /// RC's `face` before `body` order).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_assets: Vec<AvailableAsset>,
     /// Target model identifier (`"ideogram-4-6/generate"`, `"flux.3-klein/image"`, etc.).
@@ -358,6 +416,28 @@ impl PromptBundle {
         self.available_assets
             .iter()
             .any(|a| a.is_selectable_reference() && (a.locked_edit || a.locked_include))
+    }
+
+    /// When a tool or edit mode requires at least `min_total >= 1` prompt references (e.g.
+    /// `minimax-h3/edit` `character_swap`/`head_swap`/`motion_transfer`, or `orbit` `min: 1`)
+    /// and the bundle offers strictly 1 selectable reference, pin `locked_include = true` on that
+    /// sole reference so Qwen-4 cannot drop it.
+    pub fn lock_required_single_reference(&mut self) {
+        let Some(min) = self.ref_limits.as_ref().and_then(|l| l.min_total) else {
+            return;
+        };
+        if min == 0 {
+            return;
+        }
+        let selectable: Vec<usize> = self
+            .available_assets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.is_selectable_reference().then_some(i))
+            .collect();
+        if selectable.len() == 1 {
+            self.available_assets[selectable[0]].locked_include = true;
+        }
     }
 }
 
@@ -652,10 +732,15 @@ pub fn resolve_plan_references<'a>(
         .collect();
 
     let selected_assets_only: Vec<&AvailableAsset> = selected.iter().map(|(a, _)| *a).collect();
+    let available_selectable = bundle.selectable_asset_ids().len();
     let exceeded_limits = bundle
         .ref_limits
         .as_ref()
-        .and_then(|limits| limits.validate(&selected_assets_only).err());
+        .and_then(|limits| {
+            limits
+                .validate_with_available(&selected_assets_only, available_selectable)
+                .err()
+        });
 
     ResolvedReferences {
         selected,
@@ -664,6 +749,38 @@ pub fn resolve_plan_references<'a>(
         unknown_ids,
         exceeded_limits,
     }
+}
+
+/// Returns every selected asset whose semantic `<id>` (or parent `<group>`) is missing from
+/// `body`. Used by Stage 2A to verify Qwen-4 actually cited every reference it chose in
+/// `plan.references` (and retry with the exact missing tag(s) if any were omitted).
+pub fn missing_selected_tags(selected: &[&AvailableAsset], body: &PromptBody) -> Vec<String> {
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let cited_keys: BTreeSet<String> = collect_cited_tags(body)
+        .into_iter()
+        .map(|raw| asset_key(strip_semantic_prefix(&raw)))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut missing = Vec::new();
+    for asset in selected {
+        if !asset.is_selectable_reference() {
+            continue;
+        }
+        let id_cited = cited_keys.contains(&asset_key(&asset.id));
+        let group_cited = asset
+            .group
+            .as_deref()
+            .is_some_and(|g| cited_keys.contains(&asset_key(g)));
+        if !id_cited && !group_cited {
+            let tag = format!("<{}>", asset.id);
+            if !missing.contains(&tag) {
+                missing.push(tag);
+            }
+        }
+    }
+    missing
 }
 
 fn join_labels_naturally(labels: &[String]) -> String {
@@ -813,7 +930,7 @@ mod tests {
 
     fn sample_character_bundle() -> PromptBundle {
         PromptBundle {
-            human_prompt: "<ashlyn> as 3 individual women on a beach in unique bikinis".into(),
+            human_prompt: "<ashlyn> walking along a sunlit cedar boardwalk".into(),
             available_assets: vec![
                 AvailableAsset {
                     id: "ashlyn.body".into(),
@@ -849,6 +966,7 @@ mod tests {
             locked_params: BTreeMap::new(),
             inferable_params: vec![],
             ref_limits: Some(RefLimits {
+                min_total: None,
                 max_images: Some(10),
                 max_videos: None,
                 max_audios: None,
@@ -1149,5 +1267,49 @@ mod tests {
         expand_semantic_tags(&mut omitted_body, &bundle, &[], &HashMap::new());
         assert!(!omitted_body.as_text().unwrap().contains("<plate>"));
         assert!(omitted_body.as_text().unwrap().contains("Plate"));
+    }
+
+    #[test]
+    fn missing_selected_tags_and_required_min_total_enforce_semantic_grounding() {
+        let mut bundle = sample_character_bundle();
+        let both: Vec<&AvailableAsset> = bundle.available_assets.iter().collect();
+        // `<ashlyn>` covers both `ashlyn.body` and `ashlyn.face`.
+        assert!(
+            missing_selected_tags(&both, &PromptBody::Text("<ashlyn> walks by the pier.".into()))
+                .is_empty()
+        );
+        // Citing only `<ashlyn.body>` while selecting both reports `<ashlyn.face>` missing.
+        assert_eq!(
+            missing_selected_tags(&both, &PromptBody::Text("Rear view of <ashlyn.body>.".into())),
+            vec!["<ashlyn.face>"]
+        );
+
+        // Required minimum reference check rejects empty selection when selectable assets exist.
+        bundle.ref_limits = Some(RefLimits {
+            min_total: Some(1),
+            max_images: Some(9),
+            max_videos: Some(3),
+            max_audios: Some(3),
+            max_total: Some(12),
+        });
+        let empty = resolve_plan_references(
+            &bundle,
+            Some(&[]),
+            &PromptBody::Text("Empty street.".into()),
+        );
+        assert!(
+            empty
+                .exceeded_limits
+                .as_deref()
+                .is_some_and(|e| e.contains("below required minimum of 1")),
+            "expected min_total violation, got: {:?}",
+            empty.exceeded_limits
+        );
+
+        // Sole selectable reference gets locked when min_total >= 1.
+        bundle.available_assets.truncate(1);
+        assert!(!bundle.available_assets[0].locked_include);
+        bundle.lock_required_single_reference();
+        assert!(bundle.available_assets[0].locked_include);
     }
 }

@@ -2,7 +2,7 @@
 //! direct-send template compiler (`cl-1851`).
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::h3_sections::parse_section_line;
 
@@ -196,88 +196,17 @@ impl PromptForm {
         matches!(self, Self::Json { .. })
     }
 
-    /// Universal Stage 2B direct-send compiler (`cl-1851`): deterministically wraps a raw human
-    /// prompt into this model's declared [`PromptForm`] with zero LLM calls.
-    ///
-    /// Guards:
-    /// 1. `preserve_blank_edit` (`cr-584`): leaves single-image pure-outpaint blank prompts
-    ///    unwrapped so downstream `settle_pure_outpaint` / `is_blank_edit_prompt` stays `true`.
-    /// 2. Already-formatted passthrough: if `human_prompt` already satisfies this `PromptForm`,
-    ///    passes it through untouched without double-wrapping.
+    /// Universal Stage 2B direct-send compiler (`cl-1851`): passes the user's raw prompt words
+    /// through verbatim with zero LLM calls and zero synthetic JSON or H3-section wrapping
+    /// (reference names are expanded strictly to the model's labels by Stage 3, matching RC).
     pub fn render_direct(
         self,
         human_prompt: &str,
-        selected: &[DirectRef<'_>],
-        preserve_blank_edit: bool,
+        _selected: &[DirectRef<'_>],
+        _preserve_blank_edit: bool,
     ) -> PromptBody {
-        let trimmed = human_prompt.trim();
-        if preserve_blank_edit || trimmed.is_empty() {
-            return PromptBody::Text(human_prompt.to_owned());
-        }
-        let with_media = !selected.is_empty();
-        match self {
-            Self::Words => PromptBody::Text(human_prompt.to_owned()),
-            Self::Json { .. } => {
-                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed)
-                    && self.missed_by_json_object(&map, with_media).is_none()
-                {
-                    return PromptBody::JsonObject(map);
-                }
-                let mut obj = Map::new();
-                if !with_media {
-                    obj.insert(
-                        "high_level_description".into(),
-                        Value::String(trimmed.to_owned()),
-                    );
-                    obj.insert(
-                        "compositional_deconstruction".into(),
-                        json!({
-                            "background": "",
-                            "elements": []
-                        }),
-                    );
-                } else {
-                    obj.insert(
-                        "instruction_caption".into(),
-                        json!({
-                            "high_level_instruction": trimmed,
-                            "content_change_instructions": [
-                                { "type": "general_edits", "desc": trimmed }
-                            ],
-                            "content_that_stay_the_same": [],
-                            "style_change_instructions": [],
-                            "style_that_stay_the_same": []
-                        }),
-                    );
-                }
-                PromptBody::JsonObject(obj)
-            }
-            Self::H3Sections => {
-                if trimmed.lines().any(|l| parse_section_line(l).is_some()) {
-                    return PromptBody::Text(human_prompt.to_owned());
-                }
-                let shot = if trimmed.starts_with("[Shot ") {
-                    trimmed.to_owned()
-                } else {
-                    format!("[Shot 1] {trimmed}")
-                };
-                if !with_media {
-                    PromptBody::Text(format!("integrated_multimodal_description:\n{shot}"))
-                } else {
-                    let mut out = String::from("subject_definitions:\n");
-                    for item in selected {
-                        let desc = item
-                            .description
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or(item.role);
-                        out.push_str(&format!("- <{}>: {desc}\n", item.id));
-                    }
-                    out.push_str(&format!("\ndetailed_description:\n{shot}"));
-                    PromptBody::Text(out)
-                }
-            }
-        }
+        let _ = self;
+        PromptBody::Text(human_prompt.to_owned())
     }
 
     /// `prompt` with the brackets at its end put right: Qwen4 now and then closes one too few or one too many there, after a text that's
@@ -370,92 +299,51 @@ mod tests {
     };
 
     #[test]
-    fn render_direct_compiles_all_three_prompt_forms_and_respects_guards() {
-        // 1. Words passes through unchanged.
+    fn render_direct_preserves_verbatim_user_words_across_all_three_prompt_forms() {
+        // 1. Words passes through verbatim.
         assert_eq!(
             PromptForm::Words.render_direct("a red fox in snow", &[], false),
             PromptBody::Text("a red fox in snow".into())
         );
 
-        // 2. Json T2I wraps into Ideogram text_to_image_v1 schema.
-        let t2i = IDEOGRAM.render_direct("a red fox in snow", &[], false);
-        assert!(IDEOGRAM.missed_by_body(&t2i, false).is_none());
-        let t2i_obj = t2i.as_json_object().expect("json object");
-        assert_eq!(t2i_obj["high_level_description"], json!("a red fox in snow"));
+        // 2. Json T2I & I2I preserve user words verbatim (no synthetic JSON wrapper when rewriter is off).
         assert_eq!(
-            t2i_obj["compositional_deconstruction"],
-            json!({"background": "", "elements": []})
+            IDEOGRAM.render_direct("a red fox in snow", &[], false),
+            PromptBody::Text("a red fox in snow".into())
         );
-
-        // 3. Json I2I wraps into Ideogram image_to_image_v1 schema.
         let refs = [DirectRef {
             id: "ashlyn.body",
             kind: "image",
             role: "character_body",
             description: Some("Full body sheet"),
         }];
-        let i2i = IDEOGRAM.render_direct("put <ashlyn> on a beach", &refs, false);
-        assert!(IDEOGRAM.missed_by_body(&i2i, true).is_none());
-        let i2i_obj = i2i.as_json_object().expect("json object");
         assert_eq!(
-            i2i_obj["instruction_caption"]["high_level_instruction"],
-            json!("put <ashlyn> on a beach")
+            IDEOGRAM.render_direct("put <ashlyn> on a beach", &refs, false),
+            PromptBody::Text("put <ashlyn> on a beach".into())
         );
-
-        // 4. Blank pure-outpaint edit stays unwrapped (`cr-584`).
-        let blank_outpaint = IDEOGRAM.render_direct("<edit:hold>", &refs, true);
-        assert_eq!(blank_outpaint, PromptBody::Text("<edit:hold>".into()));
-
-        // 5. Already-formatted Ideogram JSON passes through without double wrapping.
+        assert_eq!(
+            IDEOGRAM.render_direct("<edit:hold>", &refs, true),
+            PromptBody::Text("<edit:hold>".into())
+        );
         let pre_json = r#"{"high_level_description":"A poster","compositional_deconstruction":{"background":"Red","elements":[]}}"#;
-        let passed = IDEOGRAM.render_direct(pre_json, &[], false);
-        assert!(IDEOGRAM.missed_by_body(&passed, false).is_none());
         assert_eq!(
-            passed.as_json_object().unwrap()["high_level_description"],
-            json!("A poster")
+            IDEOGRAM.render_direct(pre_json, &[], false),
+            PromptBody::Text(pre_json.into())
         );
 
-        // 6. H3Sections T2V and Ref2V wrap with canonical headers (`subject_definitions:`).
-        let h3_t2v = PromptForm::H3Sections.render_direct("a train crosses a bridge", &[], false);
-        assert!(PromptForm::H3Sections.missed_by_body(&h3_t2v, false).is_none());
+        // 3. H3Sections T2V & Ref2V preserve user words verbatim (no synthetic subject_definitions/[Shot 1] wrapper).
         assert_eq!(
-            h3_t2v.as_text().unwrap(),
-            "integrated_multimodal_description:\n[Shot 1] a train crosses a bridge"
+            PromptForm::H3Sections.render_direct("a train crosses a bridge", &[], false),
+            PromptBody::Text("a train crosses a bridge".into())
         );
-
-        let h3_ref = PromptForm::H3Sections.render_direct("<ashlyn> walks on sand", &refs, false);
-        assert!(PromptForm::H3Sections.missed_by_body(&h3_ref, true).is_none());
-        let h3_text = h3_ref.as_text().unwrap();
-        assert!(h3_text.starts_with("subject_definitions:\n- <ashlyn.body>: Full body sheet\n"));
-        assert!(h3_text.contains("\ndetailed_description:\n[Shot 1] <ashlyn> walks on sand"));
-
-        // 7. Already-formatted H3 sections pass through unchanged.
+        assert_eq!(
+            PromptForm::H3Sections.render_direct("<ashlyn> walks on sand", &refs, false),
+            PromptBody::Text("<ashlyn> walks on sand".into())
+        );
         let pre_h3 = "subject_definitions:\n<Subject 1>\n\ndetailed_description:\n[Shot 1] Walk.";
         assert_eq!(
             PromptForm::H3Sections.render_direct(pre_h3, &refs, false),
             PromptBody::Text(pre_h3.into())
-        );
-
-        // 8. Partial H3 section prompts (e.g. starting with `subject_definitions:` or `summary:`
-        // without `detailed_description:`) pass through untouched without double-wrapping.
-        let partial_summary = "summary:\nA hero walks down a sunlit street.";
-        assert_eq!(
-            PromptForm::H3Sections.render_direct(partial_summary, &[], false),
-            PromptBody::Text(partial_summary.into())
-        );
-        assert_eq!(
-            PromptForm::H3Sections.render_direct(partial_summary, &refs, false),
-            PromptBody::Text(partial_summary.into())
-        );
-        let partial_subjects = "subject_definitions:\n<Subject 1> is <Picture 1>.\n\nsummary:\nWalks.";
-        assert_eq!(
-            PromptForm::H3Sections.render_direct(partial_subjects, &refs, false),
-            PromptBody::Text(partial_subjects.into())
-        );
-        let bracket_summary = "[summary] A train crosses a bridge.";
-        assert_eq!(
-            PromptForm::H3Sections.render_direct(bracket_summary, &[], false),
-            PromptBody::Text(bracket_summary.into())
         );
     }
 }
