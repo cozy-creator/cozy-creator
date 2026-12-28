@@ -38,7 +38,11 @@ export function shotButton(plan: VideoPlanV2, shotId: string, will: WillMake | n
     return { label, title: refused ?? "Render the video", refused }
   }
   const found = Object.entries(will.shots).find(([id]) => shotNameKey(id) === shotNameKey(shotId))?.[1]
-  if (!found) return { label, title: "Saving the shot…", refused: "Saving the shot…" }
+  if (!found) {
+    // A loop stops them all, and only the whole says so.
+    const why = will.video.refused ?? "Saving the shot…"
+    return { label, title: why, refused: why }
+  }
   const { shots: makes, refused } = found
   if (refused) return { label, title: refused, refused, makes }
   const own = namesOf(plan, [shotId])[0]!

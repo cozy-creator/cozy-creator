@@ -326,6 +326,13 @@ describe("cl-1844: toolchange never copies hidden fields across tool switches", 
     assert.equal(toEdit.row.fields?.prompt, "Rain on neon streets")
     assert.deepEqual(toEdit.row.fields?.edit_frame, { x: 0, y: 0, w: 1, h: 1 })
 
+    // A timeline goes with the model that makes its shots, is said, and Undo has it back.
+    const plan = { version: 2, fps: { num: 24, den: 1 }, frames: 120, shots: [{ id: "seg1", frames: 120, prompt: "Rain" }], clips: [] }
+    const planned = { ...h3Asset.fields, video_timeline: plan }
+    const off = goingOn(h3Asset, planned, H3_GENERATE, LTX_GENERATE)
+    assert.deepEqual([off.fields.video_timeline, "video_timeline" in off.row.fields, off.lost, off.back.fields.video_timeline], [null, false, ["its timeline"], plan])
+    assert.equal("video_timeline" in goingOn(h3Asset, planned, LTX_GENERATE, H3_GENERATE).fields, false)
+
     // MiniMax H3 Generate (legacy hidden duration_s=12) -> LTX (visible duration_s): hidden override on `from` is NOT copied!
     const toLtx = goingOn(h3Asset, h3Asset.fields, H3_GENERATE, LTX_GENERATE)
     assert.equal(toLtx.fields.duration_s, null)
