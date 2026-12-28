@@ -439,6 +439,20 @@ fn load_pdd8_turbo_into_stack(
     Ok(meta)
 }
 
+/// Turbo brings output layers of its own, so what a LoRA changes in the model's is never read. Says so for the run; a LoRA that
+/// changes nothing else is refused.
+pub(super) fn turbo_leaves_out(loras: &LoraSet) -> AuthorResult<Option<String>> {
+    let mut left_out = false;
+    for lora in loras.adapters() {
+        let outputs = lora.target_modules().filter(|t| matches!(*t, "proj_out" | "audio_proj_out")).count();
+        if outputs > 0 && outputs == lora.len() {
+            return Err(AuthorError::Refused("A LoRA changes only the model's output layers, and Turbo has its own. Turn Turbo off to use it.".into()));
+        }
+        left_out |= outputs > 0;
+    }
+    Ok(left_out.then(|| "What a LoRA changes in the model's output layers was left out, as Turbo has its own. Turn Turbo off to use all of it.".into()))
+}
+
 pub(super) fn finish_h3_adapter_resolution(
     fingerprint: Vec<String>,
     loras: Arc<LoraSet>,
