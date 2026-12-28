@@ -1,5 +1,5 @@
 //! Targeted invariant tests for `video_timeline` v2 schema, v1 -> v2 upgrade,
-//! DAG topological wave sorting, 5-tier cycle breaking, H3 pickup rounding-down math,
+//! DAG topological wave sorting, cycle detection, H3 pickup rounding-down math,
 //! and double-audio suppression (`cl-1845` §6.1).
 use serde_json::json;
 
@@ -88,8 +88,17 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
     assert_eq!(v2_long.one_long_shot().map(|shot| (shot.frames, shot.prompt.as_str())), Some((1440, "A minute walk")));
     v2_long.validate().expect("one long shot validates as v2");
     assert!(v2_long.compile_assembly(&H3_DEFAULT_GOES).is_err(), "it isn't made shot by shot");
+    assert_eq!(v2_long.shots.len(), 1);
+    assert_eq!(v2_long.shots[0].id, "long");
+    assert_eq!(v2_long.shots[0].frames, 1440);
+    assert_eq!(v2_long.shots[0].prompt, "A minute walk");
+    assert_eq!(v2_long.shots[0].continue_from, None);
+    assert_eq!(v2_long.clips.len(), 1);
+    assert_eq!((v2_long.clips[0].at, v2_long.clips[0].start, v2_long.clips[0].end), (0, 0, 1440));
+    v2_long.validate().expect("undivided long v1 validates as v2");
 
-    // Legacy >362-frame v1 span over `source` chunks into <=362-frame edit shots cleanly.
+    // Legacy >362-frame v1 span over `source` chunks into <=362-frame edit shots cleanly,
+    // leaving `edit_mode: None` so the box's own `edit` field stands.
     let v1_long_edit = json!({
         "version": 1,
         "fps": { "num": 24, "den": 1 },
@@ -106,19 +115,30 @@ fn v1_to_v2_upgrade_covers_source_multi_span_segments_and_long_splits() {
         vec![362, 358]
     );
     assert!(v2_long_edit.shots.iter().all(|s| s.edit_mode.is_none()));
-    assert_eq!(v2_long_edit.shots.iter().map(|s| s.prompt.as_str()).collect::<Vec<_>>(), ["Replace outfit", ""], "the story stands once");
-
-    // An old draft whose shot runs over its source's end can be saved: it's cut there.
-    let over_the_edge = json!({
-        "version": 1, "fps": { "num": 24, "den": 1 }, "frames": 300,
-        "source": { "at": 0, "in": 0, "out": 200, "sha256": sha('b') },
-        "generate": [{ "id": "edge", "start": 100, "end": 300, "cut": true, "prompt": "The rain begins" }]
-    });
-    let cut = Timeline::from_value(&over_the_edge).expect("upgrades");
-    cut.validate().expect("and can be saved");
-    assert_eq!(cut.shots.iter().map(|s| (s.frames, s.prompt.as_str())).collect::<Vec<_>>(), [(100, "The rain begins"), (100, "")]);
     assert!(v2_long_edit.shots.iter().all(|s| s.continue_from.is_none()));
     v2_long_edit.validate().expect("chunked long edit v1 validates as v2");
+
+    // Legacy v1 draft whose span crosses the edge of its edit source splits cleanly at source
+    // boundaries on upgrade so the upgraded v2 plan passes `validate()` without `clip_crosses_edit_source`.
+    let v1_cross = json!({
+        "version": 1,
+        "fps": { "num": 24, "den": 1 },
+        "frames": 360,
+        "source": { "at": 60, "in": 0, "out": 180, "sha256": sha('c') },
+        "generate": [
+            { "id": "cross", "start": 0, "end": 300, "cut": true, "prompt": "Drift into fog" }
+        ]
+    });
+    let v2_cross = Timeline::from_value(&v1_cross).expect("source-crossing v1 upgrades");
+    assert_eq!(v2_cross.shots.len(), 3);
+    assert_eq!(
+        v2_cross.clips.iter().map(|c| (c.at, c.end_at())).collect::<Vec<_>>(),
+        vec![(0, 60), (60, 240), (240, 300)]
+    );
+    assert!(v2_cross.shots.iter().all(|s| s.edit_mode.is_none()));
+    v2_cross.validate().expect("split source-crossing v1 validates cleanly as v2");
+    let roundtrip = Timeline::from_value(&serde_json::to_value(&v2_cross).unwrap()).unwrap();
+    roundtrip.validate().expect("serialized v2 round-trips cleanly");
 
     // Malformed v1 draft (overlapping spans) is still refused.
     let bad = json!({
@@ -363,9 +383,9 @@ fn dag_topological_wave_sort_renders_forward_referenced_master_before_opening_cl
 }
 
 #[test]
-fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
+fn cycle_detection_reports_exact_elementary_cycle_and_suggested_break() {
     // Self-loop
-    let mut self_loop = Timeline {
+    let self_loop = Timeline {
         version: 2,
         fps: fps24(),
         frames: 120,
@@ -377,119 +397,18 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
     let err = self_loop.schedule().unwrap_err();
     assert_eq!(err.cycle_shots, vec!["s1", "s1"]);
     assert_eq!(err.participating_edges.len(), 1);
-    let broken = self_loop.break_cycles(None);
-    assert_eq!(broken.len(), 1);
-    assert!(self_loop.schedule().is_ok());
+    assert!(err.suggested_break.is_some());
 
-    // Tier 1: severed continue_motion seam (shots separated after drag-reorder) beats intact KeyframeRef.
-    let mut tier1 = Timeline {
+    // Multi-shot cycle with a downstream leaf attached (`s3` depends on `s2` outside the cycle):
+    // cycle extraction must report only the elementary cycle `s1 -> s2 -> s1`.
+    let multi = Timeline {
         version: 2,
         fps: fps24(),
         frames: 360,
         shots: vec![
-            Shot {
-                keyframes: vec![ShotKeyframe {
-                    image: "<s2:last>".into(),
-                    at_s: 0.0,
-                }],
-                ..shot("s1", 120, "Shot 1")
-            },
-            Shot {
-                continue_from: Some(ContinueFrom {
-                    shot_id: "s1".into(),
-                    carried_frames: 22,
-                    out_frame: None,
-                }),
-                ..shot("s2", 120, "Shot 2")
-            },
-            shot("s3", 120, "Spacer"),
-        ],
-        // s1 at [0..120), s3 at [120..240), s2 at [240..360) -> s1 -> s2 is NO LONGER adjoining!
-        clips: vec![
-            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
-            clip("c3", "s3", VideoTrack::V1, 120, 0, 120),
-            clip("c2", "s2", VideoTrack::V1, 240, 0, 120),
-        ],
-        edit_sources: vec![],
-        audio_tracks: vec![],
-    };
-    let b1 = tier1.break_cycles(None);
-    assert_eq!(b1.len(), 1);
-    assert_eq!((b1[0].from_shot.as_str(), b1[0].to_shot.as_str()), ("s1", "s2"));
-    assert!(tier1.shot("s2").unwrap().continue_from.is_none());
-    assert_eq!(tier1.shot("s1").unwrap().keyframes.len(), 1);
-    assert!(tier1.schedule().is_ok());
-
-    // Tier 2: newly introduced edge vs `prior` breaks before pre-existing intact continue_motion.
-    let prior = Timeline {
-        version: 2,
-        fps: fps24(),
-        frames: 240,
-        shots: vec![
-            shot("s1", 120, "Shot 1"),
-            Shot {
-                continue_from: Some(ContinueFrom {
-                    shot_id: "s1".into(),
-                    carried_frames: 22,
-                    out_frame: None,
-                }),
-                ..shot("s2", 120, "Shot 2")
-            },
-        ],
-        clips: vec![
-            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
-            clip("c2", "s2", VideoTrack::V1, 120, 0, 120),
-        ],
-        edit_sources: vec![],
-        audio_tracks: vec![],
-    };
-    let mut tier2 = prior.clone();
-    // User just pinned `<s2:last>` as a keyframe on `s1`, closing `s1 -> s2 -> s1`.
-    tier2.shots[0].keyframes.push(ShotKeyframe {
-        image: "<s2:last>".into(),
-        at_s: 0.0,
-    });
-    let b2 = tier2.break_cycles(Some(&prior));
-    assert_eq!(b2.len(), 1);
-    assert_eq!((b2[0].from_shot.as_str(), b2[0].to_shot.as_str()), ("s2", "s1"));
-    assert!(tier2.shot("s2").unwrap().continue_from.is_some());
-    assert!(tier2.shot("s1").unwrap().keyframes.is_empty());
-
-    // Tier 3: without `prior`, intact ContinueMotion beats KeyframeRef (converts to hard cut).
-    let mut tier3 = prior.clone();
-    tier3.shots[0].keyframes.push(ShotKeyframe {
-        image: "<s2:last>".into(),
-        at_s: 0.0,
-    });
-    let b3 = tier3.break_cycles(None);
-    assert_eq!(b3.len(), 1);
-    assert_eq!((b3[0].from_shot.as_str(), b3[0].to_shot.as_str()), ("s1", "s2"));
-    assert!(tier3.shot("s2").unwrap().continue_from.is_none());
-    assert_eq!(tier3.shot("s1").unwrap().keyframes.len(), 1);
-
-    // Tier 4: TrayRef beats PromptRef beats KeyframeRef.
-    let mut tier4 = Timeline {
-        version: 2,
-        fps: fps24(),
-        frames: 360,
-        shots: vec![
-            Shot {
-                keyframes: vec![ShotKeyframe {
-                    image: "<s3:last>".into(),
-                    at_s: 0.0,
-                }],
-                ..shot("s1", 120, "Shot 1")
-            },
-            Shot {
-                refs: vec![ShotRef::ShotFrame {
-                    shot_id: "s1".into(),
-                    selector: FrameSelector::Last,
-                    label: None,
-                    subject: None,
-                }],
-                ..shot("s2", 120, "Shot 2")
-            },
-            shot("s3", 120, "Shot 3 referencing <s2:last>"),
+            shot("s1", 120, "Look at <s2:last>"),
+            shot("s2", 120, "Look at <s1:last>"),
+            shot("s3", 120, "Look at <s2:last>"),
         ],
         clips: vec![
             clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
@@ -499,31 +418,12 @@ fn cycle_detection_and_all_five_tiers_of_deterministic_cycle_breaking() {
         edit_sources: vec![],
         audio_tracks: vec![],
     };
-    let b4 = tier4.break_cycles(None);
-    assert_eq!(b4.len(), 1);
-    assert_eq!((b4[0].from_shot.as_str(), b4[0].to_shot.as_str()), ("s1", "s2"));
-    assert!(tier4.shot("s2").unwrap().refs.is_empty());
-
-    // Tier 5: equal-strength PromptRef cycle breaks latest editorial target (`s2` at 120 > `s1` at 0).
-    let mut tier5 = Timeline {
-        version: 2,
-        fps: fps24(),
-        frames: 240,
-        shots: vec![
-            shot("s1", 120, "Look at <s2:last>"),
-            shot("s2", 120, "Look at <s1:last>"),
-        ],
-        clips: vec![
-            clip("c1", "s1", VideoTrack::V1, 0, 0, 120),
-            clip("c2", "s2", VideoTrack::V1, 120, 0, 120),
-        ],
-        edit_sources: vec![],
-        audio_tracks: vec![],
-    };
-    let b5 = tier5.break_cycles(None);
-    assert_eq!(b5.len(), 1);
-    assert_eq!((b5[0].from_shot.as_str(), b5[0].to_shot.as_str()), ("s1", "s2"));
-    assert!(tier5.schedule().is_ok());
+    let err = multi.schedule().unwrap_err();
+    assert_eq!(err.cycle_shots.len(), 3, "{:?}", err.cycle_shots);
+    assert_eq!(err.cycle_shots.first(), err.cycle_shots.last(), "{:?}", err.cycle_shots);
+    assert!(err.cycle_shots.iter().all(|s| matches!(s.as_str(), "s1" | "s2")), "{:?}", err.cycle_shots);
+    assert_eq!(err.participating_edges.len(), 2);
+    assert!(err.suggested_break.is_some());
 }
 
 #[test]

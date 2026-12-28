@@ -1,8 +1,10 @@
 //! Canonical `video_timeline` v2 planning, validation, which film each shot plays, J8-safe frame extraction, edit-plate / audio-slice materialization, and multi-track
 //! assembly (`cl-1845`).
 //!
-//! Legacy single-shot gates (`one()`, `shot()`) have been deleted: every v2 timeline and every
-//! multi-shot or edit-source timeline executes wave-by-wave via the topological DAG scheduler.
+//! Plain single-shot timelines without edit sources, audio tracks, cutaways, refs, keyframes, or
+//! per-shot overrides route through the ordinary direct render path (preserving RC parity); all
+//! multi-shot, edit-source, cutaway, audio, and single-shot-targeted renders execute wave-by-wave
+//! via the topological DAG scheduler.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -12,8 +14,8 @@ use api::{
 };
 use serde_json::{Map, Value, json};
 use strassen_media::timeline::{
-    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared, RefMediaKind,
-    Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
+    AssemblyPlan, ContinueFrom, FrameSelector, Goes, H3_DEFAULT_GOES, Prepared,
+    RefMediaKind, Shot, ShotEditMode, ShotFramePlan, ShotMedia, ShotRef, ShotTake, TIMELINE_V1,
     Timeline, TimelineIssue, VideoTrack, extract_bracketed_mentions,
     extract_single_frame_png, is_valid_sha256, materialize_audio_slice, name_key,
     parse_inline_frame_mention, unwrap_single_mention,
@@ -123,19 +125,6 @@ fn plain_shot(value: &Value) -> Option<(String, f64)> {
 /// Whether box `held`'s plan goes the ordinary way (`plain_shot`).
 pub(super) fn is_plain(held: Option<&Value>) -> bool {
     held.is_some_and(|value| plain_shot(value).is_some())
-}
-
-/// The boxes that the shots of a plan name: a render waits for them as for any that its box reads. Its own shots aren't boxes.
-pub(super) fn mentions(value: &Value) -> Vec<String> {
-    if plain_shot(value).is_some() { return vec![] }
-    let Ok(plan) = Timeline::from_value(value) else { return vec![] };
-    let named = |shot: &Shot| -> Vec<String> {
-        let refs = shot.refs.iter().filter_map(|one| match one { ShotRef::Mention { mention, .. } => Some(mention.as_str()), _ => None });
-        let texts = refs.chain(shot.keyframes.iter().map(|pin| pin.image.as_str())).chain([shot.prompt.as_str()]);
-        texts.flat_map(extract_bracketed_mentions).map(str::to_owned).collect()
-    };
-    let a_shot = |inner: &str| parse_inline_frame_mention(inner).is_some_and(|point| plan.shot(point.name).is_some()) || plan.shot(inner).is_some();
-    plan.shots.iter().flat_map(named).filter(|inner| !a_shot(inner)).collect()
 }
 
 /// Whether a render of this box makes the shots of its timeline one by one.
@@ -1107,9 +1096,10 @@ pub(super) fn prepare_shot_inputs(
         Ok(png_sha)
     };
 
-    // 1. Rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
-    let mut rewritten_prompt = String::with_capacity(shot.prompt.len());
-    let mut rest = shot.prompt.as_str();
+    // 1. Expand text-box mentions and rewrite inline `<segJ:t>` mentions inside `shot.prompt` to unique `binder::Inline` image keys.
+    let expanded_prompt = doc.expand_text_mentions(&shot.prompt, &[]);
+    let mut rewritten_prompt = String::with_capacity(expanded_prompt.len());
+    let mut rest = expanded_prompt.as_str();
     let mut inline_seen: BTreeMap<(String, String), String> = BTreeMap::new();
     while let Some(open) = rest.find('<') {
         let after = &rest[open + 1..];
