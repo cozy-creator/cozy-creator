@@ -106,6 +106,11 @@ pub(crate) enum Error {
     Refused(::api::error::Error),
 }
 
+#[cfg(test)]
+type Unnoted = tokio::sync::Mutex<()>;
+#[cfg(not(test))]
+type Unnoted = ();
+
 pub(crate) struct Calcifer {
     store: Store,
     /// Active owner routing only. Never serialized or used for public numeric lookup. `live` is never taken with it held.
@@ -118,8 +123,8 @@ pub(crate) struct Calcifer {
     /// One that no machine can run any more is refused, for its asker to go on, and doesn't wait where nobody sees it (cl-1799).
     pub(crate) awaited: Mutex<HashMap<RunId, String>>,
     /// While a test holds it, a run is recorded and whoever asked for it hasn't noted that yet.
-    #[cfg(test)]
-    pub(crate) unnoted: tokio::sync::Mutex<()>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) unnoted: Unnoted,
     inputs: PathBuf,
     events: broadcast::Sender<(RunId, Event)>,
     live: Mutex<HashMap<RunId, Live>>,
@@ -662,7 +667,6 @@ impl Calcifer {
             project_owners: Mutex::default(),
             ended_by_lock: Mutex::default(),
             awaited: Mutex::default(),
-            #[cfg(test)]
             unnoted: Default::default(),
             inputs,
             events: broadcast::channel(4096).0,
