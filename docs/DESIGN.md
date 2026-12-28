@@ -852,7 +852,7 @@ Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc
 
 | Workload / Verification Cell | Measured Runtime / Peak | Real-GPU Verification Proof |
 |---|---|---|
-| `qwen-image-2` 40-step 1024×1024 (`seed=42`, `--verify-plan`) | **48.87 s cold / 6.47 s warm** | Warm **`2.39×` faster than ComfyUI `15.46 s`** (`compile_ms = 0.0`, 1,240 INT8-MMA calls, `mismatches = 0`); structured ref edit `18.23 s`; B5 `Qwen → Klein → Qwen` return `7.04 s` (`fills = 65`, `13.0 GiB` H2D, `peak_driver = 16.9 GB`) |
+| `qwen-image-2` 40-step 1024×1024 (`seed=42`, `--verify-plan`) | **48.87 s cold / 6.47 s warm** | `compile_ms = 0.0`, 1,240 INT8-MMA calls, `mismatches = 0`; structured ref edit `18.23 s`; B5 `Qwen → Klein → Qwen` return `7.04 s` (`fills = 65`, `13.0 GiB` H2D, `peak_driver = 16.9 GB`) |
 | `flux.3-klein` T2I + real ref edit | **16.77 s T2I / 7.48 s edit** | Structured ref edit preserves subject identity; `mismatches = 0` |
 | `p-h3-image` 4 MP real edit | **146.44 s** | `checked_steps = 1, mismatches = 0`, subject identity preserved |
 | `minimax-h3` 15 s (1344×768, 362f Turbo + audio, `--verify-plan`) | **344.63 s cold / 298.12 s warm** | Non-silent audio (`-32.5 dB`), `mismatches = 0` (vs ComfyUI `275.56 s` single-GPU) |
