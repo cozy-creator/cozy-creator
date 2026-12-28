@@ -324,11 +324,22 @@ fn a_render_whose_rental_never_came_waits_as_before() {
             // A run's own driver can put it back before the machine's end gets to it.
             let taken = if n == 2 { store.requeue_machine(name, "it ended", &|_| None).unwrap() } else { vec![] };
             assert_eq!(taken.is_empty(), n != 2);
+            let back = taken.first().map(|(run, _)| run.clone());
             ends(name, taken).await;
+            // Nobody has noted yet where it was to go, and its machine isn't on it any more.
+            if let Some(back) = back.map(|run| api.calcifer.run_now(&run).unwrap()) {
+                assert!(api.machines.never_came(&back).is_some(), "which rental it was is forgotten");
+                assert_eq!(back.placed, None, "no plan sent it there");
+            }
             drop(unnoted);
             until("it waits as before", &|| missed("Shot").is_some()).await;
             assert_eq!(missed("Shot").unwrap().line, "The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider.");
             assert_eq!(held(&project), waits);
+            if n == 3 {
+                let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+                let sent = rows.iter().find(|row| row.target.contains(target)).unwrap();
+                assert_eq!(api.calcifer.run_now(&sent.id).unwrap().placed.map(|placed| placed.machine).as_deref(), Some(name), "its plan's choice, written after it came back");
+            }
             assert!(project.jobs.board().ended.is_none() && project.folder.lock().unwrap().asset("Shot").is_none_or(|shot| shot.versions.is_empty()), "no take failed");
         }
         // One that was asked on the new machine alone waits as well, for any machine: this computer, which has no GPU, is one now.
