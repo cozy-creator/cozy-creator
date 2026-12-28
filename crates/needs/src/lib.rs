@@ -1640,9 +1640,12 @@ mod tests {
         let card = Card { gpu: "NVIDIA GeForce RTX 5090".into(), gpus: 1, memory_bytes: 32 << 30, ..Default::default() };
         let shot = Cost::of(h3_gen, &json!({"duration_s": 15.0, "turbo": true}), &Pictures::new());
         assert_eq!(shot.on("minimax-h3/generate", &card, &refs).ms.map(f64::round), Some(230_000.0));
-        // Also at its longest.
-        let ms = with(json!({"keyframes": pinned}), 15.0).on("minimax-h3/generate", &card, &refs).ms.unwrap();
-        assert!((1.03..1.06).contains(&(ms / 230_000.0)), "{ms}");
+        // Also at its longest, and a past run's by its own pictures, not by this one's.
+        let longest = with(json!({"keyframes": pinned}), 15.0);
+        let there = shot.formula_at("minimax-h3/generate", &card, &refs, [&longest.size]);
+        for ms in [longest.on("minimax-h3/generate", &card, &refs).ms.unwrap(), there[0].1] {
+            assert!((1.03..1.06).contains(&(ms / 230_000.0)), "{ms}");
+        }
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
         let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";
