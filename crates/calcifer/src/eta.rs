@@ -836,7 +836,7 @@ mod tests {
             },
             "steps": { "short": { "count": 8, "first_ms": 5_000.0, "total_ms": 40_000.0 }, "long": { "count": 8, "first_ms": 25_000.0, "total_ms": 200_000.0 } }
         } });
-        let prior = Prior::of(&[Took::of("here", "", 1_000, 240_000, &took.to_string(), None).unwrap()], "here", "", None);
+        let prior = Prior::of(&[Took::of("here", 1_000, &ended(1, 240_000, &took), None).unwrap()], "here", "", None);
         let mut clock = Clock::new(prior);
         clock.started(1_000.0);
         let mut left = |stage: &str, completed, step_ms: f64, at: f64| {
