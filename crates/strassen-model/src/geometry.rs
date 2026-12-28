@@ -526,9 +526,9 @@ pub async fn load_full_res_edit_snapback_source(
         .map_err(|e| author_op_err(op.to_owned(), e))
 }
 
-/// A finished picture without any change looks like a fault (cr-771).
-fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept) {
-    if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) {
+/// A finished picture without any change looks like a fault (cr-771). A crop may have been all that was asked for.
+fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept, edit_frame: Option<EditFrame>) {
+    if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) && edit_frame.is_none_or(|frame| frame.is_identity()) {
         req.warn("prompt", "The model changed next to nothing. Try other words or another seed.");
     }
 }
@@ -541,6 +541,7 @@ pub fn apply_in_place_edit_snapback_rgb8(
     output_rgb: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -561,7 +562,7 @@ pub fn apply_in_place_edit_snapback_rgb8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
-    say_if_idle(req, &kept);
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
@@ -573,6 +574,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
     output_rgba: Vec<u8>,
     width: u32,
     height: u32,
+    edit_frame: Option<EditFrame>,
     model_label: &str,
 ) -> strassen::prelude::Result<Vec<u8>> {
     let t0 = std::time::Instant::now();
@@ -593,7 +595,7 @@ pub fn apply_in_place_edit_snapback_rgba8(
         elapsed_ms = format_args!("{:.1}", t0.elapsed().as_secs_f64() * 1000.0),
         "in-place drift-less edit snapback complete"
     );
-    say_if_idle(req, &kept);
+    say_if_idle(req, &kept, edit_frame);
     Ok(snapped)
 }
 
@@ -632,7 +634,7 @@ pub async fn maybe_apply_in_place_edit_snapback_rgb8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgb8(req, &src, output_rgb, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgb8(req, &src, output_rgb, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 /// Conditionally load the full-resolution primary edit source and apply drift-less localized edit
@@ -659,7 +661,7 @@ pub async fn maybe_apply_in_place_edit_snapback_rgba8(
     }
     let op = format!("{}::edit_snapback", snapback.model_label);
     let src = load_full_res_edit_snapback_source(req, primary_ref_id, snapback.edit_frame, &op).await?;
-    apply_in_place_edit_snapback_rgba8(req, &src, output_rgba, width, height, snapback.model_label)
+    apply_in_place_edit_snapback_rgba8(req, &src, output_rgba, width, height, snapback.edit_frame, snapback.model_label)
 }
 
 #[cfg(test)]
@@ -783,10 +785,11 @@ mod tests {
         let scene: Vec<u8> = (0..w * h).flat_map(|i| [(i % w) as u8, (i / w) as u8, if i / 16 % 2 == i / (16 * w) % 2 { 60 } else { 180 }]).collect();
         let source = SourceImage::rgb8(w as usize, h as usize, scene.clone()).unwrap();
         let brighter: Vec<u8> = scene.iter().map(|v| v.saturating_add(12)).collect();
-        for (made, says) in [(scene, true), (brighter, false)] {
+        let crop = Some(EditFrame::rect(0.1, 0.1, 0.8, 0.8));
+        for (made, frame, says) in [(scene.clone(), None, true), (brighter, None, false), (scene, crop, false)] {
             let mut session = AuthorSession::new(strassen::engine::Engine::cpu(strassen::SmArch::Sm120), RequestSpec::new(1, OperationId::new("test", "idle"), budget.clone()));
             let mut host = SessionRequestHost::new(&mut session);
-            let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, "test")).unwrap();
+            let out = with_request(&mut host, |req| apply_in_place_edit_snapback_rgb8(req, &source, made.clone(), w, h, frame, "test")).unwrap();
             assert_eq!(out, made);
             let warned = host.take_warnings();
             assert_eq!(warned.iter().filter(|w| w["reason"].as_str().is_some_and(|r| r.starts_with("The model changed next to nothing."))).count(), usize::from(says), "{warned:?}");
