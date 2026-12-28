@@ -55,12 +55,12 @@ describe("which video boxes open with the timeline (cl-1847)", () => {
   it("one that has a timeline, and a new, empty H3 box", () => {
     assert.ok(onTimeline(box({ video_timeline: plan })))
     assert.ok(isNewVideo(box()))
-    assert.ok(isNewVideo(box({ prompt: "  ", duration_s: 5, quality: "standard", turbo: true, aspect_ratio: "16:9" })), "settings alone are no work of anybody's")
+    assert.ok(isNewVideo(box({ node_kind: "video", prompt: "  ", lora: [], quality: "full", turbo: false })), "Quality and Turbo are on the timeline's page, too")
     assert.ok(onTimeline(box({}, {}, { newTimeline: true })))
   })
 
   it("no other: not one with words, a picture or a take, and no other tool's", () => {
-    for (const one of [box({ prompt: "Fog" }), box({ first_frame: "<Pier>" }), box({ keyframes: [{ image: "<Pier>", at_s: 1 }] }), box({}, { prefixes: [{ number: 1 }] }), box({}, { sha256: "sha256:aa" }), box({}, { making: ["take"] })]) {
+    for (const one of [box({ prompt: "Fog" }), box({ seed: 12345 }), box({ duration_s: 9 }), box({ aspect_ratio: "9:16" }), box({ first_frame: "<Pier>" }), box({ keyframes: [{ image: "<Pier>", at_s: 1 }] }), box({}, { prefixes: [{ number: 1 }] }), box({}, { sha256: "sha256:aa" }), box({}, { making: ["take"] })]) {
       assert.ok(!isNewVideo(one) && !onTimeline(one), JSON.stringify(one.asset))
     }
     for (const tool of ["_/ltx-2.5/generate", "_/minimax-h3/edit", "_/minimax-h3/upscale", "_/minimax-h3/retake", "cozy/auto", "cozy/edit", "alice/minimax-h3/generate", null]) {

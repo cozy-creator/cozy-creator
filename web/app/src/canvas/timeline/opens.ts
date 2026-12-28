@@ -13,11 +13,15 @@ const TOOL = "minimax-h3/generate"
 export const makesShots = (asset: Asset | null | undefined): boolean =>
   asset?.kind === "video" && !asset.timeline && typeof asset.tool === "string" && canonicalToolId(asset.tool) === TOOL
 
-/** An H3 box nobody has written, given or rendered anything in. */
+/** What the timeline's page shows of the box itself, and what kind of box it is: set, nothing is lost there. */
+const SHOWN = new Set(["quality", "turbo", "node_kind", "starred"])
+const blank = (value: unknown) => value == null || (typeof value === "string" ? !value.trim() : Array.isArray(value) && !value.length)
+
+/** An H3 box nobody has written, set, given or rendered anything in. */
 export function isNewVideo(view: NodeRecord): boolean {
   const { asset } = view
   if (!makesShots(asset) || asset?.prefixes?.length || asset?.sha256 || asset?.making?.length) return false
-  return Object.entries(valuesOf(view)).every(([field, value]) => (field === "prompt" ? !String(value ?? "").trim() : !/<|sha256:/.test(JSON.stringify(value) ?? "")))
+  return Object.entries(valuesOf(view)).every(([field, value]) => SHOWN.has(field) || blank(value))
 }
 
 export const hasTimeline = (view: NodeRecord | undefined): boolean => view?.asset?.kind === "video" && !view.asset.timeline && valueIn(view, FIELD) != null
