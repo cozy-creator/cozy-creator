@@ -2964,3 +2964,127 @@ fn director_persists_raw_user_message_separately_from_marked_model_input() {
         api.down().await.unwrap();
     });
 }
+/// Somebody who works on a video's plan by chat, `replies` one after the other; the model never answers after the last.
+struct Silent(Mutex<VecDeque<DirectorModelReply>>, tokio::sync::Notify);
+
+impl DirectorModel for Silent {
+    fn complete<'a>(&'a self, _: DirectorModelRequest) -> BoxFuture<'a, Result<DirectorModelReply, Error>> {
+        Box::pin(async move {
+            let next = self.0.lock().unwrap().pop_front();
+            match next {
+                Some(reply) => Ok(reply),
+                None => {
+                    self.1.notify_one();
+                    std::future::pending().await
+                }
+            }
+        })
+    }
+}
+
+fn edits(id: &str, summary: &str, ops: Value) -> DirectorModelReply {
+    DirectorModelReply { calls: vec![call(id, "edit_video_timeline", json!({ "summary": summary, "ops": ops }))], ..Default::default() }
+}
+
+async fn video(root: &std::path::Path) -> (std::sync::Arc<crate::api::Api>, std::sync::Arc<super::Project>) {
+    let (api, project, _) = plain_tests::stage(root).await;
+    let made = json!({ "name": "Film", "exact": true, "kind": "video", "tool": "minimax-h3/generate" });
+    assets::create(State(api.clone()), Path(project.id.clone()), Ok(Bytes::from(made.to_string()))).await.unwrap();
+    (api, project)
+}
+
+fn plan_of(project: &super::Project) -> Option<Timeline> {
+    let written = project.folder.written().unwrap();
+    Timeline::from_value(written.get("Film").unwrap().get(VIDEO_TIMELINE)?).ok()
+}
+
+/// The page goes, or Calcifer does, while the model still thinks: the message and what was done for it are in the chat all the same.
+#[test]
+fn a_message_cut_off_partway_is_kept_with_what_it_did() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let thread = async || director_chat::read(State(api.clone()), Path((project.id.clone(), "Film".to_owned()))).await.unwrap().0;
+        let one = json!([{ "op": "replace_plan", "shots": [{ "id": "a", "duration_s": 6.0, "prompt": valid_base_prompt("Rain on a quay.") }] }]);
+        let mut found = vec![];
+        for (asks, replies, plans) in [("Only think", vec![], false), ("Draft a quay", vec![edits("c1", "Drafted a quay", one)], true)] {
+            let model = Silent(Mutex::new(replies.into()), Default::default());
+            tokio::select! {
+                _ = director_chat::run_director_turn(&api, &project, "Film", asks, &[], &model) => panic!("the model never answers"),
+                () = model.1.notified() => {}
+            }
+            let thread = thread().await;
+            assert_eq!(plan_of(&project).is_some_and(|plan| !plan.shots.is_empty()), plans);
+            found.push((asks, thread.turns.iter().any(|turn| turn.user_text == asks), !plans || thread.turns.iter().any(|turn| turn.timeline_committed)));
+        }
+        assert_eq!(found, [("Only think", true, true), ("Draft a quay", true, true)], "asked, whether the chat has the message, and whether it knows of its edit");
+        api.down().await.unwrap();
+    });
+}
+
+/// A new plan is made of the shots that are there: what was rendered of one that stays is still its own.
+#[test]
+fn a_new_plan_keeps_what_was_rendered() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let shot = |id: &str, does: &str| json!({ "id": id, "duration_s": 6.0, "prompt": valid_base_prompt(does) });
+        let plan = |second: &str| json!([{ "op": "replace_plan", "shots": [shot("a", "A quay."), shot("b", second), shot("c", "A ship leaves.")] }]);
+        let model = ScriptedDirector::new([edits("c1", "Drafted", plan("A crane."))]);
+        director_chat::run_director_turn(&api, &project, "Film", "Draft it", &[], &model).await.unwrap();
+        let take = |id: &str, n: u8| strassen_media::timeline::ShotTake {
+            take_id: format!("take-{id}-{n}"), run_id: None, video_sha256: format!("sha256:{}", format!("{n:x}").repeat(64)), latents_sha256: None, model_frames: 158,
+            content_offset_frames: 0, latents_carry_frames: 0, input_digest: format!("sha256:{}", "e".repeat(64)), seed: Some(7),
+        };
+        project.folder.edit(|written| {
+            let held = written.get_mut("Film")?;
+            let mut plan = Timeline::from_value(held.get(VIDEO_TIMELINE).unwrap()).unwrap();
+            for (n, shot) in plan.shots.iter_mut().enumerate() {
+                let id = shot.id.clone();
+                shot.record_take(take(&id, 2 * n as u8 + 1));
+                shot.record_take(take(&id, 2 * n as u8 + 2));
+                (shot.seed, shot.quality, shot.turbo, shot.color) = (Some(7), Some("high".into()), Some(false), Some(3));
+            }
+            held.set(VIDEO_TIMELINE, serde_json::to_value(&plan).unwrap());
+            Ok(())
+        }).unwrap();
+        let before = plan_of(&project).unwrap();
+        let model = ScriptedDirector::new([edits("c2", "Another crane", plan("A crane falls."))]);
+        director_chat::run_director_turn(&api, &project, "Film", "The crane falls", &[], &model).await.unwrap();
+        let after = plan_of(&project).unwrap();
+        assert!(after.shot("b").unwrap().prompt.contains("falls"));
+        for was in &before.shots {
+            let is = after.shot(&was.id).unwrap();
+            assert_eq!((&is.take, &is.take_history), (&was.take, &was.take_history), "what was rendered of {} is gone", was.id);
+            assert_eq!((is.seed, &is.quality, is.turbo, is.color), (was.seed, &was.quality, was.turbo, was.color), "{}", was.id);
+        }
+        api.down().await.unwrap();
+    });
+}
+
+/// All that a chat did for one message is one step back and one forth, however many edits it took.
+#[test]
+fn one_message_is_one_undo() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = video(root.path()).await;
+        let shot = |id: &str| json!({ "op": "upsert_shot", "id": id, "duration_s": 6.0, "prompt": valid_base_prompt("A quay.") });
+        let clip = |id: &str, at: f64| json!({ "op": "upsert_clip", "clip": { "id": format!("clip-{id}"), "shot_id": id, "track": "V1", "at_s": at } });
+        let first = json!([{ "op": "replace_plan", "shots": [{ "id": "a", "duration_s": 6.0, "prompt": valid_base_prompt("A quay.") }] }]);
+        let model = ScriptedDirector::new([edits("c1", "Drafted", first), edits("c2", "And a crane", json!([shot("b"), clip("b", 6.0)])), edits("c3", "And a ship", json!([shot("c"), clip("c", 12.0)]))]);
+        let reply = director_chat::run_director_turn(&api, &project, "Film", "Three shots", &[], &model).await.unwrap();
+        assert!(reply.timeline_committed);
+        let shots = || plan_of(&project).map_or(0, |plan| plan.shots.len());
+        assert_eq!(shots(), 3, "{:?}", reply.turns_added);
+        let step = async |back: bool| {
+            let (api, id) = (State(api.clone()), Path(project.id.clone()));
+            let step = if back { history::undo(api, id, HeaderMap::new(), Ok(Bytes::new())).await } else { history::redo(api, id, HeaderMap::new(), Ok(Bytes::new())).await };
+            assert!(!step.unwrap().0.already);
+        };
+        step(true).await;
+        assert_eq!(shots(), 0, "one Undo took back a part of the message");
+        step(false).await;
+        assert_eq!(shots(), 3);
+        api.down().await.unwrap();
+    });
+}
