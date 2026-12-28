@@ -86,6 +86,8 @@ const NARROWEST: f64 = 144.0;
 const GRID: (usize, usize) = (16, 12);
 /// Of a block's possible structure. A clear sky has less.
 const STRUCTURE: f32 = 0.02;
+/// So much alike where it's expected, a picture was found at the same place by looking everywhere, in 131 of 131 pairs. That takes twice as long (cr-667).
+const MOST: f32 = 0.6;
 
 /// Where `picture` lies in `other`. `expected` is where its upper left corner would be if nothing had moved.
 ///
@@ -110,20 +112,23 @@ pub fn place_of(picture: Pixels<'_>, other: Pixels<'_>, expected: [f64; 2]) -> P
     };
     let ((a, small_a), (b, small_b)) = rayon::join(|| ladder(picture), || ladder(other));
 
-    let mut guesses = vec![Fit { scale: [1.0; 2], shift: expected.map(|e| e / shrink / 4.0) }];
-    guesses.extend(whole(&small_a, &small_b).map(|(s, x, y)| Fit { scale: [s; 2], shift: [2.0 * x, 2.0 * y] }));
-    let mut tried = guesses.iter().map(|g| {
-        let seen = look(&a[0], &b[0], g, 32, 12);
+    let expected = Fit { scale: [1.0; 2], shift: expected.map(|e| e / shrink / 4.0) };
+    let tried = |guess: &Fit| {
+        let seen = look(&a[0], &b[0], guess, 32, 12);
         agree(&seen, 1.5, &a[0]).map(|(fit, sure)| (sure / seen.len() as f32, fit))
-    });
-    // Where it's expected comes first: along straight lines alone other places are just as good.
-    let expected_one = tried.next().flatten();
-    let first = tried.flatten().fold(expected_one, |best, one| match best {
-        Some(best) if one.0 <= best.0 * 1.05 => Some(best),
-        _ => Some(one),
-    });
+    };
+    // Where it's expected comes first: along straight lines alone other places are just as good. Nowhere else is looked at all if most of it is there.
+    let mut first = tried(&expected);
+    if first.is_none_or(|(sure, _)| sure < MOST) {
+        for (s, x, y) in whole(&small_a, &small_b) {
+            let one = tried(&Fit { scale: [s; 2], shift: [2.0 * x, 2.0 * y] });
+            if one.is_some_and(|(sure, _)| first.is_none_or(|(best, _)| sure > best * 1.05)) {
+                first = one;
+            }
+        }
+    }
     // Where too little agrees, as along one straight horizon, it's looked whether the picture lies where it's expected.
-    let mut fit = first.map_or(guesses[0], |(_, fit)| fit);
+    let mut fit = first.map_or(expected, |(_, fit)| fit);
     for (level, block, reach, tolerance) in [(1, 48, 6, 2.0), (2, 64, 6, 2.0), (2, 64, 4, 1.2)] {
         if reach == 6 {
             fit.shift = fit.shift.map(|t| t * 2.0);
