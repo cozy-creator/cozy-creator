@@ -1056,15 +1056,6 @@ pub(crate) trait RunJournal {
         self.journal_read(|conn| ask_in(conn, key))
     }
 
-    /// When the ask under `key` was first made.
-    fn ask_made_at(&self, key: &str) -> Result<Option<i64>> {
-        self.journal_read(|conn| {
-            Ok(conn
-                .query_row("SELECT created_at FROM asks WHERE key = ?1", [key], |r| r.get(0))
-                .optional()?)
-        })
-    }
-
     /// Replaces a pending ask's body: what it is to do, changed by its asker while it waits.
     fn rewrite_ask(&self, key: &str, body: &[u8]) -> Result<()> {
         self.journal_write(|tx| {
@@ -2774,14 +2765,6 @@ impl Store {
                 |r| r.get::<_, String>(0),
             );
             id.optional()?.map_or(Ok(None), |id| run_in(db, &id))
-        })
-    }
-
-    /// Whether an update of `machine` after run `number` has ended: what that run moved may be undone.
-    pub(crate) fn updated_since(&self, machine: &str, number: u64) -> Result<bool> {
-        self.read(|db| {
-            let sql = "SELECT EXISTS(SELECT 1 FROM runs WHERE machine = ?1 AND kind = 'update' AND state = 'settled' AND number > ?2)";
-            Ok(db.query_row(sql, params![machine, number as i64], |r| r.get::<_, bool>(0))?)
         })
     }
 

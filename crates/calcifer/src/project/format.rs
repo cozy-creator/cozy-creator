@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{
     written::Written,
-    folder::{self, Files, Folder, Lock, Version},
+    folder::{self, Files, Folder, Lock},
     graph::{self, Graph, SELF, as_name, can_take, edits, is_name, mentions, mentions_in, mentions_replaced, name_key, version_of},
 };
 
@@ -2019,6 +2019,7 @@ fn is_tag(tags: &[String], name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::folder::Version;
     use super::super::written::{Boxed, Written};
 
     #[test]

@@ -1593,7 +1593,7 @@ pub struct Machine {
     pub unreachable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreachable_since_ms: Option<i64>,
-    /// A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+    /// How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<String>,
     /// A booting rental's acquisition attempt, as its Hub says it.
@@ -1688,6 +1688,9 @@ pub fn clock(ms: i64) -> String {
 pub struct Attempt {
     pub number: u32,
     pub state: String,
+    /// The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

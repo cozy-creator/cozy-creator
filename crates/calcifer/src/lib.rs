@@ -1276,8 +1276,6 @@ impl Calcifer {
         let owner = lock(&self.run_owners).get(id.as_str()).cloned().flatten();
         owner.map(|owner| owner.project_id().to_owned())
     }
-    fn active_run_ids(&self) -> Vec<String> { lock(&self.run_owners).keys().cloned().collect() }
-
     pub(crate) fn each_store<T>(&self, mut read: impl FnMut(&store::RunStore<'_>) -> store::Result<T>) -> store::Result<Vec<T>> {
         let mut values = vec![read(&store::RunStore::Maintenance(self.maintenance_store()))?];
         for owner in self.owners() {

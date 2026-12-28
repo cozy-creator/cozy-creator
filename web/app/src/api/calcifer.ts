@@ -421,7 +421,11 @@ covered?: ProjectEventCursor | null, };
  * ambiguous while its create is answered, booting, or replanning between attempts. Times are
  * the Hub's clock (unix ms).
  */
-export type Attempt = { number: number, state: string, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
+export type Attempt = { number: number, state: string,
+/**
+ * The phase of its boot and what it's at, in the Hub's words: `runtime: machine: rc-autoupdate`. `Machine::boot` says it for people.
+ */
+phase?: string | null, started_at_ms?: number | null, last_progress_at_ms?: number | null, observed_at_ms: number,
 /**
  * The attempt this one replaced: its number, why it failed, and when.
  */
@@ -1598,7 +1602,7 @@ status?: MachineStatus | null,
  */
 unreachable?: string | null, unreachable_since_ms?: number | null,
 /**
- * A booting rental's phase, as its Hub says it; what `local` downloads for its graphics card, while it does.
+ * How far a booting rental is, for people; what `local` downloads for its graphics card, while it does.
  */
 boot?: string | null,
 /**

@@ -259,50 +259,62 @@ fn a_render_whose_rental_never_came_waits_as_before() {
 }
 
 /// Cozy is closed, and the rental that a render was sent to ends. Once the project is open again the render comes back, its box says why, and
-/// it's sent once there's room (cl-1830).
+/// it's sent once there's room (cl-1830): whether the queue is looked at before its walk goes on, or after (cl-1799).
 #[test]
 fn a_render_whose_rental_ended_while_cozy_was_closed_comes_back() {
     deep(async {
-        let root = tempfile::tempdir().unwrap();
-        let (api, project) = room_for_10(root.path()).await;
-        makes(&api, &project, "Boat", "p-h3-image/generate").await;
-        project.folder.set_machines(&["full".into()]).unwrap();
-        rental(&api, "gone", 2, Some(1 << 40));
-        renders(&api, &project, json!({"names": ["Boat"], "on": ["gone"], "no_enhance": true})).await;
-        let sent = async { while !project.folder.walk_now().unwrap().pending.values().any(|sent| sent.run > 0) { tokio::time::sleep(Duration::from_millis(20)).await } };
-        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("it isn't sent");
-        let dir = project.folder.dir.clone();
-        api.down().await.unwrap();
-        drop((api, project));
-
-        let api = build_test_api(root.path());
-        // One that Cozy didn't know as it started, or it would be asked how it is.
-        rental(&api, "full", 3, Some(1 << 40));
-        free_on(&api, "full", 52);
-        // Nobody ever reached it: it has an address here only so that the render was sent.
-        let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
-        assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = 'gone'", []).unwrap(), 1);
-        api.calcifer.machine_ended("gone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
-        let project = api.projects.open(&api, &dir).unwrap();
-        let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
-        api.calcifer.attach_project(&store).unwrap();
-        super::take_up(&api, &store).unwrap();
-        let looks = tokio::spawn(api.machines.clone().place_runs());
-        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat")
-            .and_then(|row| row.no_machine.map(|held| held.line).or_else(|| Some(row.no_room?.missed?.line)));
-        let back = async { while line().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
-        if tokio::time::timeout(Duration::from_secs(60), back).await.is_err() {
-            let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
-            let rows: Vec<_> = rows.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
-            panic!("it isn't back: {rows:?}, {:?}", super::queue(&project, &project.folder.walk_now().unwrap()))
-        }
-        assert!(line().unwrap().starts_with("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider."), "{:?}", line());
-        free_on(&api, "full", 60);
-        let goes_on = async { while !store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().any(|run| run.machine.as_deref() == Some("full")) { tokio::time::sleep(Duration::from_millis(20)).await } };
-        tokio::time::timeout(Duration::from_secs(60), goes_on).await.expect("it isn't sent again");
-        looks.abort();
-        api.down().await.unwrap();
+        for looked_at_first in [false, true] { comes_back_after_a_restart(looked_at_first).await; }
     });
+}
+
+async fn comes_back_after_a_restart(looked_at_first: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project) = room_for_10(root.path()).await;
+    makes(&api, &project, "Boat", "p-h3-image/generate").await;
+    project.folder.set_machines(&["full".into()]).unwrap();
+    rental(&api, "gone", 2, Some(1 << 40));
+    renders(&api, &project, json!({"names": ["Boat"], "on": ["gone"], "no_enhance": true})).await;
+    let sent = async { while !project.folder.walk_now().unwrap().pending.values().any(|sent| sent.run > 0) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(60), sent).await.expect("it isn't sent");
+    let dir = project.folder.dir.clone();
+    api.down().await.unwrap();
+    drop((api, project));
+
+    let api = build_test_api(root.path());
+    // One that Cozy didn't know as it started, or it would be asked how it is.
+    rental(&api, "full", 3, Some(1 << 40));
+    free_on(&api, "full", 52);
+    // Nobody ever reached it: it has an address here only so that the render was sent.
+    let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+    assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = 'gone'", []).unwrap(), 1);
+    api.calcifer.machine_ended("gone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+    let mut heard = api.calcifer.subscribe();
+    let project = api.projects.open(&api, &dir).unwrap();
+    let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+    api.calcifer.attach_project(&store).unwrap();
+    if !looked_at_first { super::take_up(&api, &store).unwrap(); }
+    let looks = tokio::spawn(api.machines.clone().place_runs());
+    if looked_at_first {
+        let left = async { while !matches!(heard.recv().await.unwrap().1, api::calcifer::Event::Waiting { reason, .. } if reason.contains("it on a new rental")) {} };
+        tokio::time::timeout(Duration::from_secs(60), left).await.expect("nobody looked");
+        // And again for each event the loop still had: none is left to make it look.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        super::take_up(&api, &store).unwrap();
+    }
+    let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat")
+        .and_then(|row| row.no_machine.map(|held| held.line).or_else(|| Some(row.no_room?.missed?.line)));
+    let back = async { while line().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+    if tokio::time::timeout(Duration::from_secs(60), back).await.is_err() {
+        let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+        let rows: Vec<_> = rows.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
+        panic!("it isn't back ({looked_at_first}): {rows:?}, {:?}", super::queue(&project, &project.folder.walk_now().unwrap()))
+    }
+    assert!(line().unwrap().starts_with("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider."), "{:?}", line());
+    free_on(&api, "full", 60);
+    let goes_on = async { while !store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().any(|run| run.machine.as_deref() == Some("full")) { tokio::time::sleep(Duration::from_millis(20)).await } };
+    tokio::time::timeout(Duration::from_secs(60), goes_on).await.expect("it isn't sent again");
+    looks.abort();
+    api.down().await.unwrap();
 }
 
 /// A panic in a project's walk ends that walk, and not the project (cl-1830): it's said, and the next render goes, with what the walk owed.
