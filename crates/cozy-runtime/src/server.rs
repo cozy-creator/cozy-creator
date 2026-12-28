@@ -20105,6 +20105,36 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 Some(32 * GIB),
                 "in-flight Command::Start must not clobber tighter live SetVramCap"
             );
+
+            // P0-NEW: When a subsequent Lease #2 Grant(94 GiB) pushes `SetVramCap(94 GiB, seq=4)`
+            // to this warm worker, `Start(94 GiB)` cleanly restores `94 GiB` without staying stuck
+            // at the prior lease's `32 GiB` override!
+            let mut widen_buf = Vec::new();
+            session
+                .handle_command_with_writer(
+                    Command::SetVramCap(executor_api::SetVramCap {
+                        gpu_memory_limit: 94 * GIB,
+                        cap_seq: 4,
+                    }),
+                    &mut widen_buf,
+                )
+                .expect("SetVramCap widen on Lease #2");
+            let start_restored = session
+                .handle_command(Command::Start(executor_api::Start {
+                    devices: "cuda:0".into(),
+                    application: "flux_3_klein:app".into(),
+                    gpu_memory_limit: Some(94 * GIB),
+                    ..Default::default()
+                }))
+                .expect("Start reply on Lease #2");
+            assert!(start_restored.ok);
+            assert_eq!(
+                session.vram_cap_bytes(),
+                Some(94 * GIB),
+                "Lease #2 SetVramCap(94 GiB) + Start(94 GiB) must restore full 94 GiB cap"
+            );
+            let dev0 = session.vram_authority().device(0).expect("device 0 context");
+            assert_eq!(dev0.snapshot().software_cap_bytes, Some(94 * GIB));
         }
     }
 }

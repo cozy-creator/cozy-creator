@@ -606,6 +606,11 @@ struct WorkerClient {
     /// `ExternalLeaseGranted` / `SetVramCap`, read under `setup_lock` before sending `Command::Start`
     /// so an in-flight `Start` never clobbers a tighter live cap (`cr-721` Phase 3, P0-3).
     live_external_vram_cap: Arc<AtomicU64>,
+    /// Last `gpu_memory_limit` actually written on the wire via `WireCommand::SetVramCap` (`0` =
+    /// never pushed on this worker incarnation). Checked on subsequent `ExternalLeaseGranted` so a
+    /// warm worker that previously shrank on an earlier lease cleanly widens back via `SetVramCap`
+    /// instead of remaining trapped by `ExecutorSession::on_start`'s clamp (`cr-721` P0-NEW).
+    pushed_vram_cap: Arc<AtomicU64>,
     exit_evidence: Arc<WorkerExitSlot>,
 }
 
@@ -2639,6 +2644,14 @@ impl Reactor {
                     .live_external_vram_cap
                     .store(gpu_memory_limit, Ordering::Release);
                 if client.send_wire(&cmd).is_ok() {
+                    client.pushed_vram_cap.store(
+                        if gpu_memory_limit == 0 {
+                            u64::MAX
+                        } else {
+                            gpu_memory_limit
+                        },
+                        Ordering::Release,
+                    );
                     awaiting.insert(ord);
                 } else {
                     failed.insert(ord);
@@ -3399,8 +3412,27 @@ impl Reactor {
                 }
                 InboxMsg::ExternalLeaseGranted(lease) => {
                     self.upgrade_in_flight = false;
+                    let mut to_sync_by_cap: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
                     for &ord in &lease.gpu_indices {
-                        self.set_worker_live_external_vram_cap(&[ord], lease.vram_cap_for_gpu(ord));
+                        let cap = lease.vram_cap_for_gpu(ord);
+                        self.set_worker_live_external_vram_cap(&[ord], cap);
+                        // If a warm worker previously received a `WireCommand::SetVramCap` on an
+                        // earlier lease (e.g. `ShrinkVram(24 GiB)`) and the new lease grants a
+                        // different cap (e.g. `94 GiB`), push `SetVramCap(cap)` so the worker's
+                        // `vram_cap_controller.live_cap_override()` widens before `Command::Start`
+                        // (`cr-721` P0-NEW). Fresh workers (`pushed == 0`) send zero extra frames.
+                        let pushed = self
+                            .gpu_for_ordinal(ord)
+                            .and_then(|g| self.workers.get(&g))
+                            .and_then(|w| w.client.as_ref())
+                            .map_or(0, |c| c.pushed_vram_cap.load(Ordering::Acquire));
+                        let expected_pushed = if cap == 0 { u64::MAX } else { cap };
+                        if pushed != 0 && pushed != expected_pushed {
+                            to_sync_by_cap.entry(cap).or_default().push(ord);
+                        }
+                    }
+                    for (cap, ords) in to_sync_by_cap {
+                        let _ = self.send_set_vram_cap_to_ordinals(&ords, cap);
                     }
                     self.apply_event(CoreEvent::ExternalLeaseGranted(lease));
                     self.maybe_request_external_lease();
@@ -4696,6 +4728,7 @@ impl Reactor {
                             .filter(|l| l.gpu_indices.contains(&ordinal))
                             .map_or(0, |l| l.vram_cap_for_gpu(ordinal)),
                     )),
+                    pushed_vram_cap: Arc::new(AtomicU64::new(0)),
                     exit_evidence,
                 };
                 let reader_thread = spawn_worker_reader(
@@ -9150,6 +9183,7 @@ mod tests {
             progress_counter: Arc::new(AtomicU64::new(0)),
             in_flight_requests: Arc::clone(&in_flight_counter),
             live_external_vram_cap: Arc::new(AtomicU64::new(0)),
+            pushed_vram_cap: Arc::new(AtomicU64::new(0)),
             exit_evidence: Arc::new(WorkerExitSlot::new(
                 false,
                 PathBuf::new(),
@@ -11580,6 +11614,253 @@ mod tests {
         assert_eq!(
             frame.outcome.as_ref().map(|o| o.terminal.as_str()),
             Some("succeeded")
+        );
+        done_tx.send(()).unwrap();
+        sched.stop();
+        srv.join().unwrap();
+    }
+
+    /// `cr-721` P0-NEW: Warm worker shrinks under Lease #1 (`94 GiB -> 24 GiB`), yields Lease #1,
+    /// then Lease #2 grants `94 GiB` -> `ExternalLeaseGranted` MUST push `SetVramCap(94 GiB)` to
+    /// the warm worker so Lease #2's `Command::Start(94 GiB)` is NOT trapped at stale `24 GiB`!
+    /// Also verifies fresh Lease #1 `Grant(94 GiB)` sends ZERO spurious `SetVramCap`.
+    #[cfg(unix)]
+    #[test]
+    fn cr721_p0_new_second_lease_grant_pushes_set_vram_cap_to_widen_previously_shrunk_warm_worker() {
+        use std::os::unix::net::UnixListener;
+        use crate::arbiter_client::{ClientMsg, ServerMsg, read_frame, write_frame};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("arbiter-p0-new-regrant.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let spawner = MockSpawner::new();
+        spawner.behaviors.lock().unwrap().insert(
+            gpu_id(0),
+            MockWorkerBehavior {
+                hold_before_reply_ms: 250,
+                ..MockWorkerBehavior::default()
+            },
+        );
+
+        let (job1_running_tx, job1_running_rx) = mpsc::channel::<()>();
+        let (job1_done_tx, job1_done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _hello: ClientMsg = read_frame(&mut stream).unwrap().unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Welcome {
+                    protocol_version: 1,
+                    server_version: "mock-arbiter/p0-new".into(),
+                    heartbeat_interval_ms: 60_000,
+                    vram_share_bytes: Some(24 * GIB),
+                },
+            )
+            .unwrap();
+
+            // Lease #1: Grant 94 GiB.
+            let req1 = match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                ClientMsg::AcquireLease { request_id, .. } => request_id,
+                other => panic!("expected AcquireLease #1, got {other:?}"),
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req1,
+                    lease_id: "lease-1".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+            job1_running_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            // Shrink Lease #1 to 24 GiB and await VramShrunk.
+            write_frame(
+                &mut stream,
+                &ServerMsg::ShrinkVram {
+                    lease_id: "lease-1".into(),
+                    target_vram_cap_bytes: 24 * GIB,
+                    deadline_ms: 2_000,
+                    reason: "peer_arrived".into(),
+                    gpu_indices: vec![0],
+                    gpu_uuids: vec![gpu_id(0).as_str().to_owned()],
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::VramShrunk {
+                        lease_id,
+                        vram_cap_bytes,
+                        ..
+                    } => {
+                        assert_eq!(lease_id, "lease-1");
+                        assert_eq!(vram_cap_bytes, 24 * GIB);
+                        break;
+                    }
+                    other => panic!("expected VramShrunk, got {other:?}"),
+                }
+            }
+
+            // Wait for Job #1 to complete, then Yield Lease #1 while Worker 0 stays warm.
+            job1_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            write_frame(
+                &mut stream,
+                &ServerMsg::Yield {
+                    lease_id: "lease-1".into(),
+                    deadline_ms: 2_000,
+                    reason: "reclaim_between_jobs".into(),
+                    gpu_indices: Vec::new(),
+                    gpu_uuids: Vec::new(),
+                },
+            )
+            .unwrap();
+            loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::Released { lease_id, .. } => {
+                        assert_eq!(lease_id, "lease-1");
+                        break;
+                    }
+                    other => panic!("expected Released, got {other:?}"),
+                }
+            }
+
+            // Lease #2: Grant full 94 GiB again on the SAME warm Worker 0!
+            let req2 = loop {
+                match read_frame::<_, ClientMsg>(&mut stream).unwrap().unwrap() {
+                    ClientMsg::Heartbeat { .. } => continue,
+                    ClientMsg::AcquireLease { request_id, .. } => break request_id,
+                    other => panic!("expected AcquireLease #2, got {other:?}"),
+                }
+            };
+            write_frame(
+                &mut stream,
+                &ServerMsg::Grant {
+                    request_id: req2,
+                    lease_id: "lease-2".into(),
+                    gpu_indices: vec![0],
+                    vram_cap_bytes: 94 * GIB,
+                    time_slice_ms: 15_000,
+                },
+            )
+            .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let sched = NodeScheduler::boot(
+            vec![GpuDeviceInfo {
+                gpu: gpu_id(0),
+                ordinal: 0,
+                total_vram_bytes: 96 * GIB,
+            }],
+            PairwiseTopology::SingleGpu,
+            Arc::new(HostRamBudget::new(256 * GIB)),
+            Arc::clone(&spawner) as Arc<dyn WorkerSpawner>,
+        )
+        .expect("boot 1-GPU scheduler");
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched
+                .gpu_occupancy()
+                .iter()
+                .filter(|o| !o.out_of_service)
+                .count()
+                == 1
+        }));
+        let _arbiter = sched
+            .attach_arbiter(ArbiterClientConfig::new(&sock), None, None)
+            .expect("attach arbiter");
+
+        // Job #1 under Lease #1 (94 GiB): zero spurious SetVramCap before ShrinkVram!
+        let (r1_tx, r1_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(724),
+                priority: Priority::Normal,
+                model_key: "flux-40g".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 6 * GIB,
+                concurrent_vram_bytes: 40 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                yieldable: true,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-lease1", "flux-40g"),
+                reply: r1_tx,
+            },
+        );
+        assert!(wait_until(Duration::from_secs(5), || {
+            !spawner.invokes_seen.lock().unwrap().is_empty()
+        }));
+        assert!(
+            spawner.vram_cap_cmds_seen.lock().unwrap().is_empty(),
+            "fresh Lease #1 Grant must NOT send spurious SetVramCap before any ShrinkVram"
+        );
+        job1_running_tx.send(()).unwrap();
+        let frame1 = r1_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            frame1.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        assert_eq!(spawner.vram_cap_cmds_seen.lock().unwrap().len(), 1);
+        assert_eq!(spawner.vram_cap_cmds_seen.lock().unwrap()[0].1, 24 * GIB);
+        job1_done_tx.send(()).unwrap();
+
+        // Wait until Lease #1 is fully released while Worker 0 remains warm.
+        assert!(wait_until(Duration::from_secs(5), || {
+            sched.active_external_lease().is_none()
+        }));
+
+        // Job #2 triggers Lease #2 Grant(94 GiB): MUST push SetVramCap(94 GiB) to warm Worker 0
+        // so its `live_cap_override()` widens back from 24 GiB to 94 GiB!
+        let (r2_tx, r2_rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(725),
+                priority: Priority::Normal,
+                model_key: "flux-40g".into(),
+                allowed_widths: vec![1],
+                per_rank_vram_bytes: 6 * GIB,
+                concurrent_vram_bytes: 40 * GIB,
+                per_rank_host_ram_bytes: 2 * GIB,
+                yieldable: true,
+                ..JobSpec::default()
+            },
+            JobMeta::default(),
+            JobAction::GangInvoke {
+                payload: make_gang_payload("run-lease2", "flux-40g"),
+                reply: r2_tx,
+            },
+        );
+        let frame2 = r2_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            frame2.outcome.as_ref().map(|o| o.terminal.as_str()),
+            Some("succeeded")
+        );
+        let caps_seen: Vec<u64> = spawner
+            .vram_cap_cmds_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, lim, _)| *lim)
+            .collect();
+        assert_eq!(
+            caps_seen,
+            vec![24 * GIB, 94 * GIB],
+            "Lease #2 Grant(94 GiB) must push SetVramCap(94 GiB) to widen previously shrunk warm worker"
+        );
+        assert_eq!(
+            spawner.spawns.lock().unwrap().len(),
+            1,
+            "Worker 0 must remain warm (1 spawn total) across Lease #1 -> Lease #2"
         );
         done_tx.send(()).unwrap();
         sched.stop();
