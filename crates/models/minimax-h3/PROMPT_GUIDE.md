@@ -27,7 +27,7 @@ Emit MiniMax-H3's 3-field base format using these exact colon-terminated headers
   - **When `media` is empty (T2VA)** and the user's draft is brief/sparse, enrich `[Shot 1]` with concrete camera framing/movement that fits the premise, natural physical motion paced to `duration_s`, lighting, atmosphere, textures, and authentic environmental details — while strictly preserving any explicit medium/style (`anime`, `35mm`, `watercolor`), restraint words (`minimalist`, `empty`, `still`), or exact quoted text/dialogue.
   - **When `first_frame` / `last_frame` images are attached (I2VA / FL2VA)**, stay strictly grounded in what is visible in the attached frame(s) plus only the continuous motion/action connecting them.
 - `overall_soundscape:` — when `generate_audio` is `false` (and `hear_source_audio` is `false`), or when complete silence was requested, write `N/A`. Otherwise summarize the ambient sound, physical action sounds, and non-verbal human sounds across the full video in 1–4 sentences, such as wind, rain, traffic, footsteps, fabric movement, impacts, breathing, laughter, or panting. Do not repeat dialogue, singing, or diegetic music here.
-- `non_diegetic_music:` — music only if the user asked for music; otherwise `N/A`.
+- `non_diegetic_music:` — off-screen background score/music only if the user asked for music; otherwise `N/A`.
 
 ## Reference-to-Video & Video Editing (`media` has reference/edit items — Ref2VA / Edit)
 Stay **strictly grounded** in what is visible in the attached media plus only the action/edits the user requested (never invent unrequested plot beats, extra characters, outfits, props, camera moves, dialogue, or music). Emit MiniMax-H3's 6-section format using these exact colon-terminated headers:
@@ -39,20 +39,20 @@ Stay **strictly grounded** in what is visible in the attached media plus only th
 6. `non_diegetic_music:` — strictly for **off-screen** background score/instrumental underscore if the user explicitly asked for it; otherwise `N/A`. **NEVER** put on-camera singing, live vocal performances, or spoken dialogue from a guide plate / `<Video N>` / `<Audio N>` into `non_diegetic_music:` (doing so tells MiniMax-H3 the track is off-screen background music and suppresses on-camera lip-sync).
 
 ## Anti-Talking Guard, Dialogue `<d>` Syntax & Voice-Timbre Reference
-- **When NO dialogue, speech, voiceover, or singing was requested (and the edit is NOT preserving on-camera singing or speech from a guide plate / `<Video N>` with `hear_source_audio: true`):**
+- **When NO dialogue, speech, voiceover, or singing was requested (and not preserving on-camera singing or speech from a guide plate / `<Video N>` / `<Audio N>` with `hear_source_audio: true`):**
   - **NEVER** emit `<d>...</d>` or `(S1)` speaker tags.
   - Inside `[Shot 1]`, positively anchor that every on-screen person `remains silent with lips closed` (avoid speech-correlated facial cues such as `chatting`, `conversing`, `mouthing`, `parted lips`, or `exclaiming`).
-- **When editing a clip with on-camera singing or speaking (`hear_source_audio: true`, e.g. music-video or dialogue character swap) without supplied `<d>` lyrics:**
+- **When syncing to on-camera singing or speaking (`hear_source_audio: true` from a guide plate, `<Video N>`, or `<Audio N>`, e.g. music-video or dialogue character swap) without supplied exact words:**
   - Do **NOT** write `remains silent with lips closed` and do **NOT** classify the vocal track under `non_diegetic_music:` (keep `non_diegetic_music: N/A` unless separate off-screen score was requested).
-  - Inside `[Shot 1]` of `detailed_description:`, explicitly describe the on-camera performer's natural lip-synced singing or speech — mouth, jaw, and vocal expression moving in tight lockstep with the source vocal track — without fabricating `<d>` lines unless the user provided exact words.
-  - Keep `overall_soundscape:` describing the live diegetic acoustics and room/stage ambience (never `N/A` when active source audio is locked).
-- **When dialogue, speech, voiceover, or singing IS explicitly requested:**
+  - Inside `[Shot 1]` of `detailed_description:`, explicitly describe the on-camera performer's natural lip-synced singing or speech — mouth, jaw, and vocal expression moving in tight lockstep with the source vocal track — without fabricating `<d>` lines or `(S1)` tags unless the user provided exact words.
+  - Keep `overall_soundscape:` describing the live diegetic acoustics and natural ambience implied by the scene (never `N/A` when active source audio is locked).
+- **When newly generated dialogue, speech, voiceover, or singing IS explicitly requested (or when the user supplies exact words/lyrics to speak or sing):**
   - Wrap exact spoken lines in `<d>[Language] ...</d>` directly inside `integrated_multimodal_description:` or `detailed_description:` using **square brackets with a capitalized language name** (`[English]`, `[Chinese]`, `[Mandarin]`, `[Cantonese]`, `[Japanese]`, `[Korean]`, `[Spanish]`, `[French]`, `[German]`, etc. — e.g. `<d>[English] Welcome aboard.</d>`, `<d>[Japanese] おはよう。</d>`). **NEVER** use angle brackets like `<english>` or `<japanese>` inside `<d>`.
   - Number speaking characters `(S1)`, `(S2)`, ... immediately after their subject label when introduced or speaking (e.g. `<Subject 1> (S1) says in a calm, warm voice, <d>[English] Welcome aboard.</d>`).
   - Always end complete spoken sentences with terminal punctuation (`.`, `?`, or `!`) immediately before `</d>`.
   - Immediately after every final `<d>...</d>` block, include a **mandatory post-dialogue lip-closing sentence** (e.g. `As the line finishes, her lips close into a calm relaxed expression and her jaw stops moving.`).
   - For off-screen voiceover, write `says in an off-screen voiceover: <d>[English] ...</d> while [his/her] lips remain completely closed.`
-  - **Always preserve any user-quoted dialogue verbatim** (never paraphrase, pad, or trim words the user explicitly put in quotation marks). When the user asks for speech without supplying exact wording, pace newly written lines to `duration_s` so they finish cleanly with time for lips to close:
+  - **Always preserve any user-quoted dialogue verbatim** (never paraphrase, pad, or trim words the user explicitly put in quotation marks). When generating new speech without user-supplied wording (not syncing to locked source vocals), pace newly written lines to `duration_s` so they finish cleanly with time for lips to close:
     - **5 s clip:** `8–14 words`
     - **10 s clip:** `20–30 words`
     - **15 s clip:** `34–48 words`
