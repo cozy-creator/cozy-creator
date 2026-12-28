@@ -2977,6 +2977,29 @@ mod tests {
             .collect();
         assert_eq!(face_refs, vec![json!(hash('a')), json!(hash('b'))]);
 
+        // An edit that shows no more than faces goes without the body sheet and what's said of the clothes (xs-294).
+        for (slug, function) in [("minimax-h3-image", "generate"), ("qwen-image-2", "image"), ("flux-3-klein", "image")] {
+            let builtin = api::builtins::find(slug).unwrap();
+            let iface = builtin.interface();
+            let mut call = Call {
+                name: "headlock", tool: function, package: builtin.package, title: builtin.spec.title, reserved: &[], fields: &fields, own: None, gone: &gone,
+                callable: iface.callables.iter().find(|c| c.name == function).unwrap(), doc: &doc, lock: &lock, stand: &stand, pickup: None, inline: &[], enhanced: None,
+            };
+            let whole = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+            assert!(whole.prompt.contains("leather armor") && whole.media.len() == 4, "{slug}: {whole:?}");
+            let close = json!(crate::enhance::compile_faces(&call, &whole).unwrap());
+            assert_eq!(close["asked"], raw_prompt);
+            let rewrite = EnhancedPrompt { prompt: close["prompt"].as_str().map(str::to_owned), faces: true, ..Default::default() };
+            call.enhanced = Some(&rewrite);
+            let bound = bind(&call).unwrap();
+            assert!(bound.warnings.is_empty(), "{slug}: {:?}", bound.warnings);
+            for sent in [&close["media"], &bound.payload["prompt"]["references"]] {
+                let files: Vec<_> = sent.as_array().unwrap().iter().map(|one| one.get("asset").or(one.get("file")).unwrap().clone()).collect();
+                assert_eq!(files, ['a', 'b', 'd'].map(|c| json!(hash(c))), "{slug}");
+            }
+            assert!(!close.to_string().contains("leather armor") && !bound.payload["prompt"].to_string().contains("leather armor"), "{slug}");
+        }
+
         // 3. FLUX.3 Klein: natural ordinal aliases (`second image`, `third image`) survive cleanly
         //    while word-boundary check rejects `"image 20"` spoofing `"image 2"`.
         let klein_rewrite = "In the first image, replace the seated woman with the warrior from the second image and third image, and replace the standing woman with the woman from image 4 in a stone dungeon.";
@@ -3056,6 +3079,7 @@ mod tests {
             callable,fields:&fields,reserved:&[],doc:&doc,own:Some(shot),lock:&lock,stand:&stand,
             gone:&BTreeSet::new(),pickup:None,inline:&[],enhanced:None};
         let canonical = crate::enhance::compile_project_prompt(&call).unwrap().unwrap();
+        assert!(crate::enhance::compile_faces(&call, &canonical).is_none(), "Jay stays whole in a video");
         let media = canonical.media.iter().map(|m| m.asset.clone()).collect::<Vec<_>>();
         assert_eq!(media, ['d','a','b','c'].map(hash));
         assert!(!serde_json::to_string(&canonical).unwrap().contains("tutu"));

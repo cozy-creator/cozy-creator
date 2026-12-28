@@ -1422,6 +1422,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             interface: Some(interface),
             made: &direct_run_made_models(&submit.spec.models),
             canonical: &canonical,
+            faces: None,
             explicit_inputs: bound_payload,
             explicit_fields: Some(&explicit_fields),
             mode: direct_enhancer_mode,

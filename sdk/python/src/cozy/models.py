@@ -1259,12 +1259,19 @@ class PromptEnhancerEnhanceMediaItem(TypedDict, total=False):
     description: str | None
 
 
+class PromptEnhancerEnhanceFaces(TypedDict, total=False):
+    asked: str
+    prompt: str
+    media: Sequence[JsonValue]
+
+
 class PromptEnhancerEnhanceRequest(TypedDict, total=False):
     """Request payload for `prompt-enhancer/enhance`: Enhance a generative image or video prompt using Qwen-4 (with the target model's PROMPT_GUIDE.md) or the target model's declared official upsampler, capping attached reference images at 1024 px and validating media-label preservation."""
 
     prompt: str
     media: Sequence[PromptEnhancerEnhanceMediaItem]
     images: Sequence[MediaInput]
+    faces: None | PromptEnhancerEnhanceFaces
     guide: str | None
     mode: Literal["qwen4", "official"]
     target_model: str | None
@@ -3701,6 +3708,7 @@ __all__: list[str] = [
     "P_H3_IMAGE_UPSCALE",
     "PromptEnhancerDivideRequest",
     "PromptEnhancerDivideSegmentsItem",
+    "PromptEnhancerEnhanceFaces",
     "PromptEnhancerEnhanceMediaItem",
     "PromptEnhancerEnhanceRequest",
     "PromptEnhancerModels",

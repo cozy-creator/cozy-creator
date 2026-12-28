@@ -59,6 +59,9 @@ pub struct EnhanceOutput {
     pub checkpoint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewriter_label: Option<String>,
+    /// `prompt` is written for `EnhanceInput::faces`: only its pictures go with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub faces: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Value>,
 }
@@ -72,6 +75,7 @@ impl WireSchema for EnhanceOutput {
                 { "name": "rewriter", "schema": String::wire_schema_json() },
                 { "name": "checkpoint", "schema": String::wire_schema_json() },
                 { "name": "rewriter_label", "schema": Option::<String>::wire_schema_json() },
+                { "name": "faces", "schema": { "optional": bool::wire_schema_json() } },
                 {
                     "name": "params",
                     "schema": {
@@ -351,6 +355,17 @@ fn usable(canonical: &CanonicalPrompt, answer: &ChildCallResponse, specs: &[Infe
     Ok((prompt, params))
 }
 
+/// Whether an edit needs more of a person than their face (xs-294). `ASKED` is the request as it was typed.
+const FACE_OR_BOTH: &str = "The picture is about to be edited: \"ASKED\"\nA name in angle brackets stands for this picture or for a person of whom there are two sheets: close portraits, and the whole figure in their clothes. Does the edit need only the portraits, or both sheets?\nAnswer `face` if it only gives somebody another face or head, or if the picture shows whoever is replaced no further down than the waist and the request doesn't speak of the person's own clothes. Answer `both` in every other case, and if you aren't sure. One word.";
+
+/// `EnhanceInput::faces`: the request as it was typed, and what a rewriter is told if only faces go with it.
+#[derive(Deserialize)]
+struct Faces {
+    asked: String,
+    prompt: String,
+    media: Vec<Value>,
+}
+
 /// Pure `#[entrypoint]` operation module for `_/prompt-enhancer`.
 pub mod ops {
     use super::*;
@@ -406,7 +421,7 @@ pub mod ops {
         }
 
         let media = parse_canonical_media(&input.media);
-        let canonical = CanonicalPrompt {
+        let mut canonical = CanonicalPrompt {
             prompt: prompt_trimmed.to_owned(),
             media: media.clone(),
             edit_mode: input
@@ -440,7 +455,7 @@ pub mod ops {
 
         let mut capped_images: Vec<String> = Vec::with_capacity(raw_image_digests.len());
         let mut saved_files: Vec<SavedChildFile> = Vec::new();
-        for digest in raw_image_digests {
+        for digest in raw_image_digests.iter().cloned() {
             if has_spool
                 && let Some(path) =
                     lookup_staged_path(&digest, prepared.as_deref(), host_staged.as_deref())
@@ -632,6 +647,7 @@ pub mod ops {
                 rewriter: "official".to_owned(),
                 checkpoint: plan.checkpoint,
                 rewriter_label: Some(plan.label),
+                faces: false,
                 params,
             })
         } else {
@@ -643,8 +659,6 @@ pub mod ops {
             } else {
                 append_inferable_params_addendum(&guide, &inferable_specs)
             };
-            let user_json = serde_json::to_string_pretty(&canonical)
-                .unwrap_or_else(|_| canonical.prompt.clone());
             let checkpoint = input
                 .checkpoint
                 .as_deref()
@@ -652,6 +666,33 @@ pub mod ops {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| default_qwen4_checkpoint())
                 .to_owned();
+
+            let capped = |one: &CanonicalMedia| {
+                let at = raw_image_digests.iter().position(|digest| *digest == one.asset)?;
+                Some(capped_images[at].clone())
+            };
+            let edited: Vec<String> = canonical.media.iter().filter(|one| one.role == "edit").filter_map(capped).collect();
+            let mut faces = false;
+            if let Some(close) = input.faces.clone().filter(|_| !edited.is_empty()).and_then(|given| serde_json::from_value::<Faces>(given).ok()) {
+                let mut question = json!({
+                    "prompt": FACE_OR_BOTH.replace("ASKED", close.asked.trim()), "images": edited, "max_edge": ENHANCE_IMAGE_MAX_EDGE,
+                    "thinking": false, "max_tokens": 8,
+                });
+                api::builtins::plain_sampling("qwen4/ask", question.as_object_mut().expect("an object"));
+                let env = ChildCallEnvelope::new(question)
+                    .with_models(build_child_model_override("model", &checkpoint, &input.loras))
+                    .with_saved(saved_files.clone());
+                let answer = req.spawn(QWEN4_ASK_OP, env).await?;
+                // Anything but a clear `face` leaves the request as it is.
+                faces = answer.raw_text().trim().trim_matches(|c: char| !c.is_alphabetic()).eq_ignore_ascii_case("face");
+                if faces {
+                    canonical.prompt = close.prompt;
+                    canonical.media = parse_canonical_media(&close.media);
+                    capped_images = canonical.media.iter().filter_map(capped).collect();
+                }
+            }
+            let user_json = serde_json::to_string_pretty(&canonical)
+                .unwrap_or_else(|_| canonical.prompt.clone());
 
             let mut payload = Map::new();
             payload.insert("prompt".into(), Value::String(user_json));
@@ -704,6 +745,7 @@ pub mod ops {
                             rewriter: "qwen4".to_owned(),
                             checkpoint,
                             rewriter_label: Some("Qwen-4".to_owned()),
+                            faces,
                             params,
                         });
                     }
@@ -787,6 +829,7 @@ mod tests {
         ) -> AuthorResult<PendingChild> {
             let parsed: Value = serde_json::from_str(&payload_json)
                 .map_err(|e| AuthorError::ChildSerialization(e.to_string()))?;
+            let parsed_prompt = parsed["payload"]["prompt"].as_str().unwrap_or_default().to_owned();
             self.captured.lock().unwrap().push(CapturedChildCall {
                 module: op_module.to_owned(),
                 export: op_export.to_owned(),
@@ -801,7 +844,8 @@ mod tests {
                     })
             });
             let response = self.response.lock().unwrap();
-            let body = response.get("again").filter(|_| again).unwrap_or(&response).to_string();
+            let asks = parsed_prompt.contains("only the portraits, or both sheets?");
+            let body = response.get("again").filter(|_| again).or_else(|| response.get("sheets").filter(|_| asks)).unwrap_or(&response).to_string();
             Ok(PendingChild::ready(call_index, child_cancel, Ok(body)))
         }
     }
@@ -1229,6 +1273,46 @@ mod tests {
                 json!({ "texts": [bad], "finish_reason": "stop" }),
             );
             assert!(answer.is_err(), "{bad} became {answer:?}");
+        }
+    }
+
+    /// Qwen4 looks at the picture to edit alone, and only a clear `face` leaves the body sheets out, of the words as of the pictures.
+    #[test]
+    fn an_edit_that_shows_no_more_than_the_face_is_rewritten_without_the_body_sheet() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sha = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+        let one = |slot: usize, role: &str, asset: char| json!({"slot": slot, "role": role, "kind": "image", "label": format!("<Picture {slot}>"), "asset": sha(asset)});
+        let whole = json!({
+            "prompt": "Character 1 is one person, <Picture 2> and <Picture 3>, in a blue suit.\nReplace the woman in <Picture 1> with Character 1.",
+            "media": [one(1, "edit", 'a'), one(2, "reference", 'b'), one(3, "reference", 'c')], "target_model": "minimax-h3-image/generate",
+        });
+        let mut offered = whole.clone();
+        offered["faces"] = json!({
+            "asked": "Replace the woman in <edit:Phone> with <Ines>.",
+            "prompt": "Character 1 is one person, <Picture 2>.\nReplace the woman in <Picture 1> with Character 1.",
+            "media": [one(1, "edit", 'a'), one(2, "reference", 'b')],
+        });
+        let ask = |request: &Value, sheets: &str, rewrite: &str| {
+            let answers = json!({"texts": [rewrite], "finish_reason": "stop", "sheets": {"texts": [sheets], "finish_reason": "stop"}});
+            let (answer, calls) = run_enhance_with_mock(request.clone(), StagedInputs::new(), dir.path().to_path_buf(), answers);
+            (serde_json::from_value::<EnhanceOutput>(answer.unwrap()).unwrap(), calls)
+        };
+        let (close, calls) = ask(&offered, " Face.", "Ines from <Picture 2> stands in for the woman of <Picture 1>.");
+        assert!(close.faces);
+        assert_eq!(calls.len(), 2);
+        let (question, rewrite) = (&calls[0].payload["payload"], &calls[1].payload["payload"]);
+        assert_eq!(question["images"], json!([sha('a')]));
+        assert!(question["prompt"].as_str().unwrap().contains("Replace the woman in <edit:Phone> with <Ines>."));
+        assert_eq!(rewrite["images"], json!([sha('a'), sha('b')]));
+        assert!(!rewrite["prompt"].as_str().unwrap().contains("blue suit"));
+
+        let words = "Ines from <Picture 2> and <Picture 3> stands in for the woman of <Picture 1>.";
+        let (_, without) = ask(&whole, "face", words);
+        assert_eq!(without.len(), 1);
+        for unclear in ["both", "face or both", "faces", ""] {
+            let (both, calls) = ask(&offered, unclear, words);
+            assert!(!both.faces, "{unclear}");
+            assert_eq!(calls[1].payload, without[0].payload, "{unclear}");
         }
     }
 

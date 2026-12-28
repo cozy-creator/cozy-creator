@@ -11,8 +11,11 @@ use crate::shared::{OPT_FLOAT_TYPE_JSON, RETIRED_INSTRUCTIONS};
 /// Ordered media item schema matching `api::canonical_prompt::CanonicalMedia`.
 pub const ENHANCE_MEDIA_TYPE_JSON: &str = r#"{"list":{"fields":[{"default":1,"name":"slot","type":"int","wire":"optional"},{"default":"reference","name":"role","type":"str","wire":"optional"},{"default":"image","name":"kind","type":"str","wire":"optional"},{"default":"","name":"label","type":"str","wire":"optional"},{"default":"","name":"asset","type":"str","wire":"optional"},{"name":"description","type":{"union":["str","null"]},"wire":"optional"}]}}"#;
 
+/// The type of [`EnhanceInput::faces`].
+pub const ENHANCE_FACES_TYPE_JSON: &str = r#"{"union":["null",{"fields":[{"name":"asked","type":"str"},{"name":"prompt","type":"str"},{"name":"media","type":{"list":"any"}}]}]}"#;
+
 /// Typed JSON output schema for `_/prompt-enhancer/enhance`.
-pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}"#;
+pub const ENHANCE_RESULT_JSON: &str = r#"{"fields":[{"name":"prompt","type":"str"},{"name":"rewriter","type":"str"},{"name":"checkpoint","type":"str"},{"name":"rewriter_label","type":"str","wire":"optional"},{"default":false,"name":"faces","type":"bool","wire":"optional"},{"default":{},"name":"params","type":{"map":{"key":"str","value":"any"}},"wire":"optional"}]}"#;
 
 /// Execution mode for `_/prompt-enhancer/enhance` (`"qwen4"` or `"official"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, ModelChoice)]
@@ -40,6 +43,9 @@ pub struct EnhanceInput {
     /// Optional attached reference images staged for VLM inspection (in slot order; omitted when digests are supplied only via `media[].asset`).
     #[cozy(staged_media(image), default, max_items = 16)]
     pub images: Vec<StagedMedia>,
+    /// The same request with only the face sheet of each person, and the words as they were typed (`{ asked, prompt, media }`). Qwen-4 looks at the picture to edit and rewrites this one if the edit shows no more of them; `faces` in the result says so.
+    #[cozy(type_json = ENHANCE_FACES_TYPE_JSON)]
+    pub faces: Option<Value>,
     /// Optional explicit Markdown prompting guide override (replaces resolved `PROMPT_GUIDE.md` / fallback guide).
     #[cozy(max_length = 1048576, prose)]
     pub guide: Option<String>,

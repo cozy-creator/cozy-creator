@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_prompt},
+    enhance::{EnhanceOutcome, Place, PromptFor, compile_faces, compile_project_prompt},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -729,6 +729,7 @@ pub(super) async fn enhance_asset(
         let Some(canonical) = compile_project_prompt(&call).map_err(Refusal)? else {
             return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
         };
+        let faces = compile_faces(&call, &canonical);
 
         let made = asset.made.clone();
         (
@@ -740,6 +741,7 @@ pub(super) async fn enhance_asset(
             model_key,
             current_basis,
             canonical,
+            faces,
             made,
             fields,
             explicit_fields,
@@ -754,6 +756,7 @@ pub(super) async fn enhance_asset(
         model_key,
         current_basis,
         canonical,
+        faces,
         made,
         fields,
         explicit_fields,
@@ -781,6 +784,7 @@ pub(super) async fn enhance_asset(
         interface: Some(&iface),
         made: &made,
         canonical: &canonical,
+        faces: faces.as_ref(),
         explicit_inputs: &fields,
         explicit_fields: Some(&explicit_fields),
         mode,
