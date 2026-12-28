@@ -750,8 +750,7 @@ async fn run_klein_entrypoint<'r>(
                 (neg_outs[0].clone(), neg_outs[1].clone(), cn.clone(), sn.clone(), ref_cached),
                 latent_blend.clone(),
             );
-            // As one batch where that fits. One pass after the other needs about half the memory and gives the same picture, but not
-            // to the last bit (cr-733).
+            // As one batch where that fits. One pass after the other needs about half the memory and gives the same bits (cr-733).
             let together = *neg_seq == pos_seq && {
                 let bf16 = |shape: [usize; 2]| TensorDesc::contiguous(shape, DType::Bf16);
                 let mut inputs = vec![("latent", bf16([img_tokens, cfg.in_channels])), ("t_sin", bf16([1, cfg.timestep_channels]))];
