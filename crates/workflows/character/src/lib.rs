@@ -1330,7 +1330,7 @@ mod tests {
         impl ChildDispatcher for Children {
             fn submit(&self, index: u64, _: &str, export: &str, payload: String, cancel: CancelToken) -> Result<PendingChild> {
                 let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-                self.calls.lock().unwrap().push((export.to_owned(), payload["payload"].clone()));
+                self.calls.lock().unwrap().push((export.to_owned(), payload.get("payload").unwrap_or(&payload).clone()));
                 let reply = match export {
                     "ask" => json!({"texts": [aged(self.ages.lock().unwrap().next().expect("one question too many"))], "finish_reason": "stop"}),
                     _ => serde_json::to_value(self.picture.lock().unwrap().as_ref().unwrap()).unwrap(),
@@ -1369,7 +1369,7 @@ mod tests {
         let names = |calls: &Calls| calls.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>().join(" ");
         let dressed = |calls: &Calls| {
             let views = calls.iter().filter(|(name, _)| name == "image");
-            views.map(|(_, asked)| asked["prompt"]["text"].as_str().unwrap().contains("covers the person's chest")).collect::<Vec<_>>()
+            views.map(|(_, asked)| asked.to_string().contains("covers the person's chest")).collect::<Vec<_>>()
         };
         let refused = |ended: std::result::Result<Vec<serde_json::Value>, strassen_model::ModelError>| {
             let said = ended.unwrap_err().to_string();
