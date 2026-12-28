@@ -474,10 +474,12 @@ fn run_machine(
             arbiter_cfg.idle_vram_release =
                 idle_vram_release_secs.map(std::time::Duration::from_secs);
             arbiter_cfg.idle_exit = idle_exit_secs.map(std::time::Duration::from_secs);
-            let idle_check_service = service.clone();
-            let can_idle_exit: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-                idle_check_service.idle().unwrap_or(false)
-                    && !crate::private_io::working(&idle_check_service.engine.projects())
+            let (used, engine) = (lifecycle.clone(), service.engine.clone());
+            let unused_for: Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync> = Arc::new(move || {
+                let epoch = used.epoch();
+                let (working, ended_ms) = engine.jobs(used.ended_ms()).ok()?;
+                let working = working || crate::private_io::working(&engine.projects());
+                used.unused_for(crate::machine::lifecycle::Jobs { working, ended_ms }, epoch)
             });
             let park_service = service.clone();
             let on_park_now: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |reason| {
@@ -520,7 +522,7 @@ fn run_machine(
                 crate::machine::supervise::leave(0);
             });
             let client =
-                pool.attach_arbiter(arbiter_cfg, Some(on_park_now), Some(can_idle_exit))?;
+                pool.attach_arbiter(arbiter_cfg, Some(on_park_now), Some(unused_for))?;
             tracing::info!(
                 target: crate::config::MACHINE,
                 socket = %socket_path.display(),

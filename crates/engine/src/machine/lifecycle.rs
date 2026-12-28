@@ -127,6 +127,7 @@ struct Ledger {
     released: bool,
 }
 
+#[derive(Clone)]
 struct State {
     ledger: Ledger,
     jobs: Jobs,
@@ -406,9 +407,21 @@ impl Lifecycle {
 
     /// When the idle clock started, as last read: none while working, activating or released.
     fn idle_since(&self) -> Option<i64> {
-        let state = self.state.lock().unwrap();
-        let idle = !self.working(&state) && !state.activating && !state.ledger.released;
-        idle.then(|| self.idle_end(&state) - self.window())
+        self.idle_since_by(&self.state.lock().unwrap())
+    }
+    fn idle_since_by(&self, state: &State) -> Option<i64> {
+        let idle = !self.working(state) && !state.activating && !state.ledger.released;
+        idle.then(|| self.idle_end(state) - self.window())
+    }
+
+    /// How long nothing has used this machine, with `jobs` read just now, after admission epoch `epoch`: no job, no request that may
+    /// bring one, no bytes that moved. None while something does.
+    pub(crate) fn unused_for(&self, jobs: Jobs, epoch: u64) -> Option<Duration> {
+        let mut state = self.state.lock().unwrap().clone();
+        state.jobs = Jobs { working: jobs.working, ended_ms: jobs.ended_ms.max(state.jobs.ended_ms) };
+        state.sampled = epoch;
+        let since = self.idle_since_by(&state)?;
+        Some(Duration::from_millis((now_ms() - since).max(0) as u64))
     }
 
     /// A client follows a run's events or a log: the machine is in use until it lets go.
@@ -1140,6 +1153,31 @@ mod tests {
             check_in_stale_limit(Duration::from_secs(30)),
             Duration::from_secs(90)
         );
+    }
+
+    /// For `--idle-exit-secs`: the time counts from the last job's end and from the last bytes read, not while either goes on (cr-721).
+    #[test]
+    fn a_machine_is_unused_from_its_last_job_or_bytes_on() {
+        let dir = tempfile::tempdir().unwrap();
+        for rental in [false, true] {
+            let lifecycle = Lifecycle::open(dir.path().join(format!("{rental}.json")), rental, true, 900_000).unwrap();
+            let long_ago = now_ms() - 600_000;
+            lifecycle.state.lock().unwrap().ledger.idle_since_ms = long_ago;
+            let secs = |working, ended_ms| lifecycle.unused_for(Jobs { working, ended_ms }, lifecycle.epoch()).map(|unused| unused.as_secs());
+            assert!(secs(false, 0).unwrap() >= 600);
+            assert_eq!(secs(true, 0), None);
+            assert!((100..160).contains(&secs(false, now_ms() - 100_000).unwrap()));
+            // A request that may bring a job: also once it's through, if the jobs were read before.
+            let before = lifecycle.epoch();
+            let admission = lifecycle.admit().unwrap();
+            assert_eq!(secs(false, 0), None);
+            drop(admission);
+            assert_eq!(lifecycle.unused_for(Jobs::default(), before), None);
+            assert!(secs(false, 0).unwrap() >= 600);
+            // A result is being fetched.
+            lifecycle.transferred();
+            assert!(secs(false, now_ms() - 100_000).unwrap() < 60);
+        }
     }
 
     #[test]

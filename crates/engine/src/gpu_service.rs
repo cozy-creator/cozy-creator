@@ -3122,10 +3122,10 @@ impl Pool {
         &self,
         config: crate::arbiter_client::ArbiterClientConfig,
         on_park_now: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
-        can_idle_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        unused_for: Option<Arc<dyn Fn() -> Option<std::time::Duration> + Send + Sync>>,
     ) -> io::Result<Arc<crate::arbiter_client::ArbiterClient>> {
         self.scheduler
-            .attach_arbiter(config, on_park_now, can_idle_exit)
+            .attach_arbiter(config, on_park_now, unused_for)
     }
     /// A warm set keeps something in memory here (a member at `imported` or above that binds a
     /// model), so this computer's machine stays up for it instead of exiting idle.

@@ -402,11 +402,10 @@ pub trait ArbiterHooks: Send + Sync + 'static {
     /// weights, clears any active lease, and returns `Some((released_lease_id, vram_remaining))`.
     fn on_idle_vram_release(&self) -> Option<(Option<String>, u64)>;
 
-    /// Gate evaluated immediately before `--idle-exit-secs` initiates clean shutdown (e.g. verifying
-    /// non-GPU CPU/install runs and `private_io` are also idle). Returning `false` defers idle exit
-    /// without marking the client parked.
-    fn can_idle_exit(&self) -> bool {
-        true
+    /// How long nothing has used the machine, with or without a GPU; none while something does. `--idle-exit-secs` ends it once
+    /// that's long enough.
+    fn unused_for(&self) -> Option<Duration> {
+        Some(Duration::MAX)
     }
 
     /// Clean park shutdown (`ServerMsg::ParkNow` or `--idle-exit-secs`). Invoked at most once
@@ -1738,20 +1737,21 @@ mod imp {
                 if let Some(exit_after) = shared.config.idle_exit {
                     let retry_ready = next_idle_exit_retry.is_none_or(|at| now >= at);
                     if status.idle_duration >= exit_after && retry_ready {
-                        if shared.hooks.can_idle_exit() {
+                        let unused = shared.hooks.unused_for();
+                        if unused.is_some_and(|unused| unused >= exit_after) {
                             if shared.mark_parked("idle_exit_timeout".into()) {
                                 tracing::info!(
                                     target: crate::config::MACHINE,
-                                    idle_secs = status.idle_duration.as_secs(),
+                                    idle_secs = unused.unwrap_or_default().as_secs(),
                                     "idle exit threshold reached; initiating clean park shutdown"
                                 );
                                 shared.perform_park_drain_and_notify("idle_exit_timeout");
                                 continue;
                             }
                         } else {
-                            // Non-GPU work active; defer idle exit cleanly without spinning.
-                            next_idle_exit_retry =
-                                Some(now + exit_after.max(Duration::from_millis(50)));
+                            // Used without the GPU, now or less than that ago: the next look is when it could be long enough.
+                            let left = exit_after.saturating_sub(unused.unwrap_or_default());
+                            next_idle_exit_retry = Some(now + left.max(Duration::from_millis(50)));
                         }
                     }
                 }
@@ -2627,6 +2627,7 @@ mod tests {
 
         #[test]
         fn idle_release_fires_once_per_episode_without_busy_spin_and_defers_idle_exit_when_busy() {
+            const IDLE_EXIT: Duration = Duration::from_millis(1_000);
             let dir = tempfile::tempdir().unwrap();
             let sock = dir.path().join("arbiter-episode.sock");
             let listener = UnixListener::bind(&sock).unwrap();
@@ -2649,7 +2650,7 @@ mod tests {
             struct EpisodeHooks {
                 status: Mutex<ArbiterRuntimeStatus>,
                 idle_calls: AtomicU64,
-                allow_exit: std::sync::atomic::AtomicBool,
+                unused_since: Mutex<Option<Instant>>,
                 park_tx: Mutex<Option<mpsc::Sender<String>>>,
             }
             impl ArbiterHooks for EpisodeHooks {
@@ -2663,8 +2664,8 @@ mod tests {
                     self.idle_calls.fetch_add(1, Ordering::AcqRel);
                     None
                 }
-                fn can_idle_exit(&self) -> bool {
-                    self.allow_exit.load(Ordering::Acquire)
+                fn unused_for(&self) -> Option<Duration> {
+                    self.unused_since.lock().unwrap().map(|since| since.elapsed())
                 }
                 fn on_park_now(&self, reason: &str) -> bool {
                     if let Some(tx) = self.park_tx.lock().unwrap().take() {
@@ -2678,37 +2679,37 @@ mod tests {
             let hooks = Arc::new(EpisodeHooks {
                 status: Mutex::new(ArbiterRuntimeStatus {
                     active_lease_id: None,
-                    idle_duration: Duration::from_millis(100),
+                    idle_duration: IDLE_EXIT * 9,
                     idle_episode: 1,
                     vram_bytes_used: 0,
                     has_active_or_waiting_work: false,
                 }),
                 idle_calls: AtomicU64::new(0),
-                allow_exit: std::sync::atomic::AtomicBool::new(false),
+                unused_since: Mutex::new(None),
                 park_tx: Mutex::new(Some(park_tx)),
             });
             let mut cfg = ArbiterClientConfig::new(&sock);
             cfg.idle_vram_release = Some(Duration::from_millis(20));
-            cfg.idle_exit = Some(Duration::from_millis(30));
+            cfg.idle_exit = Some(IDLE_EXIT);
             let client = ArbiterClient::connect(cfg, hooks.clone()).unwrap();
 
             // Wait 120ms: episode 1 MUST call on_idle_vram_release ONCE (zero 200 Hz busy-spin!)
-            // and MUST NOT park while can_idle_exit() == false (`P0-5`, `P1-8`).
+            // and MUST NOT park while something uses the machine (`P0-5`, `P1-8`).
             std::thread::sleep(Duration::from_millis(120));
             assert_eq!(
                 hooks.idle_calls.load(Ordering::Acquire),
                 1,
                 "idle episode 1 must not busy-spin"
             );
-            assert!(!client.is_parked(), "idle_exit must defer while can_idle_exit() is false");
+            assert!(!client.is_parked(), "idle_exit must defer while something uses the machine");
 
             // Simulate a fast sub-5s job completing -> bumps idle_episode 1 -> 2 and notifies!
-            // With `allow_exit` still false, episode 2 MUST call on_idle_vram_release ONCE
+            // With the machine still in use, episode 2 MUST call on_idle_vram_release ONCE
             // without busy-spinning and keep deferring idle_exit (`P0-5`, `P1-8`).
             {
                 let mut st = hooks.status.lock().unwrap();
                 st.idle_episode = 2;
-                st.idle_duration = Duration::from_millis(50);
+                st.idle_duration = IDLE_EXIT * 2;
             }
             client.notify_idle_changed();
             std::thread::sleep(Duration::from_millis(120));
@@ -2719,14 +2720,16 @@ mod tests {
             );
             assert!(!client.is_parked(), "idle_exit must remain deferred while busy");
 
-            // Once non-GPU work clears (`can_idle_exit() == true`), idle_exit fires cleanly.
-            hooks.allow_exit.store(true, Ordering::Release);
+            // Once non-GPU work ends, idle_exit fires after its whole time and not twice that.
+            let ended = Instant::now();
+            *hooks.unused_since.lock().unwrap() = Some(ended);
             client.notify_idle_changed();
 
             let reason = park_rx
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(IDLE_EXIT * 5)
                 .expect("clearing non-GPU busy gate should trigger idle_exit cleanly");
             assert_eq!(reason, "idle_exit_timeout");
+            assert!((IDLE_EXIT..IDLE_EXIT * 2).contains(&ended.elapsed()), "{:?}", ended.elapsed());
 
             client.stop();
             srv.join().unwrap();

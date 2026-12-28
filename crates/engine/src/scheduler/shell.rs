@@ -936,7 +936,7 @@ struct PendingExternalYield {
 struct SchedulerArbiterHooks {
     scheduler: Weak<NodeScheduler>,
     on_park_now: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
-    can_idle_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    unused_for: Option<Arc<dyn Fn() -> Option<Duration> + Send + Sync>>,
 }
 
 impl ArbiterHooks for SchedulerArbiterHooks {
@@ -980,10 +980,8 @@ impl ArbiterHooks for SchedulerArbiterHooks {
         sched.release_external_lease_if_idle()
     }
 
-    fn can_idle_exit(&self) -> bool {
-        self.can_idle_exit
-            .as_ref()
-            .is_none_or(|check| check())
+    fn unused_for(&self) -> Option<Duration> {
+        self.unused_for.as_ref().map_or(Some(Duration::MAX), |unused_for| unused_for())
     }
 
     fn on_park_now(&self, reason: &str) -> bool {
@@ -1336,12 +1334,12 @@ impl NodeScheduler {
         self: &Arc<Self>,
         config: ArbiterClientConfig,
         on_park_now: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
-        can_idle_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        unused_for: Option<Arc<dyn Fn() -> Option<Duration> + Send + Sync>>,
     ) -> io::Result<Arc<ArbiterClient>> {
         let hooks = Arc::new(SchedulerArbiterHooks {
             scheduler: Arc::downgrade(self),
             on_park_now,
-            can_idle_exit,
+            unused_for,
         });
         let client = ArbiterClient::connect(config, hooks)?;
         *self.arbiter_client.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&client));
