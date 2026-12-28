@@ -350,11 +350,11 @@ impl Plan {
         };
         Ok(self)
     }
-    /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
-    /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     fn strengths(&self) -> BTreeMap<String, f64> {
         self.sources.iter().filter_map(|source| Some((source.parameter.clone(), source.strength?))).collect()
     }
+    /// The request's weight precision (`PrepareRequest::bits`): the lane width of the first slot
+    /// built up front, not always the one `--lane` names. The Runtime reads it nowhere.
     pub(crate) fn bits(&self) -> u32 {
         self.slots.iter().find(|slot| !slot.on_demand).map_or(0, |slot| crate::precision::bits(&slot.precision))
     }

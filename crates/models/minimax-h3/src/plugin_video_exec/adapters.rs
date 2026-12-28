@@ -173,10 +173,10 @@ pub fn resolve_h3_plate_lora_from_weights(
     }
 }
 
-/// How strongly the request wants the LoRA of one of its slots, the first of `names` that it says something of.
-fn strength_asked(weights: &WeightSlots, names: &[&str]) -> Option<f32> {
+/// How strongly the request wants the LoRA of `slot`, if it says so.
+fn strength_asked(weights: &WeightSlots, slot: &str) -> Option<f32> {
     let asked = weights.resource::<BTreeMap<String, f64>>(INVOKE_STRENGTHS_RESOURCE_KEY)?;
-    names.iter().find_map(|name| asked.get(*name)).map(|strength| *strength as f32)
+    asked.get(slot).map(|strength| *strength as f32)
 }
 
 /// Resolve the bound `matlowai/orb360` LoRA checkpoint from per-invoke sources or active slots.
@@ -671,8 +671,7 @@ pub(crate) fn resolve_h3_request_adapters(
                     mode,
                     checkpoint,
                     primary: primary_ck,
-                    strength: strength_asked(weights, &[mode.as_str(), &format!("edit.models.{}", mode.as_str())])
-                        .unwrap_or(mode.default_strength()),
+                    strength: strength_asked(weights, mode.as_str()).unwrap_or(mode.default_strength()),
                 }),
                 (Some(mode), None) => {
                     return Err(ModelError::Weights(format!(
@@ -763,7 +762,7 @@ pub(crate) fn resolve_h3_request_adapters(
             let (trunk_name, effective_trunk) =
                 resolve_effective_trunk(primary_ck, MinimaxH3Variant::Ref2va);
             let orb_ck = resolve_orbit_orb360_lora_from_weights(weights)?;
-            let orb_strength = strength_asked(weights, &["lora", "orbit.models.lora"]).unwrap_or(H3_ORB360_DEFAULT_STRENGTH);
+            let orb_strength = strength_asked(weights, "lora").unwrap_or(H3_ORB360_DEFAULT_STRENGTH);
             ensure_h3_turbo_overlay_present(orbit_req.turbo, checkpoints.pdd8_checkpoint.is_some())?;
             let pdd8_sha = checkpoints
                 .pdd8_checkpoint
