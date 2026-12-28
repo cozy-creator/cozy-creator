@@ -823,7 +823,7 @@ fn forget_jobs(tx: &Transaction<'_>, which: &str, values: impl rusqlite::Params)
         statement.query_map(values, |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?
     };
     for (id, key) in &jobs {
-        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
+        for sql in ["DELETE FROM run_logs WHERE run = ?1", "DELETE FROM outputs WHERE run = ?1", "DELETE FROM run_placements WHERE run = ?1", "DELETE FROM run_retries WHERE run = ?1", "DELETE FROM run_came_from WHERE run = ?1", "DELETE FROM run_routes WHERE run = ?1", "DELETE FROM responses WHERE run = ?1",
                     "UPDATE asks SET run = NULL WHERE run = ?1", "DELETE FROM ended_jobs WHERE run = ?1"] {
             tx.execute(sql, [id])?;
         }
@@ -929,6 +929,11 @@ pub(crate) trait RunJournal {
             )?;
             Ok(!busy)
         })
+    }
+
+    /// The machine run `id` last came back from into the queue.
+    fn came_from(&self, id: &str) -> Result<Option<String>> {
+        self.journal_read(|conn| Ok(conn.query_row("SELECT machine FROM run_came_from WHERE run = ?1", [id], |row| row.get(0)).optional()?))
     }
 
     /// Where the plan sent run `id`, and its offer there (cl-967): the first said stands.
@@ -2351,6 +2356,7 @@ impl Store {
         writer.execute_batch(crate::project::journal::PLACEMENTS)?;
         writer.execute_batch(crate::project::journal::WORDS)?;
         writer.execute_batch(crate::project::journal::RETRIES)?;
+        writer.execute_batch(crate::project::journal::CAME_FROM)?;
         writer.execute_batch(crate::project::journal::ROUTES)?;
         writer.execute_batch(crate::project::journal::RESPONSES)?;
         writer.execute_batch(crate::maintenance_source::TABLES)?;
@@ -3635,14 +3641,8 @@ fn requeue_in(tx: &Transaction, row: &RunRow, why: &str, served: bool, said: Sai
     if taken {
         retried(tx, id, why)?;
     }
-    // Where it was, unless its plan has said so: once it's back in the queue only this says which rental never came up (`never_came`), as whoever
-    // asked for it may note it only now (cl-1799).
-    if let Some(machine) = row.machine.clone() {
-        let was = api::calcifer::Placed {
-            machine, quoted_at_ms: now_ms(), finish_at_ms: None, basis: api::machine::Basis::None, warm: false, prepare_ms: 0, fetch_bytes: 0, size: Default::default(), formula_ms: None,
-        };
-        tx.execute("INSERT OR IGNORE INTO run_placements (run, placed) VALUES (?1, ?2)", params![id, serde_json::to_string(&was).expect("a placement serializes")])?;
-    }
+    // Once it's back in the queue only this says which rental never came up (`never_came`), as whoever asked for it may note it only now (cl-1799).
+    tx.execute("INSERT OR REPLACE INTO run_came_from (run, machine) SELECT id, machine FROM runs WHERE id = ?1 AND machine IS NOT NULL", [id])?;
     tx.execute(
         "UPDATE runs SET state = 'queued', attempt = ?2, cursor = 0, machine_number = NULL, machine_state = NULL, accepted_at = NULL, started_at = NULL,
             machine = NULL, wants = 'any', pinned = 0

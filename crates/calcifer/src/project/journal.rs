@@ -518,6 +518,8 @@ pub(crate) const PLACEMENTS: &str = "CREATE TABLE IF NOT EXISTS run_placements (
 /// Why a run's attempt before its current one stopped (cl-1173), its record's `retry`: kept beside `runs`, so a project.db or store an
 /// older Calcifer wrote opens as it was, and one never retried has no row.
 pub(crate) const RETRIES: &str = "CREATE TABLE IF NOT EXISTS run_retries (run TEXT PRIMARY KEY, why TEXT NOT NULL) STRICT, WITHOUT ROWID;";
+/// The machine a run last came back from into the queue (cl-1799): beside `runs`, as `RETRIES`.
+pub(crate) const CAME_FROM: &str = "CREATE TABLE IF NOT EXISTS run_came_from (run TEXT PRIMARY KEY, machine TEXT NOT NULL) STRICT, WITHOUT ROWID;";
 /// What a run has said while it goes, thinking too, all but the last of it (`Live::unkept`), for the next Calcifer should this one die
 /// (cl-1500): gone once it ends.
 pub(crate) const WORDS: &str = "CREATE TABLE IF NOT EXISTS run_words (
