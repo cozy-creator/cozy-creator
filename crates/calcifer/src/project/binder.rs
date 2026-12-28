@@ -1657,7 +1657,6 @@ impl<'a> Binder<'a> {
             nothing: vec![],
             missing_keys: BTreeSet::new(),
         };
-        let original_tokens = None;
         let is_primary = primary_prompt_field(self.call.callable) == Some(at);
         let form = prompt_form_for_package(self.call.package);
 
@@ -1807,17 +1806,12 @@ impl<'a> Binder<'a> {
                         self.character_error.get_or_insert_with(|| why.to_owned());
                         return Value::Null;
                     }
-                    Ok(Some(grounded)) => {
+                    Ok(Ok(grounded)) => {
                         bound_plan.prompt_text = grounded;
                     }
-                    Ok(None) => {
-                        // A face-only subject appeared on a multi-person or non-leading line in
-                        // `retention_analysis:`: never let it pull clothing/body details — fall
-                        // back cleanly to Original's deterministic six-section rendering.
-                        state.said.push(
-                            "The rewrite mixed a face-only Character retention line. Using the original prompt."
-                                .into(),
-                        );
+                    // Who is who isn't clear in it: the person's own words, with all they named.
+                    Ok(Err(why)) => {
+                        state.said.push(why.into());
                         labels::promote_edit(spec, &mut state.references);
                         if let Err(why) = state.number_character_images() {
                             self.character_error.get_or_insert_with(|| why.to_owned());
@@ -1833,7 +1827,6 @@ impl<'a> Binder<'a> {
                         );
                         bound_plan.prompt_text = state.character_text(
                             orig_tokens,
-                            None,
                             label_by_key,
                             true,
                             spec.renders_description(),
@@ -1934,7 +1927,7 @@ impl<'a> Binder<'a> {
         let mut rendered_text = if state.characters.is_empty() {
             render_tokenized_prompt(segments, &label_by_key)
         } else {
-            state.character_text(segments, original_tokens, label_by_key, six_section, spec.renders_description(), self.video_plate().is_some())
+            state.character_text(segments, label_by_key, six_section, spec.renders_description(), self.video_plate().is_some())
         };
         if spec.renders_description() && !state.references.is_empty() {
             // Collapse extra spaces left by empty `{description}` substitutions (matching SDXL),
@@ -3078,26 +3071,33 @@ mod tests {
         assert!(prompt.contains("distinct coat") && !prompt.contains("old coat"));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 1>") && l.contains("<Picture 2>") && l.contains("<Picture 3>")));
         assert!(prompt.lines().any(|l| l.starts_with("<Subject 2>") && l.contains("<Picture 4>") && l.contains("<Picture 5>")));
-        // Stage 3 (`cl-1851`) deterministically grounds `<Subject 1>` and `<Subject 2>` onto
-        // their exact `<Picture N>` sheets in RC `face` before `body` order even on rewrites.
-        let rewritten = run(text, Some("Two people in a park"), BTreeSet::new()).unwrap();
-        let rewritten_refs = rewritten.payload["prompt"]["references"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["file"].clone())
-            .collect::<Vec<_>>();
-        assert_eq!(rewritten_refs, ['e','a','b','c','d'].map(|c| json!(hash(c))));
-        let rewritten_text = rewritten.payload["prompt"]["text"].as_str().unwrap();
-        assert!(rewritten_text.contains("Two people in a park"), "{rewritten_text}");
-        assert!(
-            rewritten_text.lines().any(|l| l.starts_with("<Subject 1> is one person.") && l.contains("facial features from <Picture 2>") && l.contains("build and clothing from <Picture 3>")),
-            "{rewritten_text}"
-        );
-        assert!(
-            rewritten_text.lines().any(|l| l.starts_with("<Subject 2> is one person.") && l.contains("facial features from <Picture 4>") && l.contains("build and clothing from <Picture 5>")),
-            "{rewritten_text}"
-        );
+        // A rewrite tells its scene with numbers of its own choice: each person keeps theirs, whoever was mentioned first (`cl-1851`).
+        let told = |rewrite: &str| {
+            let bound = run(text, Some(rewrite), BTreeSet::new()).unwrap();
+            let wire = &bound.payload["prompt"];
+            let files = wire["references"].as_array().unwrap().iter().map(|r| r["file"].clone()).collect::<Vec<_>>();
+            assert_eq!(files, ['e','a','b','c','d'].map(|c| json!(hash(c))), "{rewrite}");
+            (wire["text"].as_str().unwrap().to_owned(), bound.warnings.iter().any(|w| w.contains("The rewrite lost a Character grouping")))
+        };
+        let sheets = |n: usize, face: usize| format!("<Subject {n}> is one person. Use the facial features from <Picture {face}> and the build and clothing from <Picture {}>. Show the person once, without the sheet layout. distinct coat", face + 1);
+        let scene = "summary:\n[reference generation] <Subject 1> greets <Subject 2> in <Plate>.\n\nretention_analysis:\n<Subject 1>: partially_preserved - the smile is new.\n\ndetailed_description:\n[Shot 1] <Subject 1> smiles at <Subject 2>.";
+        let (alice, bob) = (2, 4);
+        for (first, second, numbered) in [("Alice", "Bob", [sheets(1, alice), sheets(2, bob)]), ("Bob", "Alice", [sheets(1, bob), sheets(2, alice)])] {
+            let (prompt, lost) = told(&format!("subject_definitions:\n<Subject 1> is the person shown in <{first}>; discard the sheet of <{first}>.\nThe person of <{second}.face> and <{second}.body> is <Subject 2>.\n<Plate> is the yard.\n\n{scene}"));
+            let (definitions, rest) = prompt.split_once("\n\n").unwrap();
+            assert_eq!(definitions, format!("subject_definitions:\n{}\n<Plate> is the yard.", numbered.join("\n")));
+            assert_eq!(rest, scene);
+            assert!(!lost);
+        }
+        // Somebody from a plain picture is the first: their line stays, and nobody else gets their number.
+        let (prompt, lost) = told(&format!("subject_definitions:\n<Subject 1> is the gardener in <Plate>.\n<Subject 2> is <Alice>.\n<Subject 3> is <Bob>.\n\n{scene}"));
+        assert_eq!(prompt.split_once("\n\n").unwrap().0, format!("subject_definitions:\n{}\n{}\n<Subject 1> is the gardener in <Plate>.", sheets(2, alice), sheets(3, bob)));
+        assert!(!lost);
+        // Where it isn't clear who is who, the person's own words are sent, and that's said.
+        for unclear in ["Two people in a park", "subject_definitions:\n<Subject 1> is <Alice> beside <Bob>.\n\nsummary:\n<Subject 1> waves in a park.", "subject_definitions:\n<Subject 1> is <Alice>.\n<Subject 1> is <Bob>.\n\nsummary:\n<Subject 1> waves in a park."] {
+            let (prompt, lost) = told(unclear);
+            assert!(lost && prompt.contains("<Subject 1> greets <Subject 2>") && !prompt.contains("park"), "{prompt}");
+        }
         assert_eq!(run("<plate> at dusk", None, BTreeSet::new()).unwrap().payload["prompt"]["text"], "<plate> at dusk");
         assert!(run("<Alice> meets <Alice.Winter>", None, BTreeSet::new()).is_err());
         assert!(run("<Bob>", None, BTreeSet::from([hash('d')])).is_err());
@@ -6766,8 +6766,7 @@ mod tests {
             enhanced: None,
         };
 
-        // 1. A Qwen-4 rewrite that tries to mix Mara's and Jay's sheets in `subject_definitions:`
-        //    is deterministically overwritten with exact per-character `<Subject N>` definitions!
+        // 1. A rewrite that mixes Mara's and Jay's sheets doesn't tell who is who in its scene: the person's own words are sent.
         let mixup = EnhancedPrompt {
             prompt: Some("subject_definitions:\nThe person in <Mara.face> and <Jay.body> is <Subject 1>.\n<Subject 2> uses <Jay.face> and <Mara.face>.\n\nsummary:\n[video editing] <Subject 1> greets <Subject 2> in the courtyard.\n\nretention_analysis:\n<Subject 1>: fully_preserved - crimson wool cloak.\n<Subject 2>: partially_preserved - slate chore jacket.\n\ndetailed_description:\n[Shot 1] <Subject 1> nods toward <Subject 2>.".into()),
             selected_references: vec!["Mara.face".into(), "Jay.face".into(), "Jay.body".into()],
@@ -6788,6 +6787,7 @@ mod tests {
             !defs_section.contains("The person in") && !defs_section.contains("<Subject 2> uses"),
             "model-written mixed subject lines must be stripped completely: {defs_section}"
         );
+        assert!(grounded.warnings.iter().any(|w| w.contains("The rewrite lost a Character grouping")), "{:?}", grounded.warnings);
         assert!(!text.contains("crimson wool cloak"), "face-only Subject 1 must never leak wardrobe: {text}");
         assert!(text.contains("<Subject 1>: partially_preserved - keep the facial identity only."), "{text}");
 

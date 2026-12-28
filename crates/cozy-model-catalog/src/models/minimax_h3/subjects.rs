@@ -54,22 +54,59 @@ fn split_first_section(body: &str) -> (&str, Option<&str>) {
     (body, None)
 }
 
-pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
-    render_with_pictures(text, definitions, faces, &[])
+/// `line`'s `<Subject N>` numbers, in the order they stand.
+fn subjects_in(line: &str) -> impl Iterator<Item = usize> + '_ {
+    line.split("<Subject ").skip(1).filter_map(|rest| rest.split_once('>')?.0.parse().ok())
 }
 
-/// Deterministically replace every chosen character's `<Subject N>` definition line inside
-/// `subject_definitions:` with Cozy's exact per-character sheet definitions (stripping any
-/// model-written line referencing `<Subject 1..=N>` or any bound character `<Picture k>`),
-/// leaving non-character lines and all subsequent sections intact.
+fn unmarked(line: &str) -> &str {
+    line.trim_start_matches([' ', '\t', '-', '*'])
+}
+
+/// The number a rewrite's own `subject_definitions:` give each person, told by the pictures (`people[i]`) its line names. The scene is
+/// told with these numbers, in whatever order the rewriter chose. `None` unless everybody has one of their own.
+pub fn numbers(text: &str, people: &[Vec<String>]) -> Option<Vec<usize>> {
+    let (definitions, _) = split_first_section(text.trim().strip_prefix("subject_definitions:")?);
+    let mut numbers = vec![None; people.len()];
+    let mut others = Vec::new();
+    for line in definitions.lines().map(unmarked) {
+        let first = subjects_in(line).next();
+        let leads = first.filter(|&n| line.starts_with(&subject(n)));
+        let mut named = (0..people.len()).filter(|&i| people[i].iter().any(|picture| line.contains(picture.as_str())));
+        let Some(person) = named.next() else {
+            // Somebody from another picture, unless it only says more of a person.
+            others.extend(leads.filter(|_| line.matches('<').count() > subjects_in(line).count()));
+            continue;
+        };
+        if named.next().is_some() {
+            return None;
+        }
+        let Some(n) = leads.or(first) else { continue };
+        if (leads.is_none() && subjects_in(line).any(|other| other != n)) || numbers[person].is_some_and(|had| had != n) {
+            return None;
+        }
+        numbers[person] = Some(n);
+    }
+    let numbers = numbers.into_iter().collect::<Option<Vec<_>>>()?;
+    let own = numbers.iter().enumerate().all(|(i, n)| !numbers[..i].contains(n) && !others.contains(n));
+    own.then_some(numbers)
+}
+
+pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
+    let definitions = definitions.iter().cloned().enumerate().map(|(i, line)| (i + 1, line)).collect::<Vec<_>>();
+    render_with_pictures(text, &definitions, faces, &[])
+}
+
+/// Replaces the `subject_definitions:` line of each person in `definitions`, by number, with Cozy's own, and strikes out every other
+/// line that names one of their pictures. The rest stays, also a line that only mentions them (`<Voice> is the voice of <Subject 1>`).
 pub fn render_with_pictures(
     text: &str,
-    definitions: &[String],
+    definitions: &[(usize, String)],
     faces: &[usize],
     character_pictures: &[String],
 ) -> String {
     let text = text.trim();
-    let defs = definitions.join("\n");
+    let defs = definitions.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
     let rest = if let Some(body) = text.strip_prefix("subject_definitions:") {
         // Use the approved definitions even when the rewriter supplied its own
         // wording or mixed sheets. Leave non-character definitions and subsequent sections intact.
@@ -77,15 +114,10 @@ pub fn render_with_pictures(
         let extra = prior
             .lines()
             .filter(|line| {
-                let line = line.trim_start_matches([' ', '\t', '-', '*']);
-                if line.is_empty() {
-                    return false;
-                }
-                let names_subject = (1..=definitions.len()).any(|n| line.contains(&subject(n)));
-                let names_char_picture = character_pictures
-                    .iter()
-                    .any(|pic| !pic.is_empty() && line.contains(pic.as_str()));
-                !names_subject && !names_char_picture
+                let line = unmarked(line);
+                !line.is_empty()
+                    && !definitions.iter().any(|(n, _)| line.starts_with(&subject(*n)))
+                    && !character_pictures.iter().any(|picture| line.contains(picture.as_str()))
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -113,8 +145,9 @@ pub fn render_with_pictures(
     {
         format!("\n\n{text}")
     } else {
-        let keep = (1..=definitions.len())
-            .map(|i| {
+        let keep = definitions
+            .iter()
+            .map(|&(i, _)| {
                 if faces.contains(&i) {
                     face_retention(i)
                 } else {
@@ -174,32 +207,37 @@ pub fn sanitize_face_retention(text: &str, faces: &[usize]) -> Option<String> {
     Some(lines.join("\n"))
 }
 
-/// Deterministically enforce approved `<Subject N>` definitions AND sanitize face-only retention
-/// lines. Returns `None` if a face-only subject appears on an unsafe multi-person retention line.
-pub fn render_rewrite(text: &str, definitions: &[String], faces: &[usize]) -> Option<String> {
-    render_rewrite_with_pictures(text, definitions, faces, &[])
-}
-
-pub fn render_rewrite_with_pictures(
-    text: &str,
-    definitions: &[String],
-    faces: &[usize],
-    character_pictures: &[String],
-) -> Option<String> {
-    let prompt = render_with_pictures(text, definitions, faces, character_pictures);
-    sanitize_face_retention(&prompt, faces)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn render_rewrite_grounds_subjects_and_rejects_face_only_multi_person_retention() {
-        let text = "subject_definitions:\nThe woman in <Picture 1> and <Picture 4> is <Subject 1>.\n<Subject 2> from <Picture 2> and <Picture 3>\n<Audio 1> is the ambient track.\nsummary:\nWave.";
+    fn people_keep_the_numbers_the_rewrite_gave_them() {
+        let person = |pictures: &[usize]| pictures.iter().map(|n| format!("<Picture {n}>")).collect::<Vec<_>>();
+        let people = [person(&[1, 2]), person(&[3]), person(&[4, 5])];
+        let told = |lines: &str| numbers(&format!("subject_definitions:\n{lines}\n\nsummary:\nWave."), &people);
+        assert_eq!(told("<Subject 1> from <Picture 4> and <Picture 5>\n- <Subject 2> from <Picture 3>\nThe man in <Picture 1> and <Picture 2> is <Subject 3>."), Some(vec![3, 2, 1]));
+        // Somebody from a plain picture comes first; a voice is no second line for its person.
+        assert_eq!(told("<Subject 1> is the man in <Photo>.\n<Subject 2> from <Picture 1>, friend of <Subject 1>\n<Subject 3> from <Picture 3>\n<Subject 4> from <Picture 4>\n<Voice> is the voice of <Subject 2>."), Some(vec![2, 3, 4]));
+        for unclear in [
+            "<Subject 1> from <Picture 1>\n<Subject 2> from <Picture 3>",
+            "<Subject 1> from <Picture 1> and <Picture 3>\n<Subject 2> from <Picture 4>",
+            "<Subject 1> from <Picture 1>\n<Subject 1> from <Picture 3>\n<Subject 2> from <Picture 4>",
+            "<Subject 1> from <Picture 1>\n<Subject 2> from <Picture 2>\n<Subject 3> from <Picture 3>\n<Subject 4> from <Picture 4>",
+            "<Subject 1> from <Photo>\n<Subject 1> from <Picture 1>\n<Subject 2> from <Picture 3>\n<Subject 3> from <Picture 4>",
+            "Next to <Subject 1> stands <Subject 2> from <Picture 1>\n<Subject 3> from <Picture 3>\n<Subject 4> from <Picture 4>",
+        ] {
+            assert_eq!(told(unclear), None, "{unclear}");
+        }
+        assert_eq!(numbers("Two people in a park", &people), None);
+    }
+
+    #[test]
+    fn definitions_are_replaced_and_a_shared_retention_line_never_dresses_a_face() {
+        let text = "subject_definitions:\nThe woman in <Picture 1> and <Picture 4> is <Subject 1>.\n<Subject 2> from <Picture 2> and <Picture 3>\n<Audio 1> is the voice of <Subject 1>.\nsummary:\nWave.";
         let result = render_with_pictures(
             text,
-            &["<Subject 1> approved".into(), "<Subject 2> approved".into()],
+            &[(1, "<Subject 1> approved".into()), (2, "<Subject 2> approved".into())],
             &[],
             &[
                 "<Picture 1>".into(),
@@ -210,7 +248,7 @@ mod tests {
         );
         assert_eq!(
             result,
-            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n<Audio 1> is the ambient track.\n\nsummary:\nWave."
+            "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n<Audio 1> is the voice of <Subject 1>.\n\nsummary:\nWave."
         );
 
         // Single-subject face-only retention line is rewritten safely.
@@ -229,7 +267,7 @@ mod tests {
             "summary:\nWave.\nretention_analysis:\nKeep <Subject 1>'s jacket and boots.",
         ] {
             assert!(
-                render_rewrite(unsafe_line, &["<Subject 1> approved".into()], &[1]).is_none(),
+                sanitize_face_retention(unsafe_line, &[1]).is_none(),
                 "must reject unsafe multi-person face-only retention line: {unsafe_line}"
             );
         }

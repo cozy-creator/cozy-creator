@@ -144,19 +144,15 @@ impl PromptBindState {
         Ok(())
     }
 
-    /// Deterministically ground EVERY chosen character in an H3 six-section rewrite (`cl-1851`):
-    /// - Numbers kept character image sheets as `Picture N` (matching RC and `needs::labels::settle`)
-    /// - Replaces every chosen character's `<Subject N>` line inside `subject_definitions:` with
-    ///   Cozy's exact definition naming ONLY that character's own chosen `<Picture k>` sheet(s)
-    ///   (never allowing a rewrite to swap or mix sheets between actors)
-    /// - Rejects (`Ok(None)`) any `retention_analysis:` line that mixes a face-only subject onto a
-    ///   multi-person or non-leading line so face-only refs never inherit clothing/body details.
+    /// An H3 six-section rewrite in which each chosen character's `<Subject N>` line is Cozy's own and names that character's chosen sheets
+    /// alone (`cl-1851`). N is the rewrite's: its scene is told with it. `Ok(Err)`, with what to say: it can't be used, as it isn't clear
+    /// who is who in it, or a face alone shares a `retention_analysis:` line and would be given somebody's clothes.
     pub(super) fn ground_six_section_rewrite(
         &self,
         prompt_text: &str,
         references: &mut [Value],
         editing: bool,
-    ) -> Result<Option<String>, &'static str> {
+    ) -> Result<Result<String, &'static str>, &'static str> {
         six_section::check_budget(
             references
                 .iter()
@@ -166,7 +162,6 @@ impl PromptBindState {
         let mut picture = 0usize;
         let mut char_pics: Vec<(Option<String>, Option<String>)> =
             vec![(None, None); self.characters.len()];
-        let mut character_pictures: Vec<String> = Vec::new();
         let mut sem_to_pic: Vec<(String, String)> = Vec::new();
 
         for r in references.iter_mut() {
@@ -202,7 +197,6 @@ impl PromptBindState {
                     "body" => char_pics[idx].1 = Some(pic_tag.clone()),
                     _ => {}
                 }
-                character_pictures.push(pic_tag.clone());
                 if let Some(sem) = meta_sem {
                     sem_to_pic.push((format!("<{sem}>"), pic_tag));
                 }
@@ -228,13 +222,17 @@ impl PromptBindState {
             text = text.replace(sem_tag, pic_tag);
         }
 
+        let chosen = self.characters.iter().zip(&char_pics).filter(|(_, (face, body))| face.is_some() || body.is_some()).collect::<Vec<_>>();
+        if chosen.is_empty() {
+            return Ok(Ok(text));
+        }
+        let people = chosen.iter().map(|(_, (face, body))| face.iter().chain(body).cloned().collect()).collect::<Vec<Vec<_>>>();
+        let Some(numbers) = six_section::numbers(&text, &people) else {
+            return Ok(Err("The rewrite lost a Character grouping. Using the original prompt."));
+        };
         let mut definitions = Vec::new();
         let mut faces = Vec::new();
-        for (subject, (face_pic, body_pic)) in self.characters.iter().zip(char_pics.iter()) {
-            if face_pic.is_none() && body_pic.is_none() {
-                continue;
-            }
-            let n = definitions.len() + 1;
+        for ((subject, (face_pic, body_pic)), n) in chosen.into_iter().zip(numbers) {
             let name = six_section::subject(n);
             let mut def = if subject.face_only() {
                 faces.push(n);
@@ -264,25 +262,17 @@ impl PromptBindState {
                 def.push(' ');
                 def.push_str(&subject.description);
             }
-            definitions.push(def);
+            definitions.push((n, def));
         }
-
-        if definitions.is_empty() {
-            return Ok(Some(text));
-        }
-
-        Ok(six_section::render_rewrite_with_pictures(
-            &text,
-            &definitions,
-            &faces,
-            &character_pictures,
-        ))
+        definitions.sort_by_key(|(n, _)| *n);
+        let grounded = six_section::render_with_pictures(&text, &definitions, &faces, &people.concat());
+        Ok(six_section::sanitize_face_retention(&grounded, &faces)
+            .ok_or("The rewrite mixed a face-only Character retention line. Using the original prompt."))
     }
 
     pub(super) fn character_text(
-        &mut self,
+        &self,
         segments: Vec<PromptToken>,
-        original: Option<Vec<PromptToken>>,
         mut labels: HashMap<String, String>,
         six_section: bool,
         renders_description: bool,
@@ -322,19 +312,7 @@ impl PromptBindState {
             }
             definitions.push(line);
         }
-        let mut text = render_tokenized_prompt(segments, &labels);
-        if let Some(original) = original {
-            if six_section {
-                if let Some(rewritten) = six_section::render_rewrite(&text, &definitions, &faces) {
-                    return rewritten;
-                }
-                self.said
-                    .push("The rewrite lost a Character grouping. Using the original prompt.".into());
-                text = render_tokenized_prompt(original, &labels);
-            } else {
-                return text;
-            }
-        }
+        let text = render_tokenized_prompt(segments, &labels);
         if six_section {
             six_section::render(&text, &definitions, &faces)
         } else {
