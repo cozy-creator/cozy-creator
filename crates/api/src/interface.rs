@@ -546,6 +546,9 @@ pub struct Slot {
     /// Declarative visibility predicate for Canvas `ModelPicker` (e.g. `"has_image_refs"`, `"!has_image_refs"`).
     #[serde(default, deserialize_with = "or_default")]
     pub visible_when: Option<String>,
+    /// Optional CEL boolean expression over `request` guarding whether this slot is needed (`cl-1103`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub needs: Option<String>,
 }
 
 impl Slot {
@@ -815,6 +818,9 @@ pub struct Call {
     pub gpus: Vec<u32>,
     #[serde(default, deserialize_with = "or_default")]
     pub models: Vec<Slot>,
+    /// Optional CEL boolean expression over `request` guarding whether this call is needed (`cl-1103`).
+    #[serde(default, deserialize_with = "or_default")]
+    pub needs: Option<String>,
 }
 
 impl Call {
@@ -967,6 +973,12 @@ impl Field {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
+    }
+
+    /// Whether this field is hidden from the Focus Canvas parameter UI (`extra.hidden == true`),
+    /// while remaining part of the API/CLI/schema contract.
+    pub fn is_hidden(&self) -> bool {
+        self.extra.get("hidden").and_then(Value::as_bool) == Some(true)
     }
 
     /// Whether this field opts into LLM invocation-parameter inference (`extra.inferable == true`).

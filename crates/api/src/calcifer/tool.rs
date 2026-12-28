@@ -537,6 +537,9 @@ pub struct ToolField {
     /// `Hidden()`: kept in API/CLI schema and validation, hidden from the Focus UI.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Opts into LLM invocation-parameter inference when left unset (`#[cozy(inferable)]`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inferable: bool,
     /// A choice whose `options` are presets: any value its tool can use is kept, one not listed said; only one it can't is refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub presets: bool,
@@ -1614,7 +1617,8 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         placeholder: text("placeholder"),
         advanced: extra("advanced").and_then(Value::as_bool) == Some(true),
         prose: extra("prose").and_then(Value::as_bool) == Some(true),
-        hidden: extra("hidden").and_then(Value::as_bool) == Some(true),
+        hidden: field.is_hidden(),
+        inferable: field.is_inferable(),
         when: field.when(),
         role: extra("role").and_then(|v| serde_json::from_value::<FieldRole>(v.clone()).ok()),
         promoted: extra("promoted").and_then(Value::as_bool) == Some(true),
