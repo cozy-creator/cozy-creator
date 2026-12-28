@@ -168,7 +168,8 @@ function promptTransfer(fields: Fields, from: Tool | undefined, toField: string,
 /** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
 function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFromPrimary?: string): Fields {
   const reads = mainText(tool.fields)?.field ?? "prompt"
-  return promptTransfer(fields, from, reads, new Set(tool.fields.map((field) => field.field)), overrideFromPrimary)
+  const visibleAsks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
+  return promptTransfer(fields, from, reads, visibleAsks, overrideFromPrimary)
 }
 
 /**
@@ -179,6 +180,32 @@ function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool, overrideFro
  */
 export function migratePromptField(fields: Fields, from: Tool | undefined, to: Tool | undefined): Fields {
   return to ? wordsTo(fields, from, to) : {}
+}
+
+/**
+ * Maps every non-null key in `fields` that is declared `hidden` on either `from` or `to`
+ * (excluding platform `OWN` keys and `"prompt"`) to `null`, so switching tools never carries
+ * stale hidden (e.g. inferable) overrides across models (`cl-1844`).
+ */
+export function hiddenFieldsClearedOnSwitch(
+  fields: Fields,
+  from: Tool | undefined,
+  to: Tool | undefined,
+): Record<string, null> {
+  const hidden = new Set<string>()
+  for (const field of from?.fields ?? []) {
+    if (field.hidden) hidden.add(field.field)
+  }
+  for (const field of to?.fields ?? []) {
+    if (field.hidden) hidden.add(field.field)
+  }
+  const cleared: Record<string, null> = {}
+  for (const [field, value] of Object.entries(fields)) {
+    if (value != null && hidden.has(field) && !OWN.includes(field) && field !== "prompt") {
+      cleared[field] = null
+    }
+  }
+  return cleared
 }
 const nounOf = (kind: string) => (kind === "video" ? "take" : "version")
 
@@ -272,11 +299,14 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
     }
     return { row: { ...row, ...numbered, fields: shown }, tool: tool.id, fields: sentFields, back, lost: [] }
   }
-  // A swap: what the new tool asks of keeps, and so do its words (including any unmigrated legacy fields), in the field it reads them from.
-  const asks = new Set(tool.fields.map((field) => field.field))
+  // A swap: what the new tool visibly asks of keeps, and so do its words (including any unmigrated legacy fields),
+  // in the field it reads them from. Never copy hidden (e.g. inferable) fields across tool switches (cl-1844).
+  const asks = new Set(tool.fields.filter((field) => !field.hidden).map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
-  const send: Fields = { ...initial, node_kind: tool.makes }
-  for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  const send: Fields = { ...initial, ...hiddenFieldsClearedOnSwitch(fields, from, tool), node_kind: tool.makes }
+  for (const field of Object.keys(fields)) {
+    if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
+  }
   Object.assign(send, wordsTo(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models

@@ -756,7 +756,7 @@ pub fn quote(frame: &StatusFrame, now_ms: i64, jobs: &[EstimateJob], references:
         // GPU"): its own runs of it, or its CPU row. Never a minute assumed. One that hasn't said what it has isn't judged so.
         let gpuless = frame.gpus.is_empty() && frame.booting.is_none() && frame.node.phase.is_known();
         if job.gpu && gpuless && !matches!(quote.basis, Basis::Measured | Basis::Reference) {
-            quote.refusal = refused(NO_GPU, "it has no GPU, and nothing measured says this runs without one".into());
+            quote.refusal = refused(NO_GPU, "it has no GPU, and this needs one".into());
             asked.push((None, quote));
             continue;
         }

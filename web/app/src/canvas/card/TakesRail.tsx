@@ -111,8 +111,8 @@ function RailToggle() {
   </button>
 }
 
-/** Each take or version beside the box in Focus (`cl-1406`): a `+ New Take` button at the top, followed by
- *  independent non-rendering draft take slots and then queued/making/rendered takes strictly newest-queued first.
+/** Each take or version beside the box in Focus (`cl-1406`, `cl-1854`): a `+ New Take` button at the top, followed by
+ *  drafts and queued/making/rendered takes interleaved in true creation chronology (newest first).
  *  A click previews or switches to it; a double tap approves an image. A drag up or down scrolls the column; a drag
  *  any other way carries a rendered take out. */
 export function TakesRail({ view, name, width, newTake }: { view: NodeRecord; name: string; width: number; newTake?: () => void }) {

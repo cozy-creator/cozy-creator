@@ -1291,6 +1291,12 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     let several = submit.goes.as_ref().map_or(1, |goes| goes.count() as u32);
     // Placed by its machines' quotes, the payload bound: a published release among several, and every machine when asked for them.
     let input: Option<serde_json::Value> = submit.spec.payload.as_ref().and_then(|payload| serde_json::from_str(payload.get()).ok());
+    // What its package won't do is said before a machine is asked, a rental priced or anything downloaded (cr-760).
+    if ask.code.is_none()
+        && let Some(refused) = input.as_ref().and_then(|request| crate::placement::request_refused(package, &callable.name, &submit.spec.attention_kernel, request, &submit.spec.inputs))
+    {
+        return Err(Error::new(Kind::Validation, "invalid_request", refused.message));
+    }
     // Its size and cost as its function's estimate reads the payload (cl-1286): its own variables, else the guess.
     let cost = match input.as_ref() {
         Some(inp) => {
@@ -3264,6 +3270,55 @@ pub(crate) mod tests {
         });
     }
 
+    /// Files of a shot whose take is gone, as an older Cozy left them, are listed and go only as somebody asks. What a take still uses isn't
+    /// among them, nor what a person added, renamed, moved or changed.
+    #[test]
+    fn leftover_files_are_named_and_go_when_asked() {
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
+            for n in 1..=5 {
+                shot.makes(n, &shot.sent(n, n as u32).await, &[]);
+            }
+            shot.ended(5, &[1, 2, 3, 4, 5]).await;
+            let root = crate::project::vault::resolve_path(crate::project::of_landing(&shot.row().out_dir).unwrap()).unwrap();
+            let http = reqwest::Client::new();
+            let at = format!("{}/v1/projects/{}/leftovers", shot.base, shot.id);
+            let left = async || http.get(&at).send().await.unwrap().json::<::api::calcifer::project::Leftovers>().await.unwrap();
+            let done = async { while crate::project::purge::renders(&root) { tokio::time::sleep(std::time::Duration::from_millis(20)).await } };
+            tokio::time::timeout(std::time::Duration::from_secs(60), done).await.expect("its render ends");
+            assert_eq!(left().await, Default::default(), "its take has them");
+
+            crate::project::leftovers::lose_takes(&root, "Walk");
+            let files = root.join("files");
+            let of = |bytes: &str| traces(&files, &files, &[bytes]).pop().unwrap().1;
+            std::fs::write(files.join("mine.txt"), "my own").unwrap();
+            std::fs::rename(of("latents 1"), files.join("kept.bin")).unwrap();
+            std::fs::create_dir(files.join("mine")).unwrap();
+            std::fs::rename(of("latents 2"), files.join("mine").join("kept.bin")).unwrap();
+            // As long as before, so only its bytes say it.
+            let changed = of("latents 3");
+            std::fs::remove_file(&changed).unwrap();
+            std::fs::write(&changed, "latents X").unwrap();
+
+            let listed = left().await;
+            let hashes = |of: &::api::calcifer::project::Leftovers| of.files.iter().map(|file| file.sha256.clone()).collect::<std::collections::BTreeSet<_>>();
+            let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
+            assert_eq!(listed.bytes, 6 + 3 * 9);
+            // One is left out, and one it never listed is asked for.
+            let asked: Vec<_> = named(&["film 5", "latents 3", "latents 4", "latents 1"]).into_iter().collect();
+            let gone = http.post(format!("{at}/delete")).header("idempotency-key", "leftovers").json(&serde_json::json!({"files": asked})).send().await.unwrap();
+            assert!(gone.status().is_success(), "{}", gone.text().await.unwrap());
+            assert_eq!(hashes(&gone.json().await.unwrap()), named(&["film 5", "latents 4"]));
+            assert_eq!(traces(&files, &files, &["film 5", "latents 4"]), []);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X"), (of("latents 5"), "latents 5")] {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+            }
+            shot.api.down().await.unwrap();
+        });
+    }
+
     /// A shot is stopped as its pictures are found but not here yet: they don't stay either.
     #[test]
     fn the_stills_of_a_stopped_shot_go_as_they_land() {
@@ -3996,6 +4051,30 @@ pub(crate) mod tests {
 
         machines.close();
         calcifer.close();
+    }
+
+    /// The packages aren't in this crate: LTX's answer to 20 s stands in for them.
+    pub(crate) fn ltx_makes_no_20_seconds() {
+        ::api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"].as_f64() == Some(20.0)).then(|| "up to 12 seconds".into()));
+    }
+
+    /// cr-760: 20 s at 1080p of a model that makes 12 were quoted, a card rented for them and 38 GB downloaded before it said no.
+    #[test]
+    fn what_a_package_wont_do_is_said_before_a_rental_is_quoted() {
+        ltx_makes_no_20_seconds();
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            // Its Hub answers nobody: a quote would fail otherwise.
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            let ask = |seconds: u32| RunRequest {
+                target: "ltx-2.5/generate".into(), on: vec![super::On::New("rtx-4090".into())], project: Some(id.clone()),
+                input: serde_json::json!({"prompt": "Rain on a tin roof.", "resolution": "1080p", "duration_s": seconds}).as_object().cloned(), ..Default::default()
+            };
+            let refused = super::priced(&api, ask(20)).await.map(drop).unwrap_err();
+            assert_eq!((refused.code.as_str(), refused.message.as_str()), ("invalid_request", "up to 12 seconds"));
+            assert_ne!(super::priced(&api, ask(6)).await.map(drop).map_err(|refused| refused.code.clone()), Err("invalid_request".into()));
+            api.down().await.unwrap();
+        });
     }
 
     #[tokio::test]

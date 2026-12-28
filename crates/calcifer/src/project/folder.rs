@@ -276,6 +276,9 @@ pub(crate) struct Version {
     /// claim makes allocation independent of which subset a replica merged first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_number: Option<u32>,
+    /// When this version was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// Its key, 16 hex digits: what made it, blind to names. Empty for one whose inputs can't be known.
     #[serde(default)]
     pub inputs: String,
@@ -1052,6 +1055,9 @@ pub(crate) struct Take {
     /// Its number, given as it's asked and nobody else's from then on (cl-1573). 0: this computer makes it, and numbers it as it lands.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub number: u32,
+    /// When this take was asked, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// What its box was when asked, as a digest: its key without its rewrite, its rewriter, and what it read.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub asked_as: String,
@@ -1234,7 +1240,7 @@ impl Lock {
             return (held.number, true);
         }
         let number = self.number(name, kind);
-        self.asset_mut(name, kind).list(Version { number, files, imported, text: Some(String::new()), ..Default::default() });
+        self.asset_mut(name, kind).list(Version { number, created_at_ms: Some(super::now_ms()), files, imported, text: Some(String::new()), ..Default::default() });
         (number, false)
     }
 
@@ -2363,7 +2369,7 @@ impl Folder {
         }
         let mut extra = act.extra.into_inner();
         let joined = act.joined.into_inner();
-        let entry = super::history::composed(self, act.made.into_inner(), &mut extra);
+        let entry = super::history::composed(self, act.made.into_inner(), &after.written, &mut extra);
         if let Some(key) = super::keyed::claimed() {
             extra.key = Some(key);
         }
@@ -2612,6 +2618,11 @@ impl Folder {
     /// Every history row, oldest first.
     pub(super) fn ops(&self) -> Result<Vec<db::OpRow>, Error> {
         self.loaded()?.ops()
+    }
+
+    /// Whether [`Self::ops`] leaves one out that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> Result<bool, Error> {
+        Ok(self.loaded()?.ops_unread())
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a

@@ -34,6 +34,7 @@ pub mod audio_vae;
 pub mod checkpoints;
 pub mod continuation;
 pub mod image_h3;
+pub mod latent_snapback;
 pub mod orbit;
 pub mod p_h3_image;
 pub mod pdd;

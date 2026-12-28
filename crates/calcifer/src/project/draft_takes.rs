@@ -40,7 +40,7 @@ fn unavailable() -> Error {
 
 /// The drafts of box `held`, or of every box, newest first. One whose record can't be read is left out, and stays kept.
 fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String, Vec<Draft>>> {
-    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY number DESC, at_ms DESC")?;
+    let mut statement = conn.prepare("SELECT box, id, number, at_ms, active, record FROM project_drafts WHERE ?1 IS NULL OR box = ?1 ORDER BY at_ms DESC, number DESC")?;
     let mut found: BTreeMap<String, Vec<Draft>> = BTreeMap::new();
     let mut read = statement.query([held])?;
     while let Some(row) = read.next()? {
@@ -61,6 +61,12 @@ fn rows(conn: &Connection, held: Option<&str>) -> store::Result<BTreeMap<String,
 pub(super) fn read(folder: &Folder) -> Result<Kept, Error> {
     let found = folder.journal_read(|conn| rows(conn, None)).map_err(|_| unavailable())?;
     Ok(found.into_iter().map(|(held, takes)| (held, Drafts { rev: rev(), takes })).collect())
+}
+
+/// Every draft on record as it's stored, one that can't be read too, and those of a deleted box that Undo can bring back.
+pub(super) fn stored(folder: &Folder) -> Result<Vec<String>, Error> {
+    let records = |conn: &Connection| Ok(conn.prepare("SELECT record FROM project_drafts")?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?);
+    folder.journal_read(records).map_err(|_| unavailable())
 }
 
 fn write(project: &Project, name: &str, write: impl FnOnce(&Transaction<'_>, &str) -> store::Result<()>) -> Result<Drafts, Error> {

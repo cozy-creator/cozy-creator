@@ -47,6 +47,15 @@ export function endProjectLock(id: string): void {
   lockingProjects.set(next)
 }
 
+/** The projects whose last lock from this page canceled runs: said while they're locked, and kept nowhere else. */
+const endedByLock = signal<ReadonlySet<string>>(new Set())
+
+export function sayEnded(id: string, runs: readonly number[] = []) {
+  if (!runs.length && !endedByLock.get().has(id)) return
+  const others = [...endedByLock.get()].filter((one) => one !== id)
+  endedByLock.set(new Set(runs.length ? [...others, id] : others))
+}
+
 /** Whether the open project is an unlocked local encrypted vault that can be locked from the shell menu. */
 export function canLockVault(vault: VaultStatus | undefined, options: { id: string | null; readable: boolean; remote: boolean }): boolean {
   return Boolean(options.id && options.readable && !options.remote && vault?.encrypted && vault.state === "unlocked")
@@ -59,9 +68,10 @@ export async function applyVaultLock(
   retireProject: (id: string) => void,
   id: string,
   epoch: number,
-  vault: VaultStatus,
+  { vault, ended }: { vault: VaultStatus; ended?: number[] },
 ): Promise<void> {
   const epochChanged = bridge.projectEpoch(id) !== epoch
+  sayEnded(id, ended)
   retireProject(id)
   if (epochChanged) {
     await queries.invalidateQueries({ queryKey: vaultKey(id) })
@@ -151,7 +161,7 @@ export function Recovery({ secret, onDone, disabled = false }: { secret: string;
 }
 
 /** A project's encryption: on and off, lock and unlock, its passphrase and recovery secret (in Project settings, cl-1097). */
-export function VaultBody({ id }: { id: string }) {
+export function VaultBody({ id, autoFocus = false }: { id: string; autoFocus?: boolean }) {
   const { client, outbox, bridge, retireProject } = useConnection()
   const queries = useQueryClient()
   const { data: status, error, refetch } = useQuery(vaultQuery(client, id))
@@ -169,7 +179,7 @@ export function VaultBody({ id }: { id: string }) {
   const [newRecovery, setNewRecovery] = useState<{ secret: string; locked: boolean } | null>(null)
   const [unfinished, setUnfinished] = useState<string | null>(null)
   const [sourceRemoved, setSourceRemoved] = useState(false)
-  const [ended, setEnded] = useState<number[]>([])
+  const ended = useSignal(endedByLock).has(id)
   const [idle, setIdle] = useState("1800")
   const [maximum, setMaximum] = useState("0")
   const mounted = useRef(false)
@@ -209,12 +219,11 @@ export function VaultBody({ id }: { id: string }) {
         if (mounted.current) setOperation({ action, event })
       }, stop.signal)
       if (action === "lock") {
-        await applyVaultLock(queries, bridge, retireProject, id, epoch, answer.vault)
-        if (mounted.current) setEnded(answer.ended ?? [])
+        await applyVaultLock(queries, bridge, retireProject, id, epoch, answer)
         return answer.vault
       }
       if (!mounted.current) { delete answer.recovery_secret; return answer.vault }
-      setEnded(answer.ended ?? [])
+      sayEnded(id, answer.ended)
       if (action === "decrypt") {
         // The mutation reply cannot reopen a view: a concurrent conversion or lock
         // may already have superseded it. The status query verifies current storage.
@@ -284,7 +293,7 @@ export function VaultBody({ id }: { id: string }) {
     <form className="stack" onSubmit={(event) => submit(event, "unlock")}>
       <label>Unlock with<select className="field" value={credential} onChange={(event) => { setCredential(event.target.value as "passphrase" | "recovery"); setPassphrase(""); setRecovery("") }}><option value="passphrase">Passphrase</option><option value="recovery">Recovery secret</option></select></label>
       {credential === "passphrase"
-        ? <label>Passphrase<input className="field" type="password" maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
+        ? <label>Passphrase<input className="field" type="password" autoFocus={autoFocus} maxLength={4096} autoComplete="current-password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} /></label>
         : <label>Recovery secret<input className="field" type="password" maxLength={4096} autoComplete="off" spellCheck={false} value={recovery} onChange={(event) => setRecovery(event.target.value)} /></label>}
       {timeoutControls}
       <button className="tb primary" type="submit" disabled={ask.busy || !(credential === "recovery" ? recovery : passphrase)}>Unlock project</button>
@@ -300,7 +309,7 @@ export function VaultBody({ id }: { id: string }) {
       <Failure error={ask.error} plain />
       {status.kept?.map((line) => <p className="warn" key={line}>{line}</p>)}
       {sourceRemoved && !error && status.encrypted && unlocked && <p>The unencrypted copy of the project was removed. Special tools can still read it until the disk reuses its space. If the project was open in a normal browser window, clear that browser's cache and its data for this page too.</p>}
-      {ended.length > 0 && <p className="muted">Locking the project canceled {ended.length === 1 ? "run" : "runs"} {ended.join(", ")}.</p>}
+      {ended && !unlocked && <p className="muted">Locking the project stopped what was being made. Unlock it and render again.</p>}
       {skipped.length > 0 && !error && (!status.encrypted || unlocked) && <div className="warn">
         <p>Done, but these files were missing, so Cozy skipped them:</p>
         <ul>{skipped.map((file, at) => <li key={`${at}:${file}`}><code>{file}</code></li>)}</ul>
@@ -341,5 +350,5 @@ export function VaultBody({ id }: { id: string }) {
 }
 
 export function ProjectLocked({ id, children }: { id: string; children?: ReactNode }) {
-  return <main className="gate"><section style={{ maxWidth: 520, width: "100%", textAlign: "left" }}><h1>Encrypted project</h1>{children}<VaultBody key={id} id={id} /></section></main>
+  return <main className="gate"><section style={{ maxWidth: 520, width: "100%", textAlign: "left" }}><h1>Encrypted project</h1>{children}<VaultBody key={id} id={id} autoFocus /></section></main>
 }

@@ -8,6 +8,7 @@ import { useProjectId } from "../app/project"
 import { say } from "../ui/notes"
 import { Copyable } from "../ui/Copyable"
 import { DrawerFrame } from "./Drawer"
+import { LeftoverFiles } from "./Leftovers"
 import { vaultQuery, VaultBody } from "./ProjectVault"
 import { AppearanceChoice } from "./Settings"
 import { Confirm, Failure, Section, useAsk } from "./common"
@@ -128,6 +129,7 @@ export function ProjectSettings() {
       <Look id={id} locked={locked} />
       <Section title="Encryption"><VaultBody key={id} id={id} /></Section>
       <Apps id={id} />
+      {!locked && <LeftoverFiles key={`leftovers-${id}`} id={id} />}
       <Delete id={id} path={vault.path} />
     </DrawerFrame>
   )

@@ -85,7 +85,7 @@ fn version(number: u32) -> Version {
         params: BTreeMap::from([("steps".into(), json!(8))]), prompt: "A lamp".into(), negative_prompt: Some("rain".into()), rationale: Some("ink suits it".into()), warnings: vec!["slow".into()],
     };
     Version {
-        id: format!("take-{number}"), number, original_number: Some(number), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),
+        id: format!("take-{number}"), number, original_number: Some(number), created_at_ms: Some(1_000 + i64::from(number)), inputs: "0011223344556677".into(), files: BTreeMap::from([("still-1".into(), sha('1'))]),
         metadata: BTreeMap::from([("still-1".into(), Map::from_iter([("orbit".into(), json!({"yaw": 3}))]))]), seed: Some(9), imported: true, seams: Some(vec![24]), shot: Some(shot),
         run: Some(4), run_id: Some(run_id()), execution_ms: 12, tool: Some("painter/image".into()), pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }), turn: Some(turn()),
         clips: vec![Clip { clip: "<pier>".into(), first: Some(0), out: Some(9), frames: Some(9), sha256: Some(sha('2')) }], fps: 24.0,
@@ -121,7 +121,7 @@ fn boxes() -> Vec<Boxed> {
 fn walk() -> WalkFile {
     let next = chat::Next { field: "prompt".into(), after: Some("take-0".into()), asks: true, pasted: vec![(0, 1)], waited: true, returned: vec![Returned { call: "call-1".into(), output: "ok".into() }], again: true, refused: Some((compaction::Room { tokens: 9, fits: 8, target: 7, short_of_ram: true }, Some(summed()))) };
     let take = |key: &str| Take {
-        key: key.into(), asset: BOX.into(), number: 3, asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
+        key: key.into(), asset: BOX.into(), number: 3, created_at_ms: Some(1_003), asked_as: "0123".into(), reads: BTreeSet::from(["take-0".into()]), target: target(), approve: true, pickup: Some(Pickup { take: "<pier.1>".into(), out_frame: 3 }),
         chat: Some(next.clone()), character_look: Some("look-1".into()), video_span: Some("span-1".into()), seed: Some(4), rewriter: Some("off".into()), no_enhance: true, roomless: 1,
     };
     let landed = RunFile { id: "row-2".into(), run_id: Some(run_id()), run: 4, function: "painter/image".into(), output: "image".into(), sha256: sha('1') };
@@ -162,7 +162,7 @@ fn full(dir: &Path) {
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };
     let undone = json!({"at_ms": 5, "by": By { via: "page".into(), client: Some("tab".into()) }, "except": ["pier"]});
     let op = |id: u64, changes: Value, undone: Option<Value>| db::OpRow {
-        uid: format!("edit-{id}"), id, at_ms: id as i64, by: json!(By { via: "page".into(), client: Some("tab".into()) }).to_string(), words: "Changed it".into(), edits: "[\"tag\"]".into(), changes: changes.to_string(), undone: undone.map(|undone| undone.to_string()),
+        uid: format!("edit-{id}"), id, at_ms: id as i64, by: json!(By { via: "page".into(), client: Some("tab".into()) }).to_string(), words: "Changed it".into(), edits: "[\"tag\"]".into(), changes: changes.to_string(), undone: undone.map(|undone| undone.to_string()), scope: "canvas".into(),
     };
     let changes = json!([
         {"kind": "asset", "name": "gone", "before": boxes()[1], "after": null},

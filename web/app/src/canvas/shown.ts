@@ -278,8 +278,10 @@ export interface Taking {
   id: string
   run?: number
   queued?: boolean
-  /** The number it lands with. Before Calcifer says it, its draft's. */
+  /** The number it lands with, assigned by Calcifer when asked. */
   number?: number
+  /** Creation timestamp in epoch milliseconds (`TakeNow.created_at_ms` or optimistic click time). */
+  createdAt?: number
   /** Destination Character Look id, when rendering a Character take. */
   characterLook?: string
 }
@@ -289,16 +291,20 @@ export function takingOf(node: NodeRecord): Taking[] {
     ...(node.asset?.prefixes ?? []).map((held) => held.id).filter(Boolean),
     ...suppressedTakesOf(node),
   ])
-  const slotOf = (id: string) => node.ui.takeSlots?.[id]
+  const optimisticById = new Map(optimisticTakesOf(node).map((take) => [take.id, take]))
   const listed = (node.asset?.takes ?? [])
     .filter((take) => !landed.has(take.id))
-    .map((take) => ({
-      id: take.id,
-      run: take.run ?? undefined,
-      queued: take.queued,
-      number: take.number ?? slotOf(take.id),
-      ...(take.character_look ? { characterLook: take.character_look } : {}),
-    }))
+    .map((take) => {
+      const createdAt = take.created_at_ms ?? optimisticById.get(take.id)?.createdAt
+      return {
+        id: take.id,
+        run: take.run ?? undefined,
+        queued: take.queued,
+        number: take.number ?? undefined,
+        ...(createdAt != null ? { createdAt } : {}),
+        ...(take.character_look ? { characterLook: take.character_look } : {}),
+      }
+    })
   const known = new Set(listed.map((take) => take.id))
   return [
     ...listed,
@@ -307,7 +313,7 @@ export function takingOf(node: NodeRecord): Taking[] {
       .map((take) => ({
         id: take.id,
         queued: true,
-        number: slotOf(take.id),
+        ...(take.createdAt != null ? { createdAt: take.createdAt } : {}),
         ...(take.characterLook ? { characterLook: take.characterLook } : {}),
       })),
   ]
@@ -326,6 +332,8 @@ export function activeTakeOf(node: NodeRecord, runNumber?: number): Taking | und
   }
   return pending.length === 1 ? pending[0] : undefined
 }
+
+export const isTakeId = (id: string): boolean => /^project-[0-9a-f]{32}$/.test(id)
 
 export function newTakeId(): string {
   return `project-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("")}`

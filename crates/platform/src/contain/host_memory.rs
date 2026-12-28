@@ -72,6 +72,15 @@ pub fn swap() -> (u64, u64) {
     sys::swap()
 }
 
+/// [`swap`], where something ends whole programs once it's full and RAM nearly is; else none.
+pub fn swap_that_ends_programs() -> (u64, u64) {
+    #[cfg(target_os = "linux")]
+    if std::path::Path::new("/sys/fs/cgroup/system.slice/systemd-oomd.service").exists() {
+        return swap();
+    }
+    (0, 0)
+}
+
 /// Where this process's memory can go beside RAM, by what its cgroups and the host allow now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Swap {

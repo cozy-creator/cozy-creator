@@ -921,6 +921,11 @@ impl Document {
         ops_in(&self.projection)
     }
 
+    /// Whether [`Self::ops`] leaves out a row of the history that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> bool {
+        record_entries(&self.projection, "history").any(|(_, record)| present(record) && decode::<OpRow>(&record["record"]).is_err())
+    }
+
     /// The heads `rev` (`api::calcifer::node::rev_of`) stands for: these, or those right after one change of its history.
     pub(super) fn heads_of(&self, rev: &str) -> Option<Vec<String>> {
         let now = self.heads();
@@ -2309,6 +2314,7 @@ fn known_version(
 ) -> Value {
     let created_at_ms = existing
         .and_then(|old| old.get("created_at_ms").and_then(Value::as_i64))
+        .or(version.created_at_ms)
         .unwrap_or_else(super::now_ms);
     let mut file_exts = existing
         .and_then(|old| old.get("file_exts").and_then(Value::as_object))
