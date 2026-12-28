@@ -2254,8 +2254,9 @@ impl Publisher {
 /// Unbound reason code of a slot whose `needs` rule is false for the request (`unneeded_slots`).
 const ON_DEMAND_UNNEEDED_CODE: &str = "on_demand_unneeded";
 
-/// The slots of `entrypoint` a call with `input` never reads: their `needs` rule is false, and they are on demand or
-/// a child's a native parent promoted (H3 `generate` runs one of two trunks). `Value::Null` rules out none.
+/// The slots of `entrypoint` a call with `input` never reads: their `needs` rule is false, and they are on demand, raw
+/// weights (H3 `edit` has a LoRA for each kind of edit) or a child's a native parent promoted (H3 `generate` runs one of
+/// two trunks). `Value::Null` rules out none.
 fn unneeded_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSet<String> {
     let Some(entry) = api::interface::entrypoint(interface, entrypoint).filter(|_| !input.is_null()) else {
         return BTreeSet::new();
@@ -2263,7 +2264,7 @@ fn unneeded_slots(interface: &Value, entrypoint: &str, input: &Value) -> BTreeSe
     let ruled = needs::answers(entry, input);
     api::interface::models(entry)
         .iter()
-        .filter(|slot| slot["on_demand"] == true || promoted_slot(slot))
+        .filter(|slot| slot["on_demand"] == true || !crate::gpu_service::constructed(slot) || promoted_slot(slot))
         .filter_map(api::interface::slot_param)
         .filter(|param| ruled.unneeded.contains(*param))
         .map(str::to_owned)
