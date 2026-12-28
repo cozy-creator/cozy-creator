@@ -30,6 +30,15 @@ tool = { label = "Paint" }
 fields = [{ name = "prompt", type = { prompt = ["image"] }, wire = "required" }]
 [functions.result]
 fields = [{ name = "image", type = { asset = "image" } }]
+
+[[functions]]
+name = "film"
+accelerator = false
+tool = { label = "Film" }
+[functions.request]
+fields = [{ name = "prompt", type = { prompt = ["image"] }, wire = "required" }]
+[functions.result]
+fields = [{ name = "video", type = { asset = "video" } }]
 ''')
 s = Page(150); p = s.page; h = s.h
 o = h.cozy("package", "build", d, "--json"); check("the painting package builds", o.code == 0, o); shutil.copy(d / "manifest.json", d / "interface.json")
@@ -39,8 +48,10 @@ far = Home("far", os.environ["COZY_MINE"]); far.start()
 o = far.cozy("machine", "share", "--tier", "compute", "--ttl", "900", "--json"); check("another computer shares its machine", o.code == 0, o)
 (T / "token").write_text(o.json()["token"]); o = h.cozy("machine", "join", "--token-file", T / "token", "--name", "studio", "--json"); check("this one joins it", o.code == 0, o)
 o = s.p.cozy("machine", "use", "studio"); say("use studio:", o.code, (o.out + o.err)[-200:])
-for name, words in (("photo", "a wooden sailing boat"), ("boat", "the harbour at dawn"), ("poster", "a poster of <photo>")):
+for name, words in (("photo", "a wooden sailing boat"), ("boat", "the harbour at dawn"), ("poster", "a poster of <photo>"), ("sail", "a white sail")):
     o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({name: {"kind": "image", TOOL: {"prompt": words}}}), text=True, capture_output=True); say(name, o.returncode, (o.stdout + o.stderr)[-200:].strip())
+for name, box in (("film", {"kind": "video", "journeys/talk/film": {"prompt": "the boat leaves the harbour"}}), ("hero", {"kind": "image", "character": {"raws": ["<photo>"], "looks": [{"id": "default", "name": "Default", "prompt": "", "takes": []}]}})):
+    o = subprocess.run([h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=h.env(), input=json.dumps({name: box}), text=True, capture_output=True); say(name, o.returncode, (o.stdout + o.stderr)[-300:].strip())
 def until(what, said, limit=120):
     t = time.time()
     while time.time() - t < limit:
@@ -58,7 +69,8 @@ words = lambda: why().inner_text(timeout=2000).replace("\n", " | ") if why().cou
 def canvas(shot):
     p.goto(s.base, timeout=120000); p.locator(".canvas-root").wait_for(timeout=30000); p.wait_for_function("() => document.querySelector('.canvas-root')?.canvasInspection?.resources().graphics?.state === 'ready'", timeout=60000); p.wait_for_timeout(1500); s.shot(shot)
 s.box("photo"); s.render(); until(lambda: any(r[1] == "completed" for r in s.runs()), "the photo is made there"); p.wait_for_timeout(2500); s.shot("why-0-photo")
-say("runs:", s.runs())
+s.box("sail"); s.render(); until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 2, "the sail is made there"); p.wait_for_timeout(1500)
+o = s.p.cozy("approve", "sail", "--json"); check("the sail is approved", o.code == 0, o); say("runs:", s.runs())
 def ends(home):
     for q in list(Path("/proc").iterdir()):
         if not q.name.isdigit(): continue
@@ -77,18 +89,34 @@ s.box("poster"); s.render(); until(lambda: words(), "poster: its box says why", 
 def both(tag):
     for name, had in (("boat", BOAT), ("poster", POSTER)):
         s.box(name); until(lambda: words() == had, f"{tag}: {name} says the same", 20); s.shot(f"{tag}-{name}")
-canvas("why-3-canvas"); both("why-4-reload")
+# An approved picture that's rendered again; a video and a Character; at a small window.
+for name in ("sail", "film", "hero"):
+    o = s.p.cozy("render", name, "--json"); say(name, "asked:", o.code, (o.out + o.err)[-300:].strip())
+    p.goto(f"{s.base}/nodes/{name}"); p.locator(".focus-viewport").first.wait_for(timeout=60000); until(lambda: words(), f"{name}: its box says why", 60); say(name, "says:", words()); s.shot(f"why-2-{name}")
+    p.set_viewport_size({"width": 1024, "height": 640}); p.wait_for_timeout(800); s.shot(f"why-2-{name}-small")
+    fits = p.evaluate("() => { const c = document.querySelector('.of-box'), b = document.querySelector('.focus-body'); if (!c || !b) return null; const x = c.getBoundingClientRect(), y = b.getBoundingClientRect(); return [x.bottom <= y.top + 1, y.height, x.height, [...c.querySelectorAll('button')].every((e) => e.getBoundingClientRect().bottom <= innerHeight)] }"); check(f"{name}: at a small window the card is whole and its box still has room", fits and fits[0] and fits[1] > 200 and fits[3], fits); p.set_viewport_size({"width": 1440, "height": 900})
+check("the approved one stays", '"pinned"' in (o := s.p.cozy("get", "sail", "--json")).out or "approved" in o.out, o.out[-600:])
+canvas("why-3-canvas")
+look = "(name) => { const c = document.querySelector('.canvas-root').canvasInspection.card(name); return { state: c.rendered?.state, bounds: c.bounds, line: c.rendered?.labels.progress } }"
+for name in ("boat", "poster", "sail", "film", "hero"): v = p.evaluate(look, name); say("on the canvas:", name, v); check(f"{name}: a red dot and a line under it", v["state"] == "failed" and (v["line"] or {}).get("fullText"), v)
+try:
+    b = p.evaluate(look, "boat")["bounds"]; at = p.evaluate("() => document.querySelector('.canvas-root').canvasInspection.pointFor('boat', 'resize')") or {"x": b["x"] + b["width"] - 3, "y": b["y"] + b["height"] - 3}
+    p.mouse.move(at["x"], at["y"]); p.mouse.down(); p.mouse.move(at["x"] - b["width"] * .45, at["y"] - b["height"] * .45, steps=12); p.mouse.up(); p.wait_for_timeout(1200); v = p.evaluate(look, "boat"); s.shot("why-3-canvas-narrow")
+    check("narrow, the line stays inside its box", v["line"]["x"] + v["line"]["width"] <= v["bounds"]["x"] + v["bounds"]["width"] + 2, v)
+    dot = p.evaluate("() => document.querySelector('.canvas-root').canvasInspection.card('boat').rendered.stateDot"); p.mouse.move(dot["x"] + dot["width"] / 2, dot["y"] + dot["height"] / 2); p.wait_for_timeout(600); say("hovering over the dot:", p.evaluate("() => [...document.querySelectorAll('[title]')].map((e) => e.title).filter((t) => t.includes('render') || t.includes('answer'))"))
+except Exception as e: check("the narrow box", False, e)
+both("why-4-reload")
 h.kill(signal.SIGTERM); h.start(); s.p.cozy("status"); p.goto(s.p.cozy("open", "--json").json()["url"]); p.locator(".canvas-root").wait_for(timeout=30000); s.base = p.url.split("?")[0].rstrip("/")
 canvas("why-5-canvas-restart"); both("why-6-restart")
 s.box("boat"); field = p.locator(".focus-viewport [contenteditable=true]").first; field.click(); p.keyboard.press("End"); p.keyboard.type(", in the fog", delay=20); p.wait_for_timeout(2500)
 check("other words don't take it away", words() == BOAT, words()); s.shot("why-7-other-words")
 far.start(); say("studio is back:", far.cozy("machine", "ls").out[-300:])
 until(lambda: '"studio"' in h.cozy("machine", "ls", "--json").out, "studio is listed", 10); p.wait_for_timeout(4000)
-retry = why().get_by_role("button", name="Retry", exact=True); check("Retry is there", retry.count() == 1); n = len(s.runs()); retry.click(); p.wait_for_timeout(700); check("pressed, it goes", not words(), words()); s.shot("why-8-retry-pressed")
-until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 2, "Retry renders it", 180); p.wait_for_timeout(3000); check("made, and nothing says it failed", not words() and "didn't render" not in body(), body()[:600]); s.shot("why-9-made"); say("runs:", s.runs())
+retry = why().get_by_role("button", name="Retry", exact=True); check("Retry is there", retry.count() == 1); n = len(s.runs()); retry.click(); p.wait_for_timeout(700); check("pressed, it goes: the card, the dot and the line at once", not words() and not p.locator(".focus-viewport .state-dot.failed").count(), words()); s.shot("why-8-retry-pressed")
+until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 3, "Retry renders it", 180); p.wait_for_timeout(3000); check("made, and nothing says it failed", not words() and "didn't render" not in body(), body()[:600]); s.shot("why-9-made"); say("runs:", s.runs())
 for f, b in held.items(): f.write_bytes(b)
 s.box("poster"); check("poster still says it", words() == POSTER, words())
 o = s.p.cozy("render", "poster", "--json"); say("asked from the command line:", o.code, (o.out + o.err)[-300:]); until(lambda: not words(), "asked elsewhere, it goes here too", 60)
-until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 3, "poster is made", 120); p.wait_for_timeout(2500); s.shot("why-10-poster-made"); canvas("why-11-canvas-after")
+until(lambda: len([r for r in s.runs() if r[1] == "completed"]) >= 4, "poster is made", 120); p.wait_for_timeout(2500); s.shot("why-10-poster-made"); canvas("why-11-canvas-after"); check("the canvas says nothing of boat and poster", all(p.evaluate(look, n)["state"] != "failed" and not p.evaluate(look, n)["line"] for n in ("boat", "poster")))
 check("no 5xx", not s.bad, s.bad); check("no console errors", not s.errors, s.errors[:5])
 ends(far); s.end()
