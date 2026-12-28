@@ -276,7 +276,8 @@ impl<'g> Old<'g> {
             self.desc(source) == self.desc(result) && !whole(source) && self.readers[&source].iter().all(|&reader| reader <= stretch.last)
         });
         let size = |value: ValId| self.desc(value).byte_len().unwrap_or(u64::MAX);
-        let small = sources.iter().any(|&source| size(source) / 4 >= size(result));
+        // Its parts and the joined result together take no more than a source that is free by then.
+        let small = sources.iter().any(|&source| size(source) / 2 >= size(result));
         over.map(Place::Over).or(small.then_some(Place::Joined))
     }
 
@@ -504,8 +505,8 @@ pub(crate) mod tests {
         .unwrap();
         let cut = in_parts(&graph, 4).unwrap();
         let at = |name: &str| cut.nodes.iter().enumerate().filter(|(_, node)| node.name.ends_with(name)).map(|(at, _)| at).collect::<Vec<_>>();
-        assert_eq!((at("side").len(), at("conv_2").len()), (1, 4));
-        assert!(at("side")[0] < at("norm_1")[0], "it would hold its input behind the norm");
+        assert_eq!(["side", "conv_1", "conv_2"].map(|name| at(name).len() >= 4), [true; 3], "all but `conv_in`, which makes much of little");
+        assert!(at("side").iter().max() < at("norm_1").first(), "it would hold its input behind the norm");
         assert!(result(&cut, &store) == result(&graph, &store));
     }
 
