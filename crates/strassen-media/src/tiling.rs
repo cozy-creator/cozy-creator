@@ -461,6 +461,8 @@ impl CausalTemporalWindow {
 pub struct CausalTemporalDecodePlan {
     pub clip_length: usize,
     pub temporal_ratio: usize,
+    /// Frames that a window's first latent frame decodes to. Each later one makes `temporal_ratio`.
+    pub frames_of_first: usize,
     pub token_drop: usize,
     pub tokens_chunk_size: usize,
     pub token_overlap: usize,
@@ -543,6 +545,7 @@ impl CausalTemporalDecodePlan {
         Ok(Self {
             clip_length,
             temporal_ratio,
+            frames_of_first: temporal_ratio,
             token_drop,
             tokens_chunk_size,
             token_overlap,
@@ -555,6 +558,45 @@ impl CausalTemporalDecodePlan {
             windows,
             output_frames,
         })
+    }
+
+    /// For a decoder whose first latent frame is one frame of the video, as LTX's: each window adds `step` latent frames and
+    /// blends over `overlap` more into the next, which begins with the last frame the window adds. The last window ends with
+    /// the latents.
+    pub fn first_frame_alone(num_latents: usize, step: usize, overlap: usize, temporal_ratio: usize) -> Result<Self> {
+        if num_latents == 0 || step == 0 || temporal_ratio == 0 || overlap >= step {
+            return Err(MediaError::Geometry(format!(
+                "{num_latents} latent frames of {temporal_ratio} frames can't be decoded {step} at a time with {overlap} shared"
+            )));
+        }
+        let window = step + overlap + 1;
+        let count = num_latents.saturating_sub(window).div_ceil(step) + 1;
+        let windows = (0..count).map(|i| CausalTemporalWindow {
+            chunk_index: i,
+            latent_start: i * step,
+            latent_end: (i * step + window).min(num_latents),
+        });
+        Ok(Self {
+            clip_length: step * temporal_ratio,
+            temporal_ratio,
+            frames_of_first: 1,
+            token_drop: 0,
+            tokens_chunk_size: step,
+            token_overlap: overlap + 1,
+            frame_pre_padding: 0,
+            frame_overlap: overlap * temporal_ratio + 1,
+            chunk_num_frames: step * temporal_ratio,
+            input_latents: num_latents,
+            pad_tokens: 0,
+            pad_frames: 0,
+            windows: windows.collect(),
+            output_frames: (num_latents - 1) * temporal_ratio + 1,
+        })
+    }
+
+    /// How many frames the decoder makes of a window of `latents`.
+    pub fn frames_of(&self, latents: usize) -> usize {
+        latents.checked_sub(1).map_or(0, |later| self.frames_of_first + later * self.temporal_ratio)
     }
 
     /// Number of pixel frames produced by each latent slot `latent_index`.
