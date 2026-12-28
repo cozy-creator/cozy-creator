@@ -3111,36 +3111,14 @@ impl Calcifer {
         };
         let (payload, spec_inputs, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
-                let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let mut spec_inputs = None;
-                let payload = unwritten.apply_plan(run, &made).map(|applied| {
-                    if !applied.applied_params.is_empty() {
-                        let summary: Vec<String> = applied.applied_params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        said = format!("{said} Inferred params: {}.", summary.join(", "));
+                match unwritten.apply_plan(run, &made) {
+                    Some(applied) => {
+                        let said = applied.said(&made);
+                        let (payload, spec_inputs) = applied.told_in(&mut asked);
+                        (Some(payload), spec_inputs, "info", said)
                     }
-                    if !applied.selected_references.is_empty() || !applied.omitted_references.is_empty() {
-                        let used = if applied.selected_references.is_empty() {
-                            "none".to_owned()
-                        } else {
-                            applied.selected_references.join(", ")
-                        };
-                        if applied.omitted_references.is_empty() {
-                            said = format!("{said} Refs: {used}.");
-                        } else {
-                            said = format!(
-                                "{said} Refs: {used} (skipped: {}).",
-                                applied.omitted_references.join(", ")
-                            );
-                        }
-                    }
-                    asked.typed = applied.typed;
-                    asked.inferred_params = applied.applied_params;
-                    asked.selected_references = applied.selected_references;
-                    asked.omitted_references = applied.omitted_references;
-                    spec_inputs = applied.inputs;
-                    applied.payload
-                });
-                (payload, spec_inputs, "info", said)
+                    None => (None, None, "warning", runs::UNFIT.into()),
+                }
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {

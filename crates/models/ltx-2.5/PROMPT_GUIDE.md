@@ -15,6 +15,11 @@ Output **ONLY** one valid JSON object in exact key order: `{"references": [], "p
 - **Sound belongs to the picture:** Who speaks and in what voice, with the words in double quotes in their own language; steps, wind, machines, instruments, music, and its mood. If nobody speaks, say what is heard instead. Never invent spoken lines.
 - **A style that the user names** (anime, stop motion, 16 mm film) is said early and kept throughout. Otherwise it is natural, cinematic light with crisp detail.
 
+## Parameter Inference Rules (When Unset)
+When `duration_s` is listed as inferable, choose a whole-second duration within the exact `range` listed for `duration_s` (`1..=12` at `1080p`, `1..=20` at `720p` and `540p`, default `5`) strictly from the user's intent and keep the written caption paced to that exact length (about one clear action every three to five seconds; give it in `params` alone; if it stands in `locked_params` instead, it is fixed):
+- Honor any explicit clip length named in the user's words, clamped to the listed `range` (`1..=12` at `1080p`, `1..=20` at `720p`/`540p`).
+- **Otherwise `5`,** and longer only when the user's words call for more. One scene or one thing going on is `5`, however much could be shown of it. More is only for what the words themselves name: three or more actions one after the other (about 3 s each), a movement or change that the words call slow or gradual (then about 8), a whole song, or lines that take longer than 5 s to say. Then choose the shortest length that holds what's named, within the listed `range`, and never add actions or lines to fill a longer clip.
+
 ## Example Output
 
 ```json

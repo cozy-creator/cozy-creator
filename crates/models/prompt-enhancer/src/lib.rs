@@ -412,6 +412,26 @@ fn parse_ref_limits(raw: Option<&Value>) -> Option<RefLimits> {
         .and_then(|v| serde_json::from_value::<RefLimits>(v.clone()).ok())
 }
 
+/// `prompt` without the lines that only say a setting again, as `generate_audio: false`: those belong in `params` alone, and the video model
+/// would read them as words (cl-1844).
+fn without_settings(prompt: &str, specs: &[InferableParamSpec]) -> String {
+    let marks = |c: char| c.is_whitespace() || "`*\"'-,".contains(c);
+    let says = |line: &str| {
+        line.split_once([':', '=']).is_some_and(|(name, value)| {
+            let (name, value) = (name.trim_matches(marks), value.trim_matches(marks).to_lowercase());
+            let read = serde_json::from_str(value.trim_end_matches(" seconds").trim_end_matches(" s")).unwrap_or(Value::String(value));
+            specs.iter().any(|spec| spec.name == name && sanitize_param_value(&read, spec).is_some())
+        })
+    };
+    let mut kept: Vec<&str> = vec![];
+    for line in prompt.lines().filter(|line| !says(line)) {
+        if !(line.trim().is_empty() && kept.last().is_none_or(|last| last.trim().is_empty())) {
+            kept.push(line);
+        }
+    }
+    kept.join("\n").trim().to_owned()
+}
+
 /// Assemble the Qwen-4 system prompt: concise director preamble + model's `PROMPT_GUIDE.md` +
 /// optional inferable parameter bounds. Does NOT duplicate the raw JSON Schema (because
 /// `strassen_model::llm_entrypoint` already appends the schema automatically when `schema` is set).
@@ -643,6 +663,13 @@ fn read_qwen4_plan(
     //     closed the string mid-sentence with `finish_reason: "stop"` (must retry/refuse!).
     if let Some(trunc_reason) = schema::hit_max_length(&prompt_body) {
         return Err(Unused::from(trunc_reason));
+    }
+    let prompt_body = match prompt_body {
+        PromptBody::Text(words) => PromptBody::Text(without_settings(&words, &bundle.inferable_params)),
+        object => object,
+    };
+    if matches!(&prompt_body, PromptBody::Text(words) if words.is_empty()) {
+        return Err(Unused::from("it has settings alone for its \"prompt\""));
     }
 
     // 2. Parse `references` (optional in legacy fallback; array of bare string IDs or `{id, role}` objects).
@@ -1404,6 +1431,38 @@ mod tests {
             spool_dir,
             MockAskDispatcher::new(child_response),
         )
+    }
+
+    /// Seen on a card: an edit's rewrite with `edit: vfx_edit` and its sound's settings among the sections that H3 reads (cl-1844).
+    #[test]
+    fn a_setting_is_no_line_of_the_prompt() {
+        let specs = super::parse_inferable_params(&[
+            json!({"name": "edit", "type": "choice", "choices": ["vfx_edit", "head_swap"]}),
+            json!({"name": "generate_audio", "type": "bool"}),
+            json!({"name": "duration_s", "type": "float", "min": 5.0, "max": 15.0}),
+        ]);
+        assert_eq!(specs.len(), 3);
+        let prompt = super::without_settings("summary:\nSnow falls.\n\nedit: vfx_edit\n\n- `generate_audio`: False\nduration_s = 12 s\n\ndetailed_description:\n[Shot 1] He sings.", &specs);
+        assert_eq!(prompt, "summary:\nSnow falls.\n\ndetailed_description:\n[Shot 1] He sings.");
+        // Words that only look like it stay.
+        let words = "vfx_edit:\nedit: he cuts the film by hand\nturbo: true\nA sign says generate_audio: loud.";
+        assert_eq!(super::without_settings(words, &specs), words);
+
+        // An answer is read so, and one of nothing else is asked for once more.
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (words, asked) in [("A red fox trots across untouched snow at dawn.\naspect_ratio: 16:9", 1), ("aspect_ratio: 16:9", 2)] {
+            let (made, calls) = run_enhance_with_mock(
+                json!({"prompt": "a fox, wide", "target_model": "flux.3-klein/image", "inferable_params": [{"name": "aspect_ratio", "type": "aspect_ratio"}]}),
+                StagedInputs::new(),
+                dir.path().to_path_buf(),
+                json!({"texts": [json!({"references": [], "params": {"aspect_ratio": "16:9"}, "prompt": words}).to_string()], "finish_reason": "stop"}),
+            );
+            assert_eq!(calls.len(), asked, "{words}");
+            if asked == 1 {
+                let made = made.expect(words);
+                assert_eq!((&made["prompt"], &made["params"]["aspect_ratio"]), (&json!("A red fox trots across untouched snow at dawn."), &json!("16:9")));
+            }
+        }
     }
 
     #[test]
