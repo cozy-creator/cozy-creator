@@ -53,7 +53,7 @@ export function RenderTime({ name, view }: { name: string; view: NodeRecord }) {
         </span>
       )}
       {unknown && (
-        <span className="render-time" role="note" aria-label="Render time" title={`Its first render on ${where} will say how long it takes`}>
+        <span className="render-time" role="note" aria-label="Render time" title={`Nothing has timed it on ${where} yet`}>
           No time known yet
         </span>
       )}
