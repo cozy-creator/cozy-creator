@@ -10,7 +10,7 @@ import { isFocusedRenameShortcut } from "../focusedRename"
 import { inMemory } from "../pageFiles"
 import type { Placer } from "../place"
 import { isDraftMode, shownOf, takeScope, viewedFailedVersion } from "../shown"
-import { isVideoTimelineNode } from "../timeline/VideoTimeline"
+import { isVideoTimelineNode } from "../timeline/opens"
 
 export interface UseCanvasShortcutsOptions {
   active: boolean
@@ -227,7 +227,7 @@ export function useCanvasShortcuts(options: UseCanvasShortcutsOptions): void {
         !view ||
         !asset ||
         isDraftMode(view) ||
-        (asset.kind === "video" && !asset.timeline) ||
+        isVideoTimelineNode(view) ||
         store.chatOf(name) ||
         event.target instanceof HTMLSelectElement ||
         !["ArrowLeft", "ArrowRight", "Enter"].includes(event.key)

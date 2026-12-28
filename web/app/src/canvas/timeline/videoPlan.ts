@@ -151,6 +151,13 @@ const isValidShotIdString = (id: string): boolean =>
   SHOT_ID_RE.test(id) && !/^[0-9]+$/.test(id) && id.toLowerCase() !== "self"
 const validShotId = (id: unknown): id is string => typeof id === "string" && isValidShotIdString(id)
 
+/** Whether it's one shot and nothing else: that may be of any length, and is divided as it's rendered. */
+export const undivided = (plan: VideoPlanV2): boolean =>
+  plan.shots.length === 1 && plan.clips.length === 1 && !plan.edit_sources?.length && !plan.audio_tracks?.length && !plan.shots[0]?.keyframes?.length
+
+/** The shot that's too long to stand in `plan` as it is. */
+export const tooLong = (plan: VideoPlanV2): Shot | undefined => (undivided(plan) ? undefined : plan.shots.find((shot) => shot.frames > MAX_SHOT_FRAMES))
+
 export function validPlanV2(input: unknown): input is VideoPlanV2 {
   if (!input || typeof input !== "object") return false
   const p = input as VideoPlanV2
@@ -168,12 +175,14 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
     return false
   }
   const shotsByKey = new Map<string, Shot>()
+  const longest = undivided(p) ? Infinity : MAX_SHOT_FRAMES
   for (const shot of p.shots) {
     if (
       !shot ||
       !validShotId(shot.id) ||
       !frame(shot.frames) ||
       shot.frames < 1 ||
+      shot.frames > longest ||
       typeof shot.prompt !== "string"
     ) {
       return false
@@ -262,40 +271,6 @@ export function validPlanV2(input: unknown): input is VideoPlanV2 {
       esIds.add(es.id)
       cursor = es.at + (es.out - es.in)
     }
-  }
-  for (const shot of p.shots) {
-    if (shot.frames <= 362) continue
-    const key = shotNameKey(shot.id)
-    const v1Clips = v1.filter((c) => shotNameKey(c.shot_id) === key)
-    const hasV2 = v2.some((c) => shotNameKey(c.shot_id) === key)
-    const overlapsSource =
-      p.edit_sources != null &&
-      v1Clips.some((c) =>
-        p.edit_sources!.some((es) => {
-          const esEnd = es.at + (es.out - es.in)
-          const cEnd = c.at + (c.out - c.in)
-          return c.at < esEnd && cEnd > es.at
-        }),
-      )
-    const isPlainUndivided =
-      !overlapsSource &&
-      !hasV2 &&
-      shot.frames <= p.frames &&
-      shot.continue_from == null &&
-      !shot.refs?.length &&
-      !shot.keyframes?.length &&
-      shot.edit_mode == null &&
-      shot.hear_source_audio == null &&
-      shot.generate_audio == null &&
-      shot.seed == null &&
-      shot.quality == null &&
-      shot.turbo == null &&
-      v1Clips.length === 1 &&
-      v1Clips[0].in === 0 &&
-      v1Clips[0].out === shot.frames &&
-      v1Clips[0].audio_mode == null &&
-      v1Clips[0].audio_gain_db == null
-    if (!isPlainUndivided) return false
   }
   if (p.audio_tracks != null) {
     if (!Array.isArray(p.audio_tracks)) return false
@@ -812,7 +787,7 @@ export function razorSplitAtFrame(
 }
 
 /** Floor `(frameCount - 1) / fps` to 3 decimals so `Math.round(at_s * fps) < frameCount` strictly matches Rust `timeline.rs`. */
-function maxKeyframeSeconds(frameCount: number, fps: number): number {
+export function maxKeyframeSeconds(frameCount: number, fps: number): number {
   const maxFrame = Math.max(0, frameCount - 1)
   const raw = maxFrame / fps
   const floored = Math.floor(raw * 1000) / 1000
@@ -1136,7 +1111,7 @@ export function trimClip(
   const siblings = clipsForShot(plan, shot.id)
   const isSingleFullClip = siblings.length === 1 && orig.in === 0 && orig.out === shot.frames
   const carried = shot.continue_from?.carried_frames ?? 0
-  const maxShotLen = shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
+  const maxShotLen = undivided(plan) ? Infinity : shot.continue_from ? MAX_SHOT_FRAMES - carried : MAX_DRAWN_SHOT_FRAMES
   const origEnd = orig.at + (orig.out - orig.in)
 
   const sameTrackOthers = plan.clips

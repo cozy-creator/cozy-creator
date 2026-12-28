@@ -1,3 +1,4 @@
+import { onTimeline } from "./timeline/opens"
 import type { Board, CanvasNode } from "./board/Board"
 import type { CropRect } from "./cropMath"
 import { clampCardBox, type Viewport } from "./board/Camera"
@@ -877,6 +878,7 @@ export class CanvasStore {
           here: undefined,
           hereWords: undefined,
           focusTab: undefined,
+          newTimeline: undefined,
           tabBadge: undefined,
           focusedShotId: undefined,
           characterLook: undefined,
@@ -2573,7 +2575,7 @@ export class CanvasStore {
     // A take this page showed before Calcifer had it (a crop) is there already.
     const nextSlid = renderRes.slid !== undefined && !prev.asset?.prefixes?.some((held) => held.number === renderRes.slid) ? renderRes.slid : cur.ui.slid
     let nextTabBadge = cur.ui.tabBadge
-    if (cur.ui.here && asset.kind === "video" && !asset.timeline) {
+    if (cur.ui.here && cur.ui.focusTab) {
       const currentTab = cur.ui.focusTab ?? "video"
       let videoBadge = nextTabBadge?.video
       let chatBadge = nextTabBadge?.chat
@@ -3692,6 +3694,7 @@ export class CanvasStore {
             character_look: also.characterLook,
             video_shot: also.videoShot,
             video_span: also.videoSpan,
+            video_makes: also.videoMakes,
             gpus: also.gpus,
             ...(also.asWritten ? { no_enhance: true } : {}),
             ...(also.agreed ? { agreed: also.agreed } : {}),
@@ -4067,7 +4070,7 @@ export class CanvasStore {
     this.patchUiById(rec.id, {
       viewed: wasViewed ? undefined : rec.ui.viewed,
       ...(wasPreview ? { characterPreview: undefined } : {}),
-      ...(backToDraft && asset.kind !== "video" ? { hereWords: true } : {}),
+      ...(backToDraft && !onTimeline(rec) ? { hereWords: true } : {}),
     })
     if (backToDraft && canDraftNewTake(asset)) {
       this.ensureDraftForId(rec.id, true)

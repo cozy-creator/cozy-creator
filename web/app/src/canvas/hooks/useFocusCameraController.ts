@@ -1,4 +1,5 @@
 // Thin React camera & Focus lifecycle controller over `focusCameraFsm` (#4650 §3.1).
+import { hasTimeline, isNewVideo } from "../timeline/opens"
 import { type RefObject, useCallback, useEffect, useRef, useState } from "react"
 import type { NavigateFunction } from "react-router-dom"
 import { saveViewport } from "../../app/view"
@@ -155,6 +156,7 @@ export function useFocusCameraController({
         here: undefined,
         hereWords: undefined,
         focusTab: undefined,
+        newTimeline: undefined,
         tabBadge: undefined,
         focusedShotId: undefined,
         characterLook: undefined,
@@ -185,6 +187,7 @@ export function useFocusCameraController({
               here: undefined,
               hereWords: undefined,
               focusTab: undefined,
+              newTimeline: undefined,
               tabBadge: undefined,
               focusedShotId: undefined,
               characterLook: undefined,
@@ -217,8 +220,9 @@ export function useFocusCameraController({
           const inFlight = activeTakes.length > 0 || Boolean(view.asset.making?.length)
           const hasRendered = Boolean(view.asset.prefixes?.some((version) => !version.failure) || view.asset.sha256)
           const chat = Boolean(store.chatOf(cmd.name))
-          const isGenerativeVideo = view.asset.kind === "video" && !view.asset.timeline
-          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isGenerativeVideo
+          const newTimeline = isNewVideo(view)
+          const isTimeline = newTimeline || hasTimeline(view)
+          const words = !hasRendered && !inFlight && !chat && !view.asset.fields?.character && !isTimeline
           if (words) {
             store.focusing = cmd.name
             store.ensureDraftForLive(cmd.name)
@@ -228,12 +232,13 @@ export function useFocusCameraController({
           store.patchUi(cmd.name, {
             here: true,
             hereWords: words || undefined,
-            ...(isGenerativeVideo ? { focusTab: "video" as const } : {}),
+            newTimeline: newTimeline || undefined,
+            focusTab: isTimeline ? "video" : undefined,
           })
-          if (!words && !hasRendered && !chat && !isGenerativeVideo && activeTakes.length > 0) {
+          if (!words && !hasRendered && !chat && !isTimeline && activeTakes.length > 0) {
             store.watchTake(cmd.name, activeTakes[activeTakes.length - 1].id, false, true)
           }
-          if (store.writeOnOpen === cmd.name && !isGenerativeVideo) {
+          if (store.writeOnOpen === cmd.name && !isTimeline) {
             const openedView = store.get(cmd.name) ?? view
             const number = shownOf(openedView)?.number
             if (number !== undefined) store.editFrom(cmd.name, number)

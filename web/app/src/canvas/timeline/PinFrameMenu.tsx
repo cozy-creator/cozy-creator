@@ -150,6 +150,7 @@ export function PinFrameMenu({
   }, [open, onToggle])
 
   const token = activeFrame ? `<${framePointToken(activeFrame.sourceBase, activeFrame.selector)}>` : null
+  const said = activeFrame ? `${activeFrame.label} · ${formatFramePoint(activeFrame.selector)}` : ""
   const fps = rateOf(plan)
 
   const targetShots: Shot[] = activeFrame?.shotId
@@ -204,9 +205,7 @@ export function PinFrameMenu({
             <div className="pin-frame-head">
               {activeFrame.thumbUrl && <img className="pin-frame-preview" src={activeFrame.thumbUrl} alt="" />}
               <div className="pin-frame-meta">
-                <strong>
-                  {activeFrame.label} · {formatFramePoint(activeFrame.selector)}
-                </strong>
+                <strong>{said}</strong>
                 <code>{token}</code>
               </div>
             </div>
@@ -274,7 +273,7 @@ export function PinFrameMenu({
                         type="button"
                         className="tb pin-target-btn"
                         disabled={cycles}
-                        title={cycles ? "Would create a loop" : `Add ${token} to ${shotDisplayLabel(target)} References`}
+                        title={cycles ? "Would create a loop" : `Add ${said} to ${shotDisplayLabel(target)} References`}
                         onClick={() => {
                           onPinAsRef(target.id, activeFrame)
                           onToggle(false)
@@ -324,7 +323,7 @@ export function PinFrameMenu({
                         type="button"
                         className="tb pin-target-btn"
                         disabled={cycles}
-                        title={cycles ? "Would create a loop" : `Pin ${token} at ${atS}s on ${shotDisplayLabel(target)}`}
+                        title={cycles ? "Would create a loop" : `Pin ${said} at ${atS}s on ${shotDisplayLabel(target)}`}
                         onClick={() => {
                           onPinAsKeyframe(target.id, activeFrame, atS)
                           onToggle(false)
@@ -383,13 +382,13 @@ export function PinFrameMenu({
         <span
           className="pin-frame-drag-chip"
           draggable
-          title={`Drag ${token} onto any clip to pin a keyframe or onto References`}
+          title={`Drag ${said} onto any clip to pin a keyframe or onto References`}
           onDragStart={onDragStartChip}
         >
           <span className="pin-drag-grip" aria-hidden>
             ⋮⋮
           </span>
-          <code>{token}</code>
+          <code>{said}</code>
         </span>
       )}
       {popover}

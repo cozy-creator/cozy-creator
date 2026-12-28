@@ -33,6 +33,8 @@ export interface Also {
   readonly characterLook?: string
   readonly videoShot?: string
   readonly videoSpan?: string
+  /** The shots the person was told it makes. */
+  readonly videoMakes?: string[]
   readonly pickup?: Pickup
   readonly take?: string
   readonly on?: string
@@ -205,6 +207,8 @@ export interface NodeUiState {
   readonly seek?: { readonly at: number; readonly ask: number }
   /** Active Focus tab for generative video nodes (`cl-1847`: defaults to `"video"`). */
   readonly focusTab?: "video" | "chat"
+  /** It was a new, empty H3 box as Focus opened it: its timeline shows, empty. */
+  readonly newTimeline?: boolean
   /** Subtle live status pills rendered on the inactive Video/Chat Focus tab. */
   readonly tabBadge?: {
     readonly video?: "working" | "updated"

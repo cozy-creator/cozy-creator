@@ -197,6 +197,11 @@ const NODE_RENDERERS: CardSurfaceRendererMap = {
       savedFramePill: ctx.vm.savedFramePill,
     }),
   image_viewing: (_mode, ctx) => renderMediaInFrame(ctx),
+  video_editing: (_mode, ctx) =>
+    renderMediaInFrame(ctx, {
+      showCorner: ctx.vm.showCorner,
+      savedFramePill: ctx.vm.savedFramePill,
+    }),
   video_director_chat: (_mode, ctx) => (
     <VideoDirectorChat
       name={ctx.name}

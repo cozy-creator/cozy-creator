@@ -1,6 +1,6 @@
 import { type ChangeEvent, type CSSProperties, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
-import type { ShotFilm } from "../../api/calcifer"
+import type { ShotFilm, WillMake } from "../../api/calcifer"
 import { useSignal } from "../../ui/signal"
 import type { CanvasStore } from "../CanvasStore"
 import { MentionText, type ExtraMentionOption } from "../MentionText"
@@ -32,6 +32,7 @@ import {
   type TimelineClip,
   type VideoPlanV2,
 } from "./videoPlan"
+import { namesOf, shotButton } from "./renderButtons"
 
 export interface ShotInspectorProps {
   readonly plan: VideoPlanV2
@@ -44,6 +45,7 @@ export interface ShotInspectorProps {
   readonly status: ShotBuildStatus
   readonly waitingOn: readonly string[]
   readonly canRender: boolean
+  readonly willMake: WillMake | null | undefined
   readonly currentFrame: number
   readonly focusPrompt?: boolean
   readonly missingMentions: string[]
@@ -63,7 +65,7 @@ export interface ShotInspectorProps {
   readonly onRemoveKeyframe: (index: number) => void
   readonly onJumpToShotFrame: (shotId: string, selector: FrameSelector) => void
   readonly onJumpToShot: (shotId: string) => void
-  readonly onRenderShot: (shotId: string) => void
+  readonly onRenderShot: (shotId: string, makes?: string[]) => void
   readonly onHoverRender: (hovering: boolean) => void
   readonly onChooseFilm?: (filmId: string) => void
   readonly onDeleteFilm?: (filmId: string) => void
@@ -119,6 +121,7 @@ export function ShotInspector({
   status,
   waitingOn,
   canRender,
+  willMake,
   currentFrame,
   focusPrompt = false,
   missingMentions,
@@ -246,19 +249,13 @@ export function ShotInspector({
   const continueSourceShot = !leadingSeam && shot.continue_from ? shotById(plan, shot.continue_from.shot_id) : undefined
 
   const blast = useMemo(() => downstreamShots(graph, shot.id), [graph, shot.id])
-  const blastList = useMemo(() => {
-    const all = [...blast.direct, ...blast.transitive]
-    return all.map((id) => shotDisplayLabel(shotById(plan, id) ?? { id, frames: 1, prompt: "" }))
-  }, [blast, plan])
+  const blastList = useMemo(() => namesOf(plan, [...blast.direct, ...blast.transitive]), [blast, plan])
 
   const shotFilms = useMemo(() => filmsForShot(films, shot.id), [films, shot.id])
   const playingFilm = useMemo(() => playingFilmForShot(films, shot.id), [films, shot.id])
 
-  const renderTooltip = !shot.prompt.trim()
-    ? "Add a script before rendering this shot"
-    : blastList.length
-      ? `Renders ${shotDisplayLabel(shot)}; ${blastList.join(", ")} will need to be rendered again.`
-      : `Renders ${shotDisplayLabel(shot)} only.`
+  const render = shotButton(plan, shot.id, willMake, Boolean(playingFilm), blastList)
+  const renders = canRender && !render.refused
 
   const extraOptions = useMemo<ExtraMentionOption[]>(() => {
     const out: ExtraMentionOption[] = []
@@ -594,13 +591,13 @@ export function ShotInspector({
           <button
             type="button"
             className="tb primary shot-render-btn"
-            disabled={!canRender || !shot.prompt.trim()}
-            title={renderTooltip}
+            disabled={!renders}
+            title={render.title}
             onMouseEnter={() => onHoverRender(true)}
             onMouseLeave={() => onHoverRender(false)}
-            onClick={() => onRenderShot(shot.id)}
+            onClick={() => onRenderShot(shot.id, render.makes)}
           >
-            {playingFilm ? "↻ Regenerate shot" : "▶ Render shot"}
+            {playingFilm ? "↻" : "▶"} {render.label}
           </button>
 
           {(clip || onDeleteShot) && (
@@ -724,7 +721,7 @@ export function ShotInspector({
               const parsed = parseShotFrameRef(plan, mention)
               if (parsed) onJumpToShotFrame(parsed.shot.id, parsed.selector)
             }}
-            onSubmit={canRender && shot.prompt.trim() ? () => onRenderShot(shot.id) : undefined}
+            onSubmit={renders ? () => onRenderShot(shot.id, render.makes) : undefined}
             onDraft={onPromptDraft}
             onSave={onPromptSave}
           />

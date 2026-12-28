@@ -1,5 +1,5 @@
 import { type CSSProperties, type KeyboardEvent, useId, useMemo, useRef, useState } from "react"
-import type { ShotFilm } from "../../api/calcifer"
+import type { ShotFilm, WillMake } from "../../api/calcifer"
 import { Icon } from "../../ui/Icon"
 import { Thumb } from "../Media"
 import { computeCausalLayout, type CausalEdgeLayout } from "./causalLayout"
@@ -23,6 +23,7 @@ import {
   type ShotBuildStatus,
   type VideoPlanV2,
 } from "./videoPlan"
+import { namesOf, shotButton } from "./renderButtons"
 
 export interface CausalGraphViewProps {
   readonly plan: VideoPlanV2
@@ -35,12 +36,13 @@ export interface CausalGraphViewProps {
   readonly hoveredShotId: string | null
   readonly blastRadiusMode: boolean
   readonly canRender: boolean
+  readonly willMake: WillMake | null | undefined
   readonly onSelectShot: (shotId: string | null) => void
   readonly onHoverShot: (shotId: string | null) => void
   readonly onHoverRender: (hovering: boolean) => void
   readonly onJumpToSlice: (shotId: string, clipId: string, atFrame: number) => void
   readonly onContinueShot: (shotId: string) => void
-  readonly onRenderShot: (shotId: string) => void
+  readonly onRenderShot: (shotId: string, makes?: string[]) => void
   readonly onAddFirstShot: () => void
   readonly onBreakEdge: (edge: DepEdge) => void
 }
@@ -96,6 +98,7 @@ export function CausalGraphView({
   hoveredShotId,
   blastRadiusMode,
   canRender,
+  willMake,
   onSelectShot,
   onHoverShot,
   onHoverRender,
@@ -541,6 +544,8 @@ export function CausalGraphView({
             const isShort = shot.frames < MIN_RECOMMENDED_SHOT_FRAMES
             const durationText = formatDurationClean(shot.frames / fps)
             const playingFilm = playingFilmForShot(films, shot.id)
+            const down = downstreamShots(graph, shot.id)
+            const render = shotButton(plan, shot.id, willMake, Boolean(playingFilm), namesOf(plan, [...down.direct, ...down.transitive]))
             const editLocked = isEditShot(plan, shot.id)
             const canContinue = shot.frames >= 22 && !editLocked
             const continueTitle = editLocked
@@ -660,14 +665,8 @@ export function CausalGraphView({
                   <button
                     type="button"
                     className="tb causal-action-btn"
-                    disabled={!canRender || !shot.prompt.trim()}
-                    title={
-                      !shot.prompt.trim()
-                        ? "Add a script before rendering"
-                        : playingFilm
-                          ? `Regenerate ${shotDisplayLabel(shot)}`
-                          : `Render ${shotDisplayLabel(shot)}`
-                    }
+                    disabled={!canRender || Boolean(render.refused)}
+                    title={render.title}
                     onMouseEnter={() => {
                       onHoverShot(shot.id)
                       onHoverRender(true)
@@ -676,10 +675,10 @@ export function CausalGraphView({
                     onKeyDown={(ev) => ev.stopPropagation()}
                     onClick={(ev) => {
                       ev.stopPropagation()
-                      onRenderShot(shot.id)
+                      onRenderShot(shot.id, render.makes)
                     }}
                   >
-                    {playingFilm ? "↻ Regenerate" : "▶ Render"}
+                    {playingFilm ? "↻" : "▶"} {render.label}
                   </button>
                 </div>
               </article>
