@@ -1292,7 +1292,7 @@ pub(crate) fn divided_on(job: &Job, (divider, models): &(String, Vec<v1::ModelRe
 /// and a rental.
 pub(crate) fn no_gpu_line(offer: &Offer, verb: &str) -> String {
     let here = if offer.machine.is_local() { "This computer".to_owned() } else { offer.machine.to_string() };
-    format!("{here} has no GPU, and nothing measured says this runs without one: {verb} it on a new rental.")
+    format!("{here} has no GPU, and this needs one: {verb} it on a new rental.")
 }
 
 /// Why a rewrite made ahead isn't sent to `on`, by its quote (none: the machine gave none, or the Hub didn't say how large its model is):

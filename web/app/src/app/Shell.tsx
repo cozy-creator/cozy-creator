@@ -64,7 +64,7 @@ function Connectivity() {
       {health.state === "reconnecting" ? (
         <span className="pill warn" role="status">
           Cozy is offline{owed.count > 0 && `, ${changes} waiting`}
-          {health.attempt >= SAYS_HOW && ". Restart it"}
+          {health.attempt >= SAYS_HOW && <>. Start it with <code>cozy open</code></>}
         </span>
       ) : owed.count > 0 && owed.slow ? (
         <span className="pill warn" role="status">
@@ -601,7 +601,7 @@ export function Shell() {
     const epoch = bridge.projectEpoch(targetId)
     try {
       const answer = await client.vaultChange(targetId, { action: "lock" })
-      await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer.vault)
+      await applyVaultLock(queries, bridge, retireProject, targetId, epoch, answer)
     } catch (error) {
       say("Couldn't lock project", error)
       void queries.invalidateQueries({ queryKey: vaultKey(targetId) })
@@ -718,13 +718,13 @@ export function Shell() {
   const sealed = Boolean(own && !readable)
   const covered = sealed && heldCanvas
   // A click off the open drawer closes it, as Esc does (Paul, 11-12), but only a press and a release both off it: never a selection or a drag
-  // from inside it (cl-923). What's clicked in the top bar, a menu or a dialog is that control's own.
+  // from inside it (cl-923). What's clicked in the top bar, a menu or a dialog, or a link beside it, is that control's own.
   const drawer = useRef<HTMLElement>(null)
   const open = Boolean(handle?.drawer)
   useEffect(() => {
     if (!open) return
     const inside = (element: Element) => Boolean(drawer.current?.contains(element))
-    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, [role=menu], [role=dialog], dialog, .notes, .new-project"))
+    const own = (element: Element) => inside(element) || Boolean(element.closest("header.top, a[href], [role=menu], [role=dialog], dialog, .notes, .new-project"))
     const click = (event: MouseEvent) => {
       if (event.button === 0 && event.target instanceof Element && !own(event.target) && pressBeganOutside(own)) navigate(to())
     }
