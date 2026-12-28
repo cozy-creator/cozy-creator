@@ -422,6 +422,45 @@ pub fn split_tiles_aligned(
     })
 }
 
+/// Convert contiguous 1-D `(start, len)` spans (such as from [`tile_spans_1d`]) into an
+/// [`AxisTilePlan`], verifying monotonically non-decreasing starts and non-negative overlaps.
+pub fn axis_tile_plan_from_spans(spans: &[(usize, usize)]) -> Result<AxisTilePlan> {
+    if spans.is_empty() {
+        return Err(MediaError::Geometry(
+            "axis_tile_plan_from_spans requires at least one span".into(),
+        ));
+    }
+    let mut starts = Vec::with_capacity(spans.len());
+    let mut lengths = Vec::with_capacity(spans.len());
+    let mut overlaps = Vec::with_capacity(spans.len().saturating_sub(1));
+    for (idx, &(start, len)) in spans.iter().enumerate() {
+        if len == 0 {
+            return Err(MediaError::Geometry(format!(
+                "axis_tile_plan_from_spans span {idx} has zero length"
+            )));
+        }
+        if idx > 0 {
+            let prev_start = starts[idx - 1];
+            let prev_end = prev_start.checked_add(lengths[idx - 1]).ok_or_else(|| {
+                MediaError::Geometry("axis_tile_plan_from_spans span overflow".into())
+            })?;
+            if start < prev_start || start > prev_end {
+                return Err(MediaError::Geometry(format!(
+                    "axis_tile_plan_from_spans span {idx} start {start} invalid after [{prev_start}..{prev_end})"
+                )));
+            }
+            overlaps.push(prev_end - start);
+        }
+        starts.push(start);
+        lengths.push(len);
+    }
+    Ok(AxisTilePlan {
+        starts,
+        lengths,
+        overlaps,
+    })
+}
+
 /// Endpoint linear cross-fade weights `(weight_a, weight_b)` of length `extent`:
 /// `weight_b[i] = i / extent`, `weight_a[i] = 1 - weight_b[i]` (`weight_a[i] + weight_b[i] == 1.0`).
 pub fn linear_blend_weights(extent: usize) -> (Vec<f32>, Vec<f32>) {
@@ -1709,6 +1748,508 @@ pub fn pad_temporal_latents_f32(
     Ok(Some(concat_axis_f32(&parts, 2)?))
 }
 
+// ============================================================================
+// 7. Latent-Diff ROI Tile Selector for Sparse Tiled VAE Decode (`cr-744`)
+// ============================================================================
+
+/// Minimum receptive-field pixel halo dilated around active latent cells (`>= 64 px`).
+pub const DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX: usize = 64;
+/// Default conservative normalized RMS L2 per-latent-cell diff threshold (`0.20`).
+pub const DEFAULT_ROI_CELL_ENERGY_THRESHOLD: f32 = 0.20;
+/// Default maximum RMS channel mean shift before auto-bypassing to `AllTiles` (`0.35`).
+pub const DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT: f32 = 0.35;
+/// Default maximum active tile fraction before auto-bypassing to `AllTiles` (`0.60`).
+pub const DEFAULT_ROI_MAX_ACTIVE_TILE_FRACTION: f64 = 0.60;
+/// Default maximum raw active latent cell fraction before auto-bypassing to `AllTiles` (`0.50`).
+pub const DEFAULT_ROI_MAX_ACTIVE_CELL_FRACTION: f64 = 0.50;
+/// Default max cell energy below which `0` active cells counts as exact latent identity.
+pub const DEFAULT_ROI_IDENTITY_ENERGY_EPSILON: f32 = 1e-4;
+
+/// Configuration for latent-space ROI tile selection (`cr-744` Level 1).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatentRoiConfig {
+    /// Per-latent-cell normalized RMS L2 diff energy threshold above which a cell is active.
+    pub cell_energy_threshold: f32,
+    /// Maximum normalized RMS channel mean shift before bypassing to `AllTiles` (relight guard).
+    pub max_global_mean_shift: f32,
+    /// Maximum dilated active tile fraction (`0.0..=1.0`) before bypassing to `AllTiles`.
+    pub max_active_tile_fraction: f64,
+    /// Maximum raw (undilated) active latent cell fraction (`0.0..=1.0`) before bypassing.
+    pub max_active_cell_fraction: f64,
+    /// Minimum receptive-field pixel halo dilated on top of `cr-667` Snapback's boundary ring
+    /// (clamped to `>= 64 px` to protect decoder receptive fields).
+    pub receptive_field_halo_px: usize,
+    /// Maximum per-cell energy below which `0` active cells counts as exact identity (skip all
+    /// tiles); between this epsilon and `cell_energy_threshold`, `0` active cells conservatively
+    /// bypasses to `AllTiles` so an ultra-subtle edit is never clipped.
+    pub identity_energy_epsilon: f32,
+}
+
+impl Default for LatentRoiConfig {
+    fn default() -> Self {
+        Self {
+            cell_energy_threshold: DEFAULT_ROI_CELL_ENERGY_THRESHOLD,
+            max_global_mean_shift: DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT,
+            max_active_tile_fraction: DEFAULT_ROI_MAX_ACTIVE_TILE_FRACTION,
+            max_active_cell_fraction: DEFAULT_ROI_MAX_ACTIVE_CELL_FRACTION,
+            receptive_field_halo_px: DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX,
+            identity_energy_epsilon: DEFAULT_ROI_IDENTITY_ENERGY_EPSILON,
+        }
+    }
+}
+
+/// Reason why [`select_active_tiles_from_latent_diff`] bypassed sparse ROI skipping and requested
+/// full-frame decoding of all tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RoiBypassReason {
+    /// Tile grid has `<= 1` tile (nothing to skip).
+    SingleTile,
+    /// Non-finite (`NaN`/`Inf`) element present in `z_out` or `z_src`.
+    NonFiniteLatent,
+    /// Global channel mean shifted beyond `max_global_mean_shift` (relight / color grade).
+    GlobalMeanShift,
+    /// Raw active latent cell fraction exceeded `max_active_cell_fraction`.
+    ActiveCellFractionExceeded,
+    /// Dilated active tile fraction exceeded `max_active_tile_fraction`.
+    ActiveTileFractionExceeded,
+    /// No cell crossed `cell_energy_threshold`, yet `max_cell_energy > identity_energy_epsilon`
+    /// (fail-safe guard so ultra-subtle edits are never discarded).
+    SubtleBelowThreshold,
+}
+
+impl RoiBypassReason {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SingleTile => "single_tile",
+            Self::NonFiniteLatent => "non_finite_latent",
+            Self::GlobalMeanShift => "global_mean_shift",
+            Self::ActiveCellFractionExceeded => "active_cell_fraction_exceeded",
+            Self::ActiveTileFractionExceeded => "active_tile_fraction_exceeded",
+            Self::SubtleBelowThreshold => "subtle_below_threshold",
+        }
+    }
+}
+
+/// Diagnostic summary returned alongside [`RoiTileSelection`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoiTileSelectionStats {
+    pub total_tiles: usize,
+    pub active_tiles: usize,
+    pub raw_active_cells: usize,
+    pub dilated_active_cells: usize,
+    pub total_cells: usize,
+    pub global_mean_shift: f32,
+    pub max_cell_energy: f32,
+    pub total_pad_px: usize,
+    pub pad_latent_cells: usize,
+}
+
+/// Result of latent-space ROI tile selection (`cr-744` Level 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RoiTileSelection {
+    /// Decode every tile identically to full-frame tiled decoding.
+    AllTiles {
+        reason: RoiBypassReason,
+        stats: RoiTileSelectionStats,
+    },
+    /// Decode ONLY tiles where `active_tiles[row * num_cols + col] == true` and pull untouched
+    /// pixels directly from the original native source image.
+    Subset {
+        active_tiles: Vec<bool>,
+        stats: RoiTileSelectionStats,
+    },
+}
+
+impl RoiTileSelection {
+    #[inline]
+    pub fn is_all_tiles(&self) -> bool {
+        matches!(self, Self::AllTiles { .. })
+    }
+
+    #[inline]
+    pub fn active_tiles(&self) -> Option<&[bool]> {
+        match self {
+            Self::Subset { active_tiles, .. } => Some(active_tiles),
+            Self::AllTiles { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub fn stats(&self) -> &RoiTileSelectionStats {
+        match self {
+            Self::AllTiles { stats, .. } | Self::Subset { stats, .. } => stats,
+        }
+    }
+
+    #[inline]
+    pub fn bypass_reason(&self) -> Option<RoiBypassReason> {
+        match self {
+            Self::AllTiles { reason, .. } => Some(*reason),
+            Self::Subset { .. } => None,
+        }
+    }
+}
+
+/// Pixel width of `cr-667` Snapback's boundary ring (`KEEP_FEATHER_FRACTION` L2 EDT reach plus
+/// `3σ` Gaussian measurement blur support) that must be decoded identically to full-frame
+/// decoding so CIE-Lab shade matching and 2-band feather blending see exact VAE outputs.
+pub fn snapback_boundary_ring_px(pix_h: usize, pix_w: usize) -> usize {
+    let long_side = pix_h.max(pix_w) as f64;
+    let reach_frac = crate::edit_preserve::KEEP_FEATHER_FRACTION
+        + 3.0 * f64::from(crate::edit_preserve::KEEP_BLUR_SIGMA)
+            / (crate::edit_preserve::KEEP_MEASURE_SIDE as f64);
+    (reach_frac * long_side).ceil().max(0.0) as usize
+}
+
+fn parse_single_image_latent_chw(shape: &[usize]) -> Result<(usize, usize, usize)> {
+    match shape {
+        &[c, h, w] => Ok((c, h, w)),
+        &[1, c, h, w] => Ok((c, h, w)),
+        &[1, c, 1, h, w] => Ok((c, h, w)),
+        other => Err(MediaError::Geometry(format!(
+            "select_active_tiles_from_latent_diff expects [C, H, W], [1, C, H, W], or [1, C, 1, H, W], got {other:?}"
+        ))),
+    }
+}
+
+fn validate_axis_for_latent_grid(
+    axis: &AxisTilePlan,
+    expected_pix: usize,
+    spatial_ratio: usize,
+    label: &str,
+) -> Result<()> {
+    if axis.starts.is_empty() || axis.starts.len() != axis.lengths.len() {
+        return Err(MediaError::Geometry(format!(
+            "select_active_tiles_from_latent_diff invalid {label} AxisTilePlan"
+        )));
+    }
+    let mut max_end = 0usize;
+    for (&s, &l) in axis.starts.iter().zip(axis.lengths.iter()) {
+        if l == 0 || !s.is_multiple_of(spatial_ratio) || !l.is_multiple_of(spatial_ratio) {
+            return Err(MediaError::Geometry(format!(
+                "select_active_tiles_from_latent_diff {label} tile ({s}, {l}) not divisible by spatial_ratio {spatial_ratio}"
+            )));
+        }
+        let end = s.checked_add(l).ok_or_else(|| {
+            MediaError::Geometry(format!("select_active_tiles_from_latent_diff {label} overflow"))
+        })?;
+        max_end = max_end.max(end);
+    }
+    if max_end != expected_pix {
+        return Err(MediaError::Geometry(format!(
+            "select_active_tiles_from_latent_diff {label} extent {max_end} != latent*ratio {expected_pix}"
+        )));
+    }
+    Ok(())
+}
+
+/// Exact `O(h * w)` separable 2D box dilation of a boolean mask by radius `pad` along both axes.
+fn dilate_bool_mask_2d(mask: &[bool], h: usize, w: usize, pad: usize) -> Vec<bool> {
+    if pad == 0 || h == 0 || w == 0 {
+        return mask.to_vec();
+    }
+    let pad = pad.min(h.max(w));
+    let mut horiz = vec![false; h * w];
+    for y in 0..h {
+        let row = &mask[y * w..(y + 1) * w];
+        let dst = &mut horiz[y * w..(y + 1) * w];
+        let mut count = 0usize;
+        let init_hi = pad.min(w - 1);
+        for &v in &row[..=init_hi] {
+            count += usize::from(v);
+        }
+        for x in 0..w {
+            dst[x] = count > 0;
+            if x >= pad && row[x - pad] {
+                count -= 1;
+            }
+            if x + pad + 1 < w && row[x + pad + 1] {
+                count += 1;
+            }
+        }
+    }
+    let mut out = vec![false; h * w];
+    let mut col_counts = vec![0usize; w];
+    let init_hi = pad.min(h - 1);
+    for y in 0..=init_hi {
+        let row = &horiz[y * w..(y + 1) * w];
+        for x in 0..w {
+            col_counts[x] += usize::from(row[x]);
+        }
+    }
+    for y in 0..h {
+        let dst = &mut out[y * w..(y + 1) * w];
+        for x in 0..w {
+            dst[x] = col_counts[x] > 0;
+        }
+        if y >= pad {
+            let leaving = &horiz[(y - pad) * w..(y - pad + 1) * w];
+            for x in 0..w {
+                col_counts[x] -= usize::from(leaving[x]);
+            }
+        }
+        if y + pad + 1 < h {
+            let entering = &horiz[(y + pad + 1) * w..(y + pad + 2) * w];
+            for x in 0..w {
+                col_counts[x] += usize::from(entering[x]);
+            }
+        }
+    }
+    out
+}
+
+/// Select the minimal set of tiles in `grid` that must be decoded by the VAE given denoised
+/// latent `z_out` and same-resolution source latent `z_src` (`cr-744` Level 1).
+///
+/// Guarantees:
+/// - **Multi-rank support:** handles 2D `[C, H, W]` / `[1, C, H, W]` and 3D single-frame
+///   `[1, C, 1, H, W]` latents seamlessly.
+/// - **Strict Global-Edit Auto-Bypass:** returns [`RoiTileSelection::AllTiles`] whenever global
+///   channel mean shifts beyond `cfg.max_global_mean_shift` (relighting / color grade), raw active
+///   cells exceed `cfg.max_active_cell_fraction`, dilated active tiles exceed
+///   `cfg.max_active_tile_fraction`, latents contain non-finite values, or subtle sub-threshold
+///   diffs exceed `cfg.identity_energy_epsilon`.
+/// - **Receptive-field & Snapback boundary-ring coverage:** dilates active latent cells by
+///   `>= 64 px + snapback_boundary_ring_px(pix_h, pix_w)` and activates **every** tile overlapping
+///   the dilated region so every pixel inside the edited ROI and `cr-667` CIE-Lab shade-match ring
+///   is decoded bit-identically to full-frame tiled decoding.
+pub fn select_active_tiles_from_latent_diff(
+    z_out: &[f32],
+    z_src: &[f32],
+    shape: &[usize],
+    grid: &TileGridPlan,
+    spatial_ratio: usize,
+    cfg: &LatentRoiConfig,
+) -> Result<RoiTileSelection> {
+    if spatial_ratio == 0 {
+        return Err(MediaError::Geometry(
+            "select_active_tiles_from_latent_diff spatial_ratio must be positive".into(),
+        ));
+    }
+    if !cfg.cell_energy_threshold.is_finite()
+        || cfg.cell_energy_threshold <= 0.0
+        || !cfg.max_global_mean_shift.is_finite()
+        || cfg.max_global_mean_shift <= 0.0
+        || !cfg.max_active_tile_fraction.is_finite()
+        || !(0.0..=1.0).contains(&cfg.max_active_tile_fraction)
+        || !cfg.max_active_cell_fraction.is_finite()
+        || !(0.0..=1.0).contains(&cfg.max_active_cell_fraction)
+        || !cfg.identity_energy_epsilon.is_finite()
+        || cfg.identity_energy_epsilon < 0.0
+    {
+        return Err(MediaError::Config(
+            "select_active_tiles_from_latent_diff invalid LatentRoiConfig thresholds".into(),
+        ));
+    }
+
+    let (channels, h_lat, w_lat) = parse_single_image_latent_chw(shape)?;
+    if channels == 0 || h_lat == 0 || w_lat == 0 {
+        return Err(MediaError::Geometry(format!(
+            "select_active_tiles_from_latent_diff requires non-empty dims, got {shape:?}"
+        )));
+    }
+    let total_cells = h_lat
+        .checked_mul(w_lat)
+        .ok_or_else(|| MediaError::Geometry("latent spatial cell count overflow".into()))?;
+    let expected = channels
+        .checked_mul(total_cells)
+        .ok_or_else(|| MediaError::Geometry("latent element count overflow".into()))?;
+    if z_out.len() != expected || z_src.len() != expected {
+        return Err(MediaError::Geometry(format!(
+            "select_active_tiles_from_latent_diff len mismatch: z_out={}, z_src={}, expected={expected}",
+            z_out.len(),
+            z_src.len()
+        )));
+    }
+    let pix_h = h_lat
+        .checked_mul(spatial_ratio)
+        .ok_or_else(|| MediaError::Geometry("pix_h overflow".into()))?;
+    let pix_w = w_lat
+        .checked_mul(spatial_ratio)
+        .ok_or_else(|| MediaError::Geometry("pix_w overflow".into()))?;
+    validate_axis_for_latent_grid(&grid.y, pix_h, spatial_ratio, "y")?;
+    validate_axis_for_latent_grid(&grid.x, pix_w, spatial_ratio, "x")?;
+
+    let total_tiles = grid.num_tiles();
+    let total_pad_px = cfg
+        .receptive_field_halo_px
+        .max(DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX)
+        .saturating_add(snapback_boundary_ring_px(pix_h, pix_w));
+    let pad_latent_cells = total_pad_px.div_ceil(spatial_ratio);
+
+    let make_stats = |active_tiles, raw_active_cells, dilated_active_cells, global_mean_shift, max_cell_energy| {
+        RoiTileSelectionStats {
+            total_tiles,
+            active_tiles,
+            raw_active_cells,
+            dilated_active_cells,
+            total_cells,
+            global_mean_shift,
+            max_cell_energy,
+            total_pad_px,
+            pad_latent_cells,
+        }
+    };
+
+    if total_tiles <= 1 {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::SingleTile,
+            stats: make_stats(total_tiles, 0, 0, 0.0, 0.0),
+        });
+    }
+
+    // Pass 1: Finiteness guard + per-channel source mean/variance & output mean (FP64 accum).
+    let inv_n = 1.0_f64 / (total_cells as f64);
+    let mut mean_src = vec![0.0_f64; channels];
+    let mut mean_out = vec![0.0_f64; channels];
+    let mut var_src = vec![0.0_f64; channels];
+    for ch in 0..channels {
+        let base = ch * total_cells;
+        let src_c = &z_src[base..base + total_cells];
+        let out_c = &z_out[base..base + total_cells];
+        let (mut sum_s, mut sum_o) = (0.0_f64, 0.0_f64);
+        for (&s, &o) in src_c.iter().zip(out_c.iter()) {
+            if !s.is_finite() || !o.is_finite() {
+                return Ok(RoiTileSelection::AllTiles {
+                    reason: RoiBypassReason::NonFiniteLatent,
+                    stats: make_stats(total_tiles, 0, 0, f32::NAN, f32::NAN),
+                });
+            }
+            sum_s += f64::from(s);
+            sum_o += f64::from(o);
+        }
+        let ms = sum_s * inv_n;
+        mean_src[ch] = ms;
+        mean_out[ch] = sum_o * inv_n;
+        let mut sq = 0.0_f64;
+        for &s in src_c {
+            let d = f64::from(s) - ms;
+            sq += d * d;
+        }
+        var_src[ch] = sq * inv_n;
+    }
+
+    let global_std = (var_src.iter().sum::<f64>() / (channels as f64)).sqrt();
+    let mut inv_scale = vec![0.0_f32; channels];
+    let mut mean_shift_sq = 0.0_f64;
+    for ch in 0..channels {
+        // Scale-invariant across unit-std normalized latents, multi-std raw KL latents, and flat canvases.
+        let scale = var_src[ch].sqrt().max(global_std * 0.25).max(0.5);
+        inv_scale[ch] = (1.0 / scale) as f32;
+        let dm = (mean_out[ch] - mean_src[ch]) / scale;
+        mean_shift_sq += dm * dm;
+    }
+    let global_mean_shift = (mean_shift_sq / (channels as f64)).sqrt() as f32;
+    if global_mean_shift > cfg.max_global_mean_shift {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::GlobalMeanShift,
+            stats: make_stats(total_tiles, 0, 0, global_mean_shift, 0.0),
+        });
+    }
+
+    // Pass 2: Per-latent-cell normalized RMS L2 diff energy.
+    let mut sum_sq = vec![0.0_f32; total_cells];
+    for ch in 0..channels {
+        let base = ch * total_cells;
+        let inv_s = inv_scale[ch];
+        let src_c = &z_src[base..base + total_cells];
+        let out_c = &z_out[base..base + total_cells];
+        for i in 0..total_cells {
+            let d = (out_c[i] - src_c[i]) * inv_s;
+            sum_sq[i] += d * d;
+        }
+    }
+    let inv_c = 1.0_f32 / (channels as f32);
+    let mut raw_active = vec![false; total_cells];
+    let mut raw_active_cells = 0usize;
+    let mut max_cell_energy = 0.0_f32;
+    for (i, &sq) in sum_sq.iter().enumerate() {
+        let e = (sq * inv_c).sqrt();
+        if e > max_cell_energy {
+            max_cell_energy = e;
+        }
+        if e > cfg.cell_energy_threshold {
+            raw_active[i] = true;
+            raw_active_cells += 1;
+        }
+    }
+
+    if (raw_active_cells as f64 / total_cells as f64) > cfg.max_active_cell_fraction {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::ActiveCellFractionExceeded,
+            stats: make_stats(total_tiles, raw_active_cells, 0, global_mean_shift, max_cell_energy),
+        });
+    }
+
+    if raw_active_cells == 0 {
+        if max_cell_energy > cfg.identity_energy_epsilon {
+            return Ok(RoiTileSelection::AllTiles {
+                reason: RoiBypassReason::SubtleBelowThreshold,
+                stats: make_stats(total_tiles, 0, 0, global_mean_shift, max_cell_energy),
+            });
+        }
+        return Ok(RoiTileSelection::Subset {
+            active_tiles: vec![false; total_tiles],
+            stats: make_stats(0, 0, 0, global_mean_shift, max_cell_energy),
+        });
+    }
+
+    // Pass 3: Dilate active latent mask by receptive-field halo + Snapback boundary-ring width.
+    let dilated = dilate_bool_mask_2d(&raw_active, h_lat, w_lat, pad_latent_cells);
+    let dilated_active_cells = dilated.iter().filter(|&&v| v).count();
+
+    // Pass 4: Integral image for O(1) tile intersection queries across `grid`.
+    let stride = w_lat + 1;
+    let mut integral = vec![0usize; (h_lat + 1) * stride];
+    for y in 0..h_lat {
+        let mut row_acc = 0usize;
+        for x in 0..w_lat {
+            row_acc += usize::from(dilated[y * w_lat + x]);
+            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_acc;
+        }
+    }
+    let rect_has_active = |y0: usize, y1: usize, x0: usize, x1: usize| -> bool {
+        let sum = integral[y1 * stride + x1] + integral[y0 * stride + x0]
+            - integral[y0 * stride + x1]
+            - integral[y1 * stride + x0];
+        sum > 0
+    };
+
+    let (num_rows, num_cols) = (grid.num_rows(), grid.num_cols());
+    let mut active_tiles = Vec::with_capacity(total_tiles);
+    let mut active_tile_count = 0usize;
+    for r in 0..num_rows {
+        let ty0 = grid.y.starts[r] / spatial_ratio;
+        let ty1 = (grid.y.starts[r] + grid.y.lengths[r]) / spatial_ratio;
+        for c in 0..num_cols {
+            let tx0 = grid.x.starts[c] / spatial_ratio;
+            let tx1 = (grid.x.starts[c] + grid.x.lengths[c]) / spatial_ratio;
+            let is_active = rect_has_active(ty0, ty1, tx0, tx1);
+            active_tiles.push(is_active);
+            active_tile_count += usize::from(is_active);
+        }
+    }
+
+    let stats = make_stats(
+        active_tile_count,
+        raw_active_cells,
+        dilated_active_cells,
+        global_mean_shift,
+        max_cell_energy,
+    );
+    if (active_tile_count as f64 / total_tiles as f64) > cfg.max_active_tile_fraction {
+        return Ok(RoiTileSelection::AllTiles {
+            reason: RoiBypassReason::ActiveTileFractionExceeded,
+            stats,
+        });
+    }
+    Ok(RoiTileSelection::Subset {
+        active_tiles,
+        stats,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2051,5 +2592,269 @@ mod tests {
 
         let mismatched = vec![crate::image::RgbImage::new(3, 2, vec![0; 18]).unwrap()];
         assert!(crossfade_rgb8_overlap(&a, &mismatched, TemporalFadeMode::HannThird).is_err());
+    }
+
+    #[test]
+    fn roi_tile_selector_covers_halo_snapback_ring_2d_3d_and_global_bypasses() {
+        // 1024x1024 canvas @ spatial_ratio=16 -> 64x64 latents, 256x256 tiles (64 px overlap -> 5x5 = 25 tiles).
+        let (c, h_lat, w_lat, ratio) = (4usize, 64usize, 64usize, 16usize);
+        let (pix_h, pix_w) = (h_lat * ratio, w_lat * ratio);
+        let grid = TileGridPlan::build(pix_h, pix_w, 256, 64, ratio).unwrap();
+        assert_eq!((grid.num_rows(), grid.num_cols(), grid.num_tiles()), (5, 5, 25));
+
+        // Deterministic unit-variance textured source latent [1, 4, 64, 64].
+        let mut z_src = vec![0.0_f32; c * h_lat * w_lat];
+        for (i, slot) in z_src.iter_mut().enumerate() {
+            *slot = ((i as f32) * 0.37).sin() * 1.414;
+        }
+        let cfg = LatentRoiConfig::default();
+
+        // 1. Exact identity -> Subset with 0 active tiles (skip entire VAE decode).
+        let id_sel = select_active_tiles_from_latent_diff(
+            &z_src,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(id_sel.active_tiles(), Some(vec![false; 25].as_slice()));
+        assert_eq!(id_sel.stats().active_tiles, 0);
+
+        // 2. Corner localized edit (4x4 latent patch = 64x64 px at top-left [0..4, 0..4]):
+        //    Works identically on 3D [C,H,W], 4D [1,C,H,W], and 5D [1,C,1,H,W]!
+        let mut z_corner = z_src.clone();
+        for ch in 0..c {
+            for y in 0..4 {
+                for x in 0..4 {
+                    z_corner[(ch * h_lat + y) * w_lat + x] += 1.5;
+                }
+            }
+        }
+        let sel_4d = select_active_tiles_from_latent_diff(
+            &z_corner,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        let sel_3d = select_active_tiles_from_latent_diff(
+            &z_corner,
+            &z_src,
+            &[c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        let sel_5d = select_active_tiles_from_latent_diff(
+            &z_corner,
+            &z_src,
+            &[1, c, 1, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sel_4d, sel_3d);
+        assert_eq!(sel_4d, sel_5d);
+        let mask = sel_4d.active_tiles().expect("corner edit should select sparse subset");
+        // Expected pad >= 64 px + snapback_boundary_ring_px(1024, 1024) (43 px) = 107 px -> 7 latent cells.
+        // Edited patch [0..4) dilated by 7 -> [0..11) latent cells -> [0..176) px.
+        // Tile starts: [0, 192, 384, 576, 768]. Only tile (0, 0) [0..256) intersects [0..176)!
+        assert!(sel_4d.stats().total_pad_px >= 64 + snapback_boundary_ring_px(pix_h, pix_w));
+        assert_eq!(sel_4d.stats().active_tiles, 1);
+        assert!(mask[0]);
+        assert!(mask[1..].iter().all(|&a| !a));
+
+        // 3. Receptive-field + Snapback boundary-ring coverage theorem:
+        //    Place a single edited latent cell at (20, 20) (pixel [320..336) x [320..336)).
+        //    Verify EVERY pixel within `64 + snapback_boundary_ring_px` has ALL covering tiles active!
+        let mut z_mid = z_src.clone();
+        for ch in 0..c {
+            z_mid[(ch * h_lat + 20) * w_lat + 20] += 2.0;
+        }
+        let sel_mid = select_active_tiles_from_latent_diff(
+            &z_mid,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        let mid_mask = sel_mid.active_tiles().expect("single mid edit should select subset");
+        assert!(sel_mid.stats().active_tiles < 15);
+        let required_margin = 64 + snapback_boundary_ring_px(pix_h, pix_w);
+        let check_y0 = (20 * ratio).saturating_sub(required_margin);
+        let check_y1 = (21 * ratio + required_margin).min(pix_h);
+        let check_x0 = (20 * ratio).saturating_sub(required_margin);
+        let check_x1 = (21 * ratio + required_margin).min(pix_w);
+        for py in (check_y0..check_y1).step_by(8) {
+            for px in (check_x0..check_x1).step_by(8) {
+                for r in 0..grid.num_rows() {
+                    let (ys, ye) = (grid.y.starts[r], grid.y.starts[r] + grid.y.lengths[r]);
+                    if py < ys || py >= ye {
+                        continue;
+                    }
+                    for col in 0..grid.num_cols() {
+                        let (xs, xe) = (grid.x.starts[col], grid.x.starts[col] + grid.x.lengths[col]);
+                        if px >= xs && px < xe {
+                            assert!(
+                                mid_mask[r * grid.num_cols() + col],
+                                "tile ({r},{col}) covering ring pixel ({py},{px}) must be active"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Disjoint opposite-corner edits skip the center (unlike single-bbox dilation!).
+        let mut z_two = z_corner.clone();
+        for ch in 0..c {
+            for y in (h_lat - 4)..h_lat {
+                for x in (w_lat - 4)..w_lat {
+                    z_two[(ch * h_lat + y) * w_lat + x] += 1.5;
+                }
+            }
+        }
+        let sel_two = select_active_tiles_from_latent_diff(
+            &z_two,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        let two_mask = sel_two.active_tiles().expect("two corner edits should skip center");
+        assert!(two_mask[0] && two_mask[24]);
+        assert!(!two_mask[12], "center tile (2,2) must remain inactive");
+        assert!(sel_two.stats().active_tiles <= 4);
+
+        // 5. Global-Edit Auto-Bypass: global relight / channel mean shift.
+        let z_relight: Vec<f32> = z_src.iter().map(|&v| v + 0.5).collect();
+        let relight_sel = select_active_tiles_from_latent_diff(
+            &z_relight,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(relight_sel.bypass_reason(), Some(RoiBypassReason::GlobalMeanShift));
+
+        // 6. Global-Edit Auto-Bypass: zero-mean contrast/checkerboard edit across >50% of cells.
+        let mut z_contrast = z_src.clone();
+        for ch in 0..c {
+            for y in 0..h_lat {
+                for x in 0..w_lat {
+                    let sign = if (y + x) % 2 == 0 { 0.8 } else { -0.8 };
+                    z_contrast[(ch * h_lat + y) * w_lat + x] += sign;
+                }
+            }
+        }
+        let contrast_sel = select_active_tiles_from_latent_diff(
+            &z_contrast,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(contrast_sel.bypass_reason(), Some(RoiBypassReason::ActiveCellFractionExceeded));
+
+        // 7. Global-Edit Auto-Bypass: large edit pushing dilated active tiles > 60%.
+        let mut z_large = z_src.clone();
+        for ch in 0..c {
+            for y in 12..52 {
+                for x in 12..52 {
+                    z_large[(ch * h_lat + y) * w_lat + x] += 1.5;
+                }
+            }
+        }
+        let large_sel = select_active_tiles_from_latent_diff(
+            &z_large,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(large_sel.bypass_reason(), Some(RoiBypassReason::ActiveTileFractionExceeded));
+
+        // 8. Fail-safe bypasses: subtle sub-threshold edit & NaN latent.
+        let mut z_subtle = z_src.clone();
+        for ch in 0..c {
+            z_subtle[(ch * h_lat + 10) * w_lat + 10] += 0.10;
+        }
+        let subtle_sel = select_active_tiles_from_latent_diff(
+            &z_subtle,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(subtle_sel.bypass_reason(), Some(RoiBypassReason::SubtleBelowThreshold));
+
+        let mut z_nan = z_src.clone();
+        z_nan[7] = f32::NAN;
+        let nan_sel = select_active_tiles_from_latent_diff(
+            &z_nan,
+            &z_src,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(nan_sel.bypass_reason(), Some(RoiBypassReason::NonFiniteLatent));
+
+        // 9. Scale-invariance across denormalized latents (3x scale) & flat solid canvases (std=0).
+        let z_src_3x: Vec<f32> = z_src.iter().map(|&v| v * 3.0).collect();
+        let z_corner_3x: Vec<f32> = z_corner.iter().map(|&v| v * 3.0).collect();
+        let sel_3x = select_active_tiles_from_latent_diff(
+            &z_corner_3x,
+            &z_src_3x,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(sel_3x.active_tiles(), sel_4d.active_tiles());
+
+        let z_flat = vec![0.0_f32; c * h_lat * w_lat];
+        let mut z_flat_edit = z_flat.clone();
+        for ch in 0..c {
+            z_flat_edit[ch * h_lat * w_lat] = 1.0;
+        }
+        let flat_sel = select_active_tiles_from_latent_diff(
+            &z_flat_edit,
+            &z_flat,
+            &[1, c, h_lat, w_lat],
+            &grid,
+            ratio,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(flat_sel.stats().active_tiles, 1);
+
+        // 10. axis_tile_plan_from_spans round-trip with tile_spans_1d.
+        let spans = tile_spans_1d(100, 64, 32);
+        let axis = axis_tile_plan_from_spans(&spans).unwrap();
+        assert_eq!(axis.starts, vec![0, 32, 36]);
+        assert_eq!(axis.lengths, vec![64, 64, 64]);
+        assert_eq!(axis.overlaps, vec![32, 60]);
+        assert!(axis_tile_plan_from_spans(&[]).is_err());
     }
 }

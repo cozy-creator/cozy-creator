@@ -256,6 +256,90 @@ enum KeepPlan {
     },
 }
 
+/// Fast upfront eligibility check matching [`keep_unchanged_with_config`]'s opaque-only, framing,
+/// and max-upscale guards (`cr-744`). Returns `Ok(())` when `picture` is eligible for localized
+/// ROI-only tiled VAE decoding + post-VAE Snapback at canvas `(width, height)`, or `Err(reason)`
+/// when Snapback would bypass.
+pub fn check_source_eligible_for_snapback(
+    picture: &SourceImage,
+    width: usize,
+    height: usize,
+    cfg: &KeepUnchangedConfig,
+) -> std::result::Result<(), &'static str> {
+    if validate_source_image(picture).is_err() || width == 0 || height == 0 {
+        return Err("invalid source or canvas dimensions");
+    }
+    if picture.channels == 4 {
+        let under = picture
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| (f32::from(px[3]) / 255.0) < 0.5)
+            .count();
+        if (under as f64 / (picture.width * picture.height) as f64) > cfg.transparent_threshold {
+            return Err("the picture has transparency");
+        }
+    }
+    let pic_ratio = picture.width as f64 / picture.height as f64;
+    let out_ratio = width as f64 / height as f64;
+    if (pic_ratio / out_ratio - 1.0).abs() > cfg.ratio_tolerance {
+        return Err("the framing changed");
+    }
+    let area_scale =
+        ((width as f64 * height as f64) / (picture.width as f64 * picture.height as f64)).sqrt();
+    if area_scale > cfg.max_upscale {
+        return Err("the picture is smaller than the canvas");
+    }
+    Ok(())
+}
+
+/// Prepare `picture` at canvas `(width, height)` in decoder-normalized NCHW `[1, 3, height, width]`
+/// `f32` (`(v_01 - pixel_mean[c]) / pixel_std[c]`) using the exact same opaque composite +
+/// zero-stretch cover-crop Lanczos-3 resampling as [`snapback_localized_edit_rgb8`] (`cr-744`).
+pub fn prepare_snapback_source_nchw_f32(
+    picture: &SourceImage,
+    width: usize,
+    height: usize,
+    pixel_mean: [f32; 3],
+    pixel_std: [f32; 3],
+) -> Result<Vec<f32>> {
+    validate_source_image(picture)?;
+    if width == 0 || height == 0 {
+        return Err(MediaError::Config(format!(
+            "prepare_snapback_source_nchw_f32 expects non-zero canvas, got {width}x{height}"
+        )));
+    }
+    for (c, (&m, &s)) in pixel_mean.iter().zip(pixel_std.iter()).enumerate() {
+        if !m.is_finite() || !s.is_finite() || s <= 0.0 {
+            return Err(MediaError::Config(format!(
+                "prepare_snapback_source_nchw_f32 invalid pixel mean/std at channel {c}: mean={m}, std={s}"
+            )));
+        }
+    }
+    let src_rgb_orig = composite_over_white_chw(picture);
+    let mut source = if picture.width == width && picture.height == height {
+        src_rgb_orig
+    } else {
+        crate::resize::resize_cover_crop_lanczos3_chw_f32(
+            &src_rgb_orig,
+            3,
+            picture.height,
+            picture.width,
+            height,
+            width,
+        )?
+    };
+    let hw = width * height;
+    for c in 0..3 {
+        let (mean, inv_std) = (pixel_mean[c], 1.0 / pixel_std[c]);
+        for v in &mut source[c * hw..(c + 1) * hw] {
+            *v = (*v - mean) * inv_std;
+        }
+    }
+    Ok(source)
+}
+
 fn validate_source_image(picture: &SourceImage) -> Result<()> {
     if picture.width == 0
         || picture.height == 0

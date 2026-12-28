@@ -199,6 +199,301 @@ impl TileRows {
     }
 }
 
+/// Sparse ROI tile stitcher (`cr-744` Level 1): accepts ONLY active decoded tiles in row-major
+/// order and fills untouched tiles directly from `source_pixels` (`[planes, height, width]`
+/// `f32`), delegating active/boundary rows to [`TileRow::stitch`] (`EndpointRamp`) or weighted
+/// accumulation (`FeatherAccum`, `CosineFeather`, `HaloCrop`).
+pub(super) struct SparseTileRows<'a> {
+    grid: TileGridPlan,
+    mode: SpatialBlendMode,
+    active_tiles: &'a [bool],
+    source_pixels: &'a [f32],
+    row_has_active: Vec<bool>,
+    above_had_active: bool,
+    next_tile: usize,
+    one_shape: Vec<usize>,
+    row: Vec<u8>,
+    above: Vec<u8>,
+    sum: Vec<f32>,
+    weight: Vec<f32>,
+    active_weight: Vec<f32>,
+}
+
+impl<'a> SparseTileRows<'a> {
+    pub(super) fn new(
+        grid: TileGridPlan,
+        mode: SpatialBlendMode,
+        active_tiles: &'a [bool],
+        source_pixels: &'a [f32],
+    ) -> Self {
+        let cols = grid.num_cols();
+        let row_has_active = (0..grid.num_rows())
+            .map(|r| active_tiles[r * cols..(r + 1) * cols].iter().any(|&a| a))
+            .collect();
+        Self {
+            grid,
+            mode,
+            active_tiles,
+            source_pixels,
+            row_has_active,
+            above_had_active: false,
+            next_tile: 0,
+            one_shape: Vec::new(),
+            row: Vec::new(),
+            above: Vec::new(),
+            sum: Vec::new(),
+            weight: Vec::new(),
+            active_weight: Vec::new(),
+        }
+    }
+
+    fn size(&self) -> (usize, usize) {
+        let whole = |axis: &AxisTilePlan| axis.starts.last().unwrap_or(&0) + axis.lengths.last().unwrap_or(&0);
+        (whole(&self.grid.y), whole(&self.grid.x))
+    }
+
+    fn push_f32_le(dst: &mut Vec<u8>, vals: &[f32]) {
+        dst.reserve(vals.len() * 4);
+        for &v in vals {
+            dst.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn extract_source_tile_f32(&self, planes: usize, r: usize, c: usize) -> Vec<f32> {
+        let (all_h, all_w) = self.size();
+        let (ys, th) = (self.grid.y.starts[r], self.grid.y.lengths[r]);
+        let (xs, tw) = (self.grid.x.starts[c], self.grid.x.lengths[c]);
+        let mut out = vec![0.0_f32; planes * th * tw];
+        for p in 0..planes {
+            let p_base = p * all_h;
+            for dy in 0..th {
+                let src_off = (p_base + ys + dy) * all_w + xs;
+                let dst_off = (p * th + dy) * tw;
+                out[dst_off..dst_off + tw].copy_from_slice(&self.source_pixels[src_off..src_off + tw]);
+            }
+        }
+        out
+    }
+
+    fn extract_source_band(&self, one: &[usize], r: usize, shown: usize) -> Band {
+        let (all_h, all_w) = self.size();
+        let rank = one.len();
+        let planes: usize = one[..rank - 2].iter().product();
+        let top = self.grid.y.starts[r];
+        let mut values = Vec::with_capacity(planes * shown * all_w);
+        for p in 0..planes {
+            let base = (p * all_h + top) * all_w;
+            values.extend_from_slice(&self.source_pixels[base..base + shown * all_w]);
+        }
+        let mut shape = one.to_vec();
+        (shape[rank - 2], shape[rank - 1]) = (shown, all_w);
+        Band { top, values, shape }
+    }
+
+    fn build_source_row_bytes(&self, planes: usize, r: usize) -> Vec<u8> {
+        let cols = self.grid.num_cols();
+        let (th, tw) = (self.grid.y.lengths[r], self.grid.x.lengths[0]);
+        let mut bytes = Vec::with_capacity(cols * planes * th * tw * 4);
+        for c in 0..cols {
+            let tile = self.extract_source_tile_f32(planes, r, c);
+            Self::push_f32_le(&mut bytes, &tile);
+        }
+        bytes
+    }
+
+    fn add_weighted(&mut self, tile: &[f32], one: &[usize], (r, c): (usize, usize), is_active: bool) -> AuthorResult<()> {
+        let (rank, (all_rows, all_width)) = (one.len(), self.size());
+        let (height, width) = (one[rank - 2], one[rank - 1]);
+        let (rows, columns) = (&self.grid.y, &self.grid.x);
+        let first = rows.starts[r] * all_width + columns.starts[c];
+        self.sum.resize(one[..rank - 2].iter().product::<usize>() * all_rows * all_width, 0.0);
+        self.weight.resize(all_rows * all_width, 0.0);
+        self.active_weight.resize(all_rows * all_width, 0.0);
+        let (down, across, inner) = if self.mode == SpatialBlendMode::HaloCrop {
+            let (top, bottom) = halo_crop_bounds(r, rows.starts.len(), height, &rows.overlaps)?;
+            let (left, right) = halo_crop_bounds(c, columns.starts.len(), width, &columns.overlaps)?;
+            (vec![1.0; height], vec![1.0; width], (top..bottom, left..right))
+        } else {
+            let ramp = |overlaps: &[usize], at: usize, len: usize| {
+                let before = at.checked_sub(1).map_or(0, |up| overlaps[up]);
+                feather_1d(len, before, overlaps.get(at).copied().unwrap_or(0), self.mode == SpatialBlendMode::CosineFeather)
+            };
+            (ramp(&rows.overlaps, r, height), ramp(&columns.overlaps, c, width), (0..height, 0..width))
+        };
+        self.sum.par_chunks_mut(all_rows * all_width).zip(tile.par_chunks(height * width)).for_each(|(sum, tile)| {
+            for y in inner.0.clone() {
+                let (sum, tile) = (&mut sum[first + y * all_width..][inner.1.clone()], &tile[y * width..][inner.1.clone()]);
+                let a = down[y];
+                sum.iter_mut().zip(tile).zip(&across[inner.1.clone()]).for_each(|((sum, value), b)| *sum += value * (a * b));
+            }
+        });
+        for y in inner.0.clone() {
+            let row_off = first + y * all_width;
+            let weight = &mut self.weight[row_off..][inner.1.clone()];
+            weight.iter_mut().zip(&across[inner.1.clone()]).for_each(|(w, b)| *w += down[y] * b);
+            if is_active {
+                let aw = &mut self.active_weight[row_off..][inner.1.clone()];
+                aw.iter_mut().zip(&across[inner.1.clone()]).for_each(|(w, b)| *w += down[y] * b);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_sum(&mut self, mut shape: Vec<usize>) -> Band {
+        let (rank, (rows, width)) = (shape.len(), self.size());
+        let (mut values, weight, active_weight) = (
+            std::mem::take(&mut self.sum),
+            std::mem::take(&mut self.weight),
+            std::mem::take(&mut self.active_weight),
+        );
+        let plane_len = rows * width;
+        values.par_chunks_mut(plane_len).enumerate().for_each(|(p, plane)| {
+            let src_plane = &self.source_pixels[p * plane_len..(p + 1) * plane_len];
+            for idx in 0..plane_len {
+                if active_weight[idx] == 0.0 {
+                    plane[idx] = src_plane[idx];
+                } else {
+                    plane[idx] /= weight[idx].max(1e-8);
+                }
+            }
+        });
+        (shape[rank - 2], shape[rank - 1]) = (rows, width);
+        Band { top: 0, values, shape }
+    }
+
+    fn place_tile(
+        &mut self,
+        tile_f32: Option<&[f32]>,
+        one: &[usize],
+        done: &mut impl FnMut(Band) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        let (columns, total) = (self.grid.num_cols(), self.grid.num_tiles());
+        let (r, c) = (self.next_tile / columns, self.next_tile % columns);
+        let last = self.next_tile + 1 == total;
+        let rank = one.len();
+        let (th, tw) = (one[rank - 2], one[rank - 1]);
+        let planes: usize = one[..rank - 2].iter().product();
+
+        if self.mode == SpatialBlendMode::EndpointRamp {
+            let shown = self.grid.y.starts.get(r + 1).map_or(th, |next| next - self.grid.y.starts[r]);
+            let need_stitch = self.row_has_active[r] || self.above_had_active;
+            if need_stitch {
+                if self.row.is_empty() {
+                    self.row.reserve_exact(columns * planes * th * tw * 4);
+                }
+                match tile_f32 {
+                    Some(vals) => Self::push_f32_le(&mut self.row, vals),
+                    None => {
+                        let src_tile = self.extract_source_tile_f32(planes, r, c);
+                        Self::push_f32_le(&mut self.row, &src_tile);
+                    }
+                }
+                if c + 1 == columns {
+                    let row = TileRow {
+                        tiles: &self.row,
+                        numbers: TileNumbers::F32,
+                        planes,
+                        tile: (th, tw),
+                        above: r.checked_sub(1).map(|up| (self.above.as_slice(), self.grid.y.overlaps[up])),
+                        below: th - shown,
+                        width_overlaps: &self.grid.x.overlaps,
+                    };
+                    let values = row.stitch().map_err(|e| tiled_err("sparse row of tiles", e))?;
+                    std::mem::swap(&mut self.above, &mut self.row);
+                    self.row.clear();
+                    self.above_had_active = self.row_has_active[r];
+                    let mut shape = one.to_vec();
+                    (shape[rank - 2], shape[rank - 1]) = (shown, self.size().1);
+                    done(Band { top: self.grid.y.starts[r], values, shape })?;
+                }
+            } else if c + 1 == columns {
+                let band = self.extract_source_band(one, r, shown);
+                done(band)?;
+                if r + 1 < self.grid.num_rows() && self.row_has_active[r + 1] {
+                    self.above = self.build_source_row_bytes(planes, r);
+                } else {
+                    self.above.clear();
+                }
+                self.above_had_active = false;
+            }
+        } else {
+            let owned;
+            let vals = match tile_f32 {
+                Some(v) => v,
+                None => {
+                    owned = self.extract_source_tile_f32(planes, r, c);
+                    &owned
+                }
+            };
+            self.add_weighted(vals, one, (r, c), tile_f32.is_some())?;
+            if last {
+                let band = self.finish_sum(one.to_vec());
+                done(band)?;
+            }
+        }
+        self.next_tile += 1;
+        Ok(())
+    }
+
+    pub(super) fn push_active_batch(
+        &mut self,
+        tiles: &HostTensor,
+        mut done: impl FnMut(Band) -> AuthorResult<()>,
+    ) -> AuthorResult<()> {
+        let (shape, bytes) = (tiles.shape(), tiles.bytes());
+        let numbers = match tiles.dtype() {
+            DType::Bf16 => TileNumbers::Bf16,
+            DType::Fp16 => TileNumbers::F16,
+            DType::F32 => TileNumbers::F32,
+            other => return Err(tiled_err("sparse tiles", format!("a decoder's tiles are BF16, FP16 or F32, not {other}"))),
+        };
+        let tile = (self.grid.y.lengths[0], self.grid.x.lengths[0]);
+        let count = shape.first().copied().unwrap_or(0);
+        if !self.grid.all_tiles_same_size() || shape.len() < 4 || shape[shape.len() - 2..] != [tile.0, tile.1] || count == 0 {
+            return Err(tiled_err("sparse tiles", format!("tiles of {shape:?}, expected {}x{} batch", tile.0, tile.1)));
+        }
+        let mut one = shape.to_vec();
+        one[0] = 1;
+        let planes: usize = one[..one.len() - 2].iter().product();
+        let (all_h, all_w) = self.size();
+        if self.source_pixels.len() != planes * all_h * all_w {
+            return Err(tiled_err(
+                "sparse tiles",
+                format!("source_pixels len {} != planes({planes}) * {all_h} * {all_w}", self.source_pixels.len()),
+            ));
+        }
+        if self.one_shape.is_empty() {
+            self.one_shape.clone_from(&one);
+        }
+        let tile_bytes = bytes.len() / count;
+        for tile in bytes.chunks_exact(tile_bytes) {
+            while self.next_tile < self.active_tiles.len() && !self.active_tiles[self.next_tile] {
+                self.place_tile(None, &one, &mut done)?;
+            }
+            if self.next_tile >= self.active_tiles.len() || !self.active_tiles[self.next_tile] {
+                return Err(tiled_err("sparse tiles", "received more decoded active tiles than active_tiles mask"));
+            }
+            let decoded = numbers.read(tile);
+            self.place_tile(Some(&decoded), &one, &mut done)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, mut done: impl FnMut(Band) -> AuthorResult<()>) -> AuthorResult<()> {
+        if self.next_tile < self.active_tiles.len() && self.one_shape.is_empty() {
+            return Err(tiled_err("sparse tiles", "finish called before any active tile batch"));
+        }
+        let one = self.one_shape.clone();
+        while self.next_tile < self.active_tiles.len() {
+            if self.active_tiles[self.next_tile] {
+                return Err(tiled_err("sparse tiles", format!("missing active tile {}", self.next_tile)));
+            }
+            self.place_tile(None, &one, &mut done)?;
+        }
+        Ok(())
+    }
+}
+
 /// Bands of one window in time after the other in, frames as bytes out.
 pub(super) struct FramesOfBands {
     plan: CausalTemporalDecodePlan,

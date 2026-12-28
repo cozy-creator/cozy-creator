@@ -29,7 +29,7 @@ use strassen_model::geometry::{catalog_edit_frame, validated_edit_frame};
 use strassen_model::{
     BoundaryWirePolicy, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     TextEncodeRequest, TypedPrepareCtx, WeightSlots, image_dit_package, readback_tensor_bf16_bytes,
-    resolve_prepared_or, stage_image_references,
+    resolve_prepared_or, should_apply_in_place_edit_snapback, stage_image_references,
 };
 use tensorfs::store::Checkpoint;
 
@@ -399,6 +399,7 @@ async fn run_ph3_entrypoint<'r>(
         outpaint_mask,
         edit_source: raw_edit_source,
         outpaint_paste: _,
+        primary_ref_latent,
         sample_input,
     } = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let canonical_ph3 = PH3ImageConfig::canonical();
@@ -572,6 +573,17 @@ async fn run_ph3_entrypoint<'r>(
             packed_latents.ref_compressed_coords,
         );
 
+        let primary_ref_latent = should_apply_in_place_edit_snapback(
+            norm.has_edit_target,
+            norm.upscale,
+            interior_preserve,
+            norm.edit_frame,
+            !ref_latents_owned.is_empty(),
+        )
+        .then(|| ref_latents_owned.into_iter().next())
+        .flatten()
+        .and_then(|(lh, lw, vals)| ((lh, lw) == (target_lat_h, target_lat_w)).then_some(vals));
+
         H3ImagePreparedRun {
             target_width,
             target_height,
@@ -587,6 +599,7 @@ async fn run_ph3_entrypoint<'r>(
             outpaint_mask,
             edit_source: raw_edit_source,
             outpaint_paste: true,
+            primary_ref_latent,
             sample_input: H3ImageSampleInput::Fresh {
                 cond_rows_f32,
                 target_rows_f32,
@@ -735,6 +748,7 @@ async fn run_ph3_entrypoint<'r>(
                 primary_ref_artifact_id: layout.references.first().map(|r| r.artifact_id.as_str()),
                 model_label: "p-h3-image",
             },
+            primary_ref_latent: primary_ref_latent.as_deref(),
         },
     )
     .await?

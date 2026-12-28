@@ -20,6 +20,7 @@ use strassen_media::edit_frame::{
     plan_unpadded_overlap_placement, prepare_edit_frame_with_options,
 };
 use strassen_media::edit_preserve::{SourceImage, paste_original_rgba8};
+use strassen_media::tiling::LatentRoiConfig;
 use strassen_model::diffusion::{
     FlowOutpaintDevice, apply_flow_outpaint_velocity, attach_flow_outpaint_tables,
     encode_image_dit_prompt, prepare_flow_outpaint_from_host,
@@ -32,10 +33,11 @@ use strassen_model::step_checkpoint::expect_tensor;
 use strassen_model::{
     FlowOutpaintHost, InPlaceEditSnapback, ModelError, ResolvedImageRef, Result as ModelResult,
     StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRequest,
-    TypedPrepareCtx, WeightSlots, checked_grid_area, detect_component_quant_lane,
-    estimate_reference_tokens, expect_flow_outpaint_host,
-    maybe_apply_in_place_edit_snapback_rgb8, prefetch_checkpoint_needs, reference_conditioned_seed,
-    stage_image_references, validate_compressed_ref_grids_and_offset,
+    TypedPrepareCtx, WeightSlots, apply_in_place_edit_snapback_rgb8, checked_grid_area,
+    detect_component_quant_lane, estimate_reference_tokens, expect_flow_outpaint_host,
+    load_full_res_edit_snapback_source, prefetch_checkpoint_needs, reference_conditioned_seed,
+    should_apply_in_place_edit_snapback, stage_image_references,
+    validate_compressed_ref_grids_and_offset,
 };
 use tensorfs::store::Checkpoint;
 
@@ -50,7 +52,9 @@ use crate::runner::{
     PrecomputedAdalnTables, detect_outlier_key_blocks, forward_h3_ref2va_dit_velocities,
     load_h3_block_norm_weights_from_store,
 };
-use crate::video_vae::decoder::{H3ViTDecoderConfig, decode_h3_vit_image_rgb8};
+use crate::video_vae::decoder::{
+    H3ImageRoiSpec, H3ViTDecoderConfig, decode_h3_vit_image_rgb8_with_roi,
+};
 use crate::{
     MinimaxH3Config, MinimaxH3Modulation, build_h3_rope_tables, h3_token_tags_from_token_kinds,
 };
@@ -546,6 +550,10 @@ pub(crate) struct H3ImagePreparedRun<'r> {
     pub(crate) outpaint_mask: Option<Vec<u8>>,
     pub(crate) edit_source: Option<SourceImage>,
     pub(crate) outpaint_paste: bool,
+    /// Optional same-resolution normalized primary reference latent (`z_src`) kept in CPU RAM on
+    /// fresh in-place edit runs for `cr-744` Level 1 ROI-only tiled VAE decoding (`None` on resume
+    /// so step checkpoints stay 0 bytes larger).
+    pub(crate) primary_ref_latent: Option<Vec<f32>>,
     pub(crate) sample_input: H3ImageSampleInput,
 }
 
@@ -574,6 +582,7 @@ pub(crate) async fn unpack_h3_image_resume_checkpoint<'r>(
         outpaint_mask: ckpt.outpaint_mask,
         edit_source: ckpt.edit_source,
         outpaint_paste: ckpt.meta.outpaint_paste,
+        primary_ref_latent: None,
         sample_input: H3ImageSampleInput::Resumed {
             start_step: ckpt.next_step,
             state: ckpt.state,
@@ -1095,6 +1104,9 @@ pub(crate) struct H3ImageDecodeSpec<'a> {
     /// Parameters for automatic drift-less localized edit snapback (`cr-667`) on in-place
     /// `<edit:name>` runs (non-upscale, non-outpaint).
     pub(crate) snapback: InPlaceEditSnapback<'a>,
+    /// Optional same-resolution normalized source latent (`z_src`) enabling `cr-744` Level 1
+    /// ROI-only tiled VAE decoding when in-place edit snapback is active.
+    pub(crate) primary_ref_latent: Option<&'a [f32]>,
 }
 
 pub(crate) async fn decode_and_finish_h3_image(
@@ -1114,7 +1126,36 @@ pub(crate) async fn decode_and_finish_h3_image(
             })
             .free_vram_bytes;
     }
-    let chunk = decode_h3_vit_image_rgb8(
+
+    // Load the full-resolution primary edit source ONCE when `cr-667` in-place snapback is active
+    // so both `cr-744` Level 1 ROI-only tiled VAE decoding and post-VAE Snapback reuse it directly.
+    let snapback_src = if (raw_edit_source.is_none() || outpaint_mask.is_none())
+        && let Some(primary_ref_id) = spec.snapback.primary_ref_artifact_id
+        && should_apply_in_place_edit_snapback(
+            spec.snapback.has_edit_target,
+            spec.snapback.upscale,
+            spec.snapback.interior_preserve,
+            spec.snapback.edit_frame,
+            true,
+        ) {
+        let op = format!("{}::edit_snapback", spec.snapback.model_label);
+        Some(
+            load_full_res_edit_snapback_source(req, primary_ref_id, spec.snapback.edit_frame, &op)
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let roi_spec = snapback_src.as_ref().zip(spec.primary_ref_latent).map(
+        |(source_image, z_src_normalized)| H3ImageRoiSpec {
+            z_src_normalized,
+            source_image,
+            config: LatentRoiConfig::default(),
+            model_label: spec.snapback.model_label,
+        },
+    );
+    let chunk = decode_h3_vit_image_rgb8_with_roi(
         req,
         VAE_DECODER_SLOT,
         spec.dec_cfg,
@@ -1124,6 +1165,7 @@ pub(crate) async fn decode_and_finish_h3_image(
         true,
         cur_free,
         spec.relieve_bytes,
+        roi_spec,
     )
     .await
     .map_err(|e| e.into_author_error(spec.decode_op_name))?;
@@ -1138,8 +1180,10 @@ pub(crate) async fn decode_and_finish_h3_image(
             return Ok(None);
         }
         rgb
+    } else if let Some(ref src) = snapback_src {
+        apply_in_place_edit_snapback_rgb8(src, chunk.data, out_w, out_h, spec.snapback.model_label)?
     } else {
-        maybe_apply_in_place_edit_snapback_rgb8(req, chunk.data, out_w, out_h, spec.snapback).await?
+        chunk.data
     };
     if req.tap_enabled() {
         let sample: Vec<f32> = rgb.iter().take(4096).map(|&b| f32::from(b) / 255.0).collect();

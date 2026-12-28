@@ -136,9 +136,11 @@ pub use crate::text_encoder::{
 };
 pub use crate::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    DistributedMp4Sink, FramesOfClip, SpatialBlendMode, TiledVaeEncodePlan, TiledVaeOomPolicy, TiledVaePlan,
-    decode_spatial_tiled_with_oom_retry, decode_tiled_distributed, decode_tiled_distributed_to_mp4,
-    encode_causal_3d_tiled, feather_1d, frames_of_whole, probe_and_prepare_vram,
+    DistributedMp4Sink, FramesOfClip, SpatialBlendMode, SpatialRoiFallback, TiledVaeEncodePlan,
+    TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
+    decode_spatial_tiled_with_oom_retry_roi, decode_tiled_distributed,
+    decode_tiled_distributed_to_mp4, encode_causal_3d_tiled, feather_1d, frames_of_whole,
+    probe_and_prepare_vram,
 };
 /// Host resource key carrying the current attempt's spool directory (`PathBuf`) for weightless
 /// composable packages that stage derived inputs (`ChildCall.saved`) for child calls (`cl-1496`).

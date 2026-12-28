@@ -8,12 +8,19 @@ use strassen::exec::WeightEncoding;
 use strassen::prelude::*;
 use tensorfs::format::Component;
 
-use strassen_media::tiling::{LatentStats, TileGridPlan};
+use strassen_media::edit_preserve::{
+    KeepUnchangedConfig, SourceImage, check_source_eligible_for_snapback,
+    prepare_snapback_source_nchw_f32,
+};
+use strassen_media::tiling::{
+    LatentRoiConfig, LatentStats, RoiTileSelection, TileGridPlan,
+    select_active_tiles_from_latent_diff,
+};
 pub use strassen_media::tiling::Rgb8FrameChunk;
 use strassen_model::tiled_vae::{
     DEFAULT_GATHER_EPHEMERA_HEADROOM_BYTES, DEFAULT_RETAIN_EPHEMERA_HEADROOM_BYTES,
-    SpatialBlendMode, TiledVaeOomPolicy, TiledVaePlan, decode_spatial_tiled_with_oom_retry,
-    probe_and_prepare_vram,
+    SpatialBlendMode, SpatialRoiFallback, TiledVaeOomPolicy, TiledVaePlan,
+    decode_spatial_tiled_with_oom_retry_roi, probe_and_prepare_vram,
 };
 
 use crate::video_vae::tiling::{
@@ -761,6 +768,16 @@ pub fn prepare_h3_video_tiled_plan(
     Ok((plan, oom))
 }
 
+/// Optional latent-diff ROI-only tiled decode inputs (`cr-744` Level 1) for in-place image edits
+/// where `z_src_normalized` matches the decoded latent grid and post-VAE Snapback (`cr-667`) runs.
+#[derive(Debug, Clone, Copy)]
+pub struct H3ImageRoiSpec<'a> {
+    pub z_src_normalized: &'a [f32],
+    pub source_image: &'a SourceImage,
+    pub config: LatentRoiConfig,
+    pub model_label: &'a str,
+}
+
 /// End-to-end image decode from **normalized** `[1, 24, H, W]` (`Image2d`) or `[1, 24, 1, H, W]`
 /// (`PH3Image3d`) latents to interleaved `RGB8`. A decoder in FP16 whose values outgrow it decodes the picture again in BF16.
 #[allow(clippy::too_many_arguments)]
@@ -775,6 +792,36 @@ pub async fn decode_h3_vit_image_rgb8(
     free_vram_bytes: u64,
     min_free_vram_bytes: u64,
 ) -> Result<Rgb8FrameChunk> {
+    decode_h3_vit_image_rgb8_with_roi(
+        req,
+        slot,
+        cfg,
+        z_normalized,
+        shape,
+        act_dtype,
+        use_tiling,
+        free_vram_bytes,
+        min_free_vram_bytes,
+        None,
+    )
+    .await
+}
+
+/// End-to-end image decode with optional latent-diff ROI-only tile skipping (`cr-744` Level 1).
+/// A decoder in FP16 whose values outgrow it decodes the picture again in BF16.
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_h3_vit_image_rgb8_with_roi(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_normalized: &[f32],
+    shape: &[usize],
+    act_dtype: DType,
+    use_tiling: bool,
+    free_vram_bytes: u64,
+    min_free_vram_bytes: u64,
+    roi: Option<H3ImageRoiSpec<'_>>,
+) -> Result<Rgb8FrameChunk> {
     if shape.len() < 4 || shape[0] != 1 {
         return Err(MinimaxH3Error::Geometry(
             "decode_h3_vit_image_rgb8 expects 4D/5D batch == 1".into(),
@@ -782,12 +829,30 @@ pub async fn decode_h3_vit_image_rgb8(
     }
     let mut z_denorm = z_normalized.to_vec();
     cfg.latent_stats()?.denormalize_slice_in_place(&mut z_denorm, 1)?;
+    let tiled = use_tiling
+        .then(|| {
+            prepare_h3_image_tiled_decode(
+                cfg,
+                z_normalized,
+                shape,
+                free_vram_bytes,
+                min_free_vram_bytes,
+                roi,
+            )
+        })
+        .transpose()?;
     const WHAT: &str = "H3's picture decoder";
-    let (pix, h, w) = in_fp16_or_bf16(req, slot, "decoder.transformer_blocks.0.attn.to_q.weight", WHAT, async |req, slot| {
-        decode_picture(req, slot, cfg, &z_denorm, shape, act_dtype, use_tiling, free_vram_bytes, min_free_vram_bytes)
-            .await
-            .map_err(|e| e.into_author_error(WHAT))
-    })
+    let (pix, h, w) = in_fp16_or_bf16(
+        req,
+        slot,
+        "decoder.transformer_blocks.0.attn.to_q.weight",
+        WHAT,
+        async |req, slot| {
+            decode_picture(req, slot, cfg, &z_denorm, shape, act_dtype, tiled.as_ref())
+                .await
+                .map_err(|e| e.into_author_error(WHAT))
+        },
+    )
     .await?;
     let rgb8 = denormalize_ncthw_to_rgb8_frames(&pix, 1, h, w)?;
     Ok(Rgb8FrameChunk {
@@ -798,45 +863,119 @@ pub async fn decode_h3_vit_image_rgb8(
     })
 }
 
-/// A picture's values with their height and width, and whether all of them are finite.
-#[allow(clippy::too_many_arguments)]
-async fn decode_picture(
-    req: &mut Request<'_>,
-    slot: &str,
+struct H3ImageTiledDecode {
+    plan: TiledVaePlan,
+    oom: TiledVaeOomPolicy,
+    roi_owned: Option<(Vec<bool>, Vec<f32>)>,
+}
+
+fn prepare_h3_image_tiled_decode(
     cfg: &H3ViTDecoderConfig,
-    z_denorm: &[f32],
+    z_normalized: &[f32],
     shape: &[usize],
-    act_dtype: DType,
-    use_tiling: bool,
     free_vram_bytes: u64,
     min_free_vram_bytes: u64,
-) -> Result<((Vec<f32>, usize, usize), bool)> {
-    let mut tile_ctx = H3VaeTileContext::new();
-    if !use_tiling {
-        let host = tile_ctx.decode_tile_chunk(req, slot, cfg, z_denorm, shape, act_dtype).await?;
-        let sh = host.shape();
-        return Ok(((host.to_f32()?, sh[sh.len() - 2], sh[sh.len() - 1]), host.is_finite()));
-    }
+    roi: Option<H3ImageRoiSpec<'_>>,
+) -> Result<H3ImageTiledDecode> {
     let ratio = cfg.patch_size_s.max(1);
     let h_lat = shape[shape.len() - 2];
     let w_lat = shape[shape.len() - 1];
     let frames = if shape.len() == 5 { shape[2] } else { 1 };
     let (pix_h, pix_w) = (h_lat * ratio, w_lat * ratio);
     let tile_size_px = (pix_h > cfg.tile_size || pix_w > cfg.tile_size).then_some(cfg.tile_size);
-    let (num_tiles, max_th, max_tw) = match tile_size_px {
-        Some(ts) => {
-            let g = TileGridPlan::build(pix_h, pix_w, ts, cfg.min_overlap, ratio)?;
-            (
-                g.num_tiles().max(1),
-                g.y.lengths.iter().copied().max().unwrap_or(pix_h),
-                g.x.lengths.iter().copied().max().unwrap_or(pix_w),
-            )
-        }
+    let grid_opt = match tile_size_px {
+        Some(ts) => Some(TileGridPlan::build(pix_h, pix_w, ts, cfg.min_overlap, ratio)?),
+        None => None,
+    };
+    let (num_tiles, max_th, max_tw) = match &grid_opt {
+        Some(g) => (
+            g.num_tiles().max(1),
+            g.y.lengths.iter().copied().max().unwrap_or(pix_h),
+            g.x.lengths.iter().copied().max().unwrap_or(pix_w),
+        ),
         None => (1, pix_h, pix_w),
     };
+
+    // Level 1 ROI-only tiled VAE decode (`cr-744`): select active tiles from normalized latent
+    // diff when `z_src_normalized` matches `shape` and `source_image` passes `cr-667` guards.
+    let mut roi_owned: Option<(Vec<bool>, Vec<f32>)> = None;
+    let mut effective_tile_count = num_tiles;
+    if let (Some(grid), Some(roi_spec)) = (&grid_opt, roi)
+        && frames == 1
+        && cfg.out_channels == 3
+        && roi_spec.z_src_normalized.len() == z_normalized.len()
+    {
+        match check_source_eligible_for_snapback(
+            roi_spec.source_image,
+            pix_w,
+            pix_h,
+            &KeepUnchangedConfig::snapback(),
+        ) {
+            Err(reason) => {
+                tracing::info!(
+                    model = roi_spec.model_label,
+                    total_tiles = num_tiles,
+                    bypass_reason = reason,
+                    "ROI tiled VAE decode bypassed (source ineligible for snapback)"
+                );
+            }
+            Ok(()) => match select_active_tiles_from_latent_diff(
+                z_normalized,
+                roi_spec.z_src_normalized,
+                shape,
+                grid,
+                ratio,
+                &roi_spec.config,
+            ) {
+                Ok(RoiTileSelection::Subset { active_tiles, stats }) => {
+                    let src_norm = prepare_snapback_source_nchw_f32(
+                        roi_spec.source_image,
+                        pix_w,
+                        pix_h,
+                        PIXEL_MEAN,
+                        PIXEL_STD,
+                    )?;
+                    tracing::info!(
+                        model = roi_spec.model_label,
+                        active_tiles = stats.active_tiles,
+                        total_tiles = stats.total_tiles,
+                        skipped_tiles = stats.total_tiles.saturating_sub(stats.active_tiles),
+                        raw_active_cells = stats.raw_active_cells,
+                        total_cells = stats.total_cells,
+                        pad_px = stats.total_pad_px,
+                        global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
+                        max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
+                        "ROI-only tiled VAE decode active (skipping untouched tiles)"
+                    );
+                    effective_tile_count = stats.active_tiles.max(1);
+                    roi_owned = Some((active_tiles, src_norm));
+                }
+                Ok(RoiTileSelection::AllTiles { reason, stats }) => {
+                    tracing::info!(
+                        model = roi_spec.model_label,
+                        total_tiles = stats.total_tiles,
+                        active_tiles = stats.active_tiles,
+                        bypass_reason = reason.as_str(),
+                        global_mean_shift = format_args!("{:.4}", stats.global_mean_shift),
+                        max_cell_energy = format_args!("{:.4}", stats.max_cell_energy),
+                        "ROI tiled VAE decode bypassed to full-frame"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        model = roi_spec.model_label,
+                        error = %err,
+                        "ROI tiled VAE selection error; falling back to all tiles"
+                    );
+                }
+            },
+        }
+    }
+
     let seq_len =
         frames * max_th.div_ceil(ratio).max(1) * max_tw.div_ceil(ratio).max(1) + cfg.num_suffix_tokens();
-    let tile_batch_size = resolve_h3_vae_tile_batch_size(cfg, seq_len, num_tiles, free_vram_bytes);
+    let tile_batch_size =
+        resolve_h3_vae_tile_batch_size(cfg, seq_len, effective_tile_count, free_vram_bytes);
     let plan = TiledVaePlan {
         pix_h,
         pix_w,
@@ -859,13 +998,37 @@ async fn decode_picture(
         vram_already_prepared: true,
         ..Default::default()
     };
+    Ok(H3ImageTiledDecode { plan, oom, roi_owned })
+}
+
+/// A picture's values with their height and width, and whether all of them are finite.
+async fn decode_picture(
+    req: &mut Request<'_>,
+    slot: &str,
+    cfg: &H3ViTDecoderConfig,
+    z_denorm: &[f32],
+    shape: &[usize],
+    act_dtype: DType,
+    tiled: Option<&H3ImageTiledDecode>,
+) -> Result<((Vec<f32>, usize, usize), bool)> {
+    let mut tile_ctx = H3VaeTileContext::new();
+    let Some(tiled) = tiled else {
+        let host = tile_ctx.decode_tile_chunk(req, slot, cfg, z_denorm, shape, act_dtype).await?;
+        let sh = host.shape();
+        return Ok(((host.to_f32()?, sh[sh.len() - 2], sh[sh.len() - 1]), host.is_finite()));
+    };
+    let roi_fallback = tiled.roi_owned.as_ref().map(|(mask, src)| SpatialRoiFallback {
+        active_tiles: mask.as_slice(),
+        source_pixels: src.as_slice(),
+    });
     let mut finite = true;
-    let (pix, pix_sh) = decode_spatial_tiled_with_oom_retry(
+    let (pix, pix_sh) = decode_spatial_tiled_with_oom_retry_roi(
         req,
-        &plan,
-        &oom,
+        &tiled.plan,
+        &tiled.oom,
         z_denorm,
         shape,
+        roi_fallback,
         &mut tile_ctx,
         |ctx, _| {
             ctx.clear();

@@ -97,9 +97,10 @@ pub use edit_preserve::{
     KEEP_GLOBAL_FRACTION, KEEP_GLOBAL_SHIFT, KEEP_GROW_FRACTION, KEEP_MAX_MOVE, KEEP_MAX_UPSCALE,
     KEEP_MEASURE_SIDE, KEEP_MIN_STILL, KEEP_RATIO_TOLERANCE, KEEP_STILL_DELTA_E,
     KEEP_TRANSPARENT_THRESHOLD, KeepUnchangedConfig, Kept, SourceImage, blend_outpaint_mask_rgb8,
-    is_transparent, keep_unchanged, keep_unchanged_with_config, paste_original_rgba8,
-    preserve_unchanged_rgb8, preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked,
-    snapback_localized_edit_rgb8, snapback_localized_edit_rgba8,
+    check_source_eligible_for_snapback, is_transparent, keep_unchanged, keep_unchanged_with_config,
+    paste_original_rgba8, prepare_snapback_source_nchw_f32, preserve_unchanged_rgb8,
+    preserve_unchanged_rgb8_masked, preserve_unchanged_rgba8_masked, snapback_localized_edit_rgb8,
+    snapback_localized_edit_rgba8,
 };
 pub use fit::{
     DeliveredFrameSlicer, FrameFit, FrameGrid, SizeRule, VideoCanvasRule, cap_reference_video_size,
@@ -175,15 +176,19 @@ pub use resize::{
 };
 pub use tiling::{
     AxisTilePlan, CausalTemporalDecodePlan, CausalTemporalEncodePlan, CausalTemporalWindow,
-    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, TemporalFadeMode, TileGridPlan, TileNumbers, TileRow,
-    blend_f32, blend_temporal_windows, compute_tile_ranges, concat_axis_f32,
-    crossfade_rgb8_overlap, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
+    DEFAULT_ROI_CELL_ENERGY_THRESHOLD, DEFAULT_ROI_IDENTITY_ENERGY_EPSILON,
+    DEFAULT_ROI_MAX_ACTIVE_CELL_FRACTION, DEFAULT_ROI_MAX_ACTIVE_TILE_FRACTION,
+    DEFAULT_ROI_MAX_GLOBAL_MEAN_SHIFT, DEFAULT_ROI_RECEPTIVE_FIELD_HALO_PX, LatentRoiConfig,
+    LatentStats, MAX_MEDIA_RAYON_THREADS, Rgb8FrameChunk, RoiBypassReason, RoiTileSelection,
+    RoiTileSelectionStats, TemporalFadeMode, TileGridPlan, TileNumbers, TileRow,
+    axis_tile_plan_from_spans, blend_f32, blend_temporal_windows, compute_tile_ranges,
+    concat_axis_f32, crossfade_rgb8_overlap, denormalize_bf16_ncthw_bytes_to_rgb8_frames,
     denormalize_ncthw_to_rgb8_frames, f16_bits_to_f32, f32_to_f16_bits, linear_blend_weights,
     media_cpu_thread_budget, media_cpu_thread_budget_for, mirror_extend_slice,
     normalize_rgb8_frames_to_ncthw, pad_temporal_latents_f32, round_trip_f16_f32,
-    round_trip_f16_slice, sample_posterior_f32, slice_axis_f32, split_tiles_aligned,
-    stitch_tiles_f32, temporal_blend_weights,
-    tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
+    round_trip_f16_slice, sample_posterior_f32, select_active_tiles_from_latent_diff,
+    slice_axis_f32, snapback_boundary_ring_px, split_tiles_aligned, stitch_tiles_f32,
+    temporal_blend_weights, tile_feather_1d, tile_spans_1d, with_bounded_media_pool,
 };
 pub use video::{
     DecodedPackedRgb8Video, DecodedResampledVideo, DecodedRgb8Video, center_crop_rgb8_frames,

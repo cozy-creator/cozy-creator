@@ -32,7 +32,7 @@ use strassen_media::tiling::{
 
 mod rows;
 
-use rows::{FramesOfBands, LastFrames, TileRows, Whole};
+use rows::{FramesOfBands, LastFrames, SparseTileRows, TileRows, Whole};
 
 /// Upper bound on per-transfer staging bytes during multi-GPU temporal P2P gather (`64 MiB`).
 const TILED_VAE_GATHER_CHUNK_BYTES: usize = 64 * 1024 * 1024;
@@ -294,12 +294,26 @@ fn grid_of(plan: &TiledVaePlan, shape: &[usize]) -> AuthorResult<TileGridPlan> {
     Ok(plan.spatial_grid()?.unwrap_or_else(|| TileGridPlan { y: whole(shape.len() - 2), x: whole(shape.len() - 1) }))
 }
 
-/// Decodes `z` tile by tile, in the order of their rows, and hands on what `plan` decodes at once as soon as it's there.
-async fn decode_tiles<'r, S, F>(
+/// Sparse ROI tile mask + native source pixel fallback for ROI-only tiled VAE decoding
+/// (`cr-744` Level 1). Inactive tiles skip `decode_tile_batch` completely and pull pixels
+/// directly from `source_pixels`.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialRoiFallback<'a> {
+    /// Row-major active tile mask (`len == grid.num_tiles()`).
+    pub active_tiles: &'a [bool],
+    /// Native source image in decoder-normalized pixel space (`[1, out_channels, (1,) pix_h, pix_w]`
+    /// `f32`, matching `plan.pixel_mean` / `plan.pixel_std`).
+    pub source_pixels: &'a [f32],
+}
+
+/// Decodes `z` tile by tile (or only `tile_indices` when sparse), in the order of their rows,
+/// and hands on what `plan` decodes at once as soon as it's there.
+async fn decode_tile_subset<'r, S, F>(
     req: &mut Request<'r>,
     plan: &TiledVaePlan,
     grid: &TileGridPlan,
     (z, shape): (&[f32], &[usize]),
+    tile_indices: &[usize],
     state: &mut S,
     decode_tile_batch: &mut F,
     mut on_tiles: impl FnMut(&mut S, HostTensor) -> AuthorResult<()>,
@@ -307,9 +321,12 @@ async fn decode_tiles<'r, S, F>(
 where
     F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
 {
+    if tile_indices.is_empty() {
+        return Ok(());
+    }
     let (ratio, world_size) = (plan.spatial_ratio, req.distributed().rank().world_size.max(1));
-    let tiles = (0..grid.num_tiles()).collect::<Vec<_>>();
-    for some in tiles.chunks(TiledVaePlan::balanced_tile_batch(tiles.len(), plan.tile_batch_size).max(1)) {
+    let batch = TiledVaePlan::balanced_tile_batch(tile_indices.len(), plan.tile_batch_size).max(1);
+    for some in tile_indices.chunks(batch) {
         req.check_cancelled()?;
         let (z, shape) = with_bounded_media_pool(world_size, || {
             let cut = |&tile: &usize| {
@@ -330,11 +347,29 @@ where
     Ok(())
 }
 
+/// Decodes `z` tile by tile, in the order of their rows, and hands on what `plan` decodes at once as soon as it's there.
+async fn decode_tiles<'r, S, F>(
+    req: &mut Request<'r>,
+    plan: &TiledVaePlan,
+    grid: &TileGridPlan,
+    (z, shape): (&[f32], &[usize]),
+    state: &mut S,
+    decode_tile_batch: &mut F,
+    on_tiles: impl FnMut(&mut S, HostTensor) -> AuthorResult<()>,
+) -> AuthorResult<()>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    let tiles: Vec<usize> = (0..grid.num_tiles()).collect();
+    decode_tile_subset(req, plan, grid, (z, shape), &tiles, state, decode_tile_batch, on_tiles).await
+}
+
 async fn decode_spatial_clip_f32<'r, S, F>(
     req: &mut Request<'r>,
     plan: &TiledVaePlan,
     z: &[f32],
     shape: &[usize],
+    roi: Option<SpatialRoiFallback<'_>>,
     state: &mut S,
     decode_tile_batch: &mut F,
 ) -> AuthorResult<(Vec<f32>, Vec<usize>)>
@@ -343,7 +378,54 @@ where
 {
     let grid = grid_of(plan, shape)?;
     let height = grid.y.starts.last().unwrap_or(&0) + grid.y.lengths.last().unwrap_or(&0);
+    let width = grid.x.starts.last().unwrap_or(&0) + grid.x.lengths.last().unwrap_or(&0);
     let world_size = req.distributed().rank().world_size.max(1);
+
+    // Sparse ROI-only decode fast path (`cr-744` Level 1): skip untouched tiles completely when
+    // single-image batch (`B == 1`, `T == 1`), multi-tile uniform grid, and mask matches `grid`.
+    if let Some(roi) = roi
+        && shape[0] == 1
+        && (shape.len() == 4 || (shape.len() == 5 && shape[2] == 1))
+        && grid.num_tiles() > 1
+        && grid.all_tiles_same_size()
+        && roi.active_tiles.len() == grid.num_tiles()
+        && roi.source_pixels.len() == plan.out_channels * height * width
+        && !roi.active_tiles.iter().all(|&a| a)
+    {
+        let active_indices: Vec<usize> = roi
+            .active_tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &a)| a.then_some(i))
+            .collect();
+        if active_indices.is_empty() {
+            let out_shape = if shape.len() == 5 {
+                vec![1, plan.out_channels, 1, height, width]
+            } else {
+                vec![1, plan.out_channels, height, width]
+            };
+            return Ok((roi.source_pixels.to_vec(), out_shape));
+        }
+        let mut rows = SparseTileRows::new(grid.clone(), plan.blend_mode, roi.active_tiles, roi.source_pixels);
+        let mut whole = Whole::default();
+        decode_tile_subset(req, plan, &grid, (z, shape), &active_indices, state, decode_tile_batch, |_, tiles| {
+            with_bounded_media_pool(world_size, || {
+                rows.push_active_batch(&tiles, |band| {
+                    whole.place(band, height);
+                    Ok(())
+                })
+            })
+        })
+        .await?;
+        with_bounded_media_pool(world_size, || {
+            rows.finish(|band| {
+                whole.place(band, height);
+                Ok(())
+            })
+        })?;
+        return whole.done().ok_or_else(|| tiled_err("sparse decode", "no tiles"));
+    }
+
     let (mut rows, mut whole) = (TileRows::new(grid.clone(), plan.blend_mode, shape[0]), Whole::default());
     decode_tiles(req, plan, &grid, (z, shape), state, decode_tile_batch, |_, tiles| {
         with_bounded_media_pool(world_size, || {
@@ -367,6 +449,39 @@ pub async fn decode_spatial_tiled_with_oom_retry<'r, S, F>(
     z_f32: &[f32],
     shape: &[usize],
     state: &mut S,
+    on_reset: impl FnMut(&mut S, &TiledVaePlan) -> AuthorResult<()>,
+    decode_tile_batch: F,
+) -> AuthorResult<(Vec<f32>, Vec<usize>)>
+where
+    F: AsyncFnMut(&mut Request<'r>, &mut S, &[f32], &[usize]) -> AuthorResult<HostTensor>,
+{
+    decode_spatial_tiled_with_oom_retry_roi(
+        req,
+        plan,
+        oom,
+        z_f32,
+        shape,
+        None,
+        state,
+        on_reset,
+        decode_tile_batch,
+    )
+    .await
+}
+
+/// Layer 1 with optional sparse ROI-only tile skipping (`cr-744` Level 1): decodes ONLY active
+/// tiles in `roi.active_tiles`, fills untouched tiles from `roi.source_pixels`, and preserves
+/// full OOM batch-halving / tile-halving retry safety (gracefully decoding all tiles if an OOM
+/// step-down alters the tile grid geometry).
+#[allow(clippy::too_many_arguments)]
+pub async fn decode_spatial_tiled_with_oom_retry_roi<'r, S, F>(
+    req: &mut Request<'r>,
+    plan: &TiledVaePlan,
+    oom: &TiledVaeOomPolicy,
+    z_f32: &[f32],
+    shape: &[usize],
+    roi: Option<SpatialRoiFallback<'_>>,
+    state: &mut S,
     mut on_reset: impl FnMut(&mut S, &TiledVaePlan) -> AuthorResult<()>,
     mut decode_tile_batch: F,
 ) -> AuthorResult<(Vec<f32>, Vec<usize>)>
@@ -386,7 +501,7 @@ where
         if attempt > 0 {
             on_reset(state, &cur_plan)?;
         }
-        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, state, &mut decode_tile_batch).await {
+        match decode_spatial_clip_f32(req, &cur_plan, z_f32, shape, roi, state, &mut decode_tile_batch).await {
             Ok(out) => return Ok(out),
             Err(err) if is_cancelled_error(&err) => return Err(err),
             Err(err) if err.is_oom() && attempt < oom.max_retries => {
@@ -2759,5 +2874,365 @@ mod tests {
         let (cr, calls) = cancel_res.into_iter().next().unwrap();
         assert!(matches!(cr, Err(AuthorError::Cancelled)));
         assert_eq!((calls, cancel_reliefs[0].load(Ordering::SeqCst)), (1, 0));
+    }
+
+    #[test]
+    fn sparse_roi_tiled_decode_skips_untouched_tiles_and_preserves_exact_roi_and_source_pixels() {
+        use strassen_media::edit_preserve::{
+            SourceImage, prepare_snapback_source_nchw_f32, snapback_localized_edit_rgb8,
+        };
+        use strassen_media::tiling::{
+            LatentRoiConfig, denormalize_ncthw_to_rgb8_frames,
+            select_active_tiles_from_latent_diff,
+        };
+
+        // 1. All 4 SpatialBlendModes x {Bf16, Fp16, F32} x {4D, 5D}:
+        //    Verify exact decoded tile count, bit-exact active interior parity vs full decode,
+        //    bit-exact untouched pixel preservation from native source, and 0-tile identity skip.
+        let (pix_h, pix_w, ratio) = (32usize, 32usize, 2usize);
+        let (lat_h, lat_w) = (pix_h / ratio, pix_w / ratio);
+        let grid = TileGridPlan::build(pix_h, pix_w, 12, 4, ratio).unwrap();
+        let (nr, nc, ntiles) = (grid.num_rows(), grid.num_cols(), grid.num_tiles());
+        assert_eq!((nr, nc, ntiles), (4, 4, 16));
+
+        // Active mask: top-left 2x2 block + bottom-right single tile (leaves a 1-row/col gap!).
+        let mut active = vec![false; ntiles];
+        for &(r, c) in &[(0, 0), (0, 1), (1, 0), (1, 1), (3, 3)] {
+            active[r * nc + c] = true;
+        }
+        let expected_active = active.iter().filter(|&&a| a).count();
+
+        let source_pixels: Vec<f32> = (0..3 * pix_h * pix_w)
+            .map(|i| ((i % 251) as f32 / 250.0) * 2.0 - 1.0)
+            .collect();
+        let z_lat: Vec<f32> = (0..3 * lat_h * lat_w)
+            .map(|i| ((i % 97) as f32 / 96.0) * 1.6 - 0.8)
+            .collect();
+
+        // Synthetic tile decoder: upsamples latent nearest-neighbor by `ratio` with deterministic
+        // non-zero offset so decoded values clearly differ from `source_pixels`.
+        let fake_decode = |tiles_z: &[f32], z_sh: &[usize], dtype: DType| -> HostTensor {
+            let (b, c, rank) = (z_sh[0], z_sh[1], z_sh.len());
+            let (lh, lw) = (z_sh[rank - 2], z_sh[rank - 1]);
+            let (oh, ow) = (lh * ratio, lw * ratio);
+            let mut out = vec![0.0_f32; b * c * oh * ow];
+            for bi in 0..b {
+                for ch in 0..c {
+                    for y in 0..oh {
+                        for x in 0..ow {
+                            let v = tiles_z[((bi * c + ch) * lh + y / ratio) * lw + x / ratio];
+                            out[((bi * c + ch) * oh + y) * ow + x] = v * 0.5 + 0.125;
+                        }
+                    }
+                }
+            }
+            let out_sh = if rank == 5 { vec![b, c, 1, oh, ow] } else { vec![b, c, oh, ow] };
+            HostTensor::from_f32_as(&out, out_sh, dtype).unwrap()
+        };
+
+        // Compute per-pixel coverage counts of active vs inactive tiles.
+        let mut active_cov = vec![0usize; pix_h * pix_w];
+        let mut inactive_cov = vec![0usize; pix_h * pix_w];
+        for r in 0..nr {
+            for c in 0..nc {
+                let is_a = active[r * nc + c];
+                for y in grid.y.starts[r]..grid.y.starts[r] + grid.y.lengths[r] {
+                    for x in grid.x.starts[c]..grid.x.starts[c] + grid.x.lengths[c] {
+                        if is_a {
+                            active_cov[y * pix_w + x] += 1;
+                        } else {
+                            inactive_cov[y * pix_w + x] += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        for mode in [
+            SpatialBlendMode::EndpointRamp,
+            SpatialBlendMode::FeatherAccum,
+            SpatialBlendMode::CosineFeather,
+            SpatialBlendMode::HaloCrop,
+        ] {
+            for (rank5, dtype) in [(false, DType::Bf16), (true, DType::Fp16), (false, DType::F32)] {
+                let plan = TiledVaePlan {
+                    pix_h,
+                    pix_w,
+                    out_channels: 3,
+                    spatial_ratio: ratio,
+                    tile_size_px: Some(12),
+                    min_overlap_px: 4,
+                    blend_mode: mode,
+                    tile_batch_size: 3,
+                    temporal: None,
+                    pixel_mean: [0.5, 0.5, 0.5],
+                    pixel_std: [0.5, 0.5, 0.5],
+                };
+                let oom = TiledVaeOomPolicy { vram_already_prepared: true, ..Default::default() };
+                let z_shape: Vec<usize> = if rank5 {
+                    vec![1, 3, 1, lat_h, lat_w]
+                } else {
+                    vec![1, 3, lat_h, lat_w]
+                };
+
+                let (full_res, _, _, _) = run_gang(1, |_, req| {
+                    let mut decoded_tiles = 0usize;
+                    let out = block_on(decode_spatial_tiled_with_oom_retry(
+                        req,
+                        &plan,
+                        &oom,
+                        &z_lat,
+                        &z_shape,
+                        &mut decoded_tiles,
+                        |_, _| Ok(()),
+                        async |_, count, tz, sh| {
+                            *count += sh[0];
+                            Ok(fake_decode(tz, sh, dtype))
+                        },
+                    ))
+                    .unwrap();
+                    (out, decoded_tiles)
+                });
+                let ((full_px, full_sh), full_tiles) = full_res.into_iter().next().unwrap();
+                assert_eq!(full_tiles, ntiles);
+
+                let (roi_res, _, _, _) = run_gang(1, |_, req| {
+                    let mut decoded_tiles = 0usize;
+                    let roi = SpatialRoiFallback {
+                        active_tiles: &active,
+                        source_pixels: &source_pixels,
+                    };
+                    let out = block_on(decode_spatial_tiled_with_oom_retry_roi(
+                        req,
+                        &plan,
+                        &oom,
+                        &z_lat,
+                        &z_shape,
+                        Some(roi),
+                        &mut decoded_tiles,
+                        |_, _| Ok(()),
+                        async |_, count, tz, sh| {
+                            *count += sh[0];
+                            Ok(fake_decode(tz, sh, dtype))
+                        },
+                    ))
+                    .unwrap();
+                    (out, decoded_tiles)
+                });
+                let ((roi_px, roi_sh), roi_tiles) = roi_res.into_iter().next().unwrap();
+                assert_eq!(roi_sh, full_sh);
+                assert_eq!(roi_tiles, expected_active, "inactive tiles must skip VAE decode ({mode:?}, {dtype:?})");
+
+                for ch in 0..3 {
+                    let plane_off = ch * pix_h * pix_w;
+                    for p in 0..(pix_h * pix_w) {
+                        if active_cov[p] > 0 && inactive_cov[p] == 0 {
+                            assert_eq!(
+                                roi_px[plane_off + p].to_bits(),
+                                full_px[plane_off + p].to_bits(),
+                                "active-only pixel {p} must be bit-identical to full decode ({mode:?}, {dtype:?})"
+                            );
+                        } else if active_cov[p] == 0 {
+                            assert_eq!(
+                                roi_px[plane_off + p].to_bits(),
+                                source_pixels[plane_off + p].to_bits(),
+                                "inactive-only pixel {p} must be bit-exact source ({mode:?}, {dtype:?})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Zero active tiles (exact identity): 0 calls to decode_tile_batch, bit-exact source!
+        let (zero_res, _, _, _) = run_gang(1, |_, req| {
+            let mut calls = 0usize;
+            let plan = TiledVaePlan {
+                pix_h,
+                pix_w,
+                out_channels: 3,
+                spatial_ratio: ratio,
+                tile_size_px: Some(12),
+                min_overlap_px: 4,
+                blend_mode: SpatialBlendMode::EndpointRamp,
+                tile_batch_size: 4,
+                temporal: None,
+                pixel_mean: [0.5, 0.5, 0.5],
+                pixel_std: [0.5, 0.5, 0.5],
+            };
+            let oom = TiledVaeOomPolicy { vram_already_prepared: true, ..Default::default() };
+            let mask = vec![false; ntiles];
+            let roi = SpatialRoiFallback {
+                active_tiles: &mask,
+                source_pixels: &source_pixels,
+            };
+            let out = block_on(decode_spatial_tiled_with_oom_retry_roi(
+                req,
+                &plan,
+                &oom,
+                &z_lat,
+                &[1, 3, 1, lat_h, lat_w],
+                Some(roi),
+                &mut calls,
+                |_, _| Ok(()),
+                async |_, c, _, _| {
+                    *c += 1;
+                    unreachable!("zero active tiles must never invoke decoder");
+                },
+            ))
+            .unwrap();
+            (out, calls)
+        });
+        let ((zero_px, zero_sh), zero_calls) = zero_res.into_iter().next().unwrap();
+        assert_eq!((zero_calls, zero_sh), (0, vec![1, 3, 1, pix_h, pix_w]));
+        assert!(zero_px.iter().map(|v| v.to_bits()).eq(source_pixels.iter().map(|v| v.to_bits())));
+
+        // 3. End-to-end latent ROI + tiled decode + `cr-667` Snapback parity on a 512x512 textured
+        //    canvas (256x256 tiles, 64 px overlap -> 3x3 = 9 tiles) with a corner localized edit!
+        let (eh, ew, eratio) = (512usize, 512usize, 16usize);
+        let (elh, elw) = (eh / eratio, ew / eratio);
+        let egrid = TileGridPlan::build(eh, ew, 256, 64, eratio).unwrap();
+        let (mean, std) = ([0.485_f32, 0.456, 0.406], [0.229_f32, 0.224, 0.225]);
+
+        // Textured source RGB8 image with smooth per-latent-cell gradients + gentle 16px-periodic
+        // modulation so the synthetic VAE decoder matches the untouched background within <2 ΔE
+        // while still carrying rich spatial edges for FFT alignment & CIE-Lab ring shade-matching.
+        let mut src_rgb = vec![0u8; eh * ew * 3];
+        for y in 0..eh {
+            let cy = y / eratio;
+            for x in 0..ew {
+                let cx = x / eratio;
+                let idx = (y * ew + x) * 3;
+                src_rgb[idx] = ((cx * 200 / elw) + 28) as u8;
+                src_rgb[idx + 1] = ((cy * 200 / elh) + 28) as u8;
+                src_rgb[idx + 2] = ((((cx * 17 + cy * 31) % 120) + 70) as u8);
+            }
+        }
+        let src_img = SourceImage::rgb8(ew, eh, src_rgb.clone()).unwrap();
+        let src_norm = prepare_snapback_source_nchw_f32(&src_img, ew, eh, mean, std).unwrap();
+
+        // Build synthetic latent z_src & localized corner edit z_out ([0..4, 0..4] = 64x64 px).
+        let mut z_src = vec![0.0_f32; 3 * elh * elw];
+        for ch in 0..3 {
+            for ly in 0..elh {
+                for lx in 0..elw {
+                    z_src[(ch * elh + ly) * elw + lx] =
+                        src_norm[(ch * eh + ly * eratio) * ew + lx * eratio];
+                }
+            }
+        }
+        let mut z_out = z_src.clone();
+        for ly in 0..4 {
+            for lx in 0..4 {
+                z_out[ly * elw + lx] = 2.0;
+                z_out[(elh + ly) * elw + lx] = -1.5;
+                z_out[(2 * elh + ly) * elw + lx] = -1.5;
+            }
+        }
+
+        let sel = select_active_tiles_from_latent_diff(
+            &z_out,
+            &z_src,
+            &[1, 3, elh, elw],
+            &egrid,
+            eratio,
+            &LatentRoiConfig::default(),
+        )
+        .unwrap();
+        let eactive = sel.active_tiles().expect("corner edit on 3x3 grid must select sparse subset");
+        assert!(sel.stats().active_tiles < egrid.num_tiles());
+
+        // Decoder that faithfully reconstructs each latent cell with a subtle +0.02 luminance drift
+        // across decoded tiles to exercise CIE-Lab shade matching on the boundary ring.
+        let decode_edit = |tiles_z: &[f32], z_sh: &[usize]| -> HostTensor {
+            let (b, c, lh, lw) = (z_sh[0], z_sh[1], z_sh[2], z_sh[3]);
+            let (oh, ow) = (lh * eratio, lw * eratio);
+            let mut out = vec![0.0_f32; b * c * oh * ow];
+            for bi in 0..b {
+                for ch in 0..c {
+                    for y in 0..oh {
+                        for x in 0..ow {
+                            let v = tiles_z[((bi * c + ch) * lh + y / eratio) * lw + x / eratio];
+                            out[((bi * c + ch) * oh + y) * ow + x] = v + 0.02;
+                        }
+                    }
+                }
+            }
+            HostTensor::from_f32(&out, [b, c, oh, ow]).unwrap()
+        };
+
+        let eplan = TiledVaePlan {
+            pix_h: eh,
+            pix_w: ew,
+            out_channels: 3,
+            spatial_ratio: eratio,
+            tile_size_px: Some(256),
+            min_overlap_px: 64,
+            blend_mode: SpatialBlendMode::EndpointRamp,
+            tile_batch_size: 4,
+            temporal: None,
+            pixel_mean: mean,
+            pixel_std: std,
+        };
+        let eoom = TiledVaeOomPolicy { vram_already_prepared: true, ..Default::default() };
+
+        let (e2e_res, _, _, _) = run_gang(1, |_, req| {
+            let (full_f32, _) = block_on(decode_spatial_tiled_with_oom_retry(
+                req,
+                &eplan,
+                &eoom,
+                &z_out,
+                &[1, 3, elh, elw],
+                &mut (),
+                |_, _| Ok(()),
+                async |_, _, tz, sh| Ok(decode_edit(tz, sh)),
+            ))
+            .unwrap();
+            let roi = SpatialRoiFallback {
+                active_tiles: eactive,
+                source_pixels: &src_norm,
+            };
+            let (roi_f32, _) = block_on(decode_spatial_tiled_with_oom_retry_roi(
+                req,
+                &eplan,
+                &eoom,
+                &z_out,
+                &[1, 3, elh, elw],
+                Some(roi),
+                &mut (),
+                |_, _| Ok(()),
+                async |_, _, tz, sh| Ok(decode_edit(tz, sh)),
+            ))
+            .unwrap();
+            (full_f32, roi_f32)
+        });
+        let (full_f32, roi_f32) = e2e_res.into_iter().next().unwrap();
+        let full_rgb = denormalize_ncthw_to_rgb8_frames(&full_f32, 1, eh, ew, mean, std).unwrap();
+        let roi_rgb = denormalize_ncthw_to_rgb8_frames(&roi_f32, 1, eh, ew, mean, std).unwrap();
+        let (full_snapped, full_kept) = snapback_localized_edit_rgb8(&src_img, &full_rgb, ew, eh).unwrap();
+        let (roi_snapped, roi_kept) = snapback_localized_edit_rgb8(&src_img, &roi_rgb, ew, eh).unwrap();
+        assert!(full_kept.skipped.is_none() && roi_kept.skipped.is_none());
+        // Untouched corner (bottom-right [320..512, 320..512]) is 100% bit-exact source RGB8!
+        for y in 320..eh {
+            for x in 320..ew {
+                let idx = (y * ew + x) * 3;
+                assert_eq!(&roi_snapped[idx..idx + 3], &src_rgb[idx..idx + 3]);
+                assert_eq!(&full_snapped[idx..idx + 3], &src_rgb[idx..idx + 3]);
+            }
+        }
+        // Edited corner ([0..64, 0..64]) matches full-frame decoded + snapped output tightly!
+        let mut max_edit_diff = 0u8;
+        for y in 0..64 {
+            for x in 0..64 {
+                let idx = (y * ew + x) * 3;
+                for ch in 0..3 {
+                    max_edit_diff = max_edit_diff.max(roi_snapped[idx + ch].abs_diff(full_snapped[idx + ch]));
+                }
+            }
+        }
+        assert!(
+            max_edit_diff <= 1,
+            "ROI-only decoded + snapped edited core drifted by {max_edit_diff} u8 vs full-frame"
+        );
     }
 }
