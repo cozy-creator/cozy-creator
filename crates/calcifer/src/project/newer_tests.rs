@@ -162,7 +162,7 @@ fn full(dir: &Path) {
     let written = Written { head: vec![("defaults".into(), json!({"image": {"tone-1": "warm"}}))], boxes: boxes() };
     let undone = json!({"at_ms": 5, "by": By { via: "page".into(), client: Some("tab".into()) }, "except": ["pier"]});
     let op = |id: u64, changes: Value, undone: Option<Value>| db::OpRow {
-        uid: format!("edit-{id}"), id, at_ms: id as i64, by: json!(By { via: "page".into(), client: Some("tab".into()) }).to_string(), words: "Changed it".into(), edits: "[\"tag\"]".into(), changes: changes.to_string(), undone: undone.map(|undone| undone.to_string()),
+        uid: format!("edit-{id}"), id, at_ms: id as i64, by: json!(By { via: "page".into(), client: Some("tab".into()) }).to_string(), words: "Changed it".into(), edits: "[\"tag\"]".into(), changes: changes.to_string(), undone: undone.map(|undone| undone.to_string()), scope: "canvas".into(),
     };
     let changes = json!([
         {"kind": "asset", "name": "gone", "before": boxes()[1], "after": null},

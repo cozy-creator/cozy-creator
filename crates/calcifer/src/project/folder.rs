@@ -2363,7 +2363,7 @@ impl Folder {
         }
         let mut extra = act.extra.into_inner();
         let joined = act.joined.into_inner();
-        let entry = super::history::composed(self, act.made.into_inner(), &mut extra);
+        let entry = super::history::composed(self, act.made.into_inner(), &after.written, &mut extra);
         if let Some(key) = super::keyed::claimed() {
             extra.key = Some(key);
         }

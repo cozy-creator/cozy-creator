@@ -156,6 +156,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
     let super::folder::NodeSnapshot { written, heads, seq, lock, walk, .. } = folder.node_snapshot()?;
     let lock = Lock { pending: walk.pending.clone(), walk: walk.walk.clone(), ..Lock::clone(&lock) };
     let etags: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.etag())).collect();
+    let box_ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), held.id.clone())).collect();
     let ids: HashMap<String, String> = written.boxes.iter().map(|held| (name_key(&held.name), unseen::id_of(held))).collect();
     let doc = Doc::of(folder, &written, &lock)?;
     let heads = (*heads).clone();
@@ -199,6 +200,7 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                         || prev.stand[i] != stand[i]
                         || prev.lock.asset(&doc.assets[i].name) != lock.asset(&doc.assets[i].name)
                         || prev.rows[i].etag.as_deref() != etags.get(&name_key(&doc.assets[i].name)).map(String::as_str)
+                        || prev.rows[i].id != box_ids.get(&name_key(&doc.assets[i].name)).map(String::as_str).unwrap_or("")
                         || lock.asset(&doc.assets[i].name).is_some_and(|held| held.versions.iter().any(|v| !v.clips.is_empty()))
                     {
                         return true;
@@ -236,6 +238,9 @@ fn read_model(api: &Arc<Api>, project: &Project, rev: String, heard: u64, prev: 
                 prev.rows[i].clone()
             } else {
                 let mut row = row(&reading, i);
+                if row.id.is_empty() {
+                    row.id = box_ids.get(&name_key(&row.name)).cloned().unwrap_or_default();
+                }
                 row.etag = etags.get(&name_key(&row.name)).cloned();
                 row
             };

@@ -844,9 +844,11 @@ export class Client {
     return this.write("POST", `${project(id)}/assets/${encodeURIComponent(name)}/crop`, body, undefined, write)
   }
 
-  /** The project's history, newest first. */
-  history(id: string, limit: number): Promise<History> {
-    return this.json(`${project(id)}/history?limit=${limit}`)
+  /** The project's history, newest first (optionally filtered to a scope: `"canvas"` or `"node:<box_id>"`). */
+  history(id: string, limit: number, scope?: string): Promise<History> {
+    const query = new URLSearchParams({ limit: String(limit) })
+    if (scope) query.set("scope", scope)
+    return this.json(`${project(id)}/history?${query}`)
   }
 
   /** An entry taken back: by its id, or the edit this page called it. */
