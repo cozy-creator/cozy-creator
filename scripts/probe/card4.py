@@ -1,0 +1,67 @@
+"""cl-1762's budget on a computer with a card: card4.py <folder for all it makes>. END: when it has to be over (Unix s). /srv/way/cozy-rc and cozy-mine.
+A. The same renders by both, the same seeds: the same time, the same picture? With both models in turn: does each stay as warm as before?
+B. With the change: models fill the budget and the one unused longest is still loaded. Does it go by itself, on the disk too, and does the render that needed the room come? Then the other way round."""
+import glob, hashlib, json, os, re, signal, subprocess, sys, threading, time, urllib.request
+from pathlib import Path
+out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True); T0 = time.time(); END = float(os.environ.get("END", T0 + 600)); env = {**os.environ, "NO_COLOR": "1"}; fill = Path("/srv/way/fill/filler"); TOOL, WIDE = "flux.3-klein/image", "qwen-image-2/image"
+def say(*a): print(f"{time.time() - T0:7.1f}", *a, flush=True)
+def left(): return END - time.time()
+def run(*args, cwd="", stdin=None):
+    o = subprocess.run([cozy, *map(str, args)], cwd=proj if cwd == "" else cwd, env=env, input=stdin, text=True, capture_output=True)
+    if o.returncode: say("!! cozy", *[str(a)[:50] for a in args], "->", o.returncode, (o.stdout + o.stderr)[-400:])
+    return o.stdout
+def free(): v = os.statvfs(HOME); return v.f_bavail * v.f_frsize / 1e9
+def leave(gb):
+    fill.unlink(missing_ok=True); time.sleep(.3); more = free() - gb
+    if more > 0: subprocess.run(["fallocate", "-l", str(int(more * 1e9)), str(fill)], check=True)
+    say(f"  {free():.1f} GB free now")
+def holder(): return json.load(open(HOME + "/.cozy/run/calcifer.lock.holder"))
+def calcifer(path, body=None):
+    held = holder(); r = urllib.request.Request(f"http://{held['address']}/v1/{path}", None if body is None else json.dumps(body).encode(), {"Content-Type": "application/json", "Authorization": "Bearer " + held.get("token", "")})
+    with urllib.request.urlopen(r, timeout=400) as a: return json.loads(a.read() or "null")
+def local(): return next(m for m in calcifer("machines")["machines"] if m["name"] == "local").get("status") or {}
+def doing(): return "; ".join(f"{a['kind']} {a.get('display_label') or a['subject']} {a.get('bytes_done', 0) / 1e9:.1f} of {a.get('bytes_total', 0) / 1e9:.1f} GB" for a in local().get("activity") or [])
+def held(): return {m["repository"]: round(m["total_bytes"] / 1e9, 1) for m in local().get("models") or [] if m["total_bytes"] > 5e7}
+def box(name, tool, prompt): run("apply", "-f", "-", stdin=json.dumps({name: {"kind": "image", "rewriter": "off", tool: {"prompt": prompt}}}))
+def runs(): return (json.loads(run("run", "ls", "--all", "--limit", "0", "--json") or "{}")).get("runs") or []
+def side(which):
+    """A home, a Calcifer, a store and a project of its own for each of the two."""
+    global cozy, proj, HOME; HOME = f"/home/person/{which}"; env["HOME"] = HOME; Path(HOME, ".cozy").mkdir(parents=True, exist_ok=True); Path(HOME, ".cozy/config.toml").write_text('[machine]\nvisible_devices = "0"\n'); cozy = f"/srv/way/cozy-{which}"; proj = out / f"harbour-{which}"
+    run("new", proj, "--unencrypted", "--no-open", "--json", cwd=None); run("machine", "use", "local"); say(f"== A. {which}:", run("--version").strip(), "| what runs:", os.readlink(f"/proc/{holder()['pid']}/exe"), f"| {free():.1f} GB free")
+    if which == "mine": run("config", "set", "machine.models_budget", "500GB")
+    t = time.time(); k = calcifer("sidecars/provision", {}); say("  kernels:", k.get("status"), f"{time.time() - t:.0f} s"); box("sea", TOOL, "a wooden sailing boat leaves the harbour at dawn, gulls over its mast"); box("wide", WIDE, "a wide view of the harbour at dawn")
+def stop():
+    try: pid = holder()["pid"]; os.kill(pid, signal.SIGTERM)
+    except Exception as e: return say("nothing to stop", e)
+    for _ in range(100):
+        try: os.kill(pid, 0); time.sleep(.2)
+        except ProcessLookupError: return
+    os.kill(pid, signal.SIGKILL)
+
+def taken(): return sum(f.stat().st_blocks for f in Path(HOME).rglob("*") if f.is_file() and ("/blobs/" in str(f) or "/tmp/partial-" in str(f))) * 512 / 1e9
+def card(): return subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader"], capture_output=True, text=True).stdout.strip()
+def render(name, seed):
+    t = time.time(); p = subprocess.Popen([cozy, "render", name, "--seed", str(seed), "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+    try: got = p.communicate(timeout=max(20, min(400, left() - 20)))
+    except subprocess.TimeoutExpired: p.kill(); got = p.communicate(); say(f"!! {name} seed {seed}: not over in time; doing: {doing()}")
+    o = subprocess.CompletedProcess([], p.returncode, *got); took = time.time() - t; r = (runs() or [{}])[0]
+    files = sorted((proj / "files").glob("*.*"), key=lambda f: f.stat().st_mtime); digest = hashlib.sha256(files[-1].read_bytes()).hexdigest()[:12] if files and not o.returncode else "-"
+    say(f"  {name} seed {seed}: exit {o.returncode}, {took:.1f} s, run {r.get('execution_ms') or r.get('duration_ms') or '?'} ms, {digest}, card {card()}, {taken():.1f} GB of models"); return o, took, digest
+def words(o): return re.sub(r"\s+", " ", (o.stdout + o.stderr))[-900:]
+seen = {}
+for which in ("rc", "mine"):
+    side(which); seen[which] = [render(name, seed)[1:] for name, seed in (("sea", 1), ("sea", 2), ("wide", 1), ("sea", 3), ("wide", 2), ("sea", 4))]
+    if which == "rc": stop()
+for (a, b), what in zip(zip(seen["rc"], seen["mine"]), ("sea 1", "sea 2", "wide 1", "sea 3", "wide 2", "sea 4")): say(f"A. {what}: rc {a[0]:.1f} s, mine {b[0]:.1f} s,", "the same picture" if a[1] == b[1] and a[1] != "-" else f"ANOTHER picture {a[1]} {b[1]}")
+have = held(); say("== B. held:", have, f"{taken():.1f} GB")
+flux = sum(v for k, v in have.items() if "flux" in k or "klein" in k); rest = taken() - flux; budget = int(taken() - min(flux, rest) / 2); say(f"flux and its own {flux:.1f}, the rest {rest:.1f}: the budget is {budget} GB")
+o, *_ = render("wide", 3); run("model", "uninstall", next(k for k in have if "flux-3" in k)); say("  FLUX.3 removed:", held(), f"{taken():.1f} GB"); run("config", "set", "machine.models_budget", f"{budget}GB"); time.sleep(4)
+for name, other in (("sea", "wide"), ("wide", "sea")):
+    before = held(); say(f"  {name} needs what {other} takes; loaded now: {card()}"); o, took, digest = render(name, 5); after = held(); say("   ", words(o)); say("    gone by themselves:", sorted(set(before) - set(after)), "| here:", after, f"| {taken():.1f} GB, within {budget}:", "PASS" if taken() <= budget + .5 else "FAIL", "| made:", "PASS" if digest != "-" else "FAIL", "| went:", "PASS" if set(before) - set(after) else "FAIL")
+    say("    said:", [(a.get("kind"), a.get("display_label") or a.get("subject")) for a in local().get("finished") or []][:6])
+run("config", "set", "machine.models_budget", "5GB"); time.sleep(4)
+p = subprocess.Popen([cozy, "render", "sea", "--seed", "7", "--on", "local"], cwd=proj, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT); time.sleep(15); p.kill(); text = re.sub(r"\s+", " ", p.communicate()[0]); say("  with 5 GB:", text[-900:]); say("    says what's missing:", "PASS" if "more than the 5 GB that Cozy's models may use here" in text else "FAIL")
+for log in Path(HOME, ".cozy").rglob("*.log*"):
+    for line in log.read_text(errors="replace").splitlines():
+        if any(w in line for w in ("let go of", "a download may take", "room check", "panicked")): say("LOG", line[:260])
+stop(); say("ALL DONE")
