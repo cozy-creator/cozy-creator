@@ -23,7 +23,7 @@ check("a script stops and names the command", o.code != 0 and "cozy config set m
 say(said(h.cozy("config", "set", "machine.models_budget", "60GB"))); s.box("boat"); s.render(); words, b = asks("boat", 90); b and b.click(); n = len(s.runs())
 over(n + 1); before = gone(); say("here", {k: round(v["total_bytes"] / 1e9, 1) for k, v in held(h).items()}, f"{before:.1f} GB", s.runs()[:3])
 s.box("far"); s.render(); words, b = asks("far", 180); say(f"{gone():.1f} GB", s.runs()[:4])
-check("a model from Hugging Face is asked for", re.search(r"Download (8|7\.\d|\d\d)", words), words); check("nothing of it came before the word", gone() < before + 0.3, f"{gone():.1f} GB after {before:.1f}")
+check("a model from Hugging Face is asked for", re.search(r"Download (8|7\.\d|\d\d)", words), words); check("and named", "FLUX.2 Klein" in words, words); check("nothing of it came before the word", gone() < before + 0.3, f"{gone():.1f} GB after {before:.1f}")
 if b:
     ran_before = len(s.runs()); b.click(); over(ran_before + 1, 600); time.sleep(3); say("after the word", s.says(), s.runs()[:4], f"{gone():.1f} GB")
     again, _ = asks("far-again", 15); check("one word is enough", not again, again)

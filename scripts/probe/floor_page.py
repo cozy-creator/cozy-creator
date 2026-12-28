@@ -15,7 +15,7 @@ class Page:
         s.h.cozy("config", "set", "machine.store", s.vol.at / "store"); s.vol.leave(free); s.h.start(); s.p = Project(s.h, "harbour", True); s.p.cozy("machine", "use", "local")
         for name, box in boxes.items(): o = subprocess.run([s.h.binary, "apply", "-f", "-"], cwd=s.p.dir, env=s.h.env(), input=json.dumps({name: box}), text=True, capture_output=True); say(name, o.returncode, (o.stdout + o.stderr)[-120:].strip())
         s.pw = sync_playwright().start(); s.chrome = s.pw.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]); s.page = s.chrome.new_page(viewport={"width": 1440, "height": 900})
-        s.page.on("console", lambda m: m.type == "error" and s.errors.append(m.text[:300])); s.page.on("response", lambda r: r.status >= 500 and s.bad.append((r.status, r.url)))
+        s.page.on("console", lambda m: m.type == "error" and s.errors.append(m.text[:300])); s.page.on("response", lambda r: r.status >= 500 and s.bad.append((r.status, r.url)) or 400 <= r.status < 500 and say("4xx", r.status, r.url, r.text()[:200] if "/v1/" in r.url else ""))
         s.page.goto(s.p.cozy("open", "--json").json()["url"]); s.page.locator(".canvas-root").wait_for(timeout=30000); s.base = s.page.url.split("?")[0].rstrip("/")
     def box(s, name):
         s.page.goto(f"{s.base}/nodes/{name}", timeout=120000)
