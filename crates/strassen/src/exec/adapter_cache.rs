@@ -378,7 +378,12 @@ impl BakedWeightCache {
             inner.remove_key(&oldest);
             inner.stats.evictions = inner.stats.evictions.saturating_add(1);
         }
-        gone(&inner)
+        let gave = gone(&inner);
+        drop(inner);
+        if gave > 0 {
+            platform::heap::give_back();
+        }
+        gave
     }
 
     pub fn get(&self, key: &BakedWeightKey) -> Option<Arc<Vec<u8>>> {
