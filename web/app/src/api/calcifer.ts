@@ -860,11 +860,6 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
- * `POST /v1/projects/{id}/leftovers/delete`: these of them, by their sha256, for good. Answered with the `Leftovers` that went.
- */
-export type DeleteLeftovers = { files: Array<string>, };
-
-/**
  * A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and
  * the release it says it is (`cozy --version`), when it says one.
  */

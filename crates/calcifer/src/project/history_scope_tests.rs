@@ -876,3 +876,25 @@ async fn canvas_undo_keeps_a_chats_box_that_got_a_take_since() {
         }
     }
 }
+
+/// A box added after another, which moves aside for it, and written in: its Undo is refused, and what it moved stays moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redo_after_a_refused_step_leaves_the_canvas_as_it_was() {
+    let root = tempfile::tempdir().unwrap();
+    let (_api, project, page) = moved_note(root.path()).await;
+    let at = |x: f64, y: f64| json!({ "x": x, "y": y, "w": 240.0 });
+    let _: AssetMade = page.post_json("assets", json!({ "name": "Photo", "kind": "image", "tool": "cozy/auto", "at": at(260.0, 50.0), "moves": { "Note": at(260.0, -148.0) } })).await;
+    page.patch_json("assets/Photo", json!({ "fields": { "prompt": "a kettle" } })).await;
+    let places = || project.folder.canvas().unwrap().iter().map(|(key, row)| (key.clone(), row.card.x, row.card.y)).collect::<Vec<_>>();
+    let before = places();
+    assert_eq!(project.folder.canvas().unwrap()[&name_key("Note")].card.y, -148.0);
+    assert_eq!(page.step_raw("undo", canvas()).await.0, reqwest::StatusCode::CONFLICT);
+    for _ in 0..2 {
+        page.step("undo", canvas()).await;
+        page.step("undo", canvas()).await;
+        assert!(!is_there(&project, "Note") && is_there(&project, "Photo"));
+        page.step("redo", canvas()).await;
+        page.step("redo", canvas()).await;
+        assert_eq!(places(), before);
+    }
+}

@@ -1320,9 +1320,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         _ => (false, 1),
     };
     let mut offers = vec![];
-    // A machine the run names that has no GPU, where nothing measured says it runs without one: it goes there, warned, as asked (the
-    // release session, 11-18: fix, don't refuse); the refusal is placement's, for a run naming none.
-    let mut named_gpuless = false;
     // Placed among machines here rather than named: one of several.
     let placed = set.len() > 1;
     // One machine is quoted too, for its disk's room (cl-1175): a run whose weights it has no room for never starts to download them.
@@ -1330,7 +1327,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
     match &resolved {
         Resolved::Release { .. } if set.len() > 1 || estimates || one => {
             let (chosen, offered, said, weighed) = crate::project::run_on(api, &set, &hub, &resolved.package(), &callable.name, input.as_ref(), &submit.spec.models, cost, several, gpus, needs_gpu, encrypted.then_some(&submit.spec.inputs[..]), ask.priority, count, !estimates, &preferred_machines).await;
-            named_gpuless = !ask.on.is_empty() && matches!(&chosen, Err(e) if e.code == "machine_no_gpu");
             // Why a machine quoted nothing is an estimate's answer; a run goes to the one that finishes soonest, and says nothing of the others.
             if estimates {
                 notes.extend(said.into_iter().map(|message| Note { level: NoteLevel::Info, message }));
@@ -1346,10 +1342,10 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             }
             // None of them can run it (no room for its weights; no GPU, and nothing measured says it runs without one;
             // or fewer GPUs in service than explicitly asked): refused before anything downloads, with the rental its asker may choose instead.
+            // So is a run that names its machine: no model runs on a CPU, and it would say so only after its download (cr-760).
             if let Err(e) = &chosen
                 && matches!(e.code.as_str(), "machine_disk_full" | "machine_no_gpu" | api::estimate::INSUFFICIENT_GPUS | api::estimate::MEMORY_SMALL)
                 && !estimates
-                && !named_gpuless
             {
                 return Err(e.clone().next(format!("cozy run {} … --on new:<card>", ask.target)).next("cozy machine rent"));
             }
@@ -1361,7 +1357,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                         chosen
                     }
                     // An estimate shows each machine's refusal; a run nothing can take is refused, naming them.
-                    Err(_) if estimates || named_gpuless => on,
+                    Err(_) if estimates => on,
                     Err(e) => return Err(e),
                 };
                 // Held for a machine on its way that finishes it sooner, it says so (cl-915).
@@ -1430,13 +1426,6 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         let offer = offers.first().and_then(|offers| offers.iter().find(|offer| offer.machine == submit.on));
         let ms = offer.and_then(|offer| Some(offer.finish_at_ms? - offer.start_at_ms?));
         notes.extend(ms.map(|ms| Note { level: NoteLevel::Info, message: format!("The whole shot takes {}.", crate::project::fit::takes(api, &submit.on, ms)) }));
-    }
-    // What its machines quoted placed it by what says it runs there (cl-1279); local code, which none quotes, and a machine named
-    // for it, go where named, warned.
-    if (offers.is_empty() || named_gpuless)
-        && let Some(warning) = gpuless(api, &submit.on, gpu, &named).await.filter(|_| ask.warm.is_none())
-    {
-        notes.push(Note { level: NoteLevel::Warning, message: warning });
     }
     // A GPU this computer would run it poorly on, said as a render's box says it, never asked (cl-897).
     if submit.on.is_local() && gpu && ask.warm.is_none() {
@@ -1993,25 +1982,6 @@ pub(crate) async fn cancel_prefetch(
         Json(api::calcifer::PrefetchCanceled { machines: cleared }),
     )
         .into_response())
-}
-
-/// Warns that a GPU function sent to a ready machine with no supported GPU (an NVIDIA GPU, or an
-/// Apple Silicon Mac's own) runs on its CPU, slowly, or is refused there, and how to rent one.
-async fn gpuless(api: &Api, on: &On, gpu: bool, target: &str) -> Option<String> {
-    let On::Machine(name) = on else { return None };
-    if !gpu {
-        return None;
-    }
-    // What its open Status stream last said, else asked now (cl-1172: a round trip a GPU run).
-    let gpuless = match api.machines.named(name).ok().flatten().and_then(|row| api.machines.live_frame(&row.name)) {
-        Some(frame) => frame.node.phase == v1::NodePhase::Ready && frame.gpus.is_empty(),
-        None => api.machines.show(name).await.ok()?.status.is_some_and(|s| s.node.phase == v1::NodePhase::Ready && s.gpus.is_empty()),
-    };
-    gpuless.then(|| {
-        format!(
-            "{name} has no supported GPU, so {target} runs on its CPU: slowly, or not at all if it loads a model. Rent a GPU to run it properly."
-        )
-    })
 }
 
 /// The function `asked` names: exact, else the one name equal with `-` as `_`.
@@ -3361,10 +3331,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// Files of a shot whose take is gone, as an older Cozy left them, are listed and go only as somebody asks. What a take still uses isn't
-    /// among them, nor what a person added, renamed, moved or changed.
+    /// A shot's take is gone and its files stay, as a box that lost what it made has them (cl-1873), or an older Cozy left them. They are listed,
+    /// and asked to delete them, Cozy refuses: each is still there. What a take uses isn't listed, nor what a person added, renamed or moved.
     #[test]
-    fn leftover_files_are_named_and_go_when_asked() {
+    fn leftover_files_are_named_and_none_goes() {
         deep(async {
             let dir = tempfile::tempdir().unwrap();
             let shot = Shooting::begun_by(dir.path(), false, true, &[]).await;
@@ -3397,13 +3367,16 @@ pub(crate) mod tests {
             let named = |texts: &[&str]| texts.iter().map(|text| Shooting::hash(text)).collect::<std::collections::BTreeSet<_>>();
             assert_eq!(hashes(&listed), named(&["film 5", "latents 3", "latents 4", "latents 5"]));
             assert_eq!(listed.bytes, 6 + 3 * 9);
-            // One is left out, and one it never listed is asked for.
-            let asked: Vec<_> = named(&["film 5", "latents 3", "latents 4", "latents 1"]).into_iter().collect();
-            let gone = http.post(format!("{at}/delete")).header("idempotency-key", "leftovers").json(&serde_json::json!({"files": asked})).send().await.unwrap();
-            assert!(gone.status().is_success(), "{}", gone.text().await.unwrap());
-            assert_eq!(hashes(&gone.json().await.unwrap()), named(&["film 5", "latents 4"]));
-            assert_eq!(traces(&files, &files, &["film 5", "latents 4"]), []);
-            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X"), (of("latents 5"), "latents 5")] {
+            let asked: Vec<_> = hashes(&listed).into_iter().collect();
+            for (key, at, body) in [("delete", format!("{at}/delete"), serde_json::json!({"files": asked})), ("reclaim", at.replace("/leftovers", "/reclaim"), serde_json::json!({"yes": true}))] {
+                let refused = http.post(&at).header("idempotency-key", key).json(&body).send().await.unwrap();
+                assert_eq!(refused.status(), 409, "{at}");
+                assert_eq!(refused.json::<serde_json::Value>().await.unwrap()["error"]["code"], "leftovers_kept", "{at}");
+            }
+            assert_eq!(left().await, listed);
+            for (path, bytes) in [(files.join("mine.txt"), "my own"), (files.join("kept.bin"), "latents 1"), (files.join("mine").join("kept.bin"), "latents 2"), (changed, "latents X")]
+                .into_iter().chain(["film 5", "latents 4", "latents 5"].map(|bytes| (of(bytes), bytes)))
+            {
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
             }
             shot.api.down().await.unwrap();
@@ -4164,6 +4137,32 @@ pub(crate) mod tests {
             let refused = super::priced(&api, ask(20)).await.map(drop).unwrap_err();
             assert_eq!((refused.code.as_str(), refused.message.as_str()), ("invalid_request", "up to 12 seconds"));
             assert_ne!(super::priced(&api, ask(6)).await.map(drop).map_err(|refused| refused.code.clone()), Err("invalid_request".into()));
+            api.down().await.unwrap();
+        });
+    }
+
+    /// cr-760: a run that named a machine without a GPU downloaded its model there, and only then heard that it needs one.
+    #[test]
+    fn a_run_that_names_a_machine_without_a_gpu_is_refused() {
+        use api::machine as v1;
+        deep(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (api, _, id) = film_of(offline(dir.path()), dir.path()).await;
+            crate::project::files_room_tests::rental(&api, "bare", 1, Some(1 << 40));
+            let with_a_card = api.machines.live_frame("bare").unwrap();
+            for (target, input) in [("qwen3/ask", serde_json::json!({"prompt": "Hi"})), ("flux.3-klein/image", serde_json::json!({"prompt": "A cat"}))] {
+                let ask = RunRequest {
+                    target: target.into(), on: vec![super::On::Machine("bare".into())], project: Some(id.clone()), no_enhance: true,
+                    input: input.as_object().cloned(), ..Default::default()
+                };
+                let mut code = async |frame: &v1::StatusFrame| {
+                    api.machines.stream_test_frame("bare", frame.clone());
+                    super::prepare(&api, target, &ask, super::For::Run).await.map(drop).map_err(|refused| (refused.code.clone(), refused.message.clone()))
+                };
+                let refused = code(&v1::StatusFrame { gpus: vec![], serving_gpus: 0, ..with_a_card.clone() }).await.unwrap_err();
+                assert_eq!((refused.0.as_str(), refused.1.as_str()), ("machine_no_gpu", "bare has no GPU, and this needs one: run it on a new rental."), "{target}");
+                assert_eq!(code(&with_a_card).await, Ok(()), "{target}");
+            }
             api.down().await.unwrap();
         });
     }

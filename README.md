@@ -147,7 +147,7 @@ A project is a folder with a database, `project.db`, and its files. You work on 
 | Command | What it does |
 |---|---|
 | `cozy get` | Lists the project's boxes, one a line |
-| `cozy get shot_2 > shot_2.yaml` | Writes one box with all its fields into a file |
+| `cozy get shot_2 -o shot_2.yaml` | Writes one box with all its fields into a file |
 | `cozy diff -f shot_2.yaml` | Shows what your changes would do; writes nothing |
 | `cozy apply -f shot_2.yaml` | Merges them in; Undo in the browser takes them back |
 | `cozy render shot_2` | Renders it |
