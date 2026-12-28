@@ -186,6 +186,27 @@ impl Here {
             Err(e) => warn!(run = %self.id, "{message}: unrecorded: {e}"),
         }
     }
+
+    /// `work` of the run, which can be stopped at `row` while it lasts: the run is canceled then as anywhere, and Err says so. What follows
+    /// `work` never begins then, also if both came at the same moment.
+    pub(crate) async fn stopped_at<T>(&self, row: &doing::Listed<&Calcifer>, work: impl Future<Output = Result<T, ::api::error::Error>>) -> Result<T, ::api::error::Error> {
+        tokio::pin!(work);
+        let done = tokio::select! {
+            biased;
+            () = row.stopped() => None,
+            done = &mut work => Some(done),
+        };
+        if !row.asked() && let Some(done) = done {
+            return done;
+        }
+        match self.calcifer.cancel(&self.id) {
+            Ok(_) => Err(::api::error::Error::new(::api::error::Kind::Conflict, "canceled", "canceled")),
+            Err(e) => {
+                self.say(&format!("It couldn't be canceled: {e}"));
+                match done { Some(done) => done, None => work.await }
+            }
+        }
+    }
 }
 
 /// A turn to write one object to one machine, and the number of the run whose turn it is.
