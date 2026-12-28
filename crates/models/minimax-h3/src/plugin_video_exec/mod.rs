@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use cozy_model_catalog::models::minimax_h3::VideoCompositeMode;
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionBackend, InferenceProfile};
+use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet};
 use strassen::prelude::*;
 use strassen::{Error, Result};
 use strassen_media::fit::{FrameFit, cover_within_aspect};
@@ -2491,6 +2491,10 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
         .host_resource::<H3RequestAdapterBundle>(H3_ADAPTER_BUNDLE_RESOURCE_KEY)
         .map(|a| (*a).clone())
         .unwrap_or_default();
+    let unused_lora = match (&adapters.pdd8_heads, req.host_resource::<LoraSet>(strassen_model::LORAS_RESOURCE_KEY)) {
+        (Some(_), Some(loras)) => adapters::turbo_leaves_out(&loras)?,
+        _ => None,
+    };
 
     let attn_policy = req.attention_policy(AttentionPolicyRequest::Sparse {
         schedule: if turbo {
@@ -2724,6 +2728,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
                             .await?;
                         let mut out_warnings = local.h3_req.warnings.clone();
                         out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        out_warnings.extend(unused_lora.clone());
                         Ok(MinimaxH3ExecOutput {
                             raw_rgb8_frames: Some(raw_rgb8),
                             has_audio: false,
@@ -2768,6 +2773,7 @@ async fn execute_minimax_h3_with_request<'a, 'r>(
 
                         let mut out_warnings = local.h3_req.warnings.clone();
                         out_warnings.extend(local.post_meta.retake_warnings.iter().cloned());
+                        out_warnings.extend(unused_lora.clone());
                         out_warnings.extend(decoded.composite_warning);
                         out_warnings.extend(decoded.sound_warning);
 
@@ -2874,6 +2880,7 @@ pub fn emit_minimax_h3_video_on_request(
         .collect();
 
     let mut output_meta = BTreeMap::from([("seed".into(), json!(out.seed))]);
+    if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
     if let Some(ov) = out.override_output_meta {
         output_meta.extend(ov);
     } else {
@@ -2892,7 +2899,6 @@ pub fn emit_minimax_h3_video_on_request(
         if let Some(mode) = out.plate_mode { output_meta.insert("plate".into(), json!(mode)); }
         if let Some(receipt) = out.plate_adapter { output_meta.insert("plate_adapter".into(), receipt); }
         if !out.adapter_names.is_empty() { output_meta.insert("adapters".into(), json!(out.adapter_names)); }
-        if !out.warnings.is_empty() { output_meta.insert("warnings".into(), json!(out.warnings)); }
         if let Some(res) = out.upscale_resolution { output_meta.insert("resolution".into(), json!(res)); }
         if let Some(st) = out.upscale_strength { output_meta.insert("denoise".into(), json!(st)); }
         if out.composite != VideoCompositeMode::Off {

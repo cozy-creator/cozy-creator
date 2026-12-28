@@ -694,6 +694,38 @@ fn a_trunk_with_adaln_weights_and_tables_computes_turbos_modulation_from_the_wei
     }
 }
 
+/// Through a run's own request: Turbo never reads the model's output layers, so a run says what it left out of a LoRA.
+#[test]
+fn a_loras_output_layers_are_left_out_under_turbo_and_the_run_says_so() {
+    use strassen::SmArch;
+    use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::engine::Engine;
+
+    let store = Arc::new(CheckpointWeightStore::new());
+    for module in ["proj_in", "proj_out", "audio_proj_out"] {
+        store.insert_f32("model", &format!("{module}.weight"), [2, 2], &[0.0; 4]).unwrap();
+    }
+    let mut host = strassen_model::HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store).unwrap().with_default_slot("model");
+    let mut harness = strassen_model::LocalRunHarness::new();
+    let mut said = |loras: &[&[&str]]| {
+        let layer = |m: &&str| LoraLayerDelta::new(*m, 2, 2, 1, 1.0, vec![1.0; 2], vec![1.0; 2], None, LoraFormat::StandardLora).unwrap();
+        let set = loras.iter().enumerate().fold(LoraSet::empty(), |set, (i, modules)| {
+            set.with_adapter(LoraAdapter::from_layers(format!("lora {i}"), LoraFormat::StandardLora, 1.0, modules.iter().map(layer).collect()))
+        });
+        let mut env = harness.env().with_loras(Arc::new(set));
+        host.run_request(&mut env, 1, |req| {
+            Box::pin(async move { super::adapters::turbo_leaves_out(&req.host_resource::<LoraSet>(strassen_model::LORAS_RESOURCE_KEY).unwrap()) })
+        })
+    };
+    assert_eq!(said(&[]).unwrap(), None);
+    assert_eq!(said(&[&["proj_in"]]).unwrap(), None);
+    for loras in [&[&["proj_in", "proj_out"][..]][..], &[&["proj_in"], &["proj_in", "audio_proj_out"]]] {
+        assert!(said(loras).unwrap().unwrap().contains("output layers was left out"));
+    }
+    let refused = said(&[&["proj_in"], &["proj_out", "audio_proj_out"]]).unwrap_err().to_string();
+    assert!(refused.contains("Turn Turbo off"), "{refused}");
+}
+
 #[test]
 fn bound_h3_plate_push_strips_plate_prefixes_for_tensors_and_module_alphas() {
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};

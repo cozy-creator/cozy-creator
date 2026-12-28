@@ -8,14 +8,7 @@ use strassen::author::{AuthorError, MemoryWeightResolver, WeightSlot};
 use strassen::exec::WeightEncoding;
 use strassen::prelude::{DType, Layout, Ops, TensorDesc};
 use strassen::{Error, Result};
-
-macro_rules! ensure_cfg {
-    ($cond:expr, $($arg:tt)+) => {
-        if !($cond) {
-            return Err(Error::Config(format!($($arg)+)));
-        }
-    };
-}
+use strassen_model::{ensure_cfg, parse_v2_component_config};
 
 /// Default single-component checkpoint namespace (`file.safetensors:model`).
 pub const COMPONENT_NAME: &str = "model";
@@ -406,20 +399,9 @@ impl BiRefNetConfig {
     /// canonical typed `config` JSON, verifying via graph recording that every required eval
     /// tensor is present with matching shape.
     pub fn from_config(component: &tensorfs::format::Component) -> Result<Self> {
-        ensure_cfg!(
-            !component.config.is_empty(),
-            "BiRefNet component {:?} has empty config; {}",
-            component.name,
-            tensorfs::format::V2_REQUIRED_ERROR
-        );
-        let cfg: Self = component.config_as().map_err(|e| {
-            Error::Config(format!(
-                "invalid BiRefNetConfig in cozytensors/2 component {:?}: {e}",
-                component.name
-            ))
-        })?;
-        cfg.validate()?;
-        cfg.validate_component_weights(component)?;
-        Ok(cfg)
+        parse_v2_component_config(component, |cfg: &mut Self| {
+            cfg.validate()?;
+            cfg.validate_component_weights(component)
+        })
     }
 }
