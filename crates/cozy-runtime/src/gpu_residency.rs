@@ -1713,6 +1713,9 @@ mod tests {
             let by_a_clip = video(81_156).with_reference_tokens(43_410).with_sol_steps(true).with_tables_bytes(17 * 50 * 6 * 5376 * 2);
             assert!(refused(admit_as(lane, Sol, 6, by_a_clip)) && admit_as(lane, Sol, 12, by_a_clip).is_ok());
         }
+        // 15 s from text ran in 4 bits with 12 GiB (#6356).
+        let from_text = video(109_190).with_sol_steps(true).with_tables_bytes(3 * 50 * 6 * 5376 * 2);
+        assert!(admit_as(QuantLane::Nvfp4, Sol, 12, from_text).is_ok());
         // On several it stays whole, and in 16 bits needs less, whoever chose it.
         let on_two = |copies| estimate_invoke_activation_working_set(Some(video(90_000).with_sol_steps(true)), 5376, 0, 2, copies, QuantLane::Int8ConvRot).1;
         assert!(on_two(AttentionCopies::None) < on_two(EightBit) && on_two(EightBit) < on_two(Sol));
