@@ -30,7 +30,7 @@ use crate::author::text::{EncodedHostOutput, TextEncode, TextEncoderRole};
 use crate::exec::GraphFingerprint;
 use crate::exec::TapSink;
 use crate::exec::executor::ExecError;
-use crate::exec::expert_slots::{ExpertFitted, SlotLayers};
+use crate::exec::expert_slots::{ExpertFitted, Reads, SlotLayers};
 use crate::exec::graph::{DType, OpGraph, TensorDesc, ValId};
 use crate::exec::kv_cache::{
     KvCacheConfig, KvCacheStats, KvExecContext, KvLayerInfo, KvTier, TieredKvStore,
@@ -1553,8 +1553,8 @@ impl RequestHost for SessionRequestHost<'_> {
         self.session.expert_slots(slot)
     }
 
-    fn expert_fit(&self, step: GraphFingerprint) -> ExpertFitted {
-        self.session.expert_fitted(step)
+    fn expert_fit(&mut self, step: GraphFingerprint, reads: Reads) -> ExpertFitted {
+        self.session.expert_fitted(step, reads)
     }
 
     fn fewer_expert_slots(&mut self, err: &AuthorError) -> bool {
