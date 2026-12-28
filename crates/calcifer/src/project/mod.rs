@@ -1863,7 +1863,13 @@ fn walk_under(api: &Arc<Api>, project: &Arc<Project>, walking: &mut bool) {
         };
         drop(access);
         let following = following(&api, &walk.project, active);
-        if let Err(error) = walk.go(&following).await {
+        // A panic of its own ends it as an error does (cl-1830): what it still owes stays for the next walk, and the project goes on.
+        let went = std::panic::AssertUnwindSafe(walk.go(&following)).catch_unwind().await.unwrap_or_else(|_| {
+            *walk.project.walker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Walker::default();
+            walk.project.walker.clear_poison();
+            Err(Error::internal("walk_panicked", "Cozy made a mistake of its own and stopped rendering this project.").remedy("Press Render to go on."))
+        });
+        if let Err(error) = went {
             walk.measure_at_end();
             // The gate, then `walking`, then the writer: its read first, so the board it writes under `walking` is granted beside it.
             // Refused (a lock closing the project), the end goes on, its writes refused at once.
@@ -2322,8 +2328,9 @@ impl Project {
             for (key, pending) in lock.pending.iter().filter(|(_, pending)| pending.ask == ask.id) {
                 let job = pending.job_of(key);
                 if graph.id(job).is_none() {
-                    let node = reading.doc.find(&pending.asset).map(|i| reading.nodes[i].clone()).unwrap_or_default();
-                    graph.adopt(&ask.id, job, &pending.asset, &node, pending.approve());
+                    let at = reading.doc.find(&pending.asset);
+                    let node = at.map(|i| reading.nodes[i].clone()).unwrap_or_default();
+                    graph.adopt(&ask.id, job, &pending.asset, at, &node, pending.approve());
                 }
             }
             graph.add(&ask.id, &mut Now { reading, lock }, &asked_of(ask));

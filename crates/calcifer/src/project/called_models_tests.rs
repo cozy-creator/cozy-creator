@@ -258,6 +258,85 @@ fn a_render_whose_rental_never_came_waits_as_before() {
     });
 }
 
+/// Cozy is closed, and the rental that a render was sent to ends. Once the project is open again the render comes back, its box says why, and
+/// it's sent once there's room (cl-1830).
+#[test]
+fn a_render_whose_rental_ended_while_cozy_was_closed_comes_back() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        makes(&api, &project, "Boat", "p-h3-image/generate").await;
+        project.folder.set_machines(&["full".into()]).unwrap();
+        rental(&api, "gone", 2, Some(1 << 40));
+        renders(&api, &project, json!({"names": ["Boat"], "on": ["gone"], "no_enhance": true})).await;
+        let sent = async { while !project.folder.walk_now().unwrap().pending.values().any(|sent| sent.run > 0) { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), sent).await.expect("it isn't sent");
+        let dir = project.folder.dir.clone();
+        api.down().await.unwrap();
+        drop((api, project));
+
+        let api = build_test_api(root.path());
+        // One that Cozy didn't know as it started, or it would be asked how it is.
+        rental(&api, "full", 3, Some(1 << 40));
+        free_on(&api, "full", 52);
+        // Nobody ever reached it: it has an address here only so that the render was sent.
+        let state = rusqlite::Connection::open(api.machines.hubs.home().calcifer().join("state.db")).unwrap();
+        assert_eq!(state.execute("UPDATE machines SET served = 0 WHERE name = 'gone'", []).unwrap(), 1);
+        api.calcifer.machine_ended("gone", "no rtx-a4000 x1 is on sale from any provider").unwrap();
+        let project = api.projects.open(&api, &dir).unwrap();
+        let store = super::journal::RunOwner::of(&project, &api.calcifer).store().unwrap();
+        api.calcifer.attach_project(&store).unwrap();
+        super::take_up(&api, &store).unwrap();
+        let looks = tokio::spawn(api.machines.clone().place_runs());
+        let line = || super::queue(&project, &project.folder.walk_now().unwrap()).into_iter().find(|row| row.name == "Boat")
+            .and_then(|row| row.no_machine.map(|held| held.line).or_else(|| Some(row.no_room?.missed?.line)));
+        let back = async { while line().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } };
+        if tokio::time::timeout(Duration::from_secs(60), back).await.is_err() {
+            let rows = store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0;
+            let rows: Vec<_> = rows.into_iter().map(|run| (run.target, run.machine, run.state, run.reason)).collect();
+            panic!("it isn't back: {rows:?}, {:?}", super::queue(&project, &project.folder.walk_now().unwrap()))
+        }
+        assert!(line().unwrap().starts_with("The new rental didn't come up: no rtx-a4000 x1 is on sale from any provider."), "{:?}", line());
+        free_on(&api, "full", 60);
+        let goes_on = async { while !store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.iter().any(|run| run.machine.as_deref() == Some("full")) { tokio::time::sleep(Duration::from_millis(20)).await } };
+        tokio::time::timeout(Duration::from_secs(60), goes_on).await.expect("it isn't sent again");
+        looks.abort();
+        api.down().await.unwrap();
+    });
+}
+
+/// A panic in a project's walk ends that walk, and not the project (cl-1830): it's said, and the next render goes, with what the walk owed.
+#[test]
+fn a_walk_that_panics_ends_and_its_project_goes_on() {
+    deep(async {
+        let root = tempfile::tempdir().unwrap();
+        let (api, project) = room_for_10(root.path()).await;
+        free(&api, 52);
+        for name in ["Boat", "Buoy"] { makes(&api, &project, name, "p-h3-image/generate").await; }
+        project.folder.set_machines(&["rental".into()]).unwrap();
+        renders(&api, &project, json!({"names": ["Boat"], "on": [], "no_enhance": true})).await;
+        soon(async { while held(&project).is_empty() { tokio::time::sleep(Duration::from_millis(20)).await } }).await;
+
+        let ask = project.folder.walk_now().unwrap().walk.asks[0].id.clone();
+        {
+            let mut walker = project.walker.lock().unwrap();
+            let id = walker.graph.adopt(&ask, "of a box that isn't there", "Boat", Some(1_000), &Default::default(), false);
+            assert!(walker.graph.put_back(id));
+        }
+        free(&api, 60);
+        let ended = || project.jobs.board().ended.and_then(|ended| ended.error);
+        tokio::time::timeout(Duration::from_secs(60), async { while ended().is_none() { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("it goes on as if nothing were");
+        assert_eq!(ended().unwrap().code, "walk_panicked");
+        assert!(!*project.walking.lock().unwrap() && project.walker.lock().is_ok());
+
+        renders(&api, &project, json!({"names": ["Buoy"], "on": [], "no_enhance": true})).await;
+        let store = api.projects.store(&api, &project.id).await.unwrap();
+        let sent = || store.runs(&crate::store::RunFilter { limit: 9, ..Default::default() }).unwrap().0.len();
+        tokio::time::timeout(Duration::from_secs(60), async { while sent() < 2 { tokio::time::sleep(Duration::from_millis(20)).await } }).await.expect("the two aren't sent");
+        api.down().await.unwrap();
+    });
+}
+
 /// A prompt's rewrite that is lost again and again isn't asked without end (cl-1799). Its machine stays, and only its engine starts anew each
 /// time: the render goes on with the prompt as it was typed. It comes back though no rental failed to come: the render ends, and says why.
 #[test]
@@ -400,10 +479,14 @@ fn held(project: &Project) -> Vec<String> {
 
 /// The rental has `free` GB of its disk free, and 50 of them stay free.
 fn free(api: &Api, free: u64) {
-    let mut frame = api.machines.frame("rental").unwrap();
-    frame.node.worker_id = "rental's".into();
+    free_on(api, "rental", free);
+}
+
+fn free_on(api: &Api, name: &str, free: u64) {
+    let mut frame = api.machines.frame(name).unwrap();
+    frame.node.worker_id = format!("{name}'s");
     frame.disk = Some(v1::Disk { total_bytes: 500 * GB, free_bytes: free * GB, reserve_bytes: 50 * GB, ..Default::default() });
-    api.machines.stream_test_frame("rental", frame);
+    api.machines.stream_test_frame(name, frame);
     api.calcifer.machine_changed();
 }
 
