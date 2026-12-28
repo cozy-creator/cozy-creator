@@ -10,7 +10,7 @@ export interface Note {
   technical?: string
   /** What it offers, for as long as it's up. */
   action?: { label: string; run: () => void }
-  /** The other way on, beside `action` once it's opened: the one line has room for one. */
+  /** The other way on, beside `action`: once it's opened, or on its line where there's no more to open. */
   other?: { label: string; run: () => void }
   /** An error's whole text, to copy and paste: every error the page says has it. */
   copy?: string

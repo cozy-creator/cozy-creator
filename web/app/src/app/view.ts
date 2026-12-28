@@ -52,6 +52,21 @@ function write(key: string, value: unknown) {
   }
 }
 
+/** Boxes whose line about their clip was closed, by project and id: in this browser for a plain project, for as long as the page is open for one that
+ *  is encrypted, or may be. */
+const CLIP_LINES_KEY = "cozy.clip-lines-shut"
+const MOST_CLIP_LINES = 500
+const clipLinesShut = new Set<string>()
+export function clipLineShut(project: string, box: string): boolean {
+  const key = `${project}/${box}`
+  return clipLinesShut.has(key) || (plainProject(project) && Boolean(read<string[]>(CLIP_LINES_KEY)?.includes(key)))
+}
+export function shutClipLine(project: string, box: string) {
+  const key = `${project}/${box}`
+  clipLinesShut.add(key)
+  if (plainProject(project)) write(CLIP_LINES_KEY, [...(read<string[]>(CLIP_LINES_KEY) ?? []).filter((held) => held !== key), key].slice(-MOST_CLIP_LINES))
+}
+
 const TOOLS_KEY = "cozy.tools-shut"
 const NSFW_KEY = "cozy.show-nsfw"
 

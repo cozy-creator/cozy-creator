@@ -82,7 +82,7 @@ export const promptOf = (tool: Tool | undefined): string | undefined => mainText
 // A LoRA a tool's rule chose (cl-1281; Paul, 11-18: "when you add in lora-A in the webui, it modifies your prompt to append the trigger word
 // for that lora … which you as an author (the end user) can remove"): the change this page made that brings one in (an edit's type, a tool
 // put on, a box made) puts its first trigger after the prompt as adding a LoRA does, and takes the one it replaced off where the page put it. A
-// load, a reload or another writer's change brings nothing, so a trigger deleted stays deleted.
+// load, a reload or another writer's change brings nothing, so a trigger deleted stays deleted. It's one step with that change (cl-1887).
 
 const seen = new WeakMap<CanvasStore, Map<string, string[]>>()
 const turns = new WeakMap<CanvasStore, Map<string, Promise<void>>>()
@@ -103,10 +103,11 @@ export function chose(store: CanvasStore, name: string, was: Chosen[] | null | u
   const left = before.filter((model) => !after.includes(model))
   if (!brought.length && !left.length) return
   const id = store.idOf(name)
+  const edit = store.history.standing(store.nodeScopeFor(name))
   const turnKey = id ?? name
   let queue = turns.get(store)
   if (!queue) turns.set(store, (queue = new Map()))
-  queue.set(turnKey, (queue.get(turnKey) ?? Promise.resolve()).then(() => retrigger(store, id, name, brought, left)).catch(() => undefined))
+  queue.set(turnKey, (queue.get(turnKey) ?? Promise.resolve()).then(() => retrigger(store, id, name, brought, left, edit)).catch(() => undefined))
 }
 
 /** Migrates per-name trigger state when a box is renamed so a new box reusing `from` starts fresh. */
@@ -132,7 +133,7 @@ export function forgetTriggers(store: CanvasStore, name: string) {
   lastTyped.delete(name)
 }
 
-async function retrigger(store: CanvasStore, id: string | undefined, name: string, brought: string[], left: string[]) {
+async function retrigger(store: CanvasStore, id: string | undefined, name: string, brought: string[], left: string[], edit?: string) {
   const before = id ? store.nameOfId(id) : name
   if (!before) return
   const triggersOf = async (models: string[]) => (await Promise.all(models.map((model) => store.modelDetail(model).then((card) => card.kind === "lora" ? card.triggers ?? [] : [], () => [])))).flat()
@@ -150,7 +151,8 @@ async function retrigger(store: CanvasStore, id: string | undefined, name: strin
   const text = typeof said === "string" ? said : ""
   const without = unappended(text, removing.filter((word) => !adding.includes(word) && !staying.includes(word))) ?? text
   const next = appended(without, adding) ?? without
-  if (next !== text) store.putOn(current, { [field]: next })
+  const stands = store.history.standing(store.nodeScopeFor(current)) === edit
+  if (next !== text) store.putOn(current, { [field]: next }, stands ? edit : undefined)
 }
 
 // The highlight: ranges over each prompt's own text nodes (never its chips), one CSS highlight for the page, so nothing a person types moves.

@@ -74,6 +74,12 @@
 .note-details-btn {
   flex: none;
 }
+/* Two ways on take room beside the words, not from them. */
+.note:has(> .note-act + .note-act) {
+  width: max-content;
+  min-width: 100%;
+  max-width: min(760px, calc(100vw - 16px), max(320px, calc(100vw - var(--drawn) - 24px)));
+}
 .note-has-details {
   flex-direction: column;
   align-items: stretch;

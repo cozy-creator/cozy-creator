@@ -220,6 +220,19 @@ function Line({
           {note.action.label}
         </button>
       )}
+      {live && note.other && !hasMore(note) && (
+        <button
+          type="button"
+          className="tb note-act"
+          disabled={acted}
+          onClick={() => {
+            setActed(true)
+            runAction(note, { other: true })
+          }}
+        >
+          {note.other.label}
+        </button>
+      )}
       {live ? (
         <button type="button" className="iconb" aria-label="Dismiss" title="Dismiss" onClick={() => dismiss(note.id, { viewed: true })}>
           <Icon name="close" />

@@ -47,6 +47,7 @@ import { VideoPlayback } from "./timeline/Player"
 import { signal } from "../ui/signal"
 import { carriedFile } from "./carry"
 import { isAutoTool, lookupTool, type PinSetupPatch } from "./autoRoute"
+import { modelLabel } from "./palette"
 import {
   DETACH_NUDGE_X,
   canAttachNode,
@@ -65,8 +66,10 @@ import { fieldsOf, fullRows, heldTo, mainText, startingFields } from "./controls
 import {
   angleOf,
   baseOf,
+  FPS,
   isEditMention,
   mentionRoleOf,
+  rangeOf,
   rolePrefixOf,
   slotFieldKey,
   splitRolePrefix,
@@ -138,6 +141,8 @@ import { PageHistory, SCOPE_CANVAS, type Target } from "./history"
 import { onlyHere, type PageFile, PageFiles, type Read } from "./pageFiles"
 import {
   addOnsOn,
+  clipEditor,
+  clipsIn,
   comingOff,
   goingOn,
   hiddenFieldsClearedOnSwitch,
@@ -146,8 +151,10 @@ import {
   readsBox,
   readsFrom,
   startsFrom,
+  toolFor,
   type ToolStep,
   wontGoOn,
+  wordsMoved,
 } from "./toolchange"
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { edits, endTrimmed, merge, mergedOf, mergeValue, proseIn, same, wordsChanged } from "./words"
@@ -358,6 +365,9 @@ export interface Placement<T> {
 }
 
 const ROWED = ["tool", "fields", "timeline", "pinned", "approved", "version", "versions", "prefixes", "sha256"] as const
+/** What a change says, where that isn't what its step is called, and what else a click does, beside Undo. */
+type Told = { said: string; other: NonNullable<SayOffer["other"]> }
+
 const rowOf = (asset: Asset): Partial<Asset> => Object.fromEntries(ROWED.map((field) => [field, asset[field]]))
 
 /** `main` as a box's next take, and its row with it, before Calcifer has it. */
@@ -4222,24 +4232,75 @@ export class CanvasStore {
 
   // ─── Tools, Pinning, & Starring ───────────────────────────────────────────
 
-  putTool(name: string, tool: Tool) {
+  putTool(name: string, picked: Tool) {
     const rec = this.get(name)
     if (!rec?.asset) return
     const key = rec.localName
-    if (rec.asset.tool === tool.id) return
+    if (rec.asset.tool === picked.id) return
+    const isVideo = this.isVideo(key)
+    const tool = this.toolPicked(rec, picked)
     const wont = wontGoOn(tool, rec.asset, key)
     if (wont) return void this.note(wont)
     if (readsBox(tool, rec.asset)) return void this.madeFrom(key, rec.asset, tool)
     void this.save(key)
-    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed)
+    const step = goingOn(rec.asset, valuesOf(rec), lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind), tool, rec.ui.viewed, isVideo)
     this.retool(
       rec.id,
       key,
       step,
       `${name} now uses ${toolName(tool)}${step.lost.length ? `, which doesn't take ${step.lost.join(" or ")}` : ""}`,
+      tool === picked ? undefined : this.changesClip(rec.id, tool, picked),
     )
     this.syncActiveDraftFromLive(rec.id)
     if (tool.makes === "image" && holdsPictures(rec.asset)) this.patchUiById(rec.id, { hereWords: undefined })
+  }
+
+  private isVideo(name: string) {
+    return (mention: string) => this.kindOf(mention, name) === "video"
+  }
+
+  /** What goes on `rec` where a person picks `tool` (`toolFor`): itself on a box with shots of its own, which what changes a clip would take away. */
+  private toolPicked(rec: NodeRecord, tool: Tool): Tool {
+    const values = valuesOf(rec)
+    if (values.video_timeline != null) return tool
+    const tools = this.tools.get()
+    const marked = clipsIn(values[this.promptOf(rec.asset?.tool ?? tool.id, rec.asset?.kind)], "edit", this.isVideo(rec.localName)).length > 0
+    return toolFor(tools.values(), tool, lookupTool(tools, rec.asset?.tool, rec.asset?.kind), rec.asset!, marked)
+  }
+
+  /** Said where `editor` goes on for the tool that was picked, which a click puts there after all: a new video, not the clip changed. */
+  private changesClip(id: NodeId, editor: Tool, picked: Tool): Told {
+    const run = () => {
+      const rec = this.getById(id)
+      if (!rec) return
+      this.setTool(rec.localName, picked.id)
+      const edit = this.history.standing(this.nodeScopeFor(rec.localName))
+      if (edit) this.offer(edit, `${rec.localName} now uses ${modelLabel(picked)}`)
+    }
+    return { said: `This changes your clip, so it's ${modelLabel(editor)}`, other: { label: "Make a new video from it", run } }
+  }
+
+  /** What changes the one clip that `name` mentions, where its own tool only makes a new video from it: that tool, and whether it takes just the
+   *  first seconds. Null: it mentions none, or several. */
+  clipEditorOf(name: string): { tool: Tool; first?: number } | null {
+    const rec = this.get(name)
+    if (!rec?.asset?.tool || rec.asset.timeline) return null
+    const values = valuesOf(rec)
+    if (values.video_timeline != null) return null
+    const tools = this.tools.get()
+    const own = lookupTool(tools, rec.asset.tool, rec.asset.kind)
+    const tool = clipEditor(tools.values(), own)
+    if (!own || !tool) return null
+    const words = values[this.promptOf(rec.asset.tool, rec.asset.kind)]
+    const clips = (["edit", "reference"] as const).flatMap((role) => clipsIn(words, role, this.isVideo(name)))
+    if (new Set(clips.map(baseOf)).size !== 1) return null
+    const most = tool.fields.find((field) => field.field === "duration_s" || field.field === "duration")?.max
+    const file = this.fileOf(clips[0], name)
+    const range = rangeOf(clips[0])
+    const whole = file?.duration_ms ? file.duration_ms / 1000 : undefined
+    const from = range ? range.from / FPS : 0
+    const lasts = range?.to !== undefined ? range.to / FPS - from : whole === undefined ? undefined : whole - from
+    return { tool, ...(most && lasts !== undefined && lasts > most + 0.5 ? { first: most } : {}) }
   }
 
   private madeFrom(from: string, asset: Asset, tool: Tool) {
@@ -4313,7 +4374,7 @@ export class CanvasStore {
     this.retool(rec.id, key, comingOff(rec.asset, valuesOf(rec), known), `Took ${word} off ${name}. ${words}`)
   }
 
-  private retool(id: NodeId, key: string, step: ToolStep, said: string) {
+  private retool(id: NodeId, key: string, step: ToolStep, said: string, told?: Told) {
     const edit = this.stepNode(key, said)
     const touched = new Set([...Object.keys(step.fields), ...Object.keys(step.row.fields ?? {})])
     const pruneTyped = this.pruneTouchedFields(id, touched)
@@ -4334,7 +4395,7 @@ export class CanvasStore {
     )
     if (!step.row.tool) this.patchUiById(id, { hereWords: undefined })
     this.reshape(key)
-    note = this.offer(edit, said)
+    note = this.offer(edit, told?.said ?? said, told?.other)
   }
 
   pin(name: string, number: number, edit?: string) {
@@ -5514,7 +5575,10 @@ export class CanvasStore {
     if (rec.asset.tool === tool || (isAutoTool(tool) && isAutoTool(rec.asset.tool))) return
     void this.save(key)
     const fromTool = lookupTool(this.tools.get(), rec.asset.tool, rec.asset.kind)
-    const toTool = lookupTool(this.tools.get(), tool, rec.asset.kind)
+    const picked = lookupTool(this.tools.get(), tool, rec.asset.kind)
+    const toTool = picked && !isAutoTool(tool) ? this.toolPicked(rec, picked) : picked
+    const swapped = picked && toTool !== picked ? toTool : undefined
+    if (swapped) tool = swapped.id
     const label = toTool ? toolName(toTool) : isAutoTool(tool) ? "Auto" : tool.split(/[/\\]/).at(-1)
     const edit = this.stepNode(key, `Switched ${key} to ${label}`)
     const currentFields: Record<string, unknown> = valuesOf(rec)
@@ -5525,7 +5589,8 @@ export class CanvasStore {
       for (const [field, value] of Object.entries(startingFields(toTool))) {
         if (currentFields[field] == null) sendFields[field] = value as JsonValue
       }
-      for (const [field, value] of Object.entries(migratePromptField(currentFields, fromTool, toTool))) {
+      const moved = isAutoTool(tool) ? migratePromptField(currentFields, fromTool, toTool) : wordsMoved(currentFields, fromTool, toTool, this.isVideo(key))
+      for (const [field, value] of Object.entries(moved)) {
         sendFields[field] = value as JsonValue
       }
       if (!isAutoTool(tool)) {
@@ -5559,6 +5624,9 @@ export class CanvasStore {
     )
     this.syncActiveDraftFromLive(rec.id)
     this.reshape(key)
+    if (!swapped || !picked) return
+    const { said, other } = this.changesClip(rec.id, swapped, picked)
+    this.offer(edit, said, other)
   }
 
   pinAutoSetup(name: string, patch: PinSetupPatch) {
@@ -5632,6 +5700,10 @@ export class CanvasStore {
     const query = role.kind === "reference" || plainOrbit ? typed : rest
     const prefix = slotMode ? `${slotMentionPrefix(slotMode)}:` : editMode ? "Edit:" : ""
     const isTextAsset = (name: string) => this.kindOf(name, besides) === "text"
+    // Where another tool of its package changes clips, no clip is offered to change with this one (cl-1887).
+    const reader = this.get(besides)?.asset
+    const leavesClips = !plate && Boolean(reader?.tool && clipEditor(this.tools.get().values(), lookupTool(this.tools.get(), reader.tool, reader.kind)))
+    const editable = (name: string) => !isTextAsset(name) && !(leavesClips && this.kindOf(name, besides) === "video")
     const matchesSlot = (slot: BoxField, candidate: string) => {
       const kind = this.kindOf(candidate, besides)
       if (!kind || kind === "text") return false
@@ -5674,16 +5746,16 @@ export class CanvasStore {
       if (editMode && of && this.get(of)?.asset?.kind === "text") return []
       const numbers = numbersOf(this.get(of ?? "")?.asset)
         .filter((number) => String(number).startsWith(version[2]))
-        .filter((number) => !slotMode || matchesSlot(slotMode, `${version[1]}.${number}`))
+        .filter((number) => (slotMode ? matchesSlot(slotMode, `${version[1]}.${number}`) : !editMode || editable(`${version[1]}.${number}`)))
       const boxes = this.boxesLike(nameKey(query), besides).filter((name) =>
-        slotMode ? matchesSlot(slotMode, name) : !editMode || !isTextAsset(name),
+        slotMode ? matchesSlot(slotMode, name) : !editMode || editable(name),
       )
       return [...boxes.map((name) => `${prefix}${name}`), ...numbers.reverse().map((number) => `${prefix}${version[1]}.${number}`)]
     }
     const key = nameKey(query)
     const selfAsset = this.get(besides)?.asset
     const selfVersions = numbersOf(selfAsset)
-    const canEditSelf = selfAsset?.kind !== "text"
+    const canEditSelf = selfAsset?.kind !== "text" && !(leavesClips && selfAsset?.kind === "video")
     if (slotMode) {
       const boxes = this.boxesLike(key, besides).filter((name) => matchesSlot(slotMode, name))
       const own =
@@ -5697,7 +5769,7 @@ export class CanvasStore {
       return [...boxes.map((name) => `${prefix}${name}`), ...own]
     }
     if (editMode) {
-      const boxes = this.boxesLike(key, besides).filter((name) => !isTextAsset(name))
+      const boxes = this.boxesLike(key, besides).filter(editable)
       const own =
         canEditSelf && (!key || SELF.startsWith(key))
           ? selfVersions.slice(-1).map((number) => `${prefix}${SELF}.${number}`)
@@ -5718,11 +5790,11 @@ export class CanvasStore {
     const editPrefixMatch = Boolean(lowered && "edit:".startsWith(lowered))
     const editCandidates = plate ? [] : editPrefixMatch
       ? [
-          ...allBoxes.filter((name) => !isTextAsset(name)).map((name) => `Edit:${name}`),
+          ...allBoxes.filter(editable).map((name) => `Edit:${name}`),
           ...(canEditSelf ? selfVersions.slice(-1).map((number) => `Edit:${SELF}.${number}`) : []),
         ]
       : [
-          ...boxes.filter((name) => !isTextAsset(name)).map((name) => `Edit:${name}`),
+          ...boxes.filter(editable).map((name) => `Edit:${name}`),
           ...(canEditSelf && own.length ? own.map((name) => `Edit:${name}`) : []),
         ]
     if (editPrefixMatch) prefixMatched.push(...editCandidates)
@@ -6158,8 +6230,8 @@ export class CanvasStore {
     return this.step(words, names, edit, scope, nodeId, touchesAsset)
   }
 
-  private offer(edit: string, message: string): number {
-    const note = this.note(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) } })
+  private offer(edit: string, message: string, other?: SayOffer["other"]): number {
+    const note = this.note(message, undefined, { action: { label: "Undo", run: () => this.undo({ edit }) }, other })
     this.offers.set(edit, note)
     return note
   }

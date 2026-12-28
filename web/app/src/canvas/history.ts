@@ -284,6 +284,12 @@ export class PageHistory<S> {
     return undefined
   }
 
+  /** The edit of this page's newest step in `scope` while it stands: what follows from it goes with it, so one Undo takes both. */
+  standing(scope: string): string | undefined {
+    const edit = this.latest(scope)?.edit
+    return edit && !this.isUndone({ edit }) ? edit : undefined
+  }
+
   private entriesFor(scope: string): HistoryEntry[] {
     return scope === this.activeScope ? this.entries.get() : (this.scopedEntries.get(scope) ?? [])
   }
