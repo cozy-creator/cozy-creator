@@ -141,7 +141,8 @@ pub(super) fn uses_timeline_executor(value: Option<&Value>, target_shot: Option<
         return true;
     }
     match Timeline::from_value(value) {
-        Ok(tl) => !tl.shots.is_empty() || !tl.edit_sources.is_empty(),
+        // Without a shot there's nothing to make here: the box goes by its own fields, as it always did.
+        Ok(tl) => !tl.shots.is_empty(),
         Err(_) => true,
     }
 }
@@ -1331,7 +1332,8 @@ pub(super) fn prepare_shot_inputs(
             )?);
             cf.carried_frames
         } else {
-            timeline.max_downstream_carried_frames(&shot.id)
+            let own = node_fields.get("carried_frames").and_then(Value::as_u64).and_then(|own| u32::try_from(own).ok()).unwrap_or(0);
+            timeline.max_downstream_carried_frames(&shot.id).max(own)
         };
         fields.insert("carried_frames".into(), json!(carried));
         "_/minimax-h3/generate"

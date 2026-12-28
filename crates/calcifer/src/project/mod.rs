@@ -8878,14 +8878,13 @@ impl Walk {
                 let shot_key = new_key();
                 let shot_seed = if let Some(s) = explicit_seed.or(shot.seed).or_else(|| base_fields.get("seed").and_then(Value::as_u64)) {
                     Some(s)
-                } else if forced.contains(&shot.id) {
+                } else {
+                    // Always one that's written down: without it nobody could make the film again.
                     let mut drawn = self.project.take_draft_seed(&format!("{name}:{}", shot.id));
                     if prior_seed == Some(drawn) {
                         drawn = drawn.wrapping_add(1);
                     }
                     Some(drawn)
-                } else {
-                    None
                 };
 
                 let timeline_snap = timeline.clone();
