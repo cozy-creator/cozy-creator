@@ -2466,8 +2466,8 @@ impl Pool {
             let workers: BTreeMap<_, _> = pool.scheduler.gpu_occupancy().into_iter().filter_map(|on| Some((on.gpu, on.worker_pid?))).collect();
             let read = |gpu: &PhysicalGpuId| {
                 let (asked, read) = platform::gpu::reading_asked(gpu.as_str())?;
-                let ours = read.processes.and_then(|processes| processes.get(workers.get(gpu)?).copied());
-                Some((gpu.clone(), FreeMemory { asked, free: read.free, used: read.used, others: ours.map(|ours| read.used.saturating_sub(ours)) }))
+                let ours = read.processes.as_ref().and_then(|processes| processes.get(workers.get(gpu)?).copied());
+                Some((gpu.clone(), FreeMemory::of(asked, &read, ours, pool.config.gpu_memory_limit)))
             };
             pool.scheduler.free_memory_read(pool.gpu_ids.iter().filter_map(read).collect());
         };
