@@ -230,6 +230,25 @@ pub trait WeightByteSource: Send + Sync {
     }
 }
 
+/// What `take` gets for `bytes` of RAM that a step can't do without (cr-732). If there's no room, idle models let go of theirs first,
+/// and then this model of as much as the computer is `short` of: weights with a LoRA worked in that nobody reads, which are made again.
+#[cfg(any(test, feature = "cuda"))]
+pub(super) fn ram_for_a_step<T>(
+    ram: &varena::PinnedHostBudget,
+    bytes: usize,
+    weights: Option<&dyn WeightByteSource>,
+    short: impl Fn() -> u64,
+    mut take: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    if let Some(taken) = ram.or_from_idle(bytes, &mut take) {
+        return Some(taken);
+    }
+    let short = short();
+    let gave = weights.map_or(0, |weights| weights.give_ram(short));
+    tracing::info!(needed_mib = bytes >> 20, short_mib = short >> 20, gave_mib = gave >> 20, "a step's values need RAM; weights with a LoRA worked in go for what is short");
+    if gave > 0 { take() } else { None }
+}
+
 #[cfg(feature = "cuda")]
 enum LoadedWeightBytes {
     ReadonlyArc(Arc<dyn AsRef<[u8]> + Send + Sync>),
@@ -13238,12 +13257,23 @@ impl LiveExecBackend {
         if step_ram > state.step_ram.as_ref().map_or(0, PinnedHostBuf::len) {
             cuda.sync_compute_stream().map_err(|e| map_strassen_err("prepare_cuda_step_ram", 0, e))?;
             state.step_ram = None;
-            let taken = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), step_ram, varena::global_pinned_host_budget());
-            state.step_ram = taken.map_err(|e| map_strassen_err("prepare_cuda_step_ram", step_ram as u64, e))?;
+            let (ram, mut failed) = (varena::global_pinned_host_budget(), None);
+            let take = || {
+                let taken = PinnedHostBuf::try_alloc_zeroed_budgeted(Arc::clone(&driver), step_ram, ram);
+                taken.unwrap_or_else(|err| {
+                    failed = Some(err);
+                    None
+                })
+            };
+            let short = || varena::live_host_shortage(step_ram as u64);
+            state.step_ram = ram_for_a_step(ram, step_ram, self.weight_source.as_deref(), short, take);
             if state.step_ram.is_none() {
-                let short = Shortage { asked: Some(step_ram as u64), ..Shortage::of(Memory::Ram, crate::ShortAt::Prepare) };
-                let lacks = Error::OutOfMemory(crate::OutOfMemory { short, detail: "page-locked RAM for the values of a step that wait there".to_owned() });
-                return Err(map_strassen_err("prepare_cuda_step_ram", step_ram as u64, lacks));
+                let left = varena::ledger::host::admission(&varena::ledger::host::budget());
+                let lacks = Error::OutOfMemory(crate::OutOfMemory {
+                    short: experts::refused_by(crate::ShortAt::Prepare, step_ram, left, ram),
+                    detail: "page-locked RAM for the values of a step that wait there".to_owned(),
+                });
+                return Err(map_strassen_err("prepare_cuda_step_ram", step_ram as u64, failed.unwrap_or(lacks)));
             }
         }
         let mut exec_layout_changed = false;
