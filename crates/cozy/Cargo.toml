@@ -9,6 +9,10 @@ repository.workspace = true
 homepage.workspace = true
 publish.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
 [features]
 # By default, the shipped `cozy` binary enforces strict compiled-in KERNEL_PINS in every non-debug
 # build (`release`, `rc-dev`, `dist`) purely in code — zero build env-var logic gate (`cl-1446`).

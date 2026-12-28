@@ -24,7 +24,7 @@ use super::policy::SourcePolicy;
 use super::token::{Request as Presented, TokenProvider};
 use crate::err::{refuse, Code, Refusal, Result};
 
-const CONNECT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT: Duration = Duration::from_secs(5);
 /// No bytes either way for this long fails a request (CRT's and Ollama's stall rule).
 pub const STALL: Duration = Duration::from_secs(30);
 /// The most a request body hands its connection at once: small enough that a stream sharing a slow link with
@@ -340,10 +340,12 @@ impl Client {
     }
 
     async fn send_with(&self, http: &reqwest::Client, method: &str, url: &str, headers: &[(String, String)], body: Option<Body>, group: Option<&Arc<Pulse>>) -> Result<Answer> {
-        // The scheme, the allowlist and an address literal: a named host is checked as it resolves.
+        // The scheme, the allowlist and an address literal: a named host is checked as it resolves, which is part of connecting. What a
+        // slow resolver says later is there for the next attempt.
         let (policy, checking) = (self.policy.clone(), url.to_owned());
-        tokio::task::spawn_blocking(move || policy.check(&checking))
+        tokio::time::timeout(CONNECT, tokio::task::spawn_blocking(move || policy.check(&checking)))
             .await
+            .map_err(|_| Refusal { code: Code::HUB_UNREACHABLE, detail: format!("{}: no name server answered for {} s", shown(url), CONNECT.as_secs()) })?
             .map_err(|error| Refusal { code: Code::TRANSFER_FAILED, detail: format!("name resolution: {error}") })??;
         let method = reqwest::Method::from_bytes(method.as_bytes())
             .map_err(|error| Refusal { code: Code::SOURCE_NOT_ALLOWED, detail: format!("{method}: {error}") })?;
@@ -471,7 +473,8 @@ fn refusal(url: &str, error: &reqwest::Error) -> Refusal {
         }
         source = cause.source();
     }
-    Refusal { code: Code::TRANSFER_FAILED, detail: format!("{}: {}", shown(url), chain(error)) }
+    let code = if error.is_connect() { Code::HUB_UNREACHABLE } else { Code::TRANSFER_FAILED };
+    Refusal { code, detail: format!("{}: {}", shown(url), chain(error)) }
 }
 
 /// An error and its causes, without any URL (a presigned one is a credential).

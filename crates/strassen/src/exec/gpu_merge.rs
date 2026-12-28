@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use crate::adapter::{LoraDelta, QuantBakeGrid};
+use crate::adapter::LoraDelta;
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{MergeRounding, WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
-use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{Maker, PinnedDmaRing, UploadSource};
 use crate::ShortAt;
 use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
@@ -214,7 +214,7 @@ impl WeightAdapters {
                         merge.int8_one_by_one(d, self.rounding(pass, nth))?;
                     }
                 }
-                WeightEncoding::Fp8 | WeightEncoding::NvFp4 => {
+                WeightEncoding::Fp8 | WeightEncoding::NvFp4 | WeightEncoding::W4a8 => {
                     reject_refit_dora(deltas, self.name())?;
                     merge.quantized(pass)?;
                 }
@@ -296,7 +296,7 @@ impl OnCard {
                     .cublas()
                     .matmul_nn_f32(up, down, delta, count, cols, rank, workspace, self.stream)
                     .map_err(|e| self.err(e))?;
-                part = LoraBakeDeltaArgs { up: None, down: None, rank: 0, dense_delta: Some(delta), ..part };
+                part = LoraBakeDeltaArgs { up: None, down: None, rank: 0, dense: Some(delta), ..part };
             }
             self.requantize(first, count, &part)?;
         }
@@ -308,6 +308,13 @@ impl OnCard {
         let (_, cols) = self.adapters.shape_i32()?;
         let rows = i32::try_from(count).map_err(|_| self.err(crate::Error::Config("too many rows".into())))?;
         let ops = self.cuda.ops();
+        if self.adapters.encoding() == WeightEncoding::W4a8 {
+            // From row `first` on: two codes a byte, a scale for 16 of them, and one for the row.
+            let at = |part: &str, row: usize| self.weight_ptr(self.part(part)? + (first * row) as u64);
+            let (cols_, codebook) = (cols as usize, self.weight_ptr(self.part("codebook")?)?);
+            let parts = (at("weight", cols_ / 2)?, at("group_scale", cols_ / 16)?, at("scale", 4)?);
+            return ops.lora_bake_w4a8(parts.0, parts.1, parts.2, codebook, rows, cols, args, self.stream).map_err(|e| self.err(e));
+        }
         // One byte for each element, except for NVFP4, which is never taken by parts.
         let w = self.weight_ptr(self.part("weight")? + (first * cols as usize) as u64)?;
         let s = self.weight_ptr(self.part("scale")? + (first * 4) as u64)?;
@@ -320,7 +327,7 @@ impl OnCard {
             }
             _ => {
                 let s2 = self.weight_ptr(self.part("scale_2")?)?;
-                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, rows, cols, args, self.stream)
+                ops.lora_bake_nvfp4(w, s, s2, w, s, rows, cols, args, self.stream)
             }
         }
         .map_err(|e| self.err(e))
@@ -363,8 +370,6 @@ impl GpuMerge<'_> {
             up: sent.0,
             down: sent.1,
             rank,
-            // A new scale moves NVFP4's few steps under the whole weight, which costs as much as quantizing it once more.
-            grid: if self.adapters.encoding() == WeightEncoding::NvFp4 { QuantBakeGrid::Keep } else { QuantBakeGrid::Refit },
             ..Default::default()
         })
     }
@@ -625,6 +630,7 @@ impl WeightAdapters {
                     break;
                 }
             }
+            Ok(())
         };
         let down = move |at: usize, out: &mut [u8]| {
             let (mut at, mut left) = (at / 4, out);
@@ -638,8 +644,9 @@ impl WeightAdapters {
                 put(now, &d.down[at..][..n], 1.0);
                 (left, at) = (rest, 0);
             }
+            Ok(())
         };
-        let made = |make: Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, values: usize| {
+        let made = |make: Arc<Maker>, values: usize| {
             (UploadSource::Made(make, 0), values * 4)
         };
         Ok((made(Arc::new(up), rows * rank), made(Arc::new(down), rank * cols), rank))

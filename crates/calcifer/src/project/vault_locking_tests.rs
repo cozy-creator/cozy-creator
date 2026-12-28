@@ -533,7 +533,7 @@ async fn a_lock_forgets_how_the_projects_prompts_were_rewritten() {
     let vault = open_test_vault(&api, temp.path(), "film", "one");
     let reused = async |project: &str| {
         let rewrites = || async { Ok(EnhancerPackageReply { prompt: "a boat at sea".into(), ..Default::default() }) };
-        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_| rewrites()).await.unwrap() {
+        match api.enhancer.enhance_with_params(project, "a boat".into(), &::api::canonical_prompt::EnhancerMode::Qwen4, "Qwen4".into(), vec![], false, true, None, |_, _| rewrites()).await.unwrap() {
             EnhanceOutcome::Enhanced(done) => done.reused,
             _ => panic!("not rewritten"),
         }
@@ -582,7 +582,7 @@ async fn a_render_being_sent_as_its_project_locks_says_so() {
     super::super::chat_tests::make(&api, &project, serde_json::json!({"name": "shot", "exact": true, "kind": "image", "tool": "qwen-image-2/image", "fields": {"prompt": "A fox"}})).await;
     mark_closing(&mut entered(&held(&vault.root).unwrap()));
     let mut first = None;
-    super::super::Walk::new(&api, &project).failed_of("shot", "image", None, None, locked(&vault.root), &mut first);
+    super::super::Walk::new(&api, &project).failed_of(None, "shot", "image", None, None, locked(&vault.root), &mut first);
     let ended: Vec<_> = project.jobs.board().jobs.into_iter().map(|job| (job.asset, job.state, job.why)).collect();
     assert_eq!(ended, [("shot".into(), ::api::calcifer::project::JobState::Canceled, Some("shot: the project was locked".into()))]);
     assert!(first.is_none() && project.folder.lock().unwrap().asset("shot").is_none_or(|held| held.failed.is_none()));
@@ -668,7 +668,7 @@ async fn a_lock_waits_for_no_disk() {
         let state_db = |sql: &str| rusqlite::Connection::open(temp.path().join("cozy-home/.cozy/calcifer/state.db")).unwrap().execute_batch(sql).unwrap();
         rusqlite::Connection::open(vault.mount.view.join(db::DB)).unwrap().execute("INSERT INTO asked (digest, text) VALUES (?1, ?2)", (&digest, asked)).unwrap();
         let take = super::super::folder::Take { key: "waits".into(), asset: "Shot".into(), number: 1, ..Default::default() };
-        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take], ..Default::default() };
+        let waits = super::super::folder::Ask { id: "waits".into(), digest, takes: vec![take].into(), ..Default::default() };
         project.folder.act(|| project.folder.update_walk(|walk| walk.walk.asks.push(waits))).unwrap();
         let rents = super::super::copied_tests::asked_of(&api, &vault.root, None);
         project_db(&format!("UPDATE runs SET wants = 'new:rtx-5090' WHERE id = '{rents}'"));
@@ -1779,6 +1779,25 @@ async fn a_forced_lock_is_locking_until_its_view_is_gone() {
     assert_eq!((now.state.as_str(), now.holding.as_str()), ("locking", "view"));
     forced.await.unwrap();
     assert_eq!(status(&vault.root).state, "locked");
+}
+
+/// A project that's let go of stops what goes on for it (cl-1833).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_let_go_of_stops_its_walk() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for other in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(temp.path());
+        let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+        clocks_off(&vault.root);
+        let open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+        let goes_on = open.spawn(std::future::pending());
+        let (at, root) = (api.clone(), vault.root.clone());
+        if other { fs::rename(&vault.root, temp.path().join("elsewhere")).unwrap(); }
+        tokio::task::spawn_blocking(move || if other { assert!(end_if_gone(&at, &root)) } else { force_close(&at, &root, "a test") }).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), goes_on).await;
+        assert!(ended.is_ok_and(|ended| ended.is_err_and(|error| error.is_cancelled())), "{other}");
+    }
 }
 
 /// Which program holds a project is said where the lock was asked for, and in its status.

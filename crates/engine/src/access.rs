@@ -220,11 +220,12 @@ pub(crate) fn failed(refusal: Refusal) -> io::Error {
     io::Error::other(failure)
 }
 
-/// A failure as `failed` words it: its code (a full disk, one that failed, else a failed fetch) and what it says.
+/// A failure as `failed` or `Fetch::missed` words it: its code (a full disk, one that failed, no connection, else a failed fetch) and
+/// what it says.
 pub(crate) fn code_of(failure: &str) -> (&'static str, &str) {
     let words = |code: &str| failure.strip_prefix(code).and_then(|rest| rest.strip_prefix(": "));
-    match ["machine_disk_full", "machine_disk_failed"].into_iter().find_map(|code| Some((code, words(code)?))) {
-        Some(disk) => disk,
+    match ["machine_disk_full", "machine_disk_failed", crate::published::NEEDS_CONNECTION].into_iter().find_map(|code| Some((code, words(code)?))) {
+        Some(said) => said,
         None => ("model_fetch_failed", ["model_fetch_failed", "hub_credential_refused"].into_iter().find_map(words).unwrap_or(failure)),
     }
 }
@@ -591,7 +592,7 @@ impl Fetch {
                         want.settled = true;
                     }
                     if let Err(error) = result {
-                        fetch.missed(&mut state, error);
+                        fetch.missed(&mut state, rank, error);
                     }
                 }
                 if let Some(engine) = wake.upgrade() { engine.notify_activity(); }
@@ -628,12 +629,18 @@ impl Fetch {
 
     /// A part of its needs didn't come. A full disk says what fills it, and the disk that would hold the call. Where it's models that have no
     /// room (`Store::partial_of_model`), as another run took what this one was judged by, it says what is still to come and the room there is,
-    /// as before any of it was wanted.
-    fn missed(&self, state: &mut Required, error: &Refusal) {
+    /// as before any of it was wanted. On a person's own computer without a network it says which it lacks.
+    fn missed(&self, state: &mut Required, rank: usize, error: &Refusal) {
         if state.failure.is_some() {
             return;
         }
         let full = error.code == Code::CAPACITY_EXHAUSTED;
+        if let Some(want) = state.wants.get(rank).filter(|_| self.machine.own() && matches!(error.code, Code::HUB_UNREACHABLE | Code::TRANSFER_FAILED)) {
+            tracing::warn!("a model's download ends: its origin can't be reached");
+            state.failure = Some(format!("{}: {} isn't whole on this computer, and Cozy can't reach the Hub to download the rest. Connect to the internet, then run it again.",
+                crate::published::NEEDS_CONNECTION, want.label));
+            return;
+        }
         state.failure = Some(match full && self.store().models_leave() > 0 {
             true => {
                 let mut seen = HashSet::new();
@@ -808,6 +815,10 @@ impl Fetch {
                 .filter(|o| !counted.contains(&o.sha256) && new.insert(o.sha256.clone()))
                 .map(|o| o.length)
                 .sum();
+            // On a person's own computer nothing downloads that may not be read (cl-1762).
+            if guessed.is_some() && absent > 0 && self.store().models_leave() > 0 {
+                continue;
+            }
             if let Some(name) = guessed.filter(|_| taken + absent > free) {
                 lined.held_back.push(format!("{name} ({}) isn't downloaded ahead of time: only {} of disk is free beside what's needed first", gib(absent), gib(free.saturating_sub(taken))));
                 continue;
@@ -1328,7 +1339,7 @@ mod tests {
         };
         let mut state = fetch.required.lock().unwrap();
         (state.pending, state.wants) = (2, vec![want(&[&here, &first]), want(&[&first, &second])]);
-        fetch.missed(&mut state, &Refusal { code: Code::CAPACITY_EXHAUSTED, detail: "admit".into() });
+        fetch.missed(&mut state, 0, &Refusal { code: Code::CAPACITY_EXHAUSTED, detail: "admit".into() });
         drop(state);
         let Ready::Failed(why, 3_000_000_000) = fetch.ready() else { panic!("{:?}", fetch.ready()) };
         assert!(why.starts_with("machine_disk_full: This needs 3 GB of models, and this computer has no more room."), "{why}");

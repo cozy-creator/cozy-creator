@@ -1,29 +1,28 @@
-//! Transformers' stacked experts, one tensor per expert. A mixture of experts in Transformers' fused
-//! layout stores each layer's experts as two banks, `….experts.gate_up_proj` [E, 2I, H] and
-//! `….experts.down_proj` [E, H, I]; cozy-runtime's `moe.split` builds one `RoutedExpert` per expert
-//! (`gate_and_up_proj` [2I, H], `down_proj` [H, I]) and pages them one at a time, so the checkpoint
-//! stores them that way: `….experts.{e}.gate_and_up_proj.weight` and `….experts.{e}.down_proj.weight`.
-//! One rule for every model in that layout, keyed by the layout and its folder's `config.json` (the
-//! expert count and hidden width a bank must have), never by a checkpoint. Each expert is a byte range
-//! of its bank (dim 0 of a row-major tensor), so nothing is read or copied.
+//! Transformers' stacked experts, as the loaders read them. A mixture of experts in Transformers' fused layout stores
+//! each layer's experts as two banks, `….experts.gate_up_proj` [E, 2I, H] and `….experts.down_proj` [E, H, I]. The
+//! expert kernels, and the RAM that experts wait in, take three, as llama.cpp's converter writes them: gate and up
+//! [E, I, H] each, and down. So a bank of gate and up is stored as two, and the down bank as it is, under
+//! `….experts.{gate,up,down}_proj.weight` (`canonical::keys` names them `ffn_{gate,up,down}_exps`).
+//! One rule for every model in that layout, keyed by the layout and its folder's `config.json` (the expert count and
+//! hidden width a bank must have), never by a checkpoint.
 //!
-//! A layer's banks split only as a pair: both in that layout and agreeing on the expert width I. One bank
-//! alone can have a split's shape in another layout (gpt-oss stores down [E, I, H], square when I = H), and
-//! splitting it would name each expert's weight transposed. A bank left fused is said, with why: a loader
-//! that reads the banks fused still can.
+//! A layer's banks go only as a pair: both in that layout and agreeing on the expert width I. One bank alone can have
+//! the shape of another layout (gpt-oss stores down [E, I, H], square when I = H), and naming it so would transpose each
+//! expert. A bank left fused is said, with why: a loader that reads the banks fused still can.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::source::{SourceSet, Tensor};
+use super::source::{Derive, SourceSet, Tensor};
 use crate::err::Result;
 use crate::format::CONFIG_FILE;
 
 /// The format an import that split banks names (`SourceFormat`).
 pub(crate) const FORMAT: &str = "transformers.stacked-experts";
 /// This rule's identity in the tables' digest (`engine::tables_digest`): changed whenever what it writes is.
-pub(crate) const RULE: &str = "transformers.stacked-experts/1";
+pub(crate) const RULE: &str = "transformers.stacked-experts/2";
 const GATE_UP: &str = "gate_up_proj";
 const DOWN: &str = "down_proj";
 /// The fields a Transformers config states its routed expert count in, by family.
@@ -63,7 +62,7 @@ struct Stated {
     width: Option<u64>,
 }
 
-/// Every group's stacked banks split in place, a layer's pair where its folder's config states their shape.
+/// Every group's stacked banks made three in place, a layer's pair where its folder's config states their shape.
 pub(crate) fn split(set: &mut SourceSet) -> Result<Split> {
     let mut split = Split::default();
     for g in 0..set.groups.len() {
@@ -89,20 +88,27 @@ pub(crate) fn split(set: &mut SourceSet) -> Result<Split> {
             match pair(gate_up, down, &stated) {
                 Err(why) => split.leave(&stem, why),
                 Ok(()) => {
-                    for (role, linear) in [(GATE_UP, "gate_and_up_proj"), (DOWN, "down_proj")] {
-                        let bank = group.tensors.remove(&key(role)).expect("a bank just paired");
-                        let each = bank.len / stated.experts;
-                        for e in 0..stated.experts {
-                            let tensor = Tensor { shape: bank.shape[1..].to_vec(), start: bank.start + e * each, len: each, ..bank.clone() };
-                            group.tensors.insert(format!("{stem}.experts.{e}.{linear}.weight"), tensor);
-                        }
-                    }
+                    let (gate_up, down) = (group.tensors.remove(&key(GATE_UP)), group.tensors.remove(&key(DOWN)));
+                    let [gate, up] = halves(gate_up.expect("a bank just paired"), stated.experts);
+                    let banks = [("gate_proj", gate), ("up_proj", up), (DOWN, down.expect("a bank just paired"))];
+                    group.tensors.extend(banks.map(|(role, bank)| (format!("{}.weight", key(role)), bank)));
                     split.any = true;
                 }
             }
         }
     }
     Ok(split)
+}
+
+/// The first and the second half of each expert's rows in `bank`, each as a bank of its own.
+fn halves(bank: Tensor, experts: u64) -> [Tensor; 2] {
+    let half = bank.len / experts / 2;
+    [0, 1].map(|second| {
+        let of = |expert: u64| (bank.start + (2 * expert + second) * half, half);
+        let derive = Derive { with: (1..experts).map(of).collect(), len: half * experts, f: Arc::new(|parts: &[&[u8]]| parts.concat()) };
+        let shape = vec![experts, bank.shape[1] / 2, bank.shape[2]];
+        Tensor { shape, start: of(0).0, len: half, derive: Some(derive), ..bank.clone() }
+    })
 }
 
 /// `key`'s stem (before `.experts.`) and its role, when it names a fused bank.
@@ -129,14 +135,14 @@ fn stated(config: &Value) -> Option<Stated> {
 /// and H, agreeing on I (and on the config's, where it states one). Why not, otherwise.
 fn pair(gate_up: Option<&Tensor>, down: Option<&Tensor>, stated: &Stated) -> std::result::Result<(), String> {
     let (Some(gate_up), Some(down)) = (gate_up, down) else {
-        return Err(format!("only its {}: a layer splits as a pair", if gate_up.is_some() { GATE_UP } else { DOWN }));
+        return Err(format!("only its {}: a layer's banks go as a pair", if gate_up.is_some() { GATE_UP } else { DOWN }));
     };
     let (e, h) = (stated.experts, stated.hidden);
     for (role, bank) in [(GATE_UP, gate_up), (DOWN, down)] {
         if bank.encoded.is_some() || bank.derive.is_some() {
             return Err(format!("its {role} is encoded or derived"));
         }
-        if bank.len % e != 0 {
+        if bank.len % (2 * e) != 0 {
             return Err(format!("its {role}'s bytes don't divide into {e} experts"));
         }
     }

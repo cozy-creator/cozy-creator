@@ -855,13 +855,13 @@ fn ph3_image_warm_key(weights: &WeightSlots) -> Option<WarmSessionKeySpec> {
     weights.checkpoint("transformer").map(|primary_ck| {
         match resolve_p_h3_image_components_from_weights(weights) {
             Ok((conn_ck, conn_name, vae_ck, vae_comp_name)) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
-                .with_vae_tag(vae_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
+                .with_vae_tag(vae_ck.base_sha256())
                 .with_flag("vae_comp", vae_comp_name)
-                .with_flag("text_connector", conn_ck.id().sha256.clone())
+                .with_flag("text_connector", conn_ck.base_sha256())
                 .with_flag("text_connector_comp", conn_name),
             Err(_) => WarmSessionKeySpec::new()
-                .with_primary_sha(primary_ck.id().sha256.clone())
+                .with_primary_sha(primary_ck.base_sha256())
                 .with_flag("vae_comp", "missing"),
         }
     })

@@ -237,7 +237,7 @@ pub struct Queued {
 pub struct NoMachine {
     /// What they lack: `a GPU`.
     pub needs: String,
-    /// Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+    /// Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
     pub line: String,
 }
 
@@ -319,6 +319,9 @@ pub struct TakeNow {
     /// The number it lands with. None: this computer makes it, and numbers it as it lands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub number: Option<u32>,
+    /// When this take was asked, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -851,6 +854,9 @@ pub struct Import {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Imported {
     pub name: String,
+    /// Stable immutable box identity from `project.db`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub sha256: String,
     pub field: String,
     pub path: String,
@@ -972,6 +978,9 @@ pub struct VersionPrefix {
     /// Its id: the take's that made it, from the render that asked for it on.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// When this take was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     pub prefix: String,
     /// The take it picked up from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1139,6 +1148,9 @@ pub enum Standing {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Asset {
     pub name: String,
+    /// Stable immutable box identity from `project.db`, preserved across renames.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     #[serde(default)]
     pub standing: Standing,
     /// The runs making a version of it now (`GET /v1/runs/{id}` says how far).
@@ -1368,6 +1380,9 @@ pub struct NewAsset {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct AssetMade {
     pub name: String,
+    /// Stable immutable box identity from `project.db`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub etag: String,
     /// Each of its `moves` another wrote since, left as it is: its row now (null: none).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1564,6 +1579,9 @@ pub struct AutoRouteProvenance {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct Version {
     pub number: u32,
+    /// When this version was asked or created, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// By output name.
     pub files: BTreeMap<String, File>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1896,8 +1914,30 @@ pub struct DamagedFile {
     pub machine: Option<String>,
 }
 
+/// `GET /v1/projects/{id}/leftovers`: files that the project's renders made and nothing in it uses any more, the newest first.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Leftovers {
+    #[serde(default)]
+    pub files: Vec<Leftover>,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// One of them: its path in the project, what it is, and the run that made it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Leftover {
+    pub path: String,
+    pub sha256: String,
+    pub media_type: String,
+    pub bytes: u64,
+    pub made_at_ms: i64,
+    pub run: String,
+}
+
 /// `POST /v1/projects/{id}/reclaim`: lists what it would delete: orphans' versions, and any file nothing else names. With
-/// `yes` it deletes them. Never automatic.
+/// `yes` it's refused for now, as one of them may be a take that its box lost.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reclaim {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -2170,6 +2210,9 @@ pub struct HistoryEntry {
     pub edits: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone: Option<Undone>,
+    /// History scope (`"canvas"` for canvas-level edits, `"node:<box_id>"` for single-node internal edits).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
 }
 
 /// When a history entry was undone, and by whom.
@@ -2183,6 +2226,51 @@ pub struct Undone {
     pub except: Vec<String>,
 }
 
+/// `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Deleted {
+    pub items: Vec<DeletedItem>,
+    /// Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub synced: bool,
+}
+
+/// A deleted box, or with `take` one take of a box that's there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct DeletedItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noun: Option<String>,
+    pub at_ms: i64,
+    /// When its files go for good; none for a take, which stays until the project's space is freed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_ms: Option<i64>,
+    /// What it shows, by hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// How many takes come back with it.
+    pub takes: u32,
+    /// The start of a box's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Restored {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub was: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take: Option<u32>,
+}
+
 /// `GET /v1/projects/{id}/history`: newest first, and the entries undo and redo would take now.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -2194,7 +2282,7 @@ pub struct History {
     pub redo: Option<String>,
 }
 
-/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
+/// `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next (optionally scoped).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct HistoryStep {
@@ -2202,6 +2290,9 @@ pub struct HistoryStep {
     pub entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
+    /// Optional history scope (`"canvas"` or `"node:<box_id>"`). When set without `entry`/`edit`, steps strictly within this scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.

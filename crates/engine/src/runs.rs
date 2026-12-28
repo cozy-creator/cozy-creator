@@ -715,6 +715,24 @@ fn unescape(name: &str) -> String {
     }
     String::from_utf8_lossy(&out).into_owned()
 }
+/// Why the built-in `package` won't do `request`, sent with `files`, in the words its worker would use once everything is downloaded
+/// (cr-760). None: it takes it, or something else is to be said of it later.
+pub fn request_refused(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[api::machine::InputFile]) -> Option<String> {
+    let files: Vec<InputFile> = files.iter().cloned().map(Into::into).collect();
+    refused_by_its_package(package, function, attention_kernel, request, &files)
+}
+
+/// `request` as `Runs::prepare` tidies it up for the worker: a package is stricter with names than Cozy is. One that can't be tidied up,
+/// or whose function isn't there, is refused later in the words for that.
+fn refused_by_its_package(package: &str, function: &str, attention_kernel: &str, request: &Value, files: &[InputFile]) -> Option<String> {
+    let builtin = api::builtins::find(package)?;
+    let interface = builtin.cached_descriptor().interface.clone();
+    let entry = api::interface::entrypoint(&interface, function)?;
+    let mut request = request.clone();
+    inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some(builtin.package), &mut request, files).ok()?;
+    api::builtins::refuses(builtin.package, function, attention_kernel, &request)
+}
+
 fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
@@ -1941,6 +1959,14 @@ impl Runs {
         // A warm run naming no entrypoint installs its code, then makes its choices present.
         let install_only = spec.warm && spec.entrypoint.is_empty();
         let hub = spec.hub.clone().or_else(|| self.own_hub.clone());
+        // What the package itself won't do is said before its weights are lined up (cr-760).
+        let takes_it = |package: &str| match refused_by_its_package(package, &spec.entrypoint, &spec.attention_kernel, &spec.input, &spec.inputs) {
+            Some(why) if !spec.warm => Err(refused("invalid_request", why)),
+            _ => Ok(()),
+        };
+        if let Source::Release { package, .. } = &spec.source {
+            takes_it(package)?;
+        }
         // Its weights come at its place in the download line while its code installs (cl-966).
         let planning = std::time::Instant::now();
         let mut early = self.early(actor, id, &spec, hub.clone(), &stoppable.stop);
@@ -1966,6 +1992,9 @@ impl Runs {
             Some(installed) => Some(self.callee_view(installed, &spec.application)?),
             None => None,
         };
+        if let Some(installed) = &held {
+            takes_it(&installed.package)?;
+        }
         let installed_ms = planning.elapsed().as_millis();
         let release = match &spec.source {
             Source::Release { package, release, digest, card } => Some((package.clone(), release.clone(), digest.clone(), card.clone())),
@@ -2205,7 +2234,9 @@ impl Runs {
                 // A caller's guess (cl-1104): what nothing of was here is its own to bring, the first to go on a short disk, and
                 // its download ends for a run's need that has to make room.
                 let guessed = crate::ahead::guess(caller.sent_as()).then(|| {
-                    crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
+                    if !crate::ahead::only_held(self.publisher.store(), caller.sent_as()) {
+                        crate::ahead::brought(self.publisher.store(), &all_of(&reads), true);
+                    }
                     crate::ahead::needs(self.publisher.store(), caller.sent_as(), &reads.needed);
                     self.record_reads(id, Some(&installation), &reads.needed);
                     crate::ahead::downloading(&stoppable.stop)
@@ -2374,6 +2405,9 @@ impl Runs {
             false => crate::reclaim::for_models(self.publisher.store())?.free(),
         };
         let lined = fetch.lined(reads, order.0, order.1, free)?;
+        if lined.account.needs > 0 && crate::ahead::only_held(self.publisher.store(), caller.sent_as()) {
+            return Err(refused(crate::ahead::COMES_WITH_RENDER, crate::ahead::COMES_WITH_RENDER_SAID));
+        }
         let (under_way, cut) = fetch.set_aside(&lined);
         room(lined.account.needs.saturating_sub(under_way), cut)?;
         for note in &lined.held_back {
@@ -2435,6 +2469,9 @@ impl Runs {
     fn early(&self, actor: &str, id: &str, spec: &Spec, hub: Option<hub::Source>, stop: &Stop) -> Option<Arc<crate::access::Fetch>> {
         let Source::Release { package, release, digest, card } = &spec.source else { return None };
         if spec.entrypoint.is_empty() || !spec.parent.is_empty() || spec.set.is_some() || spec.remove {
+            return None;
+        }
+        if crate::ahead::only_held(self.publisher.store(), self.service.engine.run_name(id).sent_as()) {
             return None;
         }
         let asker = self.asker(id, spec);
@@ -4179,6 +4216,63 @@ mod model_need_tests {
         }).collect()
     }
 
+    /// cr-760: with an empty store, 38 GB came first and the package's no after them. In a process of its own: a process declares its
+    /// local origins once.
+    #[test]
+    fn what_a_package_refuses_asks_nothing_of_the_hub() {
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runs::model_need_tests::refused_before_the_hub", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let said = [ran.stdout, ran.stderr].map(|said| String::from_utf8_lossy(&said).into_owned()).concat();
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    #[ignore = "run by what_a_package_refuses_asks_nothing_of_the_hub"]
+    #[test]
+    fn refused_before_the_hub() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        api::builtins::asked_through(|package, _, _, request| (package == "_/ltx-2.5" && request["duration_s"] == 20).then(|| "up to 12 seconds".into()));
+        let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Its connections count, whatever is said on them.
+        let (origin, asked) = (format!("http://{}", hub.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
+        tensorfs::fetch::declare_local([&origin]).unwrap();
+        std::thread::spawn({
+            let asked = asked.clone();
+            move || hub.incoming().for_each(|_| _ = asked.fetch_add(1, Ordering::SeqCst))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let (runs, pool) = read::lease_tests::test_runs_and_pool(dir.path());
+        runs.service.configure_pool(pool).unwrap();
+        let runs = Arc::new(runs);
+        // A guess ahead of its render, which a rental would download for, is asked about as the run itself is.
+        for (at, id) in (1..).zip(["sent", "cozy:prepare:guess"]) {
+            let source = Source::Release { package: "_/ltx-2.5".into(), release: String::new(), digest: String::new(), card: String::new() };
+            let hub = Some(hub::Source::new(&origin, None, None).unwrap());
+            let request = json!({"prompt": "Rain.", "resolution": "1080p", "duration_s": 20});
+            let spec = Spec { source, hub, warm: false, ..asked_of("generate", request, &[], (true, "")) };
+            let run = read::lease_tests::accept_claimed(&runs, "actor", id, at, "", 0).id;
+            let no = runs.prepare("actor", &run, spec, &runs.service.engine.stoppable(&run)).map(drop).unwrap_err();
+            assert_eq!((no.code, no.message.as_str(), asked.load(Ordering::SeqCst)), ("invalid_request", "up to 12 seconds", 0), "{id}");
+        }
+    }
+
+    /// cr-760: a field that there isn't is refused by Cozy as it was before anybody asked the package, not in the package's words.
+    #[test]
+    fn a_field_that_does_not_exist_is_refused_in_the_same_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = local_package(dir.path(), "_/minimax-h3");
+        let request = json!({"prompt": "Rain.", "nonsense": 1});
+        let interface = api::builtins::find("_/minimax-h3").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&interface, "generate").unwrap();
+        let today = inputs::validate_and_normalize_request_with_interface(Some(&interface), entry, Some("_/minimax-h3"), &mut request.clone(), &[]).unwrap_err();
+        assert_eq!(request_refused("_/minimax-h3", "generate", "", &request, &[]), None);
+        let mut models = vec![local_choice("text_encoder", "other", &[]), local_choice("turbo_lora", "other", &[])];
+        models.extend(["fl2va_segment.models.base_model", "ref2va_segment.models.base_model"].map(|slot| local_choice(slot, "base", &[])));
+        let refused = prepare(&runs, Spec { warm: false, ..asked_of("generate", request, &models, (true, "")) }).unwrap_err();
+        assert_eq!((refused.code, refused.message), (today.code, today.message));
+    }
+
     /// cl-1671: a run, or a call whose caller goes on, is canceled while it's prepared, after the last look at its stop. Its preparation ends
     /// all the same, and nothing is held for it.
     #[test]
@@ -4377,62 +4471,71 @@ mod model_need_tests {
         assert_eq!(prepared(&submit("remove", two(), "", true)), crate::journal::State::Completed);
     }
 
+    /// Runs in `dir` of a function of `signer`'s whose model and LoRA aren't here, but on the Hub in `at`; what's published there; and a call
+    /// of it. A signer's lists are the whole process's.
+    fn models_at_a_hub(signer: crate::api::auth::VerifiedActor, dir: &std::path::Path, at: &std::path::Path) -> (Arc<Runs>, [ObjectRef; 2], api::machine::RunSpec) {
+        use api::machine as v1;
+        use tensorfs::format::{Model, Tree};
+        let mut runs = local_package(dir, "_/minimax-h3");
+        // Its Hub holds a model and a LoRA that aren't here.
+        let mut writer = tensorfs::store::StoreWriter::open_exclusive(at).unwrap();
+        writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
+        let hub = writer.store().clone();
+        let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
+            let store = runs.publisher.store();
+            let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
+            let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
+            let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
+            let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
+            let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
+            let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
+            let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
+            let name = format!("author/{name}");
+            hub.update_ref(&name, |_| {
+                let mut model = Model::new(&name);
+                model.set_lane("1.0", "bf16", tree.clone());
+                model.add_checkpoint(tree.clone());
+                Some(model)
+            }).unwrap();
+            tree
+        });
+        Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.to_string_lossy().into_owned(), ca_der: None, capability: None });
+        let engine = runs.service.engine.clone();
+        let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
+        let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
+        let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.join("cozy-runtime")));
+        crate::published::publish_native_generation(&dir.join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
+        let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
+        engine.bind_installation(Installation {
+            actor: actor_id(signer), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
+        }).unwrap();
+        // One by its release with a LoRA, the other by its commit.
+        let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
+        let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
+        let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
+        let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
+        let spec = v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Installation("two".into())),
+            entrypoint: "make".into(),
+            payload: Some(v1::Json::parse("{}").unwrap()),
+            models: vec![first, second],
+            ..Default::default()
+        };
+        (runs, released, spec)
+    }
+
     /// What's planned ahead, what the Hub answered for it and what its function reads are nowhere in the journal. Quotes know what it reads,
     /// but for an item kept only while its computer is connected, or on no list any more.
     #[test]
     fn what_is_planned_ahead_stays_in_memory() {
         use api::machine as v1;
-        use tensorfs::format::{Model, Tree};
         let signer = crate::api::auth::VerifiedActor { public_key: [7; 32], owner: true, owns_machine: true };
         let actor = actor_id(signer);
         for connected in [false, true] {
             let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-            let mut runs = local_package(dir.path(), "_/minimax-h3");
-            // Its Hub holds a model and a LoRA that aren't here.
-            let mut writer = tensorfs::store::StoreWriter::open_exclusive(at.path()).unwrap();
-            writer.complete_reconciliation(&Default::default(), &Default::default()).unwrap();
-            let hub = writer.store().clone();
-            let released = [("base", 1), ("look", 2)].map(|(name, byte)| {
-                let store = runs.publisher.store();
-                let mine = crate::storage::local(store, &format!("local/{name}")).unwrap().unwrap();
-                let read = Header::from_cbor(&store.read(&mine.header).unwrap()).unwrap();
-                let parts: Vec<_> = read.components().iter().map(|part| read.component_v2(&part.name).unwrap()).collect();
-                let weights = hub.put_bytes(&[byte; 2 * 4096]).unwrap();
-                let header = Header::new_v2(vec![weights; parts.len()], None, parts, Default::default()).unwrap();
-                let header = hub.put_bytes(&header.to_cbor().unwrap()).unwrap();
-                let tree = hub.put_tree(&Tree::of("bf16", header, &Default::default()).unwrap()).unwrap();
-                let name = format!("author/{name}");
-                hub.update_ref(&name, |_| {
-                    let mut model = Model::new(&name);
-                    model.set_lane("1.0", "bf16", tree.clone());
-                    model.add_checkpoint(tree.clone());
-                    Some(model)
-                }).unwrap();
-                tree
-            });
-            Arc::get_mut(&mut runs).unwrap().own_hub = Some(hub::Source { origin: at.path().to_string_lossy().into_owned(), ca_der: None, capability: None });
+            let (runs, released, spec) = models_at_a_hub(signer, dir.path(), at.path());
             let engine = runs.service.engine.clone();
-            let slots = ["first", "second"].map(|name| json!({"path": format!("make.models.{name}"), "class": "Model", "components": ["transformer"]}));
-            let card = json!({"format": "cozy.package.interface/1", "application": "two:app", "entrypoints": [{"name": "make", "models": slots}]});
-            let (generation, native) = ("b".repeat(32), crate::native_executor::NativeExecutor::Strassen(dir.path().join("cozy-runtime")));
-            crate::published::publish_native_generation(&dir.path().join("gens"), &generation, "acme/two", "0.1.0", &card, "", &native).unwrap();
-            let interface = serde_json::to_vec(&runs.service.catalog.resolve(&generation).unwrap().record.interface).unwrap();
-            engine.bind_installation(Installation {
-                actor: actor.clone(), alias: "two".into(), generation, package: "acme/two".into(), release: "0.1.0".into(), interface, ..Default::default()
-            }).unwrap();
-            // One by its release with a LoRA, the other by its commit.
-            let look = v1::Adapter { model: "author/look".into(), release: "1.0".into(), strength: "1".into(), ..Default::default() };
-            let base = |parameter: &str| v1::ModelChoice { parameter: parameter.into(), model: "author/base".into(), ..Default::default() };
-            let first = v1::ModelChoice { release: "1.0".into(), adapters: vec![look], ..base("first") };
-            let second = v1::ModelChoice { manifest: released[0].id(), ..base("second") };
-            let spec = v1::RunSpec {
-                kind: v1::RunKind::Call,
-                source: Some(v1::Source::Installation("two".into())),
-                entrypoint: "make".into(),
-                payload: Some(v1::Json::parse("{}").unwrap()),
-                models: vec![first, second],
-                ..Default::default()
-            };
             let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
             let item = v1::Predicted { key: "guess".into(), spec, connected, ..Default::default() };
             let prepared = |runs: &Arc<Runs>, item: v1::Predicted| {
@@ -4495,6 +4598,54 @@ mod model_need_tests {
             // The run above wrote its own.
             if connected { assert_eq!(written(), [false; 5]); }
         }
+    }
+
+    /// On a person's own computer a guess downloads nothing, neither a model nor its LoRA. Once they're here, it makes its function ready (cl-1762).
+    #[test]
+    fn a_guess_brings_no_model_to_a_persons_own_computer() {
+        use api::machine as v1;
+        let (dir, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let signer = crate::api::auth::VerifiedActor { public_key: [8; 32], owner: true, owns_machine: true };
+        let (runs, released, with_lora) = models_at_a_hub(signer, dir.path(), at.path());
+        let (engine, store) = (runs.service.engine.clone(), runs.publisher.store());
+        store.share_disk(1, std::time::Duration::MAX, |_| true);
+        let mut plain = with_lora.clone();
+        plain.models[0].adapters.clear();
+        let lifecycle = crate::machine::lifecycle::Lifecycle::open(dir.path().join("idle.json"), false, true, 900_000).unwrap();
+        // Lists them, and waits until their runs have ended.
+        let listed = |list: &'static str, items: &[(&str, &v1::RunSpec)]| {
+            let predicted = items.iter().map(|(key, spec)| v1::Predicted { key: (*key).into(), spec: (*spec).clone(), ..Default::default() }).collect();
+            crate::ahead::put(&runs, signer, list, predicted, lifecycle.admit().unwrap()).unwrap();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            let over = |key: &str| engine.get_public(Some(&actor_id(signer)), &format!("{list}{key}")).is_ok_and(|run| run.state.terminal());
+            while !items.iter().all(|(key, _)| over(key)) {
+                assert!(std::time::Instant::now() < until);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let stands = |id: &str| {
+            let said = crate::ahead::standing(&engine.store, false, vec![runs.listed_state(signer, id).unwrap()]).remove(0);
+            (said.state, said.waiting, said.reason.map(|reason| reason.code))
+        };
+        let weights = || [1u8, 2].map(|byte| store.holds(&ObjectRef::of(&[byte; 2 * 4096])));
+        let waits = || ("evicted".to_owned(), v1::ITS_RENDER.to_owned(), None);
+
+        listed(crate::ahead::PREPARE, &[("lora", &with_lora), ("plain", &plain)]);
+        assert_eq!((["cozy:prepare:lora", "cozy:prepare:plain"].map(stands), weights()), ([waits(), waits()], [false; 2]));
+
+        // Nor does a render bring what it only may read.
+        let may = crate::access::Needs { needed: vec![], extras: vec![("draw".into(), vec![(released[0].id(), vec![])])] };
+        let fetch = crate::access::Fetch::new(runs.publisher.machine().clone(), runs.own_hub.clone(), u64::MAX);
+        let lined = fetch.lined(&may, &|_| 0, &|_| 0, u64::MAX).unwrap();
+        assert_eq!((lined.account.extras, lined.held_back.len()), (0, 0));
+        drop(fetch);
+
+        // Asked for, both come.
+        listed(crate::ahead::UPCOMING, &[("asked", &with_lora)]);
+        assert_eq!((stands("cozy:upcoming:asked").0.as_str(), weights()), ("succeeded", [true; 2]));
+        assert_eq!(stands("cozy:prepare:plain"), ("evicted".to_owned(), String::new(), None), "its caller sends it again");
+        listed(crate::ahead::PREPARE, &[("again", &with_lora)]);
+        assert_eq!(stands("cozy:prepare:again"), ("succeeded".to_owned(), String::new(), None));
     }
 
     /// Only a project has its runs' plan, what they came to and what the Hub answered, and there's one for all that ask the same.
@@ -4812,15 +4963,24 @@ mod model_need_tests {
         let hub = writer.store().clone();
         let mut model = Model::new("acme/chat");
         let (other, runs_here) = ("cozy.qwen4_hf.mm/1", "cozy.qwen4.lm/1");
-        let releases: [(&str, &[(&str, &str, bool)]); 7] = [
+        // Two whose experts Cozy stored otherwise before 0.1.0.
+        let (apart, from_a_gguf) = ("cozy.qwen3_5.lm/1", "cozy.qwen3_5_moe.lm/1");
+        let releases: [(&str, &[(&str, &str, bool)]); 12] = [
             ("1.0", &[("model", other, true)]), ("2.0", &[("model", runs_here, true)]), ("3.0", &[("model", "cozy.unrecognized/1", true)]),
             ("4.0", &[("model", "cozy.metadata/1", false), ("text_encoder", runs_here, true)]), ("5.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
             ("6.0", &[("model", other, true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]), ("7.0", &[("model", other, true), ("text_encoder", runs_here, true)]),
+            ("8.0", &[("model", apart, true)]), ("9.0", &[("model", apart, true), ("text_encoder", runs_here, true)]), ("10.0", &[("model", from_a_gguf, true)]),
+            ("11.0", &[("model", "cozy.qwen5.lm/1", true)]), ("12.0", &[("model", "cozy.qwen5.lm/1", true), ("mmproj", "cozy.qwen3_vl.vision/1", true)]),
         ];
         let [(header, weights), ..] = releases.map(|(release, parts)| {
             let weights = hub.put_bytes(release.repeat(4096).get(..4096).unwrap().as_bytes()).unwrap();
             let parts = (0..).zip(parts).map(|(chunk, (name, arch, filled))| {
-                let tensor = Tensor { key: "w.weight".into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
+                let key = match *arch {
+                    arch if arch == apart => "layers.0.mlp.experts.0.gate_and_up_proj.weight",
+                    arch if arch == from_a_gguf => "blk.0.ffn_gate_exps",
+                    _ => "w.weight",
+                };
+                let tensor = Tensor { key: key.into(), dtype: Dtype::BF16, shape: vec![32, 64], body: Body::Data(Location { chunk, offset: 0, length: 4096 }) };
                 let component = Component { name: (*name).into(), class: ClassRef::new("test", "1", "Weights"), tensors: filled.then_some(tensor).into_iter().collect(), ..Default::default() };
                 let groups = filled.then_some((0, GroupMeta { kind: GroupKind::PinnedShared, aligned_bytes: 4096 })).into_iter().collect();
                 ComponentV2 { component, arch: (*arch).into(), groups, tensor_groups: filled.then_some(0).into_iter().collect() }
@@ -4847,6 +5007,11 @@ mod model_need_tests {
         assert!(refused.message.starts_with(says) && refused.message.ends_with(" instead"), "{}", refused.message);
         let store = runs.publisher.store();
         assert!(store.holds(&header) && !store.holds(&weights));
+        // A language model of a kind that this version doesn't know may run in a newer one.
+        for release in ["11.0", "12.0"] {
+            let refused = ask(release, &[]).unwrap_err().message;
+            assert!(refused.contains(" here. A newer Cozy may run it (`cozy update`). Take openuncensored/qwen4-"), "{refused}");
+        }
         ask("2.0", &[]).unwrap();
         ask("3.0", &[]).unwrap();
         // Only parts with weights count. Qwen4's chat takes whichever part it can load, unless the person names one; Qwen3's takes `model`.
@@ -4855,6 +5020,13 @@ mod model_need_tests {
         assert!(ask("6.0", &[]).unwrap_err().message.contains("can't run: none of its parts is of a kind that this version of Cozy can run here."));
         assert_eq!(ask("7.0", &["model"]).unwrap_err().code, "model_arch_unsupported");
         assert_eq!(ask_of(&names_a_part, "5.0", &[]).unwrap_err().code, "model_arch_unsupported");
+        let experts = "can't run: its model's experts are stored in a way that this version of Cozy doesn't read. Install it again from its original files.";
+        for refused in [ask("8.0", &[]), ask("10.0", &[]), ask("9.0", &[]), ask("9.0", &["model"]), ask_of(&names_a_part, "9.0", &[])] {
+            let refused = refused.unwrap_err();
+            assert!(refused.code == "model_arch_unsupported" && refused.message.contains(experts), "{}", refused.message);
+        }
+        // Its other part runs, if a person names it: the loader takes the first one it knows.
+        ask("9.0", &["text_encoder"]).unwrap();
         ask_of(&names_a_part, "2.0", &[]).unwrap();
     }
 

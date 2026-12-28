@@ -156,6 +156,11 @@ impl CozyEnv {
                 .env("XDG_RUNTIME_DIR", &run_dir)
                 .env("XDG_CACHE_HOME", &cache_dir)
                 .env("XDG_CONFIG_HOME", &config_dir);
+            // A stand-in for a card's driver, where the journey put one.
+            let driver = root.join("driver");
+            if driver.is_dir() {
+                cmd.env("LD_LIBRARY_PATH", driver);
+            }
         }
         cmd
     }
@@ -530,6 +535,15 @@ impl IsolatedHome {
         cozy_bin: &Path,
         config_toml: Option<&str>,
     ) -> Result<Self, JourneyError> {
+        Self::start_prepared(cozy_bin, config_toml, |_| Ok(()))
+    }
+
+    /// `start_with_config`, once `prepare` has put in the home what its Calcifer is to find.
+    pub fn start_prepared(
+        cozy_bin: &Path,
+        config_toml: Option<&str>,
+        prepare: impl FnOnce(&Path) -> Result<(), JourneyError>,
+    ) -> Result<Self, JourneyError> {
         let dir = tempfile::Builder::new()
             .prefix("_journey_home_")
             .tempdir()?;
@@ -538,6 +552,7 @@ impl IsolatedHome {
             std::fs::create_dir_all(&cozy_dir)?;
             std::fs::write(cozy_dir.join("config.toml"), cfg)?;
         }
+        prepare(dir.path())?;
         let port = free_loopback_port()?;
         let env = CozyEnv {
             cozy_bin: cozy_bin.to_path_buf(),

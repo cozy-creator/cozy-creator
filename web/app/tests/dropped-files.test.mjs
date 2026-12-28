@@ -507,6 +507,7 @@ describe("While a dropped file is on its way to Calcifer", () => {
 
   it("still says it after an Undo of what was typed since", async () => {
     await drop("shot")
+    store.focusedName.set("shot")
     store.setField("shot", "prompt", "a dog <ref>")
     await settled()
     store.undo()
@@ -591,9 +592,11 @@ describe("While a dropped file is on its way to Calcifer", () => {
     open({ ...card("shot"), fields: { node_kind: "image" } })
     await drop("shot")
     assert.equal(prompt(), "<ref>")
+    store.focusedName.set("shot")
     store.undo()
     await settled()
     assert.deepEqual([prompt() || "", names(), sent], ["", ["ref", "shot"], ["shot: null"]])
+    store.focusedName.set(null)
     store.undo()
     await settled()
     assert.deepEqual([names(), outbox.owed.get().count, store.history.nextUndo()], [["shot"], 0, undefined])
@@ -713,5 +716,40 @@ describe("While a dropped file is on its way to Calcifer", () => {
     // Another writer's, told by the stream alone: it's newer than the save, so it has that.
     news(assets.map((asset) => (asset.name === "shot" ? { ...asset, etag: "new", fields: { ...asset.fields, prompt: "a cat" } } : asset)), { shot: ++revision })
     assert.equal(prompt(), "a cat")
+  })
+
+  it("keeps optimistic showAs isolated between Focus (node-local) and Canvas free-roam Undo", async () => {
+    const pos = () => {
+      const p = store.get("shot")?.pose
+      return p?.kind === "moving" ? p.target : p?.kind === "synced" ? p.card : undefined
+    }
+    // 1. Focus edit at x=0, then canvas move to x=300, then Focus Undo -> x must stay 300!
+    store.focusedName.set("shot")
+    store.setField("shot", "prompt", "a fox")
+    await settled()
+    assert.equal(prompt(), "a fox")
+
+    store.focusedName.set(null)
+    store.dragStopped([{ id: "shot", data: { name: "shot" }, position: { x: 300, y: 120 }, bounds: { x: 300, y: 120, w: 240, h: 180 } }])
+    await settled()
+    assert.equal(pos()?.x, 300)
+
+    store.focusedName.set("shot")
+    store.undo()
+    assert.equal(prompt(), "a cat", "Focus Undo reverts node-local prompt optimistically")
+    assert.equal(pos()?.x, 300, "Focus Undo must never jump canvas card pose back to stale pre-move row")
+    assert.equal(store.serverRows?.get("shot")?.x, 300, "Focus Undo must never overwrite serverRows")
+    await settled()
+
+    // 2. Canvas Undo after a Focus edit -> prompt must stay intact while x reverts to 0!
+    store.setField("shot", "prompt", "a wolf")
+    await settled()
+    assert.equal(prompt(), "a wolf")
+
+    store.focusedName.set(null)
+    store.undo()
+    assert.equal(pos()?.x, 0, "Canvas Undo reverts card move back to x=0")
+    assert.equal(prompt(), "a wolf", "Canvas Undo must never clobber node-local prompt optimistically")
+    await settled()
   })
 })

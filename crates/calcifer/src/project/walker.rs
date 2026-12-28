@@ -427,7 +427,7 @@ impl Graph {
 }
 
 /// What a take's run key starts with: `project-` and 32 hex digits, whoever made it.
-const OWED: &str = "project-";
+pub(super) const OWED: &str = "project-";
 
 /// Whether a run's key is a walk's: the run of a take.
 pub(crate) fn is_owed_key(key: &str) -> bool {

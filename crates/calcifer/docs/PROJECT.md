@@ -1,6 +1,6 @@
 # A project: boxes, mentions and renders
 
-A project is its `project.db` (`PROJECT-DB.md`); the page and the CLI change it through Calcifer's HTTP API (`CALCIFER-API.md`). There is no project file to edit and no YAML export or import (cl-930). The reasons are in `tracker/design/project-format-ui.md` and `tracker/design/tools.md`.
+A project is its `project.db` (`PROJECT-DB.md`); the page and the CLI change it through Calcifer's HTTP API (`CALCIFER-API.md`). There is no project file to edit: `cozy get` writes boxes out as YAML, and `cozy apply` merges them back in. The reasons are in `tracker/design/project-format-ui.md` and `tracker/design/tools.md`.
 
 ## The idea
 
@@ -32,7 +32,7 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 | `kyogre_art`, a dropped file: a hidden hash, and words for what mentions it | `{"approved": "65b436d4f9a3", "description": "The original art of Kyogre."}` |
 | `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
 | `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
-| `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "tracks": [{"clips": ["<awaken>", {"video": "<erupt>", "in": 12, "out": 132}, {"image": "<title_card>", "frames": 48}]}]}` |
+| `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "timeline": {"tracks": [{"clips": [{"clip": "<awaken>"}, {"clip": "<erupt>", "in": 12, "out": 132}, {"clip": "<title_card>", "frames": 48}]}]}}` |
 
 ## What the platform reads
 
@@ -58,9 +58,10 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 | Tool | Inputs |
 |---|---|
-| A shot, `minimax-h3/generate` | `prompt`, `duration_s` (from 5; more than 15 in several goes, up to 907; alias `duration`), `turbo`, `aspect_ratio`, `first_frame`, `last_frame`, `plate` (`video`, `use_audio`), `preset`, `resolution`; on `generate`, `turbo`, on unless it says `false`, and `steps`, only with it off |
-| An upscale, `minimax-h3/upscale` | `video`, `resolution` |
-| A picture, `qwen-image-2/generate_turbo`, `generate` | `prompt`, `aspect_ratio`, `megapixels`. They're one box, and its Turbo flips `tool` between them |
+| A shot, `minimax-h3/generate` | `prompt`, `duration_s` (from 5; more than 15 in several goes, up to 907; alias `duration`), `aspect_ratio`, `first_frame`, `last_frame`, `turbo` (on unless it says `false`), `quality` (`fast`, `standard`, `full`), `generate_audio`, `hear_source_audio`, `steps`, `carried_frames` |
+| An edit of a video, `minimax-h3/edit` | `plate` (the video), `edit` (`vfx_edit`, `character_swap`, `head_swap`, `style_transfer`, `motion_transfer`), `prompt`, `duration_s`, `composite`, `turbo`, `quality`, `generate_audio`, `hear_source_audio` |
+| An upscale, `minimax-h3/upscale` | `video`, `to` (`1080p`, `1440p`, `2160p`), `prompt`, `denoise` |
+| A picture, `qwen-image-2/image` | `prompt`, `aspect_ratio`, `megapixels`, `turbo` |
 | An edit or a frame, `cozy/edit`, `cozy/frame` | See below |
 
 **A shot's `prompt`** accepts plain prose or MiniMax H3's official template sections (`[summary]`, `[detailed_description]`, `[overall_soundscape]`, `[non_diegetic_music]`). When `[non_diegetic_music]` is omitted, H3 emits `non_diegetic_music: N/A` so it never hallucinates unwanted music. A single shot is at most 15 s (`duration_s`). A package chooses its own internals, such as how many context frames H3 keeps.
@@ -71,12 +72,12 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 **By version.** `<name>` is what it stands on, approved else newest, and moves with it. `<name.2>` is version 2, whatever else happens to it. `<self.2>` is a version of the asset whose text it is, which is how a box edits its own picture. A version number is never reused, so one stays what it says when others go. Neither is a dependency: nothing waits for it and it closes no cycle. `<self>` alone is refused (`input_missing`): it would change its own input with every render. A version deleted or never made warns and is omitted so inference still runs; `reclaim` keeps every file a `<name.N>` names. Names match in any case, and a name can't end in `.` and digits or be `self`: one already in a project goes on working, and `<foo.2>` reads the asset called that.
 
-- **A package's own tags:** its tool declares them, `@app.tool(reserved=["d", "scenetrans", "cutoff"])`. In the text of an asset that function makes, each stays text in any case, and reaches it unchanged. A project naming something the same is warned at the name, and `<d>` is the tag.
+- **A package's own tags:** its tool declares them (`with_tool_reserved`). In the text of an asset that function makes, each stays text in any case, and reaches it unchanged. A project naming something the same is warned at the name, and `<d>` is the tag.
 - **What can't be a name** is text, with no warning, as `<Picture 1>` and `</d>` are.
 - **A name that names nothing** emits a warning and is omitted from the bound prompt (or leaves a slot empty) so inference still runs: `<Image-1> is no longer in the project, so Cozy continued without it.`, with `did you mean <kyogre>?` when it's close (or `<Image-1> was deleted, so Cozy continued without it.`). `status` and project warnings surface it ahead of a render. Until a function is read, at its first render, its assets' are held back, because they may be its tags. An approved asset runs nothing unless you name it. An edit leaves out a clip it can't read. Only bare `<self>` (without a fixed version) is refused with `input_missing`.
 - **A cycle:** a mention that closes one stays plain text, with a warning, and both still render.
 
-**What a reader gets of what it mentions:** in a prompt, its file and `description`, under the key the mention spells (`Amy`, `Amy.2`, `page.cleaned`, `walk:48-120`), in the prompt's own `references`; in a slot, its file, with its `description` and its version's extras (`latents`) when the slot takes them and the same package made it. Whatever tool made it, a reader sees only that. What made it, its `instructions` or a shot's `summary`, is for its maker alone, and never crosses a mention.
+**What a reader gets of what it mentions:** in a prompt, its file and `description`, under the key the mention spells (`Amy`, `Amy.2`, `page.cleaned`, `walk:48-120`), in the prompt's own `references`; in a slot, its file, with its `description` and its version's extras (`latents`) when the slot takes them and the same package made it. Whatever tool made it, a reader sees only that. What made it, its `prompt`, is for its maker alone, and never crosses a mention.
 
 ## How rendering decides
 
@@ -91,7 +92,7 @@ An asset that is only a `description`, with no tool and no file, stands as words
 
 **A box with no tool.** A box is its words, an optional tool, and its versions. With versions and no `tool:` it's a box of pictures: one primary (`approved`, else its newest) and a description, and dropping another file on the box in the browser adds the next version. Taking a tool off takes its fields with it (Undo puts them back); its versions, numbers, `approved` and `description` stay.
 
-Putting a tool on a text asset moves its `text` to `instructions`. On a picture, the tool starts from the version shown, approved else newest: `<self.N>` in its first required picture slot, else at the start of its first prompt. A tool approves nothing.
+Putting a tool on a text asset moves its `text` to `prompt`. On a picture, the tool starts from the version shown, approved else newest: `<self.N>` in its first required picture slot, else at the start of its first prompt. A tool approves nothing.
 
 **The key** is blind to names: eight hex digits of its tool (no release, no root namespace), `models`, `lora` and its fields after defaults, each box they mention replaced by its number in order of first mention (`<Amy.2>` is `<#0.2>`), then twelve for each of those boxes: its `description` and the files of each version read, or a text box's words. So a rename changes no key, and editing a box's description changes its readers', `<Abr.2>`'s too. Inputs plus the seed never run twice: a seed in its fields, or a function with no seed, has one result per key.
 
@@ -106,12 +107,15 @@ cozy new garden
 cd garden
 cozy open
 cozy status
+cozy get
 ```
+
+`cozy get` lists the boxes, one a line. `cozy get shot_2 -o shot_2.yaml` writes one whole into a file, and `cozy apply -f shot_2.yaml` merges your changes in; `cozy diff -f shot_2.yaml` only shows them.
 
 `cozy new <directory>` accepts a relative or absolute path. Use `.` for the current directory.
 `cozy open`, `cozy run` and `cozy status` use an existing project for the current directory.
 
-Use the browser for asset import, creation, field edits, rendering, approval, history and undo. The browser and other API clients use the project endpoints described in `CALCIFER-API.md`, and edits appear in connected views.
+The browser does everything: import, new boxes, their fields, renders, approval, history and Undo. The command line makes, changes, deletes and renders boxes. The browser and other API clients use the project endpoints described in `CALCIFER-API.md`, and edits appear in connected views.
 
 ## Queueing
 
@@ -147,7 +151,7 @@ Discarding a take takes it off its asset at once. Nothing runs and no bytes go: 
 - **The last take:** the asset stays, with no take, and a render makes it again like anything with no state.
 - **A running take** isn't a take yet: Cancel in the browser stops it.
 - **What read it** reads what the asset stands on now. A take that picked up from this one stands, and still says which take it picked up from.
-- **`reclaim`** ends Undo and deletes the files, except a file another version names, or that a clip of an Edit's version cut.
+- **`reclaim`** ends Undo and deletes the files (refused for now, `leftovers_kept`), except a file another version names, or that a clip of an Edit's version cut.
 
 ## Storyboards
 
@@ -157,7 +161,7 @@ In the browser, render four versions of `clash_board`, approve version 3, then r
 
 ## Functions
 
-A box is a call of its tool, by one binder, the same for the browser's Render and `cozy run`. A tool is a function its package declares with `@app.tool`, taking one struct: its fields are the box (`tracker/design/tools.md`). Each written field goes by its type:
+A box is a call of its tool, by one binder, the same for the browser's Render and `cozy run`. A tool is a function its package declares as one (`with_tool`), taking one struct: its fields are the box (`tracker/design/tools.md`). Each written field goes by its type:
 
 - **Words** (`str`): as written, each text box in place as its words; a box with a file it mentions goes as its name, with a warning.
 - **A prompt** (`Prompt`, or `Prompt[Image]`): its text as written, each mention spelled as its box spells itself, with the boxes it mentions as its own references, in the order first mentioned. What it doesn't take (a video in a `Prompt[Image]`) goes as its name, with a warning.
@@ -168,7 +172,7 @@ A box is a call of its tool, by one binder, the same for the browser's Render an
 - **A pickup** (`Pickup`) is filled only by Pick up from here: `{take, out_frame, …}`, on the frames its `Snap` allows. A sound that the take was made with is heard on from where it is: its reference says at which second of the take it began (`began_s`). Any other sound begins with the new part.
 - **A length** past what its function makes in one go isn't clamped if the function says how it goes on (`goes_on`): one run makes it in as many segments as it takes.
 
-`@app.tool(label=, named=, reserved=)` says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
+The declaration says the rest: its name in the tool list, what a box of it is called (`shot_1`), and its model's own tags. A box is always drawn from its declared fields. Markers on a field (`Range`, `Count`, `Total`, `Ratios`, `Snap`, `Spans`, `Label`, `Placeholder`, `Advanced`) tell the box how to draw it.
 
 ## A long chat
 
@@ -182,15 +186,15 @@ The model of every chat box, if it can call functions, has Cozy's: it reads, cha
 
 The package `cozy` is reserved: Calcifer runs it itself, free, with no machine, when it is rendered by name. An edit reads what each asset stands on, and leaves out one with no version yet. Approving one of its versions puts that film at the root. The same edit isn't rendered again: it says `(unchanged)`, and a deleted `.mp4` or `.otio` comes back at the next render. Each different edit is a version, holding its film, its timeline and the clips that made it.
 
-- **`cozy/edit`:** `tracks: [{clips}]`, one track for now, and a clip's place in the list is its place in the film. A clip is `<name>`, all of it; `{video: <name>, in: 12, out: 132}`, frames at its `fps` (24 by default) counted from 0, `out` exclusive; or `{image: <name>, frames: 48}`, 3 s with no `frames`. On the wire these are `timeline: {tracks: [{clips: [{clip: "<name>", in, out, frames}]}]}`. Sound comes with each clip. It writes `<name>.mp4` and `<name>.otio` at the root. A clip that can't be had, has no version yet, or names nothing is left out with a warning; the rest is cut, and the next render cuts it whole. A clip here that ffprobe can't read fails the edit, and the film that stands stays.
+- **`cozy/edit`:** `timeline: {tracks: [{clips}]}`, one track for now, and a clip's place in the list is its place in the film. A clip is `{clip: <name>}`, all of it; with `in: 12, out: 132`, frames at its `fps` (24 by default) counted from 0, `out` exclusive; or a still, `{clip: <name>, frames: 48}`, 3 s with no `frames`. Sound comes with each clip. It writes `<name>.mp4` and `<name>.otio` at the root. A clip that can't be had, has no version yet, or names nothing is left out with a warning; the rest is cut, and the next render cuts it whole. A clip here that ffprobe can't read fails the edit, and the film that stands stays.
 - **The canvas:** `aspect_ratio` and `resolution: 1440p` on it. Every clip fills it, center-cropped, a still's transparency going to black. A take at another rate is retimed. With no `resolution`, it's the first take's own size when that is the aspect but for a model's rounding, so such takes join with no encode.
-- **`cozy/frame`:** `{tool: cozy/frame, video: <clash>, at: 3}` is one frame of a video.
+- **`cozy/frame`:** one frame of a video, `{tool: cozy/frame, video: <clash>, at: 3}`. It's for projects that have one: `cozy apply` makes no new one.
 
 ## Runs
 
 `cozy run` uses the existing project for the current directory. Create a project with `cozy new <directory>` before running it. `cozy open` prints that project's authenticated local URL for asset editing in the browser.
 
-- **Outputs** land in `files/` by hash, listed as the run's, and the run prints one line per file: `image: 65b436d4f9a3`. There's no memo.
+- **Outputs** land in `files/` by hash, listed as the run's, and `cozy run` ends with one line per file, by its path from where it was called: `Saved: files/65b436….webp`. Of an encrypted project it names only the project: the files there are readable only while it's open. There's no memo.
 - **Use one:** `--file image=65b436d4f9a3` names a file by its hash, and approving that file for `kyogre` in the browser makes it what `kyogre` holds.
 - **`reclaim`** lists a run's files once nothing names them.
 

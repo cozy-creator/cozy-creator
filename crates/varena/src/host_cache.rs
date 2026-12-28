@@ -146,8 +146,8 @@ pub struct PinnedHostBudget {
     asks_idle: OnceLock<AsksIdle>,
 }
 
-/// Has idle models let go of their page-locked RAM one after the other, until the function it's given says that it's enough.
-pub type AsksIdle = fn(&mut dyn FnMut() -> bool);
+/// Has idle models let go of their RAM for so many bytes, one after the other, until the function it's given says that it's enough.
+pub type AsksIdle = fn(usize, &mut dyn FnMut() -> bool);
 
 /// RAII reservation crediting `bytes` back to [`PinnedHostBudget`] on drop.
 #[derive(Debug)]
@@ -218,7 +218,7 @@ impl PinnedHostBudget {
         if got.is_none() && bytes <= self.limit_bytes()
             && let Some(asks) = self.asks_idle.get()
         {
-            asks(&mut || {
+            asks(bytes, &mut || {
                 got = reserve();
                 got.is_some()
             });
@@ -458,7 +458,7 @@ mod tests {
         let asks = |bytes| budget.or_from_idle(bytes, || budget.try_reserve(bytes));
         let left = || IDLE.lock().unwrap().len();
         IDLE.lock().unwrap().extend([3, 3].map(|mib| budget.try_reserve(mib * MIB).unwrap()));
-        budget.asks_idle(|enough| while let Some(one) = { IDLE.lock().unwrap().pop() } {
+        budget.asks_idle(|_, enough| while let Some(one) = { IDLE.lock().unwrap().pop() } {
             drop(one);
             if enough() {
                 return;

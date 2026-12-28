@@ -185,7 +185,11 @@ inferred_params?: { [key in string]: JsonValue }, };
 /**
  * An asset: a stable name holding a set of files.
  */
-export type Asset = { name: string, standing: Standing,
+export type Asset = { name: string,
+/**
+ * Stable immutable box identity from `project.db`, preserved across renames.
+ */
+id?: string, standing: Standing,
 /**
  * The runs making a version of it now (`GET /v1/runs/{id}` says how far).
  */
@@ -347,7 +351,11 @@ export type AssetDeleted = { name: string, at?: Card | null, };
 /**
  * What a write of an asset answers: its name, and its ETag from here on.
  */
-export type AssetMade = { name: string, etag: string,
+export type AssetMade = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, etag: string,
 /**
  * Each of its `moves` another wrote since, left as it is: its row now (null: none).
  */
@@ -852,6 +860,36 @@ export type Cut = { cut: string, path: string, fps: number, cut_at_ms?: number |
 without?: Array<string>, };
 
 /**
+ * `GET /v1/projects/{id}/deleted`: what was deleted and can still come back, newest first (cl-1860).
+ */
+export type Deleted = { items: Array<DeletedItem>,
+/**
+ * Another computer has a copy of the project (`cozy vault sync`): what's deleted for good here stays there.
+ */
+synced?: boolean, };
+
+/**
+ * A deleted box, or with `take` one take of a box that's there.
+ */
+export type DeletedItem = { id: string, name: string, take?: number | null, noun?: string | null, at_ms: number,
+/**
+ * When its files go for good; none for a take, which stays until the project's space is freed.
+ */
+gone_ms?: number | null,
+/**
+ * What it shows, by hash.
+ */
+file?: string | null,
+/**
+ * How many takes come back with it.
+ */
+takes: number,
+/**
+ * The start of a box's words.
+ */
+words?: string | null, };
+
+/**
  * A dev build by content: a wheel named `<distribution>-<version>-….whl`, or a `cozy` binary and
  * the release it says it is (`cozy --version`), when it says one.
  */
@@ -861,6 +899,12 @@ export type DevBuild = { sha256: Digest, name: string, version?: string | null, 
  * Content's name on the wire: `sha256:` and 64 lowercase hex characters.
  */
 export type Digest = string;
+
+/**
+ * This computer's disk with too little room for its machine to start: what a person reads, and the models they can remove
+ * (`POST /v1/machines/local/models/remove`), least recently used first. None on another disk is listed.
+ */
+export type DiskFull = { line: string, models: Array<Removable>, };
 
 /**
  * What a take of a box would be made of. The `active` one is what the box itself says now: its own `fields` are from when it was last left.
@@ -1194,12 +1238,20 @@ names?: Array<string>,
 /**
  * The page's own ids for the edit (`Cozy-Edit`), which undo and redo take as well as `id`.
  */
-edits?: Array<string>, undone?: Undone | null, };
+edits?: Array<string>, undone?: Undone | null,
+/**
+ * History scope (`"canvas"` for canvas-level edits, `"node:<box_id>"` for single-node internal edits).
+ */
+scope?: string, };
 
 /**
- * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next.
+ * `POST /v1/projects/{id}/history/undo` and `…/redo`: one entry by its `id` or the page's `edit`; with nothing, the next (optionally scoped).
  */
-export type HistoryStep = { entry?: string | null, edit?: string | null, };
+export type HistoryStep = { entry?: string | null, edit?: string | null,
+/**
+ * Optional history scope (`"canvas"` or `"node:<box_id>"`). When set without `entry`/`edit`, steps strictly within this scope.
+ */
+scope?: string | null, };
 
 /**
  * What a step undid or redid; `already` when the entry asked was so already, or nothing was left of any.
@@ -1247,7 +1299,11 @@ moves?: { [key in string]: Card }, placed?: { [key in string]: number }, };
 /**
  * What an import made: the element's name, its file's hash, the field that names one of its type (`image`, `video`, `audio`), and its path in the project.
  */
-export type Imported = { name: string, sha256: string, field: string, path: string,
+export type Imported = { name: string,
+/**
+ * Stable immutable box identity from `project.db`.
+ */
+id?: string, sha256: string, field: string, path: string,
 /**
  * Its bytes were in `files/` already, so nothing was copied.
  */
@@ -1506,6 +1562,16 @@ name: string, path: string, used_at_ms: number,
 busy?: boolean, };
 
 /**
+ * One of them: its path in the project, what it is, and the run that made it.
+ */
+export type Leftover = { path: string, sha256: string, media_type: string, bytes: number, made_at_ms: number, run: string, };
+
+/**
+ * `GET /v1/projects/{id}/leftovers`: files that the project's renders made and nothing in it uses any more, the newest first.
+ */
+export type Leftovers = { files: Array<Leftover>, bytes: number, };
+
+/**
  * One named leg of a stage, and its time.
  */
 export type Leg = { name: string, ms: number, };
@@ -1693,6 +1759,10 @@ held?: string | null,
  * hold is what was asked, this what it runs (cl-1196).
  */
 unheld?: string | null,
+/**
+ * On `local`, while its machine doesn't run: its disk is full (cl-1857).
+ */
+disk_full?: DiskFull | null,
 /**
  * What Calcifer itself does with it (cl-1761), beside what the machine does (`status.activity`): said without a status too.
  */
@@ -2318,7 +2388,7 @@ export type NoMachine = {
  */
 needs: string,
 /**
- * Why, once: `This computer has no GPU, and nothing measured says this runs without one: render it on a new rental.`
+ * Why, once: `This computer has no GPU, and this needs one: render it on a new rental.`
  */
 line: string, };
 
@@ -2569,6 +2639,11 @@ sha256?: Digest | null,
  */
 url?: string | null,
 /**
+ * The file in its project's folder that holds them, by its path there (`files/<sha256>.webp`). None of an encrypted project, whose
+ * files are readable only while it's open.
+ */
+file?: string | null,
+/**
  * A picture's or video's size, measured as this revision landed.
  */
 width?: number | null, height?: number | null,
@@ -2770,7 +2845,12 @@ preview?: number | null,
  * The downloads and installs it waits on (cl-1205, cl-1218), by their `Operation::id` in its machine's `status.activity`,
  * installs first: its box and row say it waits and link there, and show no bytes of their own.
  */
-waiting_on?: Array<string>, };
+waiting_on?: Array<string>,
+/**
+ * The bytes those downloads have fetched of what they have to, together (0: nobody knows yet), for who follows only the run: a
+ * terminal. The page's rows say each download's own.
+ */
+fetched?: number, to_fetch?: number, };
 
 /**
  * `GET /v1/projects/{id}/address`: project identity without evaluating its assets; accepts a containing directory.
@@ -3378,6 +3458,11 @@ checkpoints: Array<string>, gpus: Array<number>,
 level: string, };
 
 /**
+ * `POST /v1/projects/{id}/deleted/{item}`: what came back, and what it was called if another has its name by now.
+ */
+export type Restored = { name: string, was?: string | null, take?: number | null, };
+
+/**
  * A run sent again, its machine lost under it or its GPU failed (cl-1132, cl-935): "attempt 2 of 3: stand-r shut down".
  */
 export type Retry = { attempt: number, attempts: number,
@@ -3978,7 +4063,11 @@ export type TakeNow = { id: string,
 /**
  * The number it lands with. None: this computer makes it, and numbers it as it lands.
  */
-number?: number | null, queued?: boolean, run?: number | null,
+number?: number | null,
+/**
+ * When this take was asked, in epoch milliseconds.
+ */
+created_at_ms?: number | null, queued?: boolean, run?: number | null,
 /**
  * A chat's: the question it answers.
  */
@@ -4543,6 +4632,10 @@ kept?: Array<string>, };
  */
 export type Version = { number: number,
 /**
+ * When this version was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null,
+/**
  * By output name.
  */
 files: { [key in string]: ProjectFile }, made_by?: string | null,
@@ -4619,7 +4712,11 @@ export type VersionPrefix = { number: number,
 /**
  * Its id: the take's that made it, from the render that asked for it on.
  */
-id?: string, prefix: string,
+id?: string,
+/**
+ * When this take was asked or created, in epoch milliseconds.
+ */
+created_at_ms?: number | null, prefix: string,
 /**
  * The take it picked up from.
  */

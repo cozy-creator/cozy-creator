@@ -410,6 +410,22 @@
   color: var(--ink);
   text-align: left;
 }
+/* Over a box whose last render made no take. */
+.failed-take-panel.of-box {
+  flex: none;
+  height: auto;
+  padding: 0;
+}
+.failed-take-panel.of-box .failed-take-card {
+  width: 100%;
+  max-height: 40vh;
+  overflow: auto;
+  gap: 8px;
+  padding: 12px 16px;
+}
+.failed-take-panel.of-box .failed-take-header {
+  display: none;
+}
 .failed-take-header {
   display: flex;
   align-items: center;

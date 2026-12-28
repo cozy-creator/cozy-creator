@@ -154,7 +154,7 @@ pub enum MemoryPhase {
     /// it takes, those first that nobody has read for longest. No step reads them while the caller holds its bytes, or makes them again.
     NeedsRam { bytes: u64 },
     /// Whether steps from here on may go in parts of the picture's rows where they don't fit whole ([`crate::exec::parts`]).
-    /// For a caller with nothing smaller of its own to try. One that has, such as a decoder with tiles, is refused and tries that.
+    /// The caller says so for the steps that had better go so than its own smaller way, or have none.
     MayGoInParts(bool),
 }
 
@@ -183,6 +183,8 @@ pub(crate) trait RequestHost {
     fn weight_resolver(&self) -> &dyn WeightResolver;
     /// What the card has beside the tensors there are and a run of `graph` with all it needs, if everything else leaves.
     fn most_beside(&self, graph: &OpGraph) -> AuthorResult<u64>;
+    /// Whether a run of `graph` has room beside the tensors there are, whole or in pieces.
+    fn fits(&self, graph: &OpGraph) -> AuthorResult<bool>;
     fn run_graph_handles(
         &mut self,
         graph: &OpGraph,

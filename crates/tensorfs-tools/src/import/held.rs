@@ -188,25 +188,59 @@ impl Held<'_> {
 /// The architectures a package's slot loads, by component; `*`: it takes any component that is one of these. One it doesn't name can be anything.
 pub type Archs = BTreeMap<String, Vec<String>>;
 
-/// Why a model with these `parts` (each one with weights, and its architecture) isn't one that `archs` load, when that's certain: what an
-/// import didn't recognize may be one of them.
-pub fn cant_load<'a>(archs: &Archs, parts: impl Iterator<Item = (&'a str, &'a str)>) -> Option<String> {
-    let parts: Vec<_> = parts.collect();
-    let may_run = |loaded: &[String], arch: &str| arch == COZY_ARCH_UNRECOGNIZED || loaded.iter().any(|loaded| loaded == arch);
-    let named = parts.iter().find(|(part, arch)| archs.get(*part).is_some_and(|loaded| !may_run(loaded, arch)));
-    let none_runs = || archs.get("*").is_some_and(|loaded| !parts.iter().any(|(_, arch)| may_run(loaded, arch)));
-    match (named, parts.as_slice()) {
-        (Some((part, _)), _) => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
-        (None, [(part, _)]) if none_runs() => Some(format!("its {part} is of a kind that this version of Cozy can't run here.")),
-        (None, [_, ..]) if none_runs() => Some("none of its parts is of a kind that this version of Cozy can run here.".into()),
-        _ => None,
+/// A part of a model that has weights, as a slot looks at it.
+pub struct LoadPart<'a> {
+    pub name: &'a str,
+    pub arch: &'a str,
+    /// [`experts_readable`]
+    pub readable: bool,
+}
+
+/// Whether a loader here can read the experts of a language model with tensors of these names: a layer has one bank each for gate, up
+/// and down (`blk.0.ffn_gate_exps.weight`). Cozy's imports before 0.1.0 stored every expert by itself, or a GGUF's banks without `.weight`.
+pub fn experts_readable<'a>(arch: &str, mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let ours = arch.starts_with("cozy.") && arch.ends_with(".lm/1");
+    !ours || !keys.any(|key| key.contains(".experts.") || key.ends_with("_exps") || key.contains("_gate_up_exps"))
+}
+
+/// Why a model with these `parts` isn't one that `archs` load, when that's certain: what an import didn't recognize may be one of them.
+/// `again`: what to do about experts that can't be read.
+pub fn cant_load(archs: &Archs, parts: &[LoadPart], again: &str) -> Option<String> {
+    let may_run = |loaded: &[String], part: &LoadPart| part.arch == COZY_ARCH_UNRECOGNIZED || loaded.iter().any(|loaded| loaded == part.arch);
+    // Every language model this version runs is one that a chat loads, so another kind of them may run in a newer one.
+    let language = |arch: &str| arch.starts_with("cozy.") && arch.contains(".lm/");
+    let newer = |part: &LoadPart, loaded: &[String]| language(part.arch) && loaded.iter().any(|loaded| language(loaded));
+    let update = |may: bool| if may { " A newer Cozy may run it (`cozy update`)." } else { "" };
+    let kind = |part: &LoadPart, loaded: &[String]| format!("its {} is of a kind that this version of Cozy can't run here.{}", part.name, update(newer(part, loaded)));
+    let experts = |part: &str| format!("its {part}'s experts are stored in a way that this version of Cozy doesn't read.{again}");
+    let named = || parts.iter().filter_map(|part| Some((part, archs.get(part.name)?)));
+    if let Some((part, loaded)) = named().find(|(part, loaded)| !may_run(loaded, part)) {
+        return Some(kind(part, loaded));
     }
+    if let Some((part, _)) = named().find(|(part, _)| !part.readable) {
+        return Some(experts(part.name));
+    }
+    let loaded = archs.get("*").filter(|_| !parts.is_empty())?;
+    if !parts.iter().any(|part| may_run(loaded, part)) {
+        return Some(match parts {
+            [part] => kind(part, loaded),
+            _ => format!("none of its parts is of a kind that this version of Cozy can run here.{}", update(parts.iter().any(|part| newer(part, loaded)))),
+        });
+    }
+    // The loader takes the first one it knows, whatever its experts look like.
+    let taken = parts.iter().find(|part| loaded.iter().any(|loaded| loaded == part.arch))?;
+    (!taken.readable).then(|| experts(taken.name))
 }
 
 /// Refuses a model of an architecture that `archs` rule out, or some of whose parts are in encodings no kernel computes with.
 pub(crate) fn runnable(held: &[Held], archs: &Archs) -> crate::err::Result<()> {
-    let parts = held.iter().filter(|h| !h.comp.tensors.is_empty()).map(|h| (h.comp.name.as_str(), h.arch.as_str()));
-    if let Some(why) = cant_load(archs, parts) {
+    let parts = held.iter().filter(|h| !h.comp.tensors.is_empty()).map(|h| LoadPart {
+        name: &h.comp.name,
+        arch: &h.arch,
+        readable: experts_readable(&h.arch, h.plan.tensors.iter().map(|out| out.key.as_str())),
+    });
+    let parts: Vec<LoadPart> = parts.collect();
+    if let Some(why) = cant_load(archs, &parts, "") {
         return crate::err::refuse(crate::err::Code::ARCH_CANT_RUN, why);
     }
     let foreign = held.iter().map(|h| (h.comp.name.clone(), h.foreign().map(ExecLayout::shown).collect::<BTreeSet<_>>()));

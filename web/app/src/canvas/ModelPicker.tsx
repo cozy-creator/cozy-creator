@@ -338,7 +338,7 @@ export function withTriggers(store: ReturnType<typeof useCanvasStore>, name: str
 /** LoRA `model` put on box `name` at once, by `put`; its first trigger goes after the box's prompt once its card is read, in the same step (cl-968, cl-1287). */
 export function addLora(store: ReturnType<typeof useCanvasStore>, name: string, model: string, put: (edit: string) => void) {
   const id = store.idOf(name)
-  const edit = store.newStep(`Added a LoRA to ${name}`, [name])
+  const edit = store.newStep(`Added a LoRA to ${name}`, [name], undefined, store.nodeScopeFor(name), id)
   put(edit)
   void store.modelDetail(model).then((detail) => {
     const now = id ? store.nameOfId(id) : name

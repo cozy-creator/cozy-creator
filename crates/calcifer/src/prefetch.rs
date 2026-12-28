@@ -731,6 +731,10 @@ impl Lists {
             let ops: Vec<&v1::Operation> = frame.activity.iter().filter(|op| op.runs.iter().any(|run| run == id)).collect();
             let downloads: Vec<&&v1::Operation> = ops.iter().filter(|op| op.kind == "download").collect();
             let ended = matches!(run.state.as_str(), "succeeded" | "failed" | "canceled");
+            // Nothing is under way for it, so no box says so.
+            if run.waiting == v1::ITS_RENDER {
+                return Some(Row { ready: false, held_back: None, waiting: None, function: function.to_owned(), machine: machine.to_owned(), run: 0, names: vec![], stage: None, done: 0, total: 0, guess: false });
+            }
             // What it made ready went since (`evicted`, cl-1104): no longer ready, and fetched again once its machine says it may.
             if run.state == "evicted" {
                 return Some(Row {
@@ -1020,7 +1024,7 @@ fn made_of(id: &str) -> String {
 /// download cut short, no room on the disk yet (its machine says when there is: `engine::ahead::standing`), its preparation cut by
 /// a restart. Any other is the request's or the package's, and stays.
 fn transient(code: &str) -> bool {
-    matches!(code, "hub_unreachable" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "machine_disk_failed" | "preparation_interrupted")
+    matches!(code, "hub_unreachable" | "model_needs_connection" | "model_fetch_failed" | "model_download_failed" | "package_file_download_failed" | "machine_disk_full" | "machine_disk_failed" | "preparation_interrupted")
 }
 
 /// A failure's words in one line, at most a short sentence's length (concise-errors).

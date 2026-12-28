@@ -159,6 +159,7 @@ export function runAction(note: Note, options?: { closeOpened?: boolean; other?:
   return true
 }
 
+/** Off the page and out of its history: a person took it out, or what it says didn't happen after all. */
 export function removePast(id: number) {
   clearTimer(id)
   held.delete(id)

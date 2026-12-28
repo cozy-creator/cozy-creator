@@ -2,17 +2,8 @@
 // version, and `<walk:48->` to its end. An orbit by angle (Paul, 11-11): `<cat:120deg>` the frame at 120° as a picture, `<cat:90deg-180deg>`
 // that part of the turn as a clip. `:` is no name character, so the rest of a mention is what it names.
 
-import type { Snap } from "../api/calcifer"
-
 /** A video's frames a second when its file doesn't say. */
 export const FPS = 24
-
-/** Where a continuation starts on the tool's frame grid: its last point at or before `frame`, never after what's shown (cl-950). */
-export function pickupAt(frame: number, last: number, snap: Snap | undefined): number | null {
-  if (!snap) return Math.min(frame, last)
-  const at = Math.min(frame, last)
-  return at < snap.first ? null : Math.max(snap.first, snap.offset + Math.floor((at - snap.offset) / snap.every) * snap.every)
-}
 
 export interface Ranged {
   base: string
@@ -178,9 +169,6 @@ export function segmentsOf(seams: readonly number[], last: number): Array<[numbe
 
 /** The segment a frame is in, from 0. */
 export const segmentAt = (frame: number, seams: readonly number[]) => seams.filter((seam) => seam <= frame).length
-
-/** Segments `from` to `to`, counted from 1: "segment 2", "segments 2–3". */
-export const segmentWords = (from: number, to: number) => (from === to ? `segment ${from}` : `segments ${from}–${to}`)
 
 /** Seconds as "0:12.96", where a cut lands. */
 export const cutClock = (seconds: number) => `${Math.floor(seconds / 60)}:${(seconds % 60).toFixed(2).padStart(5, "0")}`

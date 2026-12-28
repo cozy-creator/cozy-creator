@@ -784,6 +784,9 @@ impl Priority {
     }
 }
 
+/// What a guess waits for (`RunState::waiting`) on a person's own computer while its models aren't there: they come once it's asked for.
+pub const ITS_RENDER: &str = "its render";
+
 /// What a waiting reason waits on, for a log, which says each once: a run on the GPU is one wait, whichever runs hold it meanwhile.
 pub fn waits_on(why: &str) -> &str {
     let on_a_run = why.starts_with("waiting for ") && (why.ends_with(" to pause") || why.ends_with(" to finish"));
@@ -1747,7 +1750,7 @@ pub struct Quote {
     pub key: String,
     /// It can run here at all; one that can't has no times.
     pub fits: bool,
-    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `machine_memory_small` (its files, which
+    /// Why it can't: `gpu_lost`, `no_gpu` (none, and nothing measured says it runs without one), `gpu_unusable` (one that Cozy can't use), `machine_memory_small` (its files, which
     /// an encrypted project keeps only in memory there: `StatusFrame::files_memory_bytes`), `machine_disk_full` (its weights,
     /// the disk).
     #[serde(skip_serializing_if = "Option::is_none")]

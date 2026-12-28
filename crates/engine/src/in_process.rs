@@ -26,7 +26,7 @@ use platform::{
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 
-pub use crate::reclaim::share;
+pub use crate::{held_models::held_models, reclaim::share};
 use crate::{
     api::{
         auth::VerifiedActor,
@@ -165,6 +165,11 @@ pub struct LocalBootOptions {
     pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Where the store of this computer's machine is, whether it runs or not.
+pub fn local_store(home: &Home, config: &::api::config::Config) -> io::Result<PathBuf> {
+    Ok(crate::config::for_local(home, config)?.grant.layout.store)
+}
+
 /// Single daemon-owned TensorFS [`tensorfs::store::StoreWriter`] handle shared with Calcifer.
 pub type SharedStoreWriter = Arc<Mutex<tensorfs::store::StoreWriter>>;
 
@@ -182,6 +187,26 @@ impl Drop for HeldLocks {
         // same process cannot retain `flock(2)` on an inherited open file description.
         let _ = self._owner.unlock();
     }
+}
+
+/// The executors of this computer's own machine get a group of their own, and this process one beside it ([`platform::contain::apart`]).
+/// For the process that will run that machine, before it holds anything: what memory it has by then stays counted where it was.
+pub fn apart(home: &platform::paths::Home, shared: &::api::config::Config) {
+    let Ok(config) = crate::config::for_local(home, shared) else { return }; // the machine's start says why
+    let engine = config.grant.layout.engine();
+    if config.mode == ::api::config::MachineMode::Shared && std::fs::create_dir_all(&engine).is_ok() {
+        group_apart(&engine);
+    }
+}
+
+/// Once made, the groups stay for as long as this process lives.
+fn group_apart(engine: &std::path::Path) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let made = platform::contain::apart(&platform::contain::namespace(engine));
+    SAID.call_once(|| match made {
+        Ok(group) => tracing::info!("this machine's executors have a group of their own, {}", group.display()),
+        Err(why) => tracing::info!("this machine's executors have no group of their own: {why}"),
+    });
 }
 
 /// Owns a live in-process local engine instance inside Calcifer: its root/store locks,
@@ -360,7 +385,11 @@ impl InProcessHost {
             if holder.is_some() {
                 crate::serve::take_over_install_locks(&generations);
             }
-            let origin = crate::origin::Machine::new(store.clone(), layout.cache.as_deref())?;
+            let origin = crate::origin::Machine::with(store.clone(), layout.cache.as_deref(), true)?;
+            // Before the sweep: earlier executor scopes are found where this machine's go.
+            if mode == ::api::config::MachineMode::Shared {
+                group_apart(&engine);
+            }
             let cpu_slots = std::thread::available_parallelism()
                 .map_or(1, |cores| (cores.get() / 4).max(1));
             let service = crate::service::Service::open_with_options(
@@ -417,7 +446,7 @@ impl InProcessHost {
                 .first()
                 .and_then(|gpu| platform::gpu::below_floor(&gpu.driver_version))
             {
-                gpu_problems.push(format!("{why}; until then this machine runs on its CPU"));
+                gpu_problems.push(why);
                 gpus.clear();
             }
             gpu_problems
@@ -2943,6 +2972,39 @@ mod tests {
         })
     }
 
+    /// Two runs of one project accepted together keep its records from other programs once, not twice: they're let go of again as both are over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runs_accepted_together_let_go_of_their_projects_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, token, other) = project(dir.path());
+        let host = InProcessMachine::boot_local(local_options(dir.path(), 21)).await.unwrap();
+        let machine = host.machine().with_private(project, token);
+        // Its Hub can't be reached, so each waits until it's canceled.
+        let run = |id: &str| v1::RunRequest { id: id.into(), spec: v1::RunSpec {
+            kind: v1::RunKind::Call,
+            source: Some(v1::Source::Release(v1::Release { package: "author/package".into(), ..Default::default() })),
+            entrypoint: "run".into(),
+            hub: Some(v1::HubAccess { origin: "https://hub.invalid".into(), ..Default::default() }),
+            ..Default::default()
+        } };
+        for ids in [["one", "two"], ["three", "four"]] {
+            let sent = machine.submit_batch(v1::RunBatch { runs: ids.map(run).to_vec(), ..Default::default() });
+            let sent = tokio::time::timeout(Duration::from_secs(30), sent).await.expect("they're accepted").unwrap().0;
+            assert!(sent.iter().all(Result::is_ok), "{sent:?}");
+            let other = other();
+            assert!(other.execute_batch("BEGIN IMMEDIATE").is_err(), "another program writes between a run and its records");
+            for id in ids {
+                machine.cancel(id).await.unwrap();
+            }
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while other.execute_batch("BEGIN IMMEDIATE").is_err() {
+                assert!(std::time::Instant::now() < until, "the project's records are still held");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        stop(host);
+    }
+
     /// On a thread of its own: a stop that never ends fails its test instead of hanging it. A call to a Hub gives up after 30 s.
     fn stop(host: Arc<InProcessHost>) {
         let (stopped, stop) = std::sync::mpsc::channel();
@@ -3171,6 +3233,17 @@ mod tests {
         drop(records);
         let next = InProcessMachine::boot_local(options()).await.unwrap();
         says("needs_access", format!(" run={}", numbers[2])).await;
+        // A LoRA is asked for by its name; nothing answers, and a moment later that isn't tried again.
+        let runs = next.live().unwrap().runs.clone();
+        let source = crate::hub::Source { origin: origin.clone(), ca_der: None, capability: None };
+        for _ in 0..2 {
+            let named = crate::published::Named { model: format!("{MARK}/lora"), ..Default::default() };
+            let asked = tokio::task::block_in_place(|| runs.publisher.resolve(&runs.service, &source, named, &Default::default(), 0, ""));
+            let (code, why) = asked.unwrap_err();
+            assert!(code == crate::published::NEEDS_CONNECTION && why.contains(MARK), "{code}: {why}");
+        }
+        says("a model needs its Hub", String::new()).await;
+        drop(runs);
         stop(next);
 
         let log = log();

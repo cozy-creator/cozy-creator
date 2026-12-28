@@ -1,5 +1,5 @@
 //! Keep project-owned references independently of their original boxes.
-use super::{Doc, Lock, Value, folder, written::Boxed};
+use super::{Doc, Lock, Value, folder, history::Change, written::Boxed};
 use std::collections::BTreeSet;
 
 fn digests<'a>(character: Option<&'a Value>, timeline: Option<&'a Value>) -> impl Iterator<Item = &'a str> {
@@ -34,7 +34,31 @@ pub(super) fn of_box(held: &Boxed) -> BTreeSet<String> {
     digests(held.get("character"), held.get(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
 }
 
+/// The files that a take's settings, as it was made with them, name themselves.
+pub(super) fn of_take(version: &folder::Version) -> BTreeSet<String> {
+    let field = |field: &str| version.fields.as_ref().and_then(|fields| fields.get(field));
+    digests(field("character"), field(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
+}
+
+/// The files that its box named itself before or after `change`.
+pub(super) fn of_change(change: &Change) -> BTreeSet<String> {
+    match change {
+        Change::Asset { before, after, .. } => before.iter().chain(after).flat_map(of_box).collect(),
+        Change::Fields { fields, .. } => {
+            let (character, timeline) = (fields.get("character"), fields.get(super::format::VIDEO_TIMELINE));
+            let before = digests(character.map(|(was, _)| was), timeline.map(|(was, _)| was));
+            before.chain(digests(character.map(|(_, is)| is), timeline.map(|(_, is)| is))).map(str::to_owned).collect()
+        }
+        Change::Card { .. } | Change::Take { .. } | Change::Metadata { .. } | Change::Renamed { .. } => BTreeSet::new(),
+    }
+}
+
+/// The files that a box as it was asked names itself.
+pub(super) fn of_asset(asset: &super::format::Asset) -> impl Iterator<Item = &str> {
+    digests(asset.inputs.get("character"), asset.video_timeline.as_ref())
+}
+
 pub(super) fn retain(doc: &Doc, lock: &Lock, kept: &mut BTreeSet<String>) {
-    let references = doc.assets.iter().flat_map(|asset| digests(asset.inputs.get("character"), asset.video_timeline.as_ref()));
+    let references = doc.assets.iter().flat_map(of_asset);
     kept.extend(references.filter(|id| lock.files.contains_key(*id)).map(str::to_owned));
 }

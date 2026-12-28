@@ -1326,7 +1326,7 @@ pub(super) enum Closing { Closes, Stays }
 
 /// A project's gate held alone: what changes its storage. Not `Send`: taken and dropped on one blocking thread (`block_in_place`,
 /// `spawn_blocking`), never held across an `.await`. Internal final journal writes borrow it (`Projects::transition_store`).
-pub(super) struct ProjectTransition {
+pub(crate) struct ProjectTransition {
     root: PathBuf,
     /// The bound it was asked with, for what it waits on once it has the project.
     until: Instant,
@@ -1505,7 +1505,7 @@ fn transition(api: &Api, root: &FsPath, closing: Closing, until: Instant) -> Res
 }
 
 /// [`transition`] now or not at all: a recovery in `view`, asked under its caller's own read of the project, would wait on itself.
-pub(super) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
+pub(crate) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
     let (root, who) = (&*guarded(root), holder());
     let mut gates = gates();
     let gate = gates.entry(root.to_owned()).or_default();
@@ -1516,7 +1516,7 @@ pub(super) fn try_transition(root: &FsPath) -> Option<ProjectTransition> {
 }
 
 /// Once the reads of `root` held now have ended. Only from a blocking thread that holds none.
-fn reads_ended(root: &FsPath) {
+pub(super) fn reads_ended(root: &FsPath) {
     let root = guarded(root);
     let lock = gates().entry(root).or_default().lock.clone();
     drop(off_the_workers(|| block_on(None, lock.write_owned())));
@@ -1933,9 +1933,23 @@ impl Drop for ScrubAsk {
     }
 }
 
+/// The first step of whatever opens, makes or fetches an encrypted project, before anything of it is in this process's memory: none of
+/// cozy's goes to swap from now on, where the system lets that be set (`cozy doctor` says whether it does).
+pub(super) fn stay_in_ram() {
+    if let Err(why) = platform::contain::stay_in_ram() {
+        tracing::debug!("memory may go to swap: {why}");
+    }
+}
+
+/// What opens an encrypted project, as it was sent. The only way from a request's text to a key.
+pub(super) fn secret(text: String) -> SecretString {
+    stay_in_ram();
+    SecretString::from(text)
+}
+
 fn credential(ask: &mut VaultAsk) -> Result<Credential, Error> {
-    let pass = ask.passphrase.take().map(|s| (!s.is_empty(), SecretString::from(s)));
-    let recovery = ask.recovery_secret.take().map(|s| (!s.is_empty(), SecretString::from(s)));
+    let pass = ask.passphrase.take().map(|s| (!s.is_empty(), secret(s)));
+    let recovery = ask.recovery_secret.take().map(|s| (!s.is_empty(), secret(s)));
     match (pass, recovery) {
         (Some((true, pass)), None) => Ok(Credential::Passphrase(pass)),
         (None, Some((true, recovery))) => Ok(Credential::Recovery(recovery)),
@@ -1944,7 +1958,7 @@ fn credential(ask: &mut VaultAsk) -> Result<Credential, Error> {
 }
 
 fn new_passphrase(ask: &mut VaultAsk) -> Result<SecretString, Error> {
-    match ask.passphrase.take().map(|s| (!s.is_empty(), SecretString::from(s))) {
+    match ask.passphrase.take().map(|s| (!s.is_empty(), secret(s))) {
         Some((true, pass)) => Ok(pass),
         _ => Err(Error::new(Kind::Usage, "vault_credential", "a new passphrase is required")),
     }
@@ -2195,6 +2209,7 @@ fn opened_as_itself(api: &Arc<Api>, root: &FsPath) -> Result<Arc<super::Project>
 }
 
 fn mount(api: &Api, root: &FsPath, keybag: Keybag, secret: ProjectSecret, ask: &VaultAsk) -> Result<(), Error> {
+    stay_in_ram();
     // With no session of it here, a view under it is a dead Calcifer's: one killed, whose service manager ended its supervisor with it
     // (systemd's KillMode), left mounted with no provider. Detached now, it outlives no later stop (e2e 44118022499). Open files that a
     // copy brought move out also where it can't open beside its original.
@@ -2380,6 +2395,9 @@ fn adopt(api: &Arc<Api>, only: Option<&FsPath>) {
             .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
             .collect();
         record_paths.sort();
+        if !record_paths.is_empty() {
+            stay_in_ram();
+        }
         for record_path in record_paths {
             let raw = match fs::read(&record_path) {
                 Ok(bytes) => Zeroizing::new(bytes),
@@ -3246,6 +3264,8 @@ fn end_if_gone(api: &Api, root: &FsPath) -> bool {
         targets
     };
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        // What goes on for it ends with it (cl-1833).
+        project.stops();
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }
@@ -3303,6 +3323,8 @@ fn force_close(api: &Arc<Api>, root: &FsPath, why: &str) {
         if project_id(root).is_none_or(|id| !api.calcifer.ends_by_lock(&id)) { end_unrecorded(api, root); }
     }
     for project in api.projects.now_open().iter().filter(|project| project.root == root) {
+        // What goes on for it ends with it (cl-1833).
+        project.stops();
         api.projects.open.lock().expect("projects lock").remove(&project.id);
         crate::events::project_closed(&project.id);
     }
@@ -3677,6 +3699,7 @@ pub(super) async fn read(State(api): State<Arc<Api>>, Path(named): Path<String>)
 }
 
 pub(super) async fn write(State(api): State<Arc<Api>>, Path(named): Path<String>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
+    stay_in_ram();
     let mut ask = ScrubAsk(parse(&body?)?);
     let root = location(&api, &named).map_err(Refusal)?;
     let changed = tokio::task::block_in_place(|| operate(&api, &root, &mut ask, &mut Progress::quiet())).map_err(Refusal)?;
