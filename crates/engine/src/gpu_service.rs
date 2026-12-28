@@ -457,14 +457,67 @@ const STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES: u64 = 4 << 30;
 
 /// Uncapped per-rank VRAM demand for Tier-1 co-residency and Tier-2 preemption/borrowing (`B5`):
 /// encoded GPU weights plus activation/workspace overhead for Strassen/`.wasm`.
+///
+/// `min_activation_vram_bytes` optionally raises the activation floor above
+/// [`STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES`] when a package declares a higher working-set floor
+/// via [`api::EntrypointCapabilities::min_activation_vram_mib`].
 pub(super) fn plan_concurrent_vram_bytes(
     plan: &Plan,
     native: Option<&crate::native_executor::NativeExecutor>,
+    min_activation_vram_bytes: u64,
 ) -> u64 {
     let base = plan_gpu_bytes_for_executor(plan, native);
     if base == 0 { return 0; }
-    let activation = (plan_gpu_bytes(plan) / 8).clamp(STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES, STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES);
+    let floor = STRASSEN_ACTIVATION_OVERHEAD_FLOOR_BYTES.max(min_activation_vram_bytes);
+    let activation = (plan_gpu_bytes(plan) / 8).clamp(floor, STRASSEN_ACTIVATION_OVERHEAD_CAP_BYTES.max(floor));
     base.saturating_add(activation)
+}
+
+/// Resolves declarative [`api::EntrypointCapabilities`] for `(held, package, entrypoint)`,
+/// merging any built-in `min_activation_vram_mib` floor so already-cached manifests also honor
+/// updated activation headroom.
+pub(super) fn entrypoint_capabilities_for_plan(
+    held: &HeldGeneration,
+    package: Option<&str>,
+    entrypoint: &str,
+) -> api::EntrypointCapabilities {
+    let builtin = package
+        .and_then(|pkg| api::builtins::entrypoint_capabilities(pkg, entrypoint))
+        .or_else(|| {
+            api::builtins::find_by_application(&held.record.application)
+                .map(|b| b.entrypoint_capabilities(entrypoint))
+        });
+    let from_interface = api::interface::entrypoint(&held.record.interface, entrypoint)
+        .and_then(api::interface::function_capabilities);
+    match (from_interface, builtin) {
+        (Some(mut caps), Some(b)) => {
+            caps.min_activation_vram_mib =
+                caps.min_activation_vram_mib.max(b.min_activation_vram_mib);
+            caps
+        }
+        (Some(caps), None) => caps,
+        (None, Some(b)) => b,
+        (None, None) => api::EntrypointCapabilities::default(),
+    }
+}
+
+pub(super) fn min_activation_vram_bytes_for(caps: api::EntrypointCapabilities) -> u64 {
+    u64::from(caps.min_activation_vram_mib) << 20
+}
+
+/// Incoming VRAM demand for idle-eviction checks (`EvictTarget::FitIncoming`): GPU-resident
+/// weights plus any package-declared `min_activation_vram_mib` floor (0 for weightless plans).
+fn plan_incoming_vram_bytes(held: &HeldGeneration, plan: &Plan) -> u64 {
+    let base = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
+    if base == 0 {
+        return 0;
+    }
+    let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+        held,
+        None,
+        &plan.entrypoint,
+    ));
+    base.saturating_add(min_activation)
 }
 
 /// Total GPU-resident encoded bytes for a plan's eager slots (or all slots when none are eager).
@@ -3415,7 +3468,12 @@ impl Pool {
         }
         let job_id = self.host_budget.alloc_job_id();
         let (tx, rx) = std::sync::mpsc::channel();
-        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         let spec = JobSpec {
             id: job_id,
             priority: Priority::Batch,
@@ -3424,7 +3482,7 @@ impl Pool {
             is_gang_capable: false,
             per_rank_vram_bytes,
             needs_vram_bytes: Some(per_rank_vram_bytes),
-            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, held.record.native_executor.as_ref()),
+            concurrent_vram_bytes: plan_concurrent_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation),
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),
@@ -4541,7 +4599,10 @@ impl Pool {
     /// streaming) so 6 GiB caps remain admissible on single-GPU boxes while mixed-VRAM nodes
     /// (e.g. 8 + 48 GiB) do NOT clamp an isolated 1-GPU worker to the 8 GiB card (`B5`).
     pub(super) fn plan_per_rank_vram_bytes(
-        &self, plan: &Plan, native: Option<&crate::native_executor::NativeExecutor>,
+        &self,
+        plan: &Plan,
+        native: Option<&crate::native_executor::NativeExecutor>,
+        min_activation_vram_bytes: u64,
     ) -> u64 {
         let mut effs: Vec<u64> = self.devices.iter().filter_map(|dev| {
             let total = memory::row(&dev.entry, &self.config.inventory).map_or(0, |r| r.memory_bytes);
@@ -4554,12 +4615,19 @@ impl Pool {
         }).collect();
         effs.sort_unstable_by(|a, b| b.cmp(a));
         let ref_vram = effs.get((plan.degree.max(1) as usize).saturating_sub(1)).or_else(|| effs.last()).copied().unwrap_or(0);
-        let raw = plan_concurrent_vram_bytes(plan, native);
+        let raw = plan_concurrent_vram_bytes(plan, native, min_activation_vram_bytes);
         if ref_vram == 0 || raw == 0 { return 0; }
         let usable_cap = (ref_vram.saturating_mul(3) / 4).max(1);
         let independent =
             native.is_some_and(crate::native_executor::NativeExecutor::uses_custom_gpu_kernels);
-        if independent { raw.min(usable_cap) } else { plan_gpu_bytes_for_executor(plan, native).min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES).min(usable_cap) }
+        if independent {
+            raw.min(usable_cap)
+        } else {
+            plan_gpu_bytes_for_executor(plan, native)
+                .saturating_add(min_activation_vram_bytes)
+                .min(STRASSEN_STREAMING_ADMISSION_CAP_BYTES.max(min_activation_vram_bytes))
+                .min(usable_cap)
+        }
     }
 
     /// What run `id` of `construction` waits for after its worker, on the GPUs at `ordinals`, had too little memory for it; `beside` is what
@@ -4657,15 +4725,11 @@ impl Pool {
             let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
             (committed, credit)
         };
-        let ep_caps = api::interface::entrypoint(&held.record.interface, &record.invocation.entrypoint)
-            .and_then(api::interface::function_capabilities)
-            .or_else(|| {
-                api::builtins::entrypoint_capabilities(
-                    &record.invocation.package,
-                    &record.invocation.entrypoint,
-                )
-            })
-            .unwrap_or_default();
+        let ep_caps = entrypoint_capabilities_for_plan(
+            held,
+            Some(&record.invocation.package),
+            &record.invocation.entrypoint,
+        );
         let concurrency = if uses_custom_gpu
             || is_wasm
             || api::builtins::find(&record.invocation.package)
@@ -4705,8 +4769,9 @@ impl Pool {
                     .map(|f| f.round() as u64)
             })
             .filter(|&s| s > 0);
-        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native);
-        let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native);
+        let min_activation = min_activation_vram_bytes_for(ep_caps);
+        let per_rank_vram_bytes = self.plan_per_rank_vram_bytes(plan, native, min_activation);
+        let concurrent_vram_bytes = plan_concurrent_vram_bytes(plan, native, min_activation);
         let scope_id = self.job_scope_id(engine, record);
         JobSpec {
             id: self.host_budget.alloc_job_id(),
@@ -5231,7 +5296,7 @@ impl Pool {
         let target = if engine.get(id)?.needs_vram.is_some() {
             EvictTarget::All
         } else if width > 1 {
-            EvictTarget::FitIncoming(plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref()))
+            EvictTarget::FitIncoming(plan_incoming_vram_bytes(held, plan))
         } else {
             EvictTarget::Shortfall(0)
         };
@@ -5743,7 +5808,12 @@ impl Pool {
                 }
             }
         }
-        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         if let Some(needs) = self.waits_for_vram(engine, id, &plan.construction, usual, &ordinals, 0, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
         }
@@ -5828,8 +5898,7 @@ impl Pool {
         if let Some(ref g) = grant {
             // P1-11 / #5158: surgically reclaim idle resident VRAM on the granted GPU BEFORE
             // launching the standalone worker, leaving warm models resident when both fit, unless that was too little for it once.
-            let incoming_bytes =
-                plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+            let incoming_bytes = plan_incoming_vram_bytes(&held, &plan);
             let lacked = engine.get(id)?.needs_vram.is_some();
             let target = if lacked { EvictTarget::All } else { EvictTarget::FitIncoming(incoming_bytes) };
             let released_perm = self.evict_idle_for_grant(g, None, target);
@@ -6571,7 +6640,12 @@ impl Pool {
                 );
             }
         }
-        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref());
+        let min_activation = min_activation_vram_bytes_for(entrypoint_capabilities_for_plan(
+            held,
+            None,
+            &plan.entrypoint,
+        ));
+        let usual = self.plan_per_rank_vram_bytes(plan, held.record.native_executor.as_ref(), min_activation);
         let ordinals: Vec<u32> = (0..degree.min(1)).map(|_| start as u32).collect();
         if let Some(needs) = self.waits_for_vram(engine, id, &plan.construction, usual, &ordinals, ISOLATED_WASM_GPU_WORKER_CONTEXT_BYTES, &reply)? {
             return Err(io::Error::other(ShortOfVram::of(needs, reply)));
@@ -6767,8 +6841,7 @@ impl Pool {
         }
         let start = grant.primary_ordinal() as usize;
         let host_credit = grant.host_ram_credit_bytes;
-        let incoming_bytes =
-            plan_gpu_bytes_for_executor(&plan, held.record.native_executor.as_ref());
+        let incoming_bytes = plan_incoming_vram_bytes(held, &plan);
         let _ = self.evict_idle_for_grant(&grant, None, EvictTarget::FitIncoming(incoming_bytes));
         let mut worker =
             self.spawn_standalone_worker(engine, held, &plan, start, 1, |_, _| Ok(()))?;
@@ -6839,7 +6912,14 @@ impl Pool {
                     }
                     let job_id = pool.host_budget.alloc_job_id();
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(&plan, held.record.native_executor.as_ref());
+                    let min_activation = min_activation_vram_bytes_for(
+                        entrypoint_capabilities_for_plan(&held, None, &plan.entrypoint),
+                    );
+                    let per_rank_vram_bytes = pool.plan_per_rank_vram_bytes(
+                        &plan,
+                        held.record.native_executor.as_ref(),
+                        min_activation,
+                    );
                     let spec = JobSpec {
                         id: job_id,
                         priority: Priority::Batch,
@@ -6851,6 +6931,7 @@ impl Pool {
                         concurrent_vram_bytes: plan_concurrent_vram_bytes(
                             &plan,
                             held.record.native_executor.as_ref(),
+                            min_activation,
                         ),
                         per_rank_host_ram_bytes: pool
                             .plan_strassen_host_ram_bytes(&plan)
@@ -10324,7 +10405,7 @@ mod option_b_pool_tests {
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
         let gens_dir = dir.path().join("gens");
         let h3 = api::builtins::find_by_application("h3:app").expect("h3 builtin");
-        crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "66666666666666666666666666666666", "_/minimax-h3", "0.30.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
         let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
         let held_h3 = catalog.resolve("66666666666666666666666666666666").unwrap();
         let accept = |id: &str, prio: api::machine::Priority| {
@@ -10350,6 +10431,58 @@ mod option_b_pool_tests {
         assert_eq!((h3_spec.per_rank_vram_bytes, h3_spec.concurrent_vram_bytes), (4 * GIB, 27 * GIB));
         let h3_cap6 = pool6.build_job_spec(&engine, &accept("r-h3-6g", api::machine::Priority::Normal), &held_h3, &mk_plan(&held_h3, 24 * GIB));
         assert_eq!(h3_cap6.per_rank_vram_bytes, 4 * GIB);
+
+        // `_/birefnet` declares a 784 MiB activation floor so fp16 weights (~419 MiB) budget ~1,203 MiB
+        // in both `per_rank_vram_bytes` and `concurrent_vram_bytes` (above the ~1,040 MiB real
+        // Blackwell peak) without changing other models.
+        const MIB: u64 = 1 << 20;
+        let biref = api::builtins::find_by_application("birefnet:app").expect("birefnet builtin");
+        crate::published::publish_native_generation(&gens_dir, "77777777777777777777777777777777", "_/birefnet", "0.30.0", &biref.interface_value(), "sha256:birefnet", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
+        // Also verify a stale cached `_/birefnet` manifest lacking `min_activation_vram_mib` still
+        // inherits the built-in 784 MiB floor via `entrypoint_capabilities_for_plan`.
+        let mut stale_biref_iface = biref.interface_value();
+        if let Some(funcs) = stale_biref_iface.get_mut("functions").and_then(serde_json::Value::as_array_mut) {
+            for func in funcs {
+                if let Some(caps) = func.get_mut("capabilities").and_then(serde_json::Value::as_object_mut) {
+                    caps.remove("min_activation_vram_mib");
+                }
+            }
+        }
+        assert!(
+            api::interface::entrypoint(&stale_biref_iface, "remove_background")
+                .and_then(api::interface::function_capabilities)
+                .is_some_and(|c| c.min_activation_vram_mib == 0),
+            "stale fixture must omit min_activation_vram_mib"
+        );
+        crate::published::publish_native_generation(&gens_dir, "88888888888888888888888888888888", "_/birefnet", "0.30.0", &stale_biref_iface, "sha256:birefnet-stale", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin)).unwrap();
+        let catalog_biref = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held_biref = catalog_biref.resolve("77777777777777777777777777777777").unwrap();
+        let held_biref_stale = catalog_biref.resolve("88888888888888888888888888888888").unwrap();
+        let biref_rec = engine.accept_runs("u", vec![crate::journal::Accepting {
+            id: "r-biref", digest: "sha256:r-biref",
+            invocation: crate::journal::Invocation { package: "_/birefnet".into(), entrypoint: "remove_background".into(), gpus: 1, priority: api::machine::Priority::Normal, ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+        let mut biref_plan = mk_plan(&held_biref, 419 * MIB);
+        biref_plan.entrypoint = "remove_background".into();
+        let biref_spec = pool48.build_job_spec(&engine, &biref_rec, &held_biref, &biref_plan);
+        assert_eq!(biref_spec.per_rank_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(biref_spec.concurrent_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_biref, &biref_plan), (419 + 784) * MIB);
+
+        let mut stale_plan = mk_plan(&held_biref_stale, 419 * MIB);
+        stale_plan.entrypoint = "remove_background".into();
+        let stale_spec = pool48.build_job_spec(&engine, &biref_rec, &held_biref_stale, &stale_plan);
+        assert_eq!(stale_spec.per_rank_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(stale_spec.concurrent_vram_bytes, (419 + 784) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_biref_stale, &stale_plan), (419 + 784) * MIB);
+
+        // Other small models without a custom activation floor remain unchanged (419 MiB per-rank, +512 MiB concurrent).
+        let small_h3_plan = mk_plan(&held_h3, 419 * MIB);
+        let small_h3_spec = pool48.build_job_spec(&engine, &accept("r-h3-small", api::machine::Priority::Normal), &held_h3, &small_h3_plan);
+        assert_eq!(small_h3_spec.per_rank_vram_bytes, 419 * MIB);
+        assert_eq!(small_h3_spec.concurrent_vram_bytes, (419 + 512) * MIB);
+        assert_eq!(plan_incoming_vram_bytes(&held_h3, &small_h3_plan), 419 * MIB);
 
         pool48.stop().expect("stop pool48");
         pool6.stop().expect("stop pool6");

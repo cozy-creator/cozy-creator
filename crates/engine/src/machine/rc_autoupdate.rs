@@ -292,6 +292,46 @@ pub(crate) fn should_autoupdate_on_boot(rental: bool, version: &str) -> bool {
     rental && is_rc_version(version)
 }
 
+/// Fails unless the program at `launch_path` can be replaced: on a read-only disk the update would be fetched for nothing.
+pub(crate) fn check_launch_writable(launch_path: &Path) -> io::Result<()> {
+    let parent = launch_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("launch path {} has no parent directory", launch_path.display()),
+            )
+        })?;
+    super::grant::check_dir_writable(parent)?;
+    #[cfg(unix)]
+    {
+        // Also catch a single-file read-only bind mount inside an otherwise writable parent dir,
+        // while allowing symlinks inside a writable directory (renaming over a symlink replaces
+        // the directory entry without writing to the symlink target's filesystem).
+        let is_symlink = fs::symlink_metadata(launch_path)
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink
+            && rustix::fs::statvfs(launch_path)
+                .is_ok_and(|stat| stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
+        {
+            return Err(io::Error::from(rustix::io::Errno::ROFS));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if fs::metadata(launch_path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().readonly())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "executable is read-only",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Computes the streaming lowercase hex SHA-256 of `path`, or `Ok(None)` if the file does not exist.
 pub(crate) fn file_sha256(path: &Path) -> io::Result<Option<String>> {
     let mut file = match File::open(path) {
@@ -1017,6 +1057,15 @@ where
     if updates.has_pending_activation() {
         return Ok(None);
     }
+    if let Err(err) = check_launch_writable(launch_path) {
+        tracing::info!(
+            target: crate::config::MACHINE,
+            path = %launch_path.display(),
+            error = %err,
+            "rc-dev cozy boot auto-update skipped: executable is not writable"
+        );
+        return Ok(None);
+    }
     let rc_minor = normalize_rc_channel(rc_minor)?;
     let resolved = signed_sums(base_url, &rc_minor, transport, verify_sums)?;
     let sums_text = resolved.sums;
@@ -1169,6 +1218,7 @@ mod tests {
     struct MockTransport {
         texts: Mutex<BTreeMap<String, Result<Option<String>, AutoUpdateError>>>,
         blobs: Mutex<BTreeMap<String, Result<Vec<u8>, AutoUpdateError>>>,
+        text_urls: Arc<Mutex<Vec<String>>>,
         downloaded_urls: Arc<Mutex<Vec<String>>>,
     }
 
@@ -1177,6 +1227,7 @@ mod tests {
             Self {
                 texts: Mutex::new(BTreeMap::new()),
                 blobs: Mutex::new(BTreeMap::new()),
+                text_urls: Arc::new(Mutex::new(Vec::new())),
                 downloaded_urls: Arc::new(Mutex::new(Vec::new())),
             }
         }
@@ -1186,6 +1237,9 @@ mod tests {
         fn set_blob(&self, url: impl Into<String>, bytes: Vec<u8>) {
             self.blobs.lock().unwrap().insert(url.into(), Ok(bytes));
         }
+        fn text_requests(&self) -> Vec<String> {
+            self.text_urls.lock().unwrap().clone()
+        }
         fn downloads(&self) -> Vec<String> {
             self.downloaded_urls.lock().unwrap().clone()
         }
@@ -1193,6 +1247,7 @@ mod tests {
 
     impl Transport for MockTransport {
         fn get_text(&self, url: &str) -> Result<Option<String>, AutoUpdateError> {
+            self.text_urls.lock().unwrap().push(url.to_owned());
             match self.texts.lock().unwrap().get(url) {
                 Some(res) => res.clone(),
                 None => Ok(None),
@@ -1955,5 +2010,62 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "kernel_pins_probe_failed");
+    }
+
+    #[test]
+    fn sync_cozy_on_boot_skips_unwritable_executable_with_zero_network_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let bin_dir = dir.path().join("usr/local/bin");
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+
+        let paths = Paths::new(&engine_dir, dir.path());
+        let store = crate::storage::open(&dir.path().join("store")).expect("open store");
+        let exec = crate::execution::Engine::open(&engine_dir, store)
+            .expect("open execution engine");
+        let updates = Updates::open(paths.clone(), exec, None, None).unwrap();
+
+        let launch_path = bin_dir.join("cozy");
+        fs::write(&launch_path, b"baked-cozy").unwrap();
+
+        let base = "https://example.invalid/rc-0.30.0";
+
+        // On Unix, when non-root: `chmod 0555` parent dir causes
+        //    `check_launch_writable` + `sync_cozy_on_boot_with` to skip with zero network traffic.
+        #[cfg(unix)]
+        if rustix::process::geteuid().as_raw() != 0 {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            assert!(check_launch_writable(&launch_path).is_ok());
+            // A symlink inside a writable parent directory remains swappable (rename replaces the
+            // link entry in the writable dir, even if its target is elsewhere).
+            let link_path = bin_dir.join("cozy-link");
+            symlink(&launch_path, &link_path).unwrap();
+            assert!(check_launch_writable(&link_path).is_ok());
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let err = check_launch_writable(&launch_path).unwrap_err();
+            let transport_real = MockTransport::new();
+            let skipped = sync_cozy_on_boot_with(
+                base,
+                "0.30.0",
+                "linux/x86_64",
+                "0.30.0-dev+g00000000",
+                &launch_path,
+                &paths,
+                &updates,
+                &transport_real,
+                |_, _, _, _| panic!("must not verify sums when parent dir is 0555"),
+                |_, _, _, _| panic!("must not verify build when parent dir is 0555"),
+                |_| panic!("must not check binary when parent dir is 0555"),
+                |_, _| panic!("must not stage kernels when parent dir is 0555"),
+            );
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(skipped.expect("real unwritable dir skips cleanly"), None);
+            assert!(transport_real.text_requests().is_empty());
+            assert!(transport_real.downloads().is_empty());
+        }
     }
 }
