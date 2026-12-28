@@ -26,6 +26,7 @@ pub mod llm_entrypoint;
 pub mod llm_worker;
 pub mod native_llm;
 pub mod prepare;
+pub mod regione;
 pub mod staged_media;
 pub mod step_checkpoint;
 pub mod text_encoder;
@@ -111,9 +112,14 @@ pub use crate::prepare::{
     PlannedImageDitGeometry, ResolvedImageRef, StagedImageReferenceBatch, check_retired_fields,
     image_dit_package, plan_image_dit_geometry, resolve_prepared_or, stage_image_references,
 };
+pub use crate::regione::{
+    RegioneCaptureOutcome, RegioneHeadroom, RegioneOutcome, RegionePrunedOutcome, RegioneStepper,
+    RegioneTarget, check_regione_vram_headroom, record_regione_telemetry, run_regione_denoise,
+};
 pub use crate::step_checkpoint::{
-    FlowOutpaintHost, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    checked_grid_area, expect_flow_outpaint_host, validate_compressed_ref_grids_and_offset,
+    FlowOutpaintHost, RegionePauseDevice, RegionePauseHost, RegionePauseMeta, StepCheckpointReader,
+    StepCheckpointWriter, TensorDtypeCheck, checked_grid_area, expect_flow_outpaint_host,
+    validate_compressed_ref_grids_and_offset,
 };
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,

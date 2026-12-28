@@ -20,10 +20,10 @@ use strassen_components::vae::autoencoder_kl_net::{
     mount_autoencoder_kl_slot,
 };
 use strassen_media::edit_frame::{
-    OutpaintBlendMode, OutpaintFill, is_blank_edit_prompt, is_pure_outpaint,
-    plan_unpadded_overlap_placement, settle_pure_outpaint,
+    OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_blank_edit_prompt,
+    is_pure_outpaint, plan_unpadded_overlap_placement, settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{KEEP_MAX_UPSCALE, SourceImage};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgba8};
 use strassen_model::diffusion::{
     ImageDitEditFinish, ImageRefPrepPolicy, STAGE_DECODING, STAGE_DENOISING, StagedRefLatentRank,
@@ -39,10 +39,13 @@ use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints, FlowOutpaintHost,
     ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary, ImageDitRequestInput,
-    ImageDitResolvedLayout, ModelError, PrepareMeta, StepCheckpointReader, StepCheckpointWriter,
-    TensorDtypeCheck, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    active_primary_edit_frame, catalog_edit_frame, checked_grid_area, image_dit_package,
-    plan_image_dit_geometry, resolve_prepared_or, vae_slot_mount,
+    ImageDitResolvedLayout, ModelError, PrepareMeta, RegioneCaptureOutcome, RegioneHeadroom,
+    RegioneOutcome, RegionePauseDevice, RegionePauseHost, RegionePauseMeta, RegionePrunedOutcome,
+    RegioneStepper, RegioneTarget, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, active_primary_edit_frame,
+    catalog_edit_frame, check_regione_vram_headroom, checked_grid_area, image_dit_package,
+    plan_image_dit_geometry, record_regione_telemetry, resolve_prepared_or, run_regione_denoise,
+    should_apply_in_place_edit_snapback, vae_slot_mount,
     validate_compressed_ref_grids_and_offset,
 };
 
@@ -59,9 +62,14 @@ use crate::layout::{
 };
 pub use crate::layout::prepared_reference_dims;
 use crate::model::{
-    flux3_klein_cached_step_forward, flux3_klein_cached_step_pair, flux3_klein_conditions_forward,
-    flux3_klein_forward_preprojected, flux3_klein_project_text,
-    flux3_rope_tables_with_compressed_refs, timestep_sinusoidal_host_tensor,
+    flux3_klein_build_joint_for_capture, flux3_klein_cached_step_forward,
+    flux3_klein_cached_step_forward_with_bg_kv, flux3_klein_cached_step_pair,
+    flux3_klein_conditions_forward, flux3_klein_forward_preprojected,
+    flux3_klein_forward_preprojected_with_bg_kv, flux3_klein_head_and_euler,
+    flux3_klein_mode_block_capture_bg_kv, flux3_klein_project_text,
+    flux3_klein_single_block_capture_bg_kv, flux3_klein_step_prologue_cached,
+    flux3_klein_step_prologue_flow_map, flux3_rope_tables_with_compressed_refs,
+    timestep_sinusoidal_host_tensor,
 };
 
 pub type KleinResolvedLayout = ImageDitResolvedLayout;
@@ -226,12 +234,17 @@ async fn encode_klein_prompt<'r>(
 
 const KLEIN_CHECKPOINT_KIND: &str = "flux.3-klein";
 
-/// Pre-DiT spatial reference token compression policy for FLUX.3 Klein (active on both Base and
-/// Distilled `flow_map` with continuous 4D RoPE, `cr-612`).
+/// Pre-DiT spatial reference token compression and `cr-744` Level 2 `RegionE` early-step
+/// Q-pruning policy for FLUX.3 Klein (first user of shared `strassen::diffusion::regione` on
+/// Klein's 16-step Turbo default and Base unguided in-place edits, `cr-612`, `cr-744`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KleinPrefixOptPolicy {
     /// Optional thinning and 2×2 centroid pooling before the DiT, applied to reference image latents.
     pub spatial_prune: Option<SpatialRefPruneConfig>,
+    /// Enable `cr-744` Level 2 early-step asymmetric Q-pruning + frozen background KV on eligible
+    /// multi-step (`steps >= 10`, including 16-step Turbo default!) in-place edits (`false` on
+    /// `InferenceProfile::Exact`).
+    pub regione_q_pruning: bool,
 }
 
 impl Default for KleinPrefixOptPolicy {
@@ -241,12 +254,14 @@ impl Default for KleinPrefixOptPolicy {
 }
 
 impl KleinPrefixOptPolicy {
-    /// Derive the default FLUX.3 Klein spatial-pruning policy for `profile`:
-    /// `Exact` / `Quality` leave references unpruned, `Fast` applies default spatial pruning,
-    /// and `Aggressive` applies aggressive spatial pruning.
+    /// Derive the default FLUX.3 Klein optimization policy for `profile`:
+    /// - `Exact`: references unpruned, Level 2 `RegionE` Q-pruning OFF.
+    /// - `Quality`: references unpruned, Level 2 `RegionE` Q-pruning ON.
+    /// - `Fast` / `Aggressive`: spatial reference pruning + Level 2 `RegionE` Q-pruning ON.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         Self {
             spatial_prune: SpatialRefPruneConfig::for_profile(profile),
+            regione_q_pruning: profile != InferenceProfile::Exact,
         }
     }
 }
@@ -264,6 +279,8 @@ struct KleinResumeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     primary_ref_rope_offset: Option<(u32, u32)>,
     has_start_latent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regione: Option<RegionePauseMeta>,
 }
 
 struct KleinResumeState {
@@ -276,6 +293,7 @@ struct KleinResumeState {
     latent_blend: Option<FlowOutpaintHost>,
     outpaint_mask: Option<Vec<u8>>,
     edit_source: Option<SourceImage>,
+    regione: Option<RegionePauseHost>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,9 +370,616 @@ fn decode_klein_resume_checkpoint(
     let allow_outpaint = !layout.upscale && !layout.references.is_empty() && layout.edit_frame.is_some();
     let latent_blend = ckpt.take_flow_outpaint_host(img_tokens, cfg.in_channels, allow_outpaint)?;
     let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(layout.width, layout.height, allow_outpaint)?;
+    let regione = ckpt.take_regione_pause_state(
+        ckpt.meta.regione.clone(),
+        img_tokens,
+        cfg.in_channels,
+        false,
+    )?;
     let next_step = ckpt.next_step;
     let meta = ckpt.finish()?;
-    Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source })
+    Ok(KleinResumeState { next_step, meta, latent, pos_embeds, neg_embeds, ref_latents, latent_blend, outpaint_mask, edit_source, regione })
+}
+
+struct KleinRegioneAux<'r> {
+    cos_img_active: Tensor<'r>,
+    sin_img_active: Tensor<'r>,
+    cos_cond: Tensor<'r>,
+    sin_cond: Tensor<'r>,
+}
+
+#[derive(Clone, Copy)]
+enum KleinSingleStreamMode<'a, 'r> {
+    FlowMap {
+        t_zero: &'a Tensor<'r>,
+        txt_in: &'a Tensor<'r>,
+        ref_latents: Option<&'a Tensor<'r>>,
+    },
+    Cached {
+        txt_hidden: &'a Tensor<'r>,
+        single_mod_txt: &'a Tensor<'r>,
+        ref_cached: Option<(&'a Tensor<'r>, &'a Tensor<'r>)>,
+    },
+}
+
+fn klein_regione_required_vram_bytes(
+    cfg: &Flux3KleinConfig,
+    bucket_tokens: usize,
+    frozen_tokens: usize,
+    cond_tokens: usize,
+) -> u64 {
+    // 33 layers (5 mode_blocks.image + 28 single_transformer_blocks) * 2 (K, V) * frozen * dim * 2 B (BF16).
+    let layers = (cfg.num_mode_blocks + cfg.num_single_blocks) as u64;
+    let bg_kv_bytes = layers
+        .saturating_mul(2)
+        .saturating_mul(frozen_tokens as u64)
+        .saturating_mul(cfg.dim as u64)
+        .saturating_mul(2);
+    // Conservative pruned-graph activation arena + CUDA graph mempool + 2 GiB safety reserve so
+    // RegionE capture NEVER triggers pinned-weight eviction on 24 GB / 16 GB / 6 GiB cards.
+    let pruned_joint_tokens = (bucket_tokens + cond_tokens) as u64;
+    let est_pruned_arena = pruned_joint_tokens
+        .saturating_mul(cfg.dim as u64)
+        .saturating_mul(52);
+    bg_kv_bytes
+        .saturating_add(est_pruned_arena)
+        .saturating_add(2 << 30)
+}
+
+fn build_klein_sub_sampler(
+    sigmas: &[f32],
+    lo: usize,
+    hi: usize,
+    total_steps: usize,
+    timestep_channels: usize,
+    flow_map: bool,
+    progress_stage: Option<&'static str>,
+) -> Result<Sampler> {
+    let sub_sigmas = sigmas[lo..=hi].to_vec();
+    let mut sub = Sampler::new(
+        SamplerKind::Euler,
+        Grid::sigmas(sub_sigmas, SigmaSpace::Flow)?,
+        PredictionKind::Velocity,
+    )?
+    .with_step_window(lo, total_steps)?
+    .with_progress_stage(progress_stage);
+    let steps_vec: Vec<StepInfo> = sub.steps().collect();
+    let t_sins: Vec<HostTensor> = steps_vec
+        .iter()
+        .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), timestep_channels))
+        .collect::<Result<_>>()?;
+    sub = sub.with_tensor_table("t_sin", t_sins)?;
+    if flow_map {
+        let t_tgts: Vec<HostTensor> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), timestep_channels))
+            .collect::<Result<_>>()?;
+        sub = sub.with_tensor_table("t_target_sin", t_tgts)?;
+    }
+    Ok(sub)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_klein_full_sub_sample<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    attention: &DenseAttention,
+    sub: &Sampler,
+    start_local: usize,
+    x_in: Tensor<'r>,
+    mode: KleinSingleStreamMode<'_, 'r>,
+    cos_pos: &Tensor<'r>,
+    sin_pos: &Tensor<'r>,
+) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+    match mode {
+        KleinSingleStreamMode::FlowMap { t_zero, txt_in, ref_latents } => {
+            let cond = (t_zero, txt_in, cos_pos, sin_pos, ref_latents);
+            req.sample_resumable(
+                x_in,
+                start_local,
+                sub,
+                &cond,
+                |ops, x_f32, st, (tz, ti, cp, sp, rl)| {
+                    flux3_klein_forward_preprojected(
+                        ops, cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp,
+                        sp, Some(st.tensor("t_target_sin")?), rl, attention,
+                    )
+                },
+            )
+            .await
+        }
+        KleinSingleStreamMode::Cached { txt_hidden, single_mod_txt, ref_cached } => {
+            let cond = (txt_hidden, single_mod_txt, cos_pos, sin_pos, ref_cached);
+            req.sample_resumable(
+                x_in,
+                start_local,
+                sub,
+                &cond,
+                |ops, x_f32, st, (th, sm, cp, sp, rc)| {
+                    flux3_klein_cached_step_forward(
+                        ops, cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, th, sm, cp,
+                        sp, rc, attention,
+                    )
+                },
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::ptr_arg)]
+async fn run_klein_pruned_sub_sample<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    attention: &DenseAttention,
+    sub: &Sampler,
+    x_active: Tensor<'r>,
+    mode: KleinSingleStreamMode<'_, 'r>,
+    aux: &KleinRegioneAux<'r>,
+    bg_kv_mode: &Vec<(Tensor<'r>, Tensor<'r>)>,
+    bg_kv_single: &Vec<(Tensor<'r>, Tensor<'r>)>,
+) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+    match mode {
+        KleinSingleStreamMode::FlowMap { t_zero, txt_in, ref_latents } => {
+            let cond = (
+                (t_zero, txt_in, ref_latents),
+                (&aux.cos_img_active, &aux.sin_img_active),
+                (&aux.cos_cond, &aux.sin_cond),
+                (bg_kv_mode, bg_kv_single),
+            );
+            req.sample_resumable(
+                x_active,
+                0,
+                sub,
+                &cond,
+                |ops, x_f32, st, ((tz, ti, rl), (cia, sia), (cc, sc), (bm, bs))| {
+                    flux3_klein_forward_preprojected_with_bg_kv(
+                        ops, cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz,
+                        cia, sia, cc, sc, Some(st.tensor("t_target_sin")?), rl, &bm, &bs,
+                        attention,
+                    )
+                },
+            )
+            .await
+        }
+        KleinSingleStreamMode::Cached { txt_hidden, single_mod_txt, ref_cached } => {
+            let cond = (
+                (txt_hidden, single_mod_txt, ref_cached),
+                (&aux.cos_img_active, &aux.sin_img_active),
+                (&aux.cos_cond, &aux.sin_cond),
+                (bg_kv_mode, bg_kv_single),
+            );
+            req.sample_resumable(
+                x_active,
+                0,
+                sub,
+                &cond,
+                |ops, x_f32, st, ((th, sm, rc), (cia, sia), (cc, sc), (bm, bs))| {
+                    flux3_klein_cached_step_forward_with_bg_kv(
+                        ops, cfg, ops.cast(x_f32, DType::Bf16)?, st.tensor("t_sin")?, th, sm,
+                        cia, sia, cc, sc, rc, &bm, &bs, attention,
+                    )
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Run ONE full-canvas FLUX.3 Klein step block-by-block while capturing post-RoPE frozen background
+/// `(k_bg, v_bg)` for both `mode_blocks.image` (`5` layers) and `single_transformer_blocks`
+/// (`28` layers). Keeps capture scratch to 1 block at a time and skips `proj_out`/Euler when
+/// `compute_euler_next == false` (resume `bg_kv` reconstruction).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+async fn run_klein_capture_bg_kv_step<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    attention: &DenseAttention,
+    cur_latent: &Tensor<'r>,
+    step_idx: usize,
+    sigmas: &[f32],
+    mode: KleinSingleStreamMode<'_, 'r>,
+    cos_pos: &Tensor<'r>,
+    sin_pos: &Tensor<'r>,
+    frozen_idx: &Tensor<'r>,
+    img_tokens: usize,
+    compute_euler_next: bool,
+) -> Result<(
+    Option<Tensor<'r>>,
+    Vec<(Tensor<'r>, Tensor<'r>)>,
+    Vec<(Tensor<'r>, Tensor<'r>)>,
+)> {
+    req.check_cancelled()?;
+    let sigma = sigmas[step_idx];
+    let sigma_next = sigmas[step_idx + 1];
+    let t_sin_dev = req
+        .import(timestep_sinusoidal_host_tensor(sigma, cfg.timestep_channels)?)
+        .await?;
+
+    let (mut img_h, early_mod_img, single_mod_img, mod_final, txt_h, single_mod_txt, ref_pair) =
+        match mode {
+            KleinSingleStreamMode::FlowMap { t_zero, txt_in, ref_latents } => {
+                let t_tgt_dev = req
+                    .import(timestep_sinusoidal_host_tensor(sigma_next, cfg.timestep_channels)?)
+                    .await?;
+                let mut outs = req
+                    .compute_many(
+                        &(
+                            (cur_latent, txt_in),
+                            (&t_sin_dev, t_zero, &t_tgt_dev),
+                            (cos_pos, sin_pos),
+                            ref_latents,
+                        ),
+                        |ops, ((lat, ti), (ts, tz, tt), (cp, sp), rl)| {
+                            flux3_klein_step_prologue_flow_map(
+                                ops, cfg, lat, ti, ts, tz, tt, cp, sp, rl, attention,
+                            )
+                        },
+                    )
+                    .await?;
+                drop(t_tgt_dev);
+                let ref_pair = if outs.len() >= 8 {
+                    let sm = outs.pop().expect("single_mod_ref");
+                    let rh = outs.pop().expect("ref_h");
+                    Some((rh, sm))
+                } else {
+                    None
+                };
+                let sm_txt = outs.pop().expect("single_mod_txt");
+                let th = outs.pop().expect("txt_h");
+                let mf = outs.pop().expect("mod_final");
+                let sm_img = outs.pop().expect("single_mod_img");
+                let em_img = outs.pop().expect("early_mod_img");
+                let ih = outs.pop().expect("img_in");
+                (ih, em_img, sm_img, mf, th, sm_txt, ref_pair)
+            }
+            KleinSingleStreamMode::Cached { txt_hidden, single_mod_txt, ref_cached } => {
+                let mut outs = req
+                    .compute_many(&(cur_latent, &t_sin_dev), |ops, (lat, ts)| {
+                        flux3_klein_step_prologue_cached(ops, cfg, lat, ts)
+                    })
+                    .await?;
+                let mf = outs.pop().expect("mod_final");
+                let sm_img = outs.pop().expect("single_mod_img");
+                let em_img = outs.pop().expect("early_mod_img");
+                let ih = outs.pop().expect("img_in");
+                (
+                    ih,
+                    em_img,
+                    sm_img,
+                    mf,
+                    txt_hidden.clone(),
+                    single_mod_txt.clone(),
+                    ref_cached.map(|(a, b)| (a.clone(), b.clone())),
+                )
+            }
+        };
+    drop(t_sin_dev);
+
+    let mut cos_sin_img = req
+        .compute_many(&(cos_pos, sin_pos), |ops, (cp, sp)| {
+            Ok(vec![ops.slice(cp, 0, 0, img_tokens)?, ops.slice(sp, 0, 0, img_tokens)?])
+        })
+        .await?;
+    let sin_img = cos_sin_img.pop().expect("sin_img");
+    let cos_img = cos_sin_img.pop().expect("cos_img");
+
+    let mut bg_kv_mode = Vec::with_capacity(cfg.num_mode_blocks);
+    for idx in 0..cfg.num_mode_blocks {
+        req.check_cancelled()?;
+        let mut outs = req
+            .compute_many(
+                &((&img_h, &early_mod_img), (&cos_img, &sin_img), frozen_idx),
+                |ops, ((h, em), (ci, si), fi)| {
+                    flux3_klein_mode_block_capture_bg_kv(
+                        ops, idx, h, em, ci, si, fi, attention, cfg,
+                    )
+                },
+            )
+            .await?;
+        let v_bg = outs.pop().expect("mode_v_bg");
+        let k_bg = outs.pop().expect("mode_k_bg");
+        img_h = outs.pop().expect("img_h_next");
+        bg_kv_mode.push((k_bg, v_bg));
+    }
+    drop((early_mod_img, cos_img, sin_img));
+
+    let mut joint_outs = req
+        .compute_many(
+            &((&img_h, &txt_h), (&ref_pair, &single_mod_img, &single_mod_txt)),
+            |ops, ((ih, th), (rp, smi, smt))| {
+                flux3_klein_build_joint_for_capture(ops, ih, th, rp, smi, smt, cfg.dim)
+            },
+        )
+        .await?;
+    drop((img_h, txt_h, ref_pair, single_mod_img, single_mod_txt));
+    let gate = joint_outs.pop().expect("gate");
+    let scale = joint_outs.pop().expect("scale");
+    let shift = joint_outs.pop().expect("shift");
+    let mut joint = joint_outs.pop().expect("joint");
+
+    let mut bg_kv_single = Vec::with_capacity(cfg.num_single_blocks);
+    for idx in 0..cfg.num_single_blocks {
+        req.check_cancelled()?;
+        let mut outs = req
+            .compute_many(
+                &((&joint, &shift, &scale, &gate), (cos_pos, sin_pos), frozen_idx),
+                |ops, ((j, sh, sc, gt), (cp, sp), fi)| {
+                    flux3_klein_single_block_capture_bg_kv(
+                        ops, idx, j, sh, sc, gt, cp, sp, fi, attention, cfg,
+                    )
+                },
+            )
+            .await?;
+        let v_bg = outs.pop().expect("single_v_bg");
+        let k_bg = outs.pop().expect("single_k_bg");
+        joint = outs.pop().expect("joint_next");
+        bg_kv_single.push((k_bg, v_bg));
+    }
+    drop((shift, scale, gate));
+
+    let next_latent = if compute_euler_next {
+        let dt_dev = req.import(HostTensor::from_f32(&[sigma_next - sigma], [1])?).await?;
+        let out = req
+            .compute(
+                &((cur_latent, &joint), (&mod_final, &dt_dev)),
+                |ops, ((x, j), (mf, dt))| {
+                    flux3_klein_head_and_euler(ops, x, j, mf, dt, img_tokens, cfg)
+                },
+            )
+            .await?;
+        drop(dt_dev);
+        Some(out)
+    } else {
+        None
+    };
+    drop((joint, mod_final));
+    req.sync_compute()?;
+    Ok((next_latent, bg_kv_mode, bg_kv_single))
+}
+
+struct KleinRegioneStepper<'a, 'r> {
+    cfg: &'a Flux3KleinConfig,
+    attention: &'a DenseAttention,
+    sampler: &'a Sampler,
+    sigmas_f64: Vec<f64>,
+    mode: KleinSingleStreamMode<'a, 'r>,
+    cos_pos: &'a Tensor<'r>,
+    sin_pos: &'a Tensor<'r>,
+    ref_latents: &'a Tensor<'r>,
+    img_tokens: usize,
+    cond_tokens: usize,
+}
+
+impl<'a, 'r> RegioneStepper<'r> for KleinRegioneStepper<'a, 'r> {
+    type ActiveAux = KleinRegioneAux<'r>;
+    type BgKv = (Vec<(Tensor<'r>, Tensor<'r>)>, Vec<(Tensor<'r>, Tensor<'r>)>);
+
+    fn model_label(&self) -> &'static str {
+        "flux.3-klein"
+    }
+
+    fn progress_stage(&self) -> Option<&'static str> {
+        self.sampler.progress_stage()
+    }
+
+    fn sigmas(&self) -> &[f64] {
+        &self.sigmas_f64
+    }
+
+    async fn slice_z_src(&mut self, req: &mut Request<'r>) -> Result<Tensor<'r>> {
+        let img_tokens = self.img_tokens;
+        req.compute(self.ref_latents, |ops, rl| ops.slice(rl, 0, 0, img_tokens))
+            .await
+    }
+
+    async fn prepare_active_aux(
+        &mut self,
+        req: &mut Request<'r>,
+        active_idx: &Tensor<'r>,
+    ) -> Result<Self::ActiveAux> {
+        let (img_tokens, cond_tokens) = (self.img_tokens, self.cond_tokens);
+        let mut rope_outs = req
+            .compute_many(&(self.cos_pos, self.sin_pos, active_idx), |ops, (cp, sp, ai)| {
+                let cos_img = ops.slice(cp, 0, 0, img_tokens)?;
+                let sin_img = ops.slice(sp, 0, 0, img_tokens)?;
+                let cos_act = ops.gather_rows(cos_img, ai, 0)?;
+                let sin_act = ops.gather_rows(sin_img, ai, 0)?;
+                let cos_c = ops.slice(cp, 0, img_tokens, cond_tokens)?;
+                let sin_c = ops.slice(sp, 0, img_tokens, cond_tokens)?;
+                Ok(vec![cos_act, sin_act, cos_c, sin_c])
+            })
+            .await?;
+        let sin_cond = rope_outs.pop().expect("sin_cond");
+        let cos_cond = rope_outs.pop().expect("cos_cond");
+        let sin_img_active = rope_outs.pop().expect("sin_img_active");
+        let cos_img_active = rope_outs.pop().expect("cos_img_active");
+        Ok(KleinRegioneAux {
+            cos_img_active,
+            sin_img_active,
+            cos_cond,
+            sin_cond,
+        })
+    }
+
+    async fn run_full_range(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+    ) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+        let total_steps = self.sampler.num_steps();
+        if hi == total_steps {
+            run_klein_full_sub_sample(
+                req, self.cfg, self.attention, self.sampler, lo, latent, self.mode, self.cos_pos,
+                self.sin_pos,
+            )
+            .await
+        } else {
+            let sub = build_klein_sub_sampler(
+                self.sampler.sigmas(),
+                lo,
+                hi,
+                total_steps,
+                self.cfg.timestep_channels,
+                self.cfg.flow_map,
+                self.sampler.progress_stage(),
+            )?;
+            run_klein_full_sub_sample(
+                req, self.cfg, self.attention, &sub, 0, latent, self.mode, self.cos_pos,
+                self.sin_pos,
+            )
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_capture_step(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: &Tensor<'r>,
+        step_idx: usize,
+        frozen_idx: &Tensor<'r>,
+        bucket_tokens: usize,
+        frozen_tokens: usize,
+        compute_euler_next: bool,
+        _force_fp8: Option<bool>,
+    ) -> Result<RegioneCaptureOutcome<'r, Self::BgKv>> {
+        let required_vram = klein_regione_required_vram_bytes(
+            self.cfg,
+            bucket_tokens,
+            frozen_tokens,
+            self.cond_tokens,
+        );
+        if let RegioneHeadroom::Insufficient {
+            free_vram_bytes,
+            required_bytes,
+            vram_budget_bytes,
+        } = check_regione_vram_headroom(req, required_vram)
+        {
+            tracing::info!(
+                step_idx,
+                free_mib = free_vram_bytes >> 20,
+                required_mib = required_bytes >> 20,
+                budget_mib = vram_budget_bytes >> 20,
+                "FLUX.3 Klein RegionE proactively bypassed before capture due to free VRAM headroom"
+            );
+            return Ok(RegioneCaptureOutcome::BypassVram);
+        }
+        match run_klein_capture_bg_kv_step(
+            req,
+            self.cfg,
+            self.attention,
+            latent,
+            step_idx,
+            self.sampler.sigmas(),
+            self.mode,
+            self.cos_pos,
+            self.sin_pos,
+            frozen_idx,
+            self.img_tokens,
+            compute_euler_next,
+        )
+        .await
+        {
+            Ok((next_latent, bm, bs)) => Ok(RegioneCaptureOutcome::Captured {
+                next_latent,
+                bg_kv: (bm, bs),
+                bg_kv_fp8: false,
+            }),
+            Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                tracing::info!(step_idx, "FLUX.3 Klein RegionE capture bypassed due to VRAM room: {err}");
+                Ok(RegioneCaptureOutcome::BypassVram)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_pruned_range(
+        &mut self,
+        req: &mut Request<'r>,
+        x_active: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+        active_aux: &Self::ActiveAux,
+        bg_kv: &mut Self::BgKv,
+    ) -> Result<RegionePrunedOutcome<'r>> {
+        let x_active_backup = x_active.clone();
+        let sub = build_klein_sub_sampler(
+            self.sampler.sigmas(),
+            lo,
+            hi,
+            self.sampler.num_steps(),
+            self.cfg.timestep_channels,
+            self.cfg.flow_map,
+            self.sampler.progress_stage(),
+        )?;
+        match run_klein_pruned_sub_sample(
+            req, self.cfg, self.attention, &sub, x_active, self.mode, active_aux, &bg_kv.0,
+            &bg_kv.1,
+        )
+        .await
+        {
+            Ok(SampleOutcome::Completed(lat)) => Ok(RegionePrunedOutcome::Completed(lat)),
+            Ok(SampleOutcome::Paused {
+                state_tensors,
+                next_step,
+                total_steps,
+            }) => {
+                let x_act = state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+                    op: "flux3_klein::pause".into(),
+                    detail: "paused sampler returned empty state_tensors".into(),
+                })?;
+                Ok(RegionePrunedOutcome::Paused {
+                    x_active: x_act,
+                    next_step,
+                    total_steps,
+                })
+            }
+            Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                tracing::info!(lo, hi, "FLUX.3 Klein RegionE pruned graph bypassed due to VRAM room: {err}");
+                Ok(RegionePrunedOutcome::FallbackVram {
+                    x_active: x_active_backup,
+                    at_step: lo,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn denoise_klein_regione<'r>(
+    req: &mut Request<'r>,
+    cfg: &Flux3KleinConfig,
+    attention: &DenseAttention,
+    sampler: &Sampler,
+    start_step: usize,
+    init_f32: Tensor<'r>,
+    mode: KleinSingleStreamMode<'_, 'r>,
+    cos_pos: &Tensor<'r>,
+    sin_pos: &Tensor<'r>,
+    ref_latents: &Tensor<'r>,
+    reg_target: RegioneTarget,
+    resume_regione: Option<&RegionePauseHost>,
+) -> Result<RegioneOutcome<'r>> {
+    let img_tokens = reg_target.total_tokens();
+    let cond_tokens = cos_pos.shape()[0].saturating_sub(img_tokens);
+    let sigmas_f64: Vec<f64> = sampler.sigmas().iter().map(|&s| f64::from(s)).collect();
+    let mut stepper = KleinRegioneStepper {
+        cfg,
+        attention,
+        sampler,
+        sigmas_f64,
+        mode,
+        cos_pos,
+        sin_pos,
+        ref_latents,
+        img_tokens,
+        cond_tokens,
+    };
+    run_regione_denoise(req, &mut stepper, reg_target, start_step, init_f32, resume_regione).await
 }
 
 /// Klein's schedule or, for a picture to start from, what's left of it at that `denoise`. An upscale takes one step, on purpose:
@@ -416,6 +1041,7 @@ async fn run_klein_entrypoint<'r>(
         latent_blend,
         outpaint_mask,
         raw_edit_source,
+        resume_regione,
         sampler,
     ) = if let Some(resume_bytes) = req.resume_checkpoint().map(|b| b.to_vec()) {
         let ckpt = decode_klein_resume_checkpoint(
@@ -462,6 +1088,7 @@ async fn run_klein_entrypoint<'r>(
             latent_blend,
             ckpt.outpaint_mask,
             ckpt.edit_source,
+            ckpt.regione,
             sampler,
         )
     } else {
@@ -636,6 +1263,7 @@ async fn run_klein_entrypoint<'r>(
             latent_blend,
             prep_refs.outpaint_mask,
             prep_refs.edit_source,
+            None,
             sampler,
         )
     };
@@ -687,28 +1315,114 @@ async fn run_klein_entrypoint<'r>(
     };
     let t_zero = req.import(timestep_sinusoidal_host_tensor(0.0, cfg.timestep_channels)?).await?;
 
-    // 5. On-device FP32 denoising via resumable `req.sample_resumable(...)`.
+    // 5. On-device FP32 denoising via resumable `req.sample_resumable(...)` with optional `cr-744`
+    //    Level 2 `RegionE` Q-pruning + frozen BG KV on eligible multi-step in-place edits
+    //    (16-step Turbo default and Base unguided!).
     req.stage(STAGE_DENOISING);
+    let interior_preserve_edit = !layout.upscale
+        && !layout.references.is_empty()
+        && is_pure_outpaint(layout.edit_frame, &layout.effective_prompt, total_cond_refs);
+    let regione_cfg = RegionePruneConfig::default();
+    let sigmas_f64: Vec<f64> = sampler.sigmas().iter().map(|&s| f64::from(s)).collect();
+    let primary_ref_eligible = layout.references.len() == 1
+        && layout.references.first().is_some_and(|r0| {
+            if r0.src_width == 0 || r0.src_height == 0 {
+                return false;
+            }
+            let area_scale = ((f64::from(layout.width) * f64::from(layout.height))
+                / (f64::from(r0.src_width) * f64::from(r0.src_height)))
+            .sqrt();
+            area_scale <= KEEP_MAX_UPSCALE
+                && !aspect_ratio_mismatches(r0.src_width, r0.src_height, layout.width, layout.height)
+        });
+    let regione_eligible = policy.regione_q_pruning
+        && !has_start_latent
+        && latent_blend.is_none()
+        && layout.single_ref_crop_box.is_none()
+        && (cfg.flow_map || neg_pair.is_none())
+        && primary_ref_eligible
+        && should_apply_in_place_edit_snapback(
+            layout.has_edit_target,
+            layout.upscale,
+            interior_preserve_edit,
+            layout.edit_frame,
+            !layout.references.is_empty(),
+        )
+        && !layout.edit_frame.is_some_and(|ef| ef.is_pure_crop() || ef.has_outpaint())
+        && ref_grids.first().copied() == Some((rows, cols))
+        && primary_ref_rope_offset.unwrap_or((0, 0)) == (0, 0)
+        && ref_compressed_coords
+            .as_deref()
+            .and_then(|c| c.first())
+            .and_then(|o| o.as_ref())
+            .is_none()
+        && ref_latents.is_some();
+    let regione_target = regione_eligible
+        .then(|| RegioneSchedule::plan(&sigmas_f64, &regione_cfg))
+        .flatten()
+        .map(|schedule| RegioneTarget {
+            rows: rows as usize,
+            cols: cols as usize,
+            channels: cfg.in_channels,
+            token_axis: 0,
+            schedule,
+            config: regione_cfg,
+        });
+
+    let mut regione_telem: Option<RegioneTelemetry> = None;
+    let mut paused_regione: Option<RegionePauseDevice<'_>> = None;
     let sample_outcome = if cfg.flow_map {
         let txt_in = req
             .reusable()
             .compute(&pos_embeds, |ops, pe| flux3_klein_project_text(ops, &cfg, pe))
             .await?;
-        let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents, &latent_blend);
-        req.sample_resumable(
-            init_f32,
-            start_step,
-            &sampler,
-            &cond,
-            |ops, x_f32, st, (tz, ti, cp, sp, rl, lb)| {
-                let v = flux3_klein_forward_preprojected(
-                    ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp, sp,
-                    Some(st.tensor("t_target_sin")?), rl, &attention,
-                )?;
-                apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
-            },
-        )
-        .await?
+        if let (Some(reg_target), Some(ref_lat)) = (regione_target, ref_latents.as_ref()) {
+            let mode = KleinSingleStreamMode::FlowMap {
+                t_zero: &t_zero,
+                txt_in: &txt_in,
+                ref_latents: Some(ref_lat),
+            };
+            match denoise_klein_regione(
+                req, &cfg, &attention, &sampler, start_step, init_f32, mode, &cos_pos, &sin_pos,
+                ref_lat, reg_target, resume_regione.as_ref(),
+            )
+            .await?
+            {
+                RegioneOutcome::Completed { latent, telemetry } => {
+                    regione_telem = Some(telemetry);
+                    SampleOutcome::Completed(latent)
+                }
+                RegioneOutcome::Paused {
+                    latent,
+                    next_step,
+                    total_steps,
+                    regione_pause,
+                } => {
+                    paused_regione = regione_pause;
+                    SampleOutcome::Paused {
+                        state_tensors: vec![latent],
+                        next_step,
+                        total_steps,
+                    }
+                }
+            }
+        } else {
+            let cond = (&t_zero, &txt_in, &cos_pos, &sin_pos, &ref_latents, &latent_blend);
+            req.sample_resumable(
+                init_f32,
+                start_step,
+                &sampler,
+                &cond,
+                |ops, x_f32, st, (tz, ti, cp, sp, rl, lb)| {
+                    let v = flux3_klein_forward_preprojected(
+                        ops, &cfg, ops.cast(x_f32, DType::Bf16)?, ti, st.tensor("t_sin")?, tz, cp, sp,
+                        Some(st.tensor("t_target_sin")?), rl, &attention,
+                    )?;
+                    apply_flow_outpaint_velocity(ops, v, x_f32, st, lb)
+                },
+            )
+            .await?
+        }
     } else {
         let pos_cond = req
             .reusable()
@@ -760,6 +1474,36 @@ async fn run_klein_entrypoint<'r>(
                 apply_flow_outpaint_preds(ops, preds, x_f32, st, br.cond.1)
             })
             .await?
+        } else if let (Some(reg_target), Some(ref_lat)) = (regione_target, ref_latents.as_ref()) {
+            let mode = KleinSingleStreamMode::Cached {
+                txt_hidden: &pos_cond[0],
+                single_mod_txt: &pos_cond[1],
+                ref_cached: ref_cached.as_ref().map(|(a, b)| (a, b)),
+            };
+            match denoise_klein_regione(
+                req, &cfg, &attention, &sampler, start_step, init_f32, mode, &cos_pos, &sin_pos,
+                ref_lat, reg_target, resume_regione.as_ref(),
+            )
+            .await?
+            {
+                RegioneOutcome::Completed { latent, telemetry } => {
+                    regione_telem = Some(telemetry);
+                    SampleOutcome::Completed(latent)
+                }
+                RegioneOutcome::Paused {
+                    latent,
+                    next_step,
+                    total_steps,
+                    regione_pause,
+                } => {
+                    paused_regione = regione_pause;
+                    SampleOutcome::Paused {
+                        state_tensors: vec![latent],
+                        next_step,
+                        total_steps,
+                    }
+                }
+            }
         } else {
             req.sample_resumable(
                 init_f32,
@@ -800,6 +1544,7 @@ async fn run_klein_entrypoint<'r>(
                 ref_compressed_coords,
                 primary_ref_rope_offset,
                 has_start_latent,
+                regione: paused_regione.as_ref().map(|r| r.meta.clone()),
             };
             let mut w = StepCheckpointWriter::new(KLEIN_CHECKPOINT_KIND, next_step, total_steps, meta);
             w.push_tensor(req, "latent", &cur_lat_t).await?;
@@ -808,10 +1553,14 @@ async fn run_klein_entrypoint<'r>(
             w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
             w.push_flow_outpaint(req, latent_blend.as_ref()).await?;
             w.push_outpaint_artifacts(outpaint_mask.as_deref(), raw_edit_source.as_ref())?;
+            w.push_regione_pause_state(req, paused_regione.as_ref()).await?;
             match w.finish_paused(req)? {}
         }
     };
     req.tap("latent.final", &final_latent)?;
+    if let Some(ref r) = regione_telem {
+        record_regione_telemetry(req, "flux.3-klein", r);
+    }
 
     // 6. Unified `AutoencoderKLFlux2` decode + optional masked edit preservation / crop + WebP encode.
     req.stage(STAGE_DECODING);
@@ -1017,6 +1766,7 @@ mod tests {
     use super::*;
     use cozy_plugin_spec::{MediaKind, SchemaError, StagedInputs};
     use serde_json::json;
+    use strassen::diffusion::{estimate_x0_from_euler_step_f32, regione_author_err};
     use strassen_media::edit_frame::EditFrame;
     use strassen_media::edit_preserve::paste_original_rgba8;
     use strassen_model::diffusion::{
@@ -1907,6 +2657,7 @@ mod tests {
                 ref_compressed_coords: None,
                 primary_ref_rope_offset: None,
                 has_start_latent: false,
+                regione: None,
             },
         );
         w_t2i.push_host_tensor("latent", latent.clone()).unwrap();
@@ -1952,6 +2703,7 @@ mod tests {
                 ref_compressed_coords: None,
                 primary_ref_rope_offset: None,
                 has_start_latent: true,
+                regione: None,
             },
         );
         w_full.push_host_tensor("latent", latent.clone()).unwrap();
@@ -2017,6 +2769,7 @@ mod tests {
                     ref_compressed_coords: None,
                     primary_ref_rope_offset: offset,
                     has_start_latent: false,
+                    regione: None,
                 },
             );
             w.push_host_tensor("latent", lat_2x2.clone()).unwrap();
@@ -2095,6 +2848,7 @@ mod tests {
     #[test]
     fn flux3_klein_prefix_opt_policy_matches_spatial_prune_profiles() {
         assert_eq!(KleinPrefixOptPolicy::for_profile(InferenceProfile::Exact).spatial_prune, None);
+        assert!(!KleinPrefixOptPolicy::for_profile(InferenceProfile::Exact).regione_q_pruning);
         assert_eq!(KleinPrefixOptPolicy::for_profile(InferenceProfile::Quality).spatial_prune, None);
         assert_eq!(
             KleinPrefixOptPolicy::for_profile(InferenceProfile::Fast).spatial_prune,
@@ -2214,5 +2968,367 @@ mod tests {
         let sampler = klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, Some(asked.denoise)).unwrap();
         assert_eq!(sampler.sigmas(), [asked.denoise as f32, 0.0]);
         assert_eq!(klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, None).unwrap().num_steps(), 16);
+    }
+
+    #[test]
+    fn flux3_klein_16_step_turbo_regione_pause_resume_is_bit_exact_across_all_phases() {
+        use strassen::StepYieldGate;
+        use strassen::author::CheckpointWeightStore;
+        use strassen_model::{
+            HostAuthorSession, InvocationEnv, InvokeMeta, LocalRunHarness, RunProgressSink,
+        };
+        use crate::model::derive_manifest_from_author_forward;
+
+        struct PauseAtStepSink {
+            target_next_step: Option<usize>,
+            gate: Arc<StepYieldGate>,
+        }
+        impl RunProgressSink for PauseAtStepSink {
+            fn on_progress(&mut self, _step: usize, _total: usize, _sigma: Option<f64>) {}
+            fn on_step(&mut self, step: usize, _total: usize) {
+                if self.target_next_step == Some(step) {
+                    self.gate.request_clean_yield();
+                }
+            }
+        }
+
+        // Tiny distilled (`flow_map = true`) Klein config with non-zero weights on an 8×8 grid.
+        let cfg = Flux3KleinConfig {
+            dim: 32,
+            num_heads: 2,
+            head_dim: 16,
+            mlp_ratio: 1.0,
+            in_channels: 8,
+            cond_in_channels: 8,
+            out_channels: 8,
+            joint_attention_dim: 16,
+            timestep_channels: 16,
+            num_mode_blocks: 1,
+            num_single_blocks: 1,
+            eps: 1e-6,
+            rope_theta: 10_000.0,
+            axes_dims_rope: [4, 4, 4, 4],
+            flow_map: true,
+        };
+        let (rows, cols) = (8usize, 8usize);
+        let img_tokens = rows * cols;
+        let pos_seq = 4usize;
+        let store = Arc::new(CheckpointWeightStore::new());
+        for (idx, t) in derive_manifest_from_author_forward(&cfg).unwrap().weights.iter().enumerate() {
+            let shape: Vec<usize> = t.shape.to_u64_vec().into_iter().map(|d| d as usize).collect();
+            let elems: usize = shape.iter().product();
+            let vals: Vec<f32> = if t.key.contains(".norm_") {
+                vec![1.0; elems]
+            } else {
+                (0..elems)
+                    .map(|k| (((k * 13 + idx * 7) % 19) as f32 - 9.0) * 0.015)
+                    .collect()
+            };
+            store.insert_bf16(DIT_SLOT, &t.key, shape, &vals).unwrap();
+        }
+
+        let init_vals: Vec<f32> = (0..img_tokens * cfg.in_channels)
+            .map(|i| ((i as f32) * 0.17).sin() * 0.8)
+            .collect();
+        let pos_vals: Vec<f32> = (0..pos_seq * cfg.joint_attention_dim)
+            .map(|i| ((i as f32) * 0.11).cos() * 0.4)
+            .collect();
+        let init_ht = HostTensor::from_f32(&init_vals, [img_tokens, cfg.in_channels]).unwrap();
+        let pos_ht =
+            HostTensor::from_f32_as(&pos_vals, [pos_seq, cfg.joint_attention_dim], DType::Bf16)
+                .unwrap();
+
+        let mut sampler = klein_sampler(FLUX3_TURBO_DEFAULT_STEPS, None).unwrap();
+        let steps_vec: Vec<StepInfo> = sampler.steps().collect();
+        let t_sins: Vec<_> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma(), cfg.timestep_channels))
+            .collect::<Result<_>>()
+            .unwrap();
+        let t_tgts: Vec<_> = steps_vec
+            .iter()
+            .map(|st| timestep_sinusoidal_host_tensor(st.sigma_next(), cfg.timestep_channels))
+            .collect::<Result<_>>()
+            .unwrap();
+        sampler = sampler
+            .with_tensor_table("t_sin", t_sins)
+            .unwrap()
+            .with_tensor_table("t_target_sin", t_tgts)
+            .unwrap();
+        let sigmas_f64: Vec<f64> = sampler.sigmas().iter().map(|&s| f64::from(s)).collect();
+
+        // Calibrate `z_src` to match the real full-canvas `x0_hat` at probe_step (4) on all
+        // background tokens, plus a strong localized 2×2 edit core at `(3..5, 3..5)`, so RegionE
+        // deterministically prunes into the 25% bucket (`16 / 64` tokens) with non-zero weights
+        // and full mid-schedule refresh!
+        let reg_cfg = RegionePruneConfig {
+            bucket_align: 16,
+            min_halo_tokens: 1,
+            halo_side_fraction: 0.0,
+            ..RegionePruneConfig::default()
+        };
+        let schedule = RegioneSchedule::plan(&sigmas_f64, &reg_cfg).unwrap();
+        assert_eq!((schedule.probe_steps, schedule.transition_step, schedule.refresh_step), (5, 5, Some(11)));
+
+        let rope_pos = flux3_rope_tables_with_compressed_refs(
+            rows as u32,
+            cols as u32,
+            pos_seq,
+            &[(rows as u32, cols as u32, 0, 0)],
+            None,
+            &cfg,
+        )
+        .unwrap();
+
+        let probe_x0: Vec<f32> = {
+            let mut harness = LocalRunHarness::new();
+            let mut host =
+                HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::clone(&store))
+                    .unwrap()
+                    .with_default_slot(DIT_SLOT);
+            let mut env = harness.env();
+            let cfg_c = cfg.clone();
+            let init_c = init_ht.clone();
+            let pos_c = pos_ht.clone();
+            let rope_c = rope_pos.clone();
+            let sigmas_c = sampler.sigmas().to_vec();
+            host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let (cp, sp) = import_rope_pair(req, &rope_c, DType::F32).await?;
+                    let tz = req
+                        .import(timestep_sinusoidal_host_tensor(0.0, cfg_c.timestep_channels)?)
+                        .await?;
+                    let pe = req.import(pos_c).await?;
+                    let ti = req
+                        .compute(&pe, |ops, p| flux3_klein_project_text(ops, &cfg_c, p))
+                        .await?;
+                    let init_dev = req.import(init_c).await?;
+                    let ref0 = req.compute(&init_dev, |ops, x| ops.cast(x, DType::Bf16)).await?;
+                    let attn = req.dense_attention();
+                    let sub_pre = build_klein_sub_sampler(
+                        &sigmas_c, 0, 4, 16, cfg_c.timestep_channels, true, None,
+                    )?;
+                    let mode = KleinSingleStreamMode::FlowMap {
+                        t_zero: &tz,
+                        txt_in: &ti,
+                        ref_latents: Some(&ref0),
+                    };
+                    let SampleOutcome::Completed(x4) = run_klein_full_sub_sample(
+                        req, &cfg_c, &attn, &sub_pre, 0, init_dev, mode, &cp, &sp,
+                    )
+                    .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xb = req.readback(&x4).await?.to_f32()?;
+                    let sub_p = build_klein_sub_sampler(
+                        &sigmas_c, 4, 5, 16, cfg_c.timestep_channels, true, None,
+                    )?;
+                    let SampleOutcome::Completed(x5) = run_klein_full_sub_sample(
+                        req, &cfg_c, &attn, &sub_p, 0, x4, mode, &cp, &sp,
+                    )
+                    .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xa = req.readback(&x5).await?.to_f32()?;
+                    estimate_x0_from_euler_step_f32(&xb, &xa, f64::from(sigmas_c[4]), f64::from(sigmas_c[5]))
+                        .map_err(|e| regione_author_err("test", e))
+                })
+            })
+            .unwrap()
+        };
+
+        let mut z_src_vals = probe_x0.clone();
+        for y in 3..5 {
+            for x in 3..5 {
+                let off = (y * cols + x) * cfg.in_channels;
+                for ch in 0..cfg.in_channels {
+                    z_src_vals[off + ch] += if (y + x + ch) % 2 == 0 { 2.0 } else { -2.0 };
+                }
+            }
+        }
+        let ref_ht =
+            HostTensor::from_f32_as(&z_src_vals, [img_tokens, cfg.cond_in_channels], DType::Bf16)
+                .unwrap();
+
+        let run_once = |resume_bytes: Option<Vec<u8>>, pause_at: Option<usize>| -> std::result::Result<(Vec<f32>, RegioneTelemetry), (usize, Vec<u8>)> {
+            let harness = LocalRunHarness::new();
+            let gate = StepYieldGate::new_arc();
+            let mut sink = PauseAtStepSink {
+                target_next_step: pause_at,
+                gate: Arc::clone(&gate),
+            };
+            let mut host =
+                HostAuthorSession::open_cpu(Arc::clone(&harness.engine), Arc::clone(&store))
+                    .unwrap()
+                    .with_default_slot(DIT_SLOT);
+            let meta = InvokeMeta {
+                resume_checkpoint: resume_bytes.map(Arc::from),
+                ..Default::default()
+            };
+            let mut env = InvocationEnv::new(
+                Arc::clone(&harness.engine),
+                &harness.weights,
+                &*harness.text_encoder,
+                &mut sink,
+                Some(Arc::clone(&gate)),
+                Arc::clone(&harness.cancel),
+            )
+            .with_invoke_meta(meta);
+            let cfg_c = cfg.clone();
+            let init_c = init_ht.clone();
+            let pos_c = pos_ht.clone();
+            let ref_c = ref_ht.clone();
+            let rope_c = rope_pos.clone();
+            let sampler_c = sampler.clone();
+            let reg_target = RegioneTarget {
+                rows,
+                cols,
+                channels: cfg.in_channels,
+                token_axis: 0,
+                schedule,
+                config: reg_cfg,
+            };
+            let res = host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let (start_step, lat_dev, pos_dev, ref_dev, resume_reg) =
+                        if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
+                            let mut ck = StepCheckpointReader::<KleinResumeMeta>::open(
+                                &raw,
+                                KLEIN_CHECKPOINT_KIND,
+                                16,
+                            )?;
+                            let lat_h = ck.take_host_tensor(
+                                "latent",
+                                &[img_tokens, cfg_c.in_channels],
+                                TensorDtypeCheck::Exact(DType::F32),
+                            )?;
+                            let (pos_h, _) = ck.take_seq_host_tensor(
+                                "pos_embeds",
+                                cfg_c.joint_attention_dim,
+                                Some(pos_seq),
+                                Some(FLUX3_MAX_TEXT_TOKENS),
+                                TensorDtypeCheck::AnyFloat,
+                            )?;
+                            let ref_h = ck.take_host_tensor(
+                                "ref_latents",
+                                &[img_tokens, cfg_c.cond_in_channels],
+                                TensorDtypeCheck::AnyFloat,
+                            )?;
+                            let reg_h = ck.take_regione_pause_state(
+                                ck.meta.regione.clone(),
+                                img_tokens,
+                                cfg_c.in_channels,
+                                false,
+                            )?;
+                            let ns = ck.next_step;
+                            let _ = ck.finish()?;
+                            (
+                                ns,
+                                req.import(lat_h).await?,
+                                req.import(pos_h).await?,
+                                req.import(ref_h).await?,
+                                reg_h,
+                            )
+                        } else {
+                            (
+                                0usize,
+                                req.import(init_c).await?,
+                                req.import(pos_c).await?,
+                                req.import(ref_c).await?,
+                                None,
+                            )
+                        };
+                    let (cp, sp) = import_rope_pair(req, &rope_c, DType::F32).await?;
+                    let tz = req
+                        .import(timestep_sinusoidal_host_tensor(0.0, cfg_c.timestep_channels)?)
+                        .await?;
+                    let ti = req
+                        .compute(&pos_dev, |ops, p| flux3_klein_project_text(ops, &cfg_c, p))
+                        .await?;
+                    let attn = req.dense_attention();
+                    let mode = KleinSingleStreamMode::FlowMap {
+                        t_zero: &tz,
+                        txt_in: &ti,
+                        ref_latents: Some(&ref_dev),
+                    };
+                    match denoise_klein_regione(
+                        req, &cfg_c, &attn, &sampler_c, start_step, lat_dev, mode, &cp, &sp,
+                        &ref_dev, reg_target, resume_reg.as_ref(),
+                    )
+                    .await?
+                    {
+                        RegioneOutcome::Completed { latent, telemetry } => {
+                            Ok((req.readback(&latent).await?.to_f32()?, telemetry))
+                        }
+                        RegioneOutcome::Paused {
+                            latent,
+                            next_step,
+                            total_steps,
+                            regione_pause,
+                        } => {
+                            let meta = KleinResumeMeta {
+                                seed: 7,
+                                rows: rows as u32,
+                                cols: cols as u32,
+                                pos_seq,
+                                neg_seq: None,
+                                ref_grids: vec![(rows as u32, cols as u32)],
+                                ref_compressed_coords: None,
+                                primary_ref_rope_offset: None,
+                                has_start_latent: false,
+                                regione: regione_pause.as_ref().map(|r| r.meta.clone()),
+                            };
+                            let mut w = StepCheckpointWriter::new(
+                                KLEIN_CHECKPOINT_KIND,
+                                next_step,
+                                total_steps,
+                                meta,
+                            );
+                            w.push_tensor(req, "latent", &latent).await?;
+                            w.push_tensor(req, "pos_embeds", &pos_dev).await?;
+                            w.push_tensor(req, "ref_latents", &ref_dev).await?;
+                            w.push_regione_pause_state(req, regione_pause.as_ref()).await?;
+                            match w.finish_paused(req)? {}
+                        }
+                    }
+                })
+            });
+            match res {
+                Ok(done) => Ok(done),
+                Err(ModelError::Paused {
+                    state: Some(state),
+                    next_step,
+                    ..
+                }) => Err((next_step, state.bytes().to_vec())),
+                Err(other) => panic!("unexpected Klein RegionE error: {other:?}"),
+            }
+        };
+
+        // 1. Unpaused baseline: MUST prune cleanly into 25% bucket (`16/64`) with mid-refresh!
+        let (baseline, base_telem) = run_once(None, None).expect("unpaused Klein RegionE run");
+        assert!(base_telem.regione_pruned, "Klein 16-step Turbo test must activate pruning: {base_telem:?}");
+        assert_eq!(base_telem.bucket_tokens, 16);
+        assert!(base_telem.refresh_performed);
+        assert!(!base_telem.unfrozen_at_refresh);
+
+        // 2. Pause right at probe boundary (`next_step = 5`), right after transition (`6`),
+        //    mid-Phase-1 pruned (`8`), right at refresh (`11`), and mid-Phase-2 after refresh (`13`)!
+        //    EVERY paused+resumed render MUST match the unpaused baseline bit-for-bit!
+        for pause_step in [5usize, 6, 8, 11, 13] {
+            let (paused_at, ckpt_bytes) =
+                run_once(None, Some(pause_step)).expect_err("expected pause");
+            assert_eq!(paused_at, pause_step);
+            let (resumed, res_telem) =
+                run_once(Some(ckpt_bytes), None).expect("resumed Klein RegionE run");
+            assert!(res_telem.regione_pruned, "resumed run at step {pause_step} must stay pruned");
+            assert_eq!(res_telem.bucket_tokens, 16);
+            assert_eq!(
+                resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                baseline.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Klein 16-step Turbo RegionE pause/resume at step {pause_step} must be bit-exact"
+            );
+        }
     }
 }

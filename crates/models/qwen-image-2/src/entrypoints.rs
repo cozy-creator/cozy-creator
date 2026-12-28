@@ -23,7 +23,7 @@ use strassen_media::edit_frame::{
     EditFrame, OutpaintBlendMode, OutpaintFill, aspect_ratio_mismatches, is_pure_outpaint,
     settle_pure_outpaint,
 };
-use strassen_media::edit_preserve::SourceImage;
+use strassen_media::edit_preserve::{KEEP_MAX_UPSCALE, SourceImage};
 use strassen_media::image::rgba8_to_rgb8;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
 use strassen_model::diffusion::{
@@ -42,15 +42,20 @@ use strassen_model::{
     BoundaryOverrides, BoundaryWirePolicy, CustomSlotMountFn, EntrypointPrepareHints,
     ImageCanvasSpec, ImageDitGeometryPolicy, ImageDitPlanExtras, ImageDitPrepareSummary,
     ImageDitRequestInput, ImageDitResolvedLayout, ModelError, OUTLIER_QK_LAYERS_RESOURCE_KEY,
-    PDD_SLOT, PddPlan, StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck,
-    TextEncodeRefMedia, TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx,
-    catalog_edit_frame, detect_outlier_qk_norm_layers, image_dit_package, plan_image_dit_geometry,
-    resolve_prepared_or, vae_slot_mount, validate_compressed_ref_grids_and_offset,
+    PDD_SLOT, PddPlan, RegioneCaptureOutcome, RegioneHeadroom, RegioneOutcome, RegionePauseDevice,
+    RegionePauseHost, RegionePauseMeta, RegionePrunedOutcome, RegioneStepper, RegioneTarget,
+    StepCheckpointReader, StepCheckpointWriter, TensorDtypeCheck, TextEncodeRefMedia,
+    TextEncodeRequest, TypedEntrypointPackage, TypedPrepareCtx, catalog_edit_frame,
+    check_regione_vram_headroom, detect_outlier_qk_norm_layers, image_dit_package,
+    plan_image_dit_geometry, record_regione_telemetry, resolve_prepared_or, run_regione_denoise,
+    should_apply_in_place_edit_snapback, vae_slot_mount,
+    validate_compressed_ref_grids_and_offset,
 };
 
 use crate::model::{
     forward_prefix, forward_prefix_block, forward_prefix_embed, forward_step, forward_step_block,
-    forward_step_embed, forward_step_out_and_euler, slice_block_mods,
+    forward_step_block_capture_bg_kv, forward_step_block_with_bg_kv, forward_step_embed,
+    forward_step_out_and_euler, forward_step_with_bg_kv, slice_block_mods,
 };
 use crate::{
     CompressedRefCoords, QWEN2_DEFAULT_STEPS, QWEN2_FUN_ACC_SIGMAS, QWEN2_IMG_TOKENS_PER_SLOT,
@@ -414,8 +419,12 @@ fn resolve_qwen2_layout(
 
 const QWEN2_CHECKPOINT_KIND: &str = "qwen-image-2";
 
-/// Modular prefix `strassen::KvCache` and pre-DiT spatial reference compression policy
-/// for Qwen-Image 2.1 (`cr-612`).
+fn default_regione_q_pruning() -> bool {
+    true
+}
+
+/// Modular prefix `strassen::KvCache`, pre-DiT spatial reference compression, and `cr-744`
+/// Level 2 `RegionE` early-step Q-pruning policy for Qwen-Image 2.1 (`cr-612`, `cr-744`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Qwen2PrefixOptPolicy {
     /// Storage precision for the `strassen::KvCache` where the card can't hold all of it (`Bf16` for `Exact`,
@@ -430,6 +439,10 @@ pub struct Qwen2PrefixOptPolicy {
     /// When `true` (default), preserve `<image1>` uncompressed when it is a pixel-aligned edit
     /// target (`has_edit_target || upscale`) while compressing extra character/style references.
     pub protect_edit_target_ref: bool,
+    /// Enable `cr-744` Level 2 early-step asymmetric Q-pruning + frozen background KV on eligible
+    /// non-turbo multi-step (`steps >= 10`) in-place edits (`false` on `InferenceProfile::Exact`).
+    #[serde(default = "default_regione_q_pruning")]
+    pub regione_q_pruning: bool,
 }
 
 impl Default for Qwen2PrefixOptPolicy {
@@ -439,14 +452,12 @@ impl Default for Qwen2PrefixOptPolicy {
 }
 
 impl Qwen2PrefixOptPolicy {
-    /// Derive the default prefix KV-cache + spatial reference compression policy for an
-    /// [`InferenceProfile`]:
-    /// - `Exact`: lossless BF16 `KvCache` (`Auto`), zero spatial reference compression.
-    /// - `Quality` (production default): FP8 E4M3FN only where BF16 has no room on the card, zero spatial reference compression.
-    /// - `Fast`: FP8 E4M3FN `KvCache` + multi-ref `SpatialRefPruneConfig::default()` (`min_refs = 2`, protecting `<image1>`
-    ///   on edit/outpaint/upscale).
-    /// - `Aggressive`: FP8 E4M3FN `KvCache` + multi-ref
-    ///   `SpatialRefPruneConfig::aggressive()`.
+    /// Derive the default prefix KV-cache + spatial reference compression + Level 2 Q-pruning
+    /// policy for an [`InferenceProfile`]:
+    /// - `Exact`: lossless BF16 `KvCache` (`Auto`), zero spatial ref compression, zero RegionE.
+    /// - `Quality` (production default): FP8 E4M3FN where BF16 has no room, zero spatial ref
+    ///   compression, RegionE ON for multi-step edits.
+    /// - `Fast` / `Aggressive`: FP8 E4M3FN `KvCache` + multi-ref spatial compression + RegionE ON.
     pub fn for_profile(profile: InferenceProfile) -> Self {
         Self {
             kv_storage_dtype: if profile == InferenceProfile::Exact {
@@ -458,6 +469,620 @@ impl Qwen2PrefixOptPolicy {
             spatial_prune: SpatialRefPruneConfig::for_profile(profile),
             spatial_prune_min_refs: 2,
             protect_edit_target_ref: true,
+            regione_q_pruning: profile != InferenceProfile::Exact,
+        }
+    }
+}
+
+struct Qwen2RegioneAux<'r> {
+    cos_active: Tensor<'r>,
+    sin_active: Tensor<'r>,
+}
+
+enum Qwen2WholeBgKv<'r> {
+    WholeBf16(Vec<(Tensor<'r>, Tensor<'r>)>),
+    CachedFp8(KvCache<'r>),
+}
+
+/// Conservative VRAM requirements `(required_bf16, required_fp8, fp8_headroom)` for
+/// `qwen-image-2::denoise_whole` RegionE capture so BF16 / FP8 `bg_kv` never evicts resident
+/// pinned weights (e.g. VAE / TE) on 32 GB, 24 GB, or 6 GiB cards.
+fn qwen2_whole_regione_vram_requirements(
+    cfg: &QwenImage2Config,
+    bucket_tokens: usize,
+    frozen_tokens: usize,
+) -> (u64, u64, u64) {
+    let bg_kv_bf16 = (cfg.num_layers as u64)
+        .saturating_mul(2)
+        .saturating_mul(frozen_tokens as u64)
+        .saturating_mul(cfg.hidden_dim())
+        .saturating_mul(2);
+    let whole_headroom = (bucket_tokens as u64)
+        .saturating_mul(cfg.hidden_dim())
+        .saturating_mul(48)
+        .saturating_add(2 << 30);
+    let bg_kv_fp8 = bg_kv_bf16 / 2;
+    let bg_layer_fp8 = (frozen_tokens as u64).saturating_mul(cfg.hidden_dim()).saturating_mul(2);
+    let fp8_headroom = bg_layer_fp8.saturating_mul(3).saturating_add(1536 << 20);
+    (
+        bg_kv_bf16.saturating_add(whole_headroom),
+        bg_kv_fp8.saturating_add(fp8_headroom),
+        fp8_headroom,
+    )
+}
+
+fn build_qwen2_sub_sampler(
+    sigmas: &[f64],
+    lo: usize,
+    hi: usize,
+    total_steps: usize,
+    t_dim: usize,
+    progress_stage: Option<&'static str>,
+) -> Result<Sampler> {
+    let sub_sigmas: Vec<f32> = sigmas[lo..=hi].iter().map(|&s| s as f32).collect();
+    let t_sins: Vec<HostTensor> = (lo..hi)
+        .map(|s_idx| {
+            let bytes = timestep_sinusoidal_bf16(&[qwen2_model_timestep(sigmas[s_idx])], t_dim);
+            HostTensor::from_raw(TensorDesc::contiguous(vec![1, t_dim], DType::Bf16), bytes)
+        })
+        .collect::<Result<_>>()?;
+    Sampler::new(
+        SamplerKind::Euler,
+        Grid::sigmas(sub_sigmas, SigmaSpace::Flow)?,
+        PredictionKind::Velocity,
+    )?
+    .with_step_window(lo, total_steps)?
+    .with_progress_stage(progress_stage)
+    .with_tensor_table("t_sin", t_sins)
+}
+
+/// Run ONE full-canvas step block-by-block in `denoise_whole` while gathering post-RoPE frozen
+/// `(k_bg, v_bg)` per block into either BF16 tensors or a 2×-smaller FP8 `KvCache` (`cr-744`).
+/// Keeps peak scratch VRAM to 1 layer and skips `proj_out`/Euler when `compute_euler_next == false`.
+#[allow(clippy::too_many_arguments)]
+async fn run_capture_bg_kv_step_whole<'r>(
+    req: &mut Request<'r>,
+    cfg: &QwenImage2Config,
+    attention: &DenseAttention,
+    cur_latent: &Tensor<'r>,
+    step_idx: usize,
+    sigmas: &[f64],
+    cos_target: &Tensor<'r>,
+    sin_target: &Tensor<'r>,
+    prefix_kv: &[(Tensor<'r>, Tensor<'r>)],
+    frozen_idx: &Tensor<'r>,
+    mut fp8_cache: Option<KvCache<'r>>,
+    compute_euler_next: bool,
+) -> Result<(Option<Tensor<'r>>, Qwen2WholeBgKv<'r>)> {
+    req.check_cancelled()?;
+    let t_dim = cfg.timestep_embed_dim as usize;
+    let t_sin_dev = req
+        .import(HostTensor::from_raw(
+            TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+            timestep_sinusoidal_bf16(&[qwen2_model_timestep(sigmas[step_idx])], t_dim),
+        )?)
+        .await?;
+    let mut step_outs = req
+        .compute_many(&(cur_latent, &t_sin_dev), |ops, (x, t_sin)| {
+            forward_step_embed(ops, x, t_sin, cfg)
+        })
+        .await?;
+    let norm_out_scale = step_outs.pop().expect("norm_out_scale");
+    let step_mods = step_outs.pop().expect("step_mods");
+    let mut h = step_outs.pop().expect("h0");
+    drop(t_sin_dev);
+
+    let mut bg_kv_bf16 = if fp8_cache.is_none() {
+        Vec::with_capacity(cfg.num_layers)
+    } else {
+        Vec::new()
+    };
+    for idx in 0..cfg.num_layers {
+        req.check_cancelled()?;
+        let kv_p = prefix_kv.get(idx);
+        let mut outs = if let Some((k_p, v_p)) = kv_p {
+            req.compute_many(
+                &((&h, &step_mods), (cos_target, sin_target), (k_p, v_p), frozen_idx),
+                |ops, ((x, m), (ct, st_r), (kp, vp), fi)| {
+                    forward_step_block_capture_bg_kv(
+                        ops,
+                        idx,
+                        x,
+                        slice_block_mods(ops, m, cfg)?,
+                        ct,
+                        st_r,
+                        Some((kp, vp)),
+                        fi,
+                        cfg,
+                        attention,
+                    )
+                },
+            )
+            .await?
+        } else {
+            req.compute_many(
+                &((&h, &step_mods), (cos_target, sin_target), frozen_idx),
+                |ops, ((x, m), (ct, st_r), fi)| {
+                    forward_step_block_capture_bg_kv(
+                        ops,
+                        idx,
+                        x,
+                        slice_block_mods(ops, m, cfg)?,
+                        ct,
+                        st_r,
+                        None,
+                        fi,
+                        cfg,
+                        attention,
+                    )
+                },
+            )
+            .await?
+        };
+        let v_bg = outs.pop().expect("v_bg");
+        let k_bg = outs.pop().expect("k_bg");
+        h = outs.pop().expect("h_next");
+        if let Some(cache) = fp8_cache.as_mut() {
+            cache.write_layer(idx, &k_bg, &v_bg)?;
+            drop((k_bg, v_bg));
+        } else {
+            bg_kv_bf16.push((k_bg, v_bg));
+        }
+    }
+
+    let next_latent = if compute_euler_next {
+        let dt_f32 = (sigmas[step_idx + 1] - sigmas[step_idx]) as f32;
+        let dt_dev = req.import(HostTensor::from_f32(&[dt_f32], [1])?).await?;
+        let out = req
+            .compute(
+                &((cur_latent, &h), (&norm_out_scale, &dt_dev)),
+                |ops, ((x, h_in), (nos, dt_v))| {
+                    forward_step_out_and_euler(ops, x, h_in, nos, dt_v, cfg, None)
+                },
+            )
+            .await?;
+        drop(dt_dev);
+        Some(out)
+    } else {
+        None
+    };
+    drop((h, step_mods, norm_out_scale));
+    req.sync_compute()?;
+    let bg_kv = match fp8_cache {
+        Some(cache) => Qwen2WholeBgKv::CachedFp8(cache),
+        None => Qwen2WholeBgKv::WholeBf16(bg_kv_bf16),
+    };
+    Ok((next_latent, bg_kv))
+}
+
+fn create_qwen2_bg_kv_cache<'r>(
+    req: &mut Request<'r>,
+    cfg: &QwenImage2Config,
+    policy: &Qwen2PrefixOptPolicy,
+    kv_cache: &KvCache<'r>,
+    frozen_tokens: usize,
+    vram_budget: u64,
+) -> Result<KvCache<'r>> {
+    let bg_rows_bytes = frozen_tokens as u64 * cfg.hidden_dim() * 2;
+    let bg_layer_bytes = if policy.kv_storage_dtype == KvStorageDType::Bf16 {
+        2 * bg_rows_bytes
+    } else {
+        bg_rows_bytes
+    };
+    let mut bg_cfg = KvCacheConfig::for_diffusion_prefix(
+        cfg.num_layers,
+        policy.kv_storage_dtype,
+        policy.kv_policy,
+    );
+    if policy.kv_policy == KvResidencyPolicy::Auto {
+        let prefix_vram = kv_cache.stats().map_or(0, |s| s.vram_bytes);
+        let plan_rem = vram_budget
+            .saturating_sub(prefix_vram)
+            .saturating_sub(3 * bg_layer_bytes);
+        // Also bound Tier 0 VRAM by live remaining free VRAM on GPU, and NEVER set
+        // `vram_budget_without_ram` so optional RegionE `bg_kv_cache` never evicts pinned weights.
+        let snap = req.memory_phase(MemoryPhase::Inspect);
+        let live_rem = if snap.vram_budget_bytes == 0 && snap.free_vram_bytes == 0 {
+            u64::MAX
+        } else {
+            snap.free_vram_bytes
+                .saturating_sub(3 * bg_layer_bytes + (512 << 20))
+        };
+        bg_cfg = bg_cfg.with_vram_budget(plan_rem.min(live_rem));
+    }
+    req.create_kv_cache(bg_cfg)
+}
+
+struct Qwen2WholeRegioneStepper<'a, 'r> {
+    cfg: &'a QwenImage2Config,
+    attention: &'a DenseAttention,
+    policy: &'a Qwen2PrefixOptPolicy,
+    sampler: &'a Sampler,
+    sigmas: &'a [f64],
+    cos_target: &'a Tensor<'r>,
+    sin_target: &'a Tensor<'r>,
+    prefix_kv: &'a Vec<(Tensor<'r>, Tensor<'r>)>,
+    ref_latents: &'a Tensor<'r>,
+    target_len: usize,
+}
+
+impl<'a, 'r> RegioneStepper<'r> for Qwen2WholeRegioneStepper<'a, 'r> {
+    type ActiveAux = Qwen2RegioneAux<'r>;
+    type BgKv = Qwen2WholeBgKv<'r>;
+
+    fn model_label(&self) -> &'static str {
+        "qwen-image-2"
+    }
+
+    fn progress_stage(&self) -> Option<&'static str> {
+        self.sampler.progress_stage()
+    }
+
+    fn sigmas(&self) -> &[f64] {
+        self.sigmas
+    }
+
+    async fn slice_z_src(&mut self, req: &mut Request<'r>) -> Result<Tensor<'r>> {
+        let target_len = self.target_len;
+        req.compute(self.ref_latents, |ops, rl| ops.slice(rl, 1, 0, target_len))
+            .await
+    }
+
+    async fn prepare_active_aux(
+        &mut self,
+        req: &mut Request<'r>,
+        active_idx: &Tensor<'r>,
+    ) -> Result<Self::ActiveAux> {
+        let mut rope_outs = req
+            .compute_many(&(self.cos_target, self.sin_target, active_idx), |ops, (ct, st, ai)| {
+                Ok(vec![ops.gather_rows(ct, ai, 0)?, ops.gather_rows(st, ai, 0)?])
+            })
+            .await?;
+        let sin_active = rope_outs.pop().expect("sin_active");
+        let cos_active = rope_outs.pop().expect("cos_active");
+        Ok(Qwen2RegioneAux {
+            cos_active,
+            sin_active,
+        })
+    }
+
+    async fn run_full_range(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+    ) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+        let total_steps = self.sampler.num_steps();
+        let cond = (self.cos_target, self.sin_target, self.prefix_kv);
+        if hi == total_steps {
+            req.sample_resumable(latent, lo, self.sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
+                forward_step(
+                    ops, x, st.tensor("t_sin")?, ct, st_r, &kv, self.cfg, None, self.attention,
+                )
+            })
+            .await
+        } else {
+            let sub = build_qwen2_sub_sampler(
+                self.sigmas,
+                lo,
+                hi,
+                total_steps,
+                self.cfg.timestep_embed_dim as usize,
+                self.sampler.progress_stage(),
+            )?;
+            req.sample_resumable(latent, 0, &sub, &cond, |ops, x, st, (ct, st_r, kv)| {
+                forward_step(
+                    ops, x, st.tensor("t_sin")?, ct, st_r, &kv, self.cfg, None, self.attention,
+                )
+            })
+            .await
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_capture_step(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: &Tensor<'r>,
+        step_idx: usize,
+        frozen_idx: &Tensor<'r>,
+        bucket_tokens: usize,
+        frozen_tokens: usize,
+        compute_euler_next: bool,
+        force_fp8: Option<bool>,
+    ) -> Result<RegioneCaptureOutcome<'r, Self::BgKv>> {
+        let (required_bf16, required_fp8, fp8_headroom) =
+            qwen2_whole_regione_vram_requirements(self.cfg, bucket_tokens, frozen_tokens);
+        let allow_fp8 = self.policy.kv_storage_dtype == KvStorageDType::Fp8E4m3;
+        let bf16_room = check_regione_vram_headroom(req, required_bf16);
+        let is_cpu = matches!(bf16_room, RegioneHeadroom::Fits { is_cpu: true, .. });
+        let free_vram = bf16_room.free_vram_bytes();
+        let use_fp8 = match force_fp8 {
+            Some(false) => {
+                if !bf16_room.fits() {
+                    tracing::info!(
+                        step_idx,
+                        free_mib = free_vram >> 20,
+                        required_mib = required_bf16 >> 20,
+                        "qwen-image-2 whole RegionE (BF16) proactively bypassed due to free VRAM headroom"
+                    );
+                    return Ok(RegioneCaptureOutcome::BypassVram);
+                }
+                false
+            }
+            Some(true) => {
+                if !is_cpu && free_vram < required_fp8 {
+                    tracing::info!(
+                        step_idx,
+                        free_mib = free_vram >> 20,
+                        required_mib = required_fp8 >> 20,
+                        "qwen-image-2 whole RegionE (FP8) proactively bypassed due to free VRAM headroom"
+                    );
+                    return Ok(RegioneCaptureOutcome::BypassVram);
+                }
+                true
+            }
+            None => {
+                if bf16_room.fits() {
+                    false
+                } else if allow_fp8 && free_vram >= required_fp8 {
+                    tracing::info!(
+                        step_idx,
+                        free_mib = free_vram >> 20,
+                        required_bf16_mib = required_bf16 >> 20,
+                        required_fp8_mib = required_fp8 >> 20,
+                        "qwen-image-2 whole RegionE using 2x-smaller FP8 KvCache for bg_kv to avoid pinned-weight eviction"
+                    );
+                    true
+                } else {
+                    tracing::info!(
+                        step_idx,
+                        free_mib = free_vram >> 20,
+                        required_bf16_mib = required_bf16 >> 20,
+                        required_fp8_mib = required_fp8 >> 20,
+                        "qwen-image-2 whole RegionE proactively bypassed before capture due to free VRAM headroom"
+                    );
+                    return Ok(RegioneCaptureOutcome::BypassVram);
+                }
+            }
+        };
+
+        let fp8_cache = if use_fp8 {
+            let mut bg_cfg = KvCacheConfig::for_diffusion_prefix(
+                self.cfg.num_layers,
+                KvStorageDType::Fp8E4m3,
+                KvResidencyPolicy::Auto,
+            );
+            if !is_cpu {
+                bg_cfg = bg_cfg.with_vram_budget(free_vram.saturating_sub(fp8_headroom));
+            }
+            match req.create_kv_cache(bg_cfg) {
+                Ok(cache) => Some(cache),
+                Err(err) if err.is_oom() || err.lacks_room_on_card() => {
+                    tracing::info!(step_idx, "qwen-image-2 whole RegionE FP8 KvCache alloc bypassed: {err}");
+                    return Ok(RegioneCaptureOutcome::BypassVram);
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            None
+        };
+
+        match run_capture_bg_kv_step_whole(
+            req,
+            self.cfg,
+            self.attention,
+            latent,
+            step_idx,
+            self.sigmas,
+            self.cos_target,
+            self.sin_target,
+            self.prefix_kv,
+            frozen_idx,
+            fp8_cache,
+            compute_euler_next,
+        )
+        .await
+        {
+            Ok((next_latent, bg_kv)) => Ok(RegioneCaptureOutcome::Captured {
+                next_latent,
+                bg_kv,
+                bg_kv_fp8: use_fp8,
+            }),
+            Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                tracing::info!(step_idx, "qwen-image-2 whole RegionE capture bypassed due to VRAM room: {err}");
+                Ok(RegioneCaptureOutcome::BypassVram)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_pruned_range(
+        &mut self,
+        req: &mut Request<'r>,
+        x_active: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+        active_aux: &Self::ActiveAux,
+        bg_kv: &mut Self::BgKv,
+    ) -> Result<RegionePrunedOutcome<'r>> {
+        let total_steps = self.sampler.num_steps();
+        let t_dim = self.cfg.timestep_embed_dim as usize;
+        let progress_stage = self.sampler.progress_stage();
+        match bg_kv {
+            Qwen2WholeBgKv::WholeBf16(bg_vec) => {
+                let x_active_backup = x_active.clone();
+                let sub = build_qwen2_sub_sampler(
+                    self.sigmas, lo, hi, total_steps, t_dim, progress_stage,
+                )?;
+                let cond_pruned = (
+                    &active_aux.cos_active,
+                    &active_aux.sin_active,
+                    self.prefix_kv,
+                    &*bg_vec,
+                );
+                match req
+                    .sample_resumable(
+                        x_active,
+                        0,
+                        &sub,
+                        &cond_pruned,
+                        |ops, x, st, (ca, sa, pkv, bkv)| {
+                            forward_step_with_bg_kv(
+                                ops, x, st.tensor("t_sin")?, ca, sa, &pkv, &bkv, self.cfg, None,
+                                self.attention,
+                            )
+                        },
+                    )
+                    .await
+                {
+                    Ok(SampleOutcome::Completed(lat)) => Ok(RegionePrunedOutcome::Completed(lat)),
+                    Ok(SampleOutcome::Paused {
+                        state_tensors,
+                        next_step,
+                        total_steps,
+                    }) => {
+                        let x_act = state_tensors.into_iter().next().ok_or_else(|| {
+                            AuthorError::InvalidOp {
+                                op: "qwen_image_2::pause".into(),
+                                detail: "paused sampler returned empty state_tensors".into(),
+                            }
+                        })?;
+                        Ok(RegionePrunedOutcome::Paused {
+                            x_active: x_act,
+                            next_step,
+                            total_steps,
+                        })
+                    }
+                    Err(err) if err.lacks_room_on_card() || err.is_oom() => {
+                        tracing::info!(lo, hi, "qwen-image-2 whole RegionE pruned graph bypassed due to VRAM room: {err}");
+                        Ok(RegionePrunedOutcome::FallbackVram {
+                            x_active: x_active_backup,
+                            at_step: lo,
+                        })
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            Qwen2WholeBgKv::CachedFp8(bg_cache) => {
+                let mut cur_x = x_active;
+                for s_idx in lo..hi {
+                    req.check_cancelled()?;
+                    let step_res: Result<Tensor<'r>> = async {
+                        let t_sin_dev = req
+                            .import(HostTensor::from_raw(
+                                TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+                                timestep_sinusoidal_bf16(&[qwen2_model_timestep(self.sigmas[s_idx])], t_dim),
+                            )?)
+                            .await?;
+                        let dt_f32 = (self.sigmas[s_idx + 1] - self.sigmas[s_idx]) as f32;
+                        let dt_dev = req.import(HostTensor::from_f32(&[dt_f32], [1])?).await?;
+                        let mut step_outs = req
+                            .compute_many(&(&cur_x, &t_sin_dev), |ops, (x, t_sin)| {
+                                forward_step_embed(ops, x, t_sin, self.cfg)
+                            })
+                            .await?;
+                        let norm_out_scale = step_outs.pop().expect("norm_out_scale");
+                        let step_mods = step_outs.pop().expect("step_mods");
+                        let mut h = step_outs.pop().expect("h0");
+                        drop(t_sin_dev);
+
+                        bg_cache.prefetch_layer(0)?;
+                        for idx in 0..self.cfg.num_layers {
+                            req.check_cancelled()?;
+                            let (k_bg, v_bg) = bg_cache.read_layer(idx)?;
+                            if idx + 1 < self.cfg.num_layers {
+                                bg_cache.prefetch_layer(idx + 1)?;
+                            }
+                            let next_h = if let Some((k_p, v_p)) = self.prefix_kv.get(idx) {
+                                req.compute(
+                                    &(
+                                        (&h, &step_mods),
+                                        (&active_aux.cos_active, &active_aux.sin_active),
+                                        (k_p, v_p),
+                                        (&k_bg, &v_bg),
+                                    ),
+                                    |ops, ((x, m), (ca, sa), (kp, vp), (kb, vb))| {
+                                        forward_step_block_with_bg_kv(
+                                            ops,
+                                            idx,
+                                            x,
+                                            slice_block_mods(ops, m, self.cfg)?,
+                                            ca,
+                                            sa,
+                                            Some((kp, vp)),
+                                            Some((kb, vb)),
+                                            self.cfg,
+                                            self.attention,
+                                        )
+                                    },
+                                )
+                                .await?
+                            } else {
+                                req.compute(
+                                    &(
+                                        (&h, &step_mods),
+                                        (&active_aux.cos_active, &active_aux.sin_active),
+                                        (&k_bg, &v_bg),
+                                    ),
+                                    |ops, ((x, m), (ca, sa), (kb, vb))| {
+                                        forward_step_block_with_bg_kv(
+                                            ops,
+                                            idx,
+                                            x,
+                                            slice_block_mods(ops, m, self.cfg)?,
+                                            ca,
+                                            sa,
+                                            None,
+                                            Some((kb, vb)),
+                                            self.cfg,
+                                            self.attention,
+                                        )
+                                    },
+                                )
+                                .await?
+                            };
+                            drop((k_bg, v_bg));
+                            h = next_h;
+                        }
+                        req.compute(
+                            &((&cur_x, &h), (&norm_out_scale, &dt_dev)),
+                            |ops, ((x, h_in), (nos, dt))| {
+                                forward_step_out_and_euler(ops, x, h_in, nos, dt, self.cfg, None)
+                            },
+                        )
+                        .await
+                    }
+                    .await;
+                    match step_res {
+                        Ok(next_x) => {
+                            req.sync_compute()?;
+                            cur_x = next_x;
+                        }
+                        Err(err) if err.is_oom() || err.lacks_room_on_card() => {
+                            tracing::info!(s_idx, "qwen-image-2 whole FP8 RegionE step bypassed due to VRAM room: {err}");
+                            return Ok(RegionePrunedOutcome::FallbackVram {
+                                x_active: cur_x,
+                                at_step: s_idx,
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                    if let Some(stage) = progress_stage {
+                        req.sampled(s_idx + 1, total_steps, stage, true);
+                    }
+                    if matches!(req.check_yield_at_step(s_idx, total_steps)?, YieldCheck::YieldNow) {
+                        return Ok(RegionePrunedOutcome::Paused {
+                            x_active: cur_x,
+                            next_step: s_idx + 1,
+                            total_steps,
+                        });
+                    }
+                    let _ = req.maybe_yield(s_idx, total_steps)?;
+                }
+                Ok(RegionePrunedOutcome::Completed(cur_x))
+            }
         }
     }
 }
@@ -470,12 +1095,14 @@ enum Qwen2DenoiseOutcome<'r> {
         prefix_ms: f64,
         denoise_ms: f64,
         kv_stats: Option<KvCacheStats>,
+        regione: Option<RegioneTelemetry>,
     },
     Paused {
         latent: Tensor<'r>,
         whole: bool,
         next_step: usize,
         total_steps: usize,
+        regione_pause: Option<RegionePauseDevice<'r>>,
     },
 }
 
@@ -496,18 +1123,29 @@ async fn denoise<'r>(
     pdd_steps: Option<usize>,
     policy: &Qwen2PrefixOptPolicy,
     by_block: bool,
+    regione: Option<RegioneTarget>,
+    resume_regione: Option<&RegionePauseHost>,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let refs = ref_latents;
     if !by_block {
         let (start, began) = (latent.clone(), std::time::Instant::now());
-        match denoise_whole(req, cfg, joint, prompt_embeds, refs, start, sigmas, sampler, start_step, pdd_steps).await {
+        match denoise_whole(
+            req, cfg, joint, prompt_embeds, refs, start, sigmas, sampler, start_step, pdd_steps,
+            policy, regione, resume_regione,
+        )
+        .await
+        {
             Err(err) if err.lacks_room_on_card() => {
                 tracing::info!(tried_ms = began.elapsed().as_millis() as u64, "the picture is made block by block: {err}")
             }
             done => return done,
         }
     }
-    denoise_by_block(req, cfg, joint, prompt_embeds, refs, latent, sigmas, sampler, start_step, pdd_steps, policy).await
+    denoise_by_block(
+        req, cfg, joint, prompt_embeds, refs, latent, sigmas, sampler, start_step, pdd_steps,
+        policy, regione, resume_regione,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,6 +1160,9 @@ async fn denoise_whole<'r>(
     sampler: &Sampler,
     start_step: usize,
     pdd_steps: Option<usize>,
+    policy: &Qwen2PrefixOptPolicy,
+    regione: Option<RegioneTarget>,
+    resume_regione: Option<&RegionePauseHost>,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let t_dim = cfg.timestep_embed_dim as usize;
     let t_sin = |timestep: f32| {
@@ -554,31 +1195,72 @@ async fn denoise_whole<'r>(
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
     let attention = resolve_dense_attention_with_outliers(req);
-    let cond = (&cos_target, &sin_target, &prefix_kv);
-    let outcome = req
-        .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
-            let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
-            forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_step, &attention)
-        })
-        .await?;
-    Ok(match outcome {
-        SampleOutcome::Completed(latent) => Qwen2DenoiseOutcome::Completed {
+
+    // Unchanged full-canvas path whenever Level 2 Q-pruning is ineligible.
+    let (Some(reg_target), Some(ref_lat)) = (regione, ref_latents) else {
+        let cond = (&cos_target, &sin_target, &prefix_kv);
+        let outcome = req
+            .sample_resumable(latent, start_step, &sampler, &cond, |ops, x, st, (ct, st_r, kv)| {
+                let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
+                forward_step(ops, x, st.tensor("t_sin")?, ct, st_r, &kv, cfg, pdd_step, &attention)
+            })
+            .await?;
+        return Ok(match outcome {
+            SampleOutcome::Completed(latent) => Qwen2DenoiseOutcome::Completed {
+                latent,
+                whole: true,
+                prefix_ms,
+                denoise_ms: t_denoise0.elapsed().as_secs_f64() * 1000.0,
+                kv_stats: None,
+                regione: None,
+            },
+            SampleOutcome::Paused { state_tensors, next_step, total_steps } => Qwen2DenoiseOutcome::Paused {
+                latent: state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+                    op: "qwen_image_2::pause".into(),
+                    detail: "paused sampler returned empty state_tensors".into(),
+                })?,
+                whole: true,
+                next_step,
+                total_steps,
+                regione_pause: None,
+            },
+        });
+    };
+
+    let mut stepper = Qwen2WholeRegioneStepper {
+        cfg,
+        attention: &attention,
+        policy,
+        sampler: &sampler,
+        sigmas,
+        cos_target: &cos_target,
+        sin_target: &sin_target,
+        prefix_kv: &prefix_kv,
+        ref_latents: ref_lat,
+        target_len,
+    };
+    match run_regione_denoise(req, &mut stepper, reg_target, start_step, latent, resume_regione).await? {
+        RegioneOutcome::Completed { latent, telemetry } => Ok(Qwen2DenoiseOutcome::Completed {
             latent,
             whole: true,
             prefix_ms,
             denoise_ms: t_denoise0.elapsed().as_secs_f64() * 1000.0,
             kv_stats: None,
-        },
-        SampleOutcome::Paused { state_tensors, next_step, total_steps } => Qwen2DenoiseOutcome::Paused {
-            latent: state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
-                op: "qwen_image_2::pause".into(),
-                detail: "paused sampler returned empty state_tensors".into(),
-            })?,
+            regione: Some(telemetry),
+        }),
+        RegioneOutcome::Paused {
+            latent,
+            next_step,
+            total_steps,
+            regione_pause,
+        } => Ok(Qwen2DenoiseOutcome::Paused {
+            latent,
             whole: true,
             next_step,
             total_steps,
-        },
-    })
+            regione_pause,
+        }),
+    }
 }
 
 fn step_timestep(sigmas: &[f64], step: &StepInfo) -> f32 {
@@ -633,8 +1315,476 @@ async fn prefix_block<'r>(
     Ok((if has_next { outs.pop() } else { None }, k, v))
 }
 
+struct Qwen2ByBlockCore<'a, 'r> {
+    cfg: &'a QwenImage2Config,
+    joint: &'a Qwen2JointLayout,
+    prompt_embeds: &'a Tensor<'r>,
+    ref_latents: Option<&'a Tensor<'r>>,
+    prefix_mods: &'a Tensor<'r>,
+    cos_prefix: &'a Tensor<'r>,
+    sin_prefix: &'a Tensor<'r>,
+    cos_target: &'a Tensor<'r>,
+    sin_target: &'a Tensor<'r>,
+    sigmas: &'a [f64],
+    steps: Vec<StepInfo>,
+    pdd_steps: Option<usize>,
+    policy: &'a Qwen2PrefixOptPolicy,
+    attention: &'a DenseAttention,
+    vram_budget: u64,
+    kv_cache: KvCache<'r>,
+    as_stored: KvCache<'r>,
+    kept: usize,
+    rows_before_kept: Option<Tensor<'r>>,
+}
+
+impl<'a, 'r> Qwen2ByBlockCore<'a, 'r> {
+    async fn ensure_rows_before_kept(&mut self, req: &mut Request<'r>) -> Result<()> {
+        if self.kept < self.cfg.num_layers && self.rows_before_kept.is_none() {
+            let (mut rows, _) =
+                prefix_embed(req, self.cfg, self.joint, self.prompt_embeds, self.ref_latents).await?;
+            for idx in 0..self.kept {
+                let block = prefix_block(
+                    req,
+                    self.cfg,
+                    self.joint,
+                    idx,
+                    &rows,
+                    (self.prefix_mods, self.cos_prefix, self.sin_prefix),
+                )
+                .await?;
+                rows = block.0.expect("rows before a block");
+            }
+            self.rows_before_kept = Some(rows);
+        }
+        Ok(())
+    }
+
+    async fn read_prefix_layer(
+        &mut self,
+        req: &mut Request<'r>,
+        idx: usize,
+        rows: &mut Option<Tensor<'r>>,
+    ) -> Result<(Tensor<'r>, Tensor<'r>)> {
+        let kv = if idx < self.kept {
+            self.kv_cache.read_layer(idx)?
+        } else {
+            let before = rows.take().expect("rows before a block");
+            let (next, k, v) = prefix_block(
+                req,
+                self.cfg,
+                self.joint,
+                idx,
+                &before,
+                (self.prefix_mods, self.cos_prefix, self.sin_prefix),
+            )
+            .await?;
+            *rows = next;
+            drop(before);
+            self.as_stored.write_layer(0, &k, &v)?;
+            drop((k, v));
+            let read = self.as_stored.read_layer(0)?;
+            self.as_stored.clear_layer(0)?;
+            read
+        };
+        if idx + 1 < self.kept {
+            self.kv_cache.prefetch_layer(idx + 1)?;
+        }
+        Ok(kv)
+    }
+
+    async fn run_full_steps(
+        &mut self,
+        req: &mut Request<'r>,
+        mut cur_latent: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+    ) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+        let total_steps = self.steps.len();
+        let t_dim = self.cfg.timestep_embed_dim as usize;
+        for s_idx in lo..hi {
+            req.check_cancelled()?;
+            let st = &self.steps[s_idx];
+            let t_sin_dev = req
+                .import(HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+                    timestep_sinusoidal_bf16(&[step_timestep(self.sigmas, st)], t_dim),
+                )?)
+                .await?;
+            let dt_dev = req.import(HostTensor::from_f32(&[st.dt()], [1])?).await?;
+            let step_index = st.index();
+
+            let step_out = loop {
+                let made: Result<Tensor<'r>> = async {
+                    self.ensure_rows_before_kept(req).await?;
+                    let mut step_outs = req
+                        .compute_many(&(&cur_latent, &t_sin_dev), |ops, (x, t_sin)| {
+                            forward_step_embed(ops, x, t_sin, self.cfg)
+                        })
+                        .await?;
+                    let norm_out_scale = step_outs.pop().expect("norm_out_scale");
+                    let step_mods = step_outs.pop().expect("step_mods");
+                    let mut h = step_outs.pop().expect("h0");
+
+                    if self.kept > 0 {
+                        self.kv_cache.prefetch_layer(0)?;
+                    }
+                    let mut rows = self.rows_before_kept.clone();
+                    for idx in 0..self.cfg.num_layers {
+                        req.check_cancelled()?;
+                        let (k_p, v_p) = self.read_prefix_layer(req, idx, &mut rows).await?;
+                        #[cfg(test)]
+                        tests::compute_block()?;
+                        let next_h = req
+                            .compute(
+                                &((&h, &step_mods), (self.cos_target, self.sin_target), (&k_p, &v_p)),
+                                |ops, ((x, m), (ct, st_r), (kp, vp))| {
+                                    forward_step_block(
+                                        ops,
+                                        idx,
+                                        x,
+                                        slice_block_mods(ops, m, self.cfg)?,
+                                        ct,
+                                        st_r,
+                                        Some((kp, vp)),
+                                        self.cfg,
+                                        self.attention,
+                                    )
+                                },
+                            )
+                            .await?;
+                        drop((k_p, v_p));
+                        h = next_h;
+                    }
+                    let pdd_step = self.pdd_steps.map(|n| step_index.min(n.saturating_sub(1)));
+                    req.compute(
+                        &((&cur_latent, &h), (&norm_out_scale, &dt_dev)),
+                        |ops, ((x, h_in), (nos, dt))| {
+                            forward_step_out_and_euler(ops, x, h_in, nos, dt, self.cfg, pdd_step)
+                        },
+                    )
+                    .await
+                }
+                .await;
+                match made {
+                    // Less is free than was counted, or by now: a run without room keeps a quarter less on the card, it doesn't end.
+                    Err(err) if err.is_oom() && self.policy.kv_policy == KvResidencyPolicy::Auto => {
+                        let mut on_card = Vec::new();
+                        for idx in 0..self.kept {
+                            if self.kv_cache.layer_tier(idx)? == Some(KvTier::Vram) {
+                                on_card.push(idx);
+                            }
+                        }
+                        let Some(&first) = on_card.get(on_card.len() - on_card.len().div_ceil(4)) else {
+                            return Err(err);
+                        };
+                        tracing::info!(
+                            kept = self.kept,
+                            keeps = first,
+                            "the card has no room for a step beside the keys and values it keeps: {err}"
+                        );
+                        self.kept = first;
+                        drop(self.rows_before_kept.take());
+                        self.as_stored.clear_layer(0)?;
+                        (self.kept..self.cfg.num_layers)
+                            .try_for_each(|idx| self.kv_cache.clear_layer(idx))?;
+                    }
+                    made => break made?,
+                }
+            };
+            req.sync_compute()?;
+            cur_latent = step_out;
+            req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, true);
+            if matches!(req.check_yield_at_step(s_idx, total_steps)?, YieldCheck::YieldNow) {
+                return Ok(SampleOutcome::Paused {
+                    state_tensors: vec![cur_latent],
+                    next_step: s_idx + 1,
+                    total_steps,
+                });
+            }
+            let _ = req.maybe_yield(s_idx, total_steps)?;
+        }
+        Ok(SampleOutcome::Completed(cur_latent))
+    }
+}
+
+impl<'a, 'r> RegioneStepper<'r> for Qwen2ByBlockCore<'a, 'r> {
+    type ActiveAux = Qwen2RegioneAux<'r>;
+    type BgKv = KvCache<'r>;
+
+    fn model_label(&self) -> &'static str {
+        "qwen-image-2"
+    }
+
+    fn progress_stage(&self) -> Option<&'static str> {
+        Some(STAGE_DENOISING)
+    }
+
+    fn sigmas(&self) -> &[f64] {
+        self.sigmas
+    }
+
+    async fn slice_z_src(&mut self, req: &mut Request<'r>) -> Result<Tensor<'r>> {
+        let ref_lat = self.ref_latents.ok_or_else(|| AuthorError::InvalidOp {
+            op: "qwen_image_2::regione_z_src".into(),
+            detail: "ref_latents missing in by_block RegionE".into(),
+        })?;
+        let target_len = self.joint.target_len;
+        req.compute(ref_lat, |ops, rl| ops.slice(rl, 1, 0, target_len))
+            .await
+    }
+
+    async fn prepare_active_aux(
+        &mut self,
+        req: &mut Request<'r>,
+        active_idx: &Tensor<'r>,
+    ) -> Result<Self::ActiveAux> {
+        let mut rope_outs = req
+            .compute_many(&(self.cos_target, self.sin_target, active_idx), |ops, (ct, st, ai)| {
+                Ok(vec![ops.gather_rows(ct, ai, 0)?, ops.gather_rows(st, ai, 0)?])
+            })
+            .await?;
+        let sin_active = rope_outs.pop().expect("sin_active");
+        let cos_active = rope_outs.pop().expect("cos_active");
+        Ok(Qwen2RegioneAux {
+            cos_active,
+            sin_active,
+        })
+    }
+
+    async fn run_full_range(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+    ) -> Result<SampleOutcome<'r, Tensor<'r>>> {
+        self.run_full_steps(req, latent, lo, hi).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_capture_step(
+        &mut self,
+        req: &mut Request<'r>,
+        latent: &Tensor<'r>,
+        step_idx: usize,
+        frozen_idx: &Tensor<'r>,
+        _bucket_tokens: usize,
+        frozen_tokens: usize,
+        compute_euler_next: bool,
+        _force_fp8: Option<bool>,
+    ) -> Result<RegioneCaptureOutcome<'r, Self::BgKv>> {
+        req.check_cancelled()?;
+        let t_dim = self.cfg.timestep_embed_dim as usize;
+        let capture_res: Result<(Option<Tensor<'r>>, KvCache<'r>)> = async {
+            let mut bg_cache = create_qwen2_bg_kv_cache(
+                req,
+                self.cfg,
+                self.policy,
+                &self.kv_cache,
+                frozen_tokens,
+                self.vram_budget,
+            )?;
+            let t_sin_dev = req
+                .import(HostTensor::from_raw(
+                    TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+                    timestep_sinusoidal_bf16(&[qwen2_model_timestep(self.sigmas[step_idx])], t_dim),
+                )?)
+                .await?;
+            self.ensure_rows_before_kept(req).await?;
+            let mut step_outs = req
+                .compute_many(&(latent, &t_sin_dev), |ops, (x, t_sin)| {
+                    forward_step_embed(ops, x, t_sin, self.cfg)
+                })
+                .await?;
+            let norm_out_scale = step_outs.pop().expect("norm_out_scale");
+            let step_mods = step_outs.pop().expect("step_mods");
+            let mut h = step_outs.pop().expect("h0");
+            drop(t_sin_dev);
+
+            if self.kept > 0 {
+                self.kv_cache.prefetch_layer(0)?;
+            }
+            let mut rows = self.rows_before_kept.clone();
+            for idx in 0..self.cfg.num_layers {
+                req.check_cancelled()?;
+                let (k_p, v_p) = self.read_prefix_layer(req, idx, &mut rows).await?;
+                #[cfg(test)]
+                tests::compute_block()?;
+                let mut outs = req
+                    .compute_many(
+                        &((&h, &step_mods), (self.cos_target, self.sin_target), (&k_p, &v_p), frozen_idx),
+                        |ops, ((x, m), (ct, st_r), (kp, vp), fi)| {
+                            forward_step_block_capture_bg_kv(
+                                ops,
+                                idx,
+                                x,
+                                slice_block_mods(ops, m, self.cfg)?,
+                                ct,
+                                st_r,
+                                Some((kp, vp)),
+                                fi,
+                                self.cfg,
+                                self.attention,
+                            )
+                        },
+                    )
+                    .await?;
+                drop((k_p, v_p));
+                let v_bg = outs.pop().expect("v_bg");
+                let k_bg = outs.pop().expect("k_bg");
+                h = outs.pop().expect("h_next");
+                bg_cache.write_layer(idx, &k_bg, &v_bg)?;
+                drop((k_bg, v_bg));
+            }
+            let next_latent = if compute_euler_next {
+                let dt_f32 = (self.sigmas[step_idx + 1] - self.sigmas[step_idx]) as f32;
+                let dt_dev = req.import(HostTensor::from_f32(&[dt_f32], [1])?).await?;
+                let out = req
+                    .compute(
+                        &((latent, &h), (&norm_out_scale, &dt_dev)),
+                        |ops, ((x, h_in), (nos, dt))| {
+                            forward_step_out_and_euler(ops, x, h_in, nos, dt, self.cfg, None)
+                        },
+                    )
+                    .await?;
+                drop(dt_dev);
+                Some(out)
+            } else {
+                None
+            };
+            drop((h, step_mods, norm_out_scale));
+            req.sync_compute()?;
+            Ok((next_latent, bg_cache))
+        }
+        .await;
+        match capture_res {
+            Ok((next_latent, bg_cache)) => Ok(RegioneCaptureOutcome::Captured {
+                next_latent,
+                bg_kv: bg_cache,
+                bg_kv_fp8: self.policy.kv_storage_dtype == KvStorageDType::Fp8E4m3,
+            }),
+            Err(err) if err.is_oom() || err.lacks_room_on_card() => {
+                tracing::info!(step_idx, "qwen-image-2 by_block RegionE capture bypassed due to memory room: {err}");
+                Ok(RegioneCaptureOutcome::BypassVram)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn run_pruned_range(
+        &mut self,
+        req: &mut Request<'r>,
+        mut cur_x: Tensor<'r>,
+        lo: usize,
+        hi: usize,
+        active_aux: &Self::ActiveAux,
+        bg_cache: &mut Self::BgKv,
+    ) -> Result<RegionePrunedOutcome<'r>> {
+        let total_steps = self.steps.len();
+        let t_dim = self.cfg.timestep_embed_dim as usize;
+        for s_idx in lo..hi {
+            req.check_cancelled()?;
+            let st = &self.steps[s_idx];
+            let step_res: Result<Tensor<'r>> = async {
+                let t_sin_dev = req
+                    .import(HostTensor::from_raw(
+                        TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
+                        timestep_sinusoidal_bf16(&[step_timestep(self.sigmas, st)], t_dim),
+                    )?)
+                    .await?;
+                let dt_dev = req.import(HostTensor::from_f32(&[st.dt()], [1])?).await?;
+                self.ensure_rows_before_kept(req).await?;
+                let mut step_outs = req
+                    .compute_many(&(&cur_x, &t_sin_dev), |ops, (x, t_sin)| {
+                        forward_step_embed(ops, x, t_sin, self.cfg)
+                    })
+                    .await?;
+                let norm_out_scale = step_outs.pop().expect("norm_out_scale");
+                let step_mods = step_outs.pop().expect("step_mods");
+                let mut h = step_outs.pop().expect("h0");
+                drop(t_sin_dev);
+
+                if self.kept > 0 {
+                    self.kv_cache.prefetch_layer(0)?;
+                }
+                bg_cache.prefetch_layer(0)?;
+                let mut rows = self.rows_before_kept.clone();
+                for idx in 0..self.cfg.num_layers {
+                    req.check_cancelled()?;
+                    let (k_p, v_p) = self.read_prefix_layer(req, idx, &mut rows).await?;
+                    #[cfg(test)]
+                    tests::compute_block()?;
+                    let (k_bg, v_bg) = bg_cache.read_layer(idx)?;
+                    if idx + 1 < self.cfg.num_layers {
+                        bg_cache.prefetch_layer(idx + 1)?;
+                    }
+                    let next_h = req
+                        .compute(
+                            &(
+                                (&h, &step_mods),
+                                (&active_aux.cos_active, &active_aux.sin_active),
+                                (&k_p, &v_p),
+                                (&k_bg, &v_bg),
+                            ),
+                            |ops, ((x, m), (ca, sa), (kp, vp), (kb, vb))| {
+                                forward_step_block_with_bg_kv(
+                                    ops,
+                                    idx,
+                                    x,
+                                    slice_block_mods(ops, m, self.cfg)?,
+                                    ca,
+                                    sa,
+                                    Some((kp, vp)),
+                                    Some((kb, vb)),
+                                    self.cfg,
+                                    self.attention,
+                                )
+                            },
+                        )
+                        .await?;
+                    drop((k_p, v_p, k_bg, v_bg));
+                    h = next_h;
+                }
+                req.compute(
+                    &((&cur_x, &h), (&norm_out_scale, &dt_dev)),
+                    |ops, ((x, h_in), (nos, dt))| {
+                        forward_step_out_and_euler(ops, x, h_in, nos, dt, self.cfg, None)
+                    },
+                )
+                .await
+            }
+            .await;
+            match step_res {
+                Ok(next_x) => {
+                    req.sync_compute()?;
+                    cur_x = next_x;
+                }
+                Err(err) if err.is_oom() || err.lacks_room_on_card() => {
+                    tracing::info!(s_idx, "qwen-image-2 by_block RegionE pruned step bypassed on memory pressure: {err}");
+                    return Ok(RegionePrunedOutcome::FallbackVram {
+                        x_active: cur_x,
+                        at_step: s_idx,
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+            req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, true);
+            if matches!(req.check_yield_at_step(s_idx, total_steps)?, YieldCheck::YieldNow) {
+                return Ok(RegionePrunedOutcome::Paused {
+                    x_active: cur_x,
+                    next_step: s_idx + 1,
+                    total_steps,
+                });
+            }
+            let _ = req.maybe_yield(s_idx, total_steps)?;
+        }
+        Ok(RegionePrunedOutcome::Completed(cur_x))
+    }
+}
+
 /// Execute Qwen-Image 2.1 per-block prefix encoding into [`strassen::KvCache`] followed by
-/// overlapped `prefetch_layer` / `read_layer` FP32 Euler denoising with step-boundary pause/resume.
+/// overlapped `prefetch_layer` / `read_layer` FP32 Euler denoising with step-boundary pause/resume
+/// and optional `cr-744` Level 2 `RegionE` Q-pruning + `#6040` card/RAM `bg_kv_cache`.
 #[allow(clippy::too_many_arguments)]
 async fn denoise_by_block<'r>(
     req: &mut Request<'r>,
@@ -642,12 +1792,14 @@ async fn denoise_by_block<'r>(
     joint: &Qwen2JointLayout,
     prompt_embeds: &Tensor<'r>,
     ref_latents: Option<&Tensor<'r>>,
-    mut cur_latent: Tensor<'r>,
+    cur_latent: Tensor<'r>,
     sigmas: &[f64],
     sampler: &Sampler,
     start_step: usize,
     pdd_steps: Option<usize>,
     policy: &Qwen2PrefixOptPolicy,
+    regione: Option<RegioneTarget>,
+    resume_regione: Option<&RegionePauseHost>,
 ) -> Result<Qwen2DenoiseOutcome<'r>> {
     let total_steps = sampler.num_steps();
     if total_steps == 0 {
@@ -669,10 +1821,10 @@ async fn denoise_by_block<'r>(
             prefix_ms: 0.0,
             denoise_ms: 0.0,
             kv_stats: None,
+            regione: None,
         });
     }
 
-    let t_dim = cfg.timestep_embed_dim as usize;
     req.memory_phase(MemoryPhase::PreDenoise {
         rows: joint.prefix_len.max(joint.target_len),
         ffn_dim: cfg.mlp_hidden_dim() as usize,
@@ -706,6 +1858,7 @@ async fn denoise_by_block<'r>(
     let rows_bytes = joint.prefix_len as u64 * cfg.hidden_dim() * 2;
     let layer_bytes = if policy.kv_storage_dtype == KvStorageDType::Bf16 { 2 * rows_bytes } else { rows_bytes };
     let attention = resolve_dense_attention_with_outliers(req);
+    let mut vram_budget = u64::MAX;
     let mut most = u64::MAX;
     if policy.kv_policy == KvResidencyPolicy::Auto {
         let segments = &joint.token_metadata.prefix_segments;
@@ -740,7 +1893,8 @@ async fn denoise_by_block<'r>(
             Ok(a_pass.saturating_sub(step_rows).min(a_step.saturating_sub(2 * step_rows + rows_bytes)).saturating_sub(3 * layer_bytes))
         };
         // With every block's weights there, and where RAM has no room with one block's.
-        kv_cfg = kv_cfg.with_vram_budget(beside(cfg.num_layers)?);
+        vram_budget = beside(cfg.num_layers)?;
+        kv_cfg = kv_cfg.with_vram_budget(vram_budget);
         most = beside(1)?;
         kv_cfg = kv_cfg.with_vram_budget_without_ram(most);
     }
@@ -748,11 +1902,12 @@ async fn denoise_by_block<'r>(
     if let Some(layers) = tests::ROOM_WITHOUT_RAM.get() {
         // One and a half times each, as the scales come on top.
         most = layers as u64 * layer_bytes * 3 / 2;
+        vram_budget = 0;
         kv_cfg = kv_cfg.with_vram_budget(0).with_host_budget(0).with_vram_budget_without_ram(most);
     }
     let mut kv_cache = req.create_kv_cache(kv_cfg)?;
     // Holds one block's keys and values at a time, so that those computed anew go through the same form as kept ones.
-    let mut as_stored = req.create_kv_cache(one_layer)?;
+    let as_stored = req.create_kv_cache(one_layer)?;
     // Each step computes the blocks from `kept` on anew, from the rows of prompt and references before it.
     let mut kept = 0;
     let mut rows_before_kept: Option<Tensor<'r>> = None;
@@ -782,142 +1937,94 @@ async fn denoise_by_block<'r>(
     req.sync_compute()?;
     let prefix_ms = t_prefix0.elapsed().as_secs_f64() * 1000.0;
 
-    // 2. Per-step FP32 Euler denoising overlapping `prefetch_layer(idx + 1)` with `read_layer(idx)`.
+    // 2. Per-step FP32 Euler denoising overlapping `prefetch_layer` / `read_layer`, delegating
+    //    optional `cr-744` Level 2 `RegionE` Q-pruning to the shared 5-phase driver.
     let t_denoise0 = std::time::Instant::now();
     req.stage(STAGE_DENOISING);
 
-    for (s_idx, st) in sampler.steps().enumerate().skip(start_step) {
-        req.check_cancelled()?;
-        let t_sin_dev = req
-            .import(HostTensor::from_raw(
-                TensorDesc::contiguous(vec![1, t_dim], DType::Bf16),
-                timestep_sinusoidal_bf16(&[step_timestep(sigmas, &st)], t_dim),
-            )?)
-            .await?;
-        let dt_dev = req
-            .import(HostTensor::from_f32(&[st.dt()], [1])?)
-            .await?;
+    let mut core = Qwen2ByBlockCore {
+        cfg,
+        joint,
+        prompt_embeds,
+        ref_latents,
+        prefix_mods: &prefix_mods,
+        cos_prefix: &cos_prefix,
+        sin_prefix: &sin_prefix,
+        cos_target: &cos_target,
+        sin_target: &sin_target,
+        sigmas,
+        steps: sampler.steps().collect(),
+        pdd_steps,
+        policy,
+        attention: &attention,
+        vram_budget,
+        kv_cache,
+        as_stored,
+        kept,
+        rows_before_kept,
+    };
 
-        cur_latent = loop {
-            let made: Result<Tensor<'r>> = async {
-                if kept < cfg.num_layers && rows_before_kept.is_none() {
-                    let (mut rows, _) = prefix_embed(req, cfg, joint, prompt_embeds, ref_latents).await?;
-                    for idx in 0..kept {
-                        let block = prefix_block(req, cfg, joint, idx, &rows, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
-                        rows = block.0.expect("rows before a block");
-                    }
-                    rows_before_kept = Some(rows);
-                }
-                let mut step_outs = req
-                    .compute_many(&(&cur_latent, &t_sin_dev), |ops, (x, t_sin)| {
-                        forward_step_embed(ops, x, t_sin, cfg)
-                    })
-                    .await?;
-                let norm_out_scale = step_outs.pop().expect("norm_out_scale");
-                let step_mods = step_outs.pop().expect("step_mods");
-                let mut h = step_outs.pop().expect("h0");
-
-                if kept > 0 {
-                    kv_cache.prefetch_layer(0)?;
-                }
-                let mut rows = rows_before_kept.clone();
-                for idx in 0..cfg.num_layers {
-                    let (k_p, v_p) = if idx < kept {
-                        kv_cache.read_layer(idx)?
-                    } else {
-                        let before = rows.take().expect("rows before a block");
-                        let (next, k, v) =
-                            prefix_block(req, cfg, joint, idx, &before, (&prefix_mods, &cos_prefix, &sin_prefix)).await?;
-                        rows = next;
-                        drop(before);
-                        as_stored.write_layer(0, &k, &v)?;
-                        drop((k, v));
-                        let read = as_stored.read_layer(0)?;
-                        as_stored.clear_layer(0)?;
-                        read
-                    };
-                    if idx + 1 < kept {
-                        kv_cache.prefetch_layer(idx + 1)?;
-                    }
-                    #[cfg(test)]
-                    tests::compute_block()?;
-                    let next_h = req
-                        .compute(
-                            &((&h, &step_mods), (&cos_target, &sin_target), (&k_p, &v_p)),
-                            |ops, ((x, m), (ct, st_r), (kp, vp))| {
-                                forward_step_block(
-                                    ops,
-                                    idx,
-                                    x,
-                                    slice_block_mods(ops, m, cfg)?,
-                                    ct,
-                                    st_r,
-                                    Some((kp, vp)),
-                                    cfg,
-                                    &attention,
-                                )
-                            },
-                        )
-                        .await?;
-                    drop((k_p, v_p));
-                    h = next_h;
-                }
-
-                let pdd_step = pdd_steps.map(|n| st.index().min(n.saturating_sub(1)));
-                req
-                    .compute(
-                        &((&cur_latent, &h), (&norm_out_scale, &dt_dev)),
-                        |ops, ((x, h_in), (nos, dt))| {
-                            forward_step_out_and_euler(ops, x, h_in, nos, dt, cfg, pdd_step)
-                        },
-                    )
-                    .await
-            }
-            .await;
-            match made {
-                // Less is free than was counted, or by now: a run without room keeps a quarter less on the card, it doesn't end.
-                Err(err) if err.is_oom() && policy.kv_policy == KvResidencyPolicy::Auto => {
-                    let mut on_card = Vec::new();
-                    for idx in 0..kept {
-                        if kv_cache.layer_tier(idx)? == Some(KvTier::Vram) {
-                            on_card.push(idx);
-                        }
-                    }
-                    let Some(&first) = on_card.get(on_card.len() - on_card.len().div_ceil(4)) else { return Err(err) };
-                    tracing::info!(kept, keeps = first, "the card has no room for a step beside the keys and values it keeps: {err}");
-                    kept = first;
-                    drop(rows_before_kept.take());
-                    as_stored.clear_layer(0)?;
-                    (kept..cfg.num_layers).try_for_each(|idx| kv_cache.clear_layer(idx))?;
-                }
-                made => break made?,
-            }
-        };
-        req.sync_compute()?;
-
-        req.sampled(s_idx + 1, total_steps, STAGE_DENOISING, true);
-        if matches!(req.check_yield_at_step(s_idx, total_steps)?, YieldCheck::YieldNow) {
-            drop((kv_cache, as_stored, rows_before_kept));
-            return Ok(Qwen2DenoiseOutcome::Paused {
-                latent: cur_latent,
+    if let (Some(reg_target), true) = (regione, ref_latents.is_some()) {
+        let out = run_regione_denoise(
+            req, &mut core, reg_target, start_step, cur_latent, resume_regione,
+        )
+        .await?;
+        let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
+        let kv_stats = core.kv_cache.stats().ok();
+        // Release all Tier 0 VRAM / Tier 1 pinned host RAM immediately BEFORE VAE decode.
+        drop(core);
+        return Ok(match out {
+            RegioneOutcome::Completed { latent, telemetry } => Qwen2DenoiseOutcome::Completed {
+                latent,
                 whole: false,
-                next_step: s_idx + 1,
+                prefix_ms,
+                denoise_ms,
+                kv_stats,
+                regione: Some(telemetry),
+            },
+            RegioneOutcome::Paused {
+                latent,
+                next_step,
                 total_steps,
-            });
-        }
-        let _ = req.maybe_yield(s_idx, total_steps)?;
+                regione_pause,
+            } => Qwen2DenoiseOutcome::Paused {
+                latent,
+                whole: false,
+                next_step,
+                total_steps,
+                regione_pause,
+            },
+        });
     }
 
+    let out = core.run_full_steps(req, cur_latent, start_step, total_steps).await?;
     let denoise_ms = t_denoise0.elapsed().as_secs_f64() * 1000.0;
-    let kv_stats = kv_cache.stats().ok();
+    let kv_stats = core.kv_cache.stats().ok();
     // Release all Tier 0 VRAM / Tier 1 pinned host RAM immediately BEFORE VAE decode.
-    drop((kv_cache, as_stored, rows_before_kept));
-    Ok(Qwen2DenoiseOutcome::Completed {
-        latent: cur_latent,
-        whole: false,
-        prefix_ms,
-        denoise_ms,
-        kv_stats,
+    drop(core);
+    Ok(match out {
+        SampleOutcome::Completed(latent) => Qwen2DenoiseOutcome::Completed {
+            latent,
+            whole: false,
+            prefix_ms,
+            denoise_ms,
+            kv_stats,
+            regione: None,
+        },
+        SampleOutcome::Paused {
+            state_tensors,
+            next_step,
+            total_steps,
+        } => Qwen2DenoiseOutcome::Paused {
+            latent: state_tensors.into_iter().next().ok_or_else(|| AuthorError::InvalidOp {
+                op: "qwen_image_2::pause".into(),
+                detail: "paused sampler returned empty state_tensors".into(),
+            })?,
+            whole: false,
+            next_step,
+            total_steps,
+            regione_pause: None,
+        },
     })
 }
 
@@ -937,6 +2044,8 @@ struct Qwen2ResumeMeta {
     /// [`denoise`].
     #[serde(default)]
     by_block: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    regione: Option<RegionePauseMeta>,
 }
 
 struct Qwen2ResumeState {
@@ -948,6 +2057,7 @@ struct Qwen2ResumeState {
     image_pad_mask: Option<Vec<bool>>,
     outpaint_mask: Option<Vec<u8>>,
     edit_source: Option<SourceImage>,
+    regione: Option<RegionePauseHost>,
 }
 
 fn decode_qwen2_resume_checkpoint(
@@ -1006,9 +2116,15 @@ fn decode_qwen2_resume_checkpoint(
         .transpose()?;
     let image_pad_mask = ckpt.take_bool_mask("image_pad_mask", prompt_seq)?;
     let (outpaint_mask, edit_source) = ckpt.take_outpaint_artifacts(eff_w, eff_h, !layout.upscale)?;
+    let regione = ckpt.take_regione_pause_state(
+        ckpt.meta.regione.clone(),
+        target_len,
+        packed_in_ch,
+        true,
+    )?;
     let next_step = ckpt.next_step;
     let meta = ckpt.finish()?;
-    Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, outpaint_mask, edit_source })
+    Ok(Qwen2ResumeState { next_step, meta, latent, prompt_embeds, ref_latents, image_pad_mask, outpaint_mask, edit_source, regione })
 }
 
 async fn run_qwen2_entrypoint(req: &mut Request<'_>, layout: &Qwen2ResolvedLayout) -> Result<Image> {
@@ -1079,6 +2195,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
         spatial_stats,
         outpaint_mask,
         edit_source,
+        resume_regione,
         init_f32,
     ) = if let Some(resume_bytes) = resume {
         let ckpt = decode_qwen2_resume_checkpoint(
@@ -1118,6 +2235,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             SpatialRefPruneStats::default(),
             ckpt.outpaint_mask,
             ckpt.edit_source,
+            ckpt.regione,
             init_f32,
         )
     } else {
@@ -1260,6 +2378,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             spatial_stats,
             prep_refs.outpaint_mask,
             prep_refs.edit_source,
+            None,
             init_f32,
         )
     };
@@ -1279,7 +2398,57 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
     .map_err(|e| AuthorError::InvalidOp { op: "qwen_image_2::build_joint_layout".into(), detail: e.to_string() })?;
 
     let pdd_steps = pdd_plan.as_ref().map(|p| p.steps);
-    let (final_latent, whole, prefix_ms, denoise_ms, kv_stats) = match denoise(
+    let interior_preserve_edit = !layout.upscale
+        && is_pure_outpaint(
+            layout.edit_frame,
+            &layout.effective_prompt,
+            layout.references.len(),
+        );
+    let regione_cfg = RegionePruneConfig::default();
+    let primary_ref_eligible = layout.references.len() == 1
+        && layout.references.first().is_some_and(|r0| {
+            if r0.src_width == 0 || r0.src_height == 0 {
+                return false;
+            }
+            let area_scale = ((f64::from(eff_w) * f64::from(eff_h))
+                / (f64::from(r0.src_width) * f64::from(r0.src_height)))
+            .sqrt();
+            area_scale <= KEEP_MAX_UPSCALE
+                && !aspect_ratio_mismatches(r0.src_width, r0.src_height, eff_w, eff_h)
+        });
+    let regione_eligible = policy.regione_q_pruning
+        && !layout.turbo
+        && pdd_steps.is_none()
+        && primary_ref_eligible
+        && should_apply_in_place_edit_snapback(
+            layout.has_edit_target,
+            layout.upscale,
+            interior_preserve_edit,
+            layout.edit_frame,
+            !layout.references.is_empty(),
+        )
+        && !layout.edit_frame.is_some_and(|ef| ef.is_pure_crop() || ef.has_outpaint())
+        && ref_grids.first().copied() == Some((target_lat_h, target_lat_w))
+        && ref_spatial_offsets.first().copied().unwrap_or((0, 0)) == (0, 0)
+        && ref_compressed_coords
+            .as_deref()
+            .and_then(|c| c.first())
+            .and_then(|o| o.as_ref())
+            .is_none()
+        && ref_latents.is_some();
+    let regione_target = regione_eligible
+        .then(|| RegioneSchedule::plan(&sigmas_f64, &regione_cfg))
+        .flatten()
+        .map(|schedule| RegioneTarget {
+            rows: target_lat_h as usize,
+            cols: target_lat_w as usize,
+            channels: cfg.packed_in_channels() as usize,
+            token_axis: 1,
+            schedule,
+            config: regione_cfg,
+        });
+
+    let (final_latent, whole, prefix_ms, denoise_ms, kv_stats, regione_telem) = match denoise(
         req,
         &cfg,
         &joint,
@@ -1292,6 +2461,8 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
         pdd_steps,
         &policy,
         by_block,
+        regione_target,
+        resume_regione.as_ref(),
     )
     .await?
     {
@@ -1301,12 +2472,14 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             prefix_ms,
             denoise_ms,
             kv_stats,
-        } => (latent, whole, prefix_ms, denoise_ms, kv_stats),
+            regione,
+        } => (latent, whole, prefix_ms, denoise_ms, kv_stats, regione),
         Qwen2DenoiseOutcome::Paused {
             latent,
             whole,
             next_step,
             total_steps,
+            regione_pause,
         } => {
             let meta = Qwen2ResumeMeta {
                 seed: layout.seed,
@@ -1319,6 +2492,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
                 ref_spatial_offsets,
                 ref_compressed_coords,
                 by_block: !whole,
+                regione: regione_pause.as_ref().map(|r| r.meta.clone()),
             };
             let mut w = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, next_step, total_steps, meta).in_try(attempt);
             w.push_tensor(req, "latent", &latent).await?;
@@ -1326,6 +2500,7 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
             w.push_opt_tensor(req, "ref_latents", ref_latents.as_ref()).await?;
             w.push_opt_bool_mask("image_pad_mask", image_pad_mask.as_deref())?;
             w.push_outpaint_artifacts(outpaint_mask.as_deref(), edit_source.as_ref())?;
+            w.push_regione_pause_state(req, regione_pause.as_ref()).await?;
             match w.finish_paused(req)? {}
         }
     };
@@ -1377,6 +2552,9 @@ async fn paint<'r>(req: &mut Request<'r>, layout: &Qwen2ResolvedLayout, attempt:
         }
     }
 
+    if let Some(ref r) = regione_telem {
+        record_regione_telemetry(req, "qwen-image-2", r);
+    }
     tracing::info!(
         native_te = has_native_te, resumed = start_step > 0, start_step, turbo = layout.turbo,
         steps = actual_steps, refs = layout.references.len(), prefix_len = joint.prefix_len,
@@ -1793,6 +2971,7 @@ mod tests {
     use serde_json::json;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
     use strassen::author::CheckpointWeightStore;
+    use strassen::diffusion::{estimate_x0_from_euler_step_f32, regione_author_err};
     use strassen_media::edit_frame::outpaint_paste_allowed;
     use strassen::engine::Engine;
     use strassen::exec::WeightByteSource;
@@ -2405,6 +3584,7 @@ mod tests {
                 ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block: false,
+                regione: None,
             },
             &latent,
             &prompt,
@@ -2458,6 +3638,7 @@ mod tests {
             ref_spatial_offsets: vec![(-3, 5)],
             ref_compressed_coords: None,
             by_block: false,
+            regione: None,
         };
         let raw_full = pack_raw(
             2,
@@ -2625,6 +3806,7 @@ mod tests {
                 ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block,
+                regione: None,
             };
             let mut first = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, 1, 40, meta).in_try(attempt);
             first.push_host_tensor("latent", HostTensor::from_f32(&[0.25; 64], [1, 16, 4]).unwrap()).unwrap();
@@ -2764,7 +3946,7 @@ mod tests {
                     let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Quality);
                     let (refs, pdd) = (rl.as_ref(), turbo.then_some(4usize));
                     match denoise(
-                        req, &cfg_c, &joint, &pe, refs, lat, &sigmas, &sampler, start_step, pdd, &policy, by_block,
+                        req, &cfg_c, &joint, &pe, refs, lat, &sigmas, &sampler, start_step, pdd, &policy, by_block, None, None,
                     )
                     .await?
                     {
@@ -2777,6 +3959,7 @@ mod tests {
                             whole,
                             next_step,
                             total_steps,
+                            ..
                         } => {
                             assert_eq!(whole, !by_block);
                             let meta = Qwen2ResumeMeta {
@@ -2790,6 +3973,7 @@ mod tests {
                                 ref_spatial_offsets: vec![],
                                 ref_compressed_coords: ref_comp_coords,
                                 by_block,
+                                regione: None,
                             };
                             let mut w = StepCheckpointWriter::new(
                                 QWEN2_CHECKPOINT_KIND,
@@ -2817,7 +4001,7 @@ mod tests {
             }
         };
 
-        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), store)
+        let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), Arc::clone(&store))
             .unwrap()
             .with_default_slot(DIT_SLOT);
         for (turbo, by_block) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -2834,6 +4018,378 @@ mod tests {
                 uninterrupted.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
                 "qwen-image-2 (turbo={turbo}, by_block={by_block}) double pause+resume must be bit-exact"
             );
+        }
+
+        // Also exercise step-boundary pause/resume WITH Level 2 RegionE Q-pruning ON across
+        // probe, transition, Phase-1 pruned, refresh, and Phase-2 pruned boundaries for BOTH
+        // `denoise_whole` and `denoise_by_block`!
+        verify_qwen2_regione_pause_resume_and_parity(&cfg, &store);
+    }
+
+    fn verify_qwen2_regione_pause_resume_and_parity(
+        cfg: &QwenImage2Config,
+        store: &Arc<CheckpointWeightStore>,
+    ) {
+        use strassen_model::{InvocationEnv, RunProgressSink};
+
+        struct PauseAtStepSink {
+            target_next_step: Option<usize>,
+            gate: Arc<StepYieldGate>,
+        }
+        impl RunProgressSink for PauseAtStepSink {
+            fn on_progress(&mut self, _step: usize, _total: usize, _sigma: Option<f64>) {}
+            fn on_step(&mut self, step: usize, _total: usize) {
+                if self.target_next_step == Some(step) {
+                    self.gate.request_clean_yield();
+                }
+            }
+        }
+
+        let (lat_h, lat_w, in_c, ctx_c) = (8usize, 8usize, 4usize, 4usize);
+        let target_len = lat_h * lat_w;
+        let slots = target_len / QWEN2_IMG_TOKENS_PER_SLOT;
+        let text_seq_len = slots + 2;
+        let mut img_pad_mask = vec![false; text_seq_len];
+        for slot in &mut img_pad_mask[1..=slots] {
+            *slot = true;
+        }
+        let prompt_vals: Vec<f32> = (0..text_seq_len * ctx_c)
+            .map(|i| ((i as f32) * 0.13).cos() * 0.35)
+            .collect();
+        let init_vals: Vec<f32> = (0..target_len * in_c)
+            .map(|i| ((i as f32) * 0.19).sin() * 0.8)
+            .collect();
+        let prompt_ht =
+            HostTensor::from_f32_as(&prompt_vals, [1, text_seq_len, ctx_c], DType::Bf16).unwrap();
+        let init_ht = HostTensor::from_f32(&init_vals, [1, target_len, in_c]).unwrap();
+
+        let total_steps = 16usize;
+        let sigmas = build_qwen2_schedule(&QwenImage2SchedulerConfig::base_21(), total_steps, target_len);
+        let reg_cfg = RegionePruneConfig {
+            bucket_align: 16,
+            min_halo_tokens: 1,
+            halo_side_fraction: 0.0,
+            ..RegionePruneConfig::default()
+        };
+        let schedule = RegioneSchedule::plan(&sigmas, &reg_cfg).unwrap();
+        let refresh_step = schedule.refresh_step.expect("16-step schedule must include refresh");
+        let reg_target = RegioneTarget {
+            rows: lat_h,
+            cols: lat_w,
+            channels: in_c,
+            token_axis: 1,
+            schedule,
+            config: reg_cfg,
+        };
+        let joint = build_joint_layout_with_compressed_refs(
+            text_seq_len,
+            (lat_h as u32, lat_w as u32),
+            &[(lat_h as u32, lat_w as u32)],
+            &[],
+            None,
+            Some(&img_pad_mask),
+            false,
+            cfg.axes_dims_rope,
+        )
+        .unwrap();
+
+        // Measure probe-step `x0_hat` on the real tiny 2-layer weights so `z_src` matches the
+        // background and has a strong localized 2×2 edit core at `(3..5, 3..5)` -> deterministic
+        // 25% bucket (`16 / 64` active tokens) with real non-zero weights and full mid-refresh!
+        let probe_x0: Vec<f32> = {
+            let mut harness = LocalRunHarness::new();
+            let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), Arc::clone(store))
+                .unwrap()
+                .with_default_slot(DIT_SLOT);
+            let mut env = harness.env();
+            let cfg_c = cfg.clone();
+            let joint_c = joint.clone();
+            let prompt_c = prompt_ht.clone();
+            let init_c = init_ht.clone();
+            let sigmas_c = sigmas.clone();
+            host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let pe = req.import(prompt_c).await?;
+                    let init_dev = req.import(init_c).await?;
+                    let ref0 = req.compute(&init_dev, |ops, x| ops.cast(x, DType::Bf16)).await?;
+                    let sub_pre = Sampler::new(
+                        SamplerKind::Euler,
+                        Grid::sigmas(
+                            sigmas_c[0..schedule.probe_steps]
+                                .iter()
+                                .map(|&s| s as f32)
+                                .collect(),
+                            SigmaSpace::Flow,
+                        )?,
+                        PredictionKind::Velocity,
+                    )?;
+                    let default_policy = Qwen2PrefixOptPolicy::default();
+                    let Qwen2DenoiseOutcome::Completed { latent: x_before, .. } = denoise_whole(
+                        req, &cfg_c, &joint_c, &pe, Some(&ref0), init_dev,
+                        &sigmas_c[0..schedule.probe_steps], &sub_pre, 0, None, &default_policy, None, None,
+                    )
+                    .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xb = req.readback(&x_before).await?.to_f32()?;
+                    let sub_p = Sampler::new(
+                        SamplerKind::Euler,
+                        Grid::sigmas(
+                            sigmas_c[schedule.probe_steps - 1..=schedule.probe_steps]
+                                .iter()
+                                .map(|&s| s as f32)
+                                .collect(),
+                            SigmaSpace::Flow,
+                        )?,
+                        PredictionKind::Velocity,
+                    )?;
+                    let Qwen2DenoiseOutcome::Completed { latent: x_after, .. } = denoise_whole(
+                        req, &cfg_c, &joint_c, &pe, Some(&ref0), x_before,
+                        &sigmas_c[schedule.probe_steps - 1..=schedule.probe_steps], &sub_p, 0, None, &default_policy, None, None,
+                    )
+                    .await?
+                    else {
+                        unreachable!()
+                    };
+                    let xa = req.readback(&x_after).await?.to_f32()?;
+                    estimate_x0_from_euler_step_f32(
+                        &xb,
+                        &xa,
+                        sigmas_c[schedule.probe_steps - 1],
+                        sigmas_c[schedule.probe_steps],
+                    )
+                    .map_err(|e| regione_author_err("test", e))
+                })
+            })
+            .unwrap()
+        };
+
+        let mut z_src_vals = probe_x0;
+        for y in 3..5 {
+            for x in 3..5 {
+                let off = (y * lat_w + x) * in_c;
+                for ch in 0..in_c {
+                    z_src_vals[off + ch] += if (y + x + ch) % 2 == 0 { 2.0 } else { -2.0 };
+                }
+            }
+        }
+        let ref_ht = HostTensor::from_f32_as(&z_src_vals, [1, target_len, in_c], DType::Bf16).unwrap();
+
+        let run_regione_seg = |by_block: bool,
+                               resume: Option<Vec<u8>>,
+                               pause_at: Option<usize>|
+         -> std::result::Result<(Vec<f32>, RegioneTelemetry), (usize, Vec<u8>)> {
+            let harness = LocalRunHarness::new();
+            let gate = StepYieldGate::new_arc();
+            let mut sink = PauseAtStepSink {
+                target_next_step: pause_at,
+                gate: Arc::clone(&gate),
+            };
+            let mut host = HostAuthorSession::open_cpu(Engine::cpu(SmArch::Sm89), Arc::clone(store))
+                .unwrap()
+                .with_default_slot(DIT_SLOT);
+            let meta = InvokeMeta {
+                resume_checkpoint: resume.map(Arc::from),
+                ..Default::default()
+            };
+            let mut env = InvocationEnv::new(
+                Arc::clone(&harness.engine),
+                &harness.weights,
+                &*harness.text_encoder,
+                &mut sink,
+                Some(Arc::clone(&gate)),
+                Arc::clone(&harness.cancel),
+            )
+            .with_invoke_meta(meta);
+            let cfg_c = cfg.clone();
+            let prompt_c = prompt_ht.clone();
+            let ref_c = ref_ht.clone();
+            let init_c = init_ht.clone();
+            let sigmas_c = sigmas.clone();
+            let mask_c = img_pad_mask.clone();
+            let res = host.run_request(&mut env, 1, move |req| {
+                Box::pin(async move {
+                    let sampler = Sampler::new(
+                        SamplerKind::Euler,
+                        Grid::sigmas(sigmas_c.iter().map(|&s| s as f32).collect(), SigmaSpace::Flow)?,
+                        PredictionKind::Velocity,
+                    )?;
+                    let (start_step, pe, rl, lat, use_by_block, pad_mask, resume_reg) =
+                        if let Some(raw) = req.resume_checkpoint().map(|b| b.to_vec()) {
+                            let mut ck = StepCheckpointReader::<Qwen2ResumeMeta>::open(
+                                &raw,
+                                QWEN2_CHECKPOINT_KIND,
+                                total_steps,
+                            )?;
+                            let pe_h = ck.take_host_tensor(
+                                "prompt_embeds", &[1, text_seq_len, ctx_c], TensorDtypeCheck::AnyFloat,
+                            )?;
+                            let rl_h = ck.take_host_tensor(
+                                "ref_latents", &[1, target_len, in_c], TensorDtypeCheck::AnyFloat,
+                            )?;
+                            let lat_h = ck.take_host_tensor(
+                                "latent", &[1, target_len, in_c], TensorDtypeCheck::Exact(DType::F32),
+                            )?;
+                            let mask = ck.take_bool_mask("image_pad_mask", text_seq_len)?;
+                            let reg_h = ck.take_regione_pause_state(
+                                ck.meta.regione.clone(),
+                                target_len,
+                                in_c,
+                                true,
+                            )?;
+                            let ns = ck.next_step;
+                            let meta = ck.finish()?;
+                            (
+                                ns,
+                                req.import(pe_h).await?,
+                                Some(req.import(rl_h).await?),
+                                req.import(lat_h).await?,
+                                meta.by_block,
+                                mask,
+                                reg_h,
+                            )
+                        } else {
+                            (
+                                0usize,
+                                req.import(prompt_c).await?,
+                                Some(req.import(ref_c).await?),
+                                req.import(init_c).await?,
+                                by_block,
+                                Some(mask_c),
+                                None,
+                            )
+                        };
+                    let joint = build_joint_layout_with_compressed_refs(
+                        text_seq_len,
+                        (lat_h as u32, lat_w as u32),
+                        &[(lat_h as u32, lat_w as u32)],
+                        &[],
+                        None,
+                        pad_mask.as_deref(),
+                        false,
+                        cfg_c.axes_dims_rope,
+                    )
+                    .map_err(|e| AuthorError::InvalidOp { op: "joint".into(), detail: e.to_string() })?;
+                    let policy = Qwen2PrefixOptPolicy {
+                        kv_storage_dtype: KvStorageDType::Bf16,
+                        kv_policy: KvResidencyPolicy::Auto,
+                        spatial_prune: None,
+                        spatial_prune_min_refs: 2,
+                        protect_edit_target_ref: true,
+                        regione_q_pruning: true,
+                    };
+                    match denoise(
+                        req,
+                        &cfg_c,
+                        &joint,
+                        &pe,
+                        rl.as_ref(),
+                        lat,
+                        &sigmas_c,
+                        &sampler,
+                        start_step,
+                        None,
+                        &policy,
+                        use_by_block,
+                        Some(reg_target),
+                        resume_reg.as_ref(),
+                    )
+                    .await?
+                    {
+                        Qwen2DenoiseOutcome::Completed { latent, whole, regione, .. } => {
+                            assert_eq!(whole, !use_by_block);
+                            Ok((req.readback(&latent).await?.to_f32()?, regione.expect("regione telemetry")))
+                        }
+                        Qwen2DenoiseOutcome::Paused {
+                            latent,
+                            whole,
+                            next_step,
+                            total_steps,
+                            regione_pause,
+                        } => {
+                            assert_eq!(whole, !use_by_block);
+                            let meta = Qwen2ResumeMeta {
+                                seed: 42,
+                                eff_w: (lat_w * 16) as u32,
+                                eff_h: (lat_h * 16) as u32,
+                                turbo: false,
+                                text_seq_len,
+                                has_padded_tokens: false,
+                                ref_grids: vec![(lat_h as u32, lat_w as u32)],
+                                ref_spatial_offsets: vec![],
+                                ref_compressed_coords: None,
+                                by_block: use_by_block,
+                                regione: regione_pause.as_ref().map(|r| r.meta.clone()),
+                            };
+                            let mut w = StepCheckpointWriter::new(
+                                QWEN2_CHECKPOINT_KIND,
+                                next_step,
+                                total_steps,
+                                meta,
+                            );
+                            w.push_tensor(req, "latent", &latent).await?;
+                            w.push_tensor(req, "prompt_embeds", &pe).await?;
+                            w.push_opt_tensor(req, "ref_latents", rl.as_ref()).await?;
+                            w.push_opt_bool_mask("image_pad_mask", pad_mask.as_deref())?;
+                            w.push_regione_pause_state(req, regione_pause.as_ref()).await?;
+                            match w.finish_paused(req)? {}
+                        }
+                    }
+                })
+            });
+            match res {
+                Ok(done) => Ok(done),
+                Err(ModelError::Paused {
+                    state: Some(state),
+                    next_step,
+                    ..
+                }) => Err((next_step, state.bytes().to_vec())),
+                Err(other) => panic!("unexpected Qwen2 RegionE pause error: {other:?}"),
+            }
+        };
+
+        let (whole_base, whole_telem) =
+            run_regione_seg(false, None, None).expect("unpaused whole RegionE run");
+        let (block_base, block_telem) =
+            run_regione_seg(true, None, None).expect("unpaused by_block RegionE run");
+        assert!(whole_telem.regione_pruned, "whole RegionE must prune: {whole_telem:?}");
+        assert!(block_telem.regione_pruned, "by_block RegionE must prune: {block_telem:?}");
+        assert_eq!(whole_telem.bucket_tokens, 16);
+        assert_eq!(block_telem.bucket_tokens, 16);
+        assert!(whole_telem.refresh_performed && block_telem.refresh_performed);
+        assert_eq!(
+            whole_base.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            block_base.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "BF16 whole vs by_block RegionE pruned outputs must match bit-for-bit"
+        );
+
+        let pause_points = [
+            schedule.probe_steps,
+            schedule.transition_step + 1,
+            schedule.transition_step + 2,
+            refresh_step,
+            refresh_step + 1,
+        ];
+        for by_block in [false, true] {
+            let expected = if by_block { &block_base } else { &whole_base };
+            for &pause_step in &pause_points {
+                let (paused_at, ckpt) =
+                    run_regione_seg(by_block, None, Some(pause_step)).expect_err("expected pause");
+                assert_eq!(paused_at, pause_step);
+                let (resumed, res_telem) =
+                    run_regione_seg(by_block, Some(ckpt), None).expect("resumed RegionE run");
+                assert!(
+                    res_telem.regione_pruned,
+                    "qwen2 (by_block={by_block}) resumed at step {pause_step} must stay pruned"
+                );
+                assert_eq!(res_telem.bucket_tokens, 16);
+                assert_eq!(
+                    resumed.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "qwen2 (by_block={by_block}) RegionE pause/resume at step {pause_step} must be bit-exact"
+                );
+            }
         }
     }
 
@@ -2869,7 +4425,7 @@ mod tests {
                     // In BF16 both ways make the same picture.
                     let policy = Qwen2PrefixOptPolicy::for_profile(InferenceProfile::Exact);
                     match denoise(
-                        req, &cfg, &joint, &prompt, Some(&refs), latent, &sigmas, &sampler, 0, None, &policy, false,
+                        req, &cfg, &joint, &prompt, Some(&refs), latent, &sigmas, &sampler, 0, None, &policy, false, None, None,
                     )
                     .await?
                     {
@@ -2944,6 +4500,7 @@ mod tests {
                 spatial_prune: None,
                 spatial_prune_min_refs: 2,
                 protect_edit_target_ref: true,
+                regione_q_pruning: false,
             };
             let out = host
                 .run_request(&mut env, 3, move |req| {
@@ -2968,7 +4525,7 @@ mod tests {
                         )
                         .map_err(|e| AuthorError::InvalidOp { op: "joint".into(), detail: e.to_string() })?;
                         match denoise(
-                            req, &cfg_c, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, None, &policy, by_block,
+                            req, &cfg_c, &joint, &pe, Some(&rl), lat, &sigmas, &sampler, 0, None, &policy, by_block, None, None,
                         )
                         .await?
                         {
@@ -3218,6 +4775,8 @@ mod tests {
                         None,
                         &policy,
                         false,
+                        None,
+                        None,
                     )
                     .await?
                     {
@@ -3599,6 +5158,7 @@ mod tests {
                 ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block,
+                regione: None,
             };
             let mut first = StepCheckpointWriter::new(QWEN2_CHECKPOINT_KIND, 1, 40, meta);
             first
@@ -3709,6 +5269,7 @@ mod tests {
                 ref_spatial_offsets: vec![],
                 ref_compressed_coords: None,
                 by_block: true,
+                regione: None,
             },
         );
         block_w.push_host_tensor("latent", latent.clone()).unwrap();
@@ -3766,6 +5327,7 @@ mod tests {
                     ref_spatial_offsets: vec![],
                     ref_compressed_coords: coords,
                     by_block: false,
+                    regione: None,
                 },
             );
             w.push_host_tensor("latent", latent.clone()).unwrap();

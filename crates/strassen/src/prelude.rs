@@ -254,6 +254,10 @@ pub use crate::exec::graph::{
 };
 pub use crate::models::DenoiseGeometry;
 pub use crate::tokenizer::Tokenizer;
+pub use crate::toolkit::diffusion::regione::{
+    RegioneBypassReason, RegioneDecision, RegionePartition, RegionePruneConfig,
+    RegioneRefreshVerdict, RegioneSchedule, RegioneSelectionStats, RegioneTelemetry,
+};
 pub use crate::toolkit::diffusion::spatial_prune::{
     CompressedRefCoords, SpatialRefPruneConfig, SpatialRefPruneStats, SpatialRgbGuide,
     compress_spatial_ref_tokens_with_rgb_guide, validate_compressed_ref_coords,

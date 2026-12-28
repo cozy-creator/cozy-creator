@@ -2610,7 +2610,10 @@ impl RequestHost for SessionRequestHost<'_> {
             cb(phase);
         }
         let ffn_row_stripes = match phase {
-            MemoryPhase::Inspect => 1,
+            MemoryPhase::Inspect => {
+                self.reclaim_dropped_handles();
+                1
+            }
             MemoryPhase::NeedsRam { bytes } => {
                 let short = varena::live_host_shortage(bytes);
                 // Chats of models that aren't on the card first: nothing that runs is slower without them.
@@ -2629,8 +2632,9 @@ impl RequestHost for SessionRequestHost<'_> {
                 ffn_dim,
             ),
             MemoryPhase::ReleaseEphemera => {
+                self.reclaim_dropped_handles();
                 self.session.drain_ephemeral_keep_pinned();
-                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                self.session.backend().engine().trim_vram();
                 if let Some(cb) = self.release_ephemera_cb.as_mut() {
                     cb();
                 }
@@ -2640,12 +2644,13 @@ impl RequestHost for SessionRequestHost<'_> {
                 min_free_bytes,
                 aggressive,
             } => {
+                self.reclaim_dropped_handles();
                 if aggressive {
                     self.session.drain_ephemeral();
                 } else {
                     self.session.drain_ephemeral_keep_pinned();
                 }
-                let _ = self.session.backend().engine().trim_device_graph_mempool();
+                self.session.backend().engine().trim_vram();
                 if let Some(cb) = self.relieve_vram_cb.as_mut() {
                     cb(min_free_bytes, aggressive);
                 }
