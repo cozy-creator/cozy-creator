@@ -765,8 +765,7 @@ read settles and on `approve`, reading each asset's state, else its newest versi
 - `GET /v1/projects/{id}/benchmarks?package=`: `{benchmarks: [{function, gpu, gpus, request, warm_ms, cold_ms?, ran_on?, note}]}`
   (cl-1024): `package`'s (`[org/]name`) from this project's completed runs of its functions on a GPU, whichever release or local copy
   ran, grouped by function, GPU (as its driver names it), count and request (`JobSize::of` its input): each group with a warm run
-  (its executor prepared before it started), its warm runs' median and its cold runs'. What `cozy package benchmarks` writes to
-  `benchmarks.json`, which publish attaches. Nothing is run.
+  (its executor prepared before it started), its warm runs' median and its cold runs'. A package's `benchmarks.json`, which publish attaches, has the same form. Nothing is run.
 - `POST /v1/projects/{id}/approve` `{name, version}`: `{name, noun, number, files, path, warnings?}`. `version` is a short run of digits, its version, or anything else a hash prefix, which pins any file of the project; `number` is 0 when it is no version's. Writes the version's main file's hash as that asset's `approved`.
   Makes any tool whose reads settled, with no machine.
 - `POST /v1/projects/{id}/unpin` `{name}`: `{name, version?, warnings?}`. Takes its `approved` away. A constant, nothing but its file, keeps it (`400 project_edit`).
@@ -915,7 +914,6 @@ The CLI resolves the current directory to an existing project and sends its abso
 | `cozy package ls --on` | `GET /v1/machines/{name}`, `GET /v1/machines/{name}/packages?fresh=true`; `--on all`: `GET /v1/machines` |
 | `cozy package install` | local code's tree `PUT`, `POST /v1/runs` of `cozy/package_install` (`POST /v1/run-quotes` first for `new:<card>`); `GET /v1/runs/{id}/events` |
 | `cozy package uninstall` | `POST /v1/runs` of `cozy/package_remove`; `GET /v1/runs/{id}/events` |
-| `cozy package benchmarks [package] [--out FILE]` | `GET /v1/projects/{id}/benchmarks?package=`; writes `benchmarks.json` here (else `--out`) |
 | `cozy package yank [--undo]` | `POST` (`DELETE`) `/v1/packages/{org}/{name}/releases/{release}/yank` |
 | `cozy package publish` | the package's tree `PUT`, `POST /v1/runs` of `cozy/package_publish`, `GET /v1/runs/{id}/events` |
 | `cozy get` | `GET /v1/projects/{id}`: one line per node |
