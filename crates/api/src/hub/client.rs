@@ -1067,6 +1067,12 @@ impl Client {
     }
 
     async fn send_built(&self, request: Request) -> Result<Response, Error> {
+        if !names_the_hubs(request.url().path()) {
+            return Err(Error::Hub {
+                status: 404, code: "not_found".into(), message: "The Hub has nothing by that name.".into(), remedy: String::new(),
+                retry_after_s: None, metadata: None,
+            });
+        }
         let again = matches!(self.credential, Credential::User(_))
             .then(|| request.try_clone())
             .flatten();
@@ -1200,6 +1206,15 @@ impl Client {
                 .insert(HeaderName::from_static(name), value);
         }
         Ok((request, bearer))
+    }
+}
+
+/// Whether each model, package or dataset that `path` names can be the Hub's (`model_ref::hubs`). One that can't isn't asked for.
+fn names_the_hubs(path: &str) -> bool {
+    let mut parts = path.trim_start_matches('/').split('/').skip(1);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some("models" | "packages" | "datasets"), Some(org), Some(name)) => crate::model_ref::hubs(org, name),
+        _ => true,
     }
 }
 
