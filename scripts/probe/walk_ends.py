@@ -36,15 +36,19 @@ s = Page(150); p = s.page; h = s.h; rnd = random.Random(1833)
 o = h.cozy("package", "build", d, "--json"); check("the painting package builds", o.code == 0, o); shutil.copy(d / "manifest.json", d / "interface.json")
 ask = {"package": "journeys/talk", "version": "0.1.0", "path": str(d / "module.wasm"), "interface_path": str(d / "interface.json")}
 o = p.evaluate("async (ask) => { const r = await fetch('/v1/packages/install', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ask) }); return [r.status, await r.text()] }", ask); check("it installs", o[0] < 300, o)
-ID = s.p.info.get("id") or s.p.info["project"]["id"]; p.goto("about:blank"); N = 24
+p.goto("about:blank"); N = 24
 def boxes(k): return {f"b{k}x{i}": {"kind": "image", TOOL: {"prompt": f"round {k}, picture {i}" + (f" after <b{k}x{i - 1}>" if i % 4 else "")}} for i in range(N)}
 def nodes(names):
     v = (s.p.cozy("get", *names, "--takes", "--json").json() or {}).get("nodes") or {}; return v if isinstance(v, dict) else {n["name"]: n for n in v}
-def failures():
-    """What each box says of its last render, as the page gets it."""
-    import urllib.request
-    try: return {a["name"]: a["failure"] for a in json.load(urllib.request.urlopen(f"http://127.0.0.1:{h.port}/v1/projects/{ID}"))["assets"] if a.get("failure")}
-    except Exception as e: say("the project isn't read:", e); return {}
+def said_on(names):
+    """What each of these boxes says in the page, opened."""
+    out = {}; p.goto(s.p.cozy("open", "--json").json()["url"]); p.locator(".canvas-root").wait_for(timeout=30000); s.base = p.url.split("?")[0].rstrip("/")
+    for name in names:
+        p.goto(f"{s.base}/nodes/{name}"); p.locator(".focus-viewport").first.wait_for(timeout=30000)
+        try: out[name] = p.locator(".failed-take-panel.of-box").inner_text(timeout=5000).replace("\n", " | ")
+        except Exception: pass
+    if names: s.shot(f"ends-{names[0]}")
+    p.goto("about:blank"); return out
 def made(n): return [t for t in n.get("takes") or n.get("versions") or [] if not (t.get("failure") or t.get("error") or t.get("status") == "failed")]
 def why(n): return n.get("failure") or n.get("failed") or n.get("error") or next((t.get("failure") or t.get("error") or t.get("status") for t in n.get("takes") or [] if t not in made(n)), None)
 WAITS = [.03, .08, .15, .25, .4, .6, .9, 1.4]; ONCE = MORE = SAID = NOTHING = MIDDLE = 0; seen = False
@@ -60,10 +64,10 @@ for k, wait in enumerate([w * rnd.uniform(.8, 1.2) for w in WAITS for _ in range
     while time.time() - t < 120 and calm < 12:
         runs = [r for r in s.p.runs() if r["id"] not in before]; state = [(r["id"], r["status"]) for r in runs]; going = [r for r in runs if r["status"] not in ("completed", "failed", "canceled")]
         calm = 0 if going or state != last else calm + 1; last = state; time.sleep(.25)
-    now = nodes(names); failed_ = failures(); done = [r for r in runs if r["status"] == "completed"]; early = sum((r.get("created_at_ms") or 0) < at for r in runs)
+    now = nodes(names); failed_ = said_on([n for n in names if not made(now.get(n, {})) and not why(now.get(n, {}))]); done = [r for r in runs if r["status"] == "completed"]; early = sum((r.get("created_at_ms") or 0) < at for r in runs)
     if k == 0: say("a run, as it's listed:", json.dumps(runs[0])[:500] if runs else None); say("a box, as it's listed:", json.dumps(now.get(names[0]))[:900])
     twice = [n for n in names if len(made(now.get(n, {}))) > 1]; got = [n for n in names if made(now.get(n, {}))]; said_ = [n for n in names if n not in got and (failed_.get(n) or why(now.get(n, {})))]; none = [n for n in names if n not in got and n not in said_]
-    if said_ and not seen: seen = True; [say("one that says why:", n, json.dumps(failed_.get(n))[:400], "| its takes:", json.dumps(now[n].get("takes"))[:300]) for n in said_[:4]]
+    if said_: [say("one that says why:", n, json.dumps(failed_.get(n))[:400], "| its takes:", json.dumps(now[n].get("takes"))[:300]) for n in said_]
     ONCE += len(got) - len(twice); MORE += len(twice); SAID += len(said_); NOTHING += len(none); MIDDLE += 0 < early < N
     say(f"{k}: {how} after {wait:.2f} s, {early} runs begun by then | made {len(got)}, said why {len(said_)}, neither {len(none)}, twice {twice}, runs made {len(done)} | the asker: exit {q.returncode} {(out + err)[-140:].strip()!r}")
     if none: say("   ", none[0], json.dumps(now.get(none[0]))[:700])
