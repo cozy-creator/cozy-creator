@@ -736,16 +736,20 @@ fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
         store.insert_tensor(WAN_COMPONENT_NAME, key, &values).unwrap();
     }
     let store = Arc::new(store);
-    // Two more than are kept, so that each block's oldest is written over twice.
-    let made = |mode| {
+    // Two more than are kept, so that each block's oldest is written over twice. `in_ram` layers have room in RAM.
+    let made = |mode, in_ram: Option<usize>| {
         let mut host = HostAuthorSession::open_for_cpu_test(Engine::cpu(SmArch::Sm120), None, Arc::clone(&store)).unwrap();
         let mut harness = LocalRunHarness::new();
         let cfg = cfg.clone();
-        let made: Vec<Vec<f32>> = host
+        let made: (Vec<Vec<f32>>, (usize, usize)) = host
             .run_request(&mut harness.env(), 1, move |req| {
                 Box::pin(async move {
                     let prompt = wan_precompute_static_prompt(req, &cfg, 1, DType::Bf16).await?;
-                    let mut ring = WanKvRing::new(cfg.ring_keyframes, mode)?;
+                    let mut ring = WanKvRing::new(req, &cfg, mode)?;
+                    if let Some(layers) = in_ram {
+                        let bytes = (layers * 4 * cfg.dim * 2) as u64;
+                        ring.in_ram = Some(req.create_kv_cache(WanKvRing::places(&cfg).with_host_budget(bytes))?);
+                    }
                     let mut made = Vec::new();
                     for f in 0..6 {
                         let frame = HostTensor::from_f32_as(&wave(3 * 64 * 64, f), [1, 3, 64, 64], DType::Bf16)?;
@@ -755,15 +759,20 @@ fn a_keyframe_is_the_same_wherever_the_earlier_ones_lie() {
                         let latent = wan_keyframe_forward(req, &cfg, &prompt, &frame, &noise, &mut ring).await?;
                         made.push(req.readback(&latent).await?.to_f32()?);
                     }
-                    Ok(made)
+                    let in_ram = ring.in_ram.as_ref().map_or(Ok(0), |cache| cache.stats().map(|s| s.host_layers))?;
+                    Ok((made, (in_ram, ring.on_card.len())))
                 })
             })
             .unwrap();
         made
     };
-    let on_card = made(WanKvRingStorageMode::GpuResident);
+    let (on_card, _) = made(WanKvRingStorageMode::GpuResident, None);
     assert!(on_card.iter().flatten().all(|x| x.is_finite()) && on_card[4] != on_card[5]);
-    assert_eq!(made(WanKvRingStorageMode::HostStreamed), on_card);
+    for (in_ram, places) in [(None, (6, 0)), (Some(4), (4, 2)), (Some(0), (0, 6))] {
+        let (streamed, lay) = made(WanKvRingStorageMode::HostStreamed, in_ram);
+        assert_eq!(lay, places);
+        assert_eq!(streamed, on_card, "{places:?} in RAM and on the card");
+    }
 }
 
 #[test]

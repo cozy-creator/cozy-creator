@@ -594,7 +594,7 @@ where
     );
 
     let static_state = wan_precompute_static_prompt(req, &cfg.wan, 1, dtype).await?;
-    let mut ring = WanKvRing::new(cfg.wan.ring_keyframes, storage_mode)?;
+    let mut ring = WanKvRing::new(req, &cfg.wan, storage_mode)?;
     let mut flash_rope_cache = FlashRopeCache::new();
     let mut rng = DeterministicNoiseRng::new(options.seed);
     let mut keyframes_generated = 0usize;
@@ -654,6 +654,9 @@ where
             let _ = req.maybe_yield(window_idx, total_windows)?;
         }
         start_cond = end_cond;
+    }
+    if let Some(cache) = &ring.in_ram {
+        tracing::info!(in_ram = cache.stats()?.host_layers, on_card = ring.on_card.len(), of = cache.num_layers(), "the earlier key frames' layers");
     }
 
     Ok((keyframes_generated, Vec::new()))
