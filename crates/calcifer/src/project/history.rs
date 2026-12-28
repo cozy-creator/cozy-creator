@@ -1643,6 +1643,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
                 }
             }
         }
+        let places = project.folder.canvas()?;
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
         let moved_names = left.listed().names;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
@@ -1663,6 +1664,14 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         }
         if entry.is_chats() && way == Way::Forth {
             marked.words = said_of(&marked.by, &marked.changes, None);
+        }
+        // Where a box stood is where the step the other way puts it back: an edit passed over (`Book::refused`) can have moved it since.
+        for change in &mut marked.changes {
+            if let Change::Card { name, before, after } = change
+                && let (Some(found), Some(row)) = (way.ends(before, after).0, places.get(&name_key(name)))
+            {
+                *found = row.card.clone();
+            }
         }
         // A box back without its files is what the entry holds from now: a step the other way finds it as it is.
         for held in &bare {
