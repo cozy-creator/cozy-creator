@@ -566,41 +566,49 @@ impl EnhancerService {
     }
 
     /// What `rewriting` comes to ([`Self::enhance`]).
-    pub(crate) async fn rewritten(
-        &self,
+    ///
+    /// Returns a type-erased [`BoxFuture`] to break the async `Send` auto-trait cycle between
+    /// `runs::prepare_scoped` (pre-placement synchronous rewrite for `needs`-referenced inferable
+    /// fields) and `vlm::submit_internal_run` -> `runs::request_vlm`.
+    pub(crate) fn rewritten<'a>(
+        &'a self,
         api: &Arc<Api>,
         rewriting: Rewriting,
         mut place: Place,
         force: bool,
         hard_fail: bool,
-    ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
-        let own = matches!(mode, EnhancerMode::Custom(_));
-        let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
-        let in_line = place.in_line.take();
-        let key = owned(&project, &cache_key);
-        if self.refused.lock().expect("refused lock").contains(&key) {
-            input.insert("seed".into(), json!(fresh_seed()));
+    ) -> BoxFuture<'a, Result<EnhanceOutcome, Error>> {
+        let api = api.clone();
+        async move {
+            let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
+            let own = matches!(mode, EnhancerMode::Custom(_));
+            let project = place.project.clone().unwrap_or_default();
+            let in_line = place.in_line.take();
+            let key = owned(&project, &cache_key);
+            if self.refused.lock().expect("refused lock").contains(&key) {
+                input.insert("seed".into(), json!(fresh_seed()));
+            }
+            let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
+                if own {
+                    without_unknown_seed(&api, &place, &target, &mut input).await;
+                }
+                EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
+            })
+            .await?;
+            let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
+                if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
+                    self.refused.lock().expect("refused lock").remove(&key);
+                }
+                return Ok(outcome);
+            };
+            self.refused.lock().expect("refused lock").insert(key);
+            let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
+            Ok(match in_form {
+                true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
+                false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unsent, refused: Some(why) },
+            })
         }
-        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line| async move {
-            if own {
-                without_unknown_seed(&api, &place, &target, &mut input).await;
-            }
-            EnhancerPackageReply::from_result_value(&vlm::run_json_call(&api, Place { in_line, ..place }, &target, input).await?)
-        })
-        .await?;
-        let EnhanceOutcome::Skipped { refused: Some(why), no_room, unsent, .. } = outcome else {
-            if matches!(outcome, EnhanceOutcome::Enhanced(_)) {
-                self.refused.lock().expect("refused lock").remove(&key);
-            }
-            return Ok(outcome);
-        };
-        self.refused.lock().expect("refused lock").insert(key);
-        let headline = format!("The prompt couldn't be rewritten for {}", if model.is_empty() { "its model" } else { &model });
-        Ok(match in_form {
-            true => EnhanceOutcome::Unwritten(Error::new(Kind::Validation, UNWRITTEN, format!("{headline}.")).remedy(why)),
-            false => EnhanceOutcome::Skipped { note: format!("{headline}, so it goes as you wrote it. {why}"), no_room, unsent, refused: Some(why) },
-        })
+        .boxed()
     }
 }
 

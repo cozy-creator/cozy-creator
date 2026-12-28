@@ -1525,7 +1525,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             priority: ask.priority.max(v1::Priority::Normal),
             ..Default::default()
         };
-        match Box::pin(api.enhancer.rewritten(api, rewriting.clone(), place, false, false)).await? {
+        match api.enhancer.rewritten(api, rewriting.clone(), place, false, false).await? {
             crate::enhance::EnhanceOutcome::Enhanced(made) => {
                 if let Some(typed) = bound_for_rewrite {
                     let mut sent = typed.clone();
