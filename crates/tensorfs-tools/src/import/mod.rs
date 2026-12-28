@@ -54,7 +54,7 @@ use crate::writer::{Data, Writer};
 pub(crate) use engine::{tables, AS_IS};
 pub use engine::tables_digest;
 pub(crate) use order::constructor_order;
-pub use held::{cant_load, cant_read_experts, Archs};
+pub use held::{cant_load, experts_readable, Archs, LoadPart};
 pub use remote::Access;
 
 /// Where a convert's output goes: the writer, or anything that takes a D10 model.

@@ -2309,13 +2309,14 @@ impl Loads {
 
     /// Refuses a checkpoint (its model, release and lane; its header `read`) of an architecture its slot doesn't load.
     fn check(&self, (model, release, lane): (&str, &str, &str), read: &Header) -> Result<(), Failure> {
+        use tensorfs_tools::import;
         let parts = read.components().iter().filter(|part| !part.tensors.is_empty());
-        let parts: Vec<_> = parts.filter_map(|part| Some((part, read.component_arch(&part.name)?))).collect();
-        let experts = || parts.iter().find_map(|(part, arch)| {
-            tensorfs_tools::import::cant_read_experts(&part.name, arch, part.tensors.iter().map(|t| t.key.as_str()))
+        let parts = parts.filter_map(|part| {
+            let arch = read.component_arch(&part.name)?;
+            let readable = import::experts_readable(arch, part.tensors.iter().map(|t| t.key.as_str()));
+            Some(import::LoadPart { name: &part.name, arch, readable })
         });
-        let why = tensorfs_tools::import::cant_load(&self.archs, parts.iter().map(|(part, arch)| (part.name.as_str(), *arch)));
-        let why = why.or_else(|| if self.archs.is_empty() { None } else { experts() });
+        let why = import::cant_load(&self.archs, &parts.collect::<Vec<_>>(), " Install it again from its original files.");
         why.map_or(Ok(()), |why| Err(self.refusal(&called(model, release, lane), &why)))
     }
 
