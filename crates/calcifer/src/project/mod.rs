@@ -601,8 +601,12 @@ impl Projects {
         let open: Vec<Arc<Project>> = self.now_open();
         self.open.lock().expect("projects lock").clear();
         open.iter().for_each(|project| project.stops());
-        for project in open {
-            if !project.has_stopped(until) { warn!("an open project's work didn't end as Calcifer stopped"); }
+        // One stuck step doesn't take the others' time to close: they have a moment to end what they're doing, and it comes last.
+        let second = std::time::Duration::from_secs(1);
+        let ended = until.checked_sub(5 * second).unwrap_or(until).max(Instant::now() + second).min(until);
+        let (still, hangs): (Vec<_>, Vec<_>) = open.into_iter().partition(|project| project.has_stopped(ended));
+        hangs.iter().for_each(|_| warn!("an open project's work didn't end as Calcifer stopped"));
+        for project in still.into_iter().chain(hangs) {
             if let Ok(mut model) = project.model.try_lock() { *model = None; }
             if let Ok(mut told) = project.told.try_lock() { *told = None; }
             crate::events::release_project_readers(&project.id);
