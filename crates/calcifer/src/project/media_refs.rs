@@ -34,6 +34,12 @@ pub(super) fn of_box(held: &Boxed) -> BTreeSet<String> {
     digests(held.get("character"), held.get(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
 }
 
+/// The files that a take's settings, as it was made with them, name themselves.
+pub(super) fn of_take(version: &folder::Version) -> BTreeSet<String> {
+    let field = |field: &str| version.fields.as_ref().and_then(|fields| fields.get(field));
+    digests(field("character"), field(super::format::VIDEO_TIMELINE)).map(str::to_owned).collect()
+}
+
 /// The files that its box named itself before or after `change`.
 pub(super) fn of_change(change: &Change) -> BTreeSet<String> {
     match change {

@@ -567,8 +567,9 @@ pub(super) fn past_files(folder: &Folder, id: &str, name: &str) -> BTreeSet<Stri
     entries.iter().flat_map(|entry| entry.changes.iter().filter(move |change| its.whole(entry) || its.has(change))).flat_map(super::media_refs::of_change).collect()
 }
 
-/// What's named by an edit, a box or a draft, but for all that is of the deleted boxes `gone`, each by its id and name. None, as [`named`].
-pub(super) fn named_beside(folder: &Folder, gone: &[(String, String)]) -> Result<Option<Named>, Error> {
+/// What's named by an edit, a box, a draft or one of `takes`, as it was made with it, but for all that is of the deleted boxes `gone`, each by its id and
+/// name. None, as [`named`].
+pub(super) fn named_beside<'a>(folder: &Folder, gone: &[(String, String)], takes: impl Iterator<Item = &'a super::folder::Version>) -> Result<Option<Named>, Error> {
     if folder.ops_unread()? {
         return Ok(None);
     }
@@ -581,6 +582,7 @@ pub(super) fn named_beside(folder: &Folder, gone: &[(String, String)]) -> Result
     let Some(mut named) = named_by(beside) else { return Ok(None) };
     folder.written()?.boxes.iter().flat_map(|held| &held.fields).for_each(|(field, value)| named.add(field, value));
     super::draft_takes::stored(folder, gone)?.into_iter().for_each(|draft| named.add("", &draft.into()));
+    takes.for_each(|take| named.add("", &serde_json::to_string(take).unwrap_or_default().into()));
     Ok(Some(named))
 }
 
