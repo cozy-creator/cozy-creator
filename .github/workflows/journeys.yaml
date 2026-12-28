@@ -910,36 +910,24 @@ jobs:
       - name: Snapshot benchmark ledger (read-only, isolated from journey process tree)
         env:
           TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
-          BOOTSTRAP_NEW_SKU: ${{ inputs.bootstrap_new_sku }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/ledger-snapshot/benchmarks"
-          if [ -z "${TRACKER_LEDGER_KEY:-}" ]; then
-            if [ "${BOOTSTRAP_NEW_SKU:-false}" = "true" ]; then
-              echo "TRACKER_LEDGER_KEY unset; proceeding with empty ledger snapshot (bootstrap_new_sku=true)"
-              exit 0
-            fi
-            echo "::error::TRACKER_LEDGER_KEY is unset and bootstrap_new_sku=false; refusing fail-open empty benchmark ledger"
-            exit 1
-          fi
+          # One that can't be read never counts as an empty one, a card's first entry included.
+          [ -n "${TRACKER_LEDGER_KEY:-}" ] || { echo "::error::TRACKER_LEDGER_KEY is unset: the benchmark ledger can't be read"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ledger-snapshot"
           ssh_key="$RUNNER_TEMP/tracker-ro.key"
-          trap 'rm -f "$ssh_key"' EXIT
+          repo="$RUNNER_TEMP/ledger-snapshot-repo"
+          trap 'rm -rf "$ssh_key" "$repo"' EXIT
           umask 077
           printf '%s\n' "$TRACKER_LEDGER_KEY" > "$ssh_key"
           export GIT_SSH_COMMAND="ssh -i $ssh_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-          if timeout 120 git clone --depth 1 --filter=blob:none --sparse \
-            git@github.com:cozy-creator/tracker.git "$RUNNER_TEMP/ledger-snapshot-repo" >/dev/null 2>&1; then
-            git -C "$RUNNER_TEMP/ledger-snapshot-repo" sparse-checkout set benchmarks >/dev/null 2>&1 || true
-            if [ -d "$RUNNER_TEMP/ledger-snapshot-repo/benchmarks" ]; then
-              cp -a "$RUNNER_TEMP/ledger-snapshot-repo/benchmarks/." "$RUNNER_TEMP/ledger-snapshot/benchmarks/"
-            fi
-            rm -rf "$RUNNER_TEMP/ledger-snapshot-repo"
-          elif [ "${BOOTSTRAP_NEW_SKU:-false}" = "true" ]; then
-            echo "::warning::benchmark ledger snapshot failed; bench-judge will run in bootstrap mode (bootstrap_new_sku=true)"
-          else
-            echo "::error::benchmark ledger snapshot failed and bootstrap_new_sku=false; refusing fail-open perf judge"
+          if ! timeout 120 git clone --depth 1 --filter=blob:none --sparse git@github.com:cozy-creator/tracker.git "$repo" >/dev/null 2>&1 \
+            || ! git -C "$repo" sparse-checkout set benchmarks >/dev/null 2>&1 \
+            || [ -z "$(find "$repo/benchmarks" -name '*.jsonl' -print -quit 2>/dev/null)" ]; then
+            echo "::error::the benchmark ledger couldn't be read"
             exit 1
           fi
+          cp -a "$repo/benchmarks" "$RUNNER_TEMP/ledger-snapshot/benchmarks"
       - name: Run GPU CLI & UI journeys (J3–J7b, UI-3, UI-4) + bench ledger & 10% warm-perf judge
         env:
           ISO_HOME: ${{ steps.signin.outputs.iso_home }}
