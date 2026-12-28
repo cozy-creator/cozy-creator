@@ -388,7 +388,7 @@ pub(crate) async fn load_full_res_edit_snapback_source(
 /// A finished picture without any change looks like a fault (cr-771). A crop may have been all that was asked for.
 fn say_if_idle(req: &mut strassen::prelude::Request<'_>, kept: &Kept, edit_frame: Option<EditFrame>) {
     if kept.skipped.as_deref() == Some(NEXT_TO_NOTHING) && edit_frame.is_none_or(|frame| frame.is_identity()) {
-        req.warn("prompt", "The picture looks almost the same as before. If you wanted more, try other words or another seed.");
+        req.warn("prompt", "The picture looks almost the same as before. If you wanted more, turn on \"Enhanced prompt\" if it's off, or try other words or another seed.");
     }
 }
 

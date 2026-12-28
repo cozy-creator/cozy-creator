@@ -31,7 +31,7 @@ use crate::{MediaError, Result};
 
 /// [`Kept::skipped`] where the model did nearly nothing of what was asked.
 pub const NEXT_TO_NOTHING: &str = "the model changed next to nothing";
-/// The whole moved by less, which hardly anybody sees side by side. Klein moves a picture by 1 to 2 when it does nothing (cr-771).
+/// The whole moved by less, which hardly anybody sees side by side. The unchanged pictures of cr-771 had moved by 1 to 2.
 const NOTHING_DELTA_E: f32 = 2.3;
 
 /// Maximum relative aspect-ratio difference before framing counts as changed (`keep.py::RATIO_TOLERANCE`).
@@ -2155,7 +2155,7 @@ fn handed_back(own: &[f32], made: &[f32], h: usize, w: usize, line: [[f32; 2]; 3
     if h.min(w) < PATCH {
         return Ok(false);
     }
-    // How far the mean colour of squares so wide may be off. Klein's unchanged pictures reach 14, 6 and 4 (cr-771): a model's own noise averages out.
+    // How far the mean colour of squares so wide may be off. The unchanged pictures of cr-771 reach 14, 6 and 4: such noise averages out.
     for (side, most) in [(4, OWN_COLOUR_DELTA_E), (h.max(w) / 32, 7.0), (h.max(w) / 16, 5.0)] {
         let side = side.clamp(1, h.min(w));
         let mean = |v: &[f32], y: usize, x: usize| {
