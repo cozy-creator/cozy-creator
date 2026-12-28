@@ -90,6 +90,8 @@ export function isHiddenInferableField(field: ToolField): boolean {
   return Boolean(field.hidden && field.inferable)
 }
 
+const LENGTH = /^duration(_s)?$/
+
 /** What the box, else its tool, has for a hidden field that Qwen4 chooses otherwise; undefined for a field it doesn't have. */
 function unwritten(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, name: string): unknown {
   const field = fields.find((field) => field.field === name)
@@ -100,7 +102,8 @@ function unwritten(fields: readonly ToolField[], values: Readonly<Record<string,
  *  the tool hides nothing. */
 export function madeAsWritten(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>): string {
   const of = (name: string) => unwritten(fields, values, name)
-  const [length, kind, sound, source] = [of("duration_s") ?? of("duration"), of("edit"), of("generate_audio"), of("hear_source_audio")]
+  // Shots on a timeline have lengths of their own.
+  const [length, kind, sound, source] = [values.video_timeline ? undefined : of("duration_s") ?? of("duration"), of("edit"), of("generate_audio"), of("hear_source_audio")]
   return [
     typeof kind === "string" ? formatEditMode(kind) : "",
     typeof length === "number" ? `${formatNumber(length)} s long` : "",
@@ -110,8 +113,8 @@ export function madeAsWritten(fields: readonly ToolField[], values: Readonly<Rec
 
 /** The length in seconds that the box's time is reckoned for while Qwen4 hasn't chosen one; undefined once it has, or somebody else did. */
 export function lengthNotChosen(fields: readonly ToolField[], values: Readonly<Record<string, unknown>>, chosen: unknown): number | undefined {
-  const name = fields.find((field) => /^duration(_s)?$/.test(field.field) && isHiddenInferableField(field))?.field
-  if (!name || typeof values[name] === "number" || (isPlainObject(chosen) && typeof chosen[name] === "number")) return undefined
+  const name = fields.find((field) => LENGTH.test(field.field) && isHiddenInferableField(field))?.field
+  if (!name || values.video_timeline || typeof values[name] === "number" || (isPlainObject(chosen) && typeof chosen[name] === "number")) return undefined
   const length = unwritten(fields, values, name)
   return typeof length === "number" ? length : undefined
 }
@@ -162,8 +165,9 @@ export function collectHiddenInferableOverrides(
   fields: readonly ToolField[],
   values: Readonly<Record<string, unknown>>,
 ): InferredParamChip[] {
+  // A length that was set counts where nobody chooses one, too: an edit is as long as its clip otherwise.
   const hiddenInferable = fields
-    .filter(isHiddenInferableField)
+    .filter((field) => isHiddenInferableField(field) || (field.hidden && LENGTH.test(field.field)))
     .sort((a, b) => compareParamKeys(a.field, b.field))
   const overrides: InferredParamChip[] = []
   for (const field of hiddenInferable) {

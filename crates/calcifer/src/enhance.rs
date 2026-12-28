@@ -2259,7 +2259,7 @@ mod tests {
             gen_15_muted.cache_key("minimax-h3/generate", &EnhancerMode::Qwen4, "g")
         );
 
-        // 3. Unset `minimax-h3/edit` omits inferable `edit_mode`/`duration_s`/`generate_audio`/`hear_source_audio`;
+        // 3. Unset `minimax-h3/edit` omits inferable `edit_mode`/`generate_audio`/`hear_source_audio`, and has no length to say;
         //    explicit `edit` populates `edit_mode` and removes `edit` from `inferable_params`.
         let edit_payload: Map<String, Value> = serde_json::from_value(json!({
             "plate": "sha256:cccc",

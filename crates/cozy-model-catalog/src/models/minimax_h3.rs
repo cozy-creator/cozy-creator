@@ -628,7 +628,8 @@ pub struct EditInput {
     pub generate_audio: bool,
     #[cozy(staged_media(audio, image, video), default, type_json = H3_PROMPT_TYPE_JSON)]
     pub prompt: PromptInput,
-    #[cozy(range(5.0..=15.0), alias = "duration", hidden, inferable, extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
+    // Unset, it's as long as its clip. Not `inferable`: nobody tells the rewriter how long that is, and a shorter guess loses the rest (cl-1844).
+    #[cozy(range(5.0..=15.0), alias = "duration", hidden, extra_json = "{\"step\":1,\"unit\":\"s\"}", type_json = OPT_FLOAT_TYPE_JSON)]
     pub duration_s: Option<f64>,
     #[cozy(default = true)]
     pub turbo: bool,

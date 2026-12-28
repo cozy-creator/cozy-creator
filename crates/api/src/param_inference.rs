@@ -833,7 +833,7 @@ mod tests {
             ["duration_s", "aspect_ratio", "hear_source_audio", "generate_audio", "carried_frames"]
         );
 
-        // Built-in MiniMax-H3 `edit` offers hidden inferable params (`edit`, audio flags, `duration_s`).
+        // Built-in MiniMax-H3 `edit` offers its kind and the audio flags, never its length: that's its clip's.
         let edit = crate::builtins::find("minimax-h3")
             .unwrap()
             .interface()
@@ -843,11 +843,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person"})),
-            ["edit", "hear_source_audio", "generate_audio", "duration_s"]
+            ["edit", "hear_source_audio", "generate_audio"]
         );
         assert_eq!(
             offered(&edit, json!({"plate": "sha256:bb", "prompt": "swap the person", "edit": "character_swap"})),
-            ["hear_source_audio", "generate_audio", "duration_s"]
+            ["hear_source_audio", "generate_audio"]
         );
 
         // A rewrite is sent while all it chose may still be chosen.

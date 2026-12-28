@@ -6029,8 +6029,8 @@ mod tests {
             BTreeMap::from([("generate_audio".into(), json!(false))])
         );
 
-        // Built-in MiniMax-H3 `edit` applies hidden inferable `edit`, audio flags, and `duration_s`,
-        // while rejecting non-inferable `composite` / `turbo` / `quality` and honoring explicit `edit`.
+        // Built-in MiniMax-H3 `edit` applies hidden inferable `edit` and audio flags, while rejecting non-inferable
+        // `composite` / `turbo` / `quality` and honoring explicit `edit`. It's as long as its clip, whatever a rewriter says.
         let h3_edit_inferred = json!({
             "edit": "head_swap",
             "duration_s": 9.0,
@@ -6046,17 +6046,15 @@ mod tests {
             h3_edit_inferred.clone(),
         );
         assert_eq!(h3_edit_unset.payload["edit"], json!("head_swap"));
-        assert_eq!(h3_edit_unset.payload["duration_s"], json!(9.0));
         assert_eq!(h3_edit_unset.payload["hear_source_audio"], json!(false));
         assert_eq!(h3_edit_unset.payload["generate_audio"], json!(true));
-        for non_inferable in ["composite", "turbo", "quality"] {
+        for non_inferable in ["composite", "turbo", "quality", "duration_s"] {
             assert!(!h3_edit_unset.payload.contains_key(non_inferable), "non-inferable {non_inferable} must never be applied");
         }
         assert_eq!(
             h3_edit_unset.inferred_params,
             BTreeMap::from([
                 ("edit".into(), json!("head_swap")),
-                ("duration_s".into(), json!(9.0)),
                 ("hear_source_audio".into(), json!(false)),
                 ("generate_audio".into(), json!(true)),
             ])
@@ -6068,6 +6066,7 @@ mod tests {
         );
         assert_eq!(h3_edit_locked.payload["edit"], json!("character_swap"));
         assert!(!h3_edit_locked.inferred_params.contains_key("edit"));
+        assert!(!h3_edit_locked.payload.contains_key("duration_s"), "an interval of a video is sent with these fields too");
 
         // Non-inferable models (e.g. `qwen-image-2/image`) apply nothing from inferred_params.
         let every = json!({"duration_s": 15.0, "hear_source_audio": true, "generate_audio": false, "edit": "head_swap", "aspect_ratio": "16:9", "edit_frame.preserve_interior": true});

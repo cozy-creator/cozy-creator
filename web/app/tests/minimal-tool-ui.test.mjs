@@ -120,7 +120,7 @@ const H3_EDIT = {
     { field: "prompt", type: "prompt", label: "Prompt" },
     { field: "quality", type: "choice", label: "Quality", options: ["fast", "standard", "full"], default: "standard" },
     { field: "turbo", type: "toggle", label: "Turbo", default: true },
-    { field: "duration_s", type: "number", label: "Duration", hidden: true, inferable: true },
+    { field: "duration_s", type: "number", label: "Duration", hidden: true },
     { field: "generate_audio", type: "toggle", label: "Generate audio", hidden: true, inferable: true, default: false },
     { field: "hear_source_audio", type: "toggle", label: "Hear source audio", hidden: true, inferable: true, default: true },
     { field: "edit", type: "choice", label: "Edit mode", hidden: true, inferable: true, default: "vfx_edit" },
@@ -253,11 +253,14 @@ describe("cl-1844: legacy/CLI sticky hidden-inferable override detection", () =>
 
     // What a tool hides and Qwen4 chooses is what Calcifer says, for a tool of somebody's own too, and never by a field's name.
     const own = [
-      { field: "duration_s", type: "number", label: "Duration", hidden: true },
+      { field: "steps", type: "number", label: "Steps", hidden: true },
       { field: "motion_scale", type: "number", label: "Motion scale", hidden: true, inferable: true },
     ]
     assert.equal(isHiddenInferableField(own[0]), false)
-    assert.deepEqual(collectHiddenInferableOverrides(own, { duration_s: 5, motion_scale: 1.25 }).map((o) => o.label), ["Motion scale: 1.25"])
+    assert.deepEqual(collectHiddenInferableOverrides(own, { steps: 5, motion_scale: 1.25 }).map((o) => o.label), ["Motion scale: 1.25"])
+
+    // An edit's length isn't chosen by Qwen4, and one that was set is still said.
+    assert.deepEqual(collectHiddenInferableOverrides(H3_EDIT.fields, { duration_s: 8 }).map((o) => o.label), ["8 s"])
 
     // Visible duration_s (e.g. LTX 2.5 before Phase 2) never triggers the hidden override pill.
     assert.deepEqual(collectHiddenInferableOverrides(LTX_GENERATE.fields, { duration_s: 12 }), [])
@@ -701,6 +704,7 @@ describe("cl-1844: a prompt sent as it's written, and the time before a length i
     assert.equal(madeAsWritten(H3_GENERATE.fields, { duration_s: 12, generate_audio: false }), "12 s long, without sound")
     assert.equal(madeAsWritten(H3_EDIT.fields, {}), "VFX edit, with the source's sound")
     assert.equal(madeAsWritten(LTX_GENERATE.fields, {}), "")
+    assert.equal(madeAsWritten(H3_GENERATE.fields, { video_timeline: { version: 1 } }), "with sound")
   })
   it("names the length a time holds for until Qwen4 or somebody has chosen one", () => {
     assert.equal(lengthNotChosen(H3_GENERATE.fields, {}, undefined), 5)
@@ -709,5 +713,6 @@ describe("cl-1844: a prompt sent as it's written, and the time before a length i
     assert.equal(lengthNotChosen(H3_GENERATE.fields, { duration_s: 8 }, undefined), undefined)
     assert.equal(lengthNotChosen(H3_EDIT.fields, {}, undefined), undefined)
     assert.equal(lengthNotChosen(LTX_GENERATE.fields, {}, undefined), undefined)
+    assert.equal(lengthNotChosen(H3_GENERATE.fields, { video_timeline: { version: 1 } }, undefined), undefined)
   })
 })
