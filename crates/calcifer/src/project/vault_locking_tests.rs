@@ -1781,6 +1781,25 @@ async fn a_forced_lock_is_locking_until_its_view_is_gone() {
     assert_eq!(status(&vault.root).state, "locked");
 }
 
+/// A project that's let go of stops what goes on for it (cl-1833).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_let_go_of_stops_its_walk() {
+    let _serial = VAULT_TEST_SERIAL.lock().await;
+    for other in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let api = make_api(temp.path());
+        let vault = open_test_vault(&api, temp.path(), "let-go", "secret-passphrase-let-go");
+        clocks_off(&vault.root);
+        let open = tokio::task::block_in_place(|| api.projects.open(&api, &vault.root)).unwrap();
+        let goes_on = open.spawn(std::future::pending());
+        let (at, root) = (api.clone(), vault.root.clone());
+        if other { fs::rename(&vault.root, temp.path().join("elsewhere")).unwrap(); }
+        tokio::task::spawn_blocking(move || if other { assert!(end_if_gone(&at, &root)) } else { force_close(&at, &root, "a test") }).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(20), goes_on).await;
+        assert!(ended.is_ok_and(|ended| ended.is_err_and(|error| error.is_cancelled())), "{other}");
+    }
+}
+
 /// Which program holds a project is said where the lock was asked for, and in its status.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
