@@ -874,9 +874,7 @@ impl<'a> Binder<'a> {
                 self.bound.payload.insert(at.to_owned(), value);
             }
         }
-        if self.bound.inferred_params.values().any(Chosen::keeps_size) {
-            self.bound.payload.insert(api::param_inference::KEEP_SIZE.to_owned(), json!(true));
-        }
+        api::param_inference::set_keep_size(&mut self.bound.payload, &mut self.bound.inferred_params);
         self.bind_inline()?;
         if let Some(value) = self.bound.payload.get_mut(EDIT_FRAME_FIELD) {
             if !value.is_null() {
@@ -5913,7 +5911,9 @@ mod tests {
         let kept = json!({"megapixels": {"value": 1.98, "said": "same size", "original": [1920, 1080]}});
         let sent = bound(image, json!({"prompt": "Make it snow in <edit:src>"}), kept.clone()).payload;
         assert_eq!((&sent["megapixels"], &sent["keep_size"]), (&json!(1.98), &json!(true)));
-        assert!(!bound(image, json!({"prompt": "Make it snow in <edit:src>", "megapixels": 4}), kept).payload.contains_key("keep_size"));
+        assert!(!bound(image, json!({"prompt": "Make it snow in <edit:src>", "megapixels": 4}), kept.clone()).payload.contains_key("keep_size"));
+        let square = bound(image, json!({"prompt": "Make it snow in <edit:src>", "aspect_ratio": "1:1"}), kept);
+        assert_eq!((square.payload.contains_key("keep_size"), square.inferred_params["megapixels"].original), (false, None));
         // What a person set stays, and so does the shape of an `edit_frame`.
         let set = bound(image, json!({"prompt": "wide sunset", "aspect_ratio": "1:1"}), inferred.clone());
         assert_eq!(set.payload["aspect_ratio"], json!("1:1"));

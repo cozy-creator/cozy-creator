@@ -32,7 +32,8 @@ impl KeptSize {
         }
         // A tenth more isn't worth another size. The model's own least is.
         let asked = Some(megapixels.min(makes.max_megapixels)).filter(|asked| *asked > area(source) * 1.1).unwrap_or(0.0);
-        let scale = (asked.max(makes.min_megapixels) / area(source)).sqrt().max(f64::from(makes.min_side) / f64::from(width.min(height))).max(1.0);
+        let scale = (asked.max(makes.min_megapixels) / area(source)).sqrt().max(f64::from(makes.min_side) / f64::from(width.min(height)));
+        let scale = scale.min(f64::from(makes.max_side) / f64::from(width.max(height))).max(1.0);
         let fits = |kept: &Self| area(kept.canvas) <= makes.max_megapixels && kept.canvas.0.max(kept.canvas.1) <= makes.max_side;
         let steps = |scale: f64, round: fn(f64) -> f64| {
             let step = |side: u32| (round(f64::from(side) * scale / f64::from(grid)) as u32).max(1) * grid;
@@ -150,6 +151,9 @@ mod tests {
 
         // 3.997 megapixels, and over 4 with a margin.
         assert_eq!(plan((2364, 1773), &KLEIN, 4.0, Fit::Margin), Some(((2352, 1760), (2352, 1760))));
+        // 16 megapixels would be 5461 pixels wide, over the longest side it makes.
+        let qwen = AspectGridSpec { grid: 32, min_side: 64, max_side: 4096, min_megapixels: 0.0, max_megapixels: 16.0, min_aspect: 0.0625, max_aspect: 16.0 };
+        assert_eq!(plan((1920, 1080), &qwen, 16.0, Fit::Stretch), Some(((1920, 1080), (4096, 2304))));
         // The nearest steps would be over the most it makes.
         assert_eq!(plan((1500, 950), &H3, 20.0, Fit::Stretch), Some(((1500, 950), (5728, 3616))));
 

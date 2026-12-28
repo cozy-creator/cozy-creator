@@ -244,11 +244,18 @@ test("size and shape are read from the words, and one click sets them aside", as
     await patch({ aspect_ratio: null })
 
     // An edit that keeps its size says which.
-    state.read = { megapixels: { value: 1.977539, said: "same size as the original", original: [1920, 1080] } }
+    const megapixels = { value: 1.977539, said: "same size as the original", original: [1920, 1080] }
+    state.read = { megapixels }
     await patch({ prompt: "Make it snow in <edit:Harbour>, same size as the original." })
     await drawer.getByRole("button", { name: "Refresh" }).click()
     await expect(read).toHaveText(["Same size as the original, 1920 × 1080"])
     await shots.snap(page, "original")
+    // With a shape beside it, it can't be the original's size any more: only the megapixels are left.
+    state.read = { aspect_ratio: { value: "4:3", said: "4:3" }, megapixels }
+    await patch({ prompt: "Make <edit:Harbour> 4:3, same size as the original." })
+    await drawer.getByRole("button", { name: "Refresh" }).click()
+    await expect(read).toHaveText(["4:3", "2 MP"])
+    await shots.snap(page, "shape-first")
     health.assertClean("at the end")
   } finally {
     await page.close()

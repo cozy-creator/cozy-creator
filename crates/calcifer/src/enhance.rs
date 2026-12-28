@@ -28,7 +28,7 @@ use ::api::{
     interface::{Callable, Interface, Type},
     machine::Priority,
     param_inference::{
-        Chosen, InferableParamSpec, KEEP_SIZE, collect_explicit_fields, collect_inferable_params, set_by_hand,
+        Chosen, InferableParamSpec, collect_explicit_fields, collect_inferable_params, set_by_hand, set_keep_size,
     },
 };
 use futures_util::{
@@ -1048,11 +1048,9 @@ pub(crate) fn apply_enhanced_prompt_to_payload(
 pub(crate) fn apply_read(payload: &mut Map<String, Value>, read: &BTreeMap<String, Chosen>, explicit: &BTreeSet<String>) -> BTreeMap<String, Chosen> {
     let framed = payload.get("edit_frame").is_some_and(|frame| !frame.is_null());
     let free = |name: &String, read: &Chosen| !read.value.is_null() && !explicit.contains(name) && !(framed && name == "aspect_ratio");
-    let applied: BTreeMap<_, _> = read.iter().filter(|(name, read)| free(name, read)).map(|(name, read)| (name.clone(), read.clone())).collect();
+    let mut applied: BTreeMap<_, _> = read.iter().filter(|(name, read)| free(name, read)).map(|(name, read)| (name.clone(), read.clone())).collect();
     payload.extend(applied.iter().map(|(name, read)| (name.clone(), read.value.clone())));
-    if applied.values().any(Chosen::keeps_size) {
-        payload.insert(KEEP_SIZE.into(), json!(true));
-    }
+    set_keep_size(payload, &mut applied);
     applied
 }
 
@@ -1885,8 +1883,21 @@ mod tests {
         // "Same size as the original" has the model keep it to the pixel.
         let original = Chosen { original: Some((1920, 1080)), ..read(json!(1.98), "same size") };
         payload.clear();
-        apply_read(&mut payload, &BTreeMap::from([("megapixels".into(), original)]), &BTreeSet::new());
+        apply_read(&mut payload, &BTreeMap::from([("megapixels".into(), original.clone())]), &BTreeSet::new());
         assert_eq!(json!(payload), json!({"megapixels": 1.98, "keep_size": true}));
+        // A shape goes first, read or set by hand, and so does a moved frame: then it's only the megapixels, and nothing says otherwise.
+        let size = || ("megapixels".to_owned(), original.clone());
+        for (set, read, said) in [
+            (json!({}), BTreeMap::from([size(), ("aspect_ratio".to_owned(), read(json!("16:9"), "16:9"))]), "From your words: 16:9, 2 MP."),
+            (json!({"aspect_ratio": "16:9"}), BTreeMap::from([size()]), "From your words: 2 MP."),
+            (json!({"edit_frame": {"x": 0.1, "y": 0.0, "w": 0.5, "h": 1.0}}), BTreeMap::from([size()]), "From your words: 2 MP."),
+            (json!({"edit_frame": {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}}), BTreeMap::from([size()]), "From your words: same size as the original, 1920 × 1080."),
+        ] {
+            let mut payload = set.as_object().unwrap().clone();
+            let by_hand = payload.keys().cloned().collect();
+            let applied = apply_read(&mut payload, &read, &by_hand);
+            assert_eq!((::api::param_inference::chosen_words(&applied).as_str(), payload.contains_key("keep_size")), (said, said.contains("same size")), "{set}");
+        }
     }
 
     #[test]

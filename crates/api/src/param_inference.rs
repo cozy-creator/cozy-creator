@@ -198,8 +198,21 @@ impl<'de> Deserialize<'de> for Chosen {
 
 impl Chosen {
     /// Whether the result is to be as large as the edited picture, and the model can do that.
-    pub fn keeps_size(&self) -> bool {
+    fn keeps_size(&self) -> bool {
         self.original.is_some() && !self.nearest
+    }
+}
+
+/// Has `payload` keep the edited picture's size where one of `read`, which are set on it, asks for that. A shape of the payload's own, by a
+/// ratio or a moved frame, goes first: then only the megapixels are left of it.
+pub fn set_keep_size(payload: &mut Map<String, Value>, read: &mut BTreeMap<String, Chosen>) {
+    let set = |field: &str| payload.get(field).filter(|value| !value.is_null());
+    let moved = |frame: &Value| [("x", 0.0), ("y", 0.0), ("w", 1.0), ("h", 1.0)].iter().any(|(side, whole)| (frame[side].as_f64().unwrap_or(*whole) - whole).abs() > 1e-6);
+    if set("aspect_ratio").is_some() || set("edit_frame").is_some_and(moved) {
+        read.values_mut().for_each(|read| read.original = None);
+    }
+    if read.values().any(Chosen::keeps_size) {
+        payload.insert(KEEP_SIZE.to_owned(), json!(true));
     }
 }
 
@@ -876,7 +889,7 @@ mod tests {
         // As large as the original is its own size, and said as that.
         let kept = settled(image, "megapixels", json!(ORIGINAL), "same size", "Make it snow, same size").unwrap();
         assert_eq!((kept.original, kept.nearest), (Some((1920, 1080)), false));
-        let said = |read: Chosen| chosen_words(&BTreeMap::from([("aspect_ratio".to_owned(), Chosen::default()), ("megapixels".to_owned(), read)]));
+        let said = |read: Chosen| chosen_words(&BTreeMap::from([("megapixels".to_owned(), read)]));
         assert_eq!(said(kept.clone()), "From your words: same size as the original, 1920 × 1080.");
         let larger = settled("minimax-h3-image/generate", "megapixels", json!(ORIGINAL), "same size", "Make it snow, same size").unwrap();
         assert_eq!((larger.value.as_f64(), larger.nearest), (Some(4.0), false), "it's made larger, then smaller again");

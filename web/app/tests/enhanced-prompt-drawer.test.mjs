@@ -226,4 +226,17 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       undefined,
     )
   })
+
+  it("promises the original's size only where no shape or moved frame goes before it", async () => {
+    const { readOf, readWords } = await import("../src/canvas/readWords.ts")
+    const fields = [{ field: "aspect_ratio", type: "shape", inferable: true }, { field: "megapixels", type: "float", inferable: true, max: 16 }]
+    const size = { value: 1.19, said: "same size", original: [1365, 911] }
+    const says = (read, set = {}) => readOf({ inferred_params: read }, fields, (field) => set[field]).map(readWords)
+    const frame = (w) => ({ edit_frame: { x: 0, y: 0, w, h: 1 } })
+    assert.deepEqual(says({ megapixels: size }), ["Same size as the original, 1365 × 911"])
+    assert.deepEqual(says({ megapixels: size }, frame(1)), ["Same size as the original, 1365 × 911"])
+    assert.deepEqual(says({ aspect_ratio: { value: "16:9", said: "16:9" }, megapixels: size }), ["16:9", "1.19 MP"])
+    assert.deepEqual(says({ aspect_ratio: { value: null }, megapixels: size }, { aspect_ratio: "16:9" }), ["1.19 MP"])
+    assert.deepEqual(says({ megapixels: size }, frame(0.5)), ["1.19 MP"])
+  })
 })

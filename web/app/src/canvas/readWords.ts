@@ -1,4 +1,5 @@
 import { type ChosenSetting, STANDARD_RATIOS, type ToolField } from "../api/calcifer"
+import { isIdentityCrop, parseEditFrame } from "./cropMath"
 import { ratioWords } from "./ratios"
 import { ratioOf } from "./shown"
 
@@ -14,11 +15,14 @@ const size = (value: unknown) => {
   return `${whole && Math.abs(Number(value) - whole) < 0.1 ? whole : Math.round(Number(value) * 100) / 100} MP`
 }
 
-/** The settings that `rewrite` read from the words, of those `fields` a rewriter may read. */
+/** The settings that `rewrite` read from the words, of those `fields` a rewriter may read. A shape or a moved frame goes before the original's
+ * size, so with one of them only its megapixels are left. */
 export function readOf(rewrite: { inferred_params?: Record<string, ChosenSetting> } | undefined, fields: readonly ToolField[], valueOf: (field: string) => unknown): Read[] {
+  const frame = parseEditFrame(valueOf("edit_frame"))
+  const shaped = (frame && !isIdentityCrop(frame)) || fields.some((held) => held.type === "shape" && (valueOf(held.field) ?? rewrite?.inferred_params?.[held.field]?.value))
   return Object.entries(rewrite?.inferred_params ?? {}).flatMap(([name, read]) => {
     const field = fields.find((held) => held.field === name && held.inferable)
-    return field && read.value !== null ? [{ ...read, field, byHand: valueOf(name) ?? undefined }] : []
+    return field && read.value !== null ? [{ ...read, original: shaped ? undefined : read.original, field, byHand: valueOf(name) ?? undefined }] : []
   })
 }
 
