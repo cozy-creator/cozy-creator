@@ -506,15 +506,6 @@ pub(super) fn named_by_chats(folder: &Folder) -> Vec<String> {
     named
 }
 
-/// Stable node-local history scope keyed by immutable `Boxed.id`, matching `cl-1842`.
-pub(super) fn node_scope(id: &str, name: &str) -> String {
-    if !id.is_empty() {
-        format!("node:{id}")
-    } else {
-        format!("node_name:{}", name_key(name))
-    }
-}
-
 /// Snapshot of one history entry scoped to a specific video node (used by `director_sync` for
 /// `cl-1842` user-edit & undo awareness without leaking `"canvas"` or other nodes' edits).
 #[derive(Clone, Debug)]
