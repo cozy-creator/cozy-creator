@@ -220,8 +220,15 @@ fn still_counts(record: &CacheRecord) -> bool {
     record.status == "ok" && record.output_blob.is_some() && super::words::all_new(record) && (record.gpu_memory_limit.is_none() || record.metadata.contains_key("low_memory_tries"))
 }
 
-/// The try that finished fastest, or the first one if none did, as that's how ComfyUI comes.
-fn best_try(tries: Vec<(&str, ComfyCellOutput)>) -> (&str, ComfyCellOutput) {
+/// A try's status if it says nothing about ComfyUI: something else was on the GPU, or a text came from the cache.
+const SPOILED: &str = "spoiled";
+
+/// The try that finished fastest, or the first one if none did, as that's how ComfyUI comes. A spoiled one goes before all others, as it could
+/// have been the fastest: then the case has no time.
+fn best_try(mut tries: Vec<(&str, ComfyCellOutput)>) -> (&str, ComfyCellOutput) {
+    if let Some(spoiled) = tries.iter().position(|(_, output)| output.status == SPOILED) {
+        return tries.swap_remove(spoiled);
+    }
     let time = |output: &ComfyCellOutput| (output.status == "ok").then(|| output.warm_median_s.or(output.cold_s)).flatten().unwrap_or(f64::INFINITY);
     tries.into_iter().reduce(|best, next| if time(&next.1) < time(&best.1) { next } else { best }).unwrap_or_default()
 }
@@ -711,6 +718,7 @@ impl ComfyRunner {
                 "ref_paths": remote_ref_paths,
                 "gpu_sku": gpu_norm,
                 "gpu_memory_limit": self.gpu_memory_limit,
+                "idle_gpu_max_mib": IDLE_GPU_MAX_USED_MIB,
             });
 
             let job_slug = format!("{}_{}", shell_safe(&model.id), shell_safe(&case.id));
@@ -738,7 +746,11 @@ impl ComfyRunner {
                 );
             }
             let short = parsed.status == "oom" || parsed.error.as_deref().is_some_and(|error| is_oom_text(&error.to_ascii_lowercase()));
+            let spoiled = parsed.status == SPOILED;
             tries.push((tier_flag, parsed));
+            if spoiled {
+                break;
+            }
             // Under a limit all are tried, as the first that finishes may be the slowest.
             if self.gpu_memory_limit.is_none() && (works || !short) {
                 break;
@@ -1368,6 +1380,10 @@ def gpu_processes() -> dict:
     return {pid.strip(): float(mib) if mib.strip().isdigit() else 0.0 for pid, mib in rows}
 
 
+class Spoiled(RuntimeError):
+    """This run says nothing about how fast ComfyUI is."""
+
+
 # Cozy's own executor may stay on the GPU, idle and with little memory.
 IDLE = gpu_processes()
 
@@ -1405,6 +1421,7 @@ class NvmlPeak:
         self.interval = interval
         self.peak_mib = 0.0
         self.shared = False
+        self.seen = False
         self._stop = threading.Event()
         self._t = threading.Thread(target=self._run, daemon=True)
 
@@ -1421,7 +1438,9 @@ class NvmlPeak:
             try:
                 self.peak_mib = max(self.peak_mib, used_mib())
                 now = gpu_processes()
-                self.shared |= len(now.keys() - IDLE.keys()) > 1 + RestOfTheGpu.processes or any(now.get(pid, 0.0) > mib + 64 for pid, mib in IDLE.items())
+                new = len(now.keys() - IDLE.keys())
+                self.seen |= new > RestOfTheGpu.processes
+                self.shared |= new > 1 + RestOfTheGpu.processes or any(now.get(pid, 0.0) > mib + 64 for pid, mib in IDLE.items())
             except Exception:
                 pass
             self._stop.wait(self.interval)
@@ -1584,7 +1603,7 @@ class ComfyServer:
             peak_mib = mon.stop()
             ws.close()
             if mon.shared:
-                raise RuntimeError("something else ran on the GPU meanwhile, so this time doesn't count")
+                raise Spoiled("something else ran on the GPU meanwhile, so this time doesn't count")
 
             # Locate the rendered output artifact via /history/<pid> or prefix glob.
             out_path = None
@@ -1619,18 +1638,21 @@ class ComfyServer:
 
             return {
                 "e2e_s": e2e_s,
+                "alone_on_gpu": mon.seen or None,
                 "peak_vram_mib": peak_mib,
                 "stages_s": stages,
                 "steps_ms": steps_ms,
                 "output_path": str(out_path),
             }
-        except Exception:
+        except Exception as exc:
             mon.stop()
+            if mon.shared and not isinstance(exc, Spoiled):
+                exc = Spoiled(f"something else ran on the GPU as ComfyUI failed: {exc}")
             try:
                 ws.close()
             except Exception:
                 pass
-            raise
+            raise exc
 
 
 def render_graph(tmpl: dict, vals: dict) -> dict:
@@ -1735,8 +1757,8 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
             last_stages = res.get("stages_s") or {}
             last_steps = res.get("steps_ms") or []
             if encoder not in last_stages:
-                raise RuntimeError(f"ComfyUI had the text of `{tier}` in its cache, so its time doesn't count")
-            pictures.append(dict(picture, e2e_s=res["e2e_s"], text_encoded_s=last_stages[encoder]))
+                raise Spoiled(f"ComfyUI had the text of `{tier}` in its cache, so its time doesn't count")
+            pictures.append(dict(picture, e2e_s=res["e2e_s"], alone_on_gpu=res["alone_on_gpu"], text_encoded_s=last_stages[encoder]))
     finally:
         srv.stop()
     return {
@@ -1753,6 +1775,8 @@ def run_server_model(model: str, graph_key: str, flags: list[str], base_vals: di
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    if sum(IDLE.values()) > JOB["idle_gpu_max_mib"]:
+        raise Spoiled(f"something else is on the GPU already, with MiB by process: {IDLE}")
     model = JOB["model"]
     flags = list(JOB.get("flags") or [])
     w = int(JOB.get("width") or 1024)
@@ -1814,7 +1838,7 @@ if __name__ == "__main__":
         sys.stderr.write(tb + "\n")
         sys.stderr.flush()
         lower = tb.lower()
-        st = "oom" if any(short in lower for short in ("out of memory", "cudaerrormemoryallocation", "vram grow failed")) else "error"
+        st = "spoiled" if isinstance(exc, Spoiled) else "oom" if any(short in lower for short in ("out of memory", "cudaerrormemoryallocation", "vram grow failed")) else "error"
         emit({
             "status": st,
             "error": tb,
@@ -2068,6 +2092,9 @@ mod tests {
         let [as_it_comes, estimates, novram] = LOW_MEMORY_TRIES;
         let slow_first = vec![(as_it_comes, ended("ok", Some(90.0), None)), (estimates, ended("oom", None, Some("CUDA out of memory"))), (novram, ended("ok", Some(60.0), None))];
         assert_eq!(best_try(slow_first).0, novram);
+        let spoiled_first = vec![(as_it_comes, ended(SPOILED, None, Some("something else ran on the GPU"))), (novram, ended("ok", Some(23.9), None))];
+        assert_eq!(best_try(spoiled_first).1.status, SPOILED);
+        assert!(COMFY_REMOTE_DRIVER_SRC.contains(&format!("st = \"{SPOILED}\" if")));
         let none = vec![(as_it_comes, ended("oom", None, Some("first"))), (novram, ended("oom", None, Some("last")))];
         assert_eq!(best_try(none).1.error.as_deref(), Some("first"));
         assert_eq!(outcome(novram, &ended("oom", None, Some("Traceback\nRuntimeError: VRAM grow failed: 404404224 bytes\n")))["error"], "RuntimeError: VRAM grow failed: 404404224 bytes");

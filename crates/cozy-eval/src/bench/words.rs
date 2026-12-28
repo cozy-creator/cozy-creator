@@ -56,12 +56,25 @@ pub(super) fn of_run(prompt: &str, nth: usize) -> String {
     if nth == 0 {
         return prompt.to_owned();
     }
-    // Ideogram's captions are JSON and have to stay that: there it's the first value that begins with them.
-    let at = match serde_json::from_str(prompt) {
-        Ok(Value::Object(_)) => prompt.find(':').and_then(|colon| Some(colon + prompt[colon..].find('"')? + 1)).unwrap_or(0),
-        _ => 0,
-    };
+    // Ideogram's captions are JSON and have to stay that: there it's the first text that begins with them.
+    let at = if matches!(serde_json::from_str(prompt), Ok(Value::Object(_))) { first_text(prompt).unwrap_or(0) } else { 0 };
     format!("{}Take {}: {}", &prompt[..at], nth + 1, &prompt[at..])
+}
+
+/// Where the first text begins that isn't a key, in `json` that is known to be right.
+fn first_text(json: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let start = at + json[at..].find('"')? + 1;
+        let mut end = start;
+        while json.as_bytes()[end] != b'"' {
+            end += if json.as_bytes()[end] == b'\\' { 2 } else { 1 };
+        }
+        at = end + 1;
+        if !json[at..].trim_start().starts_with(':') {
+            return Some(start);
+        }
+    }
 }
 
 /// Whether each timed run of a row encoded a text of its own. Until 28 December 2026 the warm ones had the first one's.
@@ -94,6 +107,8 @@ mod tests {
         let caption = r#"{"high_level_description": "a \"red\" fox", "compositional_deconstruction": {"background": "snow"}}"#;
         let new: Value = serde_json::from_str(&of_run(caption, 1)).unwrap();
         assert_eq!((&new["high_level_description"], &new["compositional_deconstruction"]["background"]), (&json!("Take 2: a \"red\" fox"), &json!("snow")));
+        let edit: Value = serde_json::from_str(&of_run(r#"{"instruction_caption": {"high \"level\"" : "a red scarf"}}"#, 1)).unwrap();
+        assert_eq!(edit, json!({"instruction_caption": {"high \"level\"": "Take 2: a red scarf"}}));
     }
 
     #[test]
