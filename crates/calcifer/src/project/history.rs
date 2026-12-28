@@ -14,7 +14,7 @@
 //! count on from the same one, so a merged history has numbers twice.
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
 };
 
@@ -553,6 +553,8 @@ struct Walked<'a> {
     boxes: BTreeMap<String, Option<Boxed>>,
     /// By the name of each box that a change was to bring back, whether the last one did.
     back: BTreeMap<String, bool>,
+    /// Boxes whose creation (`Asset { before: None, after: Some(_) }`) stayed on `Way::Back`.
+    stayed_added: BTreeSet<String>,
 }
 
 impl Walked<'_> {
@@ -567,6 +569,12 @@ impl Walked<'_> {
             && way.ends(before, after).0.is_none()
         {
             self.back.insert(key.clone(), went);
+        }
+        if way == Way::Back
+            && !went
+            && matches!(change, Change::Asset { before: None, after: Some(_), .. })
+        {
+            self.stayed_added.insert(key.clone());
         }
         match change {
             Change::Asset { before, after, .. } if went => drop(self.boxes.insert(key, way.ends(before, after).1.clone())),
@@ -846,7 +854,12 @@ impl<'a> Now<'a> {
             }
         };
         let (mut left, mut rest, mut why) = (entry.clone(), vec![], vec![]);
-        let mut walked = Walked { written: &self.written, boxes: BTreeMap::new(), back: BTreeMap::new() };
+        let mut walked = Walked {
+            written: &self.written,
+            boxes: BTreeMap::new(),
+            back: BTreeMap::new(),
+            stayed_added: BTreeSet::new(),
+        };
         // In the order they're put back in, as `taken`.
         let turned = |changes: &mut Vec<Change>| if way == Way::Back { changes.reverse() };
         turned(&mut left.changes);
@@ -866,9 +879,80 @@ impl<'a> Now<'a> {
             }
             went
         });
+        if way == Way::Back && !walked.stayed_added.is_empty() {
+            left.changes.retain(|change| {
+                if let Change::Card { name, before: None, after: Some(_) } = change
+                    && walked.stayed_added.contains(&name_key(name))
+                {
+                    rest.push(change.clone());
+                    return false;
+                }
+                true
+            });
+        }
         turned(&mut left.changes);
         turned(&mut rest);
         (left, rest, why)
+    }
+
+    /// Whether `now` currently holds any takes on record (`versions`, `discarded`, `unread`) or
+    /// in flight (`pending` / queued `asks`).
+    fn box_has_takes(&self, now: &Boxed) -> bool {
+        let has_lock_takes = self
+            .folder
+            .reading_lock(|lock| {
+                lock.asset(&now.name).is_some_and(|held| {
+                    (held.id.is_empty() || now.id.is_empty() || held.id == now.id) && held.has_versions()
+                })
+            })
+            .unwrap_or(false);
+        if has_lock_takes {
+            return true;
+        }
+        let key = name_key(&now.name);
+        self.folder
+            .walk_now()
+            .map(|walk| {
+                walk.pending.values().any(|pending| {
+                    if !pending.box_id.is_empty() && !now.id.is_empty() {
+                        pending.box_id == now.id
+                    } else {
+                        name_key(&pending.asset) == key
+                    }
+                }) || walk
+                    .walk
+                    .asks
+                    .iter()
+                    .flat_map(|ask| &ask.takes)
+                    .any(|take| name_key(&take.asset) == key)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Whether undoing `entry` on canvas would delete a newly created box that has since received
+    /// work (standing entries in its own node scope, takes on record or in flight, or modified
+    /// fields). Returns `"<Name> has changed since. Delete it instead."` when protected.
+    fn creation_protected(&self, entry: &Entry) -> Option<String> {
+        if entry.is_chats() {
+            return None;
+        }
+        for change in &entry.changes {
+            let Change::Asset { name, before: None, after: Some(was) } = change else { continue };
+            let Some(now) = self.written.get(name).filter(|now| was.id.is_empty() || was.id == now.id) else {
+                continue;
+            };
+            let scope = node_scope(&now.id, &now.name);
+            let legacy_scope = (!now.id.is_empty()).then(|| format!("node_name:{}", name_key(&now.name)));
+            let has_node_edits = self.entries.iter().any(|other| {
+                other.uid != entry.uid
+                    && other.undone.is_none()
+                    && (other.scope == scope || legacy_scope.as_deref() == Some(other.scope.as_str()))
+            });
+            if has_node_edits || self.box_has_takes(now) || !same_fields(was, now) {
+                return Some(format!("{} has changed since. Delete it instead.", now.name));
+            }
+        }
+        None
     }
 
     /// The boxes `entry` brings back going `way`, as the document has them: a deleted box stays in it, with what another computer wrote in it
@@ -907,11 +991,14 @@ impl<'a> Now<'a> {
     }
 
     /// What a step back takes with nothing named: the newest that stands (in `scope`, if given) and has something left to take back.
+    /// In `"canvas"` scope, a protected box creation stops the walk instead of being silently skipped.
     fn undo_head(&self, scope: Option<&str>) -> Option<&Entry> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|entry| scope.is_none_or(|s| entry.scope == s) && entry.undone.is_none() && self.takes(entry, Way::Back))
+        self.entries.iter().rev().find(|entry| {
+            scope.is_none_or(|s| entry.scope == s)
+                && entry.undone.is_none()
+                && (self.takes(entry, Way::Back)
+                    || (scope == Some(SCOPE_CANVAS) && self.creation_protected(entry).is_some()))
+        })
     }
 
     /// What a step forward takes with nothing named: the last undone (in `scope`, if given), unless an edit in the same scope came after it.
@@ -1460,6 +1547,12 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let mut entry = entry.clone();
         now.as_documented(&mut entry, way)?;
         let entry = &entry;
+        if way == Way::Back
+            && scope == Some(SCOPE_CANVAS)
+            && let Some(reason) = now.creation_protected(entry)
+        {
+            return Err(conflict(entry, &reason, way, false));
+        }
         let projected = now.resolved_for_node_scope(entry);
         let expected_changes = projected.as_ref().map(|e| &e.changes).unwrap_or(&entry.changes);
         let (left, rest, passed) = now.parted(entry, way);
@@ -1470,7 +1563,7 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             return Err(conflict(entry, passed.first().map_or("it changed since", String::as_str), way, !left.changes.is_empty()));
         }
         if left.changes.is_empty() {
-            return Ok((None, HistoryStepped { lost: passed, ..already(&now) }));
+            return Ok((None, vec![], HistoryStepped { lost: passed, ..already(&now) }));
         }
         // A step that only changed or emptied a text that stands against another's: that one is still told of.
         for change in &left.changes {
@@ -1486,9 +1579,11 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
             }
         }
         let bare = taken(&api, &project, &id, &left, way, follows).map_err(|Refusal(why)| why)?;
+        let moved_names = left.listed().names;
         // What it passed over isn't the entry's any more, so a step the other way doesn't look for it. A chat's still stands, as an entry
-        // of its own: it can go back once what came after it did.
-        let mut marked = left;
+        // of its own: it can go back once what came after it did. When the whole projected entry applied cleanly, keep the original
+        // un-projected `entry` so cross-box mentions aren't permanently rewritten if a later rename is undone.
+        let mut marked = if left.changes == *expected_changes && rest.is_empty() { entry.clone() } else { left };
         let mut stands = None;
         let mut except: Vec<String> = vec![];
         if entry.is_chats() && !rest.is_empty() {
@@ -1517,15 +1612,15 @@ async fn step(State(api): State<Arc<Api>>, Path(id): Path<String>, headers: Head
         let answer = HistoryStepped { entries: vec![marked.listed()], already: false, lost, undo, redo };
         // Its answer is kept with it, in its transaction (cl-885).
         super::keyed::answering(StatusCode::OK, &answer);
-        Ok((Some((stands, marked)), answer))
+        Ok((Some((stands, marked)), moved_names, answer))
     });
-    let (marked, answer) = stepped.map_err(Refusal)?;
+    let (marked, moved_names, answer) = stepped.map_err(Refusal)?;
     if let Some((stands, marked)) = marked {
         book.change(|entries| put_in(entries, stands.as_ref(), &marked));
         tell(&project.folder);
     }
     drop(walking);
-    for name in answer.entries.iter().flat_map(|entry| &entry.names) {
+    for name in &moved_names {
         project.walker.lock().expect("walker lock").moved(name);
     }
     super::draft_takes::boxes_moved(&project);
@@ -1624,6 +1719,7 @@ fn purged_boxes(folder: &Folder, entry: &Entry, way: Way) -> Result<Vec<Bare>, E
 
 fn conflict(entry: &Entry, what: &str, way: Way, in_part: bool) -> Error {
     let verb = way.verb();
+    let what = what.trim_end_matches('.');
     let error = Error::new(Kind::Conflict, "history_conflict", format!("Can't {verb} \"{}\": {what}.", entry.words)).next("cozy open");
     if in_part { error.remedy(format!("Undo the edits after it first, then {verb} this one again.")) } else { error }
 }

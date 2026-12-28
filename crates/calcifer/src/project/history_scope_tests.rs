@@ -64,6 +64,13 @@ impl Page {
     async fn step(&self, way: &str, body: Value) -> HistoryStepped {
         self.post_json(&format!("history/{way}"), body).await
     }
+
+    async fn step_raw(&self, way: &str, body: Value) -> (reqwest::StatusCode, Value) {
+        let resp = self.http.post(format!("{}/history/{way}", self.at)).json(&body).send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text })))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -467,11 +474,234 @@ async fn pre_rename_node_edits_undo_redo_across_renames_and_never_hit_reused_nam
     assert_eq!(text_of("FightScene"), "draft 1 <OtherRenamed>");
     assert_eq!(text_of("NodeA"), "new box untouched");
 
+    // 3b. Undo Focus draft 1, then undo Other -> OtherRenamed on canvas, then Redo Focus draft 1:
+    // must restore <Other>, NOT a stale <OtherRenamed> mention!
+    let u2_again = page.step("undo", json!({ "scope": scope_a })).await;
+    assert!(!u2_again.already);
+    assert_eq!(text_of("FightScene"), "");
+    // Undo NodeA creation (untouched? No, NodeA was edited! So undo Other -> OtherRenamed directly by entry id).
+    let canvas_hist = page.history(Some(SCOPE_CANVAS)).await;
+    let rename_other_id = canvas_hist
+        .entries
+        .iter()
+        .find(|e| e.words == "Renamed Other to OtherRenamed")
+        .unwrap()
+        .id
+        .clone();
+    let u_other = page.step("undo", json!({ "entry": rename_other_id, "scope": SCOPE_CANVAS })).await;
+    assert!(!u_other.already);
+    let r1_after_unrename = page.step("redo", json!({ "scope": scope_a })).await;
+    assert!(!r1_after_unrename.already);
+    assert_eq!(
+        text_of("FightScene"),
+        "draft 1 <Other>",
+        "re-projecting un-rewritten entry must restore <Other> after Other's rename is undone"
+    );
+
     // 4. Delete FightScene (idA): node:<idA> must report no undo head and NEVER touch the new NodeA!
     page.delete("assets/FightScene").await;
     let hist_deleted = page.history(Some(&scope_a)).await;
     assert_eq!(hist_deleted.undo, None, "deleted box's scope must never match a new box reusing its old name");
     assert_eq!(text_of("NodeA"), "new box untouched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_refuses_created_box_with_node_edits_without_skipping_older_canvas_entry() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+
+    let card_x = |name: &str| {
+        project
+            .folder
+            .canvas()
+            .unwrap()
+            .get(&name_key(name))
+            .map(|row| row.card.x)
+    };
+    let text_of = |name: &str| {
+        project
+            .folder
+            .written()
+            .unwrap()
+            .get(name)
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // Earlier canvas history: create NodeB and move it to x=320.
+    let _: AssetMade = page
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .await;
+    page.patch_json("canvas", json!({ "cards": { "NodeB": { "x": 320.0, "y": 50.0, "w": 240.0 } } })).await;
+
+    // Step 1: Create NodeA on canvas (paired Asset + Card), then edit NodeA in Focus.
+    let made_a: AssetMade = page
+        .post_json("assets", json!({ "name": "NodeA", "tool": "", "at": { "x": 500.0, "y": 80.0, "w": 240.0 } }))
+        .await;
+    let create_a_id = page.history(Some(SCOPE_CANVAS)).await.undo.unwrap();
+    let scope_a = format!("node:{}", made_a.id);
+
+    page.patch_json("assets/NodeA", json!({ "fields": { "text": "an hour of work" } })).await;
+    assert_eq!(text_of("NodeA"), "an hour of work");
+
+    // Step 2: Exit Focus — canvas undo_head MUST remain create_a_id (must NOT silently skip to NodeB's move).
+    let canvas_hist = page.history(Some(SCOPE_CANVAS)).await;
+    assert_eq!(
+        canvas_hist.undo.as_deref(),
+        Some(create_a_id.as_str()),
+        "undo_head(Some(\"canvas\")) must stop on protected creation instead of skipping to older canvas move"
+    );
+
+    // Unnamed canvas Undo must return 409 Conflict with reason, leaving NodeA, its card, and NodeB untouched.
+    let (status, body) = page.step_raw("undo", json!({ "scope": SCOPE_CANVAS })).await;
+    assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "history_conflict", "{body}");
+    assert!(
+        body["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+        "expected clear refusal message, got: {body}"
+    );
+    assert_eq!(text_of("NodeA"), "an hour of work");
+    assert_eq!(card_x("NodeA"), Some(500.0), "paired Change::Card must not undo and orphan NodeA off-canvas");
+    assert_eq!(card_x("NodeB"), Some(320.0), "older canvas move must not be silently undone");
+
+    // Named canvas Undo (exact payload sent by Web UI) must return the same 409 Conflict refusal.
+    let (status_named, body_named) = page
+        .step_raw("undo", json!({ "entry": create_a_id, "scope": SCOPE_CANVAS }))
+        .await;
+    assert_eq!(status_named, reqwest::StatusCode::CONFLICT, "{body_named}");
+    assert_eq!(body_named["code"], "history_conflict", "{body_named}");
+    assert!(
+        body_named["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+        "{body_named}"
+    );
+    assert_eq!(text_of("NodeA"), "an hour of work");
+    assert_eq!(card_x("NodeA"), Some(500.0));
+    assert_eq!(card_x("NodeB"), Some(320.0));
+
+    // Step 3: Moving another box on canvas still keeps NodeA safe; deleting NodeA is a reversible canvas entry.
+    page.patch_json("canvas", json!({ "cards": { "NodeB": { "x": 420.0, "y": 50.0, "w": 240.0 } } })).await;
+    page.delete("assets/NodeA").await;
+    assert!(project.folder.written().unwrap().get("NodeA").is_none());
+    let restored = page.step("undo", json!({ "scope": SCOPE_CANVAS })).await;
+    assert!(!restored.already);
+    assert_eq!(text_of("NodeA"), "an hour of work");
+
+    // Converse: undoing all node-local edits inside a created box restores clean canvas creation undo.
+    let made_c: AssetMade = page
+        .post_json("assets", json!({ "name": "NodeC", "tool": "", "at": { "x": 700.0, "y": 80.0, "w": 240.0 } }))
+        .await;
+    let scope_c = format!("node:{}", made_c.id);
+    page.patch_json("assets/NodeC", json!({ "fields": { "text": "temp draft" } })).await;
+    let (blocked_status, _) = page.step_raw("undo", json!({ "scope": SCOPE_CANVAS })).await;
+    assert_eq!(blocked_status, reqwest::StatusCode::CONFLICT);
+
+    let _ = page.step("undo", json!({ "scope": scope_c })).await;
+    let undone_c = page.step("undo", json!({ "scope": SCOPE_CANVAS })).await;
+    assert!(!undone_c.already);
+    assert!(project.folder.written().unwrap().get("NodeC").is_none());
+    assert_eq!(card_x("NodeC"), None);
+    assert_eq!(page.history(Some(&scope_a)).await.entries.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn canvas_undo_refuses_created_box_with_rendered_or_pending_take_and_no_field_edits() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, project, _) = plain_tests::stage(root.path()).await;
+    let page = Page::of(&api, &project.id).await;
+
+    let card_x = |name: &str| {
+        project
+            .folder
+            .canvas()
+            .unwrap()
+            .get(&name_key(name))
+            .map(|row| row.card.x)
+    };
+
+    // Earlier canvas move on NodeB.
+    let _: AssetMade = page
+        .post_json("assets", json!({ "name": "NodeB", "tool": "", "at": { "x": 100.0, "y": 50.0, "w": 240.0 } }))
+        .await;
+    page.patch_json("canvas", json!({ "cards": { "NodeB": { "x": 260.0, "y": 50.0, "w": 240.0 } } })).await;
+
+    // Create NodeA with NO subsequent field edits, then land a rendered take in lock.
+    let made_a: AssetMade = page
+        .post_json("assets", json!({ "name": "NodeA", "tool": "cozy/auto", "kind": "image", "at": { "x": 480.0, "y": 80.0, "w": 240.0 } }))
+        .await;
+    let create_a_id = page.history(Some(SCOPE_CANVAS)).await.undo.unwrap();
+    let scope_a = format!("node:{}", made_a.id);
+    assert!(page.history(Some(&scope_a)).await.entries.is_empty(), "precondition: zero field edits on NodeA");
+
+    project
+        .folder
+        .update_lock(|lock| {
+            let held = lock.asset_mut("NodeA", "image");
+            held.id = made_a.id.clone();
+            held.list(super::super::folder::Version {
+                id: "take-rendered-1".into(),
+                number: 1,
+                files: BTreeMap::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+
+    // Canvas undo_head must stop on create_a_id and refuse both unnamed and named Canvas Undo.
+    assert_eq!(page.history(Some(SCOPE_CANVAS)).await.undo.as_deref(), Some(create_a_id.as_str()));
+    for payload in [
+        json!({ "scope": SCOPE_CANVAS }),
+        json!({ "entry": create_a_id, "scope": SCOPE_CANVAS }),
+    ] {
+        let (status, body) = page.step_raw("undo", payload).await;
+        assert_eq!(status, reqwest::StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "history_conflict", "{body}");
+        assert!(
+            body["message"].as_str().unwrap_or_default().contains("NodeA has changed since. Delete it instead."),
+            "{body}"
+        );
+    }
+    assert!(project.folder.written().unwrap().get("NodeA").is_some());
+    assert_eq!(card_x("NodeA"), Some(480.0), "paired Change::Card must stay intact");
+    assert_eq!(card_x("NodeB"), Some(260.0), "must not skip past NodeA to undo NodeB's move");
+
+    // Also test a box with ONLY a pending take in flight (zero completed versions, zero field edits).
+    let made_p: AssetMade = page
+        .post_json("assets", json!({ "name": "NodePending", "tool": "cozy/auto", "kind": "image", "at": { "x": 760.0, "y": 80.0, "w": 240.0 } }))
+        .await;
+    let create_p_id = page.history(Some(SCOPE_CANVAS)).await.undo.unwrap();
+    project
+        .folder
+        .update_walk(|walk| {
+            walk.pending.insert(
+                "pending-key-1".into(),
+                super::super::folder::Pending {
+                    kind: "image".into(),
+                    job: "pending-key-1".into(),
+                    ask: "ask-1".into(),
+                    asset: "NodePending".into(),
+                    version: super::super::folder::Version { number: 1, ..Default::default() },
+                    run: 1,
+                    take: None,
+                    words: None,
+                    target: Default::default(),
+                    stopped: false,
+                    box_id: made_p.id.clone(),
+                },
+            );
+        })
+        .unwrap();
+    assert_eq!(page.history(Some(SCOPE_CANVAS)).await.undo.as_deref(), Some(create_p_id.as_str()));
+    let (status_p, body_p) = page.step_raw("undo", json!({ "scope": SCOPE_CANVAS })).await;
+    assert_eq!(status_p, reqwest::StatusCode::CONFLICT, "{body_p}");
+    assert!(
+        body_p["message"].as_str().unwrap_or_default().contains("NodePending has changed since. Delete it instead."),
+        "{body_p}"
+    );
+    assert!(project.folder.written().unwrap().get("NodePending").is_some());
+    assert_eq!(card_x("NodePending"), Some(760.0));
 }
 
 #[test]
