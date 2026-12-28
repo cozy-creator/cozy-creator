@@ -5227,11 +5227,13 @@ impl Pool {
         self.record_gpu_grant(engine, id, &grant);
 
         // On one GPU its worker has idle models give the run what it lacks and no more (`varena`'s `reclaim`, cr-745). They leave whole
-        // only once that wasn't enough for it, or on several GPUs, whose workers don't agree on what gives.
+        // only once that wasn't enough for it, on several GPUs, whose workers don't agree on what gives, or if the computer has no RAM
+        // left for the run's weights: what idle models keep there would slow down each of its steps.
+        let incoming = plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref());
         let target = if engine.get(id)?.needs_vram.is_some() {
             EvictTarget::All
-        } else if width > 1 {
-            EvictTarget::FitIncoming(plan_gpu_bytes_for_executor(plan, held.record.native_executor.as_ref()))
+        } else if width > 1 || varena::live_host_shortage(incoming) > 0 {
+            EvictTarget::FitIncoming(incoming)
         } else {
             EvictTarget::Shortfall(0)
         };
