@@ -361,7 +361,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     runtime: "strassen",
     output: "video",
     internal: false,
-    aliases: ["ltx-2-5", "ltx25"],
+    aliases: [],
   },
   "minimax-h3/edit": {
     target: "minimax-h3/edit",

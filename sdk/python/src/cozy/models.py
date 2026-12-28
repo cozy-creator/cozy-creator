@@ -384,7 +384,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "runtime": "strassen",
         "output": "video",
         "internal": False,
-        "aliases": ("ltx-2-5", "ltx25"),
+        "aliases": (),
     },
     MINIMAX_H3_EDIT: {
         "target": MINIMAX_H3_EDIT,

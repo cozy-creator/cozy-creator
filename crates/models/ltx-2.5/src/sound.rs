@@ -82,7 +82,7 @@ impl VoiceConfig {
         };
         let dilations: Vec<Vec<usize>> = serde_json::from_value(config[key("resnet_dilations")].clone()).map_err(|e| e.to_string())?;
         let (factors, lengths, kernels) = (list("upsample_factors")?, list("upsample_kernel_sizes")?, list("resnet_kernel_sizes")?);
-        if factors.len() != lengths.len() || dilations.len() != kernels.len() || dilations.windows(2).any(|pair| pair[0] != pair[1]) {
+        if factors.len() != lengths.len() || factors.iter().zip(&lengths).any(|(longer, kernel)| kernel < longer) || dilations.len() != kernels.len() || dilations.windows(2).any(|pair| pair[0] != pair[1]) {
             return Err("its stages don't fit each other".into());
         }
         Ok(Self { channels: number(config, &key("hidden_channels"))?, stages: factors.into_iter().zip(lengths).collect(), kernels, dilations: dilations.into_iter().next().unwrap_or_default() })

@@ -143,7 +143,11 @@ fn mount_plan(weights: &WeightSlots) -> EntrypointMountPlan {
         mount: Arc::new(|_, store, weights, configs, _| {
             let missing = || ModelError::Weights("LTX 2.5's checkpoint has no vocoder".into());
             let (checkpoint, _) = weights.checkpoint_and_component_by_leaf("model").or_else(|| weights.checkpoint_and_component_by_leaf("primary")).ok_or_else(missing)?;
-            let config = config(checkpoint.component(VOCODER).map_err(|_| missing())?);
+            let part = checkpoint.component(VOCODER).map_err(|_| missing())?;
+            if checkpoint.header().component_arch(VOCODER) != Some("cozy.ltx_2_5.vocoder/1") {
+                return Err(ModelError::Weights("the checkpoint's vocoder isn't LTX 2.5's".into()));
+            }
+            let config = config(part);
             let voice = |prefix| VoiceConfig::from_json(&config, prefix).map_err(ModelError::Weights);
             let voices = Voices { first: voice("")?, second: voice("bwe_")? };
             configs.insert(VOCODER.into(), serde_json::to_value(voices).map_err(|e| ModelError::Weights(e.to_string()))?);
