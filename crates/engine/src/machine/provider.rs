@@ -29,7 +29,7 @@ const CALL_BUDGET: Duration = Duration::from_secs(30);
 pub(crate) const CREDENTIAL_FD: i32 = 5;
 /// The provider keys a pod's environment carries.
 const KEYS: [&str; 2] = ["RUNPOD_API_KEY", "CONTAINER_API_KEY"];
-/// Files, under the machine root, a provider's tooling may copy the environment into for shells.
+/// Files, under `Grant::system_root`, a provider's tooling may copy the environment into for shells.
 const COPIES: &[&str] = &[
     "etc/rp_environment",
     "etc/environment",
@@ -426,4 +426,25 @@ async fn call(
         .map_err(io::Error::other)?
         .to_bytes();
     Ok((status, answer))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt as _};
+
+    #[test]
+    fn a_provider_s_lines_go_from_its_files_and_the_rest_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("etc/environment"), dir.path().join("etc/profile.d/pod.sh"));
+        fs::create_dir_all(two.parent().unwrap()).unwrap();
+        fs::write(&one, format!("LANG=C\n{}=k-123\nTZ=UTC\n", KEYS[0])).unwrap();
+        fs::write(&two, "export OTHER=k-123\nexport A=1\n").unwrap();
+        fs::set_permissions(&one, fs::Permissions::from_mode(0o640)).unwrap();
+        let changed: Vec<_> = copies(dir.path()).into_iter().filter(|file| scrub(file, &["k-123"]).unwrap()).collect();
+        assert_eq!(changed, [one.clone(), two.clone()]);
+        assert_eq!(fs::read_to_string(&one).unwrap(), "LANG=C\nTZ=UTC\n");
+        assert_eq!(fs::read_to_string(&two).unwrap(), "export A=1\n");
+        assert_eq!(fs::metadata(&one).unwrap().permissions().mode() & 0o777, 0o640);
+    }
 }

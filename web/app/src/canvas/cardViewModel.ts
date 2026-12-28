@@ -83,7 +83,6 @@ export type CardSurfaceMode =
     }
   | {
       readonly kind: "video_editing"
-      readonly showLeadIn: boolean
     }
   | {
       readonly kind: "video_playing"
@@ -136,7 +135,6 @@ export interface CardViewModel {
   readonly savedEditFrame: CropRect | null
   readonly savedFramePill: SavedFramePill | null
   readonly inFrameMode: InFrameMode
-  readonly showLeadIn: boolean
   readonly showCorner: boolean
   readonly showFocusActions: boolean
   readonly showToolLine: boolean
@@ -148,7 +146,6 @@ export interface CardViewModel {
   readonly showStandaloneSlowNotice: boolean
   readonly showUnder: boolean
   readonly showUnderBody: boolean
-  readonly showContinueFrom: boolean
   readonly showBar: boolean
   readonly showAssetEdit: boolean
   readonly showTakeName: boolean
@@ -338,7 +335,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
         }
       : null
 
-  const showLeadIn = Boolean(here && editing && view.ui.continuing)
   const showCorner = Boolean(drawn && asset && editing)
   const inFrameMode: InFrameMode = !here
     ? "none"
@@ -378,7 +374,7 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
   } else if (asset?.kind === "image") {
     surface = { kind: "image_viewing", isWatching }
   } else if (asset?.kind === "video" && editing) {
-    surface = { kind: "video_editing", showLeadIn }
+    surface = { kind: "video_editing" }
   } else if (asset?.kind === "video") {
     surface = { kind: "video_playing", plays, isWatching }
   } else if (asset?.kind === "text" && !asset.tool) {
@@ -435,7 +431,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     savedEditFrame,
     savedFramePill,
     inFrameMode,
-    showLeadIn,
     showCorner,
     showFocusActions: !cut,
     showToolLine: Boolean(here && !isCropping && asset?.tool && (isEditingWords || cut)),
@@ -447,7 +442,6 @@ export function deriveCardViewModel(input: CardViewModelInput): CardViewModel {
     showStandaloneSlowNotice: Boolean(here && !isCropping && asset && !under && view.ui.slowOpen),
     showUnder: Boolean(under && asset),
     showUnderBody: Boolean(asset && (asset.kind !== "text" || asset.tool)),
-    showContinueFrom: Boolean(editing && asset?.kind === "video" && !asset.timeline),
     showBar: Boolean(asset && asset.kind !== "image" && !editing),
     showAssetEdit: Boolean(
       !isWatching &&

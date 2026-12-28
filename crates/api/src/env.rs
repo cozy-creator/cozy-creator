@@ -116,6 +116,9 @@ const UNIX_DAEMON_ALLOWLIST: &[&str] = &[
     "DISPLAY",
     "WAYLAND_DISPLAY",
     "RUST_LOG",
+    // macOS's CoreFoundation sets it in every process that loads it, so also after `sanitize_daemon_process` cleared it: off this list,
+    // a daemon re-executed itself there without end and never started (cl-1849).
+    "__CF_USER_TEXT_ENCODING",
 ];
 
 /// OS-standard environment variables allowed inside Windows daemons (matched case-insensitively).

@@ -74,6 +74,8 @@ pub(crate) struct Grant {
     /// The pod's own provider credential, which ends it when the Hub cannot. Never read from the
     /// environment here: [`super::provider::ProviderSelf::take`] keeps it from everything else.
     pub provider: Option<super::provider::ProviderSelf>,
+    /// Where the provider's own files are looked for, wherever this machine keeps its: `/`, unless `machine.root` is set.
+    pub system_root: PathBuf,
     /// How long the machine stays with no job before it releases itself (a rental) or exits
     /// (this computer's): 15 minutes.
     pub idle_ms: i64,
@@ -127,16 +129,111 @@ pub(crate) fn remote_listen_host(configured_listen_host: Option<IpAddr>) -> IpAd
     configured_listen_host.unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
 }
 
+/// Fails unless `path` is a directory that this process can write to. Nothing is written on Unix.
+pub(crate) fn check_dir_writable(path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            format!("{} is not a directory", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let stat = rustix::fs::statvfs(path).map_err(io::Error::from)?;
+        if stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY) {
+            return Err(io::Error::from(rustix::io::Errno::ROFS));
+        }
+        rustix::fs::access(
+            path,
+            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+        )
+        .map_err(io::Error::from)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, `FILE_ATTRIBUTE_READONLY` on a directory is a shell customization hint rather
+        // than an access restriction; probe actual write permission via an auto-deleted temp file.
+        tempfile::tempfile_in(path).map(|_| ())
+    }
+}
+
+/// Walks up from `path` to its nearest existing ancestor, refusing to walk past dangling symlinks.
+fn nearest_existing_ancestor(path: &Path) -> io::Result<Option<&Path>> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // Follow the symlink: a dangling/inaccessible target fails closed instead of
+                    // walking past the symlink to a writable parent directory.
+                    fs::metadata(p)?;
+                }
+                return Ok(Some(p));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => cur = p.parent(),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(None)
+}
+
+/// Returns whether all layout directories that would be created under `root` are writable by this
+/// process (rejecting `--read-only` rootfs mounts and unwritable system directories).
+fn layout_root_writable(root: &Path, store_override: Option<&Path>) -> bool {
+    if !root.is_absolute() {
+        return false;
+    }
+    let layout = Layout::new(root, store_override.map(Path::to_path_buf));
+    let engine = layout.engine();
+    let mut targets = vec![
+        layout.bootstrap.as_path(),
+        layout.state.as_path(),
+        engine.as_path(),
+    ];
+    if store_override.is_none() {
+        targets.push(layout.store.as_path());
+    }
+    targets.into_iter().all(|target| {
+        matches!(
+            nearest_existing_ancestor(target),
+            Ok(Some(ancestor)) if check_dir_writable(ancestor).is_ok()
+        )
+    })
+}
+
+/// Where a machine keeps its folders: `machine.root` if it's set. A rental without it uses `/` if it can write there, and otherwise
+/// `--home` or, without that, the user's home.
+fn resolve_root(
+    raw: &MachineConfig,
+    rental: bool,
+    home: &Home,
+    root_writable: impl FnOnce() -> bool,
+) -> PathBuf {
+    match (&raw.root, rental) {
+        (Some(_), _) | (None, false) => raw.root(home),
+        (None, true) => {
+            if root_writable() {
+                PathBuf::from("/")
+            } else if home.is_explicit() {
+                home.root().components().collect()
+            } else {
+                home.machine()
+            }
+        }
+    }
+}
+
 impl Grant {
     pub(crate) fn new(lifetime: Lifetime, raw: &MachineConfig, webrtc_reach: super::player::Reach, home: &Home, dev: bool) -> io::Result<Self> {
         fn get(text: &Option<String>) -> Option<&str> {
             text.as_deref().filter(|v| !v.is_empty())
         }
         let rental = lifetime == Lifetime::Rental;
-        let root = match (&raw.root, rental) {
-            (None, true) => PathBuf::from("/"),
-            _ => raw.root(home),
-        };
+        let root = resolve_root(raw, rental, home, || {
+            layout_root_writable(Path::new("/"), raw.store.as_deref())
+        });
         clean_absolute(&root, "machine.root")?;
         for (path, name) in [(&raw.store, "machine.store"), (&raw.cache, "machine.cache")] {
             if let Some(path) = path {
@@ -218,6 +315,7 @@ impl Grant {
             hub,
             developer_key: rental.then(|| get(&raw.ssh_public_key).map(str::to_owned)).flatten(),
             provider: None,
+            system_root: raw.root.clone().unwrap_or_else(|| "/".into()),
             idle_ms,
             home: home.clone(),
         })
@@ -499,5 +597,147 @@ mod tests {
         )
         .unwrap();
         assert!(authorized(&home));
+    }
+
+    #[test]
+    fn rental_root_resolution_handles_explicit_home_and_readonly_rootfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let implicit_home = Home::under(dir.path());
+        let expected_root = dir.path().join("var").join("lib").join("cozy");
+        let explicit_home = Home::at(expected_root.clone());
+        let explicit_trailing = Home::at(format!("{}/", expected_root.display()));
+
+        // 1. Explicit `machine.root` always wins regardless of `--home` or `/` writability.
+        let explicit_cfg = MachineConfig {
+            root: Some(dir.path().join("custom-root")),
+            ..MachineConfig::default()
+        };
+        assert_eq!(
+            resolve_root(&explicit_cfg, true, &explicit_home, || false),
+            dir.path().join("custom-root")
+        );
+
+        // 2. A rental that can write to `/` keeps it, also with `--home`.
+        let default_cfg = MachineConfig::default();
+        assert_eq!(
+            resolve_root(&default_cfg, true, &explicit_home, || true),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            resolve_root(&default_cfg, true, &explicit_trailing, || true),
+            PathBuf::from("/")
+        );
+        assert_eq!(
+            resolve_root(&default_cfg, true, &implicit_home, || true),
+            PathBuf::from("/")
+        );
+
+        // 3. When `/` is read-only / unwritable, rentals fall back to `home.root()` if `--home`
+        //    was explicitly passed (normalizing trailing slashes), else `home.machine()`.
+        assert_eq!(
+            resolve_root(&default_cfg, true, &explicit_home, || false),
+            expected_root
+        );
+        assert_eq!(
+            resolve_root(&default_cfg, true, &explicit_trailing, || false),
+            expected_root
+        );
+        assert_eq!(
+            resolve_root(&default_cfg, true, &implicit_home, || false),
+            implicit_home.machine()
+        );
+
+        // 4. Local machine preserves `raw.root(home)`.
+        assert_eq!(
+            resolve_root(&default_cfg, false, &implicit_home, || false),
+            default_cfg.root(&implicit_home)
+        );
+
+        // 5. End-to-end `Grant::new` with `--rental` + explicit `--home`: on non-root / read-only
+        //    `/` hosts all layout dirs root under the explicit home volume; on writable `/` hosts
+        //    they stay rooted at `/`.
+        let rental_cfg = MachineConfig {
+            worker_id: Some("w-container".into()),
+            port: Some(8080),
+            hub_origin: Some("https://hub.example".into()),
+            ..MachineConfig::default()
+        };
+        let grant = Grant::new(
+            Lifetime::Rental,
+            &rental_cfg,
+            super::super::player::Reach::Interfaces,
+            &explicit_home,
+            false,
+        )
+        .expect("rental Grant::new with explicit --home succeeds without machine.root");
+        // The provider's files are where they are, wherever this machine's own went.
+        assert_eq!(grant.system_root, Path::new("/"));
+        let unnamed = Grant::new(Lifetime::Rental, &rental_cfg, super::super::player::Reach::Interfaces, &implicit_home, false).unwrap();
+        assert_eq!(unnamed.system_root, Path::new("/"));
+        let named = MachineConfig { root: Some(expected_root.clone()), ..rental_cfg.clone() };
+        let named = Grant::new(Lifetime::Rental, &named, super::super::player::Reach::Interfaces, &explicit_home, false).unwrap();
+        assert_eq!(named.system_root, expected_root);
+        assert!(!layout_root_writable(Path::new("relative"), None));
+        let root_is_writable = layout_root_writable(Path::new("/"), None);
+        #[cfg(not(unix))]
+        assert!(!root_is_writable, "non-absolute `/` must never be accepted on non-Unix");
+        #[cfg(unix)]
+        if rustix::process::geteuid().as_raw() != 0 {
+            assert!(!root_is_writable, "non-root process should not have writable rental layout at /");
+        }
+        let expected_grant_root = if root_is_writable {
+            PathBuf::from("/")
+        } else {
+            expected_root
+        };
+        assert_eq!(grant.layout.root, expected_grant_root);
+        assert_eq!(grant.layout.bootstrap, expected_grant_root.join("run/cozy/bootstrap"));
+        assert_eq!(grant.layout.state, expected_grant_root.join("var/lib/cozy/machine"));
+        assert_eq!(grant.layout.engine(), expected_grant_root.join("var/lib/cozy/engine"));
+        assert_eq!(grant.layout.store, expected_grant_root.join("var/lib/tensorfs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_root_writable_detects_readonly_directory() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let writable_root = dir.path().join("rw");
+        fs::create_dir_all(&writable_root).unwrap();
+        assert!(layout_root_writable(&writable_root, None));
+
+        // Regular file blocking a required directory ancestor must fail `check_dir_writable`.
+        let blocked_root = dir.path().join("blocked");
+        fs::create_dir_all(blocked_root.join("run")).unwrap();
+        fs::write(blocked_root.join("run/cozy"), b"not-a-dir").unwrap();
+        assert!(!layout_root_writable(&blocked_root, None));
+
+        // Dangling symlink at a layout ancestor must fail closed rather than walking up to `rw`.
+        let dangling_root = dir.path().join("dangling");
+        fs::create_dir_all(dangling_root.join("run")).unwrap();
+        symlink(
+            dir.path().join("does-not-exist"),
+            dangling_root.join("run/cozy"),
+        )
+        .unwrap();
+        assert!(!layout_root_writable(&dangling_root, None));
+
+        if rustix::process::geteuid().as_raw() != 0 {
+            let ro_root = dir.path().join("ro");
+            fs::create_dir_all(&ro_root).unwrap();
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o555)).unwrap();
+            let writable = layout_root_writable(&ro_root, None);
+            fs::set_permissions(&ro_root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!writable, "read-only root directory must fail writability check");
+
+            // Non-traversable (writable but missing +x) dir must also fail `WRITE_OK | EXEC_OK`.
+            let noexec_root = dir.path().join("noexec");
+            fs::create_dir_all(&noexec_root).unwrap();
+            fs::set_permissions(&noexec_root, fs::Permissions::from_mode(0o600)).unwrap();
+            let traversable = check_dir_writable(&noexec_root).is_ok();
+            fs::set_permissions(&noexec_root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!traversable, "non-traversable directory must fail writability check");
+        }
     }
 }

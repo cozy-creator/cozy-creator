@@ -2369,7 +2369,7 @@ impl Folder {
         }
         let mut extra = act.extra.into_inner();
         let joined = act.joined.into_inner();
-        let entry = super::history::composed(self, act.made.into_inner(), &mut extra);
+        let entry = super::history::composed(self, act.made.into_inner(), &after.written, &mut extra);
         if let Some(key) = super::keyed::claimed() {
             extra.key = Some(key);
         }
@@ -2618,6 +2618,11 @@ impl Folder {
     /// Every history row, oldest first.
     pub(super) fn ops(&self) -> Result<Vec<db::OpRow>, Error> {
         self.loaded()?.ops()
+    }
+
+    /// Whether [`Self::ops`] leaves one out that only a newer Cozy can read.
+    pub(super) fn ops_unread(&self) -> Result<bool, Error> {
+        Ok(self.loaded()?.ops_unread())
     }
 
     /// Its document as what's held stands, decoded now if nothing has since it was read: its rows serve every read, so only a write, a

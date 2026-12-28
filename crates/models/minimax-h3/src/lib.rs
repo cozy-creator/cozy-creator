@@ -34,6 +34,7 @@ pub mod audio_vae;
 pub mod checkpoints;
 pub mod continuation;
 pub mod image_h3;
+pub mod latent_snapback;
 pub mod orbit;
 pub mod p_h3_image;
 pub mod pdd;
@@ -1351,8 +1352,8 @@ mod tests {
                 let for_sol = if matches!(params.mask, AttentionMask::Dense) { 0 } else { 43 * rows + rows * rows / 4096 * 17 / 8 };
                 ((3 * rows * params.head_dim + scales + for_sol) * params.heads) as u64
             }
-            OpKind::Linear { .. } => act_quant_layout(input.shape[0], input.shape[1]).unwrap().1,
-            OpKind::SwiGluLinear { .. } => act_quant_layout(input.shape[0], input.shape[1] / 2).unwrap().1,
+            OpKind::Linear { .. } => act_quant_layout(WeightEncoding::Int8, input.shape[0], input.shape[1]).unwrap().1,
+            OpKind::SwiGluLinear { .. } => act_quant_layout(WeightEncoding::Int8, input.shape[0], input.shape[1] / 2).unwrap().1,
             _ => 1 << 20,
         }
     }

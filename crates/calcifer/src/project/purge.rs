@@ -207,12 +207,17 @@ pub(crate) fn start(api: Arc<Api>) {
     });
 }
 
+/// Where Calcifer's clips of every project's files are.
+pub(super) fn caches(api: &Api) -> [PathBuf; 2] {
+    let home = api.machines.hubs.home();
+    [home.cache_dir().join("clips"), home.root().join("cache").join("clips")]
+}
+
 /// Project `id`, at `path`, admitted (`_access`), purged: when its next deleted box is due, if any is; unreadable now, a try later.
 fn purged(api: &Api, id: &str, path: &Path, _access: vault::Read) -> Option<i64> {
     let again = || Some(now_ms() + AGAIN.as_millis() as i64);
     let Ok(dir) = vault::resolve_path(path) else { return again() };
-    let home = api.machines.hubs.home();
-    let caches = [home.cache_dir().join("clips"), home.root().join("cache").join("clips")];
+    let caches = caches(api);
     let folder = Folder::at(&dir);
     let next = purge(&folder, now_ms(), &caches);
     // After it: its writer makes the table of a project no earlier one opened.
@@ -349,13 +354,13 @@ pub(super) fn purge(folder: &Folder, now: i64, caches: &[PathBuf]) -> Result<Opt
 /// Every file something still in the project holds: its boxes' versions, discarded too, their pins and a cut's clips, what's on its way,
 /// a run's outputs, and what a box Undo can still bring back holds.
 /// A run row, by its run (id and number) and its file.
-type RowKey = (Option<String>, u64, String);
+pub(super) type RowKey = (Option<String>, u64, String);
 
 fn row_key(row: &RunFile) -> RowKey {
     (row.run_id.as_ref().map(|id| id.as_str().to_owned()), row.run, row.sha256.clone())
 }
 
-fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
+pub(super) fn kept(doc: &Doc, lock: &Lock, gone: &[String], stray: &BTreeSet<RowKey>) -> BTreeSet<String> {
     let live = |key: &str| doc.find(key).is_some();
     let mut kept: BTreeSet<String> = lock.named(live).into_iter().map(str::to_owned).collect();
     kept.extend(doc.assets.iter().filter_map(|asset| asset.pin.clone()));
@@ -382,19 +387,19 @@ fn next_due(lock: &Lock, window: i64, now: i64) -> Option<i64> {
 
 /// What the renders on record of a project still use: each reads the project as it was asked.
 #[derive(Default)]
-struct Used {
+pub(super) struct Used {
     /// Something of them can't be told, so it may be any box.
-    any: bool,
+    pub any: bool,
     /// The boxes they read, by id, and by name key for one that has none.
     boxes: BTreeSet<String>,
     /// The runs whose files are on their way: a box that has the take of one waits for them.
-    runs: BTreeSet<u64>,
+    pub runs: BTreeSet<u64>,
     /// The files that what they read names itself: a box that has one waits, or nothing would take that file later.
-    files: BTreeSet<String>,
+    pub files: BTreeSet<String>,
 }
 
 impl Used {
-    fn of(folder: &Folder, lock: &Lock) -> Self {
+    pub(super) fn of(folder: &Folder, lock: &Lock) -> Self {
         let mut used = Self { runs: lock.walk.runs.keys().copied().collect(), ..Self::default() };
         // What a run on its way makes is its box's, and what it reads is its render's.
         used.boxes.extend(lock.pending.values().map(|pending| pending.box_id.clone()).filter(|id| !id.is_empty()));

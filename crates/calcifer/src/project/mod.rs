@@ -29,6 +29,7 @@ pub(crate) mod format;
 mod guess;
 pub(crate) mod graph;
 mod history;
+pub(crate) mod leftovers;
 pub(crate) mod purge;
 
 #[cfg(test)]
@@ -410,6 +411,8 @@ pub(crate) fn routes(api: &Arc<Api>) -> Router<Arc<Api>> {
         .route("/v1/projects/{id}/machines", put(machines))
         .route("/v1/projects/{id}/appearance", put(appearance))
         .route("/v1/projects/{id}/reclaim", post(reclaim))
+        .route("/v1/projects/{id}/leftovers", get(leftovers::list))
+        .route("/v1/projects/{id}/leftovers/delete", post(leftovers::delete))
         .route("/v1/projects/{id}/warnings/{warning}", delete(dismiss))
         .route("/v1/projects/{id}/assets", post(assets::create))
         .route("/v1/projects/{id}/copies", post(assets::copy))
@@ -2413,6 +2416,9 @@ pub(super) fn not_saved(why: &str) -> String {
 /// used now: `cozy new` and the page's New alike (cl-980). A retry under its `Idempotency-Key` is answered once (`keyed`).
 async fn open(State(api): State<Arc<Api>>, headers: HeaderMap, retry:Option<axum::Extension<keyed::CreationRetry>>, body: Result<Bytes, BytesRejection>) -> Result<Response, Refusal> {
     let mut open: Open = parse(&body?)?;
+    if !open.unencrypted {
+        vault::stay_in_ram();
+    }
     let _ownership=crate::maintenance_source::begin_project_creation().await;
     let key = headers.get("idempotency-key").and_then(|key| key.to_str().ok());
     if open.unencrypted {
@@ -2579,7 +2585,7 @@ fn create_new(api: &Api, dir: &FsPath, name: &str, starter: bool, passphrase: Op
     let (id, name) = (fresh_id(), unique_name(api, "", &canonical, name.to_owned())?);
     let written = if starter { format::starter() } else { written::Written::default() };
     let engine = engine.ok_or_else(|| Error::internal("vault_provider", "encrypted creation requires the prepared provider"))?;
-    let recovery = vault::create_new(api, &canonical, &id, &name, written, project_vault::SecretString::from(passphrase), engine)?;
+    let recovery = vault::create_new(api, &canonical, &id, &name, written, vault::secret(passphrase), engine)?;
     crate::events::project_changed(&canonical);
     Ok((canonical, Some(recovery)))
 }
@@ -3271,6 +3277,7 @@ fn row(reading: &Reading, i: usize) -> Row {
     };
     Row {
         name: asset.name.clone(),
+        id: asset.id.clone(),
         standing: row_standing,
         making: vec![],
         takes: vec![],
@@ -4903,10 +4910,11 @@ fn element(project: &Project, id: &str, wanted: &str, at: Option<api::calcifer::
             Ok(())
         })?;
         history::take(folder, &name, number.get(), if file.field == "video" { "take" } else { "version" }, history::Took::Absent, history::Took::Listed);
-        Ok((name, kept))
+        let box_id = folder.reading_boxes(|written| written.get(&name).map(|held| held.id.clone()))?.unwrap_or_default();
+        Ok((name, box_id, kept))
     });
-    let (name, kept) = made.map_err(Refusal)?;
-    Ok(Imported { name, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
+    let (name, box_id, kept) = made.map_err(Refusal)?;
+    Ok(Imported { name, id: box_id, sha256: file.file.sha256, field: file.field.to_owned(), path: file.file.path, already: file.already, kept })
 }
 
 /// What measures project files, one ffprobe at a time beside the thumbnails' own turns (`thumbs::FFMPEGS`): what a page shows never
