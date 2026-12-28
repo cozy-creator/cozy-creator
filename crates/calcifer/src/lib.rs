@@ -3109,19 +3109,38 @@ impl Calcifer {
                 }
             }
         };
-        let (payload, level, said) = match outcome {
+        let (payload, spec_inputs, level, said) = match outcome {
             Ok(EnhanceOutcome::Enhanced(made)) => {
                 let mut said = format!("Prompt enhanced by {} ({}).", made.rewriter_label, made.rewriter);
-                let payload = unwritten.payload(run, &made.prompt, &made.params).map(|(payload, typed, applied)| {
-                    if !applied.is_empty() {
-                        let summary: Vec<String> = applied.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                let mut spec_inputs = None;
+                let payload = unwritten.apply_plan(run, &made).map(|applied| {
+                    if !applied.applied_params.is_empty() {
+                        let summary: Vec<String> = applied.applied_params.iter().map(|(k, v)| format!("{k}={v}")).collect();
                         said = format!("{said} Inferred params: {}.", summary.join(", "));
                     }
-                    asked.typed = typed;
-                    asked.inferred_params = applied;
-                    payload
+                    if !applied.selected_references.is_empty() || !applied.omitted_references.is_empty() {
+                        let used = if applied.selected_references.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            applied.selected_references.join(", ")
+                        };
+                        if applied.omitted_references.is_empty() {
+                            said = format!("{said} Refs: {used}.");
+                        } else {
+                            said = format!(
+                                "{said} Refs: {used} (skipped: {}).",
+                                applied.omitted_references.join(", ")
+                            );
+                        }
+                    }
+                    asked.typed = applied.typed;
+                    asked.inferred_params = applied.applied_params;
+                    asked.selected_references = applied.selected_references;
+                    asked.omitted_references = applied.omitted_references;
+                    spec_inputs = applied.inputs;
+                    applied.payload
                 });
-                (payload, "info", said)
+                (payload, spec_inputs, "info", said)
             }
             // Refused because its machine takes no new runs: the run leaves it too, with its prompt still to be rewritten.
             Ok(EnhanceOutcome::Skipped { note, .. }) => {
@@ -3133,7 +3152,7 @@ impl Calcifer {
                     self.requeue(id, &why, true);
                     return Ok(true);
                 }
-                (None, "warning", note)
+                (None, None, "warning", note)
             }
             Ok(EnhanceOutcome::Unwritten(error)) => {
                 let why = error.remedy.as_deref().unwrap_or_default();
@@ -3143,14 +3162,14 @@ impl Calcifer {
                 self.publish(id, events);
                 return Ok(true);
             }
-            Ok(EnhanceOutcome::Off) => (None, "info", "Prompt used as written.".into()),
+            Ok(EnhanceOutcome::Off) => (None, None, "info", "Prompt used as written.".into()),
             // Only Calcifer's stop.
             Err(_) => {
                 wake.notified().await;
                 return Ok(true);
             }
         };
-        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
+        let noted = self.with_run_store(id.as_str(), |store| store.prepared(id.as_str(), payload, spec_inputs, runs::Prompt { unwritten: None, asked, goes }.job(), level, &said))?;
         self.publish(id, noted);
         Ok(true)
     }

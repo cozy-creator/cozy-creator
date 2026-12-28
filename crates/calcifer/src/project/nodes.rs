@@ -149,6 +149,8 @@ impl Take<'_> {
         if let Some(tool) = &version.tool { take.insert("tool".to_owned(), json!(tool)); }
         if let Some(routed) = &version.routed { take.insert("routed".to_owned(), json!(routed)); }
         if !version.inferred_params.is_empty() { take.insert("inferred_params".to_owned(), json!(version.inferred_params)); }
+        if !version.selected_references.is_empty() { take.insert("selected_references".to_owned(), json!(version.selected_references)); }
+        if !version.omitted_references.is_empty() { take.insert("omitted_references".to_owned(), json!(version.omitted_references)); }
         if let Some(seed) = version.seed { take.insert("seed".to_owned(), json!(seed)); }
         if let Some(seams) = version.seams.as_deref().filter(|seams| !seams.is_empty()) { take.insert("seams".to_owned(), json!(seams)); }
         if let Some(shot) = version.shot.as_ref().filter(|_| full) { take.insert("shot".to_owned(), json!(shot)); }

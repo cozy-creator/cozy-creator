@@ -60,7 +60,13 @@ registerHooks({
   },
 })
 
-const { activeEnhancedModelKey, selectActiveEnhancedEntry } = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const {
+  activeEnhancedModelKey,
+  mergePinnedReferences,
+  selectActiveEnhancedEntry,
+  skippedRefsPillText,
+} = await import("../src/canvas/EnhancedPromptDrawer.tsx")
+const { matchOmittedReferenceLabel } = await import("../src/canvas/referenceColumn.ts")
 
 describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-1740)", () => {
   it("matches Rust format::model_key across prefixes, releases, primary checkpoints, and auxiliary slots", () => {
@@ -225,5 +231,23 @@ describe("EnhancedPromptDrawer model-key parity and cross-model isolation (cl-17
       ),
       undefined,
     )
+  })
+
+  it("formats skipped-ref pills, deduplicates pinned_references, and labels omitted Focus reference chips (cl-1851)", () => {
+    assert.equal(skippedRefsPillText(undefined), null)
+    assert.equal(skippedRefsPillText([]), null)
+    assert.equal(skippedRefsPillText(["ashlyn.face"]), "1 ref skipped")
+    assert.equal(skippedRefsPillText(["ashlyn.body", "ashlyn.face"]), "2 refs skipped")
+
+    assert.deepEqual(mergePinnedReferences(undefined, "ashlyn.face"), ["ashlyn.face"])
+    assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "ASHLYN.FACE"), ["ashlyn.face"])
+    assert.deepEqual(mergePinnedReferences(["ashlyn.face"], "beach"), ["ashlyn.face", "beach"])
+
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Ashlyn"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.body"], "Ashlyn"), "Body skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.body", "ashlyn.face"], "Ashlyn"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.winter.face"], "Ashlyn", "winter"), "Face skipped")
+    assert.equal(matchOmittedReferenceLabel(["beach_ref"], "Beach_Ref"), "Skipped")
+    assert.equal(matchOmittedReferenceLabel(["ashlyn.face"], "Other"), undefined)
   })
 })

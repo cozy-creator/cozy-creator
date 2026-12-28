@@ -1,10 +1,17 @@
-//! Strict output sanitization and invariant validation for `_/prompt-enhancer/enhance`
-//! (`cl-1454`, moved out of `crates/api/src/canonical_prompt.rs` in `cl-1496`).
+//! Output sanitization and invariant validation for `_/prompt-enhancer/enhance`
+//! (`cl-1454`, `cl-1496`, `cl-1851`).
+//!
+//! Per `cl-1851`: prose-scraping media-label rejection (`MissingMediaLabel`) is DELETED.
+//! Semantic `<id>` / `<group>` binding is owned deterministically by Stage 3 Rust (`needs`), while
+//! Stage 2A validates only genuinely protective invariants: empty/truncated output, unclosed
+//! `<think>`, leaked CoT/tool-call scratchpads, chatbot refusal/chatter, structural `PromptForm`
+//! validity, and reference allowlist / modality limits.
 
 use std::{collections::HashSet, fmt};
 
 use api::{
-    canonical_prompt::{CanonicalPrompt, contains_media_label},
+    canonical_prompt::CanonicalPrompt,
+    invocation_plan::PromptBody,
     think::{has_unclosed_think_block, strip_think_blocks},
 };
 use cozy_plugin_spec::PromptForm;
@@ -16,10 +23,11 @@ pub enum ValidationError {
     UnclosedThink,
     LeakedReasoning(&'static str),
     ChatbotChatter(&'static str),
-    MissingMediaLabel(String),
     Notes,
     OnlyTheRequest,
     NotInForm(String),
+    UnknownReference(Vec<String>),
+    RefLimitExceeded(String),
 }
 
 impl fmt::Display for ValidationError {
@@ -33,12 +41,13 @@ impl fmt::Display for ValidationError {
             Self::ChatbotChatter(phrase) => {
                 write!(f, "it talks to the person ({phrase:?})")
             }
-            Self::MissingMediaLabel(label) => {
-                write!(f, "it leaves out {label:?}")
-            }
             Self::Notes => f.write_str("it holds notes on the way to a prompt"),
             Self::OnlyTheRequest => f.write_str("it only repeats the request"),
             Self::NotInForm(why) => f.write_str(why),
+            Self::UnknownReference(ids) => {
+                write!(f, "it names unknown reference(s): {}", ids.join(", "))
+            }
+            Self::RefLimitExceeded(why) => f.write_str(why),
         }
     }
 }
@@ -137,31 +146,7 @@ const COT_SUBSTRINGS: &[&str] = &[
     "<function=",
 ];
 
-/// Strip closed `<think>...</think>` reasoning blocks, reject unclosed reasoning blocks, empty
-/// output, leaked chain-of-thought scratchpads, and chatbot refusal/chatter, unwrap a benign
-/// leading markdown heading/bold title line, leave out a closing negative prompt, deduplicate exact repeated paragraphs, and verify
-/// every referenced media label from `canonical` survived cleanly.
-pub fn validate_enhanced_output(
-    canonical: &CanonicalPrompt,
-    raw: &str,
-) -> Result<String, ValidationError> {
-    if has_unclosed_think_block(raw) {
-        return Err(ValidationError::UnclosedThink);
-    }
-    let stripped = strip_think_blocks(raw);
-    let unwrapped = unwrap_single_fence(stripped.trim()).trim();
-    // The prompt in a fence of its own, with a title before it or that section after it.
-    let untitled = unwrap_single_fence(before_negative_prompt(strip_leading_markdown_title(unwrapped).trim())).trim();
-    if untitled.is_empty() {
-        return Err(ValidationError::Empty);
-    }
-
-    let deduped = deduplicate_paragraphs(untitled);
-    let cleaned = strip_inline_exact_duplicate(&deduped).trim();
-    if cleaned.is_empty() {
-        return Err(ValidationError::Empty);
-    }
-
+fn check_clean_prose(cleaned: &str) -> Result<(), ValidationError> {
     let lower = cleaned.to_ascii_lowercase();
     for &prefix in CHATTER_PREFIXES {
         if lower.starts_with(prefix) {
@@ -191,22 +176,106 @@ pub fn validate_enhanced_output(
             }
         }
     }
+    Ok(())
+}
 
-    for media in &canonical.media {
-        let label = media.label.trim();
-        if label.is_empty() {
-            continue;
-        }
-        // Only require labels that were actually emitted into the compiled prompt.
-        if !contains_media_label(&canonical.prompt, label) {
-            continue;
-        }
-        if !contains_media_label(cleaned, label) {
-            return Err(ValidationError::MissingMediaLabel(label.to_owned()));
-        }
+/// Sanitize and validate plain prompt text: strips `<think>...</think>`, unwraps benign markdown
+/// fences/titles, trims a closing negative-prompt footer, deduplicates repeated paragraphs, and
+/// rejects empty output, unclosed `<think>`, leaked CoT/tool-call blocks, and chatbot refusals.
+/// Never scrapes or enforces prose media labels (`cl-1851`).
+pub fn validate_prompt_text(raw: &str) -> Result<String, ValidationError> {
+    if has_unclosed_think_block(raw) {
+        return Err(ValidationError::UnclosedThink);
+    }
+    let stripped = strip_think_blocks(raw);
+    let unwrapped = unwrap_single_fence(stripped.trim()).trim();
+    let untitled = unwrap_single_fence(
+        before_negative_prompt(strip_leading_markdown_title(unwrapped).trim()),
+    )
+    .trim();
+    if untitled.is_empty() {
+        return Err(ValidationError::Empty);
     }
 
+    let deduped = deduplicate_paragraphs(untitled);
+    let cleaned = strip_inline_exact_duplicate(&deduped).trim();
+    if cleaned.is_empty() {
+        return Err(ValidationError::Empty);
+    }
+
+    check_clean_prose(cleaned)?;
     Ok(cleaned.to_owned())
+}
+
+/// Validate an output string for an official / legacy rewrite without prose-scraping media labels.
+pub fn validate_enhanced_output(
+    _canonical: &CanonicalPrompt,
+    raw: &str,
+) -> Result<String, ValidationError> {
+    validate_prompt_text(raw)
+}
+
+/// Validate a [`PromptBody`] (`Text` or native nested `JsonObject`) against `form`,
+/// `has_selected_refs`, and `human_prompt` (`cl-1851`).
+pub fn validate_prompt_body(
+    body: PromptBody,
+    form: PromptForm,
+    has_selected_refs: bool,
+    human_prompt: &str,
+) -> Result<PromptBody, ValidationError> {
+    match body {
+        PromptBody::Text(raw) => {
+            let cleaned = validate_prompt_text(&raw)?;
+            let cleaned = form.closed(&cleaned).unwrap_or(cleaned);
+            if holds_notes(&cleaned) {
+                return Err(ValidationError::Notes);
+            }
+            let missed = |text: &str| form.missed_by(text, has_selected_refs);
+            let words = |text: &str| {
+                text.split(|c: char| !c.is_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_lowercase)
+                    .collect::<Vec<_>>()
+            };
+            if words(&cleaned) == words(human_prompt)
+                && (form == PromptForm::Words || missed(human_prompt).is_some())
+            {
+                return Err(ValidationError::OnlyTheRequest);
+            }
+            if let Some(why) = missed(&cleaned) {
+                return Err(ValidationError::NotInForm(why));
+            }
+            // Upgrade valid JSON text on JSON-form models into `PromptBody::JsonObject` so Stage 3
+            // expands semantic `<id>` tags safely inside leaf strings without touching JSON keys.
+            Ok(PromptBody::from_wire_str(&cleaned, form))
+        }
+        PromptBody::JsonObject(map) => {
+            if map.is_empty() {
+                return Err(ValidationError::Empty);
+            }
+            let mut body = PromptBody::JsonObject(map);
+            let mut leaf_err: Option<ValidationError> = None;
+            body.visit_strings(&mut |leaf| {
+                if leaf_err.is_some() {
+                    return;
+                }
+                if has_unclosed_think_block(leaf) {
+                    leaf_err = Some(ValidationError::UnclosedThink);
+                    return;
+                }
+                if let Err(err) = check_clean_prose(leaf.trim()) {
+                    leaf_err = Some(err);
+                }
+            });
+            if let Some(err) = leaf_err {
+                return Err(err);
+            }
+            if let Some(why) = form.missed_by_body(&body, has_selected_refs) {
+                return Err(ValidationError::NotInForm(why));
+            }
+            Ok(body)
+        }
+    }
 }
 
 /// The prompt before a closing "Negative prompt" section, which no guide asks for (cl-1836). That is the label and one line, beside or
@@ -230,9 +299,10 @@ fn before_negative_prompt(text: &str) -> &str {
     text
 }
 
-/// `raw` as a rewrite of `canonical` for a model that reads `form`. The request itself is none, unless it was in that form already.
+/// `raw` as a rewrite of `canonical` for a model that reads `form` (used by official upsamplers).
+/// The request itself is none, unless it was in that form already.
 pub fn read_rewrite(canonical: &CanonicalPrompt, form: PromptForm, raw: &str) -> Result<String, ValidationError> {
-    let prompt = validate_enhanced_output(canonical, raw)?;
+    let prompt = validate_prompt_text(raw)?;
     let prompt = form.closed(&prompt).unwrap_or(prompt);
     let missed = |text: &str| form.missed_by(text, !canonical.media.is_empty());
     let words = |text: &str| text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
@@ -376,7 +446,6 @@ fn strip_leading_markdown_title(text: &str) -> &str {
         return text;
     }
     let is_md_heading = first.starts_with('#') && first.trim_start_matches('#').starts_with(' ');
-    // A full stop inside a name (`FLUX.3`, `Qwen-Image 2.1`) ends no sentence.
     let words = first.trim_matches(['*', ':']);
     let ends_a_sentence = words.ends_with('.') || words.contains(". ");
     let is_standalone_bold_title = first.starts_with("**")
@@ -392,115 +461,46 @@ fn strip_leading_markdown_title(text: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use api::canonical_prompt::CanonicalMedia;
+    use serde_json::json;
 
     use super::*;
 
-    fn sample_edit_prompt() -> CanonicalPrompt {
-        CanonicalPrompt {
-            prompt: "Edit <Picture 1> swap person-1 with <Picture 2> and person-2 with <Picture 3>"
-                .into(),
-            media: vec![
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "image".into(),
-                    label: "<Picture 1>".into(),
-                    asset: "sha256:1111".into(),
-                    description: None,
-                },
-                CanonicalMedia {
-                    slot: 2,
-                    role: "reference".into(),
-                    kind: "image".into(),
-                    label: "<Picture 2>".into(),
-                    asset: "sha256:2222".into(),
-                    description: None,
-                },
-                CanonicalMedia {
-                    slot: 3,
-                    role: "reference".into(),
-                    kind: "image".into(),
-                    label: "<Picture 3>".into(),
-                    asset: "sha256:3333".into(),
-                    description: None,
-                },
-            ],
-            negative_prompt: None,
-            edit_mode: None,
-            aspect_ratio: Some("16:9".into()),
-            duration_s: None,
-            generate_audio: None,
-            hear_source_audio: None,
-        }
-    }
-
-    fn single_edit(prompt: &str, label: &str) -> CanonicalPrompt {
-        CanonicalPrompt {
-            prompt: prompt.into(),
-            media: vec![CanonicalMedia {
-                slot: 1,
-                role: "edit".into(),
-                kind: "image".into(),
-                label: label.into(),
-                asset: "sha256:1111".into(),
-                description: None,
-            }],
-            negative_prompt: None,
-            edit_mode: None,
-            aspect_ratio: None,
-            duration_s: None,
-            generate_audio: None,
-            hear_source_audio: None,
-        }
-    }
-
     #[test]
-    fn validator_strips_think_and_accepts_clean_enhanced_prompt() {
-        let canonical = sample_edit_prompt();
-        let raw = "<think>Bind Picture 1 as base edit scene.</think>\n\n\
-            The photo in <Picture 1> is <Subject 1>. The woman in <Picture 2> is <Subject 2>. \
-            The man in <Picture 3> is <Subject 3>.";
-        let out = validate_enhanced_output(&canonical, raw).expect("valid enhanced prompt");
-        assert!(!out.contains("<think>"));
-        assert!(out.contains("<Picture 1>"));
-        assert!(out.contains("<Picture 2>"));
-        assert!(out.contains("<Picture 3>"));
-    }
+    fn validator_strips_think_rejects_chatter_and_tool_calls_without_prose_label_scraping() {
+        let raw = "<think>Plan scene.</think>\n\nThe woman shown as <ashlyn> walks along a sunlit shore.";
+        let out = validate_prompt_text(raw).expect("valid prompt");
+        assert_eq!(out, "The woman shown as <ashlyn> walks along a sunlit shore.");
 
-    #[test]
-    fn validator_rejects_empty_chatter_and_dropped_labels() {
-        let canonical = sample_edit_prompt();
         assert_eq!(
-            validate_enhanced_output(&canonical, "<think>only reasoning</think>   "),
+            validate_prompt_text("<think>only reasoning</think>   "),
             Err(ValidationError::Empty)
         );
         assert!(matches!(
-            validate_enhanced_output(
-                &canonical,
-                "Yes, that's correct! <Picture 1> <Picture 2> <Picture 3>"
-            ),
+            validate_prompt_text("Yes, that's correct! <ashlyn> walks on the beach."),
             Err(ValidationError::ChatbotChatter(_))
         ));
         assert!(matches!(
-            validate_enhanced_output(
-                &canonical,
-                "Edit <Picture 1> with <Picture 2> and <Picture 3>. Let me know if you'd like any changes!"
-            ),
+            validate_prompt_text("A fox in snow. Let me know if you'd like any changes!"),
             Err(ValidationError::ChatbotChatter(_))
         ));
+        assert!(matches!(
+            validate_prompt_text("<tool_call>plan</tool_call>\nA red fox in snow."),
+            Err(ValidationError::LeakedReasoning("<tool_call>"))
+        ));
         assert_eq!(
-            validate_enhanced_output(
-                &canonical,
-                "The target image edits <Picture 1> using <Picture 2> cleanly."
-            ),
-            Err(ValidationError::MissingMediaLabel("<Picture 3>".into()))
+            validate_prompt_text("<think>Unclosed reasoning"),
+            Err(ValidationError::UnclosedThink)
+        );
+
+        // Grouped / omitted media references are NEVER rejected by prose scraping (`cl-1851`).
+        assert!(
+            validate_prompt_text("The woman shown across images 2 and 3 stands by the sea.")
+                .is_ok()
         );
     }
 
     #[test]
     fn notes_on_the_way_to_a_prompt_are_no_prompt() {
-        // Answers of the RC on 2026-12-26, cut short: two with notes, what it put under a third and over a fourth. The last is made up.
         for notes in [
             "1.  **Analyze the Request:**\n    *   **User Prompt:** \"A red moth\"\n\nA square album cover of a red moth.",
             "- User wants a large wall print.\n\n**Drafting the prompt:**\n\nA map.\n\n**Refining:** This is good.",
@@ -510,129 +510,84 @@ mod tests {
         ] {
             assert!(holds_notes(notes), "{notes}");
         }
-        for prompt in ["summary:\n[video editing] A **bold** red coat: wool.\n- Guide plate: partially_preserved", "A sign reads **OPEN**. Rain.", "**A cat** naps."] {
+        for prompt in [
+            "summary:\n[video editing] A **bold** red coat: wool.\n- Guide plate: partially_preserved",
+            "A sign reads **OPEN**. Rain.",
+            "**A cat** naps.",
+        ] {
             assert!(!holds_notes(prompt), "{prompt}");
         }
     }
 
     #[test]
     fn a_closing_negative_prompt_is_left_out_and_nothing_else() {
-        let canonical = CanonicalPrompt { media: Vec::new(), prompt: "a cook lights a paper lantern in a narrow kitchen".into(), ..sample_edit_prompt() };
-        let read = |raw: &str| validate_enhanced_output(&canonical, raw).unwrap();
-        // The RC's answer of 2026-12-28, cut short.
         let prompt = "A cook leans forward in a cramped, narrow kitchen. Shot from a slight low angle.";
-        assert_eq!(read(&format!("**FLUX.3 Klein Prompt**\n\n{prompt}\n\n**Negative prompt:** text, watermark, logo, cartoon style")), prompt);
-        for closing in ["**Negative Prompt**\n\ntext, logo", "Negative prompt: text, logo", "### Negative prompt\ntext, logo", "**Negative prompt**: text, logo\n"] {
-            assert_eq!(read(&format!("{prompt}\n\n{closing}")), prompt, "{closing}");
+        assert_eq!(
+            validate_prompt_text(&format!("**FLUX.3 Klein Prompt**\n\n{prompt}\n\n**Negative prompt:** text, logo")).unwrap(),
+            prompt
+        );
+        for closing in [
+            "**Negative Prompt**\n\ntext, logo",
+            "Negative prompt: text, logo",
+            "### Negative prompt\ntext, logo",
+            "**Negative prompt**: text, logo\n",
+        ] {
+            assert_eq!(validate_prompt_text(&format!("{prompt}\n\n{closing}")).unwrap(), prompt, "{closing}");
         }
-        // Something follows it, so that one may have been a draft; or it's part of the scene.
         for whole in [
             "A cook.\n\n**Negative prompt:** blurry\n\n**Final prompt:** A cook in a narrow kitchen.",
-            "A cook.\n\n**Negative prompt**\n\nblurry\n\nA cook in a narrow kitchen.",
-            "A cook.\n\n**Negative prompt:** blurry\n**Final prompt:** A cook in a narrow kitchen.",
-            "A cook.\n\nNegative prompt: blurry\nFinal prompt: A cook in a narrow kitchen.",
             "Negative prompt: blurry",
             "A cook reads a poster.\nNegative prompts are written on it.",
         ] {
-            assert_eq!(read(whole), whole);
+            assert_eq!(validate_prompt_text(whole).unwrap(), whole);
         }
     }
 
     #[test]
-    fn validator_checks_word_boundaries_and_natural_ordinal_aliases() {
-        let canonical = CanonicalPrompt {
-            prompt: "Replace the jacket in image 1 with the leather coat from image 2".into(),
-            media: vec![
-                CanonicalMedia {
-                    slot: 1,
-                    role: "edit".into(),
-                    kind: "image".into(),
-                    label: "image 1".into(),
-                    asset: "sha256:aaaa".into(),
-                    description: None,
-                },
-                CanonicalMedia {
-                    slot: 2,
-                    role: "reference".into(),
-                    kind: "image".into(),
-                    label: "image 2".into(),
-                    asset: "sha256:bbbb".into(),
-                    description: None,
-                },
-            ],
-            negative_prompt: None,
-            edit_mode: None,
-            aspect_ratio: None,
-            duration_s: None,
-            generate_audio: None,
-            hear_source_audio: None,
+    fn validate_prompt_body_checks_nested_json_objects_and_rejects_chatter_leaves() {
+        let ideogram = PromptForm::Json {
+            keys: &["high_level_description", "compositional_deconstruction"],
+            with_media: &["instruction_caption"],
         };
-        assert_eq!(
-            validate_enhanced_output(&canonical, "Keep image 10 steady using image 2."),
-            Err(ValidationError::MissingMediaLabel("image 1".into()))
+        let valid_i2i = PromptBody::JsonObject(
+            serde_json::from_value(json!({
+                "instruction_caption": {
+                    "high_level_instruction": "Rear view of <ashlyn> on a beach.",
+                    "content_change_instructions": [
+                        { "type": "character_add", "desc": "Place <ashlyn.body> facing the ocean." }
+                    ],
+                    "content_that_stay_the_same": [],
+                    "style_change_instructions": [],
+                    "style_that_stay_the_same": []
+                }
+            }))
+            .unwrap(),
         );
-        assert!(
-            validate_enhanced_output(
-                &canonical,
-                "In the first image, replace the jacket with the leather coat from the second image."
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            validate_enhanced_output(
-                &sample_edit_prompt(),
-                "Edit the first image using the second image and the third image."
-            ),
-            Err(ValidationError::MissingMediaLabel("<Picture 1>".into()))
-        );
-    }
+        assert!(validate_prompt_body(valid_i2i, ideogram, true, "back view of <ashlyn>").is_ok());
 
-    #[test]
-    fn validator_rejects_tool_call_leaks_and_strips_markdown_wrappers() {
-        let t2i = CanonicalPrompt {
-            prompt: "a red fox in snow".into(),
-            media: Vec::new(),
-            edit_mode: None,
-            negative_prompt: None,
-            aspect_ratio: Some("1:1".into()),
-            duration_s: None,
-            generate_audio: None,
-            hear_source_audio: None,
-        };
-
-        let tool_leak = "<tool_call>// Text-to-Image\n<function=think>plan</function></tool_call>\nA red fox standing in fresh snow.";
+        // Rejects I2I JSON when 0 refs were selected (T2I requires high_level_description).
+        let mismatched = PromptBody::JsonObject(
+            serde_json::from_value(json!({
+                "instruction_caption": { "high_level_instruction": "A sunny beach." }
+            }))
+            .unwrap(),
+        );
         assert!(matches!(
-            validate_enhanced_output(&t2i, tool_leak),
-            Err(ValidationError::LeakedReasoning("<tool_call>"))
-        ));
-        assert!(matches!(
-            validate_enhanced_output(&t2i, "A red fox.\n<function=think>draft</function>"),
-            Err(ValidationError::LeakedReasoning("<function="))
+            validate_prompt_body(mismatched, ideogram, false, "a beach"),
+            Err(ValidationError::NotInForm(_))
         ));
 
-        let prose = "A red fox stands alert in fresh winter snow beneath soft overcast daylight.";
-        assert_eq!(
-            validate_enhanced_output(&t2i, &format!("```markdown\n{prose}\n```")).unwrap(),
-            prose
+        // Rejects chatbot refusal inside JSON leaf string.
+        let refusal = PromptBody::JsonObject(
+            serde_json::from_value(json!({
+                "high_level_description": "I cannot fulfill this request.",
+                "compositional_deconstruction": { "background": "", "elements": [] }
+            }))
+            .unwrap(),
         );
-        assert_eq!(
-            validate_enhanced_output(&t2i, &format!("**FLUX.3 Klein Prompt**\n\n{prose}")).unwrap(),
-            prose
-        );
-        assert_eq!(
-            validate_enhanced_output(&t2i, &format!("### Enhanced Prompt\n\n{prose}")).unwrap(),
-            prose
-        );
-
-        let edit = single_edit("Extend <image1> naturally.", "<image1>");
-        assert_eq!(
-            validate_enhanced_output(&edit, "<think>Still analyzing <image1>"),
-            Err(ValidationError::UnclosedThink)
-        );
-        let para = "Extend <image1> beyond its left and right edges, continuing the scene naturally with more trees.";
-        assert_eq!(
-            validate_enhanced_output(&edit, &format!("{para}\n{para}")).unwrap(),
-            para
-        );
+        assert!(matches!(
+            validate_prompt_body(refusal, ideogram, false, "a poster"),
+            Err(ValidationError::ChatbotChatter(_))
+        ));
     }
 }

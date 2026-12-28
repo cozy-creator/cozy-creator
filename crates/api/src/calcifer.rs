@@ -731,11 +731,21 @@ pub struct AskedPrompt {
     /// Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inferred_params: BTreeMap<String, serde_json::Value>,
+    /// Semantic reference IDs selected for the model invocation (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_references: Vec<String>,
 }
 
 impl AskedPrompt {
     pub fn is_empty(&self) -> bool {
-        self.typed.is_empty() && self.rewriter.is_none() && self.inferred_params.is_empty()
+        self.typed.is_empty()
+            && self.rewriter.is_none()
+            && self.inferred_params.is_empty()
+            && self.selected_references.is_empty()
+            && self.omitted_references.is_empty()
     }
 }
 

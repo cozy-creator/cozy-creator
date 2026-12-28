@@ -29,36 +29,6 @@ pub fn subject(n: usize) -> String {
     format!("<Subject {n}>")
 }
 
-/// A rewriter may change the action. It may not renumber, exchange or split a
-/// subject's sheets. A label mentioned in another definition is ambiguous.
-pub fn keeps_groups(text: &str, groups: &[(&str, Option<&str>)]) -> bool {
-    let Some((defs, _)) = text
-        .trim_start()
-        .strip_prefix("subject_definitions:")
-        .and_then(|section| section.split_once("summary:"))
-    else {
-        return false;
-    };
-    groups.iter().enumerate().all(|(i, &(face, body))| {
-        let tag = subject(i + 1);
-        let mut lines = defs
-            .lines()
-            .filter(|s| s.contains(face) || body.is_some_and(|b| s.contains(b)) || s.contains(&tag));
-        let Some(line) = lines.next() else {
-            return false;
-        };
-        lines.next().is_none()
-            && line
-                .trim_start_matches([' ', '\t', '-', '*'])
-                .starts_with(&tag)
-            && line.matches(face).count() == 1
-            && match body {
-                Some(b) => line.matches(b).count() == 1 && line.find(face) < line.find(b),
-                None => line.matches("<Picture ").count() == 1,
-            }
-    })
-}
-
 fn face_retention(i: usize) -> String {
     format!("{}: partially_preserved - keep the facial identity only.", subject(i))
 }
@@ -121,34 +91,40 @@ pub fn render(text: &str, definitions: &[String], faces: &[usize]) -> String {
     format!("subject_definitions:\n{defs}{rest}")
 }
 
-/// Only sanitize model-written retention lines. Leave explicit editor instructions intact.
-pub fn render_rewrite(text: &str, definitions: &[String], faces: &[usize]) -> Option<String> {
-    let prompt = render(text, definitions, faces);
+/// Sanitize face-only retention lines without discarding Qwen-4 rewrites (`cl-1851`).
+pub fn sanitize_face_retention(text: &str, faces: &[usize]) -> String {
     if faces.is_empty() {
-        return Some(prompt);
+        return text.to_owned();
     }
-    // A rewrite can reassert full clothing retention even after its subject
-    // definitions have been corrected. Protect only the affected subject lines.
     let mut retention = false;
     let mut lines = Vec::new();
-    for line in prompt.lines() {
+    for line in text.lines() {
         let trimmed = line.trim_start_matches([' ', '\t', '-', '*']);
         if trimmed.starts_with("retention_analysis:") {
             retention = true;
-        } else if ["summary:", "detailed_description:", "integrated_multimodal_description:", "overall_soundscape:", "non_diegetic_music:"].iter().any(|h| trimmed.starts_with(h)) {
+        } else if [
+            "summary:",
+            "detailed_description:",
+            "integrated_multimodal_description:",
+            "overall_soundscape:",
+            "non_diegetic_music:",
+        ]
+        .iter()
+        .any(|h| trimmed.starts_with(h))
+        {
             retention = false;
         }
-        if retention && let Some(&i) = faces.iter().find(|&&n| trimmed.contains(&subject(n))) {
-            // Never remove or transfer a second actor's instructions on a shared line.
-            if !trimmed.starts_with(&subject(i)) || trimmed.matches("<Subject ").count() != 1 {
-                return None;
-            }
+        if retention
+            && let Some(&i) = faces.iter().find(|&&n| trimmed.contains(&subject(n)))
+            && trimmed.starts_with(&subject(i))
+            && trimmed.matches("<Subject ").count() == 1
+        {
             lines.push(face_retention(i));
         } else {
             lines.push(line.to_owned());
         }
     }
-    Some(lines.join("\n"))
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -156,21 +132,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rewritten_subjects_cannot_exchange_sheets_or_overwrite_the_binding() {
-        let groups = [
-            ("<Picture 1>", Some("<Picture 2>")),
-            ("<Picture 3>", Some("<Picture 4>")),
-        ];
+    fn render_and_budget_work_without_prose_scraping() {
         let text = "subject_definitions:\n<Subject 1> from <Picture 1> and <Picture 2>\n<Subject 2> from <Picture 3> and <Picture 4>\nsummary:\nWave.";
-        assert!(keeps_groups(text, &groups));
-        assert!(!keeps_groups(
-            &text.replace("<Picture 1> and <Picture 2>", "<Picture 2> and <Picture 1>"),
-            &groups
-        ));
-        assert!(!keeps_groups(
-            &text.replace("<Picture 2>", "<Picture 4>"),
-            &groups
-        ));
         let result = render(
             text,
             &["<Subject 1> approved".into(), "<Subject 2> approved".into()],
@@ -180,8 +143,11 @@ mod tests {
             result,
             "subject_definitions:\n<Subject 1> approved\n<Subject 2> approved\n\nsummary:\nWave."
         );
-        let mixed = "summary:\nWave.\nretention_analysis:\n<Subject 1>: keep <Subject 2> in the red coat.";
-        assert!(render_rewrite(mixed, &["<Subject 1> approved".into()], &[1]).is_none());
+        let face_text = "summary:\nWave.\nretention_analysis:\n<Subject 1>: fully_preserved - keep clothing.";
+        assert!(
+            sanitize_face_retention(face_text, &[1])
+                .contains("<Subject 1>: partially_preserved - keep the facial identity only.")
+        );
         assert!(check_budget(["image"; 9]).is_ok());
         assert!(check_budget(["image"; 10]).is_err());
     }

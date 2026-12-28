@@ -300,6 +300,7 @@ const CardBody = memo(function CardBody({
               origin: inspectedTake.data.origin,
               tool: inspectedTake.data.routed?.tool ?? inspectedTake.data.tool,
               fields: inspectedTake.data.fields ?? null,
+              omittedReferences: inspectedTake.data.omitted_references ?? null,
               includeEditTargets: true,
             }
       : undefined

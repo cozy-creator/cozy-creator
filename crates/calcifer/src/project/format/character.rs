@@ -152,7 +152,7 @@ impl Asset {
                     || !name.chars().any(char::is_alphabetic)
                     || matches!(
                         key.as_str(),
-                        "cleaned" | "image" | "video" | "audio" | "file"
+                        "cleaned" | "image" | "video" | "audio" | "file" | "body" | "face"
                     )
                     || !names.insert(key)
                 {

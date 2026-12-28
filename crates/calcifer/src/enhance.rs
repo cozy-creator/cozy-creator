@@ -1,9 +1,8 @@
 //! Thin host UX layer for prompt enhancement (`cl-1454`, `cl-1496`).
 //!
-//! - **Layer 1 ([`compile_project_prompt`] / [`compile_bound_prompt`]):** Deterministically
+//! - **Layer 1 ([`compile_project_bundle`] / [`compile_bound_bundle`]):** Deterministically
 //!   compiles Cozy canvas syntax (`<Edit:Photo> with <Woman1>`) or direct `cozy run` payloads
-//!   into a project-agnostic [`CanonicalPrompt`], preserving the target model manifest's exact
-//!   reference label format (`<Picture {n}>`, `<image{n}>`, `image {n}`).
+//!   into a Stage 1 semantic [`PromptBundle`] (plus [`CanonicalPrompt`] for legacy/official modes).
 //! - **Layer 2 ([`EnhancerService`]):** Host memoization (256-entry FIFO cache), blur-to-render
 //!   in-flight coalescing, and graceful raw-prompt fallback delegating all prompt rewriting,
 //!   1024 px reference-image capping, `PROMPT_GUIDE.md` assembly, and output validation to the
@@ -26,6 +25,10 @@ use ::api::{
     },
     error::{Error, Kind},
     interface::{Callable, Interface, Type},
+    invocation_plan::{
+        AssetRole, AvailableAsset, PromptBody, PromptBundle, RefLimits, SelectedRef,
+        resolve_plan_references,
+    },
     machine::Priority,
     param_inference::{
         InferableParamSpec, collect_explicit_fields, collect_inferable_params,
@@ -68,6 +71,12 @@ pub(crate) struct EnhancedResult {
     pub timing_ms: u64,
     /// Sanitized invocation parameters inferred for user-unset inferable fields (`xs-291`).
     pub params: BTreeMap<String, Value>,
+    /// Semantic reference IDs selected by Qwen-4 (`cl-1851`).
+    pub selected_references: Vec<String>,
+    /// Semantic reference IDs omitted by Qwen-4 (`cl-1851`).
+    pub omitted_references: Vec<String>,
+    /// Semantic reference IDs explicitly pinned by the user (`locked_include: true`, `cl-1851`).
+    pub pinned_references: Vec<String>,
 }
 
 impl EnhancedResult {
@@ -84,18 +93,22 @@ impl EnhancedResult {
             reused: Some(self.reused),
             timing_ms: Some(self.timing_ms),
             inferred_params: self.params.clone(),
+            selected_references: self.selected_references.clone(),
+            omitted_references: self.omitted_references.clone(),
+            pinned_references: self.pinned_references.clone(),
         }
     }
 }
 
 /// Decoded payload returned by `_/prompt-enhancer/enhance` or any compatible drop-in `.wasm`
-/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, params? }`).
+/// prompt-enhancer package (`{ prompt, rewriter?, checkpoint?, rewriter_label?, references?, params? }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EnhancerPackageReply {
     pub prompt: String,
     pub rewriter: Option<String>,
     pub rewriter_label: Option<String>,
     pub checkpoint: String,
+    pub references: Option<Vec<SelectedRef>>,
     pub params: BTreeMap<String, Value>,
 }
 
@@ -108,19 +121,19 @@ impl EnhancerPackageReply {
                 "prompt enhancer returned a non-object result",
             ));
         };
-        let prompt = obj
-            .get("prompt")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                Error::new(
+        let prompt = match obj.get("prompt") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Some(Value::Object(map)) if !map.is_empty() => {
+                serde_json::to_string(map).unwrap_or_default()
+            }
+            _ => {
+                return Err(Error::new(
                     Kind::Unavailable,
                     "enhance_invalid",
                     "prompt enhancer returned an empty prompt",
-                )
-            })?
-            .to_owned();
+                ));
+            }
+        };
         let rewriter = obj
             .get("rewriter")
             .and_then(Value::as_str)
@@ -139,6 +152,16 @@ impl EnhancerPackageReply {
             .map(str::trim)
             .unwrap_or_default()
             .to_owned();
+        let references = match obj.get("references") {
+            Some(Value::Array(items)) => Some(
+                items
+                    .iter()
+                    .filter_map(|item| serde_json::from_value::<SelectedRef>(item.clone()).ok())
+                    .filter(|r| !r.id.is_empty())
+                    .collect(),
+            ),
+            _ => None,
+        };
         let mut params = BTreeMap::new();
         if let Some(Value::Object(raw_params)) = obj.get("params") {
             for (k, v) in raw_params {
@@ -152,6 +175,7 @@ impl EnhancerPackageReply {
             rewriter,
             rewriter_label,
             checkpoint,
+            references,
             params,
         })
     }
@@ -178,6 +202,11 @@ pub(crate) struct PromptFor<'a> {
     pub interface: Option<&'a Interface>,
     pub made: &'a Map<String, Value>,
     pub canonical: &'a CanonicalPrompt,
+    /// Optional Stage 1 semantic [`PromptBundle`] (`cl-1851`), used for `Qwen4` mode so Qwen-4
+    /// sees semantic `<id>` / `<group>` asset identities rather than pre-baked slot labels.
+    pub bundle: Option<&'a PromptBundle>,
+    /// Semantic reference IDs explicitly pinned by the user (`locked_include: true`).
+    pub pinned_references: &'a [String],
     /// Raw inputs for this call (used to detect an `edit_frame` and derive explicit user-locked keys when `explicit_fields` is `None`).
     pub explicit_inputs: &'a Map<String, Value>,
     /// Optional pre-captured set of user-explicit fields (taken before schema defaults or
@@ -198,6 +227,12 @@ pub(crate) struct Rewriting {
     /// validating returned `reply.params`, `xs-291`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inferable_params: Vec<InferableParamSpec>,
+    /// Stage 1 semantic bundle used to resolve `selected_references` / `omitted_references` (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bundle: Option<PromptBundle>,
+    /// User-pinned semantic reference IDs carried into CRDT provenance (`cl-1851`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pinned_references: Vec<String>,
     /// The model it's for, as a person reads it.
     #[serde(default)]
     model: String,
@@ -393,11 +428,13 @@ impl EnhancerService {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     {
-        self.enhance_with_params(
+        self.enhance_with_bundle(
             "",
             cache_key,
             mode,
             fallback_label,
+            Vec::new(),
+            None,
             Vec::new(),
             force,
             hard_fail,
@@ -417,6 +454,43 @@ impl EnhancerService {
         mode: &EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
+        force: bool,
+        hard_fail: bool,
+        in_line: Option<oneshot::Sender<()>>,
+        run_enhancer: F,
+    ) -> Result<EnhanceOutcome, Error>
+    where
+        F: FnOnce(Option<oneshot::Sender<()>>, u64) -> Fut,
+        Fut: Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
+    {
+        self.enhance_with_bundle(
+            project,
+            cache_key,
+            mode,
+            fallback_label,
+            allowed_params,
+            None,
+            Vec::new(),
+            force,
+            hard_fail,
+            in_line,
+            run_enhancer,
+        )
+        .await
+    }
+
+    /// Memoized + in-flight coalesced execution core validating returned `params` and resolving
+    /// `selected_references` / `omitted_references` against `bundle` (`cl-1851`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn enhance_with_bundle<F, Fut>(
+        &self,
+        project: &str,
+        cache_key: String,
+        mode: &EnhancerMode,
+        fallback_label: String,
+        allowed_params: Vec<InferableParamSpec>,
+        bundle: Option<PromptBundle>,
+        pinned_references: Vec<String>,
         force: bool,
         hard_fail: bool,
         mut in_line: Option<oneshot::Sender<()>>,
@@ -446,7 +520,7 @@ impl EnhancerService {
         // Join an existing in-flight call for the same cache key (e.g. Render arriving while
         // speculative blur/idle pre-enhance is already running) so zero duplicate work runs,
         // and dropping all waiters immediately cancels the underlying enhancement run (`cl-1539`).
-        let mut asks = Some((fallback_label, allowed_params, run_enhancer));
+        let mut asks = Some((fallback_label, allowed_params, bundle, pinned_references, run_enhancer));
         loop {
             let (rewrite, joined) = {
                 let mut in_flight = self.in_flight.lock().expect("enhancer in_flight lock");
@@ -457,9 +531,19 @@ impl EnhancerService {
                         (going, true)
                     }
                     None => {
-                        let (fallback_label, allowed_params, run_enhancer) = asks.take().expect("asked for itself once");
+                        let (fallback_label, allowed_params, bundle, pinned_references, run_enhancer) =
+                            asks.take().expect("asked for itself once");
                         let number = self.numbers.fetch_add(1, Ordering::Relaxed);
-                        let rewrite = self.rewrite(cache_key.clone(), number, mode.clone(), fallback_label, allowed_params, run_enhancer(in_line.take(), number));
+                        let rewrite = self.rewrite(
+                            cache_key.clone(),
+                            number,
+                            mode.clone(),
+                            fallback_label,
+                            allowed_params,
+                            bundle,
+                            pinned_references,
+                            run_enhancer(in_line.take(), number),
+                        );
                         in_flight.insert(cache_key.clone(), (number, rewrite.downgrade().expect("not polled yet")));
                         (rewrite, false)
                     }
@@ -484,6 +568,7 @@ impl EnhancerService {
 
     /// The rewrite `run_enhancer` makes, kept in the cache if it can be used. Once a newer one with its key has answered, it answers the same
     /// instead, however it ended, and keeps nothing.
+    #[allow(clippy::too_many_arguments)]
     fn rewrite(
         &self,
         key: String,
@@ -491,6 +576,8 @@ impl EnhancerService {
         mode: EnhancerMode,
         fallback_label: String,
         allowed_params: Vec<InferableParamSpec>,
+        bundle: Option<PromptBundle>,
+        pinned_references: Vec<String>,
         run_enhancer: impl Future<Output = Result<EnhancerPackageReply, Error>> + Send + 'static,
     ) -> Shared<Rewrite> {
         let place = InFlight(self.clone(), key, number);
@@ -537,6 +624,14 @@ impl EnhancerService {
                     validated_params.insert(k, clean);
                 }
             }
+            let (selected_references, omitted_references) = match (&bundle, &reply.references) {
+                (Some(b), Some(refs)) if !b.selectable_asset_ids().is_empty() => {
+                    let body = PromptBody::Text(prompt.clone());
+                    let resolved = resolve_plan_references(b, Some(refs.as_slice()), &body);
+                    (resolved.selected_ids, resolved.omitted_ids)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
             Ok(EnhancedResult {
                 prompt,
                 rewriter,
@@ -545,6 +640,9 @@ impl EnhancerService {
                 reused: false,
                 timing_ms,
                 params: validated_params,
+                selected_references,
+                omitted_references,
+                pinned_references,
             })
         };
         crate::private_io::context(scope, async move {
@@ -588,7 +686,7 @@ impl EnhancerService {
         force: bool,
         hard_fail: bool,
     ) -> Result<EnhanceOutcome, Error> {
-        let Rewriting { target, mut input, cache_key, mode, label, inferable_params, model, in_form } = rewriting;
+        let Rewriting { target, mut input, cache_key, mode, label, inferable_params, bundle, pinned_references, model, in_form } = rewriting;
         let own = matches!(mode, EnhancerMode::Custom(_));
         let (api, project) = (api.clone(), place.project.clone().unwrap_or_default());
         let in_line = place.in_line.take();
@@ -597,9 +695,9 @@ impl EnhancerService {
         if self.refused.lock().expect("refused lock").contains(&key) {
             input.insert("seed".into(), json!(fresh_seed()));
         }
-        let outcome = self.enhance_with_params(&project, cache_key, &mode, label, inferable_params, force, hard_fail, in_line, |in_line, number| async move {
+        let outcome = self.enhance_with_bundle(&project, cache_key, &mode, label, inferable_params, bundle, pinned_references, force, hard_fail, in_line, |in_line, number| async move {
             if own {
-                without_unknown_seed(&api, &place, &target, &mut input).await;
+                fit_custom_enhancer_input(&api, &place, &target, &mut input).await;
             }
             let began: Option<Box<dyn FnOnce(&crate::RunId) + Send + Sync>> =
                 Some(Box::new(move |run| {
@@ -626,16 +724,17 @@ impl EnhancerService {
     }
 }
 
-/// A person's own rewriter that doesn't declare `seed` isn't sent it, as it would refuse the whole call: that came after the first such
-/// rewriters (cl-1740). If its package can't be read here, the call itself says why.
-async fn without_unknown_seed(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
+/// Project closed-schema third-party `.wasm` enhancers down to ONLY the fields they declare
+/// (`cl-1740`, `cl-1851`): e.g. stripping `seed`, `available_assets`, `prompt_form`, `locked_params`,
+/// or `ref_limits` when the custom `.wasm` does not declare them.
+async fn fit_custom_enhancer_input(api: &Arc<Api>, place: &Place, target: &str, input: &mut Map<String, Value>) {
     let on = place.on.first().cloned().unwrap_or_else(|| On::Machine("local".into()));
     let Ok(package) = crate::project::host::Host::new(api).read_published(&place.hub, target, &on).await else { return };
     let function = target.split('@').next().and_then(|target| target.rsplit('/').next()).unwrap_or_default();
     let interface = Interface::parse(package.document()).ok();
     let Some(callable) = interface.as_ref().and_then(|interface| interface.callables.iter().find(|callable| callable.name == function)) else { return };
-    if !callable.request.open && !callable.has_field("seed") {
-        input.remove("seed");
+    if !callable.request.open {
+        input.retain(|field, _| callable.has_field(field));
     }
 }
 
@@ -711,9 +810,13 @@ impl PromptFor<'_> {
             checkpoint_override.as_deref().unwrap_or(""),
             loras_override.join(",")
         ));
-        let cache_key = self
-            .canonical
-            .cache_key(self.model_target, &mode, &cache_sig);
+        let use_bundle = mode == EnhancerMode::Qwen4 && self.bundle.is_some();
+        let cache_key = if let Some(bundle) = self.bundle.filter(|_| use_bundle) {
+            bundle.cache_key(&mode, &cache_sig)
+        } else {
+            self.canonical
+                .cache_key(self.model_target, &mode, &cache_sig)
+        };
 
         let label = official_label.unwrap_or_else(|| mode.label().to_owned());
         let target_model = format!(
@@ -721,15 +824,27 @@ impl PromptFor<'_> {
             self.package.trim().strip_prefix("_/").unwrap_or(self.package.trim()),
             self.entrypoint
         );
-        let input = build_enhancer_input(
-            self.canonical,
-            pkg_mode,
-            &target_model,
-            guide_override,
-            checkpoint_override.or(official_checkpoint),
-            loras_override,
-            &inferable_params,
-        );
+        let input = if let Some(bundle) = self.bundle.filter(|_| use_bundle) {
+            build_bundle_enhancer_input(
+                bundle,
+                pkg_mode,
+                &target_model,
+                guide_override,
+                checkpoint_override.or(official_checkpoint),
+                loras_override,
+                &inferable_params,
+            )
+        } else {
+            build_enhancer_input(
+                self.canonical,
+                pkg_mode,
+                &target_model,
+                guide_override,
+                checkpoint_override.or(official_checkpoint),
+                loras_override,
+                &inferable_params,
+            )
+        };
         let builtin = ::api::builtins::find(self.package);
         Some(Rewriting {
             target: enhancer_target,
@@ -738,10 +853,113 @@ impl PromptFor<'_> {
             mode,
             label,
             inferable_params,
+            bundle: self.bundle.filter(|_| use_bundle).cloned(),
+            pinned_references: self.pinned_references.to_vec(),
             model: builtin.as_ref().map_or_else(|| self.package.to_owned(), |builtin| builtin.title()),
             in_form: builtin.and_then(|builtin| builtin.spec.prompting.form).is_some_and(|form| form.is_all_it_reads()),
         })
     }
+}
+
+/// Builds the Stage 1 semantic `PromptBundle` wire payload accepted by `_/prompt-enhancer/enhance`
+/// in Qwen-4 mode (`cl-1851`): preserves semantic `<id>` / `<group>` mentions without premature
+/// slot-label baking and attaches `available_assets`, `prompt_form`, `locked_params`, `ref_limits`,
+/// and 1:1 ordered `images`.
+pub(crate) fn build_bundle_enhancer_input(
+    bundle: &PromptBundle,
+    mode: &str,
+    target_model: &str,
+    guide_override: Option<String>,
+    checkpoint_override: Option<String>,
+    loras_override: Vec<String>,
+    inferable_params: &[InferableParamSpec],
+) -> Map<String, Value> {
+    let mut input = Map::new();
+    input.insert("prompt".into(), Value::String(bundle.human_prompt.clone()));
+    if !bundle.available_assets.is_empty() {
+        input.insert(
+            "available_assets".into(),
+            serde_json::to_value(&bundle.available_assets).unwrap_or_else(|_| json!([])),
+        );
+    }
+    input.insert(
+        "prompt_form".into(),
+        Value::String(bundle.prompt_form.as_str().to_owned()),
+    );
+    if !bundle.locked_params.is_empty() {
+        input.insert("locked_params".into(), json!(bundle.locked_params));
+    }
+    if let Some(limits) = &bundle.ref_limits {
+        input.insert("ref_limits".into(), json!(limits));
+    }
+    let image_digests: Vec<Value> = bundle
+        .available_assets
+        .iter()
+        .filter(|a| a.kind.eq_ignore_ascii_case("image") && a.asset.starts_with("sha256:"))
+        .map(|a| Value::String(a.asset.clone()))
+        .collect();
+    if !image_digests.is_empty() {
+        input.insert("images".into(), Value::Array(image_digests));
+    }
+    input.insert("mode".into(), Value::String(mode.to_owned()));
+    if !target_model.trim().is_empty() {
+        input.insert("target_model".into(), Value::String(target_model.to_owned()));
+    }
+    if let Some(guide) = guide_override.filter(|g| !g.trim().is_empty()) {
+        input.insert("guide".into(), Value::String(guide));
+    }
+    if let Some(ar) = bundle
+        .aspect_ratio
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("aspect_ratio".into(), Value::String(ar.to_owned()));
+    }
+    if let Some(neg) = bundle
+        .negative_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("negative_prompt".into(), Value::String(neg.to_owned()));
+    }
+    if let Some(edit_mode) = bundle
+        .edit_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        input.insert("edit_mode".into(), Value::String(edit_mode.to_owned()));
+    }
+    if let Some(duration_s) = bundle.duration_s.filter(|d| d.is_finite() && *d > 0.0) {
+        input.insert("duration_s".into(), json!(duration_s));
+    }
+    if let Some(generate_audio) = bundle.generate_audio {
+        input.insert("generate_audio".into(), Value::Bool(generate_audio));
+    }
+    if let Some(hear_source_audio) = bundle.hear_source_audio {
+        input.insert("hear_source_audio".into(), Value::Bool(hear_source_audio));
+    }
+    if let Some(ckpt) = checkpoint_override.filter(|s| !s.trim().is_empty()) {
+        input.insert("checkpoint".into(), Value::String(ckpt));
+    }
+    if !loras_override.is_empty() {
+        input.insert(
+            "loras".into(),
+            Value::Array(loras_override.into_iter().map(Value::String).collect()),
+        );
+    }
+    if !inferable_params.is_empty() {
+        let items: Vec<Value> = inferable_params
+            .iter()
+            .filter_map(|p| serde_json::to_value(p).ok())
+            .collect();
+        if !items.is_empty() {
+            input.insert("inferable_params".into(), Value::Array(items));
+        }
+    }
+    input
 }
 
 /// Builds the typed wire payload accepted by `_/prompt-enhancer/enhance` and any compatible
@@ -945,25 +1163,207 @@ fn resolve_canonical_bool(
         })
 }
 
-/// Layer 1: Deterministically compiles a project box's Cozy canvas prompt (`<Edit:Photo>`,
-/// `<Woman1>`, `<text_box>`) into a project-agnostic [`CanonicalPrompt`] using `project::binder`
-/// and the target model manifest's declared reference label format.
-pub(crate) fn compile_project_prompt(
+/// Layer 1: Deterministically compiles a project box's Cozy canvas prompt into BOTH:
+/// - Stage 1 semantic [`PromptBundle`] (preserving `<ashlyn>`, `<Edit:Photo>`, `<Face:ashlyn>`
+///   without premature slot-label baking, `cl-1851`), used for Qwen-4 and Stage 2B direct-send, and
+/// - Legacy [`CanonicalPrompt`] (pre-rendered native labels), used for `mode == "official"`
+///   upsamplers and legacy custom `.wasm` enhancers.
+pub(crate) fn compile_project_bundle(
     call: &binder::Call<'_>,
-) -> Result<Option<CanonicalPrompt>, Error> {
-    if binder::primary_prompt_field(call.callable).is_none() {
+    pinned_references: &[String],
+) -> Result<Option<(PromptBundle, CanonicalPrompt)>, Error> {
+    let Some(primary_field) = binder::primary_prompt_field(call.callable) else {
         return Ok(None);
-    }
+    };
     let mut raw_call = *call;
     raw_call.enhanced = None;
+    // Bind with `own: None` so Stage 2B wrapping does NOT pre-wrap before Qwen-4 sees the raw prompt.
+    raw_call.own = None;
     let bound = binder::bind(&raw_call)?;
-    // A trimmed plate isn't cut yet, so its clip and range say which it is.
     let plate = file_at(&bound.payload, "plate").and_then(|file| match file.strip_prefix(binder::CUT) {
         Some(n) => bound.cuts.get(n.parse::<usize>().ok()?).map(|cut| format!("{} {}", cut.source, cut.range)),
         None => file.starts_with("sha256:").then(|| file.to_owned()),
     });
     let edits = plate.map(|plate| ("video", plate));
-    Ok(canonical(call.callable, &bound.payload, call.fields, edits))
+    let Some(canon) = canonical(call.callable, &bound.payload, call.fields, edits.clone()) else {
+        return Ok(None);
+    };
+    let human_prompt = binder::semantic_human_prompt(call).unwrap_or_else(|| canon.prompt.clone());
+    let explicit_fields = collect_explicit_fields(call.fields);
+    let bundle = build_prompt_bundle(
+        call.package,
+        call.callable,
+        primary_field,
+        &bound.payload,
+        call.fields,
+        &explicit_fields,
+        &human_prompt,
+        &canon,
+        edits,
+        pinned_references,
+    );
+    Ok(Some((bundle, canon)))
+}
+
+/// Compiles a bound `cozy run` request payload into BOTH Stage 1 [`PromptBundle`] (using
+/// `raw_prompt_text` captured before label baking when available) and [`CanonicalPrompt`].
+pub(crate) fn compile_bound_bundle(
+    package: &str,
+    callable: &Callable,
+    payload: &Map<String, Value>,
+    raw_prompt_text: Option<&str>,
+    explicit_fields: &BTreeSet<String>,
+) -> Option<(PromptBundle, CanonicalPrompt)> {
+    let primary_field = binder::primary_prompt_field(callable)?;
+    let references = payload
+        .get(primary_field)
+        .map(needs::labels::references)
+        .unwrap_or_default();
+    let given = |asset: &str, role: Option<&str>| {
+        references.iter().any(|one| {
+            one.get("file").and_then(Value::as_str) == Some(asset)
+                && role.is_none_or(|role| one.get("role").and_then(Value::as_str) == Some(role))
+        })
+    };
+    let held = |at| file_at(payload, at).filter(|file| file.starts_with("sha256:"));
+    let edits = held("plate")
+        .filter(|plate| !given(plate, Some("edit")))
+        .map(|plate| ("video", plate.to_owned()))
+        .or_else(|| {
+            held("image")
+                .filter(|image| !given(image, None))
+                .map(|image| ("image", image.to_owned()))
+        });
+    let mut canon = canonical(callable, payload, payload, edits.clone())?;
+    canon.edit_mode = words_of(payload.get("edit"));
+    let human_prompt = raw_prompt_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| canon.prompt.clone());
+    let bundle = build_prompt_bundle(
+        package,
+        callable,
+        primary_field,
+        payload,
+        payload,
+        explicit_fields,
+        &human_prompt,
+        &canon,
+        edits,
+        &[],
+    );
+    Some((bundle, canon))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prompt_bundle(
+    package: &str,
+    callable: &Callable,
+    primary_field: &str,
+    payload: &Map<String, Value>,
+    fields: &Map<String, Value>,
+    explicit_fields: &BTreeSet<String>,
+    human_prompt: &str,
+    canon: &CanonicalPrompt,
+    edits: Option<(&str, String)>,
+    pinned_references: &[String],
+) -> PromptBundle {
+    let prompt_spec = callable
+        .request
+        .fields
+        .iter()
+        .find(|f| f.name == primary_field)
+        .and_then(|f| match f.ty.plain() {
+            Type::Prompt(spec) => Some(spec),
+            _ => None,
+        });
+    let prompt_refs = payload
+        .get(primary_field)
+        .map(needs::labels::references)
+        .unwrap_or_default();
+    let mut available_assets =
+        binder::available_assets_from_references(&prompt_refs, pinned_references);
+
+    // Top-level slot assets (`plate`, `image`, `first_frame`, `last_frame`) are shown to Qwen-4
+    // for visual context with `slot_only: true` without entering `prompt.references[]`.
+    if let Some((kind, asset)) = edits {
+        available_assets.insert(
+            0,
+            AvailableAsset {
+                id: if kind == "video" { "plate" } else { "source_image" }.to_owned(),
+                group: None,
+                kind: kind.to_owned(),
+                role: AssetRole::Edit,
+                asset,
+                description: None,
+                mentioned: true,
+                locked_edit: true,
+                locked_include: true,
+                slot_only: true,
+                asset_type: None,
+                metadata: Map::new(),
+            },
+        );
+    }
+    for (slot_name, role) in [
+        ("first_frame", AssetRole::FirstFrame),
+        ("last_frame", AssetRole::LastFrame),
+    ] {
+        if let Some(asset) = file_at(payload, slot_name).filter(|f| f.starts_with("sha256:"))
+            && !available_assets
+                .iter()
+                .any(|a| a.asset == asset && a.role == role)
+        {
+            available_assets.push(AvailableAsset {
+                id: slot_name.to_owned(),
+                group: None,
+                kind: "image".to_owned(),
+                role,
+                asset: asset.to_owned(),
+                description: None,
+                mentioned: true,
+                locked_edit: false,
+                locked_include: false,
+                slot_only: true,
+                asset_type: None,
+                metadata: Map::new(),
+            });
+        }
+    }
+
+    let locked_params: BTreeMap<String, Value> = explicit_fields
+        .iter()
+        .filter(|k| k.as_str() != primary_field && k.as_str() != "negative_prompt")
+        .filter_map(|k| {
+            let v = fields.get(k).or_else(|| payload.get(k))?.clone();
+            (!v.is_null()).then(|| (k.clone(), v))
+        })
+        .collect();
+    let inferable_params = collect_inferable_params(callable, fields, explicit_fields);
+    let form = binder::prompt_form_for_package(package);
+    let target_model = format!(
+        "{}/{}",
+        package.trim().strip_prefix("_/").unwrap_or(package.trim()),
+        callable.name
+    );
+
+    PromptBundle {
+        human_prompt: human_prompt.to_owned(),
+        available_assets,
+        target_model,
+        prompt_form: form.kind(),
+        locked_params,
+        inferable_params,
+        ref_limits: RefLimits::for_callable(package, callable, prompt_spec),
+        edit_mode: canon.edit_mode.clone(),
+        negative_prompt: canon.negative_prompt.clone(),
+        aspect_ratio: canon.aspect_ratio.clone(),
+        duration_s: canon.duration_s,
+        generate_audio: canon.generate_audio,
+        hear_source_audio: canon.hear_source_audio,
+        preserve_blank_edit: false,
+    }
 }
 
 /// Compiles an already-bound `cozy run` request payload into a [`CanonicalPrompt`] for direct CLI
@@ -1232,6 +1632,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "openuncensored/qwen4-35b-a3b-uncensored@0.4.0-rc.1".into(),
+                        references: None,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1404,6 +1805,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
+                        references: None,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1426,6 +1828,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        references: None,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1450,7 +1853,7 @@ mod tests {
             }));
             assert!((&mut ahead).now_or_never().is_none());
             let mut render = Box::pin(svc.enhance_with(key, &EnhancerMode::Qwen4, "Qwen-4".into(), false, false, || async {
-                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), params: BTreeMap::new() })
+                Ok(EnhancerPackageReply { prompt: "Rewritten.".into(), rewriter: None, rewriter_label: None, checkpoint: "ckpt".into(), references: None, params: BTreeMap::new() })
             }));
             assert!((&mut render).now_or_never().is_none());
             gate.notify_one();
@@ -1494,6 +1897,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        references: None,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1520,6 +1924,7 @@ mod tests {
                         rewriter: None,
                         rewriter_label: None,
                         checkpoint: String::new(),
+                        references: None,
                         params: BTreeMap::new(),
                     })
                 },
@@ -1557,6 +1962,7 @@ mod tests {
                     rewriter: Some("qwen4".into()),
                     rewriter_label: Some("Qwen-4".into()),
                     checkpoint: "ckpt".into(),
+                    references: None,
                     params: BTreeMap::new(),
                 })
             })
@@ -1651,7 +2057,7 @@ mod tests {
             tokio::spawn(async move {
                 let run = || async move {
                     let words = answer.await.unwrap().map_err(|why| Error::new(Kind::Unavailable, "failed", why))?;
-                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), params: BTreeMap::new() })
+                    Ok(EnhancerPackageReply { prompt: words.into(), rewriter: None, rewriter_label: None, checkpoint: String::new(), references: None, params: BTreeMap::new() })
                 };
                 match service.enhance_with("key".into(), &EnhancerMode::Qwen4, "Qwen4".into(), force, false, run).await.unwrap() {
                     EnhanceOutcome::Enhanced(result) => result.prompt,
@@ -1714,7 +2120,7 @@ mod tests {
         let custom_mode = EnhancerMode::Custom("acme/my-enhancer/enhance".into());
         let custom_guide = resolve_guide_for_mode(&custom_mode, builtin.package, Some(&iface))
             .expect("custom enhancer must receive built-in PROMPT_GUIDE.md");
-        assert!(custom_guide.contains("<Picture 1>"));
+        assert!(custom_guide.contains("MiniMax-H3-Image"));
     }
 
     /// A negative prompt that names only a box that's gone is bound to nothing: the rewriter isn't told the name instead.
@@ -1913,6 +2319,8 @@ mod tests {
             interface: Some(&qwen2_iface),
             made: &Map::new(),
             canonical: &canonical,
+            bundle: None,
+            pinned_references: &[],
             explicit_inputs: &unset_inputs,
             explicit_fields: None,
             mode: EnhancerMode::Qwen4,
@@ -1937,6 +2345,8 @@ mod tests {
             interface: Some(&qwen2_iface),
             made: &Map::new(),
             canonical: &canonical,
+            bundle: None,
+            pinned_references: &[],
             explicit_inputs: &locked_inputs,
             explicit_fields: None,
             mode: EnhancerMode::Qwen4,
@@ -1965,6 +2375,7 @@ mod tests {
                         rewriter: Some("qwen4".into()),
                         rewriter_label: Some("Qwen-4".into()),
                         checkpoint: "ckpt".into(),
+                        references: None,
                         params: BTreeMap::from([
                             ("aspect_ratio".into(), json!("16:9")),
                             ("turbo".into(), json!(false)),

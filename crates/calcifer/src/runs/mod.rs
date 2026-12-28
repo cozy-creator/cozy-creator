@@ -1028,37 +1028,160 @@ pub(crate) struct Unwritten {
     pub(crate) rewriting: crate::enhance::Rewriting,
     /// The field of the run's payload the prompt is in.
     field: String,
+    /// Target package name for resolving the callable/prompt_spec on Stage 3 binding (`cl-1851`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    package: String,
+    /// Target entrypoint name (`cl-1851`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    entrypoint: String,
     /// User-explicit fields captured before derived seeds/normalization/defaults so inferred
     /// parameters can never override user-set values (`xs-291`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     explicit_fields: std::collections::BTreeSet<String>,
 }
 
+/// Output of applying an enhanced [`crate::enhance::EnhancedResult`] onto a queued run (`cl-1851`).
+pub(crate) struct AppliedPlan {
+    pub(crate) payload: v1::Json,
+    pub(crate) inputs: Option<Vec<v1::InputFile>>,
+    pub(crate) typed: std::collections::BTreeMap<String, String>,
+    pub(crate) applied_params: std::collections::BTreeMap<String, serde_json::Value>,
+    pub(crate) selected_references: Vec<String>,
+    pub(crate) omitted_references: Vec<String>,
+}
+
 impl Unwritten {
-    /// What `run` is sent with once its prompt is `words` and its inferred parameters are
-    /// `inferred_params`, along with the typed prompt words and exact applied inferred parameters.
-    pub(crate) fn payload(
+    /// Applies `made` onto `run` through the Stage 3 deterministic binder when a semantic
+    /// `PromptBundle` is present (pruning omitted references, expanding semantic tags to native
+    /// model labels, filtering `spec.inputs`, and enforcing `xs-291` user-locked params).
+    pub(crate) fn apply_plan(
         &self,
         run: &crate::store::RunRow,
-        words: &str,
-        inferred_params: &std::collections::BTreeMap<String, serde_json::Value>,
-    ) -> Option<(
-        v1::Json,
-        std::collections::BTreeMap<String, String>,
-        std::collections::BTreeMap<String, serde_json::Value>,
-    )> {
-        let typed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
+        made: &crate::enhance::EnhancedResult,
+    ) -> Option<AppliedPlan> {
+        let typed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(run.spec.payload.as_ref()?.get()).ok()?;
         let mut sent = typed.clone();
-        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, words) {
+
+        if let Some(bundle) = self.rewriting.bundle.as_ref()
+            && let Some(builtin) = ::api::builtins::find(&self.package)
+            && let Some(callable) = builtin
+                .interface()
+                .callables
+                .into_iter()
+                .find(|c| c.name == self.entrypoint)
+        {
+            let prompt_spec = callable
+                .request
+                .fields
+                .iter()
+                .find(|f| f.name == self.field)
+                .and_then(|f| match f.ty.plain() {
+                    ::api::interface::Type::Prompt(spec) => Some(spec),
+                    _ => None,
+                });
+            let has_selection =
+                !made.selected_references.is_empty() || !made.omitted_references.is_empty();
+            let plan_refs = has_selection.then(|| {
+                made.selected_references
+                    .iter()
+                    .map(|id| ::api::invocation_plan::SelectedRef::new(id.clone()))
+                    .collect()
+            });
+            let form = crate::project::binder::prompt_form_for_package(&self.package);
+            let plan = ::api::invocation_plan::InvocationPlan {
+                references: plan_refs,
+                params: made.params.clone(),
+                prompt: ::api::invocation_plan::PromptBody::from_wire_str(&made.prompt, form),
+            };
+            let bound = ::needs::bind_invocation_plan(
+                bundle,
+                plan,
+                &callable,
+                prompt_spec,
+                &typed,
+                true,
+            );
+            if !crate::enhance::apply_enhanced_prompt_to_payload(
+                &self.field,
+                &mut sent,
+                &bound.prompt_text,
+            ) {
+                return None;
+            }
+            if let Some(serde_json::Value::Object(obj)) = sent.get_mut(&self.field)
+                && (obj.contains_key("references")
+                    || bundle.available_assets.iter().any(|a| a.is_selectable_reference()))
+            {
+                obj.insert(
+                    "references".into(),
+                    serde_json::Value::Array(bound.references.clone()),
+                );
+            }
+            let mut applied_params = std::collections::BTreeMap::new();
+            for (k, v) in bound.applied_params {
+                if !self.explicit_fields.contains(&k) {
+                    sent.insert(k.clone(), v.clone());
+                    applied_params.insert(k, v);
+                }
+            }
+            let ref_prefix = format!("{}.references.", self.field);
+            let inputs = if !bound.omitted_ids.is_empty() {
+                let by_digest: std::collections::HashMap<&str, &v1::InputFile> = run
+                    .spec
+                    .inputs
+                    .iter()
+                    .map(|i| (i.digest.as_str(), i))
+                    .collect();
+                let mut next_inputs: Vec<v1::InputFile> = run
+                    .spec
+                    .inputs
+                    .iter()
+                    .filter(|i| !i.field.starts_with(&ref_prefix))
+                    .cloned()
+                    .collect();
+                for (idx, r) in bound.references.iter().enumerate() {
+                    let Some(digest) = r.get("file").and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(template) = by_digest.get(digest) {
+                        let mut item = (*template).clone();
+                        item.field = format!("{ref_prefix}{idx}.file");
+                        item.order = idx as u32;
+                        next_inputs.push(item);
+                    }
+                }
+                Some(next_inputs)
+            } else {
+                None
+            };
+            return Some(AppliedPlan {
+                payload: bind::json_object(&sent),
+                inputs,
+                typed: crate::enhance::typed_words(&typed, &sent),
+                applied_params,
+                selected_references: bound.selected_ids,
+                omitted_references: bound.omitted_ids,
+            });
+        }
+
+        if !crate::enhance::apply_enhanced_prompt_to_payload(&self.field, &mut sent, &made.prompt) {
             return None;
         }
-        let applied = crate::enhance::apply_inferred_params_to_payload(
+        let applied_params = crate::enhance::apply_inferred_params_to_payload(
             &mut sent,
-            inferred_params,
+            &made.params,
             &self.rewriting.inferable_params,
             &self.explicit_fields,
         );
-        Some((bind::json_object(&sent), crate::enhance::typed_words(&typed, &sent), applied))
+        Some(AppliedPlan {
+            payload: bind::json_object(&sent),
+            inputs: None,
+            typed: crate::enhance::typed_words(&typed, &sent),
+            applied_params,
+            selected_references: made.selected_references.clone(),
+            omitted_references: made.omitted_references.clone(),
+        })
     }
 
     /// Holds the pictures its rewriter reads where the rewrite's run finds them, from the run's own inputs in `given`: `cozy run` may have
@@ -1259,7 +1382,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             on: on.clone(),
         }
     };
-    let (mut submit, mut notes, remote_inputs, explicit_fields) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
+    let (mut submit, mut notes, remote_inputs, explicit_fields, raw_prompt_text) = Box::pin(call(api, code, callable, ask, key, &hub)).await?;
     if let (Some(_), Some(named)) = (&ended, ask.project.as_deref()) {
         api.projects.store(api, named).await?.machines_ended_said();
     }
@@ -1391,6 +1514,7 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             false => ask.plain.then(|| "off".into()),
         };
     }
+    let mut compiled_bundle: Option<(::api::invocation_plan::PromptBundle, ::api::canonical_prompt::CanonicalPrompt)> = None;
     if purpose == For::Run
         && ask.warm.is_none()
         && !ask.recipes
@@ -1399,7 +1523,13 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
         && (ask.rewriter.is_some() || crate::enhance::rewrites(package, interface, callable))
         && let Some(field) = crate::project::binder::primary_prompt_field(callable)
         && let Some(bound_payload) = bound.as_ref()
-        && let Some(canonical) = crate::enhance::compile_bound_prompt(callable, bound_payload)
+        && let Some((bundle, canonical)) = crate::enhance::compile_bound_bundle(
+            package,
+            callable,
+            bound_payload,
+            raw_prompt_text.as_deref(),
+            &explicit_fields,
+        )
     {
         let prompt = crate::enhance::PromptFor {
             package,
@@ -1409,6 +1539,8 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
             interface: Some(interface),
             made: &direct_run_made_models(&submit.spec.models),
             canonical: &canonical,
+            bundle: Some(&bundle),
+            pinned_references: &[],
             explicit_inputs: bound_payload,
             explicit_fields: Some(&explicit_fields),
             mode: direct_enhancer_mode,
@@ -1418,7 +1550,88 @@ async fn prepare_scoped(api: &Arc<Api>, key: &str, ask: &RunRequest, purpose: Fo
                 Some(goes) => goes.divide = true,
                 None => {
                     notes.push(Note { level: NoteLevel::Info, message: format!("Its prompt is rewritten first ({}).", rewriting.label) });
-                    unwritten = Some(Unwritten { rewriting, field: field.to_owned(), explicit_fields });
+                    unwritten = Some(Unwritten {
+                        rewriting,
+                        field: field.to_owned(),
+                        package: package.to_owned(),
+                        entrypoint: callable.name.clone(),
+                        explicit_fields: explicit_fields.clone(),
+                    });
+                }
+            }
+        }
+        compiled_bundle = Some((bundle, canonical));
+    }
+    // Stage 2B universal runtime direct-send (`--no-enhance` / `rewriter = "off"`): deterministically
+    // wrap raw prompts for structured-form models (`Json` / `H3Sections`) through the exact same
+    // Stage 3 binder, guarded by `!ask.plain`, `preserve_blank_edit`, and already-formatted passthrough.
+    if unwritten.is_none()
+        && submit.goes.is_none()
+        && purpose == For::Run
+        && ask.warm.is_none()
+        && !ask.recipes
+        && !ask.plain
+        && !interface.runs_recipes(callable)
+    {
+        let form = crate::project::binder::prompt_form_for_package(package);
+        if form.kind() != ::api::invocation_plan::PromptFormKind::Words
+            && let Some(field) = crate::project::binder::primary_prompt_field(callable)
+            && let Some(bound_payload) = bound.as_ref()
+        {
+            let bundle_opt = compiled_bundle.map(|(b, _)| b).or_else(|| {
+                crate::enhance::compile_bound_bundle(
+                    package,
+                    callable,
+                    bound_payload,
+                    raw_prompt_text.as_deref(),
+                    &explicit_fields,
+                )
+                .map(|(b, _)| b)
+            });
+            if let Some(mut bundle) = bundle_opt {
+                let prompt_refs = bound_payload
+                    .get(field)
+                    .map(::needs::labels::references)
+                    .unwrap_or_default();
+                bundle.preserve_blank_edit =
+                    crate::project::binder::is_blank_single_image_outpaint_refs(
+                        bound_payload.get(crate::project::binder::EDIT_FRAME_FIELD),
+                        &bundle.human_prompt,
+                        &prompt_refs,
+                    );
+                let direct_plan = ::api::invocation_plan::compile_direct_plan(&bundle, form);
+                let prompt_spec = callable
+                    .request
+                    .fields
+                    .iter()
+                    .find(|f| f.name == field)
+                    .and_then(|f| match f.ty.plain() {
+                        ::api::interface::Type::Prompt(spec) => Some(spec),
+                        _ => None,
+                    });
+                let bound_plan = ::needs::bind_invocation_plan(
+                    &bundle,
+                    direct_plan,
+                    callable,
+                    prompt_spec,
+                    bound_payload,
+                    false,
+                );
+                let mut updated = bound_payload.clone();
+                if crate::enhance::apply_enhanced_prompt_to_payload(
+                    field,
+                    &mut updated,
+                    &bound_plan.prompt_text,
+                ) {
+                    if let Some(serde_json::Value::Object(obj)) = updated.get_mut(field)
+                        && obj.contains_key("references")
+                    {
+                        obj.insert(
+                            "references".into(),
+                            serde_json::Value::Array(bound_plan.references),
+                        );
+                    }
+                    submit.spec.payload = Some(bind::json_object(&updated));
                 }
             }
         }
@@ -1582,7 +1795,7 @@ async fn call(
     ask: &RunRequest,
     key: &str,
     hub: &str,
-) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>), Error> {
+) -> Result<(SubmitRun, Vec<Note>, Vec<(String, crate::artifacts::ResolvedArtifact)>, std::collections::BTreeSet<String>, Option<String>), Error> {
     if let Some(gpus) = ask.gpus {
         api::calcifer::gpu_count(&gpus.to_string()).map_err(|why| Error::new(Kind::Usage, "gpus_invalid", why))?;
         validate_provisioning_gpus(&code.on, Some(gpus), ask.warm.is_some())?;
@@ -1674,8 +1887,11 @@ async fn call(
         .as_ref()
         .map(|b| b.explicit_fields.clone())
         .unwrap_or_default();
+    let raw_prompt_text = bound
+        .as_ref()
+        .and_then(|b| b.raw_prompt_text.clone());
     submission.inputs.extend(code.files.iter().cloned());
-    Ok((submission, notes, remote_inputs, explicit_fields))
+    Ok((submission, notes, remote_inputs, explicit_fields, raw_prompt_text))
 }
 
 /// Resolves remote artifact inputs after placement picks `submit.on`:
@@ -2858,15 +3074,16 @@ pub(crate) mod tests {
         };
         deep(async move {
             let (by_box, by_run) = (json!(WORDS), with_pictures(WORDS, ["Mara", "Stage"], None));
+            let h3_direct = "subject_definitions:\n- <Picture 1>: edit\n- <Picture 2>: reference\n\ndetailed_description:\n[Shot 1] <Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat.";
             for (tool, words) in [
                 ("flux.3-klein/image", "image 2 takes the seat of the woman in image 1. Nobody but image 2 wears a hat."),
                 ("qwen-image-2/image", "<image2> takes the seat of the woman in <image1>. Nobody but <image2> wears a hat."),
-                ("minimax-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
-                ("p-h3-image/generate", "<Picture 2> takes the seat of the woman in <Picture 1>. Nobody but <Picture 2> wears a hat."),
+                ("minimax-h3-image/generate", h3_direct),
+                ("p-h3-image/generate", h3_direct),
             ] {
                 let rewriter = sent(tool, &by_box, false).await;
                 assert_eq!(sent(tool, &by_run, false).await, rewriter, "{tool}, its rewriter");
-                assert_eq!(rewriter["prompt"], words);
+                assert_eq!(rewriter["prompt"], WORDS);
                 let model = read(&sent(tool, &by_box, true).await);
                 assert_eq!(read(&sent(tool, &by_run, true).await), model, "{tool}, itself");
                 assert_eq!(model.0, words);
@@ -2896,7 +3113,7 @@ pub(crate) mod tests {
             for (tool, prompt, words) in [
                 (klein, with_pictures("<Mara> stands on <edit:Stage>.", ["Mara", "Stage"], None), "image 2 stands on image 1."),
                 ("qwen-image-2/image", with_pictures("<image1> stands on <image2>.", ["image1", "image2"], Some(1)), "<image2> stands on <image1>."),
-                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "<mara> stands on <STAGE>."),
+                ("minimax-h3/generate", with_pictures("<mara> stands on <edit:STAGE>.", ["Mara", "Stage"], None), "subject_definitions:\n- <Stage>: edit\n- <Mara>: reference\n\ndetailed_description:\n[Shot 1] <Mara> stands on <Stage>."),
             ] {
                 let first = sent(tool, &prompt, true).await["prompt"].take();
                 assert_eq!((&first["text"], &first["references"][0]["role"]), (&words.into(), &"edit".into()), "{tool}");

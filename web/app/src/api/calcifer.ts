@@ -180,7 +180,15 @@ rewriter?: string | null,
 /**
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
-inferred_params?: { [key in string]: JsonValue }, };
+inferred_params?: { [key in string]: JsonValue },
+/**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>, };
 
 /**
  * An asset: a stable name holding a set of files.
@@ -4675,6 +4683,14 @@ routed?: AutoRouteProvenance | null,
  * Invocation parameters inferred by the prompt enhancer for user-unset inferable fields (`xs-291`).
  */
 inferred_params?: { [key in string]: JsonValue },
+/**
+ * Semantic reference IDs selected for the model invocation (`cl-1851`).
+ */
+selected_references?: Array<string>,
+/**
+ * Semantic reference IDs omitted by the prompt enhancer (`cl-1851`).
+ */
+omitted_references?: Array<string>,
 /**
  * Why this attempt failed, when its run ended with an error rather than a file.
  */

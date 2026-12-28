@@ -1,0 +1,473 @@
+//! Byte-level `Grammar::JsonSchema` builder for `InvocationPlan` (`cl-1851`).
+//!
+//! Strictly adheres to `crates/strassen/src/author/json_schema.rs`:
+//! - Causal autoregressive key order: `"references"` -> `"params"` -> `"prompt"`.
+//! - Uses ONLY supported keywords (`type`, `properties`, `required`, `additionalProperties`,
+//!   `items`, `enum`, `const`, `anyOf`, `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`,
+//!   `minItems`/`maxItems`, `minLength`/`maxLength`) and NEVER places structural siblings beside
+//!   `anyOf` or `$ref`.
+//! - Bounds every string and array (`maxLength` / `maxItems`) so Qwen-4 finishes cleanly within
+//!   its token budget.
+
+use api::{
+    invocation_plan::PromptBundle,
+    param_inference::InferableParamSpec,
+};
+use cozy_plugin_spec::PromptForm;
+use serde_json::{Map, Value, json};
+
+const MAX_PROMPT_TEXT_LEN: u32 = 6000;
+const MAX_DESC_LEN: u32 = 1200;
+const MAX_TEXT_LITERAL_LEN: u32 = 600;
+const MAX_TYPE_TAG_LEN: u32 = 80;
+
+/// Build a `Grammar::JsonSchema`-compatible JSON Schema object constraining `_/qwen4/ask` to emit
+/// `{ "references": [...], "params": {...}, "prompt": ... }` in causal autoregressive key order.
+pub fn build_invocation_plan_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
+    let references_schema = build_references_schema(bundle);
+    let params_schema = build_params_schema(&bundle.inferable_params);
+    let prompt_schema = build_prompt_schema(bundle, form);
+
+    let mut props = Map::new();
+    props.insert("references".into(), references_schema);
+    props.insert("params".into(), params_schema);
+    props.insert("prompt".into(), prompt_schema);
+
+    let mut root = Map::new();
+    root.insert("type".into(), json!("object"));
+    root.insert("required".into(), json!(["references", "params", "prompt"]));
+    root.insert("additionalProperties".into(), json!(false));
+    root.insert("properties".into(), Value::Object(props));
+    Value::Object(root)
+}
+
+fn build_references_schema(bundle: &PromptBundle) -> Value {
+    let ids: Vec<Value> = bundle
+        .selectable_asset_ids()
+        .into_iter()
+        .map(|id| Value::String(id.to_owned()))
+        .collect();
+    if ids.is_empty() {
+        return json!({
+            "type": "array",
+            "maxItems": 0
+        });
+    }
+    let cap = bundle
+        .ref_limits
+        .as_ref()
+        .and_then(|l| l.max_total)
+        .unwrap_or(ids.len())
+        .min(ids.len());
+    json!({
+        "type": "array",
+        "maxItems": cap,
+        "items": {
+            "type": "string",
+            "enum": ids
+        }
+    })
+}
+
+fn build_params_schema(specs: &[InferableParamSpec]) -> Value {
+    let mut props = Map::new();
+    for spec in specs {
+        if let Some(prop) = inferable_param_schema(spec) {
+            props.insert(spec.name.clone(), prop);
+        }
+    }
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("object"));
+    obj.insert("properties".into(), Value::Object(props));
+    obj.insert("additionalProperties".into(), json!(false));
+    Value::Object(obj)
+}
+
+fn inferable_param_schema(spec: &InferableParamSpec) -> Option<Value> {
+    let mut obj = Map::new();
+    match spec.ty.as_str() {
+        "bool" => {
+            obj.insert("type".into(), json!("boolean"));
+        }
+        "int" => {
+            obj.insert("type".into(), json!("integer"));
+            if let Some(lo) = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15) {
+                if spec.min_exclusive {
+                    obj.insert("exclusiveMinimum".into(), json!(lo.floor() as i64));
+                } else {
+                    obj.insert("minimum".into(), json!(lo.ceil() as i64));
+                }
+            }
+            if let Some(hi) = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15) {
+                if spec.max_exclusive {
+                    obj.insert("exclusiveMaximum".into(), json!(hi.ceil() as i64));
+                } else {
+                    obj.insert("maximum".into(), json!(hi.floor() as i64));
+                }
+            }
+        }
+        "float" => {
+            obj.insert("type".into(), json!("number"));
+            if let Some(lo) = spec.min.filter(|v| v.is_finite() && v.abs() < 9e15) {
+                let key = if spec.min_exclusive { "exclusiveMinimum" } else { "minimum" };
+                obj.insert(key.into(), json!(lo));
+            }
+            if let Some(hi) = spec.max.filter(|v| v.is_finite() && v.abs() < 9e15) {
+                let key = if spec.max_exclusive { "exclusiveMaximum" } else { "maximum" };
+                obj.insert(key.into(), json!(hi));
+            }
+        }
+        "seed" => {
+            obj.insert("type".into(), json!("integer"));
+            obj.insert("minimum".into(), json!(0));
+        }
+        "str" => {
+            obj.insert("type".into(), json!("string"));
+            obj.insert("minLength".into(), json!(1));
+            obj.insert("maxLength".into(), json!(256));
+        }
+        "aspect_ratio" => {
+            obj.insert("type".into(), json!("string"));
+            if !spec.allowed_ratios.is_empty() {
+                obj.insert("enum".into(), json!(spec.allowed_ratios));
+            } else {
+                obj.insert("minLength".into(), json!(3));
+                obj.insert("maxLength".into(), json!(12));
+            }
+        }
+        "choice" => {
+            if spec.choices.is_empty() {
+                return None;
+            }
+            obj.insert("enum".into(), Value::Array(spec.choices.clone()));
+        }
+        _ => return None,
+    }
+    Some(Value::Object(obj))
+}
+
+fn ideogram_t2i_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["high_level_description", "compositional_deconstruction"],
+        "additionalProperties": false,
+        "properties": {
+            "high_level_description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_DESC_LEN
+            },
+            "compositional_deconstruction": {
+                "type": "object",
+                "required": ["background", "elements"],
+                "additionalProperties": false,
+                "properties": {
+                    "background": {
+                        "type": "string",
+                        "minLength": 0,
+                        "maxLength": MAX_DESC_LEN
+                    },
+                    "elements": {
+                        "type": "array",
+                        "maxItems": 24,
+                        "items": {
+                            "anyOf": [
+                                {
+                                    "type": "object",
+                                    "required": ["type", "desc"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "type": { "const": "obj" },
+                                        "desc": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": MAX_DESC_LEN
+                                        }
+                                    }
+                                },
+                                {
+                                    "type": "object",
+                                    "required": ["type", "text", "desc"],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "type": { "const": "text" },
+                                        "text": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": MAX_TEXT_LITERAL_LEN
+                                        },
+                                        "desc": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": MAX_DESC_LEN
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn ideogram_change_entry_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["type", "desc"],
+        "additionalProperties": false,
+        "properties": {
+            "type": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_TYPE_TAG_LEN
+            },
+            "desc": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_DESC_LEN
+            }
+        }
+    })
+}
+
+fn ideogram_i2i_schema() -> Value {
+    let entry = ideogram_change_entry_schema();
+    json!({
+        "type": "object",
+        "required": ["instruction_caption"],
+        "additionalProperties": false,
+        "properties": {
+            "instruction_caption": {
+                "type": "object",
+                "required": [
+                    "high_level_instruction",
+                    "content_change_instructions",
+                    "content_that_stay_the_same",
+                    "style_change_instructions",
+                    "style_that_stay_the_same"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                    "high_level_instruction": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_DESC_LEN
+                    },
+                    "content_change_instructions": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": entry
+                    },
+                    "content_that_stay_the_same": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "items": entry
+                    },
+                    "style_change_instructions": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": entry
+                    },
+                    "style_that_stay_the_same": {
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": entry
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn build_prompt_schema(bundle: &PromptBundle, form: PromptForm) -> Value {
+    match form {
+        PromptForm::Words | PromptForm::H3Sections => json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": MAX_PROMPT_TEXT_LEN
+        }),
+        PromptForm::Json { .. } => {
+            let has_selectable = !bundle.selectable_asset_ids().is_empty();
+            if !has_selectable {
+                ideogram_t2i_schema()
+            } else if bundle.has_locked_selectable_ref() {
+                ideogram_i2i_schema()
+            } else {
+                // Qwen-4 may choose `[]` (T2I) or 1+ references (I2I); zero siblings beside `anyOf`.
+                json!({
+                    "anyOf": [
+                        ideogram_i2i_schema(),
+                        ideogram_t2i_schema()
+                    ]
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use api::invocation_plan::{AssetRole, AvailableAsset, PromptFormKind, RefLimits};
+    use strassen::author::Grammar;
+
+    use super::*;
+
+    const IDEOGRAM_FORM: PromptForm = PromptForm::Json {
+        keys: &["high_level_description", "compositional_deconstruction"],
+        with_media: &["instruction_caption"],
+    };
+
+    fn base_bundle(assets: Vec<AvailableAsset>, inferable: Vec<InferableParamSpec>) -> PromptBundle {
+        PromptBundle {
+            human_prompt: "a test prompt".into(),
+            available_assets: assets,
+            target_model: "ideogram-4-6/generate".into(),
+            prompt_form: PromptFormKind::Json,
+            locked_params: BTreeMap::new(),
+            inferable_params: inferable,
+            ref_limits: Some(RefLimits {
+                max_images: Some(10),
+                max_videos: None,
+                max_audios: None,
+                max_total: Some(10),
+            }),
+            edit_mode: None,
+            negative_prompt: None,
+            aspect_ratio: None,
+            duration_s: None,
+            generate_audio: None,
+            hear_source_audio: None,
+            preserve_blank_edit: false,
+        }
+    }
+
+    fn sample_assets(locked_edit: bool) -> Vec<AvailableAsset> {
+        vec![
+            AvailableAsset {
+                id: "ashlyn.body".into(),
+                group: Some("ashlyn".into()),
+                kind: "image".into(),
+                role: if locked_edit { AssetRole::Edit } else { AssetRole::CharacterBody },
+                asset: "sha256:bbbb".into(),
+                description: Some("Full body sheet".into()),
+                mentioned: true,
+                locked_edit,
+                locked_include: locked_edit,
+                slot_only: false,
+                asset_type: Some("character".into()),
+                metadata: Map::new(),
+            },
+            AvailableAsset {
+                id: "ashlyn.face".into(),
+                group: Some("ashlyn".into()),
+                kind: "image".into(),
+                role: AssetRole::CharacterFace,
+                asset: "sha256:aaaa".into(),
+                description: Some("Face sheet".into()),
+                mentioned: true,
+                locked_edit: false,
+                locked_include: false,
+                slot_only: false,
+                asset_type: Some("character".into()),
+                metadata: Map::new(),
+            },
+        ]
+    }
+
+    fn sample_inferable() -> Vec<InferableParamSpec> {
+        vec![
+            InferableParamSpec {
+                name: "aspect_ratio".into(),
+                ty: "aspect_ratio".into(),
+                choices: vec![],
+                min: None,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+                min_ratio: Some(0.16),
+                max_ratio: Some(6.0),
+                allowed_ratios: vec![],
+                default: None,
+            },
+            InferableParamSpec {
+                name: "megapixels".into(),
+                ty: "choice".into(),
+                choices: vec![json!(1), json!(2), json!(4), json!(8)],
+                min: None,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+                min_ratio: None,
+                max_ratio: None,
+                allowed_ratios: vec![],
+                default: Some(json!(4)),
+            },
+            InferableParamSpec {
+                name: "duration_s".into(),
+                ty: "float".into(),
+                choices: vec![],
+                min: Some(5.0),
+                min_exclusive: false,
+                max: Some(15.0),
+                max_exclusive: false,
+                min_ratio: None,
+                max_ratio: None,
+                allowed_ratios: vec![],
+                default: Some(json!(5.0)),
+            },
+            InferableParamSpec {
+                name: "generate_audio".into(),
+                ty: "bool".into(),
+                choices: vec![],
+                min: None,
+                min_exclusive: false,
+                max: None,
+                max_exclusive: false,
+                min_ratio: None,
+                max_ratio: None,
+                allowed_ratios: vec![],
+                default: Some(json!(true)),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_generated_invocation_plan_schema_passes_strassen_json_schema_parser_and_key_order() {
+        let cases = [
+            ("words_t2i", PromptForm::Words, base_bundle(vec![], vec![])),
+            ("words_i2i_params", PromptForm::Words, base_bundle(sample_assets(false), sample_inferable())),
+            ("h3_t2v", PromptForm::H3Sections, base_bundle(vec![], sample_inferable())),
+            ("h3_ref2v", PromptForm::H3Sections, base_bundle(sample_assets(false), sample_inferable())),
+            ("ideogram_t2i", IDEOGRAM_FORM, base_bundle(vec![], sample_inferable())),
+            ("ideogram_i2i_optional", IDEOGRAM_FORM, base_bundle(sample_assets(false), sample_inferable())),
+            ("ideogram_i2i_locked", IDEOGRAM_FORM, base_bundle(sample_assets(true), sample_inferable())),
+        ];
+
+        for (label, form, bundle) in cases {
+            let schema = build_invocation_plan_schema(&bundle, form);
+            // Causal autoregressive key order: references -> params -> prompt.
+            let keys: Vec<&str> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, vec!["references", "params", "prompt"], "{label}: wrong key order");
+            assert_eq!(
+                schema["required"],
+                json!(["references", "params", "prompt"]),
+                "{label}: wrong required order"
+            );
+
+            // Must parse cleanly under Strassen's strict `JsonSchema::parse`!
+            let serialized = serde_json::to_string(&schema).expect("serialize schema");
+            Grammar::json_schema(serialized)
+                .validate()
+                .unwrap_or_else(|err| panic!("{label}: JsonSchema::parse rejected schema: {err}"));
+        }
+    }
+}

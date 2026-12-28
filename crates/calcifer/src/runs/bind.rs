@@ -170,6 +170,8 @@ pub(crate) struct Bound {
     pub unused: Vec<String>,
     /// User-explicit fields captured before derived `seed`, normalization, or defaults (`xs-291`).
     pub explicit_fields: BTreeSet<String>,
+    /// Raw primary prompt text captured before project/label rendering bakes slot labels (`cl-1851`).
+    pub raw_prompt_text: Option<String>,
 }
 
 /// A file bound to a payload field, whose value is its digest: `path` holds it here, and `shown` is
@@ -308,6 +310,12 @@ pub(crate) async fn bind(
     binder.fidelities()?;
     let tree_files = binder.trees(&mut files)?;
     let explicit_fields = api::param_inference::collect_explicit_fields(&binder.document);
+    let raw_prompt_text = crate::project::binder::primary_prompt_field(callable).and_then(|field| {
+        let val = binder.document.get(field)?;
+        val.as_str()
+            .or_else(|| val.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+    });
     binder.seed();
     let mut unused = vec![];
     if let Some(project) = &terms.project {
@@ -350,6 +358,7 @@ pub(crate) async fn bind(
         cut: binder.cut,
         unused,
         explicit_fields,
+        raw_prompt_text,
     })
 }
 

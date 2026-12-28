@@ -339,3 +339,69 @@ export function buildPinSetupPatch(
 
   return { tool, fields }
 }
+
+export interface EnhancedEntry {
+  prompt?: string | null
+  negative_prompt?: string | null
+  active?: boolean
+  basis?: string | null
+  rewriter?: string | null
+  rewriter_label?: string | null
+  checkpoint?: string | null
+  reused?: boolean | null
+  timing_ms?: number | null
+  inferred_params?: Record<string, unknown> | null
+  selected_references?: string[]
+  omitted_references?: string[]
+  pinned_references?: string[]
+}
+
+function modelRefOfEntry(entry: unknown): string | null {
+  if (typeof entry === "string") {
+    const trimmed = entry.trim()
+    return trimmed ? trimmed : null
+  }
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const ref = (entry as Record<string, unknown>).ref
+    if (typeof ref === "string") {
+      const trimmed = ref.trim()
+      return trimmed ? trimmed : null
+    }
+  }
+  return null
+}
+
+function primaryModelRefOfMap(models: unknown): string | null {
+  const direct = modelRefOfEntry(models)
+  if (direct) return direct
+  if (!models || typeof models !== "object" || Array.isArray(models)) return null
+  const entries = Object.entries(models as Record<string, unknown>)
+    .map(([slot, entry]) => ({ slot, ref: modelRefOfEntry(entry) }))
+    .filter((item): item is { slot: string; ref: string } => item.ref !== null)
+    .sort((a, b) => (a.slot < b.slot ? -1 : a.slot > b.slot ? 1 : 0))
+  for (const preferred of PRIMARY_MODEL_SLOTS) {
+    const found = entries.find((item) => slotLeaf(item.slot).toLowerCase() === preferred)
+    if (found) return found.ref
+  }
+  return entries.find((item) => !isAuxiliaryModelSlot(item.slot))?.ref ?? null
+}
+
+function stripKeyPrefix(raw: string): string {
+  const trimmed = raw.trim()
+  if (trimmed.startsWith("_/")) return trimmed.slice(2).trim()
+  if (trimmed.startsWith("local/")) return trimmed.slice(6).trim()
+  return trimmed
+}
+
+/** Deterministic per-model key matching Rust `crates/calcifer/src/project/format.rs::model_key`. */
+export function activeEnhancedModelKey(tool: string | null | undefined, models: unknown): string | null {
+  if (!tool) return null
+  const plain = stripKeyPrefix(stripRelease(tool))
+  if (!plain) return null
+  const rawModel = primaryModelRefOfMap(models)
+  if (rawModel) {
+    const slug = stripRelease(rawModel)
+    if (slug) return `${plain}@${slug}`
+  }
+  return plain
+}

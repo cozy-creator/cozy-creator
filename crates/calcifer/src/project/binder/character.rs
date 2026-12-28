@@ -1,13 +1,15 @@
 //! Bind a Character mention once to an approved snapshot. Each sheet travels as
-//! an ordinary image. Keep the grouping until edit promotion determines labels.
+//! an ordinary image (`body` first, then `face`, `cl-1851`). Keep the grouping until edit
+//! promotion and Stage 3 binding determine native labels.
 use super::{
     Binder, HashMap, PromptBindState, PromptToken, graph, json, name_key, render_tokenized_prompt,
 };
 
-use api::canonical_prompt::{contains_media_label, six_section};
+use api::canonical_prompt::six_section;
 
 pub(super) struct Subject {
     asset: usize,
+    pub(super) group: String,
     face: String,
     body: Option<String>,
     description: String,
@@ -17,6 +19,10 @@ impl Subject {
     fn token(&self) -> String {
         // Cannot collide with an authored reference (project names exclude '@').
         format!("@character:{}", self.asset)
+    }
+
+    pub(super) fn face_only(&self) -> bool {
+        self.body.is_none()
     }
 }
 
@@ -43,6 +49,10 @@ impl Binder<'_> {
             }
         }
         self.selected_looks.insert(j, (take.look.to_owned(), face_only));
+        let group = match mention.part {
+            Some(part) if take.look != "default" => format!("{}.{part}", asset.name),
+            _ => asset.name.clone(),
+        };
         let mut add = |sheet: &str, hash: &str, description: &str| -> Result<String, String> {
             if self.call.gone.contains(hash) {
                 return Err(format!(
@@ -50,24 +60,34 @@ impl Binder<'_> {
                 ));
             }
             let key = format!("{} {sheet}", asset.name);
+            let semantic_id = format!("{group}.{sheet}");
             let mut reference = json!({
                 "key": key, "type": "image", "file": hash, "asset_type": "character",
                 "role": "reference", "description": description,
                 "metadata": {
                     "character_id": asset.id, "look_id": take.look, "take_id": take.take,
-                    "sheet": sheet
+                    "sheet": sheet, "group": group, "semantic_id": semantic_id
                 }
             });
             if face_only {
                 reference["metadata"]["scope"] = json!("face");
+                reference["metadata"]["locked_include"] = json!(true);
             }
             state.references.push(reference);
             Ok(key)
         };
+        // Canonical sheet order (`cl-1851`): `body` first, then `face`, copying `description` onto
+        // `body` too so omitting `face` never loses the character's appearance description.
+        // For `<Face:Name>`, `take.body` is `None` and `take.description` is empty (zero body/wardrobe leak).
+        let body = take
+            .body
+            .as_deref()
+            .map(|hash| add("body", hash, &take.description))
+            .transpose()?;
         let face = add("face", &take.face, &take.description)?;
-        let body = take.body.as_deref().map(|hash| add("body", hash, "")).transpose()?;
         let subject = Subject {
             asset: j,
+            group,
             face,
             body,
             description: take.description,
@@ -122,19 +142,19 @@ impl PromptBindState {
         Ok(())
     }
 
-    /// Natural-prose rewrites (e.g. `qwen-image-2`, `minimax-h3-image`, `p-h3-image`,
-    /// `flux.3-klein`) do not repeat the verbatim `Character N is one person...` boilerplate;
-    /// accept them when every bound Character's required face (and full-look body) media label
-    /// survives cleanly (`cl-1629`).
-    fn keeps_prose_bindings(&self, text: &str, labels: &HashMap<String, String>) -> bool {
-        self.characters.iter().all(|subject| {
-            let face = labels[&subject.face].as_str();
-            contains_media_label(text, face)
-                && subject
-                    .body
-                    .as_ref()
-                    .is_none_or(|body| contains_media_label(text, labels[body].as_str()))
-        })
+    pub(super) fn face_only_subject_indices(&self) -> Vec<usize> {
+        self.characters
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.face_only().then_some(i + 1))
+            .collect()
+    }
+
+    pub(super) fn semantic_group_labels(&self) -> HashMap<String, String> {
+        self.characters
+            .iter()
+            .map(|s| (s.token(), format!("<{}>", s.group)))
+            .collect()
     }
 
     pub(super) fn character_text(
@@ -161,8 +181,8 @@ impl PromptBindState {
                     format!("{name}:")
                 } else {
                     format!(
-                        "{name} is one person. Use the facial features from {} and the build and clothing from {}. Show the person once, without the sheet layout.",
-                        labels[&subject.face], labels[body]
+                        "{name} is one person. Use the build and clothing from {} and the facial features from {}. Show the person once, without the sheet layout.",
+                        labels[body], labels[&subject.face]
                     )
                 }
             } else {
@@ -180,28 +200,16 @@ impl PromptBindState {
             }
             definitions.push(line);
         }
-        let mut text = render_tokenized_prompt(segments, &labels);
-        if let Some(original) = original {
-            // Keep a rewrite only if it preserves all approved bindings.
-            if six_section {
-                let groups = self
-                    .characters
-                    .iter()
-                    .map(|s| (labels[&s.face].as_str(), s.body.as_ref().map(|k| labels[k].as_str())))
-                    .collect::<Vec<_>>();
-                if six_section::keeps_groups(&text, &groups)
-                    && let Some(rewritten) = six_section::render_rewrite(&text, &definitions, &faces)
-                {
-                    return rewritten;
-                }
-            } else if definitions.iter().all(|line| text.contains(line))
-                || (!renders_description && self.keeps_prose_bindings(&text, &labels))
-            {
-                return text;
-            }
-            self.said
-                .push("The rewrite lost a Character grouping. Using the original prompt.".into());
-            text = render_tokenized_prompt(original, &labels);
+        let text = render_tokenized_prompt(segments, &labels);
+        // Per `cl-1851`: NEVER discard a rewrite via prose-scraping (`keeps_prose_bindings` /
+        // `six_section::keeps_groups` deleted). Keep rewrites cleanly, sanitizing only face-only
+        // retention lines on H3 six-section prompts.
+        if original.is_some() {
+            return if six_section && !faces.is_empty() {
+                six_section::sanitize_face_retention(&text, &faces)
+            } else {
+                text
+            };
         }
         if six_section {
             six_section::render(&text, &definitions, &faces)

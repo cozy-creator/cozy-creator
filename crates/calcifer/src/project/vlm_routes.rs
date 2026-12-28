@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use super::{Doc, binder, folder, format, graph, thumbs, vault};
 use crate::{
     api::{Api, Refusal, parse},
-    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_prompt},
+    enhance::{EnhanceOutcome, Place, PromptFor, compile_project_bundle},
     router::RouteMention,
     vlm::{self, ChatRequest, VlmBackend, VlmImage},
 };
@@ -256,7 +256,6 @@ pub(super) fn collect_context_from_prompts(
                         image_targets.push((digest, path));
                         Ok(())
                     };
-                    add(&key, selected.face)?;
                     if let Some(body) = selected.body {
                         let body_key = format!("@{key} body");
                         add(&body_key, body)?;
@@ -266,10 +265,11 @@ pub(super) fn collect_context_from_prompts(
                             mentions.push(RouteMention {
                                 key: body_key, role, kind: "image".into(),
                                 asset_type: Some("character".into()),
-                                description: Some("Clothing and build of the person in the previous image.".into()),
+                                description: Some("Clothing and build of the person in the next image.".into()),
                             });
                         }
                     }
+                    add(&key, selected.face)?;
                 }
                 continue;
             }
@@ -536,6 +536,9 @@ struct EnhanceAssetRequest {
     /// The machines it may use. None named: Calcifer picks.
     #[serde(default)]
     on: Vec<::api::calcifer::On>,
+    /// Optional semantic reference IDs explicitly pinned via UI "Include" (`locked_include: true`, `cl-1851`).
+    #[serde(default)]
+    pinned_references: Vec<String>,
 }
 
 pub(super) fn resolve_tool_interface(
@@ -683,7 +686,22 @@ pub(super) async fn enhance_asset(
         let fields = doc.inputs_of(i);
         let explicit_fields = ::api::param_inference::collect_explicit_fields(&fields);
 
+        let existing_pinned: Vec<String> = asset
+            .enhanced
+            .get(&model_key)
+            .map(|ep| ep.pinned_references.clone())
+            .unwrap_or_default();
+        let mut effective_pinned = existing_pinned.clone();
+        for id in &asked.pinned_references {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !effective_pinned.iter().any(|p| p == trimmed) {
+                effective_pinned.push(trimmed.to_owned());
+            }
+        }
+        let pins_changed = effective_pinned != existing_pinned;
+
         if !asked.force
+            && !pins_changed
             && let Some(existing) = doc.enhanced_in_force(i, &stand)
             && existing.rewriter.as_deref() == Some(effective_mode.as_str())
             && ::api::param_inference::still_fits(callable, existing.inferred_params.keys(), &explicit_fields)
@@ -699,6 +717,15 @@ pub(super) async fn enhance_asset(
             });
             if !existing.inferred_params.is_empty() {
                 reply["inferred_params"] = json!(existing.inferred_params);
+            }
+            if !existing.selected_references.is_empty() {
+                reply["selected_references"] = json!(existing.selected_references);
+            }
+            if !existing.omitted_references.is_empty() {
+                reply["omitted_references"] = json!(existing.omitted_references);
+            }
+            if !existing.pinned_references.is_empty() {
+                reply["pinned_references"] = json!(existing.pinned_references);
             }
             return Ok(Json(reply));
         }
@@ -726,7 +753,9 @@ pub(super) async fn enhance_asset(
             inline: &[],
             enhanced: None,
         };
-        let Some(canonical) = compile_project_prompt(&call).map_err(Refusal)? else {
+        let Some((bundle, canonical)) =
+            compile_project_bundle(&call, &effective_pinned).map_err(Refusal)?
+        else {
             return Ok(Json(json!({ "status": "skipped", "note": "Write a prompt first." })));
         };
 
@@ -739,7 +768,10 @@ pub(super) async fn enhance_asset(
             iface,
             model_key,
             current_basis,
+            bundle,
             canonical,
+            effective_pinned,
+            pins_changed,
             made,
             fields,
             explicit_fields,
@@ -753,7 +785,10 @@ pub(super) async fn enhance_asset(
         iface,
         model_key,
         current_basis,
+        bundle,
         canonical,
+        effective_pinned,
+        pins_changed,
         made,
         fields,
         explicit_fields,
@@ -781,6 +816,8 @@ pub(super) async fn enhance_asset(
         interface: Some(&iface),
         made: &made,
         canonical: &canonical,
+        bundle: Some(&bundle),
+        pinned_references: &effective_pinned,
         explicit_inputs: &fields,
         explicit_fields: Some(&explicit_fields),
         mode,
@@ -794,7 +831,7 @@ pub(super) async fn enhance_asset(
         turn: turn.clone(),
         ..Default::default()
     };
-    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force, false)).await.map_err(Refusal)?;
+    let outcome = Box::pin(api.enhancer.enhance(&api, prompt, place, asked.force || pins_changed, false)).await.map_err(Refusal)?;
 
     match outcome {
         EnhanceOutcome::Off => Ok(Json(json!({ "status": "off" }))),
@@ -830,6 +867,15 @@ pub(super) async fn enhance_asset(
             });
             if !res.params.is_empty() {
                 reply["inferred_params"] = json!(res.params);
+            }
+            if !res.selected_references.is_empty() {
+                reply["selected_references"] = json!(res.selected_references);
+            }
+            if !res.omitted_references.is_empty() {
+                reply["omitted_references"] = json!(res.omitted_references);
+            }
+            if !res.pinned_references.is_empty() {
+                reply["pinned_references"] = json!(res.pinned_references);
             }
             Ok(Json(reply))
         }
@@ -914,7 +960,7 @@ mod tests {
                 name: "Shot", tool: EDIT, package: builtin.package, title: builtin.spec.title, callable, fields: &fields, reserved: &[],
                 doc: &doc, own: Some(3), lock: &lock, stand: &stand, gone: &BTreeSet::new(), pickup: None, inline: &[], enhanced: None,
             };
-            let sent = compile_project_prompt(&call).unwrap().unwrap();
+            let (_, sent) = compile_project_bundle(&call, &[]).unwrap().unwrap();
             let key = sent.cache_key(EDIT, &EnhancerMode::Qwen4, "same");
             (stand[3].basis.clone().unwrap(), key, serde_json::to_value(&sent).unwrap())
         };
@@ -1423,7 +1469,14 @@ mod tests {
             inline: &[],
             enhanced: None,
         };
-        let compiled = compile_project_prompt(&call).unwrap().unwrap();
+        let (bundle, compiled) = compile_project_bundle(&call, &[]).unwrap().unwrap();
+        assert_eq!(
+            bundle.human_prompt,
+            "<Edit:Photo> swap person-1 with <Ref1> and person-2 with <Ref2>"
+        );
+        assert_eq!(bundle.available_assets.len(), 3);
+        assert_eq!(bundle.available_assets[0].id, "Photo");
+        assert!(bundle.available_assets[0].locked_edit);
         assert_eq!(
             compiled.prompt,
             "<Picture 1> swap person-1 with <Picture 2> and person-2 with <Picture 3>"
@@ -1475,7 +1528,10 @@ mod tests {
             inline: &[],
             enhanced: None,
         };
-        let compiled_qwen = compile_project_prompt(&qwen_call).unwrap().unwrap();
+        let (bundle_qwen, compiled_qwen) = compile_project_bundle(&qwen_call, &[]).unwrap().unwrap();
+        assert_eq!(bundle_qwen.human_prompt, "Swap <Ref1> and <Ref2> into <Edit:Photo>");
+        assert_eq!(bundle_qwen.available_assets[0].id, "Photo");
+        assert!(bundle_qwen.available_assets[0].locked_edit);
         assert_eq!(compiled_qwen.prompt, "Swap <image2> and <image3> into <image1>");
         assert_eq!(compiled_qwen.media[0].slot, 1);
         assert_eq!(compiled_qwen.media[0].role, "edit");

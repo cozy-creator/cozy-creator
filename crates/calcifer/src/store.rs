@@ -1553,15 +1553,44 @@ pub(crate) trait RunJournal {
         })
     }
 
-    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` if that changed
-    /// (cl-1578). `job`: what it goes on keeping.
-    fn prepared(&self, id: &str, payload: Option<v1::Json>, job: Option<Vec<u8>>, level: &str, text: &str) -> Result<Vec<Event>> {
+    /// What run `id` waited for as its job is done, and `text` says so in its log: it can be sent now, with `payload` and `spec_inputs`
+    /// if those changed (cl-1578, cl-1851). `job`: what it goes on keeping.
+    fn prepared(
+        &self,
+        id: &str,
+        payload: Option<v1::Json>,
+        spec_inputs: Option<Vec<v1::InputFile>>,
+        job: Option<Vec<u8>>,
+        level: &str,
+        text: &str,
+    ) -> Result<Vec<Event>> {
         self.journal_write(|tx| {
             let Some(mut row) = run_in(tx, id)?.filter(|row| row.state == State::Queued) else { return Ok(vec![]) };
             row.spec.payload = payload.or(row.spec.payload);
+            let removed: std::collections::HashSet<String> = match &spec_inputs {
+                Some(next) => {
+                    let kept: std::collections::HashSet<&str> = next.iter().map(|i| i.digest.as_str()).collect();
+                    row.spec
+                        .inputs
+                        .iter()
+                        .filter(|i| !kept.contains(i.digest.as_str()))
+                        .map(|i| i.digest.clone())
+                        .collect()
+                }
+                None => std::collections::HashSet::new(),
+            };
+            if let Some(inputs) = spec_inputs {
+                row.spec.inputs = inputs;
+            }
             let spec = seal_run(tx, id, &run_context(id, "spec"), &serde_json::to_vec(&row.spec).expect("serializes"))?;
             let job = job.map(|job| seal_run(tx, id, &run_context(id, "job"), &job)).transpose()?;
-            tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
+            if removed.is_empty() {
+                tx.execute("UPDATE runs SET spec = ?2, job = ?3 WHERE id = ?1", params![id, spec, job])?;
+            } else {
+                row.inputs.retain(|(d, _)| !removed.contains(&d.to_string()));
+                let inputs = seal_run_text(tx, id, &run_context(id, "inputs"), &serde_json::to_string(&row.inputs).expect("serializes"))?;
+                tx.execute("UPDATE runs SET spec = ?2, job = ?3, inputs = ?4 WHERE id = ?1", params![id, spec, job, inputs])?;
+            }
             Ok(vec![note_in(tx, id, level, text)?])
         })
     }

@@ -8140,7 +8140,14 @@ impl Walk {
                             inline: &[],
                             enhanced: None,
                         };
-                        if let Ok(Some(canonical)) = crate::enhance::compile_project_prompt(&raw_call) {
+                        let existing_pinned: Vec<String> = asset
+                            .enhanced
+                            .get(&model_key)
+                            .map(|ep| ep.pinned_references.clone())
+                            .unwrap_or_default();
+                        if let Ok(Some((bundle, canonical))) =
+                            crate::enhance::compile_project_bundle(&raw_call, &existing_pinned)
+                        {
                             let cancel = Some(vlm_routes::project_cancel_signal(&api, &self.project.root));
                             let prompt = || crate::enhance::PromptFor {
                                 package: &package.name,
@@ -8150,6 +8157,8 @@ impl Walk {
                                 interface: Some(&iface),
                                 made: enhance_made.as_ref().unwrap_or(&asset.made),
                                 canonical: &canonical,
+                                bundle: Some(&bundle),
+                                pinned_references: &existing_pinned,
                                 explicit_inputs: &fields,
                                 explicit_fields: Some(&explicit_fields),
                                 mode: enhancer_mode.clone(),
@@ -8244,6 +8253,8 @@ impl Walk {
             let call = binder::Call { name: &name, tool: &effective_with, package: &package.name, title: &title, callable: &callable, fields: &fields, reserved: &reserved, doc, own: Some(i), lock, stand, gone: &gone, pickup: pickup.as_ref(), inline: &[], enhanced: active_enhanced.as_ref() };
             let mut bound = binder::bind(&call)?;
             let inferred_params = std::mem::take(&mut bound.inferred_params);
+            let selected_references = std::mem::take(&mut bound.selected_references);
+            let omitted_references = std::mem::take(&mut bound.omitted_references);
             let prompt = AskedPrompt {
                 typed: (active_enhanced.as_ref())
                     .and_then(|_| binder::bind(&binder::Call { enhanced: None, ..call }).ok())
@@ -8251,6 +8262,8 @@ impl Walk {
                     .unwrap_or_default(),
                 rewriter: chosen_rewriter,
                 inferred_params: inferred_params.clone(),
+                selected_references: selected_references.clone(),
+                omitted_references: omitted_references.clone(),
             };
             // Keep the selected plate alive through upload. The project source itself never
             // enters the list of staged media for this request.
@@ -8431,7 +8444,7 @@ impl Walk {
                 self.folder().update_lock(|lock| number = lock.number(&name, &asset.kind))?;
             }
             let created_at_ms = next.take.as_ref().and_then(|take| take.created_at_ms).or_else(|| Some(now_ms()));
-            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, ..Default::default() };
+            let mut version = Version { id: key.clone(), number, created_at_ms, inputs: inputs.clone(), warnings, text: version_text, fields: Some(version_fields), routed: routed_provenance, inferred_params, selected_references, omitted_references, ..Default::default() };
             if let Some(seed) = explicit_seed.filter(|_| maker.accepts.contains("seed")) {
                 version.seed = Some(seed);
             } else if seeded {
