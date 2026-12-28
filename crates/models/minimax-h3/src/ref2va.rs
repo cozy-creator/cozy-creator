@@ -28,8 +28,8 @@ pub const H3_MAX_CANVAS_RATIO: u32 = 4;
 pub const H3_QWEN_VIDEO_SAMPLE_FPS: f64 = 2.0;
 pub const H3_QWEN_TEMPORAL_PATCH_SIZE: usize = 2;
 
-/// Whether the still parts of a clip are left out, of clips to guide a video and to refer to alike: only in the mode `fast`. A tile is
-/// 256 × 256 pixels and counts as still while a hand or a shoe moves in it, so that changes people (`cr-623`).
+/// Whether the still parts of a clip are left out, of clips to guide a video and to refer to alike: only in the mode `fast`.
+/// `standard` and `full` read a clip whole, as things at rest vanish or get invented more often without its still parts (`cr-685`).
 pub(crate) fn thins_clips(profile: InferenceProfile) -> bool {
     profile == InferenceProfile::Aggressive
 }
