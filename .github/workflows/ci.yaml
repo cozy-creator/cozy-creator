@@ -120,6 +120,8 @@ jobs:
           install: false
       - name: Build web/app (with cross-OS case-sensitivity guard)
         run: bash web/build.sh
+      - name: Test web/app
+        run: pnpm --dir web/app test
       - name: Typecheck web/journeys
         run: |
           set -euo pipefail
