@@ -1667,9 +1667,14 @@ detailed_description:
         assert!(guide.contains("20–30 words"));
         assert!(guide.contains("34–48 words"));
         assert!(guide.contains("discard any plain white studio backdrop or sheet grid"));
-        // On-camera singing/speech lip-sync guard (`cr-739`): never misclassify on-camera vocals
-        // into `non_diegetic_music:` or seal lips closed when `hear_source_audio: true`.
+        // On-camera singing/speech lip-sync guard (`cr-739`): tie vocal descriptions strictly to
+        // the user's words, never put on-camera vocals under `non_diegetic_music:`, never seal
+        // lips closed when `hear_source_audio: true`, and never invent when locked singing ends.
+        assert!(guide.contains("not off-screen background music"));
         assert!(guide.contains("natural lip-synced singing or speech"));
-        assert!(guide.contains("suppresses on-camera lip-sync"));
+        assert!(guide.contains("the locked audio governs timing"));
+        assert!(guide.contains("mouth movement follow the guide plate"));
+        assert!(!guide.contains("never `N/A` when active source audio is locked"));
+        assert!(!guide.contains("suppresses on-camera lip-sync"));
     }
 }
