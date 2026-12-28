@@ -10,7 +10,6 @@ tag = "v4.9.0"
 commit = "0383f97e16189dd5872503395e2f9be7dcf26c3f"
 license = "BSD-3-Clause"
 used_by = [
-    "csrc/custom/gemm_nvfp4_tcgen05.cu",
     "csrc/custom/gemm_fp8_gated_residual_tma.cu",
     "csrc/adapted/gemm_int8_mma.cu",
     "csrc/adapted/gemm_int8_tma.cu",

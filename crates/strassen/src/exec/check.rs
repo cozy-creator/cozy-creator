@@ -2058,7 +2058,7 @@ fn verify_segment_opts(
         if let Some(&norm) = merged {
             in_8_bits = Some((start, norm));
         }
-        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "gemm_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
+        let quantizes = matches!(kernel_id.as_str(), "gemm_int8_mma" | "gemm_fp8_tma" | "cublaslt_matmul_fp8" | "cublaslt_matmul_nvfp4") || opt.is_some_and(|opt| opt.swiglu_linear_out.contains_key(&idx));
         let of_norm = graph.node(*node_id).is_some_and(|node| matches!(node.op, OpKind::Linear { .. })) && kernel_id == "gemm_int8_mma";
         let has_it = |val: &ValId| opt.is_some_and(|opt| opt.segmented_broadcast.contains_key(val)) || (of_norm && in_8_bits == Some((start, *val)));
         let written = output_slices.iter().find(|(_, slice)| slice.is_outside() && !skipped && merged.is_none());
@@ -2181,7 +2181,7 @@ fn verify_segment_opts(
             };
             let dim = *x_d.shape.last().unwrap_or(&0);
             let rows = x_d.numel().unwrap_or(0) / dim.max(1);
-            let need = act_quant_layout(rows, dim).map_or(u64::MAX, |(_, n)| n);
+            let need = act_quant_layout(WeightEncoding::Int8, rows, dim).map_or(u64::MAX, |(_, n)| n);
             if need > quant_act_scratch_backing {
                 return Err(CheckError::BackingOutOfBounds {
                     context: format!("{seg_ctx}.fused_mod_quant[{op_i}]"),
@@ -2221,7 +2221,7 @@ fn verify_segment_opts(
             for &c_op in &spec.consumer_ops {
                 let _ = node_at(c_op)?;
                 for &(_, input) in &spec.input_vals {
-                    keeps_unread(c_op, input, act_quant_layout(spec.m, spec.k), "fused_act_prologues")?;
+                    keeps_unread(c_op, input, act_quant_layout(WeightEncoding::Int8, spec.m, spec.k), "fused_act_prologues")?;
                 }
                 if opt.split_linear_in.contains_key(&c_op)
                     || opt.swiglu_linear_out.contains_key(&c_op)
@@ -2260,7 +2260,7 @@ fn verify_segment_opts(
         }
         for (&op_i, (h_slice, rows, ff)) in &opt.swiglu_linear_out {
             let _ = node_at(op_i)?;
-            keeps_unread(op_i, *h_slice, act_quant_layout(*rows, *ff), "swiglu_linear_out")?;
+            keeps_unread(op_i, *h_slice, act_quant_layout(WeightEncoding::Int8, *rows, *ff), "swiglu_linear_out")?;
             let _ = check_slice_in_backing(
                 h_slice,
                 arena_backing_bytes,

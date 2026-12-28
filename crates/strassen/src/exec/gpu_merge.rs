@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use crate::adapter::{LoraDelta, QuantBakeGrid};
+use crate::adapter::LoraDelta;
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, LoraBakeDeltaArgs, StreamHandle};
 use crate::engine::CudaEngineInner;
 use crate::exec::adapter_cache::{MergeRounding, WeightAdapters, fwht256_regular_in_place, reject_refit_dora};
-use crate::exec::dma_stage::{PinnedDmaRing, UploadSource};
+use crate::exec::dma_stage::{Maker, PinnedDmaRing, UploadSource};
 use crate::ShortAt;
 use crate::exec::executor::{ExecError, map_strassen_err};
 use crate::exec::graph::WeightEncoding;
@@ -296,7 +296,7 @@ impl OnCard {
                     .cublas()
                     .matmul_nn_f32(up, down, delta, count, cols, rank, workspace, self.stream)
                     .map_err(|e| self.err(e))?;
-                part = LoraBakeDeltaArgs { up: None, down: None, rank: 0, dense_delta: Some(delta), ..part };
+                part = LoraBakeDeltaArgs { up: None, down: None, rank: 0, dense: Some(delta), ..part };
             }
             self.requantize(first, count, &part)?;
         }
@@ -320,7 +320,7 @@ impl OnCard {
             }
             _ => {
                 let s2 = self.weight_ptr(self.part("scale_2")?)?;
-                ops.lora_bake_nvfp4(w, s, s2, w, s, s2, rows, cols, args, self.stream)
+                ops.lora_bake_nvfp4(w, s, s2, w, s, rows, cols, args, self.stream)
             }
         }
         .map_err(|e| self.err(e))
@@ -363,8 +363,6 @@ impl GpuMerge<'_> {
             up: sent.0,
             down: sent.1,
             rank,
-            // A new scale moves NVFP4's few steps under the whole weight, which costs as much as quantizing it once more.
-            grid: if self.adapters.encoding() == WeightEncoding::NvFp4 { QuantBakeGrid::Keep } else { QuantBakeGrid::Refit },
             ..Default::default()
         })
     }
@@ -625,6 +623,7 @@ impl WeightAdapters {
                     break;
                 }
             }
+            Ok(())
         };
         let down = move |at: usize, out: &mut [u8]| {
             let (mut at, mut left) = (at / 4, out);
@@ -638,8 +637,9 @@ impl WeightAdapters {
                 put(now, &d.down[at..][..n], 1.0);
                 (left, at) = (rest, 0);
             }
+            Ok(())
         };
-        let made = |make: Arc<dyn Fn(usize, &mut [u8]) + Send + Sync>, values: usize| {
+        let made = |make: Arc<Maker>, values: usize| {
             (UploadSource::Made(make, 0), values * 4)
         };
         Ok((made(Arc::new(up), rows * rank), made(Arc::new(down), rank * cols), rank))

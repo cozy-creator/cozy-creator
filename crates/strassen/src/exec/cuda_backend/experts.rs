@@ -262,7 +262,7 @@ fn read_at(from: &LoadedWeightBytes, at: usize, dst: UninitByteSlice<'_>) -> Res
                 now.read_exact_at(file, offset + at as u64).map_err(|e| refused(e.to_string()))?
             }
             WeightSpan::Inline(bytes) => now.copy_from(&bytes[at..][..n]),
-            WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
+            WeightSpan::Nvfp4Scales(_) | WeightSpan::ZeroPad(_) => return Err(refused("not one packed tensor".into())),
         };
         (at, left, done) = (0, rest, done.combine(read));
     }

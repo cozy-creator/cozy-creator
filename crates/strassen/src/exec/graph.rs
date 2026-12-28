@@ -377,8 +377,8 @@ impl WeightEncoding {
 
     /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
     /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
-    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
-    /// `[n, k/16]` and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, an E4M3 `scale` per 16
+    /// values in cuBLASLt's order ([`nvfp4_scale_at`]) and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
     pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
         let &[n, k] = shape else { return None };
         let (n, k) = (n as u64, k as u64);
@@ -386,7 +386,7 @@ impl WeightEncoding {
             Self::Int8 | Self::Fp8 => [("weight", n.checked_mul(k)), ("scale", n.checked_mul(4))],
             Self::NvFp4 => [
                 ("weight", n.checked_mul(k.div_ceil(2))),
-                ("scale", n.checked_mul(k.div_ceil(16))),
+                ("scale", nvfp4_scale_bytes(n, k)),
             ],
             _ => return None,
         };
@@ -426,6 +426,94 @@ impl WeightEncoding {
             }
         }
     }
+}
+
+/// Where cuBLASLt reads the scale of block `blk` (16 values) of `row`, of a matrix with `num_blocks` in a row: tiles of 128 rows and 4
+/// blocks. As `nvfp4_scales.cuh` has it for the kernels.
+pub fn nvfp4_scale_at(row: usize, blk: usize, num_blocks: usize) -> usize {
+    let tile = row / 128 * num_blocks.div_ceil(4) + blk / 4;
+    (tile * 32 + row % 32) * 16 + row % 128 / 32 * 4 + blk % 4
+}
+
+/// Bytes of the scales of `[n, k]` in that order: whole tiles.
+pub(crate) fn nvfp4_scale_bytes(n: u64, k: u64) -> Option<u64> {
+    n.checked_next_multiple_of(128)?.checked_mul(k.div_ceil(16).checked_next_multiple_of(4)?)
+}
+
+/// The scales of an NVFP4 weight `[n, k]` in cuBLASLt's order, from a file that has them row by row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Nvfp4ScaleOrder {
+    rows: usize,
+    num_blocks: usize,
+}
+
+impl Nvfp4ScaleOrder {
+    pub(crate) fn new(n: usize, k: usize) -> Self {
+        Self { rows: n, num_blocks: k.div_ceil(16) }
+    }
+
+    /// Bytes in the file.
+    pub(crate) fn file_bytes(self) -> usize {
+        self.rows * self.num_blocks
+    }
+
+    /// Writes the bytes from `at` on. `read` gives those of the file from an offset on; it is asked for the rows of 128 at a time.
+    pub(crate) fn write<E>(self, at: usize, mut out: &mut [u8], mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>) -> Result<(), E> {
+        let (blocks, group) = (self.num_blocks, self.num_blocks.div_ceil(4) * 512);
+        let (mut rows, mut part) = (vec![0u8; 128 * blocks], Vec::new());
+        let mut at = at;
+        while !out.is_empty() {
+            let (nth, skip) = (at / group, at % group);
+            let have = (128 * blocks).min(self.file_bytes().saturating_sub(nth * 128 * blocks));
+            read(nth * 128 * blocks, &mut rows[..have])?;
+            let now = (group - skip).min(out.len());
+            let (to, rest) = std::mem::take(&mut out).split_at_mut(now);
+            if now == group {
+                self.order(&rows[..have], to);
+            } else {
+                part.resize(group, 0);
+                self.order(&rows[..have], &mut part);
+                to.copy_from_slice(&part[skip..skip + now]);
+            }
+            (at, out) = (at + now, rest);
+        }
+        Ok(())
+    }
+
+    /// Up to 128 rows of the file, as `nvfp4_scale_at` has them.
+    fn order(self, rows: &[u8], out: &mut [u8]) {
+        let blocks = self.num_blocks;
+        if rows.len() < 128 * blocks || !blocks.is_multiple_of(4) {
+            out.fill(0);
+            for (row, scales) in rows.chunks_exact(blocks).enumerate() {
+                for (blk, scale) in scales.iter().enumerate() {
+                    out[nvfp4_scale_at(row, blk, blocks)] = *scale;
+                }
+            }
+            return;
+        }
+        // Tile by tile, four scales at once: five times as fast as row by row. A streamed weight comes by in every step.
+        for (nth, tile) in out.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+            for (row, line) in tile.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+                for (quarter, four) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let at = (quarter * 32 + row) * blocks + nth * 4;
+                    four.copy_from_slice(&rows[at..at + 4]);
+                }
+            }
+        }
+    }
+}
+
+/// A file's scales, row by row, in cuBLASLt's order.
+pub fn nvfp4_scales_in_order(rows: &[u8], n: usize, k: usize, out: &mut [u8]) -> Result<(), String> {
+    let order = Nvfp4ScaleOrder::new(n, k);
+    if n == 0 || k == 0 || order.file_bytes() != rows.len() || nvfp4_scale_bytes(n as u64, k as u64) != Some(out.len() as u64) {
+        return Err(format!("{} scales into {} bytes for an NVFP4 weight of [{n}, {k}]", rows.len(), out.len()));
+    }
+    order.write(0, out, |at, to| {
+        to.copy_from_slice(&rows[at..at + to.len()]);
+        Ok(())
+    })
 }
 
 /// Alignment of every part, and of the total, in a quantized weight's device buffer.

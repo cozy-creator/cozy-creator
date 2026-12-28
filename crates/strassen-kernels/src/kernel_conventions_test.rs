@@ -137,11 +137,9 @@ fn p039_zero_launch_path_cuda_func_set_attribute_calls() {
 
     let migrated_files = [
         "custom/conv3d_int8_mma.cuh",
-        "custom/gemm_w4a8_mma.cu",
         "custom/attention_fp8_tcgen05.cu",
         "custom/attention_int8_fp8_wgmma.cu",
         "custom/gemm_fp8_gated_residual_tma.cu",
-        "custom/gemm_nvfp4_tcgen05.cu",
         "adapted/gemm_tma.cuh",
         "adapted/gemm_int8_mma.cu",
         "adapted/gemm_fp8_tma_windows.cu",
@@ -303,8 +301,8 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
         .filter(|l| l.starts_with("static_assert(std::is_same_v<decltype(&::"))
         .count();
     assert_eq!(
-        sig_assert_count, 229,
-        "generated kernel_table.hpp must emit 229 per-kernel signature static_asserts"
+        sig_assert_count, 225,
+        "generated kernel_table.hpp must emit 225 per-kernel signature static_asserts"
     );
 
     let mock_cuda = concat!(
@@ -405,14 +403,7 @@ fn cr440_c_header_abi_and_generated_table_compile_under_c11_and_cpp20() {
     };
     let pp_sm89 = preprocess_cu(&dir.path().join("kernel_table_sm89.cu"), 89);
     let pp_sm100 = preprocess_cu(&dir.path().join("kernel_table_sm100.cu"), 100);
-    for nvfp4_sym in [
-        "gemm_nvfp4",
-        "gemm_nvfp4_tcgen05",
-        "gemm_nvfp4_tcgen05_available",
-        "gemm_nvfp4_tcgen05_swizzle_scales",
-        "gemm_nvfp4_tcgen05_swizzled_scale_bytes",
-        "gemm_nvfp4_tcgen05_workspace_bytes",
-    ] {
+    for nvfp4_sym in ["gemv_nvfp4", "quantize_nvfp4"] {
         assert!(
             pp_sm89.contains(&format!(".{nvfp4_sym} = nullptr,")),
             "preprocessed sm89 kernel_table.cu must set .{nvfp4_sym} = nullptr"
