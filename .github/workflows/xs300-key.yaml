@@ -1,0 +1,39 @@
+name: xs300-key
+# Throwaway (xs-300): does the CI's own sign-in still work, and what would two cards cost? Rents nothing.
+on:
+  push:
+    branches: ['proof/xs-300-journeys']
+    paths: ['.github/workflows/xs300-key.yaml']
+permissions:
+  contents: read
+jobs:
+  key:
+    runs-on: ubuntu-24.04
+    environment: release-gate
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      KEY: ${{ secrets.COZY_CI_DEVICE_KEY }}
+      LEDGER: ${{ secrets.TRACKER_LEDGER_KEY }}
+    steps:
+      - run: |
+          set -euo pipefail
+          gh release download rc-0.30.0 -R "$GITHUB_REPOSITORY" -p 'cozy-0.30.0-rc.698+g36b36151-linux-x86_64' -D "$RUNNER_TEMP"
+          b="$RUNNER_TEMP/cozy"; mv "$RUNNER_TEMP"/cozy-0.30.0-rc.698* "$b"; chmod +x "$b"; "$b" --version
+          [ -n "$KEY" ] || { echo "::error::no COZY_CI_DEVICE_KEY"; exit 1; }
+          [ -n "$LEDGER" ] && echo "TRACKER_LEDGER_KEY is set" || echo "::warning::no TRACKER_LEDGER_KEY"
+          export HOME="$RUNNER_TEMP/home"; mkdir -p "$HOME/.cozy" "$HOME/run"; export XDG_RUNTIME_DIR="$HOME/run"
+          printf 'dev = true\n' > "$HOME/.cozy/config.toml"
+          "$b" open --port 18828 --json > /dev/null
+          umask 077; printf '%s' "$KEY" > "$RUNNER_TEMP/key.json"
+          rc=0; "$b" login --key "$RUNNER_TEMP/key.json" > "$RUNNER_TEMP/login.txt" 2>&1 || rc=$?
+          rm -f "$RUNNER_TEMP/key.json"
+          echo "login: exit $rc"; [ "$rc" = 0 ] || { grep -oE '"code": *"[^"]*"|expired|revoked|refused|unknown' "$RUNNER_TEMP/login.txt" | sort -u; exit 1; }
+          rc=0; "$b" whoami --json > "$RUNNER_TEMP/who.json" 2>&1 || rc=$?
+          echo "whoami: exit $rc, fields: $(jq -r 'keys|join(" ")' "$RUNNER_TEMP/who.json" 2>/dev/null || echo unreadable)"
+          for p in "--provider vast" "--provider runpod"; do
+            "$b" machine rent rtx-pro-4000 $p --gpus 2 --json < /dev/null > "$RUNNER_TEMP/q.txt" 2>&1 || true
+            echo "== 2 x rtx-pro-4000 $p"
+            jq -Rrc 'fromjson? | select(type=="object") | if .type=="rental.quote" then {price_per_hour:(.quote.usd_micros_per_hour/1e6), provider:.quote.provider} else (.error // empty | {code, message}) end' "$RUNNER_TEMP/q.txt" | head -5
+          done
+          "$b" machine ls --json 2>/dev/null | jq -c '{machines: ([.. | objects | select(has("rental_id"))] | length)}' || true

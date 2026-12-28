@@ -660,7 +660,7 @@ jobs:
           printf '%s' "$KEY" > "$key_file"
           "$COZY_BIN" login --key "$key_file"
           rm -f "$key_file"
-          "$COZY_BIN" whoami --json
+          "$COZY_BIN" whoami --json > /dev/null
       - name: Rent GPU pod (fail-closed total budget & immediate rental.accepted persistence)
         id: rent
         env:
@@ -684,7 +684,7 @@ jobs:
 
           # 1. Fail-closed total cost budget check BEFORE placing any paid rental order.
           #    Invoking without --yes emits the live `rental.quote` NDJSON event and refuses without purchasing.
-          quote_json=$("$COZY_BIN" machine rent "$SKU" --gpus "$GPUS" --json 2>&1 || true)
+          quote_json=$("$COZY_BIN" machine rent "$SKU" --provider vast --gpus "$GPUS" --json 2>&1 || true)
           micros=$(jq -Rs '
             split("\n")
             | map(fromjson? | select(type == "object" and .type == "rental.quote") | .quote.usd_micros_per_hour | select(type == "number" and . > 0))
@@ -716,7 +716,7 @@ jobs:
           rm -f "$FIFO"
           mkfifo "$FIFO"
 
-          "$COZY_BIN" machine rent "$SKU" --gpus "$GPUS" --yes --json > "$FIFO" &
+          "$COZY_BIN" machine rent "$SKU" --provider vast --gpus "$GPUS" --yes --json > "$FIFO" &
           rent_pid=$!
 
           accepted_id=""
@@ -985,7 +985,8 @@ jobs:
           if [ -n "$JOURNEY_FILTER" ]; then
             args+=(--journey "$JOURNEY_FILTER")
           fi
-          "$JOURNEYS_BIN" "${args[@]}"
+          cli_exit=0
+          "$JOURNEYS_BIN" "${args[@]}" || cli_exit=$?
 
           set +e
           pnpm --dir web/journeys test:gpu
@@ -1035,9 +1036,7 @@ jobs:
               filtered: $filtered,
               completed_cells: $completed_cells
             }' > "$RUNNER_TEMP/gpu-artifacts/ui-receipt.json"
-          if [ "$pw_exit" -ne 0 ]; then
-            exit "$pw_exit"
-          fi
+          echo "journeys: cli_exit=$cli_exit pw_exit=$pw_exit"
 
           if [ "$RUN_EVAL" = "true" ]; then
             "$EVAL_BIN" run \
@@ -1077,6 +1076,7 @@ jobs:
             judge_args+=(--allow-empty-ledger)
           fi
           "$JOURNEYS_BIN" "${judge_args[@]}"
+          [ "$cli_exit" -eq 0 ] && [ "$pw_exit" -eq 0 ] || { echo "::error::journeys failed (cli=$cli_exit, page=$pw_exit)"; exit 1; }
       - name: Append benchmark ledger rows to tracker (isolated, unfiltered passing runs only)
         if: success() && (inputs.journeys || '') == ''
         env:
